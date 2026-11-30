@@ -1,7 +1,8 @@
 # Gateway API conformance suite (v1.6.2 experimental, all 5 profiles).
 #
 # Runs:
-#   - Manually via workflow_dispatch (from any branch/PR before merge).
+#   - On pull requests when the `run-conformance` label is applied.
+#   - Manually via workflow_dispatch (from any branch/PR once on main).
 #   - Nightly on main, skipped automatically when main has not advanced since
 #     the last passing conformance run.
 #
@@ -15,6 +16,8 @@ on:
         description: "Go test -run filter"
         required: false
         default: "TestConformance"
+  pull_request:
+    types: [labeled]
   schedule:
     - cron: "0 3 * * *"
 
@@ -23,7 +26,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: conformance-${{ github.ref }}
+  group: conformance-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -34,6 +37,7 @@ env:
 jobs:
   check:
     name: check whether to run
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-conformance'
     runs-on: ubuntu-24.04
     outputs:
       should_run: ${{ steps.decide.outputs.should_run }}
@@ -45,7 +49,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" != "schedule" ]; then
-            echo "Manual trigger (${{ github.event_name }}); running conformance suite."
+            echo "Trigger (${{ github.event_name }}); running conformance suite."
             echo "should_run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -90,7 +94,7 @@ jobs:
 
       - name: Install k3d
         run: |
-          curl -fsSL https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.8.3 bash
+          curl -fsSL https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | bash
           k3d version
 
       - name: Lint Helm chart

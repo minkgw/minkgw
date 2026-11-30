@@ -99,8 +99,8 @@ CORS, ListenerSet, HTTP listener isolation, misdirected-request detection, Backe
 validation, frontend and backend mTLS, TLS terminate/passthrough/mixed mode, HTTPRoute retry,
 TCPRoute, and UDPRoute.
 
-Conformance runs in-cluster via `.github/workflows/conformance.yml` (manual `workflow_dispatch` and
-nightly when `main` advances) or locally via `make conformance-run`.
+Conformance runs in-cluster via `.github/workflows/conformance.yml` (PRs labelled `run-conformance`,
+manual `workflow_dispatch`, and nightly when `main` advances) or locally via `make conformance-run`.
 
 ## Architecture
 
