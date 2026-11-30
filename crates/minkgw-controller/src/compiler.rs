@@ -1345,12 +1345,14 @@ fn compile_http_rule(
                 backend_namespace: _,
                 backend_name,
                 backend_port,
-                percent,
+                numerator,
+                denominator,
             } => {
                 mirror_backends.push(MirrorBackend {
                     service_name: backend_name.clone(),
                     port: *backend_port as u32,
-                    percent: *percent,
+                    numerator: *numerator,
+                    denominator: *denominator,
                 });
             }
             HTTPFilterState::CORS {
@@ -2216,13 +2218,15 @@ mod tests {
                             backend_namespace: "default".to_string(),
                             backend_name: "mirror-svc-v2".to_string(),
                             backend_port: 8080,
-                            percent: 0,
+                            numerator: 100,
+                            denominator: 100,
                         },
                         HTTPFilterState::RequestMirror {
                             backend_namespace: "default".to_string(),
                             backend_name: "mirror-svc-v3".to_string(),
                             backend_port: 8080,
-                            percent: 0,
+                            numerator: 0,
+                            denominator: 100,
                         },
                     ],
                     backend_refs: vec![BackendRefState {
@@ -2245,7 +2249,9 @@ mod tests {
         let route = &config.routes[0];
         assert_eq!(route.mirror_backends.len(), 2);
         assert_eq!(route.mirror_backends[0].service_name, "mirror-svc-v2");
+        assert_eq!((route.mirror_backends[0].numerator, route.mirror_backends[0].denominator), (100, 100));
         assert_eq!(route.mirror_backends[1].service_name, "mirror-svc-v3");
+        assert_eq!((route.mirror_backends[1].numerator, route.mirror_backends[1].denominator), (0, 100));
     }
 
     #[test]
@@ -2268,12 +2274,22 @@ mod tests {
                         method: None,
                         query_params: vec![],
                     }],
-                    filters: vec![HTTPFilterState::RequestMirror {
-                        backend_namespace: "default".to_string(),
-                        backend_name: "mirror-svc".to_string(),
-                        backend_port: 8080,
-                        percent: 20,
-                    }],
+                    filters: vec![
+                        HTTPFilterState::RequestMirror {
+                            backend_namespace: "default".to_string(),
+                            backend_name: "mirror-svc".to_string(),
+                            backend_port: 8080,
+                            numerator: 20,
+                            denominator: 100,
+                        },
+                        HTTPFilterState::RequestMirror {
+                            backend_namespace: "default".to_string(),
+                            backend_name: "mirror-subpct".to_string(),
+                            backend_port: 8080,
+                            numerator: 1,
+                            denominator: 1000,
+                        },
+                    ],
                     backend_refs: vec![BackendRefState {
                         namespace: "default".to_string(),
                         name: "primary-svc".to_string(),
@@ -2292,9 +2308,11 @@ mod tests {
         let config = compile_config(&store);
         assert_eq!(config.routes.len(), 1);
         let route = &config.routes[0];
-        assert_eq!(route.mirror_backends.len(), 1);
+        assert_eq!(route.mirror_backends.len(), 2);
         assert_eq!(route.mirror_backends[0].service_name, "mirror-svc");
-        assert_eq!(route.mirror_backends[0].percent, 20);
+        assert_eq!((route.mirror_backends[0].numerator, route.mirror_backends[0].denominator), (20, 100));
+        assert_eq!(route.mirror_backends[1].service_name, "mirror-subpct");
+        assert_eq!((route.mirror_backends[1].numerator, route.mirror_backends[1].denominator), (1, 1000));
     }
 
     // --- Phase 8: Weighted backends tests ---

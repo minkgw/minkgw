@@ -387,9 +387,23 @@ pub fn build_listener_buckets_from_proto(
                     }),
                     url_rewrite: url_rewrite.clone(),
                     listener_name: Arc::clone(&listener_name),
-                    mirror_backends: spec.mirror_backends.iter().map(|mb| {
-                        (Arc::from(mb.service_name.as_str()) as Arc<str>, mb.port as u16, mb.percent)
-                    }).collect(),
+                    mirror_backends: spec
+                        .mirror_backends
+                        .iter()
+                        .map(|mb| {
+                            let (numerator, denominator) = if mb.denominator == 0 {
+                                (100, 100)
+                            } else {
+                                (mb.numerator, mb.denominator)
+                            };
+                            crate::router::MirrorTarget {
+                                service_name: Arc::from(mb.service_name.as_str()),
+                                port: mb.port as u16,
+                                numerator,
+                                denominator,
+                            }
+                        })
+                        .collect(),
                     weighted_backends: spec
                         .weighted_backends
                         .iter()
@@ -5631,6 +5645,59 @@ mod tests {
             std::env::remove_var("GATEWAY_NAME");
         }
         assert!(state.snapshot.load().backend_client_cert.is_some());
+    }
+
+    #[test]
+    fn test_build_listener_buckets_preserves_mirror_ratios() {
+        let route = RouteConfig {
+            host: "app.example.com".to_string(),
+            listener_port: 80,
+            paths: vec![PathRule { path: "/".to_string(), match_type: "Prefix".to_string() }],
+            service_name: "primary".to_string(),
+            port: 8080,
+            mirror_backends: vec![
+                minkgw_types::MirrorBackend {
+                    service_name: "mirror-zero".to_string(),
+                    port: 8081,
+                    numerator: 0,
+                    denominator: 100,
+                },
+                minkgw_types::MirrorBackend {
+                    service_name: "mirror-subpct".to_string(),
+                    port: 8082,
+                    numerator: 1,
+                    denominator: 1000,
+                },
+                minkgw_types::MirrorBackend {
+                    service_name: "mirror-default".to_string(),
+                    port: 8083,
+                    numerator: 0,
+                    denominator: 0,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let (by_port, _) = build_listener_buckets_from_proto(&[route]);
+        let pr = &by_port[&80][0].exact["app.example.com"].rules[0];
+        assert_eq!(pr.mirror_backends.len(), 3);
+        assert_eq!(
+            (pr.mirror_backends[0].numerator, pr.mirror_backends[0].denominator),
+            (0, 100),
+            "explicit 0% must stay 0/100"
+        );
+        assert!(!pr.mirror_backends[0].should_mirror());
+        assert_eq!(
+            (pr.mirror_backends[1].numerator, pr.mirror_backends[1].denominator),
+            (1, 1000),
+            "sub-percent fraction must stay 1/1000"
+        );
+        assert_eq!(
+            (pr.mirror_backends[2].numerator, pr.mirror_backends[2].denominator),
+            (100, 100),
+            "proto default denominator 0 must fall back to 100/100"
+        );
+        assert!(pr.mirror_backends[2].should_mirror());
     }
 
 }

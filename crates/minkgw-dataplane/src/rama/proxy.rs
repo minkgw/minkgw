@@ -283,13 +283,25 @@ impl ProxyService {
         plan.request_headers.apply(&mut HeadersMut(&mut headers));
         plan.apply_trace(&mut HeadersMut(&mut headers));
 
+        // Overall deadline for the entire request across body buffering and
+        // retries (HTTPRoute `timeouts.request`).
+        let overall_deadline = plan.request_timeout.map(|d| Instant::now() + d);
+
         // Bodies are buffered for replay only when the route retries and the
         // body is small; otherwise the body streams once and there is no retry.
         let mut streaming: Option<Body> = None;
         let mut buffered: Option<Bytes> = None;
         let small = StreamingBody::size_hint(&body).exact().is_some_and(|n| n <= RETRY_BUFFER_MAX);
         if plan.max_retries > 0 && small {
-            match body.collect().await {
+            let collect = body.collect();
+            let collected = match overall_deadline {
+                Some(dl) => match tokio::time::timeout_at(tokio::time::Instant::from_std(dl), collect).await {
+                    Ok(res) => res,
+                    Err(_) => return status_response(StatusCode::GATEWAY_TIMEOUT),
+                },
+                None => collect.await,
+            };
+            match collected {
                 Ok(collected) => buffered = Some(collected.to_bytes()),
                 Err(_) => return status_response(StatusCode::BAD_REQUEST),
             }
@@ -301,6 +313,21 @@ impl ProxyService {
         let mut incoming = Incoming { method, version, uri };
 
         let mut response = loop {
+            let deadline = match minkgw_dataplane_core::plan::attempt_timeout(
+                overall_deadline,
+                plan.backend_request_timeout,
+                Instant::now(),
+            ) {
+                minkgw_dataplane_core::plan::AttemptTimeout::None => None,
+                minkgw_dataplane_core::plan::AttemptTimeout::Duration(d) => Some(d),
+                minkgw_dataplane_core::plan::AttemptTimeout::Expired => {
+                    break status_response(if plan.has_timeout {
+                        StatusCode::GATEWAY_TIMEOUT
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    });
+                }
+            };
             let Some(backend) = pool.select() else {
                 return status_response(StatusCode::INTERNAL_SERVER_ERROR);
             };
@@ -318,9 +345,6 @@ impl ProxyService {
                 (std::mem::take(&mut headers), std::mem::take(&mut incoming.uri))
             };
             let (upstream, target) = self.upstream_request(&incoming, attempt_uri, attempt_headers, plan, backend, body);
-            // One deadline for the whole exchange: the route's request timeout,
-            // else its backend-request timeout.
-            let deadline = plan.request_timeout.or(plan.read_timeout);
             match self.attempt(upstream, target, deadline).await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
@@ -583,5 +607,185 @@ mod tests {
         assert_eq!(classify(&nested), AttemptError::BodyTooLarge);
         let other: BoxError = "connection reset".into();
         assert!(matches!(classify(&other), AttemptError::Exchange(_)));
+    }
+
+    async fn spawn_delayed_backend(
+        steps: Vec<(Duration, u16)>,
+    ) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let step_idx = hits_bg.fetch_add(1, Ordering::SeqCst);
+                let (delay, code) = steps
+                    .get(step_idx)
+                    .copied()
+                    .unwrap_or_else(|| *steps.last().unwrap_or(&(Duration::ZERO, 200)));
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 {code} OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        (addr, hits)
+    }
+
+    fn test_metrics() -> Arc<ProxyMetrics> {
+        static METRICS: std::sync::OnceLock<Arc<ProxyMetrics>> = std::sync::OnceLock::new();
+        Arc::clone(METRICS.get_or_init(|| Arc::new(ProxyMetrics::new())))
+    }
+
+    fn test_proxy_and_plan(
+        addr: SocketAddr,
+        request_timeout: Option<Duration>,
+        backend_request_timeout: Option<Duration>,
+        max_retries: u32,
+        retry_codes: Vec<u16>,
+    ) -> (ProxyService, Forward) {
+        use minkgw_dataplane_core::metrics::RouteMetrics;
+        use minkgw_dataplane_core::outlier::OutlierConfig;
+        use minkgw_dataplane_core::plan::HeaderMutations;
+        use minkgw_dataplane_core::pool::Pool;
+        use rama::rt::Executor;
+
+        let metrics = test_metrics();
+        let service_name: Arc<str> = Arc::from("slow-backend");
+        let route_metrics = Arc::new(RouteMetrics::new(&metrics, &service_name, "http"));
+        let proxy = ProxyService::new(
+            SnapshotSlot::default(),
+            metrics,
+            Arc::new(Outliers::new(OutlierConfig::default())),
+            Upstream::new(Executor::default()),
+        );
+        let plan = Forward {
+            service_name,
+            port: addr.port(),
+            pool: Some(Arc::new(Pool::new([addr]))),
+            backend_tls: None,
+            client_identity: None,
+            upstream_tls: false,
+            upstream_sni: Arc::from(""),
+            upstream_verify: false,
+            protocol: BackendProtocol::Http,
+            backend_request_timeout,
+            request_timeout,
+            has_timeout: request_timeout.is_some() || backend_request_timeout.is_some(),
+            max_retries,
+            retry_codes: Arc::new(retry_codes),
+            max_request_body_bytes: 1024 * 1024,
+            request_headers: HeaderMutations {
+                add: Arc::new(Vec::new()),
+                set: Arc::new(Vec::new()),
+                remove: Arc::new(Vec::new()),
+            },
+            response_headers: HeaderMutations {
+                add: Arc::new(Vec::new()),
+                set: Arc::new(Vec::new()),
+                remove: Arc::new(Vec::new()),
+            },
+            rewrite_path: None,
+            rewrite_hostname: None,
+            cors: None,
+            metrics: route_metrics,
+            trace: None,
+        };
+        (proxy, plan)
+    }
+
+    #[tokio::test]
+    async fn backend_request_timeout_fires_even_when_request_timeout_is_larger() {
+        let (addr, _hits) = spawn_delayed_backend(vec![(Duration::from_millis(700), 200)]).await;
+        let (proxy, plan) = test_proxy_and_plan(
+            addr,
+            Some(Duration::from_secs(10)),
+            Some(Duration::from_millis(120)),
+            0,
+            vec![],
+        );
+        let req = Request::builder().uri("/slow").body(Body::empty()).unwrap();
+        let started = Instant::now();
+        let resp = proxy.forward(req, &plan, None, None).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "expected backendRequest (~120ms) to abort before backend's 700ms reply, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn overall_request_timeout_budget_is_shared_across_retries() {
+        use std::sync::atomic::Ordering;
+
+        // Each attempt sleeps 160ms (< 220ms backendRequest timeout).
+        // Attempt 1 returns 500 -> retried; attempt 2 starts with ~110ms left
+        // of the 270ms overall request budget, so attempt 2 must time out
+        // instead of getting a fresh 270ms window and succeeding with 200.
+        let (addr, hits) = spawn_delayed_backend(vec![
+            (Duration::from_millis(160), 500),
+            (Duration::from_millis(160), 200),
+        ])
+        .await;
+        let (proxy, plan) = test_proxy_and_plan(
+            addr,
+            Some(Duration::from_millis(270)),
+            Some(Duration::from_millis(220)),
+            2,
+            vec![500],
+        );
+        let req = Request::builder().uri("/retry-budget").body(Body::empty()).unwrap();
+        let started = Instant::now();
+        let resp = proxy.forward(req, &plan, None, None).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "second attempt should have started and timed out");
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "overall request budget (~270ms) should cap total retry time, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_succeeds_when_attempts_fit_within_request_and_backend_timeouts() {
+        use std::sync::atomic::Ordering;
+
+        let (addr, hits) = spawn_delayed_backend(vec![
+            (Duration::from_millis(60), 500),
+            (Duration::from_millis(60), 200),
+        ])
+        .await;
+        let (proxy, plan) = test_proxy_and_plan(
+            addr,
+            Some(Duration::from_millis(1000)),
+            Some(Duration::from_millis(300)),
+            2,
+            vec![500],
+        );
+        let req = Request::builder().uri("/retry-ok").body(Body::empty()).unwrap();
+        let resp = proxy.forward(req, &plan, None, None).await;
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }

@@ -6,8 +6,8 @@
 //! detection via GEP-713 rules, and sets Accepted + ResolvedRefs conditions.
 
 use super::policy_common::{find_winner_key, resolve_conflicts};
-use super::{ReconcileContext, ReconcileError};
-use crate::gateway_types::BackendTLSPolicy;
+use super::{ReconcileContext, ReconcileError, CONTROLLER_NAME};
+use crate::gateway_types::{BackendTLSPolicy, PolicyAncestorStatus};
 use crate::status;
 use crate::store::{
     BackendTLSPolicyState, ConfigStore, NamespacedName, PolicyTargetKey, SubjectAltNameState,
@@ -305,6 +305,102 @@ pub fn find_ancestor_gateways(
 /// Gateway API `PolicyStatus.ancestors` `MaxItems`.
 pub const MAX_POLICY_ANCESTORS: usize = 16;
 
+fn build_status_payload(
+    name: &str,
+    namespace: &str,
+    existing_ancestors: &[PolicyAncestorStatus],
+    ancestor_gateways: &[(String, String)],
+    desired_conditions: &[Condition],
+) -> serde_json::Value {
+    let conditions_json: Vec<_> = desired_conditions
+        .iter()
+        .map(|c| {
+            json!({
+                "type": c.type_,
+                "status": c.status,
+                "reason": c.reason,
+                "message": c.message,
+                "observedGeneration": c.observed_generation,
+                "lastTransitionTime": c.last_transition_time.0.to_string(),
+            })
+        })
+        .collect();
+
+    let ours = ancestor_gateways.iter().map(|(gw_ns, gw_name)| {
+        json!({
+            "ancestorRef": {
+                "group": "gateway.networking.k8s.io",
+                "kind": "Gateway",
+                "name": gw_name,
+                "namespace": gw_ns,
+            },
+            "controllerName": CONTROLLER_NAME,
+            "conditions": conditions_json,
+        })
+    });
+
+    let ancestors_json: Vec<_> = existing_ancestors
+        .iter()
+        .filter(|a| a.controller_name != CONTROLLER_NAME)
+        .filter_map(|a| serde_json::to_value(a).ok())
+        .chain(ours)
+        .take(MAX_POLICY_ANCESTORS)
+        .collect();
+
+    json!({
+        "apiVersion": "gateway.networking.k8s.io/v1",
+        "kind": "BackendTLSPolicy",
+        "metadata": { "name": name, "namespace": namespace },
+        "status": { "ancestors": ancestors_json }
+    })
+}
+
+fn own_ancestor_conditions(
+    existing_ancestors: &[PolicyAncestorStatus],
+    policy_namespace: &str,
+    desired_ancestors: &[(String, String)],
+    desired_conditions: &[Condition],
+) -> Vec<Condition> {
+    let existing_ours: Vec<&PolicyAncestorStatus> = existing_ancestors
+        .iter()
+        .filter(|a| a.controller_name == CONTROLLER_NAME)
+        .collect();
+
+    if desired_ancestors.is_empty() && existing_ours.is_empty() {
+        return desired_conditions.to_vec();
+    }
+
+    let existing_refs: Vec<(&str, &str)> = existing_ours
+        .iter()
+        .map(|a| {
+            (
+                a.ancestor_ref.namespace.as_deref().unwrap_or(policy_namespace),
+                a.ancestor_ref.name.as_str(),
+            )
+        })
+        .collect();
+    let desired_refs: Vec<(&str, &str)> = desired_ancestors
+        .iter()
+        .map(|(ns, name)| (ns.as_str(), name.as_str()))
+        .collect();
+
+    if existing_refs != desired_refs {
+        return Vec::new();
+    }
+
+    if existing_ours
+        .iter()
+        .all(|a| status::conditions_equal(&a.conditions, desired_conditions))
+    {
+        return existing_ours
+            .first()
+            .map(|a| a.conditions.clone())
+            .unwrap_or_default();
+    }
+
+    Vec::new()
+}
+
 pub async fn reconcile_backend_tls_policy(
     policy: Arc<BackendTLSPolicy>,
     ctx: Arc<ReconcileContext>,
@@ -322,40 +418,26 @@ pub async fn reconcile_backend_tls_policy(
 
     // BackendTLSPolicy uses per-ancestor status format.
     let ancestor_gateways = find_ancestor_gateways(&policy, &ctx.store);
-
-    let ancestors_json: Vec<_> = ancestor_gateways.iter().map(|(gw_ns, gw_name)| {
-        json!({
-            "ancestorRef": {
-                "group": "gateway.networking.k8s.io",
-                "kind": "Gateway",
-                "name": gw_name,
-                "namespace": gw_ns,
-            },
-            "controllerName": "minkgw.dev/controller",
-            "conditions": desired_conditions.iter().map(|c| json!({
-                "type": c.type_,
-                "status": c.status,
-                "reason": c.reason,
-                "message": c.message,
-                "observedGeneration": c.observed_generation,
-                "lastTransitionTime": c.last_transition_time.0.to_string(),
-            })).collect::<Vec<_>>()
-        })
-    }).collect();
-
-    let desired_status = json!({
-        "apiVersion": "gateway.networking.k8s.io/v1",
-        "kind": "BackendTLSPolicy",
-        "metadata": { "name": name, "namespace": namespace },
-        "status": { "ancestors": ancestors_json }
-    });
-
-    let current_conditions: Vec<Condition> = policy
+    let existing_ancestors: &[PolicyAncestorStatus] = policy
         .status
         .as_ref()
-        .and_then(|s| s.ancestors.first())
-        .map(|a| a.conditions.clone())
-        .unwrap_or_default();
+        .map(|s| s.ancestors.as_slice())
+        .unwrap_or(&[]);
+
+    let desired_status = build_status_payload(
+        name,
+        namespace,
+        existing_ancestors,
+        &ancestor_gateways,
+        &desired_conditions,
+    );
+
+    let current_conditions = own_ancestor_conditions(
+        existing_ancestors,
+        namespace,
+        &ancestor_gateways,
+        &desired_conditions,
+    );
 
     let api: Api<BackendTLSPolicy> = Api::namespaced(ctx.client.clone(), namespace);
     if let Err(e) = status::patch_status_if_changed(
@@ -859,5 +941,109 @@ mod tests {
             },
         );
         assert_eq!(find_ancestor_gateways(&policy, &store), vec![("ns".to_string(), "gw-26".to_string())]);
+    }
+
+    #[test]
+    fn test_status_payload_uses_controller_name_and_preserves_foreign_ancestors() {
+        use crate::gateway_types::ParentReference;
+
+        let desired_conditions = vec![status::build_condition(
+            "Accepted",
+            true,
+            "Accepted",
+            "Policy accepted",
+            2,
+        )];
+        let foreign = PolicyAncestorStatus {
+            ancestor_ref: ParentReference {
+                group: Some("gateway.networking.k8s.io".to_string()),
+                kind: Some("Gateway".to_string()),
+                name: "other-gw".to_string(),
+                namespace: Some("ns".to_string()),
+                ..Default::default()
+            },
+            controller_name: "example.com/other-controller".to_string(),
+            conditions: vec![status::build_condition("Accepted", true, "Accepted", "theirs", 1)],
+        };
+        let stale_ours = PolicyAncestorStatus {
+            ancestor_ref: ParentReference {
+                group: Some("gateway.networking.k8s.io".to_string()),
+                kind: Some("Gateway".to_string()),
+                name: "old-gw".to_string(),
+                namespace: Some("ns".to_string()),
+                ..Default::default()
+            },
+            controller_name: CONTROLLER_NAME.to_string(),
+            conditions: vec![status::build_condition("Accepted", false, "Pending", "old", 1)],
+        };
+
+        let payload = build_status_payload(
+            "tls-pol",
+            "ns",
+            &[foreign, stale_ours],
+            &[("ns".to_string(), "my-gw".to_string())],
+            &desired_conditions,
+        );
+
+        let ancestors = payload["status"]["ancestors"].as_array().unwrap();
+        assert_eq!(ancestors.len(), 2);
+        assert_eq!(ancestors[0]["controllerName"], "example.com/other-controller");
+        assert_eq!(ancestors[0]["ancestorRef"]["name"], "other-gw");
+        assert_eq!(ancestors[1]["controllerName"], CONTROLLER_NAME);
+        assert_eq!(ancestors[1]["ancestorRef"]["name"], "my-gw");
+        assert_eq!(ancestors[1]["ancestorRef"]["namespace"], "ns");
+        assert_eq!(ancestors[1]["conditions"][0]["type"], "Accepted");
+        assert_eq!(ancestors[1]["conditions"][0]["status"], "True");
+    }
+
+    #[test]
+    fn test_own_ancestor_conditions_matches_controller_name_and_ancestors() {
+        use crate::gateway_types::ParentReference;
+
+        let desired = vec![status::build_condition("Accepted", true, "Accepted", "ok", 1)];
+        let desired_ancestors = vec![("ns".to_string(), "gw-1".to_string())];
+
+        let foreign_only = vec![PolicyAncestorStatus {
+            ancestor_ref: ParentReference {
+                name: "gw-1".to_string(),
+                namespace: Some("ns".to_string()),
+                ..Default::default()
+            },
+            controller_name: "minkgw.dev/controller".to_string(),
+            conditions: desired.clone(),
+        }];
+        let current = own_ancestor_conditions(&foreign_only, "ns", &desired_ancestors, &desired);
+        assert!(
+            !status::conditions_equal(&current, &desired),
+            "entries under a different controllerName must not suppress patching"
+        );
+
+        let matching = vec![
+            foreign_only[0].clone(),
+            PolicyAncestorStatus {
+                ancestor_ref: ParentReference {
+                    name: "gw-1".to_string(),
+                    namespace: Some("ns".to_string()),
+                    ..Default::default()
+                },
+                controller_name: CONTROLLER_NAME.to_string(),
+                conditions: desired.clone(),
+            },
+        ];
+        let current = own_ancestor_conditions(&matching, "ns", &desired_ancestors, &desired);
+        assert!(
+            status::conditions_equal(&current, &desired),
+            "identical ancestor set and conditions should skip patching"
+        );
+
+        let expanded = vec![
+            ("ns".to_string(), "gw-1".to_string()),
+            ("ns".to_string(), "gw-2".to_string()),
+        ];
+        let current = own_ancestor_conditions(&matching, "ns", &expanded, &desired);
+        assert!(
+            !status::conditions_equal(&current, &desired),
+            "new ancestor gateway must trigger a status patch even when conditions are unchanged"
+        );
     }
 }

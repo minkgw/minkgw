@@ -9,7 +9,7 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue};
@@ -173,10 +173,9 @@ pub struct Forward {
     pub upstream_sni: Arc<str>,
     pub upstream_verify: bool,
     pub protocol: BackendProtocol,
-    /// Read timeout after the route's `backendRequest` / `request` timeouts
-    /// have been folded in.
-    pub read_timeout: Option<Duration>,
-    /// Overall deadline for the request (HTTPRoute `timeouts.request`).
+    /// Per-attempt backend timeout (HTTPRoute `timeouts.backendRequest`).
+    pub backend_request_timeout: Option<Duration>,
+    /// Overall deadline for the request across retries (HTTPRoute `timeouts.request`).
     pub request_timeout: Option<Duration>,
     /// A route timeout is configured, so upstream timeouts are 504 not 502.
     pub has_timeout: bool,
@@ -368,29 +367,12 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
         None => Arc::new(RouteMetrics::new(metrics, &service_name, protocol_label(pr.protocol))),
     };
 
-    // Timeouts: `backendRequest` tightens the read timeout; `request` is the
-    // overall deadline and also bounds the read timeout when it is tighter.
-    let mut read_timeout: Option<Duration> = None;
-    let mut has_timeout = false;
-    if let Some(t) = pr.backend_request_timeout {
-        read_timeout = Some(t);
-        has_timeout = true;
-    }
-    if let Some(t) = pr.request_timeout {
-        has_timeout = true;
-        match read_timeout {
-            Some(existing) if existing <= t => {}
-            _ => read_timeout = Some(t),
-        }
-    }
+    let has_timeout = pr.request_timeout.is_some() || pr.backend_request_timeout.is_some();
 
     // Fire-and-forget mirrors: a faithful copy of the request target.
-    for (mirror_svc, mirror_port, mirror_percent) in &pr.mirror_backends {
-        if *mirror_percent > 0 && *mirror_percent < 100 {
-            let roll: f64 = rand::random::<f64>() * 100.0;
-            if roll >= *mirror_percent as f64 {
-                continue;
-            }
+    for mirror in &pr.mirror_backends {
+        if !mirror.should_mirror() {
+            continue;
         }
         let mut mirror_headers: Vec<(String, String)> = Vec::new();
         facts.headers.for_each(&mut |name, value| {
@@ -399,8 +381,8 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
             }
         });
         spawn_mirror_request(
-            mirror_svc,
-            *mirror_port,
+            &mirror.service_name,
+            mirror.port,
             facts.method,
             facts.path_and_query,
             host,
@@ -432,7 +414,7 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
         upstream_sni: Arc::clone(&pr.upstream_sni),
         upstream_verify: pr.upstream_verify,
         protocol: pr.protocol,
-        read_timeout,
+        backend_request_timeout: pr.backend_request_timeout,
         request_timeout: pr.request_timeout,
         has_timeout,
         max_retries: pr.max_retries,
@@ -450,6 +432,40 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
         metrics: route_metrics,
         trace,
     }))
+}
+
+/// Timeout budget for a single upstream attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptTimeout {
+    /// Neither `timeouts.request` nor `timeouts.backendRequest` is configured.
+    None,
+    /// Bound the attempt to this duration.
+    Duration(Duration),
+    /// The overall `timeouts.request` deadline has already expired.
+    Expired,
+}
+
+/// Compute the timeout for one upstream attempt given an optional overall
+/// request deadline (`timeouts.request`) and an optional per-attempt backend
+/// timeout (`timeouts.backendRequest`).
+pub fn attempt_timeout(
+    overall_deadline: Option<Instant>,
+    backend_request_timeout: Option<Duration>,
+    now: Instant,
+) -> AttemptTimeout {
+    let remaining = match overall_deadline {
+        Some(deadline) => match deadline.checked_duration_since(now) {
+            Some(rem) if !rem.is_zero() => Some(rem),
+            _ => return AttemptTimeout::Expired,
+        },
+        None => None,
+    };
+    match (remaining, backend_request_timeout) {
+        (Some(rem), Some(backend)) => AttemptTimeout::Duration(rem.min(backend)),
+        (Some(rem), None) => AttemptTimeout::Duration(rem),
+        (None, Some(backend)) => AttemptTimeout::Duration(backend),
+        (None, None) => AttemptTimeout::None,
+    }
 }
 
 fn route_request_headers(pr: &PathRoute) -> HeaderMutations {
@@ -697,5 +713,124 @@ mod tests {
         f.apply_trace(&mut upstream);
         assert!(!upstream.contains_key(crate::otel::TRACESTATE));
         assert!(upstream.contains_key(crate::otel::TRACEPARENT));
+    }
+
+    #[test]
+    fn attempt_timeout_enforces_tighter_of_remaining_request_budget_and_backend_timeout() {
+        let t0 = Instant::now();
+        let dl_10s = Some(t0 + Duration::from_secs(10));
+        let dl_300ms = Some(t0 + Duration::from_millis(300));
+
+        // request: 10s, backendRequest: 500ms => backendRequest wins (500ms)
+        assert_eq!(
+            attempt_timeout(dl_10s, Some(Duration::from_millis(500)), t0),
+            AttemptTimeout::Duration(Duration::from_millis(500))
+        );
+        // request: 300ms, backendRequest: 500ms => request budget wins (300ms)
+        assert_eq!(
+            attempt_timeout(dl_300ms, Some(Duration::from_millis(500)), t0),
+            AttemptTimeout::Duration(Duration::from_millis(300))
+        );
+        // Retry at t0 + 200ms with request: 300ms, backendRequest: 250ms => remaining 100ms wins
+        assert_eq!(
+            attempt_timeout(dl_300ms, Some(Duration::from_millis(250)), t0 + Duration::from_millis(200)),
+            AttemptTimeout::Duration(Duration::from_millis(100))
+        );
+        // Overall deadline reached or passed => Expired
+        assert_eq!(
+            attempt_timeout(dl_300ms, Some(Duration::from_millis(250)), t0 + Duration::from_millis(300)),
+            AttemptTimeout::Expired
+        );
+        assert_eq!(
+            attempt_timeout(dl_300ms, Some(Duration::from_millis(250)), t0 + Duration::from_millis(450)),
+            AttemptTimeout::Expired
+        );
+        // Only backendRequest set
+        assert_eq!(
+            attempt_timeout(None, Some(Duration::from_millis(500)), t0),
+            AttemptTimeout::Duration(Duration::from_millis(500))
+        );
+        // Neither set
+        assert_eq!(attempt_timeout(None, None, t0), AttemptTimeout::None);
+    }
+
+    #[tokio::test]
+    async fn plan_request_preserves_request_and_backend_timeouts_separately() {
+        let mut route = crate::router::test_support::path_route("/", PathMatchType::Prefix);
+        route.service_name = Arc::from("orders");
+        route.request_timeout = Some(Duration::from_secs(10));
+        route.backend_request_timeout = Some(Duration::from_millis(500));
+        let host_routes = HostRoutes { exact_map: HashMap::new(), rules: vec![route], catch_all: None };
+        let bucket = ListenerBucket {
+            listener_hostname: Arc::from(""),
+            exact: HashMap::from([("app.example.com".to_string(), host_routes)]),
+            domain_wildcards: HashMap::new(),
+            catch_all: None,
+        };
+        let mut snap = ProxySnapshot::default();
+        snap.listeners_by_port.insert(80, vec![bucket]);
+
+        let headers = HeaderMap::new();
+        let Plan::Forward(f) = plan_request(&snap, request_facts(&headers, "/", false), metrics()).await else {
+            panic!("expected Forward");
+        };
+        assert_eq!(f.request_timeout, Some(Duration::from_secs(10)));
+        assert_eq!(f.backend_request_timeout, Some(Duration::from_millis(500)));
+        assert!(f.has_timeout);
+    }
+
+    #[tokio::test]
+    async fn mirror_zero_percent_never_connects_while_omitted_mirrors() {
+        use tokio::net::TcpListener;
+
+        let zero_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let zero_addr = zero_listener.local_addr().unwrap();
+        let full_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let full_addr = full_listener.local_addr().unwrap();
+
+        let mut route = crate::router::test_support::path_route("/", PathMatchType::Prefix);
+        route.service_name = Arc::from("primary");
+        route.mirror_backends = vec![
+            crate::router::MirrorTarget {
+                service_name: Arc::from("mirror-zero"),
+                port: zero_addr.port(),
+                numerator: 0,
+                denominator: 100,
+            },
+            crate::router::MirrorTarget {
+                service_name: Arc::from("mirror-full"),
+                port: full_addr.port(),
+                numerator: 100,
+                denominator: 100,
+            },
+        ];
+        let host_routes = HostRoutes { exact_map: HashMap::new(), rules: vec![route], catch_all: None };
+        let bucket = ListenerBucket {
+            listener_hostname: Arc::from(""),
+            exact: HashMap::from([("app.example.com".to_string(), host_routes)]),
+            domain_wildcards: HashMap::new(),
+            catch_all: None,
+        };
+        let mut snap = ProxySnapshot::default();
+        snap.listeners_by_port.insert(80, vec![bucket]);
+        snap.lbs.insert((Arc::from("mirror-zero"), zero_addr.port()), Arc::new(Pool::new([zero_addr])));
+        snap.lbs.insert((Arc::from("mirror-full"), full_addr.port()), Arc::new(Pool::new([full_addr])));
+
+        let headers = HeaderMap::new();
+        let Plan::Forward(_) = plan_request(&snap, request_facts(&headers, "/mirror", false), metrics()).await else {
+            panic!("expected Forward");
+        };
+
+        // 100/100 mirror must connect promptly.
+        tokio::time::timeout(Duration::from_secs(2), full_listener.accept())
+            .await
+            .expect("100% mirror should receive a connection")
+            .expect("accept succeeded");
+
+        // 0/100 mirror must NOT connect.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), zero_listener.accept()).await.is_err(),
+            "0% mirror must not receive any traffic"
+        );
     }
 }

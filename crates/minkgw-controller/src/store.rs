@@ -714,8 +714,11 @@ pub enum HTTPFilterState {
         backend_namespace: String,
         backend_name: String,
         backend_port: u16,
-        /// Effective mirror percentage (0 = mirror all, 1-100 = percentage).
-        percent: u32,
+        /// Sampling ratio numerator/denominator.
+        /// Omitting both percent and fraction defaults to 100/100 (mirror all);
+        /// numerator == 0 with denominator > 0 mirrors 0% of requests.
+        numerator: u32,
+        denominator: u32,
     },
     CORS {
         allow_origins: Vec<String>,

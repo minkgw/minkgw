@@ -181,6 +181,48 @@ pub struct QueryParamMatchEntry {
     pub match_type: QueryParamMatchType,
 }
 
+/// A single RequestMirror target and its sampling ratio (`numerator / denominator`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirrorTarget {
+    pub service_name: Arc<str>,
+    pub port: u16,
+    pub numerator: u32,
+    pub denominator: u32,
+}
+
+impl MirrorTarget {
+    /// Decide whether a request should be mirrored given a uniform sample
+    /// `roll` in `[0.0, 1.0)`.
+    ///
+    /// - `denominator == 0` defaults to 100% (proto3 zero-value safety).
+    /// - `numerator == 0` (with `denominator > 0`) never mirrors.
+    /// - `numerator >= denominator` always mirrors.
+    /// - Otherwise mirrors when `roll * denominator < numerator`.
+    pub fn should_mirror_with_roll(&self, roll: f64) -> bool {
+        if self.denominator == 0 {
+            return true;
+        }
+        if self.numerator == 0 {
+            return false;
+        }
+        if self.numerator >= self.denominator {
+            return true;
+        }
+        roll * (self.denominator as f64) < (self.numerator as f64)
+    }
+
+    /// Sample using the thread-local RNG, avoiding RNG calls for 0% and 100%.
+    pub fn should_mirror(&self) -> bool {
+        if self.denominator == 0 || self.numerator >= self.denominator {
+            return true;
+        }
+        if self.numerator == 0 {
+            return false;
+        }
+        self.should_mirror_with_roll(rand::random::<f64>())
+    }
+}
+
 /// A single path rule pointing to a backend.
 pub struct PathRoute {
     pub path: Arc<str>,
@@ -208,8 +250,7 @@ pub struct PathRoute {
     // Listener binding
     pub listener_name: Arc<str>,
     // Extended HTTPRoute: mirror, weighted backends, per-route timeouts
-    /// Multiple mirror backends: (service_name, port, percent). percent=0 means mirror all.
-    pub mirror_backends: Vec<(Arc<str>, u16, u32)>,
+    pub mirror_backends: Vec<MirrorTarget>,
     pub weighted_backends: Vec<WeightedBackendEntry>,
     pub request_timeout: Option<Duration>,
     pub backend_request_timeout: Option<Duration>,
@@ -1986,32 +2027,78 @@ mod tests {
     #[test]
     fn path_route_mirror_backend_set() {
         let mut route = make_path_route("/api", PathMatchType::Prefix);
-        route.mirror_backends = vec![(Arc::from("mirror-svc"), 8080, 0)];
-        let (svc, port, percent) = &route.mirror_backends[0];
-        assert_eq!(svc.as_ref(), "mirror-svc");
-        assert_eq!(*port, 8080);
-        assert_eq!(*percent, 0);
+        route.mirror_backends = vec![MirrorTarget {
+            service_name: Arc::from("mirror-svc"),
+            port: 8080,
+            numerator: 100,
+            denominator: 100,
+        }];
+        let mirror = &route.mirror_backends[0];
+        assert_eq!(mirror.service_name.as_ref(), "mirror-svc");
+        assert_eq!(mirror.port, 8080);
+        assert_eq!((mirror.numerator, mirror.denominator), (100, 100));
     }
 
     #[test]
     fn path_route_multiple_mirrors() {
         let mut route = make_path_route("/api", PathMatchType::Prefix);
         route.mirror_backends = vec![
-            (Arc::from("mirror-svc-1"), 8080, 0),
-            (Arc::from("mirror-svc-2"), 9090, 50),
+            MirrorTarget {
+                service_name: Arc::from("mirror-svc-1"),
+                port: 8080,
+                numerator: 100,
+                denominator: 100,
+            },
+            MirrorTarget {
+                service_name: Arc::from("mirror-svc-2"),
+                port: 9090,
+                numerator: 50,
+                denominator: 100,
+            },
         ];
         assert_eq!(route.mirror_backends.len(), 2);
-        assert_eq!(route.mirror_backends[0].0.as_ref(), "mirror-svc-1");
-        assert_eq!(route.mirror_backends[1].0.as_ref(), "mirror-svc-2");
-        assert_eq!(route.mirror_backends[1].2, 50);
+        assert_eq!(route.mirror_backends[0].service_name.as_ref(), "mirror-svc-1");
+        assert_eq!(route.mirror_backends[1].service_name.as_ref(), "mirror-svc-2");
+        assert_eq!((route.mirror_backends[1].numerator, route.mirror_backends[1].denominator), (50, 100));
     }
 
     #[test]
-    fn path_route_percentage_mirror() {
-        let mut route = make_path_route("/api", PathMatchType::Prefix);
-        route.mirror_backends = vec![(Arc::from("mirror-svc"), 8080, 20)];
-        let (_, _, percent) = &route.mirror_backends[0];
-        assert_eq!(*percent, 20);
+    fn mirror_target_sampling_handles_zero_omitted_percentage_and_subpercent() {
+        let mk = |numerator, denominator| MirrorTarget {
+            service_name: Arc::from("mirror-svc"),
+            port: 8080,
+            numerator,
+            denominator,
+        };
+
+        // Explicit 0% (0/100 and 0/1000) never mirrors, even at roll 0.0.
+        for zero in [mk(0, 100), mk(0, 1000), mk(0, 1)] {
+            assert!(!zero.should_mirror_with_roll(0.0));
+            assert!(!zero.should_mirror_with_roll(0.5));
+            assert!(!zero.should_mirror_with_roll(0.999999));
+            assert!(!zero.should_mirror());
+        }
+
+        // Omitted (100/100) and proto default fallback (0/0) always mirror.
+        for always in [mk(100, 100), mk(0, 0), mk(150, 100)] {
+            assert!(always.should_mirror_with_roll(0.0));
+            assert!(always.should_mirror_with_roll(0.999999));
+            assert!(always.should_mirror());
+        }
+
+        // Percentage 20/100 mirrors for roll < 0.2.
+        let pct20 = mk(20, 100);
+        assert!(pct20.should_mirror_with_roll(0.0));
+        assert!(pct20.should_mirror_with_roll(0.1999));
+        assert!(!pct20.should_mirror_with_roll(0.2));
+        assert!(!pct20.should_mirror_with_roll(0.99));
+
+        // Sub-percent 1/1000 mirrors only for roll < 0.001.
+        let subpct = mk(1, 1000);
+        assert!(subpct.should_mirror_with_roll(0.0));
+        assert!(subpct.should_mirror_with_roll(0.000999));
+        assert!(!subpct.should_mirror_with_roll(0.001));
+        assert!(!subpct.should_mirror_with_roll(0.5));
     }
 
     #[test]
@@ -3660,88 +3747,39 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn request_timeout_sets_read_timeout_when_no_backend_timeout() {
-        // When request_timeout is set but backend_request_timeout is not,
-        // read_timeout should be set to request_timeout so the stack enforces it.
+    fn request_timeout_bounds_attempt_when_no_backend_timeout() {
         let mut route = make_path_route("/request-timeout", PathMatchType::Prefix);
         route.request_timeout = Some(Duration::from_millis(500));
         route.backend_request_timeout = None;
 
-        // Simulate what request_filter does:
-        let mut read_timeout: Option<Duration> = None;
-        let mut has_timeout = false;
-
-        if let Some(t) = route.backend_request_timeout {
-            read_timeout = Some(t);
-            has_timeout = true;
-        }
-        if let Some(t) = route.request_timeout {
-            has_timeout = true;
-            match read_timeout {
-                Some(existing) if existing <= t => {}
-                _ => { read_timeout = Some(t); }
-            }
-        }
-
-        assert_eq!(read_timeout, Some(Duration::from_millis(500)),
-            "request_timeout should become read_timeout when no backend_request_timeout");
-        assert!(has_timeout, "has_timeout should be true");
+        let now = std::time::Instant::now();
+        let overall = route.request_timeout.map(|d| now + d);
+        let timeout = crate::plan::attempt_timeout(overall, route.backend_request_timeout, now);
+        assert_eq!(timeout, crate::plan::AttemptTimeout::Duration(Duration::from_millis(500)));
     }
 
     #[test]
     fn backend_timeout_wins_when_smaller_than_request_timeout() {
-        // When both are set and backend_request_timeout < request_timeout,
-        // read_timeout should be backend_request_timeout.
         let mut route = make_path_route("/api", PathMatchType::Prefix);
         route.request_timeout = Some(Duration::from_secs(10));
         route.backend_request_timeout = Some(Duration::from_millis(500));
 
-        let mut read_timeout: Option<Duration> = None;
-        let mut has_timeout = false;
-
-        if let Some(t) = route.backend_request_timeout {
-            read_timeout = Some(t);
-            has_timeout = true;
-        }
-        if let Some(t) = route.request_timeout {
-            has_timeout = true;
-            match read_timeout {
-                Some(existing) if existing <= t => {}
-                _ => { read_timeout = Some(t); }
-            }
-        }
-
-        assert_eq!(read_timeout, Some(Duration::from_millis(500)),
-            "backend_request_timeout should be used when smaller");
-        assert!(has_timeout);
+        let now = std::time::Instant::now();
+        let overall = route.request_timeout.map(|d| now + d);
+        let timeout = crate::plan::attempt_timeout(overall, route.backend_request_timeout, now);
+        assert_eq!(timeout, crate::plan::AttemptTimeout::Duration(Duration::from_millis(500)));
     }
 
     #[test]
     fn request_timeout_wins_when_smaller_than_backend_timeout() {
-        // When both are set and request_timeout < backend_request_timeout,
-        // read_timeout should be request_timeout.
         let mut route = make_path_route("/api", PathMatchType::Prefix);
         route.request_timeout = Some(Duration::from_millis(200));
         route.backend_request_timeout = Some(Duration::from_millis(500));
 
-        let mut read_timeout: Option<Duration> = None;
-        let mut has_timeout = false;
-
-        if let Some(t) = route.backend_request_timeout {
-            read_timeout = Some(t);
-            has_timeout = true;
-        }
-        if let Some(t) = route.request_timeout {
-            has_timeout = true;
-            match read_timeout {
-                Some(existing) if existing <= t => {}
-                _ => { read_timeout = Some(t); }
-            }
-        }
-
-        assert_eq!(read_timeout, Some(Duration::from_millis(200)),
-            "request_timeout should be used when smaller than backend_request_timeout");
-        assert!(has_timeout);
+        let now = std::time::Instant::now();
+        let overall = route.request_timeout.map(|d| now + d);
+        let timeout = crate::plan::attempt_timeout(overall, route.backend_request_timeout, now);
+        assert_eq!(timeout, crate::plan::AttemptTimeout::Duration(Duration::from_millis(200)));
     }
 
     #[test]
@@ -3752,7 +3790,8 @@ mod tests {
         let route = make_path_route("/disable", PathMatchType::Prefix);
         assert!(route.request_timeout.is_none());
         assert!(route.backend_request_timeout.is_none());
-        // No timeout means no read_timeout override, no has_timeout flag
+        let now = std::time::Instant::now();
+        assert_eq!(crate::plan::attempt_timeout(None, None, now), crate::plan::AttemptTimeout::None);
     }
 
     // -----------------------------------------------------------------------

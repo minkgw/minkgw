@@ -180,7 +180,7 @@ conformance-run:
 		phase=$$($(MISE) kubectl get pod -l app.kubernetes.io/name=minkgw-conformance -n minkgw-conformance -o jsonpath='{.items[0].status.phase}' 2>/dev/null); \
 		case "$$phase" in Running|Succeeded|Failed) break;; esac; sleep 3; done
 	$(MISE) kubectl logs -f job/conformance -n minkgw-conformance | tee /tmp/conformance-incluster.txt
-	@python3 deploy/conformance/extract-report.py /tmp/conformance-incluster.txt tests/conformance/conformance-report.yaml
+	@python3 deploy/conformance/extract-report.py $(if $(filter TestConformance,$(CONFORMANCE_RUN)),--require-full) /tmp/conformance-incluster.txt tests/conformance/conformance-report.yaml
 
 conformance-clean:
 	-$(MISE) kubectl delete -f deploy/conformance/job.yaml --ignore-not-found

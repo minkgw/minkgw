@@ -523,18 +523,19 @@ fn convert_filters(spec_filters: &[HTTPRouteFilterCRD], route_namespace: &str) -
             HTTPRouteFilterCRD::RequestMirror { request_mirror } => {
                 let br = &request_mirror.backend_ref;
                 // fraction takes precedence over percent per Gateway API spec.
-                // fraction: numerator/denominator → integer percentage.
-                // percent: direct integer percentage.
-                // Neither set: 0 means mirror all requests.
-                let percent = if let Some(ref frac) = request_mirror.fraction {
+                // Neither set defaults to 100% (100/100). Explicit percent: 0
+                // or a zero-ratio fraction produces 0/D so no requests mirror.
+                let (numerator, denominator) = if let Some(ref frac) = request_mirror.fraction {
                     let denom = frac.denominator.unwrap_or(100);
                     if denom > 0 {
-                        ((frac.numerator as f64 / denom as f64) * 100.0).round() as u32
+                        (frac.numerator, denom)
                     } else {
-                        0
+                        (0, 1)
                     }
+                } else if let Some(percent) = request_mirror.percent {
+                    (percent, 100)
                 } else {
-                    request_mirror.percent.unwrap_or(0)
+                    (100, 100)
                 };
                 results.push(HTTPFilterState::RequestMirror {
                     backend_namespace: br
@@ -543,7 +544,8 @@ fn convert_filters(spec_filters: &[HTTPRouteFilterCRD], route_namespace: &str) -
                         .unwrap_or_else(|| route_namespace.to_string()),
                     backend_name: br.name.clone(),
                     backend_port: br.port.unwrap_or(80),
-                    percent,
+                    numerator,
+                    denominator,
                 });
             }
             HTTPRouteFilterCRD::CORS { cors } => {
@@ -1689,12 +1691,13 @@ mod tests {
                 backend_namespace,
                 backend_name,
                 backend_port,
-                percent,
+                numerator,
+                denominator,
             } => {
                 assert_eq!(backend_namespace, "mirror-ns");
                 assert_eq!(backend_name, "mirror-svc");
                 assert_eq!(*backend_port, 9090);
-                assert_eq!(*percent, 0); // no percent = mirror all
+                assert_eq!((*numerator, *denominator), (100, 100)); // omitted = mirror all
             }
             _ => panic!("expected RequestMirror"),
         }
@@ -1726,12 +1729,13 @@ mod tests {
                 backend_namespace,
                 backend_name,
                 backend_port,
-                percent,
+                numerator,
+                denominator,
             } => {
                 assert_eq!(backend_namespace, "my-namespace");
                 assert_eq!(backend_name, "mirror-svc");
                 assert_eq!(*backend_port, 80);
-                assert_eq!(*percent, 0);
+                assert_eq!((*numerator, *denominator), (100, 100));
             }
             _ => panic!("expected RequestMirror"),
         }
@@ -1758,8 +1762,8 @@ mod tests {
         let result = convert_filters(&filters, "default");
         assert_eq!(result.len(), 1);
         match &result[0] {
-            HTTPFilterState::RequestMirror { percent, .. } => {
-                assert_eq!(*percent, 20);
+            HTTPFilterState::RequestMirror { numerator, denominator, .. } => {
+                assert_eq!((*numerator, *denominator), (20, 100));
             }
             _ => panic!("expected RequestMirror"),
         }
@@ -1790,11 +1794,59 @@ mod tests {
         let result = convert_filters(&filters, "default");
         assert_eq!(result.len(), 1);
         match &result[0] {
-            HTTPFilterState::RequestMirror { percent, .. } => {
-                // fraction 25/50 = 50%
-                assert_eq!(*percent, 50);
+            HTTPFilterState::RequestMirror { numerator, denominator, .. } => {
+                assert_eq!((*numerator, *denominator), (25, 50));
             }
             _ => panic!("expected RequestMirror"),
+        }
+    }
+
+    #[test]
+    fn test_httproute_convert_filter_request_mirror_distinguishes_omitted_zero_and_subpercent() {
+        use crate::gateway_types::HTTPMirrorFraction;
+        let mirror_ref = || HTTPBackendRef {
+            name: "mirror-svc".to_string(),
+            namespace: None,
+            port: Some(8080),
+            weight: None,
+            group: None,
+            kind: None,
+            filters: vec![],
+        };
+
+        let cases = [
+            // Neither percent nor fraction => mirror 100% (100/100)
+            (None, None, (100, 100)),
+            // Explicit percent: 0 => mirror 0% (0/100)
+            (Some(0), None, (0, 100)),
+            // Explicit percent: 20 => mirror 20% (20/100)
+            (Some(20), None, (20, 100)),
+            // Sub-percent fraction: 1/1000 preserved without rounding to 0
+            (None, Some(HTTPMirrorFraction { numerator: 1, denominator: Some(1000) }), (1, 1000)),
+            // Explicit 0/1000 fraction => mirror 0%
+            (None, Some(HTTPMirrorFraction { numerator: 0, denominator: Some(1000) }), (0, 1000)),
+            // Fraction without denominator defaults denominator to 100
+            (None, Some(HTTPMirrorFraction { numerator: 7, denominator: None }), (7, 100)),
+            // Malformed zero denominator => mirror 0% (0/1)
+            (None, Some(HTTPMirrorFraction { numerator: 5, denominator: Some(0) }), (0, 1)),
+        ];
+
+        for (percent, fraction, expected) in cases {
+            let filters = vec![HTTPRouteFilterCRD::RequestMirror {
+                request_mirror: crate::gateway_types::HTTPRequestMirrorFilterCRD {
+                    backend_ref: mirror_ref(),
+                    percent,
+                    fraction,
+                },
+            }];
+            let result = convert_filters(&filters, "default");
+            assert_eq!(result.len(), 1);
+            match &result[0] {
+                HTTPFilterState::RequestMirror { numerator, denominator, .. } => {
+                    assert_eq!((*numerator, *denominator), expected);
+                }
+                _ => panic!("expected RequestMirror"),
+            }
         }
     }
 
@@ -1838,7 +1890,10 @@ mod tests {
         let mut mirror_names: Vec<&str> = result
             .iter()
             .filter_map(|f| match f {
-                HTTPFilterState::RequestMirror { backend_name, .. } => Some(backend_name.as_str()),
+                HTTPFilterState::RequestMirror { backend_name, numerator, denominator, .. } => {
+                    assert_eq!((*numerator, *denominator), (100, 100));
+                    Some(backend_name.as_str())
+                }
                 _ => None,
             })
             .collect();
