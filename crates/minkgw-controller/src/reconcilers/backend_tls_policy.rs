@@ -480,6 +480,21 @@ fn build_unrepresentable_ancestor_event(
     (event_name, payload)
 }
 
+fn overflow_events_for_plan(
+    policy_namespace: &str,
+    policy_name: &str,
+    plan: &AncestorStatusPlan<'_>,
+) -> Vec<(String, String, String, serde_json::Value)> {
+    plan.unrepresentable
+        .iter()
+        .map(|(gw_ns, gw_name)| {
+            let (event_name, payload) =
+                build_unrepresentable_ancestor_event(policy_namespace, policy_name, gw_ns, gw_name);
+            (gw_ns.clone(), gw_name.clone(), event_name, payload)
+        })
+        .collect()
+}
+
 pub async fn reconcile_backend_tls_policy(
     policy: Arc<BackendTLSPolicy>,
     ctx: Arc<ReconcileContext>,
@@ -513,7 +528,6 @@ pub async fn reconcile_backend_tls_policy(
         &plan.publishable,
         &desired_conditions,
     );
-    let status_will_patch = !status::conditions_equal(&current_conditions, &desired_conditions);
 
     let api: Api<BackendTLSPolicy> = Api::namespaced(ctx.client.clone(), namespace);
     if let Err(e) = status::patch_status_if_changed(
@@ -536,12 +550,16 @@ pub async fn reconcile_backend_tls_policy(
         return Err(e.into());
     }
 
-    if !plan.unrepresentable.is_empty() && (status_will_patch || plan.publishable.is_empty()) {
+    // Reconcile overflow events independently of whether policy status patched:
+    // adding a 17th ancestor that sorts last leaves the 16 published entries
+    // unchanged, and prior event write failures also need to be retried.
+    let overflow_events = overflow_events_for_plan(namespace, name, &plan);
+    if !overflow_events.is_empty() {
         use k8s_openapi::api::core::v1::Event;
         use kube::api::{Patch, PatchParams};
 
         let pp = PatchParams::apply(super::FIELD_MANAGER).force();
-        for (gw_ns, gw_name) in &plan.unrepresentable {
+        for (gw_ns, gw_name, event_name, event_payload) in &overflow_events {
             log::warn!(
                 "BackendTLSPolicy {}/{}: status.ancestors is full ({} items); ancestor Gateway {}/{} cannot be represented",
                 namespace,
@@ -550,11 +568,9 @@ pub async fn reconcile_backend_tls_policy(
                 gw_ns,
                 gw_name
             );
-            let (event_name, event_payload) =
-                build_unrepresentable_ancestor_event(namespace, name, gw_ns, gw_name);
             let event_api: Api<Event> = Api::namespaced(ctx.client.clone(), gw_ns);
             if let Err(e) = event_api
-                .patch(&event_name, &pp, &Patch::Apply(&event_payload))
+                .patch(event_name, &pp, &Patch::Apply(event_payload))
                 .await
             {
                 log::debug!(
@@ -1215,5 +1231,56 @@ mod tests {
             !status::conditions_equal(&current, &desired),
             "new ancestor gateway must trigger a status patch even when conditions are unchanged"
         );
+    }
+
+    #[test]
+    fn test_overflow_event_reconciled_when_17th_ancestor_added_to_unchanged_16_status() {
+        let desired_conditions = vec![status::build_condition(
+            "Accepted",
+            true,
+            "Accepted",
+            "Policy accepted",
+            1,
+        )];
+
+        // Persist initial status with 16 local Gateways (gw-00..gw-15).
+        let desired_16: Vec<(String, String)> = (0..16)
+            .map(|i| ("ns".to_string(), format!("gw-{i:02}")))
+            .collect();
+        let initial_plan = plan_ancestor_status(&[], &desired_16);
+        assert_eq!(initial_plan.publishable.len(), MAX_POLICY_ANCESTORS);
+        assert!(initial_plan.unrepresentable.is_empty());
+        assert!(overflow_events_for_plan("ns", "tls-pol", &initial_plan).is_empty());
+
+        let initial_payload = build_status_payload("tls-pol", "ns", &initial_plan, &desired_conditions);
+        let published_16: Vec<PolicyAncestorStatus> =
+            serde_json::from_value(initial_payload["status"]["ancestors"].clone()).unwrap();
+
+        // Add a 17th local Gateway (gw-16) that sorts last.
+        let mut desired_17 = desired_16;
+        desired_17.push(("ns".to_string(), "gw-16".to_string()));
+        let next_plan = plan_ancestor_status(&published_16, &desired_17);
+        assert_eq!(next_plan.publishable.len(), MAX_POLICY_ANCESTORS);
+        assert_eq!(next_plan.unrepresentable, vec![("ns".to_string(), "gw-16".to_string())]);
+
+        // Published ancestor status is unchanged (no policy status patch needed)...
+        let current = own_ancestor_conditions(
+            &published_16,
+            "ns",
+            &next_plan.publishable,
+            &desired_conditions,
+        );
+        assert!(
+            status::conditions_equal(&current, &desired_conditions),
+            "16 published entries and conditions did not change"
+        );
+
+        // ...yet the overflow event for gw-16 is still produced independently.
+        let events = overflow_events_for_plan("ns", "tls-pol", &next_plan);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "ns");
+        assert_eq!(events[0].1, "gw-16");
+        assert_eq!(events[0].3["reason"], "PolicyAncestorLimitExceeded");
+        assert_eq!(events[0].3["involvedObject"]["name"], "gw-16");
     }
 }

@@ -423,8 +423,13 @@ impl ProxyService {
 
         // Gateway API defines request and backendRequest timeouts through
         // receipt of the full backend response body, not just response headers.
-        if let Some(dl) = response_deadline {
-            response = response.map(|body| Body::new(DeadlineBody::new(body, dl)));
+        if let Some(dl) = response_deadline
+            && !response.body().is_end_stream()
+        {
+            let remaining = dl.saturating_duration_since(Instant::now());
+            response = response.map(|body| {
+                Body::new(rama::http::layer::timeout::DeadlineBody::new(remaining, body))
+            });
         }
 
         let mut sink = HeadersMut(response.headers_mut());
@@ -592,63 +597,6 @@ fn status_response(status: StatusCode) -> Response {
     *resp.status_mut() = status;
     resp.headers_mut().insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
     resp
-}
-
-#[derive(Debug)]
-struct BodyTimeoutError;
-
-impl std::fmt::Display for BodyTimeoutError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("upstream response body exceeded timeout")
-    }
-}
-
-impl std::error::Error for BodyTimeoutError {}
-
-/// Bounds a streamed upstream response body by an absolute deadline, so
-/// `timeouts.backendRequest` and `timeouts.request` cover receipt of the full
-/// response body rather than ending once response headers arrive.
-struct DeadlineBody {
-    inner: Body,
-    sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
-}
-
-impl DeadlineBody {
-    fn new(inner: Body, deadline: Instant) -> Self {
-        Self {
-            inner,
-            sleep: Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))),
-        }
-    }
-}
-
-impl StreamingBody for DeadlineBody {
-    type Data = Bytes;
-    type Error = BoxError;
-
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<rama::http::body::Frame<Self::Data>, Self::Error>>> {
-        use std::future::Future;
-        use std::task::Poll;
-
-        if self.inner.is_end_stream() {
-            return Poll::Ready(None);
-        }
-        if self.sleep.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Some(Err(Box::new(BodyTimeoutError))));
-        }
-        std::pin::Pin::new(&mut self.inner).poll_frame(cx)
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-
-    fn size_hint(&self) -> rama::http::body::SizeHint {
-        self.inner.size_hint()
-    }
 }
 
 #[cfg(test)]
