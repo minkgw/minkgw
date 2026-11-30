@@ -2,21 +2,21 @@
 
 ## Project Memory (Grimoire)
 
-Prior context lives in Grimoire under the root doc **Portus** (architecture, config pipeline, controller, dataplane, TLS/SNI mux, policies, conformance process, dev workflow, deployment, security, performance, Pingora patch, backlog, decision history). Use `mcp__grimoire__search` and `read_doc` before re-deriving anything from the repo, and update the relevant doc when a feature lands or a decision is locked.
+Prior context lives in Grimoire under the root doc **minkgw** (formerly Portus). Use `mcp__grimoire__search` and `read_doc` before re-deriving anything from the repo, and update the relevant doc when a feature lands or a decision is locked.
 
 ## What This Project Is
 
-Portus is a **Kubernetes Gateway API implementation** in Rust; the data plane serves traffic on the [Rama](https://github.com/plabayo/rama) network stack. It consists of:
+minkgw is a minimalist **Kubernetes Gateway API implementation** in Rust; the data plane serves traffic on the [Rama](https://github.com/plabayo/rama) network stack. It consists of:
 
-- **portus-controller** — Kubernetes controller that watches Gateway API CRDs (Gateways, HTTPRoutes, GRPCRoutes, TCPRoutes, TLSRoutes, etc.), reconciles them into a `ConfigStore`, and compiles that state into a `CompiledConfig` proto message.
-- **portus-dataplane-core** / **portus-dataplane** — the network-stack-independent core and the binary that serves it on Rama: receives `CompiledConfig` from the controller, builds route maps, and handles live traffic with full Gateway API routing semantics.
-- **portus-types** — Shared protobuf-generated types (`CompiledConfig`, `RouteConfig`, `Listener`, etc.) used by both controller and dataplane.
+- **minkgw-controller** — Kubernetes controller that watches Gateway API CRDs (`GatewayClass`, `Gateway`, `ListenerSet`, `HTTPRoute`, `GRPCRoute`, `TLSRoute`, `TCPRoute`, `UDPRoute`, `ReferenceGrant`, `BackendTLSPolicy`), reconciles them into a `ConfigStore`, and compiles that state into a `CompiledConfig` proto message.
+- **minkgw-dataplane-core** / **minkgw-dataplane** — the network-stack-independent core and the binary that serves it on Rama: receives `CompiledConfig` from the controller, builds route maps, and handles live traffic with full Gateway API routing semantics.
+- **minkgw-types** — Shared protobuf-generated types (`CompiledConfig`, `RouteConfig`, `Listener`, etc.) used by both controller and dataplane.
 
 The data pipeline is: **Gateway API CRDs → Reconcilers → ConfigStore → compile_config → proto → config_receiver → router → plan (Rama)**.
 
 ## Goal: Full Gateway API Conformance
 
-We are targeting **100% conformance** with the Kubernetes Gateway API specification — both Core and Extended conformance profiles (HTTP, GRPC, TLS). Every conformance test must pass. When implementing features or fixing bugs, always consider how the change affects conformance test coverage.
+We are targeting **100% conformance** with the Kubernetes Gateway API specification — both Core and Extended conformance profiles (HTTP, GRPC, TLS, TCP, UDP). Every conformance test must pass. When implementing features or fixing bugs, always consider how the change affects conformance test coverage.
 
 ## Rust Standards
 
@@ -89,7 +89,7 @@ cargo test --workspace -- --test-threads=1 -q
 
 Run a single test with output:
 ```bash
-cargo test -p portus-controller -- test_name --nocapture
+cargo test -p minkgw-controller -- test_name --nocapture
 ```
 
 ## Build & Deploy (Conformance Testing)
@@ -98,7 +98,7 @@ cargo test -p portus-controller -- test_name --nocapture
 
 **IMPORTANT: Use `.dev` Dockerfiles for fast iteration (debug profile). `helm upgrade` works (controller uses Recreate + Lease release); uninstall+install remains the clean-slate path. Delete the lease first on a fresh install.**
 
-The k3d cluster is `portus-local`. The helm release is `portus` in namespace `portus`. gRPC mTLS stays on (the chart generates the Secret; the provisioner copies it per Gateway). There is one deployment model: the controller provisions a dataplane Deployment + Service + PDB per Gateway (`make deploy` uses ClusterIP Services and one replica per Gateway).
+The k3d cluster is `minkgw-local`. The helm release is `minkgw` in namespace `minkgw`. gRPC mTLS stays on (the chart generates the Secret; the provisioner copies it per Gateway). There is one deployment model: the controller provisions a dataplane Deployment + Service + PDB per Gateway (`make deploy` uses ClusterIP Services and one replica per Gateway).
 
 ```bash
 TAG="dev-$(date +%s)"
@@ -106,27 +106,27 @@ TAG="dev-$(date +%s)"
 # Build dev images. BuildKit cache mounts keep the cargo registry and target dir
 # between builds: a code change rebuilds only the changed crates (seconds to a few
 # minutes warm; ~30 min cold). Never pass --no-cache unless the cache is suspect.
-docker build -t portus-gateway/controller:$TAG -f deploy/docker/Dockerfile.controller.dev .
-docker build -t portus-gateway/dataplane:$TAG -f deploy/docker/Dockerfile.dataplane.dev .
+docker build -t minkgw/controller:$TAG -f deploy/docker/Dockerfile.controller.dev .
+docker build -t minkgw/dataplane:$TAG -f deploy/docker/Dockerfile.dataplane.dev .
 
 # Import to k3d
-mise exec -- k3d image import portus-gateway/controller:$TAG portus-gateway/dataplane:$TAG -c portus-local
+mise exec -- k3d image import minkgw/controller:$TAG minkgw/dataplane:$TAG -c minkgw-local
 
 # CRITICAL: Delete stale lease and uninstall before installing.
 # Stale leases cause controller crash-loops. helm upgrade hits stale state.
-mise exec -- kubectl delete lease portus-gateway-controller -n portus 2>/dev/null
-mise exec -- helm uninstall portus -n portus 2>/dev/null
+mise exec -- kubectl delete lease minkgw-controller -n minkgw 2>/dev/null
+mise exec -- helm uninstall minkgw -n minkgw 2>/dev/null
 sleep 3
 
 # Fresh install (chart defaults: mTLS on, images from ghcr.io; overridden to the local build here)
-mise exec -- helm install portus deploy/helm --namespace portus --create-namespace \
-  --set controller.image.repository=portus-gateway/controller --set controller.image.tag=$TAG --set controller.image.pullPolicy=Never \
-  --set dataplane.image.repository=portus-gateway/dataplane --set dataplane.image.tag=$TAG --set dataplane.image.pullPolicy=Never \
+mise exec -- helm install minkgw deploy/helm --namespace minkgw --create-namespace \
+  --set controller.image.repository=minkgw/controller --set controller.image.tag=$TAG --set controller.image.pullPolicy=Never \
+  --set dataplane.image.repository=minkgw/dataplane --set dataplane.image.tag=$TAG --set dataplane.image.pullPolicy=Never \
   --set dataplane.service.type=ClusterIP --set dataplane.replicasPerGateway=1 \
   --wait
 
 # Verify: the controller pod 1/1 Running with ZERO restarts (dataplanes appear per Gateway)
-mise exec -- kubectl get pods -n portus
+mise exec -- kubectl get pods -n minkgw
 ```
 
 Conformance runs in-cluster (Gateway addresses are per-Gateway ClusterIPs the host cannot reach):

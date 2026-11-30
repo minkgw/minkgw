@@ -1,4 +1,4 @@
-module github.com/Portus-Gateway/Portus/tests/conformance
+module github.com/minkgw/minkgw/tests/conformance
 
 go 1.26.1
 

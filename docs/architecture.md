@@ -1,6 +1,6 @@
-# Portus Architecture
+# minkgw Architecture
 
-Portus is a Kubernetes Gateway API implementation in Rust; its data plane serves traffic on the [Rama](https://github.com/plabayo/rama) network stack. It ships as two binaries — a controller that watches Gateway API CRDs and compiles them into a protobuf config, and a dataplane that receives that config over gRPC and routes live traffic.
+minkgw is a Kubernetes Gateway API implementation in Rust; its data plane serves traffic on the [Rama](https://github.com/plabayo/rama) network stack. It ships as two binaries — a controller that watches Gateway API CRDs and compiles them into a protobuf config, and a dataplane that receives that config over gRPC and routes live traffic.
 
 ## System Overview
 
@@ -11,7 +11,7 @@ Portus is a Kubernetes Gateway API implementation in Rust; its data plane serves
                                  |
                                  v
   +----------------------------------------------------------+
-  |                     portus-controller                      |
+  |                     minkgw-controller                      |
   |                                                          |
   |  +-------------------+    +---------------------------+  |
   |  | Main Tokio Runtime|    | Compilation Thread        |  |
@@ -26,20 +26,21 @@ Portus is a Kubernetes Gateway API implementation in Rust; its data plane serves
   |  | Service       ----|    +---------------------------+  |
   |  | Secret        ----|                                   |
   |  | ReferenceGrant---|    +---------------------------+   |
-  |  | Policy CRDs  ----|    | gRPC Server Thread        |   |
-  |  +-------------------+    | (dedicated OS thread,    |   |
-  |           |               |  multi-thread(2) tokio)  |   |
-  |           v               |                          |   |
-  |    +-------------+        | WatchStream -> proto     |   |
-  |    | ConfigStore |------->| StreamConfig RPC         |   |
-  |    | (DashMap)   |        +---------------------------+   |
+  |  | BackendTLS    ---|    | gRPC Server Thread        |   |
+  |  | ListenerSet   ---|    | (dedicated OS thread,     |   |
+  |  +-------------------+   |  multi-thread(2) tokio)   |   |
+  |           |              |                           |   |
+  |           v              | WatchStream -> proto      |   |
+  |    +-------------+       | StreamConfig RPC          |   |
+  |    | ConfigStore |------>+---------------------------+   |
+  |    | (DashMap)   |                                       |
   +----------------------------------------------------------+
                                  |
                           gRPC stream (proto)
                                  |
                                  v
   +----------------------------------------------------------+
-  |        portus-dataplane (core + Rama adapter)              |
+  |        minkgw-dataplane (core + Rama adapter)            |
   |                                                          |
   |  +----------------------------+                          |
   |  | Config Receiver Thread     |                          |
@@ -47,9 +48,9 @@ Portus is a Kubernetes Gateway API implementation in Rust; its data plane serves
   |  |  single-thread tokio RT)   |                          |
   |  |                            |                          |
   |  | connect_and_stream()       |                          |
-  |  | build_route_map_from_proto |                          |
+  |  | build_listener_buckets     |                          |
   |  | build_lb_map_from_proto    |                          |
-  |  | ArcSwap::store()  ---------+---> RouteMap             |
+  |  | ArcSwap::store()  ---------+---> ProxySnapshot        |
   |  +----------------------------+     ServiceLbMap         |
   |                                     L4Config             |
   |                                     TlsCertSlot          |
@@ -75,7 +76,7 @@ Here's what happens from the moment a user `kubectl apply`s an HTTPRoute to the 
 
 The kube-rs controller framework detects the new HTTPRoute and calls `reconcile_http_route`. The reconciler validates the resource — checks that parentRefs point to an existing Gateway with an accepted GatewayClass, that backendRefs resolve to valid Services (with ReferenceGrant checks for cross-namespace refs), and so on. It then writes an `HTTPRouteState` into `store.http_routes` (a `DashMap<NamespacedName, HTTPRouteState>`); if that differs from what the store held, the compiler is woken (`notify_change`) and an `Event::Route` is published naming the route's parents and backend Services. A route none of whose parents is a Gateway or ListenerSet we manage is not stored at all: it is another implementation's (or not yet created), and the parent's own event re-runs the route when it appears.
 
-The reconciler also updates the HTTPRoute's status conditions via the Kubernetes API (Accepted, ResolvedRefs) using server-side apply with the `portus-gateway` field manager.
+The reconciler also updates the HTTPRoute's status conditions via the Kubernetes API (Accepted, ResolvedRefs) using server-side apply with the `minkgw` field manager.
 
 ### 2. Compilation loop wakes
 
@@ -87,10 +88,9 @@ The compilation loop (`compiler::compilation_loop`) runs on its own OS thread. I
 
 - Resolving effective hostnames by intersecting route hostnames with listener hostnames (the `compute_effective_hostnames` function). A route with hostnames `[foo.example.com]` bound to a listener with hostname `*.example.com` produces an effective hostname of `foo.example.com`. A route with no hostnames on a listener with no hostname produces `*`.
 - Resolving listener ports from parentRef sectionName/port fields.
-- Compiling each rule's matches (path, headers, method, query params), filters (redirect, rewrite, header modification, mirrors), and backend references into `RouteConfig` proto messages.
+- Compiling each rule's matches (path, headers, method, query params), filters (redirect, rewrite, header modification, CORS, mirrors), timeouts, retries, and backend references into `RouteConfig` proto messages.
 - Re-checking ReferenceGrants at compile time for cross-namespace backends, not just at reconcile time. This ensures that a deleted grant takes effect on the next compilation cycle.
-- Resolving backend endpoints through the service port map (service port -> target port translation populated by the Service reconciler), then looking up actual pod IPs from the EndpointSlice reconciler's data.
-- Inlining policy configurations (rate limits, circuit breakers, auth) from policy CRDs into the routes they target.
+- Resolving backend endpoints through the service port map (service port -> target port translation populated by the Service reconciler), then looking up actual pod IPs from the EndpointSlice reconciler's data, along with any matching `BackendTLSPolicy`.
 
 ### 4. Fingerprint-based change detection
 
@@ -110,38 +110,40 @@ We chose `watch` over `broadcast` for a specific reason: `watch` always delivers
 
 The gRPC server (`ConfigServer`) runs on its own dedicated OS thread. When a dataplane connects via `StreamConfig`, the server subscribes to the watch channel and wraps it in a `WatchStream`, which yields the current value immediately (so the dataplane always gets a config on connect) and then yields on each subsequent change.
 
-The dataplane's config receiver (`config_stream_loop`) runs in its own OS thread too, with a reconnecting loop. On connect, it sends a `ConfigRequest` with its node ID, bound ports, schema version, and the fingerprint of the config it is currently running. For every message it decides with `apply_decision`: a fingerprint different from what it runs is applied; the same fingerprint is a heartbeat (redundant push, or a restarted controller recompiling identical content); only a controller that predates fingerprints falls back to the old generation-order rule. After `apply_config` the dataplane calls the `ReportApplied` RPC with the fingerprint it applied. The controller records bound ports (used by the Gateway reconciler for listener programming) and per-node applied fingerprints; `ConfigStore::is_programmed_for(gateway)` is true when a dataplane serving that Gateway runs the current fingerprint of its slice, or the previous one within `PROGRAMMED_GRACE` (10 s) of it being superseded — a dataplane still picking up a new slice is not a Gateway that stopped working, so a route change does not flip `Programmed` to False and back. The store publishes `Event::Programmed(gateway)` only when that answer moves (an ack, a disconnect, a slice change with no current dataplane, or the grace window lapsing, which the compile loop schedules), so status is written only when it changes and no user object is touched to requeue.
+The dataplane's config receiver (`config_stream_loop`) runs in its own OS thread too, with a reconnecting loop. On connect, it sends a `ConfigRequest` with its node ID, schema version, Gateway identity, and the fingerprint of the config it is currently running. For every message it decides with `apply_decision`: a fingerprint different from what it runs is applied; the same fingerprint is a heartbeat (redundant push, or a restarted controller recompiling identical content); only a controller that predates fingerprints falls back to the old generation-order rule. After `apply_config` the dataplane calls the `ReportApplied` RPC with the fingerprint it applied. `ConfigStore::is_programmed_for(gateway)` is true when a dataplane serving that Gateway runs the current fingerprint of its slice, or the previous one within `PROGRAMMED_GRACE` (10 s) of it being superseded — a dataplane still picking up a new slice is not a Gateway that stopped working, so a route change does not flip `Programmed` to False and back. The store publishes `Event::Programmed(gateway)` only when that answer moves (an ack, a disconnect, a slice change with no current dataplane, or the grace window lapsing, which the compile loop schedules), so status is written only when it changes and no user object is touched to requeue.
 
 ### 7. Route map building and ArcSwap
 
 When the dataplane receives a new `CompiledConfig`, `apply_config()` builds new internal data structures from the proto:
 
-- `build_route_map_from_proto` groups routes by host (or `host:port` for port-specific routes), builds `HostRoutes` with sorted `PathRoute` vectors (exact matches first, then prefix longest-first), and preserves existing rate limiter instances when the service/path/rps matches (so token bucket state isn't reset on config reload).
-- `build_lb_map_from_proto` creates per-(service, port) `LoadBalancer<RoundRobin>` instances from backend endpoints.
+- `build_listener_buckets_from_proto` groups routes by `(listener_port, listener_hostname, route_host)` to enforce `GatewayHTTPListenerIsolation`, building `HostRoutes` with sorted `PathRoute` entries (exact matches first, then prefix longest-first).
+- `build_lb_map_from_proto` creates per-(service, port) `Pool` instances from backend endpoints, reusing existing pools whose endpoint set is unchanged so round-robin position and passive outlier state survive unrelated config updates.
 - `build_l4_config_from_proto` constructs the `L4Config` with TLS listener routing tables and TCP/UDP proxy mappings (UDPRoute datagrams are served by `udp_proxy.rs`: one socket per UDP listener port, per-client sessions to weighted backends).
 
-All of this happens in the config receiver thread. Once the new maps are built, they're swapped into the shared `ArcSwap` slots in a single batch:
+All of this happens in the config receiver thread. Once the new snapshot is built, it is swapped into the shared `ArcSwap` slots atomically:
 
 ```rust
-state.routes.store(Arc::new(new_routes));
-state.wildcard_routes.store(Arc::new(wildcard));
-state.domain_wildcards.store(Arc::new(new_domain_wildcards));
-state.lbs.store(Arc::new(new_lbs));
-state.circuit_breakers.store(Arc::new(new_cbs));
-state.connection_limiters.store(Arc::new(new_cls));
+state.lbs.store(Arc::new(new_lbs.clone()));
+state.snapshot.store(Arc::new(ProxySnapshot {
+    listeners_by_port: new_listeners_by_port,
+    any_port_listeners: new_any_port_listeners,
+    lbs: new_lbs,
+    backend_tls: new_backend_tls,
+    backend_client_cert: new_backend_client_cert,
+    lb_signatures: new_lb_signatures,
+}));
 state.l4_config.store(Arc::new(new_l4));
 ```
 
-Worker threads calling `routes.load()` get a snapshot — either entirely the old config or entirely the new one. There's no lock, no mutex, no blocking. Readers on the old config drain naturally as the `Arc` refcount drops to zero.
+Worker threads calling `snapshot.load()` get a single consistent snapshot — either entirely the old config or entirely the new one. There's no lock, no mutex, no blocking. Readers on the old config drain naturally as the `Arc` refcount drops to zero.
 
 ### 8. Request routing
 
-A request arrives at the Rama HTTP service on the original client socket (the listener manager hands it over in-process, so the local port is the real listener port). `plan::plan_request` in the core takes the Host header and the socket's local port, and looks up the route:
+A request arrives at the Rama HTTP service on the original client socket (the listener manager hands it over in-process, so the local port is the real listener port). `plan::plan_request` in the core selects the single most-specific `ListenerBucket` claiming the request host on that port, then looks up the route within that listener:
 
-1. Try `host:port` key in the route map (for port-specific listeners)
-2. Fall back to plain `host`
-3. Try domain wildcard map (e.g., `foo.example.com` -> `*.example.com`)
-4. Fall back to global wildcard `*`
+1. Exact route host match
+2. Domain wildcard match (e.g., `foo.example.com` -> `*.example.com`)
+3. Catch-all `*` route host
 
 Once a `HostRoutes` is found, `match_request` does multi-dimensional matching: path (exact > prefix longest-first > regex), then method, headers, and query parameters — all with AND logic per the Gateway API spec. The first matching `PathRoute` wins.
 
@@ -149,9 +151,9 @@ Once a `HostRoutes` is found, `match_request` does multi-dimensional matching: p
 
 ### Three Isolated Runtimes
 
-The controller runs three OS threads, each with its own single-threaded tokio runtime:
+The controller runs three OS threads, each with its own tokio runtime:
 
-**Main runtime** (`#[tokio::main]`): Runs all kube-rs controllers (one per CRD type) as spawned tasks. Each controller watches its CRD via the Kubernetes API and runs a reconcile function that validates the resource and writes state to the ConfigStore. The controllers also set up cross-resource watches — for example, the HTTPRoute controller watches Gateway and ReferenceGrant resources so that routes are re-reconciled when their parent Gateway is created or a grant is revoked.
+**Main runtime** (`#[tokio::main]`): Runs all kube-rs controllers (one per CRD type) as spawned tasks. Each controller watches its CRD via the Kubernetes API and runs a reconcile function that validates the resource and writes state to the ConfigStore.
 
 **Compilation thread** (`std::thread::spawn` with `tokio::runtime::Builder::new_current_thread`): Runs the compilation loop exclusively. The isolation guarantees that even if the main runtime is saturated with reconciler tasks (common during initial cluster sync or mass resource updates), compilation still runs promptly. The debounce is trailing-edge only: an idle loop compiles immediately, and 100 ms is deliberately short — we'd rather compile a few extra times than delay config propagation.
 
@@ -159,11 +161,11 @@ The controller runs three OS threads, each with its own single-threaded tokio ru
 
 ### ConfigStore and DashMap
 
-The `ConfigStore` (`crates/portus-controller/src/store.rs`) is the central shared state between reconcilers and the compiler. Every resource type gets its own `DashMap` — `gateway_classes`, `gateways`, `http_routes`, `grpc_routes`, `tls_routes`, `tcp_routes`, `reference_grants`, `endpoints`, `secrets`, and several policy types.
+The `ConfigStore` (`crates/minkgw-controller/src/store.rs`) is the central shared state between reconcilers and the compiler. Every resource type gets its own `DashMap` — `gateway_classes`, `gateways`, `listener_sets`, `http_routes`, `grpc_routes`, `tls_routes`, `tcp_routes`, `udp_routes`, `reference_grants`, `backend_tls_policies`, `endpoints`, and `secrets`.
 
 DashMap was chosen over `RwLock<HashMap>` because reconcilers run concurrently (they're independent tokio tasks on the main runtime) and frequently write to different maps simultaneously. DashMap uses sharded internal locks, so a write to `http_routes` doesn't block a write to `endpoints`. The compiler reads all maps during `compile_config()` — it iterates each DashMap, which acquires per-shard read locks that are released immediately per iteration step.
 
-There's also auxiliary state: `service_port_map` (maps service ports to target ports, populated by the Service reconciler), `service_app_protocols` (appProtocol annotations for H2C/WebSocket detection), `bound_ports` (ports the dataplane has pre-bound, reported over gRPC), and `compiled_version` / `data_plane_versions` (for the Programmed status condition flow).
+There's also auxiliary state: `service_port_map` (maps service ports to target ports, populated by the Service reconciler), `service_app_protocols` (appProtocol annotations for H2C/WebSocket/HTTPS detection), and `compiled_version` / `data_plane_versions` (for the Programmed status condition flow).
 
 ### Change Signaling
 
@@ -208,22 +210,19 @@ The Rama stack runs on one multi-thread tokio runtime with `runtime::worker_thre
 
 The network stack is a thin adapter; every decision is the core's.
 
-**Plan** — `ProxyService` extracts the request's facts (host, path, method, headers, listener port, TLS, peer) and calls `plan::plan_request`, which answers one of three ways. `Respond` is a reply the gateway sends itself: redirects, CORS preflights, IP filter and body-limit refusals, authentication challenges (Basic, API key, JWT, the ExtAuth service's denial), rate limits, open circuits. `NeedsBody` asks the stack to scan the body for the JSON fields an AI or MCP route matches on, then plan again. `Forward` carries everything needed to proxy: the chosen backend and its endpoint pool (weighted backends chosen by `select_weighted_backend`), upstream TLS and BackendTLSPolicy, timeouts, retries, header mutations, auth headers, URL rewrites, CORS response headers, the circuit breaker and connection-limit slot, the route's metrics and the request's trace span.
+**Plan** — `ProxyService` extracts the request's facts (host, path, method, headers, listener port, TLS, peer) and calls `plan::plan_request`, which answers one of two ways. `Respond` is a reply the gateway sends itself: 404 no route, 421 misdirected request, redirects, CORS preflights, and 413 body-limit refusals. `Forward` carries everything needed to proxy: the chosen backend and its endpoint pool (weighted backends chosen by `select_weighted_backend`), upstream TLS and `BackendTLSPolicy`, timeouts, retries, header mutations, URL rewrites, CORS response headers, the route's metrics, and the request's OpenTelemetry trace span.
 
-**Forward** — `proxy.rs` applies the request header mutations, auth headers and `traceparent`, rewrites path and host, and sends through `client::Upstream`: Portus's own connector over Rama's TCP and TLS connectors, with idle connections sharded per target (address, HTTP version and TLS fingerprint, so a connection verified under one BackendTLSPolicy never serves another). Retries replay buffered bodies on the configured codes and connection errors. Upstream errors map to Gateway API statuses: 502 for a refused or reset backend, 504 for a configured timeout, 503 for no endpoints.
+**Forward** — `proxy.rs` applies the request header mutations and `traceparent`, rewrites path and host, and sends through `client::Upstream`: minkgw's own connector over Rama's TCP and TLS connectors, with idle connections sharded per target (address, HTTP version, and TLS fingerprint, so a connection verified under one `BackendTLSPolicy` never serves another). Retries replay buffered bodies on the configured status codes and connection errors. Upstream errors map to Gateway API statuses: 502 for a refused or reset backend, 504 for a configured timeout, 500 for no valid endpoints.
 
-**Finish** — Response header mutations and CORS headers are applied, the request is counted (`Forward::finish`, which also ends the span), the circuit breaker records the outcome and the connection-limit slot is released.
+**Finish** — Response header mutations and CORS headers are applied, and the request is counted (`Forward::finish`, which also ends the span).
 
 ### ArcSwap for Zero-Lock Config Reads
 
 Every shared config structure in the dataplane is wrapped in `Arc<ArcSwap<T>>`:
 
 ```rust
-type RouteMap = Arc<ArcSwap<HashMap<String, HostRoutes>>>;
-type ServiceLbMap = Arc<ArcSwap<HashMap<(Arc<str>, u16), Arc<LoadBalancer<RoundRobin>>>>>;
-type DomainWildcardMap = Arc<ArcSwap<HashMap<String, HostRoutes>>>;
-type WildcardRouteSlot = Arc<ArcSwap<Option<HostRoutes>>>;
-type CircuitBreakerMap = Arc<ArcSwap<HashMap<(Arc<str>, u16), Arc<CircuitBreaker>>>>;
+type SnapshotSlot = Arc<ArcSwap<ProxySnapshot>>;
+type ServiceLbMap = Arc<ArcSwap<HashMap<(Arc<str>, u16), Arc<Pool>>>>;
 type L4ConfigSlot = Arc<ArcSwap<L4Config>>;
 type TlsCertSlot = Arc<ArcSwap<Option<TlsCertData>>>;
 ```
@@ -285,15 +284,15 @@ The decision logic in `sni_mux_decision()`:
 
 ### HTTPS hand-off (no loopback hop)
 
-The SNI mux owns the `:443` socket. When a connection is to be terminated as HTTPS, the mux converts the accepted `tokio::net::TcpStream` to a `std::net::TcpStream` and sends it over an in-process channel; the Rama HTTPS service (`PortTlsAcceptor`, which picks the per-port rustls config for client-certificate validation) accepts from that channel. The peeked ClientHello is still in the kernel buffer, so the TLS handshake proceeds normally, and the socket digest carries the real client address and the real local port (443). Consequences: no second TCP connection or extra copy per HTTPS byte, per-IP rate limiting / IP allowlists / `X-Forwarded-For` see the client rather than `127.0.0.1`, and the router needs no internal-port remapping (`listener_scheme_and_port()` only picks the scheme). Before 2026-09-05 the mux proxied to `127.0.0.1:18443`, which made every HTTPS client look like loopback.
+The SNI mux owns the `:443` socket. When a connection is to be terminated as HTTPS, the mux converts the accepted `tokio::net::TcpStream` to a `std::net::TcpStream` and sends it over an in-process channel; the Rama HTTPS service (`PortTlsAcceptor`, which picks the per-port rustls config for client-certificate validation) accepts from that channel. The peeked ClientHello is still in the kernel buffer, so the TLS handshake proceeds normally, and the socket carries the real client address and the real local port (443). Consequences: no second TCP connection or extra copy per HTTPS byte, `X-Forwarded-For` sees the real client address rather than `127.0.0.1`, and the router needs no internal-port remapping (`listener_scheme_and_port()` only picks the scheme).
 
 ### TLS Certificate Hot-Reload
 
 HTTPS certificates come from Kubernetes Secrets referenced by Gateway listeners. The controller resolves Secret data at compile time and inlines the PEM-encoded cert/key into the `CompiledConfig` proto. On the dataplane side:
 
-1. At startup, the dataplane waits up to 5 seconds for a cert from the controller. If none arrives, it generates a self-signed bootstrap cert.
+1. At startup, if no HTTPS certificate is in the first config, the dataplane generates a self-signed bootstrap cert.
 2. A `ReloadableCertResolver` backed by ArcSwap serves as the rustls `ResolvesServerCert` implementation. Every TLS handshake calls `resolve()`, which loads the current cert atomically.
-3. A background thread polls the `TlsCertSlot` and calls `resolver.swap()` when new certs arrive from the controller.
+3. A background thread wakes on `tls_cert_notify` and calls `resolver.swap_map()` when new certs arrive from the controller.
 
 The result is zero-downtime certificate rotation with no restarts and no disk I/O on the hot path.
 
@@ -301,7 +300,7 @@ The result is zero-downtime certificate rotation with no restarts and no disk I/
 
 **Frontend (client certificates).** `Gateway.spec.tls.frontend` gives every HTTPS listener a client-validation policy: `default.validation` unless a `perPort[]` entry matches the listener port. The Gateway reconciler resolves each `caCertificateRefs` entry (core ConfigMap, key `ca.crt`, same namespace or granted by a ReferenceGrant) into `store.gateway_tls`; the compiler inlines the PEM bundles as `Listener.client_validation` (`ca_cert_pems`, `mode`). On the dataplane `client_validation_from_listeners` collapses that to one policy per port and the cert hot-reload thread builds one rustls `ServerConfig` per port (`tls::build_port_configs`: shared `ReloadableCertResolver`, plus a `WebPkiClientVerifier`, wrapped in `InsecureFallbackVerifier` for `AllowInsecureFallback`, or a fail-closed verifier when the bundle is unusable). Every HTTPS port shares one hand-off channel, so the choice is made per connection: `PortTlsAcceptor` asks `PortServerConfigs` for the config matching the socket's local port, falling back to the default (no client auth) config, and Rama resolves it after reading the ClientHello. Status: unresolvable CA → listener `ResolvedRefs=False` (`InvalidCACertificateRef`, `InvalidCACertificateKind`, `RefNotPermitted`); no usable CA at all → `Accepted=False/NoValidCACertificate`, and the listener is not compiled (its port is not bound). Any insecure-fallback block → Gateway `InsecureFrontendValidationMode=True`.
 
-**Backend (client certificate).** `spec.tls.backend.clientCertificateRef` names a TLS Secret; the compiler emits one `CompiledConfig.gateway_backend_tls` entry per Gateway (scoped per Gateway by `scope_config`, part of the fingerprint). The dataplane parses it once into a `ClientIdentity` and indexes it by the `(service, port)` backends of that Gateway's routes; the plan carries it in `Forward.client_identity`, and the upstream client presents it on TLS connections (`rama::tls::client_auth_for`, built once per identity). The Gateway reports `ResolvedRefs` for the reference (`InvalidClientCertificateRef` / `RefNotPermitted`).
+**Backend (client certificate).** `spec.tls.backend.clientCertificateRef` names a TLS Secret; the compiler emits one `CompiledConfig.gateway_backend_tls` entry per Gateway (scoped per Gateway by `scope_config`, part of the fingerprint). The dataplane parses it once into a `ClientIdentity` and caches it on the snapshot; the plan carries it in `Forward.client_identity`, and the upstream client presents it on TLS connections (`rama::tls::client_auth_for`, built once per identity). The Gateway reports `ResolvedRefs` for the reference (`InvalidClientCertificateRef` / `RefNotPermitted`).
 
 ## Config Change Detection
 
@@ -325,16 +324,6 @@ fn config_fingerprint(config: &CompiledConfig) -> u64 {
 Each element is proto-encoded to bytes and hashed with `DefaultHasher`. The per-element hashes are combined with `wrapping_add`, which is commutative — `a + b + c == c + a + b` regardless of iteration order. Zero allocations beyond the per-element encode buffer (which is stack-allocated for small messages).
 
 The tradeoff is that wrapping-add has a theoretical collision risk: two different configs could produce the same fingerprint. In practice, with 64-bit hashes and proto-encoded messages, the probability is negligible; the next real change produces a new fingerprint and is pushed.
-
-## Performance Characteristics
-
-Measured with the howardjohn/gateway-api-bench method on one 10-CPU k3d node, back to back with agentgateway
-v1.5.0 (see `benchmarks/`): peak 119k QPS at 256 connections (agentgateway 76k), p99 0.62 ms at a fixed
-30k QPS (1.90 ms), 3.2 cores for the three dataplane pods at 30k QPS (3.8). Control plane: 200 routes
-propagate at ~0.4 ms each with the controller at 64 m CPU; 500 pods and routes churning for ten minutes
-hold it at 50 m mean. A single blackholed endpoint out of four costs 0.03 % of requests with no policy
-(passive outlier ejection) and none with a Gateway `RetryPolicy`. Absolute numbers depend on the machine;
-the method reproduces with `make bench-*`.
 
 ## Key Design Decisions
 

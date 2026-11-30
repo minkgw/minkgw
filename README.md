@@ -1,32 +1,24 @@
-# Portus
+# minkgw
 
-A Kubernetes gateway in Rust: the Gateway API, an AI gateway for LLM providers and an MCP gateway
-for tool servers, on one data plane.
+A minimalist Kubernetes Gateway API implementation in Rust, serving traffic on [Rama](https://github.com/plabayo/rama).
 
 <!-- badges -->
 [![Gateway API Conformance](https://img.shields.io/badge/Gateway%20API-v1.6.2%20%C2%B7%20130%2F130-blue)](https://gateway-api.sigs.k8s.io/)
 [![Rust](https://img.shields.io/badge/rust-1.98%2B-orange)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](#license)
 
-## What Portus is
+## What minkgw is
 
-- **A Gateway API implementation.** Gateway API v1.6.2, experimental channel: HTTPRoute, GRPCRoute,
-  TLSRoute, TCPRoute, UDPRoute, ListenerSet, BackendTLSPolicy. 130 of 130 conformance tests across
-  all five profiles, no skips. The controller compiles the CRDs straight into a protobuf config and
-  streams it to the data planes over mTLS gRPC; there is no intermediate proxy config language.
-- **An AI gateway.** Point clients that speak the Anthropic Messages or OpenAI chat API at Portus.
-  It routes on the request body (`model`, `stream`), swaps the client's key for the provider's,
-  meters tokens from JSON and streamed responses, enforces token budgets and issues its own API keys.
-- **An MCP gateway.** Model Context Protocol servers over Streamable HTTP sit behind the same
-  gateway: routing on the JSON-RPC method and tool, sessions pinned to the server pod that created
-  them, per-key tool allow lists, call budgets, and OAuth bearer tokens verified against an issuer
-  such as dex.
-
-Three rules shape the design. The data plane never calls anything on the request path: keys,
-budgets and token verification are local lookups against state the ledger pushes in. Config
-changes swap atomically (`ArcSwap`), so a reload never drops a connection. And the network stack
-is an adapter: everything Portus decides lives in a stack-independent core, served on
-[Rama](https://github.com/plabayo/rama).
+- **Standard Gateway API, nothing extra.** Gateway API v1.6.2 (`experimental` channel): `GatewayClass`,
+  `Gateway`, `ListenerSet`, `HTTPRoute`, `GRPCRoute`, `TLSRoute`, `TCPRoute`, `UDPRoute`,
+  `ReferenceGrant`, and `BackendTLSPolicy`. No custom CRDs.
+- **Direct compilation over mTLS gRPC.** The controller watches Gateway API resources, compiles them
+  straight into a protobuf `CompiledConfig`, and streams each Gateway's slice to its dedicated
+  dataplane pods over mTLS gRPC.
+- **Lock-free reloads on a stack-independent core.** Everything minkgw decides lives in
+  `minkgw-dataplane-core`; config updates swap atomically via `ArcSwap` so reloads never drop
+  connections. `minkgw-dataplane` serves that core on [Rama](https://github.com/plabayo/rama) with
+  OpenTelemetry tracing (OTLP/gRPC) and Prometheus metrics.
 
 ## Quick Start
 
@@ -37,14 +29,13 @@ Prerequisites: a Kubernetes 1.32+ cluster, `kubectl`, Helm 3.8+.
 kubectl apply --server-side --force-conflicts \
   -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.2/experimental-install.yaml
 
-# Portus: controller, GatewayClass `portus-gateway`, policy CRDs, mTLS material for the config stream
-helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.4.0 \
-  --namespace portus --create-namespace
+# minkgw: controller, GatewayClass `minkgw`, mTLS material for the config stream
+helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.4.0 \
+  --namespace minkgw --create-namespace
 ```
 
-Images are published to `ghcr.io/portus-gateway/controller`, `ghcr.io/portus-gateway/dataplane` and
-`ghcr.io/portus-gateway/ledger` for `linux/amd64` and `linux/arm64`; the chart pins the tag matching
-its version.
+Images are published to `ghcr.io/minkgw/controller` and `ghcr.io/minkgw/dataplane` for
+`linux/amd64` and `linux/arm64`; the chart pins the tag matching its version.
 
 A Gateway and an HTTPRoute:
 
@@ -53,9 +44,9 @@ apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
   name: my-gateway
-  namespace: portus
+  namespace: minkgw
 spec:
-  gatewayClassName: portus-gateway
+  gatewayClassName: minkgw
   listeners:
   - name: http
     protocol: HTTP
@@ -65,7 +56,7 @@ apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: my-route
-  namespace: portus
+  namespace: minkgw
 spec:
   parentRefs:
   - name: my-gateway
@@ -85,14 +76,13 @@ Each Gateway gets its own dataplane Deployment and Service; the Service's addres
 `status.addresses`:
 
 ```bash
-ADDR=$(kubectl get gateway my-gateway -n portus -o jsonpath='{.status.addresses[0].value}')
+ADDR=$(kubectl get gateway my-gateway -n minkgw -o jsonpath='{.status.addresses[0].value}')
 curl -H "Host: app.example.com" http://$ADDR/
 ```
 
-## Gateway API
+## Gateway API Conformance
 
-Gateway API **v1.6.2** (`experimental` channel): **130 of 130 conformance tests pass, 0 failures,
-0 skips**, run in-cluster against the per-Gateway deployment.
+Gateway API **v1.6.2** (`experimental` channel) across all five conformance profiles:
 
 | Profile | Core | Extended |
 |---------|------|----------|
@@ -102,211 +92,15 @@ Gateway API **v1.6.2** (`experimental` channel): **130 of 130 conformance tests 
 | TCP     | 19/19 | 9/9 |
 | UDP     | 20/20 | 9/9 |
 
-
 Extended features covered: HTTPRoute method and query matching, request mirroring (multiple and
 percentage-based), path and host rewrite, request and response header modification, H2C and
 WebSocket backends, destination port matching, request and backend timeouts, redirect status codes,
 CORS, ListenerSet, HTTP listener isolation, misdirected-request detection, BackendTLSPolicy with SAN
-validation, TLS terminate, passthrough and mixed mode, HTTPRoute retry, TCPRoute and UDPRoute. Full
-[conformance report](tests/conformance/conformance-report.yaml).
+validation, frontend and backend mTLS, TLS terminate/passthrough/mixed mode, HTTPRoute retry,
+TCPRoute, and UDPRoute.
 
-### Policies
-
-Portus policies are CRDs that attach to a Gateway, route or Service with a `targetRef`; the
-controller compiles them into the route config and the data plane enforces them locally.
-
-| Policy | What it does |
-|---|---|
-| `TimeoutPolicy` | Request, backend-request and connect deadlines |
-| `RetryPolicy` | Replay to another endpoint when the connection fails |
-| `RateLimitPolicy` | Token bucket per route or per client IP |
-| `CircuitBreakerPolicy` | Stop sending to a backend after consecutive 5xx |
-| `ConnectionPolicy` | Cap in-flight requests to a backend |
-| `HealthCheckPolicy` | Active HTTP health checks on the endpoints |
-| `CORSPolicy` | Preflight answers and CORS response headers |
-| `IPAllowlistPolicy` | Allow and deny CIDRs, with trusted proxies for `X-Forwarded-For` |
-| `RequestBodySizeLimitPolicy` | 413 above `maxBytes`, streamed bodies included |
-| `BasicAuthPolicy`, `ApiKeyAuthPolicy` | HTTP Basic against bcrypt hashes; a header against keys in a Secret |
-| `JWTAuthPolicy` | Bearer JWTs verified against an issuer's keys (fetched by the controller); claims to request headers |
-| `ExtAuthPolicy` | Ask an authorization service first (forward-auth: oauth2-proxy, Authelia, Authentik) |
-| `AIUsagePolicy` | Token or call budgets on an AIRoute |
-
-Fields, examples and semantics: [`docs/policies.md`](docs/policies.md).
-
-## AI gateway
-
-Three CRDs turn a Gateway into a front for LLM providers. Clients keep speaking the provider's
-native API; the gateway routes on the body, swaps credentials, meters and enforces. Opt in with
-`aiGateway.enabled: true`, which also deploys the **ledger**, the companion service that holds
-keys, budgets and usage so the data plane never calls out on the request path.
-
-```yaml
-apiVersion: portus-gateway.dev/v1beta1
-kind: AIProvider
-metadata: {name: anthropic, namespace: llm}
-spec:
-  kind: anthropic
-  url: https://api.anthropic.com
-  credential: {secretRef: {name: anthropic-key}}
----
-apiVersion: portus-gateway.dev/v1beta1
-kind: AIRoute
-metadata: {name: claude, namespace: llm}
-spec:
-  parentRefs: [{name: gateway}]
-  hostnames: [llm.example.com]
-  requireApiKey: true
-  rules:
-  - matches:
-    - model: {type: Prefix, value: claude-}
-    providerRefs: [{name: anthropic}]
----
-apiVersion: portus-gateway.dev/v1beta1
-kind: AIUsagePolicy
-metadata: {name: daily-cap, namespace: llm}
-spec:
-  targetRef: {group: portus-gateway.dev, kind: AIRoute, name: claude}
-  budget: {tokens: 1000000, window: Daily, per: Key}
-```
-
-- **Routing on the body.** A streaming JSON scanner reads `model`, `stream` and `max_tokens` as
-  the request arrives and replays the bytes to the provider unchanged; Anthropic and OpenAI SDKs
-  put `model` after the prompt, so this matters.
-- **Keys.** The ledger issues `portus_sk_…` keys or imports external ones and stores only hashes;
-  the data plane checks a key with one hash and one lookup against a pushed snapshot. Keys carry
-  `allowed_models` and `allowed_tools`, can expire, and are edited in place (`PATCH`) without a
-  new key or a restart.
-- **Who is behind a call.** A hub holding one key for many users names the user in
-  `x-portus-on-behalf-of` (`auth.onBehalfOf`, believed from listed keys only); the ledger records
-  the user, budgets can be per subject, and the header never reaches the provider.
-- **Metering and budgets.** Input, output and cache tokens are read from JSON and SSE responses of
-  both dialects. Budgets are local counters per key, subject, tenant or route, reserved before the
-  request and settled after, synced with the ledger once a second; every response carries
-  `x-portus-tokens-remaining` and `x-portus-request-id`.
-- **Usage data.** `/v1/summary` groups by key, subject, model, tool, tenant or route with refusal
-  reasons and latency; `/v1/series` gives the same per time bucket; `/export.jsonl` is every row;
-  `/v1/limits` is every budget with what is left.
-- **MCP federation.** Several MCP servers behind one endpoint as `<server>.<tool>`: the gateway
-  merges `tools/list`, routes `tools/call` by prefix and keeps every member session inside the
-  client's session id, so no gateway pod holds state.
-- **Refusals in the provider's shape**: 401 `authentication_error`, 403 `permission_error`, 429
-  with `Retry-After`. Every refusal is recorded with its reason and the rule behind it.
-- **Ordinary policies apply**: `TimeoutPolicy`, `RateLimitPolicy`, `RetryPolicy` and the rest
-  target an AIRoute like an HTTPRoute.
-- **Claude Code** works unchanged: `ANTHROPIC_BASE_URL=https://llm.example.com ANTHROPIC_API_KEY=portus_sk_… claude`.
-
-## MCP gateway
-
-An MCP server is a provider of `kind: mcp`; the transport is Streamable HTTP.
-
-```yaml
-apiVersion: portus-gateway.dev/v1beta1
-kind: AIProvider
-metadata: {name: github-mcp, namespace: tools}
-spec:
-  kind: mcp
-  url: http://github-mcp.tools.svc.cluster.local:3001
----
-apiVersion: portus-gateway.dev/v1beta1
-kind: AIRoute
-metadata: {name: mcp, namespace: tools}
-spec:
-  parentRefs: [{name: gateway}]
-  hostnames: [mcp.example.com]
-  requireApiKey: true
-  auth:
-    jwt: {issuer: https://dex.example.com, audience: portus}
-  rules:
-  - matches:
-    - method: {type: Exact, value: tools/call}
-      tool: {type: Prefix, value: github.}
-    providerRefs: [{name: github-mcp}]
-  - matches:
-    - path: {type: PathPrefix, value: /mcp}
-    providerRefs: [{name: github-mcp}]
-```
-
-- **Routing** on the JSON-RPC `method` and on the tool a `tools/call` names, so one namespace of
-  tools can live on one server and the rest elsewhere.
-- **Sessions stay on the server pod that created them.** The `Mcp-Session-Id` a client receives
-  carries the gateway's tag for that endpoint in front of the server's id; nothing is shared between
-  gateway pods and the server never sees the tag. A provider that names a cluster Service follows
-  its pod endpoints, not the ClusterIP.
-- **Per-key tool allow lists** (`allowed_tools`, exact or `prefix.*`) and **call budgets**
-  (`budget.calls`), with refusals as JSON-RPC errors on 200 so clients keep their session.
-- **OAuth.** With `auth.jwt`, bearer tokens from an issuer such as dex are accepted in place of a
-  Portus key: the ledger fetches the issuer's JWKS, the data plane verifies tokens locally and caches
-  them by hash, the subject's groups become the tenant and a scope claim can gate tools. The host
-  publishes `/.well-known/oauth-protected-resource`, which is how MCP clients find the login.
-- **Claude Code**: `claude mcp add --transport http github https://mcp.example.com/mcp --header "Authorization: Bearer …"`.
-
-Field reference for the three CRDs, the key API and the refusal shapes:
-[`docs/ai-gateway.md`](docs/ai-gateway.md). Examples: [`deploy/examples/ai-gateway/`](deploy/examples/ai-gateway/).
-
-## Performance
-
-Measured with the [howardjohn/gateway-api-bench](https://github.com/howardjohn/gateway-api-bench) method on an
-AWS `c7a.8xlarge` (32 vCPUs, AMD EPYC 9R14, one thread per core; single-node k3s, pods at MTU 65000): **Portus 0.2.12**
-and agentgateway v1.5.0, the fastest gateway in that benchmark's own ranking, three interleaved rounds each against the
-same backend pods, fortio in-cluster with one pod per rung, `kubectl top` sampled every 5 s. Medians of the three
-rounds; per-round values, spread and method are in [`benchmarks/`](benchmarks/head-to-head-aws-2026-10-06.md). Numbers
-from one machine are only comparable with each other.
-
-**Traffic** (bare `GET /`; 3 proxy pods each, Portus 2-CPU request, agentgateway unlimited):
-
-| Connections | Portus QPS | agentgateway QPS | | p99, Portus / agentgateway |
-|---|---|---|---|---|
-| 1 | **14,218** | 9,103 | +56 % | 0.99 / 0.75 ms |
-| 64 | **169,317** | 127,988 | +32 % | 1.00 / 1.76 ms |
-| 128 | **196,390** | 150,218 | +31 % | 1.96 / 2.54 ms |
-| 256 | **224,173** | 168,099 | +33 % | 2.98 / 3.94 ms |
-
-At a fixed 30,000 QPS both p99s sit inside fortio's 1 ms histogram bucket (0.99 ms each).
-
-**Payloads** (fortio echo backend, 64 connections, 10 s per rung, all requests `200`; QPS, Portus / agentgateway):
-
-| Response size | Download | Upload (POST, echoed) | HTTPS download | HTTP/2 download |
-|---|---|---|---|---|
-| 1 KB | **133,077** / 105,345 | **123,596** / 98,902 | **127,918** / 101,157 | **90,857** / 75,676 |
-| 16 KB | **107,546** / 87,697 | **67,989** / 57,557 | **101,416** / 82,979 | **74,824** / 64,439 |
-| 128 KiB | **59,288** / 55,645 | **25,830** / 24,791 | **50,882** / 45,646 | **32,095** / 30,949 |
-| 1 MiB | 12,874 / **13,937** | 16,228 / 15,999 | 11,221 / 11,110 | 6,842 / 6,598 |
-
-Portus leads on 15 of 16 payload rungs, by 16–26 % at 1 KB and 16 KB; at 1 MiB the two are level over upload, TLS and
-HTTP/2, and agentgateway is 8 % ahead on plain-HTTP downloads. Proxy CPU (3 pods, mean per suite): Portus 3.2–7.7 cores,
-agentgateway 4.1–8.3, lower for Portus on every suite while it serves more requests. Peak memory per proxy pod: Portus
-155–181 Mi, agentgateway 51–145 Mi. The previous run, 0.2.3 on a 10-vCPU VM on an Apple M4, is in
-[`benchmarks/head-to-head-machine-2026-09-11.md`](benchmarks/head-to-head-machine-2026-09-11.md).
-
-**Control plane and availability** (gateway-api-bench suite, Portus 0.2.2 vs agentgateway on Docker Desktop, 2026-09-10;
-the bench catch-all route removed before the attached-routes and propagation tests):
-
-| Test | Portus | agentgateway |
-|---|---|---|
-| Route propagation, 200 routes | 23 ms per route, controller 107 m CPU / 12 Mi | **14 ms per route**, controller 34 m / 136 Mi |
-| Route changes, 60 flips under load | 0 errors in 85,218 requests | 0 errors in 78,562 requests |
-| Route scale, 500 pods + routes over 10 min | controller 44 m mean, **21 Mi** | controller **16 m** mean, 172 Mi |
-| Backend failover, 1 of 4 endpoints blackholed, no policy | **0.025 % errors** (passive outlier ejection) | 2.0 % errors |
-| Backend failover with a Gateway `RetryPolicy` | **0 errors** | not applicable |
-
-Details: [`benchmarks/head-to-head-aws-2026-10-06.md`](benchmarks/head-to-head-aws-2026-10-06.md) and
-[`benchmarks/head-to-head-0.2.2-2026-09-10-k3d.md`](benchmarks/head-to-head-0.2.2-2026-09-10-k3d.md). Reproduce with
-`make bench-backend bench-portus bench-traffic-fortio bench-latency-fortio bench-download bench-upload bench-https bench-h2`
-and the `bench-*` control-plane targets.
-
-
-### Network stack
-
-Everything the data plane decides (routing, policies, TLS material, endpoint pools, the SNI mux, the
-L4 and UDP proxies, the AI and MCP logic) lives in `portus-dataplane-core` and knows nothing about
-the proxy framework underneath. The framework is an adapter that extracts a request's facts, asks
-the core for a plan and carries it out. That adapter is [Rama](https://github.com/plabayo/rama) 0.4,
-used unpatched with Portus's own upstream connection pool.
-
-Releases up to 0.2.3 ran on Pingora, and up to 0.3.0 the image carried both. On the same machine
-Rama measured 3–31 % more throughput on every payload rung and used 2–2.6× less memory
-([`benchmarks/rama-vs-pingora-2026-09-15.md`](benchmarks/rama-vs-pingora-2026-09-15.md)), so 0.4.0
-dropped Pingora.
+Conformance runs in-cluster via `.github/workflows/conformance.yml` (manual `workflow_dispatch` and
+nightly when `main` advances) or locally via `make conformance-run`.
 
 ## Architecture
 
@@ -314,115 +108,103 @@ dropped Pingora.
                     ┌──────────────────────────────────┐
                     │         Kubernetes API            │
                     │  Gateway  HTTPRoute  GRPCRoute    │
-                    │  TLSRoute TCPRoute UDPRoute       │
-                    │  AIProvider AIRoute AIUsagePolicy │
+                    │  TLSRoute TCPRoute   UDPRoute     │
+                    │  ListenerSet  BackendTLSPolicy    │
                     └──────────┬───────────────────────┘
                                │ watch
-                    ┌──────────▼───────────────────────┐        ┌──────────────────┐
-                    │       portus-controller           │        │  portus-ledger   │
-                    │  Reconcilers → ConfigStore        │        │  keys · budgets  │
-                    │       → compile_config()          │        │  usage · JWKS    │
-                    │       → CompiledConfig (proto)    │        └───────┬──────────┘
-                    └──────────┬───────────────────────┘                │ snapshots, syncs,
-                               │ gRPC stream (mTLS)                     │ usage batches (mTLS)
-              ┌────────────────┼────────────────┐                       │
-              ▼                ▼                 ▼                       │
-     ┌────────────┐   ┌────────────┐   ┌────────────┐                    │
-     │  dataplane  │   │  dataplane  │   │  dataplane  │ ◀─────────────────┘
-     │   (rama)    │   │   (rama)    │   │   (rama)    │
+                    ┌──────────▼───────────────────────┐
+                    │        minkgw-controller          │
+                    │  Reconcilers → ConfigStore        │
+                    │       → compile_config()          │
+                    │       → CompiledConfig (proto)    │
+                    └──────────┬───────────────────────┘
+                               │ gRPC stream (mTLS)
+              ┌────────────────┼────────────────┐
+              ▼                ▼                ▼
+     ┌────────────┐   ┌────────────┐   ┌────────────┐
+     │  dataplane │   │  dataplane │   │  dataplane │
+     │   (rama)   │   │   (rama)   │   │   (rama)   │
      └────────────┘   └────────────┘   └────────────┘
 ```
 
-The **controller** watches Gateway API and Portus CRDs via the kube-rs runtime and provisions a
-dataplane Deployment, Service and PodDisruptionBudget per Gateway. Each resource type has a
-dedicated reconciler that updates a shared `ConfigStore`; reconcilers publish store events to each
-other instead of polling. On any change the store is compiled into a `CompiledConfig` protobuf
-message; each dataplane receives only its own Gateway's slice over gRPC and acknowledges the
-content fingerprint it applied, which drives the Gateway's `Programmed` condition.
+The **controller** watches Gateway API CRDs via the kube-rs runtime and provisions a dataplane
+Deployment, Service, and PodDisruptionBudget per Gateway. Each resource type has a dedicated
+reconciler that updates a shared `ConfigStore`; reconcilers publish store events to each other
+instead of polling. On any change the store is compiled into a `CompiledConfig` protobuf message;
+each dataplane receives only its own Gateway's slice over gRPC and acknowledges the content
+fingerprint it applied, which drives the Gateway's `Programmed` condition.
 
-The **dataplane** builds route maps keyed by `listener_port:hostname`, binds every listener port
-and serves traffic on Rama. Failing endpoints are ejected from load
-balancing passively (a connect failure or five consecutive 5xx) and readmitted after a growing
-back-off. Route matching follows Gateway API precedence: exact paths before prefix paths, longest
-prefix first, header, method and query matches as tiebreakers. Config updates swap atomically via
-`ArcSwap`. On SIGTERM a pod stops accepting, reports not ready, lets requests in flight finish and
-exits.
+The **dataplane** builds per-listener route tables, binds every listener port, and serves traffic on
+Rama. Failing endpoints are ejected from load balancing passively (a connect failure or five
+consecutive 5xx) and readmitted after a growing back-off. Route matching follows Gateway API
+precedence: exact paths before prefix paths, longest prefix first, method, header, and query matches
+as tiebreakers. Config updates swap atomically via `ArcSwap`. On SIGTERM a pod stops accepting,
+reports not ready, lets requests in flight finish, and exits.
 
-The **ledger** (opt-in with the AI gateway) issues keys, keeps budgets as a shared counter the data
-planes sync every second, stores usage in SQLite and fetches OAuth issuers' JWKS. It pushes
-snapshots down and receives usage batches up; it is never on the request path.
-
-The **proto schema** (`proto/portus/v1/`) is the contract between the three: listeners, routes,
-backends, filters, TLS material, AI backends and budgets on the config stream; key snapshots,
-budget syncs and usage records on the ledger stream.
+The **proto schema** (`proto/minkgw/v1/config.proto`) is the contract between controller and
+dataplane: listeners, routes, backends, filters, and TLS material.
 
 ## Configuration
 
 ### Helm Values
 
 ```bash
-helm upgrade --install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.4.0 \
-  --namespace portus --create-namespace \
+helm upgrade --install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.4.0 \
+  --namespace minkgw --create-namespace \
   --set dataplane.replicasPerGateway=3
 ```
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `controller.image.repository` / `.tag` | `ghcr.io/portus-gateway/controller` / chart `appVersion` | Controller image |
+| `controller.image.repository` / `.tag` | `ghcr.io/minkgw/controller` / chart `appVersion` | Controller image |
 | `controller.replicas` | `1` | Leader election via a Lease; extra replicas stand by |
 | `controller.grpcPort` | `50051` | Config stream gRPC port |
 | `controller.logLevel` | `info` | `RUST_LOG` |
-| `controller.gatewayClassName` | `portus-gateway` | GatewayClass this controller accepts |
-| `controller.controllerName` | `github.com/Portus-Gateway/Portus` | `controllerName` on the GatewayClass |
+| `controller.gatewayClassName` | `minkgw` | GatewayClass this controller accepts |
+| `controller.controllerName` | `github.com/minkgw/minkgw` | `controllerName` on the GatewayClass |
 | `controller.resources` | 100m / 256Mi requests, 512Mi limit | No CPU limit |
-| `dataplane.image.repository` / `.tag` | `ghcr.io/portus-gateway/dataplane` / chart `appVersion` | Dataplane image (the controller provisions the Deployments) |
+| `dataplane.image.repository` / `.tag` | `ghcr.io/minkgw/dataplane` / chart `appVersion` | Dataplane image (the controller provisions the Deployments) |
 | `dataplane.replicasPerGateway` | `2` | Pods per Gateway |
 | `dataplane.resources` | 250m / 256Mi requests, 512Mi limit | No CPU limit |
 | `dataplane.threads` | `""` | Proxy worker threads per pod; empty sizes from the cgroup CPU limit, else the node's CPU count |
-| `dataplane.accessLog` | `false` | One log line per request (`portus_dataplane::access`) |
+| `dataplane.accessLog` | `false` | One log line per request (`minkgw_dataplane::access`) |
+| `dataplane.tracing.endpoint` | `""` | OTLP/gRPC endpoint for OpenTelemetry spans; empty disables tracing |
 | `dataplane.service.type` | `LoadBalancer` | Per-Gateway Service type; use `ClusterIP` on k3d |
 | `dataplane.logLevel` | `info` | `RUST_LOG` |
 | `grpcTls.enabled` | `true` | mTLS on the config stream. The chart generates a CA and controller certificate on first install and keeps them across upgrades; the controller copies the Secret into each Gateway's namespace |
 | `grpcTls.secretName` | `""` | Bring your own Secret (`ca.crt`, `tls.crt`, `tls.key`) instead of the generated one |
-| `aiGateway.enabled` | `false` | Deploy the ledger and enable AI routes (Rama stack). Upgrade with your values in a file (`-f`), not a reuse flag; installs first created before 0.2.6 delete the generated grpc-tls Secret once |
-| `aiGateway.ledger.storage.size` | `1Gi` | PersistentVolumeClaim for the ledger's SQLite file |
-| `aiGateway.ledger.adminTokenSecretName` | `""` | Bring your own admin token Secret (key `token`) for the key API and the usage reads |
-| `aiGateway.ledger.openReads` | `false` | Serve `/export.jsonl`, `/v1/summary`, `/v1/series` and `/v1/limits` without the token |
-| `aiGateway.ledger.webhook.url` | `""` | POST budget-threshold and refusal events here (at least once, HMAC-signed with `webhook.secretName`) |
-| `aiGateway.jwt.issuers` | `[]` | OAuth issuers whose tokens `AIRoute.auth.jwt` may accept; the ledger fetches their JWKS every 5 minutes |
 
-Full reference: [`docs/deployment.md`](docs/deployment.md). Policies: [`docs/policies.md`](docs/policies.md).
-AI gateway and MCP: [`docs/ai-gateway.md`](docs/ai-gateway.md). What is supported, planned and not
-planned: [`docs/compliance-matrix.md`](docs/compliance-matrix.md). Without Kubernetes (a YAML file,
-hot reload, ACME certificates): [`docs/standalone.md`](docs/standalone.md).
+Documentation:
+- Architecture: [`docs/architecture.md`](docs/architecture.md)
+- Deployment & Operations: [`docs/deployment.md`](docs/deployment.md)
+- Compliance & Feature Matrix: [`docs/compliance-matrix.md`](docs/compliance-matrix.md)
 
 ## Building from Source
 
-Requires Rust 1.98+ and protoc.
+Requires Rust 1.98+ and `protoc`.
 
 ```bash
 cargo build --workspace --release
 cargo test --workspace -- --test-threads=1 -q
-make build      # controller, dataplane and ledger images
+make build      # controller and dataplane images
 ```
 
-Local cluster with [mise](https://mise.jdx.dev/) managing k3d, helm, kubectl, go and protoc:
+Local cluster with [mise](https://mise.jdx.dev/) managing `k3d`, `helm`, `kubectl`, `go`, and `protoc`:
 
 ```bash
-make k3d-up     # k3d cluster `portus-local`
+make k3d-up     # k3d cluster `minkgw-local`
 make build      # images
 make deploy     # Gateway API CRDs, image import, helm install (ClusterIP Services, one pod per Gateway)
 ```
 
-The workspace contains five crates:
+The workspace contains four crates:
 
 | Crate | Path | Description |
 |-------|------|-------------|
-| `portus-controller` | `crates/portus-controller` | Kubernetes controller: reconcilers, config store, compiler, gRPC server |
-| `portus-dataplane-core` | `crates/portus-dataplane-core` | Network-stack-independent data plane: config receiver, route matching, policies, endpoint pools, TLS material, SNI mux, L4/UDP proxies, AI and MCP logic, metrics |
-| `portus-dataplane` | `crates/portus-dataplane` | The data plane binary: the core served on Rama |
-| `portus-ledger` | `crates/portus-ledger` | The AI gateway's companion: keys, budgets, usage store, JWKS refresh |
-| `portus-types` | `crates/portus-types` | Protobuf-generated types shared by all three |
+| `minkgw-controller` | `crates/minkgw-controller` | Kubernetes controller: reconcilers, config store, compiler, gRPC server |
+| `minkgw-dataplane-core` | `crates/minkgw-dataplane-core` | Network-stack-independent data plane: config receiver, route matching, endpoint pools, TLS material, SNI mux, L4/UDP proxies, OTLP tracing, metrics |
+| `minkgw-dataplane` | `crates/minkgw-dataplane` | The data plane binary: the core served on Rama |
+| `minkgw-types` | `crates/minkgw-types` | Protobuf-generated types shared between controller and dataplane |
 
 Release builds use `opt-level = 3`, fat LTO, single codegen unit, and `panic = abort`.
 

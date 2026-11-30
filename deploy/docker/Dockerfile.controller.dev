@@ -15,12 +15,12 @@ COPY proto/ proto/
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=cargo-target-controller-debug,target=/src/target \
-    cargo build -p portus-controller \
-    && mkdir -p /out && cp /src/target/debug/portus-controller /out/portus-controller
+    cargo build -p minkgw-controller \
+    && mkdir -p /out && cp /src/target/debug/minkgw-controller /out/minkgw-controller
 
 FROM alpine:3.21
 
-COPY --from=builder /out/portus-controller /controller
+COPY --from=builder /out/minkgw-controller /controller
 
 USER 1000
 

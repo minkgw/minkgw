@@ -1,8 +1,7 @@
 # Rust
 target/
 
-# Benchmark raw output and conformance report are produced locally
-benchmarks/results/
+# Conformance report is produced locally
 tests/conformance/conformance-report.yaml
 
 # Task runner cache

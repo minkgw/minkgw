@@ -2,9 +2,9 @@
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ include "portus-gateway.serviceAccountName" . }}
+  name: {{ include "minkgw.serviceAccountName" . }}
   labels:
-    {{- include "portus-gateway.labels" . | nindent 4 }}
+    {{- include "minkgw.labels" . | nindent 4 }}
   {{- with .Values.serviceAccount.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
@@ -14,9 +14,9 @@ metadata:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ include "portus-gateway.fullname" . }}-controller
+  name: {{ include "minkgw.fullname" . }}-controller
   labels:
-    {{- include "portus-gateway.labels" . | nindent 4 }}
+    {{- include "minkgw.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
 rules:
   # Gateway API resources (read)
@@ -46,46 +46,6 @@ rules:
       - backendtlspolicies/status
       - listenersets/status
     verbs: ["get", "patch", "update"]
-  # Policy CRDs - portus-gateway.dev (read)
-  - apiGroups: ["portus-gateway.dev"]
-    resources:
-      - ratelimitpolicies
-      - circuitbreakerpolicies
-      - connectionpolicies
-      - basicauthpolicies
-      - apikeyauthpolicies
-      - jwtauthpolicies
-      - extauthpolicies
-      - retrypolicies
-      - ipallowlistpolicies
-      - requestbodysizelimitpolicies
-      - healthcheckpolicies
-      - corspolicies
-      - timeoutpolicies
-      - aiproviders
-      - airoutes
-      - aiusagepolicies
-    verbs: ["get", "list", "watch"]
-  # Policy CRDs - portus-gateway.dev (status write)
-  - apiGroups: ["portus-gateway.dev"]
-    resources:
-      - ratelimitpolicies/status
-      - circuitbreakerpolicies/status
-      - connectionpolicies/status
-      - basicauthpolicies/status
-      - apikeyauthpolicies/status
-      - jwtauthpolicies/status
-      - extauthpolicies/status
-      - retrypolicies/status
-      - ipallowlistpolicies/status
-      - requestbodysizelimitpolicies/status
-      - healthcheckpolicies/status
-      - corspolicies/status
-      - timeoutpolicies/status
-      - aiproviders/status
-      - airoutes/status
-      - aiusagepolicies/status
-    verbs: ["get", "patch", "update"]
   # Services: read for port mapping (service port → target port); write for
   # the per-Gateway Services the provisioner owns.
   - apiGroups: [""]
@@ -101,9 +61,9 @@ rules:
     resources:
       - poddisruptionbudgets
     verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
-  # Secrets: read for Gateway TLS certificates and auth policies (the kube-rs
-  # informer cache needs cluster-wide list+watch); write for the per-Gateway
-  # copies of the gRPC TLS Secret the provisioner owns.
+  # Secrets: read for Gateway TLS certificates (the kube-rs informer cache
+  # needs cluster-wide list+watch); write for the per-Gateway copies of the
+  # gRPC TLS Secret the provisioner owns.
   - apiGroups: [""]
     resources:
       - secrets
@@ -132,27 +92,27 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ include "portus-gateway.fullname" . }}-controller
+  name: {{ include "minkgw.fullname" . }}-controller
   labels:
-    {{- include "portus-gateway.labels" . | nindent 4 }}
+    {{- include "minkgw.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ include "portus-gateway.fullname" . }}-controller
+  name: {{ include "minkgw.fullname" . }}-controller
 subjects:
   - kind: ServiceAccount
-    name: {{ include "portus-gateway.serviceAccountName" . }}
+    name: {{ include "minkgw.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 ---
 # Role for leader election Lease (namespaced to controller's namespace)
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ include "portus-gateway.fullname" . }}-leader-election
+  name: {{ include "minkgw.fullname" . }}-leader-election
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "portus-gateway.labels" . | nindent 4 }}
+    {{- include "minkgw.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
 rules:
   - apiGroups: ["coordination.k8s.io"]
@@ -162,16 +122,16 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ include "portus-gateway.fullname" . }}-leader-election
+  name: {{ include "minkgw.fullname" . }}-leader-election
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "portus-gateway.labels" . | nindent 4 }}
+    {{- include "minkgw.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: {{ include "portus-gateway.fullname" . }}-leader-election
+  name: {{ include "minkgw.fullname" . }}-leader-election
 subjects:
   - kind: ServiceAccount
-    name: {{ include "portus-gateway.serviceAccountName" . }}
+    name: {{ include "minkgw.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}

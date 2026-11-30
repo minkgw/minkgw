@@ -1,14 +1,14 @@
-# Portus Compliance and Feature Matrix
+# minkgw Compliance and Feature Matrix
 
 **Living document.** Last verified against conformance suite: 2026-09-06 (Gateway API v1.6.2 experimental channel; 130/130 tests, 0 failures, 0 skips, in-cluster run, one dataplane per Gateway).
 
-This document captures what Portus supports today, what we plan to build, and what we've decided not to build. If something is marked "Supported" here, it means we have both an implementation and passing conformance tests (where applicable). If it's marked "Planned," there's a realistic path to implementation but no code yet.
+This document captures what minkgw supports today, what we plan to build, and what we've decided not to build. If something is marked "Supported" here, it means we have both an implementation and passing conformance tests (where applicable). If it's marked "Planned," there's a realistic path to implementation but no code yet.
 
 ---
 
 ## 1. Gateway API Conformance
 
-Portus passes **130 of 130** Gateway API v1.6.2 conformance tests across the HTTP, GRPC, TLS, TCP and UDP profiles with **0 failures and 0 skips**, including mTLS (GatewayFrontendClientCertificateValidation, ...InsecureFallback, GatewayBackendClientCertificate), ListenerSet, GatewayHTTPListenerIsolation, HTTPRouteHTTPSListenerDetectMisdirectedRequests, BackendTLSPolicy, BackendTLSPolicySANValidation, TCPRoute, UDPRoute and HTTPRouteMultipleGateways (each Gateway gets its own dataplane and address). The conformance report lives at `tests/conformance/conformance-report.yaml`; it is produced by the in-cluster runner (`make conformance-run`).
+minkgw passes **130 of 130** Gateway API v1.6.2 conformance tests across the HTTP, GRPC, TLS, TCP and UDP profiles with **0 failures and 0 skips**, including mTLS (GatewayFrontendClientCertificateValidation, ...InsecureFallback, GatewayBackendClientCertificate), ListenerSet, GatewayHTTPListenerIsolation, HTTPRouteHTTPSListenerDetectMisdirectedRequests, BackendTLSPolicy, BackendTLSPolicySANValidation, TCPRoute, UDPRoute and HTTPRouteMultipleGateways (each Gateway gets its own dataplane and address). The conformance report lives at `tests/conformance/conformance-report.yaml`; it is produced by the in-cluster runner (`make conformance-run`).
 
 ### Core HTTP Features (37/37 core, 47/47 extended)
 
@@ -44,7 +44,7 @@ These are the request routing and traffic management features defined in the Gat
 | Backend protocol H2C | Supported | Extended (`HTTPRouteBackendProtocolH2C`). Forces HTTP/2 cleartext to backend via `appProtocol: kubernetes.io/h2c`. |
 | Backend protocol WebSocket | Supported | Extended (`HTTPRouteBackendProtocolWebSocket`). Native WebSocket upgrade via `appProtocol: kubernetes.io/ws`. |
 | CORS | Supported | Extended (`HTTPRouteCORS`). Preflight and simple request handling. Configurable origins, methods, headers, credentials, max-age. |
-| Retry (`rules[].retry`) | Supported | Extended (`HTTPRouteRetry`). Upstream responses with a listed status are retried up to `attempts` more times before the last response is passed through; `backoff` is accepted but not applied (`HTTPRouteRetryBackoff` / `HTTPRouteRetryConnectionError` not claimed). Takes precedence over a `RetryPolicy` on the same route. |
+| Retry (`rules[].retry`) | Supported | Extended (`HTTPRouteRetry`). Upstream responses with a listed status are retried up to `attempts` more times before the last response is passed through; `backoff` is accepted but not applied (`HTTPRouteRetryBackoff` / `HTTPRouteRetryConnectionError` not claimed). |
 | Named route rules | Supported | Extended (`HTTPRouteNamedRouteRule`). |
 | Destination port matching | Supported | Extended (`HTTPRouteDestinationPortMatching`). Routes keyed by `host:listener_port` for port-specific routing. |
 | ParentRef port binding | Supported | Extended (`HTTPRouteParentRefPort`). Routes bound to specific listener ports via parentRef. |
@@ -77,7 +77,7 @@ These are the request routing and traffic management features defined in the Gat
 | Listener isolation | Supported | Extended (`GatewayHTTPListenerIsolation`). Per-listener route tables; the most-specific listener claims a request with no cross-listener fallback. |
 | HTTPS misdirected request detection | Supported | Extended (`GatewayHTTPSListenerDetectMisdirectedRequests`). 421 when the SNI-selected listener differs from the Host-selected listener. |
 | Frontend client cert validation | Supported | Extended (`GatewayFrontendClientCertificateValidation`, `...InsecureFallback`). `spec.tls.frontend.default` / `perPort` CA ConfigMaps; per-port rustls client verifier, strict or insecure-fallback mode. |
-| Backend client certificate | Not supported | Extended. Client cert presented to backends. |
+| Backend client certificate | Supported | Extended (`GatewayBackendClientCertificate`). `spec.tls.backend.clientCertificateRef` TLS Secret presented to TLS backends. |
 
 ### GRPC Features (13/13 core)
 
@@ -121,46 +121,17 @@ These are the request routing and traffic management features defined in the Gat
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| Service mesh (GAMMA) | Not supported | Portus is a north-south gateway, not a service mesh. No sidecar injection, no mesh routing. |
+| Service mesh (GAMMA) | Not supported | minkgw is a north-south gateway, not a service mesh. No sidecar injection, no mesh routing. |
 
 ---
 
 ## 2. Policy Support Matrix
 
-Policies are CRDs that attach to Gateways, routes and Services with a `targetRef`; the controller compiles them into the route config and the data plane enforces them on the request path. Field reference and examples: [`policies.md`](policies.md); the AI gateway policies: [`ai-gateway.md`](ai-gateway.md).
-
-### Implemented
+minkgw implements standard Gateway API policies only (no custom CRDs).
 
 | Policy | Targets | Notes |
 |--------|---------|-------|
-| TimeoutPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | Request, backend-request and connect deadlines |
-| RetryPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | Connection-time replay (`connect-failure`); response-code retries via the rule's `retry.codes` |
-| RateLimitPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | Token bucket, per route or per client IP; limiters survive reloads |
-| CircuitBreakerPolicy | HTTPRoute, GRPCRoute, Service | Closed/Open/HalfOpen on consecutive 5xx |
-| ConnectionPolicy | Service, HTTPRoute | Max in-flight requests |
-| HealthCheckPolicy | Service | Active `GET` probes with thresholds |
-| CORSPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | Preflight and response headers |
-| IPAllowlistPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | Allow/deny CIDRs, trusted proxies for `X-Forwarded-For` |
-| RequestBodySizeLimitPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | 413 on `Content-Length` and on streamed bodies |
-| BasicAuthPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | bcrypt hashes in a Secret, cost ≥ 10 |
-| ApiKeyAuthPolicy | HTTPRoute, GRPCRoute, AIRoute, Gateway | Header against Secret values |
-| JWTAuthPolicy | HTTPRoute, GRPCRoute, Gateway | Bearer JWTs against issuers' JWKS, audiences, claims to headers |
-| ExtAuthPolicy | HTTPRoute, GRPCRoute, Gateway | Forward-auth call to an authorization Service; denials passed through |
-| AIUsagePolicy | AIRoute | Token or call budgets per key, tenant or route (0.2.4) |
 | BackendTLSPolicy | Service | Gateway API v1: CA bundle, hostname and SAN validation; client certificate from `Gateway.spec.tls.backend` |
-
-### Planned
-
-| Policy | Notes |
-|--------|-------|
-| LoadBalancerPolicy | Round-robin is the default; keyed selection exists for MCP session affinity and will be exposed as a policy |
-
-### Not Planned
-
-| Policy | Notes |
-|--------|-------|
-| Fault injection | Use a service mesh for chaos testing |
-| Request body transformation | An API-gateway pattern outside a Gateway API implementation's role |
 
 ---
 
@@ -178,7 +149,7 @@ These are proxy-level features in the dataplane, independent of Gateway API spec
 | WebSocket | Supported | Native upgrade handling via `appProtocol: kubernetes.io/ws`. |
 | TLS termination | Supported | Certificates from Kubernetes Secrets, loaded via SNI multiplexer. |
 | TLS passthrough (SNI routing) | Supported | SNI extracted from ClientHello via rustls Acceptor. |
-| mTLS to backends | Supported | `Gateway.spec.tls.backend.clientCertificateRef` (TLS Secret) is presented on every TLS connection the Gateway's routes make (`CompiledConfig.gateway_backend_tls` → `HttpPeer.client_cert_key`, part of the connection-reuse hash). |
+| mTLS to backends | Supported | `Gateway.spec.tls.backend.clientCertificateRef` (TLS Secret) is presented on every TLS connection the Gateway's routes make. |
 
 ### Traffic Management
 
@@ -191,41 +162,26 @@ These are proxy-level features in the dataplane, independent of Gateway API spec
 | HTTP redirects | Supported | Full control over scheme, host, port, path, status code (301/302/303/307/308). |
 | Request timeout | Supported | Per-rule request lifecycle timeout. |
 | Backend request timeout | Supported | Per-rule backend connection timeout. |
-| Max retries | Supported | `RetryPolicy` (connection-time) and the HTTPRoute rule's `retry` (response codes). |
+| Retries | Supported | HTTPRoute `rules[].retry` (status codes and attempts). |
+| CORS | Supported | HTTPRoute `CORS` filter: preflight and simple requests. |
 
-### Resilience and Security
+### Resilience & Observability
 
 | Capability | Status | Notes |
 |------------|--------|-------|
-| Rate limiting (token bucket) | Supported | Per-route, configurable RPS. Limiters preserved across config reloads. |
-| Circuit breaker | Supported | Three-state (Closed/Open/HalfOpen). Configurable thresholds and timeout. |
-| Connection limiting | Supported | Per-service max concurrent connections. |
-| CORS | Supported | Preflight and simple requests. Configurable origins, methods, headers, credentials, max-age. |
-| Basic auth | Supported | Bcrypt credential validation, configurable realm. |
-| API key auth | Supported | Header-based key validation, O(1) lookup. |
-| JWT auth | Supported | JWTAuthPolicy: signature, issuer, audience, expiry; JWKS fetched by the controller; claims to headers. |
-| External auth (ExtAuth) | Supported | ExtAuthPolicy: forward-auth over HTTP; gRPC `ext_authz` not yet. |
-| IP allowlist/denylist | Supported | `IPAllowlistPolicy`: allow and deny CIDRs, trusted proxy CIDRs for `X-Forwarded-For`. |
-| Request body size limit | Supported | `RequestBodySizeLimitPolicy`: `Content-Length` and streamed bodies. |
+| Passive outlier ejection | Supported | Ejects endpoints on connect failures or consecutive 5xx, with exponential backoff readmission. |
+| Default request body size limit | Supported | 10 MiB limit on `Content-Length` and streamed request bodies. |
+| OpenTelemetry tracing | Supported | W3C `traceparent` / `tracestate` propagation and batched OTLP/gRPC span export. |
+| Prometheus metrics | Supported | Exposed on port 9090. |
+| Health/readiness probes | Supported | Dedicated health port 8081 (`/healthz`, `/readyz`). |
 
 ### Infrastructure
 
 | Capability | Status | Notes |
 |------------|--------|-------|
 | Zero-downtime config reload | Supported | `ArcSwap` for lock-free atomic config swap. In-flight requests always see a consistent snapshot. |
-| Connection pooling (upstream keepalive) | Supported | 1024-connection upstream pool. |
-| Load balancing (round-robin) | Supported | Default. |
-| Load balancing (keyed / consistent) | Supported for MCP | Rendezvous hashing on `Mcp-Session-Id` for `AIProvider kind: mcp`; a general LoadBalancerPolicy is planned. |
-| Prometheus metrics | Supported | Exposed on configurable metrics port (default 9090). |
-| Health/readiness probes | Supported | Dedicated health port (default 8081). |
-| PodDisruptionBudget | Supported | Helm chart creates PDB with configurable minAvailable. |
-
----
-
-## 4. Performance
-
-See the benchmarks in `benchmarks/` and the Performance section of the README: on one 10-CPU k3d node,
-119k QPS peak and p99 0.62 ms at 30k QPS against agentgateway's 76k / 1.90 ms, controller under route
-churn 50–64 m CPU, single-endpoint outage 0.03 % errors with no policy. Numbers are only comparable with
-runs on the same machine.
+| Connection pooling (upstream keepalive) | Supported | Per-target sharded upstream connection pool. |
+| Load balancing (round-robin) | Supported | Default across ready Service endpoints. |
+| Graceful shutdown | Supported | Stops accepting on SIGTERM, marks `/readyz` unready, drains in-flight requests. |
+| PodDisruptionBudget | Supported | Controller provisions a PDB per Gateway. |
 

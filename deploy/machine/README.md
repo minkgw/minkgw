@@ -1,16 +1,16 @@
-# Portus on an apple/container machine (no Docker Desktop)
+# minkgw on an apple/container machine (no Docker Desktop)
 
 A `container machine` is a persistent Linux VM under macOS's Virtualization
 framework with your home directory shared at the same path. This directory
 turns one into a single-node k3s for building, deploying and benchmarking
-Portus with nothing else installed on the Mac: no Docker Desktop, no Colima.
+minkgw with nothing else installed on the Mac: no Docker Desktop, no Colima.
 
 Two things the stock setup lacks, and how this fills them:
 
 1. **The guest kernel.** apple/container boots the Kata Containers kernel,
    which has no nftables, no vxlan and no bridge netfilter, so kube-proxy and
    flannel cannot work. `kernel/` builds the same Kata kernel with one extra
-   config fragment (`portus-k8s.conf`) and `container system kernel set`
+   config fragment (`minkgw-k8s.conf`) and `container system kernel set`
    installs it as the default for every machine and container. Same slim,
    VM-tuned kernel; the Kubernetes options built in.
 2. **The rootfs.** Machines need `/sbin/init`; `Dockerfile` makes an Ubuntu
@@ -23,7 +23,7 @@ Two things the stock setup lacks, and how this fills them:
    before the cap. `make disk-prune PLATFORM=machine` applies the same cap
    by hand and trims the file back (`fstrim`). A machine created before the
    cap gets it with:
-   `container machine run -n portus -w $PWD --user root -- sh -c 'mkdir -p /etc/buildkit && cp deploy/machine/buildkitd.toml /etc/buildkit/ && systemctl restart buildkitd'`.
+   `container machine run -n minkgw -w $PWD --user root -- sh -c 'mkdir -p /etc/buildkit && cp deploy/machine/buildkitd.toml /etc/buildkit/ && systemctl restart buildkitd'`.
 
 ## One-time setup
 
@@ -34,26 +34,25 @@ container run --rm --cpus 10 --memory 8G -v $PWD/deploy/machine/kernel:/kernel \
 container system kernel set --binary deploy/machine/kernel/out/Image --force
 
 # 2. Rootfs image and the machine
-container build -t portus/machine:dev -f deploy/machine/Dockerfile deploy/machine
-container machine create portus/machine:dev --name portus --cpus 10 --memory 12G
+container build -t minkgw/machine:dev -f deploy/machine/Dockerfile deploy/machine
+container machine create minkgw/machine:dev --name minkgw --cpus 10 --memory 12G
 
 # 3. kubeconfig for the host (the machine's IP is in `container machine ls`)
-container machine run -n portus --user root cat /etc/rancher/k3s/k3s.yaml \
-  | sed "s#127.0.0.1#$(container machine ls | awk '/^portus /{print $4}')#" \
-  > ~/.config/k3d/kubeconfig-portus-machine.yaml
+container machine run -n minkgw --user root cat /etc/rancher/k3s/k3s.yaml \
+  | sed "s#127.0.0.1#$(container machine ls | awk '/^minkgw /{print $4}')#" \
+  > ~/.config/k3d/kubeconfig-minkgw-machine.yaml
 ```
 
 ## Daily use
 
 ```bash
-export KUBECONFIG=~/.config/k3d/kubeconfig-portus-machine.yaml
+export KUBECONFIG=~/.config/k3d/kubeconfig-minkgw-machine.yaml
 make build deploy PLATFORM=machine          # nerdctl builds inside the machine, helm from the host
-make bench-backend bench-portus bench-traffic PLATFORM=machine
-container machine stop portus            # `container machine run -n portus ...` boots it again on demand
+make conformance-image conformance-run PLATFORM=machine
+container machine stop minkgw            # `container machine run -n minkgw ...` boots it again on demand
 ```
 
-Everything after the build step (helm, kubectl, the bench and conformance
-targets) runs from the host against the kubeconfig, exactly as with k3d.
+Everything after the build step (helm, kubectl, and the conformance targets) runs from the host against the kubeconfig, exactly as with k3d.
 
 ## What to expect
 
@@ -73,8 +72,4 @@ targets) runs from the host against the kubeconfig, exactly as with k3d.
 - **Pod MTU.** The vz NIC has MTU 1280, so flannel would give pods 1230 and
   every large response costs 18 % more packets than on k3d (1450). Flannel runs
   on `node0` (MTU 65535) instead; on one node the overlay carries nothing and
-  pods get MTU 65485. Measured 2026-09-11 with one Portus build: request path
-  142k QPS / p99 0.35 ms at 30k (level with Docker Desktop's VM), download
-  1 MiB 7,273 QPS (7.6 GB/s) vs 5,654 on Docker's VM, HTTPS 1 KB 91k vs 77k,
-  h2c 1 MiB 5,305 vs 3,500. Colima with Ubuntu's generic kernel was 10–30 %
-  below Docker's VM. See `benchmarks/` and the Grimoire "Local Bench Box" doc.
+  pods get MTU 65485.

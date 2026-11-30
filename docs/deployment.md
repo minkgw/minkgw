@@ -1,6 +1,6 @@
-# Portus Deployment and Operations Guide
+# minkgw Deployment and Operations Guide
 
-Portus is a Kubernetes Gateway API implementation in Rust. It deploys as a controller (a Kubernetes operator) that watches Gateway API resources, compiles routing config and streams it over mTLS gRPC to the dataplanes (proxies on the Rama network stack) it provisions: one Deployment, Service and PodDisruptionBudget per Gateway.
+minkgw is a Kubernetes Gateway API implementation in Rust. It deploys as a controller (a Kubernetes operator) that watches Gateway API resources, compiles routing config and streams it over mTLS gRPC to the dataplanes (proxies on the Rama network stack) it provisions: one Deployment, Service and PodDisruptionBudget per Gateway.
 
 ## Prerequisites
 
@@ -12,7 +12,7 @@ Portus is a Kubernetes Gateway API implementation in Rust. It deploys as a contr
 
 ### Gateway API CRDs
 
-Portus uses the experimental channel of the Gateway API CRDs because it depends on GRPCRoute, TLSRoute, TCPRoute, UDPRoute and ListenerSet, which are not in the standard channel:
+minkgw uses the experimental channel of the Gateway API CRDs because it depends on GRPCRoute, TLSRoute, TCPRoute, UDPRoute and ListenerSet, which are not in the standard channel:
 
 ```bash
 kubectl apply --server-side --force-conflicts \
@@ -21,48 +21,31 @@ kubectl apply --server-side --force-conflicts \
 
 ### Helm chart
 
-The chart is published to GHCR as an OCI artifact with every release, and its images (`ghcr.io/portus-gateway/controller`, `ghcr.io/portus-gateway/dataplane`, `linux/amd64` and `linux/arm64`) are tagged with the same version, which the chart pins as its `appVersion`:
+The chart is published to GHCR as an OCI artifact with every release, and its images (`ghcr.io/minkgw/controller`, `ghcr.io/minkgw/dataplane`, `linux/amd64` and `linux/arm64`) are tagged with the same version, which the chart pins as its `appVersion`:
 
 ```bash
-helm install portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version 0.4.0 \
-  --namespace portus --create-namespace
+helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.4.0 \
+  --namespace minkgw --create-namespace
 ```
 
 The chart creates:
 
 - the controller **Deployment** (leader-elected singleton, `strategy: Recreate`) and its ClusterIP **Service** for the gRPC config stream;
-- the **GatewayClass** `controller.gatewayClassName` (default `portus-gateway`);
+- the **GatewayClass** `controller.gatewayClassName` (default `minkgw`);
 - the **ServiceAccount**, **ClusterRole** and **ClusterRoleBinding** for the controller, plus a Role for its leader-election Lease;
-- the mTLS **Secret** for the config stream (see below);
-- Portus's own **CRDs** (`portus-gateway.dev/v1beta1`): the policies (RateLimitPolicy, CircuitBreakerPolicy, ConnectionPolicy, BasicAuthPolicy, APIKeyAuthPolicy, JWTAuthPolicy, ExtAuthPolicy, RetryPolicy, IPAllowlistPolicy, RequestBodySizeLimitPolicy, HealthCheckPolicy, CORSPolicy, TimeoutPolicy) and the AI gateway's AIProvider, AIRoute and AIUsagePolicy. They are chart templates, so `helm upgrade` upgrades them, and they carry `helm.sh/resource-policy: keep`, so `helm uninstall` leaves them (deleting a CRD deletes every object of its kind). `crds.install: false` leaves them to you. See [Upgrading](#upgrading).
+- the mTLS **Secret** for the config stream (see below).
 
-Dataplanes are not chart objects. For every accepted Gateway the controller provisions a dataplane **Deployment** (`dataplane.replicasPerGateway` pods), a **Service** (`dataplane.service.type`, one port per listener) and a **PodDisruptionBudget** in the Gateway's namespace, all owned by the Gateway and garbage-collected with it. The `dataplane.*` values are the template for those objects. Generated objects are named `portus-<gateway>-<uid prefix>`, labelled `gateway.portus.dev/name` / `gateway.portus.dev/namespace` and `gateway.networking.k8s.io/gateway-name`, and carry the Gateway's `spec.infrastructure.labels` / `.annotations`. Each dataplane receives only its Gateway's config over the gRPC stream and has no Kubernetes API access. The Gateway's `status.addresses` is the Service's address (the LoadBalancer ingress once assigned, the ClusterIP otherwise), published once the controller can reach a ready dataplane through it.
+Dataplanes are not chart objects. For every accepted Gateway the controller provisions a dataplane **Deployment** (`dataplane.replicasPerGateway` pods), a **Service** (`dataplane.service.type`, one port per listener) and a **PodDisruptionBudget** in the Gateway's namespace, all owned by the Gateway and garbage-collected with it. The `dataplane.*` values are the template for those objects. Generated objects are named `minkgw-<gateway>-<uid prefix>`, labelled `gateway.minkgw.dev/name` / `gateway.minkgw.dev/namespace` and `gateway.networking.k8s.io/gateway-name`, and carry the Gateway's `spec.infrastructure.labels` / `.annotations`. Each dataplane receives only its Gateway's config over the gRPC stream and has no Kubernetes API access. The Gateway's `status.addresses` is the Service's address (the LoadBalancer ingress once assigned, the ClusterIP otherwise), published once the controller can reach a ready dataplane through it.
 
 ### Upgrading
 
-`helm upgrade` upgrades the controller, the chart's objects and Portus's CRDs; the controller then rolls every Gateway's dataplane. Pass your values with `-f` on every upgrade rather than `--reuse-values`, which ignores new chart defaults.
-
-**From 0.2.12 or earlier**, once: those charts installed the CRDs from `crds/`, which Helm never upgrades and does not own, so hand them to the release first or the upgrade fails with `invalid ownership metadata`:
-
-```bash
-# What deploy/helm/adopt-crds.sh <release> <namespace> does; release `portus` in namespace `portus` here.
-for crd in $(kubectl get crd -o name | grep '\.portus-gateway\.dev$'); do
-  kubectl label "$crd" app.kubernetes.io/managed-by=Helm --overwrite
-  kubectl annotate "$crd" meta.helm.sh/release-name=portus meta.helm.sh/release-namespace=portus \
-    helm.sh/resource-policy=keep --overwrite
-done
-helm upgrade portus oci://ghcr.io/portus-gateway/charts/portus-gateway --version <new> -n portus -f my-values.yaml
-```
-
-A plain `helm upgrade` without the loop changes nothing and fails with `invalid ownership metadata`; run the loop and upgrade again.
-
-**`v1alpha1` → `v1beta1`.** The CRDs moved to `v1beta1`. `v1alpha1` is still served, with the same schema and a deprecation warning, so existing objects and manifests keep working; `kubectl get` returns them as `v1beta1` once its discovery cache refreshes (up to 10 minutes; `kubectl api-resources` refreshes it now). Change `apiVersion: portus-gateway.dev/v1alpha1` to `v1beta1` in your manifests: a later release stops serving `v1alpha1`.
+`helm upgrade` upgrades the controller and the chart's objects; the controller then rolls every Gateway's dataplane. Pass your values with `-f` on every upgrade rather than `--reuse-values`, which ignores new chart defaults.
 
 ### mTLS on the config stream
 
-The stream between controller and dataplanes carries the compiled routing config, the Gateways' TLS private keys and auth credentials, so it is encrypted and mutually authenticated by default (`grpcTls.enabled: true`):
+The stream between controller and dataplanes carries the compiled routing config and the Gateways' TLS private keys, so it is encrypted and mutually authenticated by default (`grpcTls.enabled: true`):
 
-- With `grpcTls.secretName` empty, the chart generates a CA and a certificate for the controller Service (SANs `<release>-portus-gateway-controller`, `.<namespace>`, `.<namespace>.svc`, `.<namespace>.svc.cluster.local`; ten years) into the Secret `<release>-portus-gateway-grpc-tls`, and keeps the existing material on every upgrade.
+- With `grpcTls.secretName` empty, the chart generates a CA and a certificate for the controller Service (SANs `<release>-minkgw-controller`, `.<namespace>`, `.<namespace>.svc`, `.<namespace>.svc.cluster.local`; ten years) into the Secret `<release>-minkgw-grpc-tls`, and keeps the existing material on every upgrade.
 - To bring your own, set `grpcTls.secretName` to a Secret in the release namespace with `ca.crt`, `tls.crt` and `tls.key`. The certificate must be valid for the host the dataplanes dial: the controller Service name, or `dataplane.controllerUrl` when set. The dataplanes present the same certificate as their client identity, so it needs the `clientAuth` extended key usage as well as `serverAuth`.
 - A pod can only mount Secrets from its own namespace, so the controller copies the three keys into a Gateway-owned Secret (named like the Deployment) in each Gateway's namespace and mounts that. Changing the source Secret re-provisions every Gateway; the controller itself reads its certificate at start, so restart it after rotating.
 - `grpcTls.enabled: false` sends the stream in plaintext. Local development only.
@@ -75,32 +58,31 @@ The stream between controller and dataplanes carries the compiled routing config
 
 | Value | Default | Description |
 |-------|---------|-------------|
-| `controller.image.repository` | `ghcr.io/portus-gateway/controller` | Controller image |
+| `controller.image.repository` | `ghcr.io/minkgw/controller` | Controller image |
 | `controller.image.tag` | `""` (the chart's `appVersion`) | Image tag |
 | `controller.image.pullPolicy` | `IfNotPresent` | Image pull policy |
 | `controller.replicas` | `1` | Only the leader reconciles; extra replicas stand by. `strategy: Recreate` so an upgrade never leaves a new pod waiting on a Lease the old pod still holds |
 | `controller.resources` | 100m / 256Mi requests, 512Mi memory limit | No CPU limit |
 | `controller.grpcPort` | `50051` | Port the controller exposes for the config stream |
-| `controller.logLevel` | `info` | `RUST_LOG` (`env_logger` syntax, e.g. `portus_controller=debug`) |
-| `controller.gatewayClassName` | `portus-gateway` | GatewayClass the chart creates and the controller accepts |
-| `controller.controllerName` | `github.com/Portus-Gateway/Portus` | `controllerName` on the GatewayClass |
+| `controller.logLevel` | `info` | `RUST_LOG` (`env_logger` syntax, e.g. `minkgw_controller=debug`) |
+| `controller.gatewayClassName` | `minkgw` | GatewayClass the chart creates and the controller accepts |
+| `controller.controllerName` | `github.com/minkgw/minkgw` | `controllerName` on the GatewayClass |
 | `controller.securityContext` / `.containerSecurityContext` | non-root UID 1000, read-only root, no capabilities | Pod and container security contexts |
-| `dataplane.image.repository` | `ghcr.io/portus-gateway/dataplane` | Dataplane image the controller provisions |
+| `dataplane.image.repository` | `ghcr.io/minkgw/dataplane` | Dataplane image the controller provisions |
 | `dataplane.image.tag` | `""` (the chart's `appVersion`) | Image tag |
 | `dataplane.image.pullPolicy` | `IfNotPresent` | Image pull policy |
 | `dataplane.replicasPerGateway` | `2` | Pods per Gateway; the PDB keeps one available |
 | `dataplane.resources` | 250m / 256Mi requests, 512Mi memory limit | No CPU limit |
 | `dataplane.threads` | `""` | Proxy worker threads per pod (`DATAPLANE_THREADS`); empty sizes from the cgroup CPU limit if one is set, else the node's CPU count |
 | `dataplane.logLevel` | `info` | `RUST_LOG` |
-| `dataplane.accessLog` | `false` | One line per request on the `portus_dataplane::access` target (`PORTUS_ACCESS_LOG`) |
+| `dataplane.accessLog` | `false` | One line per request on the `minkgw_dataplane::access` target (`MINKGW_ACCESS_LOG`) |
 | `dataplane.tracing.endpoint` | `""` | OTLP/gRPC collector for request spans (`http://` or `https://`); empty turns tracing off. See [Tracing](#tracing) |
 | `dataplane.tracing.sampler` / `.samplerArg` | `""` / `""` | `OTEL_TRACES_SAMPLER` and its ratio; empty is `parentbased_always_on` |
-| `dataplane.controllerUrl` | `""` | `host:port` the dataplanes dial; empty means the controller Service (`<release>-portus-gateway-controller.<namespace>:<grpcPort>`) |
+| `dataplane.controllerUrl` | `""` | `host:port` the dataplanes dial; empty means the controller Service (`<release>-minkgw-controller.<namespace>:<grpcPort>`) |
 | `dataplane.service.type` | `LoadBalancer` | Type of every per-Gateway Service; `ClusterIP` on k3d and for in-cluster clients |
 | `dataplane.service.annotations` | `{}` | Annotations on every per-Gateway Service |
 | `grpcTls.enabled` | `true` | mTLS on the config stream |
 | `grpcTls.secretName` | `""` | Your own Secret (`ca.crt`, `tls.crt`, `tls.key`); empty generates one |
-| `crds.install` | `true` | Install and upgrade Portus's CRDs with the chart (kept on uninstall); `false` leaves them to you |
 | `serviceAccount.create` / `.name` / `.annotations` | `true` / `""` / `{}` | Controller ServiceAccount |
 | `nameOverride` / `fullnameOverride` | `""` | Resource naming |
 
@@ -109,15 +91,15 @@ The stream between controller and dataplanes carries the compiled routing config
 Both images build from `rust:1.98-alpine` with musl into a `FROM scratch` final stage: no shell, no libc, just the binary, running as UID 1000. `deploy/docker/Dockerfile.controller` and `Dockerfile.dataplane` are the release builds; the `.dev` variants build the debug profile for fast iteration. BuildKit cache mounts keep the cargo registry and target directory between builds.
 
 ```bash
-make build                # both release images, tagged portus-gateway/{controller,dataplane}:dev
-docker buildx build --platform linux/amd64 -t my-registry/portus-controller:x -f deploy/docker/Dockerfile.controller .
+make build                # both release images, tagged minkgw/{controller,dataplane}:dev
+docker buildx build --platform linux/amd64 -t my-registry/minkgw-controller:x -f deploy/docker/Dockerfile.controller .
 ```
 
 Cross-architecture builds go through QEMU and are slow (the release workflow avoids this by building each architecture on a native runner). To run your own images, override `controller.image.*` and `dataplane.image.*`.
 
 ### Releasing
 
-Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`: native `linux/amd64` and `linux/arm64` image builds pushed by digest and joined into one manifest list (`X.Y.Z` and `latest`), the chart pushed to `oci://ghcr.io/portus-gateway/charts/portus-gateway`, and a GitHub release with the install commands. The workflow refuses a tag whose version differs from the chart's `version` and `appVersion` in `deploy/helm/Chart.yaml`.
+Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`: native `linux/amd64` and `linux/arm64` image builds pushed by digest and joined into one manifest list (`X.Y.Z` and `latest`), the chart pushed to `oci://ghcr.io/minkgw/charts/minkgw`, and a GitHub release with the install commands. The workflow refuses a tag whose version differs from the chart's `version` and `appVersion` in `deploy/helm/Chart.yaml`.
 
 ## k3d Local Development
 
@@ -129,12 +111,12 @@ The Makefile handles cluster creation with the correct port mappings:
 make k3d-up
 ```
 
-This creates a k3d cluster named `portus-local` with ports 80, 443, 8080, 8090, 8443, and 8883 forwarded from the host to the k3d load balancer. It also disables Traefik (k3s's default ingress controller) since Portus replaces it.
+This creates a k3d cluster named `minkgw-local` with ports 80, 443, 8080, 8090, 8443, and 8883 forwarded from the host to the k3d load balancer. It also disables Traefik (k3s's default ingress controller) since minkgw replaces it.
 
 To create the cluster manually:
 
 ```bash
-k3d cluster create portus-local \
+k3d cluster create minkgw-local \
   -p "80:80@loadbalancer" \
   -p "443:443@loadbalancer" \
   -p "8080:8080@loadbalancer" \
@@ -161,12 +143,12 @@ If you want unique tags to force image pulls (useful when debugging caching issu
 
 ```bash
 TAG="dev-$(date +%s)"
-docker build -t portus-gateway/controller:$TAG -f deploy/docker/Dockerfile.controller .
-docker build -t portus-gateway/dataplane:$TAG -f deploy/docker/Dockerfile.dataplane .
-k3d image import portus-gateway/controller:$TAG portus-gateway/dataplane:$TAG -c portus-local
-helm upgrade --install portus deploy/helm --namespace portus \
-  --set controller.image.repository=portus-gateway/controller --set controller.image.tag=$TAG --set controller.image.pullPolicy=Never \
-  --set dataplane.image.repository=portus-gateway/dataplane --set dataplane.image.tag=$TAG --set dataplane.image.pullPolicy=Never \
+docker build -t minkgw/controller:$TAG -f deploy/docker/Dockerfile.controller .
+docker build -t minkgw/dataplane:$TAG -f deploy/docker/Dockerfile.dataplane .
+k3d image import minkgw/controller:$TAG minkgw/dataplane:$TAG -c minkgw-local
+helm upgrade --install minkgw deploy/helm --namespace minkgw \
+  --set controller.image.repository=minkgw/controller --set controller.image.tag=$TAG --set controller.image.pullPolicy=Never \
+  --set dataplane.image.repository=minkgw/dataplane --set dataplane.image.tag=$TAG --set dataplane.image.pullPolicy=Never \
   --set dataplane.service.type=ClusterIP --set dataplane.replicasPerGateway=1 \
   --wait
 ```
@@ -187,10 +169,10 @@ make clean       # alias for k3d-down
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `RUST_LOG` | `info` | Log level. Supports `env_logger` filter syntax. |
-| `GATEWAY_CLASS_NAME` | `portus-gateway` | Name of the GatewayClass this controller manages. Only Gateways referencing this class are reconciled. |
-| `CONTROLLER_NAME` | `github.com/Portus-Gateway/Portus` | Controller name string set in the GatewayClass spec. |
+| `GATEWAY_CLASS_NAME` | `minkgw` | Name of the GatewayClass this controller manages. Only Gateways referencing this class are reconciled. |
+| `CONTROLLER_NAME` | `github.com/minkgw/minkgw` | Controller name string set in the GatewayClass spec. |
 
-The dataplane template the provisioner uses comes from `PORTUS_DATAPLANE_*` variables plus `PORTUS_CONTROLLER_ADDR`, `PORTUS_GRPC_TLS_SECRET` and `PORTUS_NAMESPACE` (downward API), all rendered by the chart from the `dataplane.*` and `grpcTls.*` values; they are not meant to be set by hand.
+The dataplane template the provisioner uses comes from `MINKGW_DATAPLANE_*` variables plus `MINKGW_CONTROLLER_ADDR`, `MINKGW_GRPC_TLS_SECRET` and `MINKGW_NAMESPACE` (downward API), all rendered by the chart from the `dataplane.*` and `grpcTls.*` values; they are not meant to be set by hand.
 
 The controller hardcodes the gRPC listen address to `[::]:50051`. This is not configurable via environment variable -- change `controller.grpcPort` in the Helm values if you need a different port (though you'd also need to update the Dockerfile `EXPOSE` directive and the source).
 
@@ -199,11 +181,11 @@ The controller hardcodes the gRPC listen address to `[::]:50051`. This is not co
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `RUST_LOG` | `info` | Log level. |
-| `CONTROLLER_ADDR` | `portus-controller:50051` | gRPC address of the controller. The Helm chart auto-generates this from the controller Service name and port. |
+| `CONTROLLER_ADDR` | `minkgw-controller:50051` | gRPC address of the controller. The Helm chart auto-generates this from the controller Service name and port. |
 | `L4_IDLE_TIMEOUT_SECS` | `3600` | Idle timeout for L4 sessions (SNI mux passthrough/terminate, TCPRoute). A session is closed only when neither direction has carried bytes for this long, so long-lived protocols such as MQTT stay up as long as they exchange keepalives. |
 | `UDP_IDLE_TIMEOUT_SECS` | `60` | Idle timeout for UDPRoute client sessions (one per client source address per listener port). A client that stays quiet this long gets a fresh backend choice on its next datagram. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | OTLP/gRPC collector; set turns tracing on. The other standard `OTEL_*` variables apply too: see [Tracing](#tracing). |
-| `PORTUS_DRAIN_SECONDS` | `25` | Rama stack: how long a pod keeps serving requests already in flight after SIGTERM. The provisioner sets the pod's `terminationGracePeriodSeconds` to 30, so raise both together. |
+| `MINKGW_DRAIN_SECONDS` | `25` | Rama stack: how long a pod keeps serving requests already in flight after SIGTERM. The provisioner sets the pod's `terminationGracePeriodSeconds` to 30, so raise both together. |
 
 ## Health Checks
 
@@ -214,7 +196,7 @@ The dataplane exposes health and readiness endpoints on port 8081:
 
 The readiness probe has a 120-second grace period for gRPC disconnects. This means a brief controller restart or network blip won't cause the dataplane to go unready and stop receiving traffic -- it will keep serving with its last known config. If the stream stays down for more than 2 minutes, the pod goes unready.
 
-On SIGTERM (a rollout, a scale-down, a node drain) a Rama-stack pod stops accepting connections, reports 503 on `/readyz` so the Service stops sending it new ones, lets idle keep-alive connections close and requests in flight finish, and exits 0 once they have, or 1 after `PORTUS_DRAIN_SECONDS`. Rollouts therefore lose no requests that had already reached the pod.
+On SIGTERM (a rollout, a scale-down, a node drain) a Rama-stack pod stops accepting connections, reports 503 on `/readyz` so the Service stops sending it new ones, lets idle keep-alive connections close and requests in flight finish, and exits 0 once they have, or 1 after `MINKGW_DRAIN_SECONDS`. Rollouts therefore lose no requests that had already reached the pod.
 
 On cold start, the dataplane waits up to 60 seconds for the first config from the controller. If no config arrives within that deadline, the process exits with an error. This prevents the dataplane from starting with an empty route table.
 
@@ -235,8 +217,7 @@ The dataplane exposes Prometheus metrics on port 9090 (configurable via `datapla
 | `proxy_watcher_errors_total` | Counter | `watcher` | Config-path errors: `grpc_config_stream` (stream dropped), `config_validation` (config applied with validation warnings) |
 | `proxy_tls_cert_expiry_seconds` | Gauge | -- | TLS certificate expiry as unix timestamp |
 | `proxy_upstream_connect_errors_total` | Counter | `service` | Upstream connection failures per service |
-| `proxy_rate_limit_rejected_total` | Counter | `host` | Rate limit rejections; the `host` label carries the route's backend service, matching `proxy_requests_total` |
-| `proxy_circuit_breaker_state` | Gauge | `service` | Circuit breaker state per service: 0=closed, 1=open, 2=half-open |
+| `proxy_upstream_ejections_total` | Counter | `service` | Endpoints passively ejected after failures |
 | `config_last_update_timestamp` | Gauge | -- | Unix timestamp of the last config update from the controller |
 | `grpc_stream_connected` | Gauge | -- | 1 if the gRPC stream to the controller is connected, 0 if disconnected |
 
@@ -260,11 +241,11 @@ dataplane:
 
 - **Propagation.** A valid W3C `traceparent` from the client is continued; otherwise the span starts a new trace. The backend always receives a `traceparent` naming the gateway's span as its parent, so its own spans nest under it. A client `tracestate` passes through with the trace it belongs to and is dropped when the span starts a new trace.
 - **Sampling.** The standard samplers (`always_on`, `always_off`, `traceidratio`, and their `parentbased_` forms). The default, `parentbased_always_on`, follows the client's sampled flag and samples every new trace. An unsampled request still propagates its context with the flag cleared.
-- **Span contents.** A `SERVER` span named after the method, with `http.request.method`, `url.path`, `url.scheme`, `server.address`, `client.address`, `user_agent.original`, `http.response.status_code`, `portus.backend.service` and `portus.backend.port`. A 5xx, or no response at all, marks it as an error. The resource carries `service.name=portus-dataplane`, `k8s.namespace.name` and `gateway.name`.
-- **What is not traced.** Requests the gateway answers itself (redirects, auth refusals, rate limits, CORS preflights) have no span.
+- **Span contents.** A `SERVER` span named after the method, with `http.request.method`, `url.path`, `url.scheme`, `server.address`, `client.address`, `user_agent.original`, `http.response.status_code`, `minkgw.backend.service` and `minkgw.backend.port`. A 5xx, or no response at all, marks it as an error. The resource carries `service.name=minkgw-dataplane`, `k8s.namespace.name` and `gateway.name`.
+- **What is not traced.** Requests the gateway answers itself (redirects, CORS preflights, 404/421/413) have no span.
 - **Export.** Spans are batched (up to 512, at least every 5 s) on a thread of their own. When the collector is down or the 8192-span queue is full, spans are dropped and the pod logs a warning; requests are never held up.
 
-Standalone and hand-run pods read the same standard variables: `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`), `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_TIMEOUT`. `OTEL_SDK_DISABLED=true` or `OTEL_TRACES_EXPORTER=none` turn tracing off. The chart does not yet pass collector headers, so a collector that needs an auth header is reachable from standalone mode only.
+The dataplane reads standard `OTEL_*` variables: `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`), `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_TIMEOUT`. `OTEL_SDK_DISABLED=true` or `OTEL_TRACES_EXPORTER=none` turn tracing off.
 
 ## Troubleshooting
 
@@ -275,7 +256,7 @@ Standalone and hand-run pods read the same standard variables: `OTEL_EXPORTER_OT
 **What to check**: Look at the controller logs for `PANIC` or `BUG` messages. The compilation loop runs on a dedicated thread with its own tokio runtime. If it panics, the controller logs `BUG: compilation_loop exited -- no more configs will be sent to data planes`. The controller process stays alive (reconcilers still run), but no new compiled config is produced.
 
 ```bash
-kubectl logs -n portus deploy/portus-controller | grep -E 'PANIC|BUG|compilation_loop'
+kubectl logs -n minkgw deploy/minkgw-controller | grep -E 'PANIC|BUG|compilation_loop'
 ```
 
 If you see the BUG message, the controller needs a restart. File a bug with the preceding panic backtrace.
@@ -287,8 +268,8 @@ If you see the BUG message, the controller needs a restart. File a bug with the 
 **What to check**: The dataplane reconnects automatically with backoff, so brief disconnects during controller restarts are normal. Persistent disconnects usually mean the controller Service is unreachable or the controller pod is crash-looping.
 
 ```bash
-kubectl logs -n portus -l app.kubernetes.io/component=dataplane --tail=50 | grep -i stream
-kubectl get pods -n portus -l app.kubernetes.io/component=controller
+kubectl logs -n minkgw -l app.kubernetes.io/component=dataplane --tail=50 | grep -i stream
+kubectl get pods -n minkgw -l app.kubernetes.io/component=controller
 ```
 
 The gRPC connection uses HTTP/2 keepalives (15s interval, 60s timeout) and adaptive flow control. If you're seeing disconnects across a service mesh or network policy boundary, make sure port 50051 TCP is allowed between dataplane and controller pods.
@@ -300,7 +281,7 @@ The gRPC connection uses HTTP/2 keepalives (15s interval, 60s timeout) and adapt
 **What to check**: Look for `tls_updated` in the dataplane's applied config logs. When the controller pushes a config that includes TLS certificate data, the dataplane logs whether it applied the cert successfully.
 
 ```bash
-kubectl logs -n portus -l app.kubernetes.io/component=dataplane --tail=100 | grep -i tls
+kubectl logs -n minkgw -l app.kubernetes.io/component=dataplane --tail=100 | grep -i tls
 ```
 
 Common causes:
@@ -315,11 +296,11 @@ Common causes:
 **What to check**: The controller logs the compiled config summary each time it recompiles. Look for the route count:
 
 ```bash
-kubectl logs -n portus deploy/portus-controller | grep -i 'compiled'
+kubectl logs -n minkgw deploy/minkgw-controller | grep -i 'compiled'
 ```
 
 If the route count is 0 or lower than expected:
-- Check that the route's `parentRefs` reference a Gateway with the correct `gatewayClassName` (`portus-gateway` by default).
+- Check that the route's `parentRefs` reference a Gateway with the correct `gatewayClassName` (`minkgw` by default).
 - Check that the Gateway's listeners match the route's hostnames and ports.
 - Check the route's status conditions for `Accepted` and `ResolvedRefs`.
 - If using cross-namespace references, ensure a ReferenceGrant exists in the target namespace.
@@ -338,7 +319,7 @@ kubectl get gateways -A
 **Cause**: The dataplane waits 60 seconds for the first config from the controller on startup. If the controller is not reachable, the dataplane exits.
 
 **What to check**:
-- Is the controller pod running? `kubectl get pods -n portus`
+- Is the controller pod running? `kubectl get pods -n minkgw`
 - Can the dataplane resolve the controller Service? The default address is `<release>-controller:50051`.
 - Is there a NetworkPolicy blocking port 50051 between the components?
 

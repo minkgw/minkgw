@@ -1,9 +1,9 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "portus-gateway.controllerServiceName" . }}
+  name: {{ include "minkgw.controllerServiceName" . }}
   labels:
-    {{- include "portus-gateway.labels" . | nindent 4 }}
+    {{- include "minkgw.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
 spec:
   type: ClusterIP
@@ -13,5 +13,5 @@ spec:
       targetPort: grpc
       protocol: TCP
   selector:
-    {{- include "portus-gateway.selectorLabels" . | nindent 4 }}
+    {{- include "minkgw.selectorLabels" . | nindent 4 }}
     app.kubernetes.io/component: controller

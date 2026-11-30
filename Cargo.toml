@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/portus-types", "crates/portus-controller", "crates/portus-dataplane-core", "crates/portus-dataplane", "crates/portus-ledger"]
+members = ["crates/minkgw-types", "crates/minkgw-controller", "crates/minkgw-dataplane-core", "crates/minkgw-dataplane"]
 resolver = "3"
 
 [workspace.package]
@@ -17,10 +17,8 @@ serde_yaml_ng = "0.10"
 schemars = "1"
 arc-swap = "1"
 prometheus = { version = "0.14", default-features = false }
-async-trait = "0.1"
 log = "0.4"
 env_logger = "0.11"
-tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-log = "0.2"
 mimalloc = "0.1"
@@ -32,7 +30,6 @@ tokio-rustls = "0.26"
 rustls-pemfile = "2"
 rustls-pki-types = "1"
 x509-parser = { version = "0.18", default-features = false }
-notify = { version = "8", default-features = false, features = ["macos_kqueue"] }
 
 # NEW for Phase 7 (Gateway API)
 # gateway-api: deferred -- 0.19 requires kube 2.x/k8s-openapi 0.26, incompatible with workspace kube 3.x/k8s-openapi 0.27
@@ -45,18 +42,12 @@ tonic-build = "0.14"
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
 prost = "0.14"
-prost-types = "0.14"
 tokio-stream = { version = "0.1", features = ["sync"] }
 dashmap = "6.1"
-memchr = "2"
 crossbeam-queue = "0.3"
-sha2 = "0.10"
-axum = "0.8"
-rusqlite = { version = "0.37", features = ["bundled"] }
 arrayvec = "0.7"
 regex = "1"
 hashbrown = "0.17"
-arcstr = "1"
 
 [profile.release]
 opt-level = 3

@@ -1,0 +1,19 @@
+[package]
+name = "minkgw-types"
+version = "0.4.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Shared protobuf types for minkgw API proxy"
+license = "Apache-2.0"
+repository = "https://github.com/minkgw/minkgw"
+keywords = ["protobuf", "gateway-api", "types"]
+categories = ["network-programming"]
+
+[dependencies]
+prost = { workspace = true }
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
+
+[build-dependencies]
+tonic-build = { workspace = true }
+tonic-prost-build = { workspace = true }

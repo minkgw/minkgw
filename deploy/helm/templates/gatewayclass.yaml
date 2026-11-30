@@ -3,6 +3,6 @@ kind: GatewayClass
 metadata:
   name: {{ .Values.controller.gatewayClassName }}
   labels:
-    {{- include "portus-gateway.labels" . | nindent 4 }}
+    {{- include "minkgw.labels" . | nindent 4 }}
 spec:
   controllerName: {{ .Values.controller.controllerName }}

@@ -1,9 +1,9 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "portus-gateway.fullname" . }}-controller
+  name: {{ include "minkgw.fullname" . }}-controller
   labels:
-    {{- include "portus-gateway.labels" . | nindent 4 }}
+    {{- include "minkgw.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
 spec:
   replicas: {{ .Values.controller.replicas }}
@@ -14,15 +14,15 @@ spec:
     type: Recreate
   selector:
     matchLabels:
-      {{- include "portus-gateway.selectorLabels" . | nindent 6 }}
+      {{- include "minkgw.selectorLabels" . | nindent 6 }}
       app.kubernetes.io/component: controller
   template:
     metadata:
       labels:
-        {{- include "portus-gateway.selectorLabels" . | nindent 8 }}
+        {{- include "minkgw.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: controller
     spec:
-      serviceAccountName: {{ include "portus-gateway.serviceAccountName" . }}
+      serviceAccountName: {{ include "minkgw.serviceAccountName" . }}
       # Enough for the controller to release its Lease on SIGTERM.
       terminationGracePeriodSeconds: 20
       securityContext:
@@ -31,7 +31,7 @@ spec:
         - name: controller
           securityContext:
             {{- toYaml .Values.controller.containerSecurityContext | nindent 12 }}
-          image: {{ include "portus-gateway.controllerImage" . | quote }}
+          image: {{ include "minkgw.controllerImage" . | quote }}
           imagePullPolicy: {{ .Values.controller.image.pullPolicy }}
           ports:
             - name: grpc
@@ -48,63 +48,58 @@ spec:
             - name: CONTROLLER_NAME
               value: {{ .Values.controller.controllerName }}
             # Per-Gateway dataplane provisioning template (see dataplane in values.yaml)
-            - name: PORTUS_NAMESPACE
+            - name: MINKGW_NAMESPACE
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-            - name: PORTUS_DATAPLANE_IMAGE
-              value: {{ include "portus-gateway.dataplaneImage" . | quote }}
-            - name: PORTUS_DATAPLANE_PULL_POLICY
+            - name: MINKGW_DATAPLANE_IMAGE
+              value: {{ include "minkgw.dataplaneImage" . | quote }}
+            - name: MINKGW_DATAPLANE_PULL_POLICY
               value: {{ .Values.dataplane.image.pullPolicy | quote }}
-            - name: PORTUS_DATAPLANE_REPLICAS
+            - name: MINKGW_DATAPLANE_REPLICAS
               value: {{ .Values.dataplane.replicasPerGateway | default 2 | quote }}
-            - name: PORTUS_DATAPLANE_SERVICE_TYPE
+            - name: MINKGW_DATAPLANE_SERVICE_TYPE
               value: {{ .Values.dataplane.service.type | default "LoadBalancer" | quote }}
             {{- if .Values.dataplane.service.annotations }}
-            - name: PORTUS_DATAPLANE_SERVICE_ANNOTATIONS
+            - name: MINKGW_DATAPLANE_SERVICE_ANNOTATIONS
               value: {{ range $k, $v := .Values.dataplane.service.annotations }}{{ $k }}={{ $v }},{{ end }}
             {{- end }}
-            - name: PORTUS_CONTROLLER_ADDR
-              value: {{ .Values.dataplane.controllerUrl | default (printf "%s.%s:%d" (include "portus-gateway.controllerServiceName" .) .Release.Namespace (.Values.controller.grpcPort | int)) | quote }}
+            - name: MINKGW_CONTROLLER_ADDR
+              value: {{ .Values.dataplane.controllerUrl | default (printf "%s.%s:%d" (include "minkgw.controllerServiceName" .) .Release.Namespace (.Values.controller.grpcPort | int)) | quote }}
             {{- if .Values.grpcTls.enabled }}
             # Copied into each Gateway's namespace for its dataplane pods.
-            - name: PORTUS_GRPC_TLS_SECRET
-              value: {{ include "portus-gateway.grpcTlsSecretName" . | quote }}
+            - name: MINKGW_GRPC_TLS_SECRET
+              value: {{ include "minkgw.grpcTlsSecretName" . | quote }}
             {{- end }}
-            - name: PORTUS_DATAPLANE_LOG_LEVEL
+            - name: MINKGW_DATAPLANE_LOG_LEVEL
               value: {{ .Values.dataplane.logLevel | quote }}
-            - name: PORTUS_DATAPLANE_ACCESS_LOG
+            - name: MINKGW_DATAPLANE_ACCESS_LOG
               value: {{ .Values.dataplane.accessLog | default false | quote }}
             {{- if .Values.dataplane.threads }}
-            - name: PORTUS_DATAPLANE_THREADS
+            - name: MINKGW_DATAPLANE_THREADS
               value: {{ .Values.dataplane.threads | quote }}
             {{- end }}
             {{- with .Values.dataplane.tracing }}
             {{- if .endpoint }}
-            - name: PORTUS_DATAPLANE_OTLP_ENDPOINT
+            - name: MINKGW_DATAPLANE_OTLP_ENDPOINT
               value: {{ .endpoint | quote }}
             {{- if .sampler }}
-            - name: PORTUS_DATAPLANE_TRACES_SAMPLER
+            - name: MINKGW_DATAPLANE_TRACES_SAMPLER
               value: {{ .sampler | quote }}
             {{- end }}
             {{- if .samplerArg }}
-            - name: PORTUS_DATAPLANE_TRACES_SAMPLER_ARG
+            - name: MINKGW_DATAPLANE_TRACES_SAMPLER_ARG
               value: {{ .samplerArg | quote }}
             {{- end }}
             {{- end }}
             {{- end }}
-            {{- if .Values.aiGateway.enabled }}
-            # Data planes report AI usage records here.
-            - name: PORTUS_DATAPLANE_LEDGER_ADDR
-              value: {{ include "portus-gateway.ledgerAddr" . | quote }}
-            {{- end }}
             # Per-Gateway dataplane pods run under their namespace's default
             # ServiceAccount with token automount disabled; they need no API access.
-            - name: PORTUS_DATAPLANE_CPU_REQUEST
+            - name: MINKGW_DATAPLANE_CPU_REQUEST
               value: {{ .Values.dataplane.resources.requests.cpu | quote }}
-            - name: PORTUS_DATAPLANE_MEMORY_REQUEST
+            - name: MINKGW_DATAPLANE_MEMORY_REQUEST
               value: {{ .Values.dataplane.resources.requests.memory | quote }}
-            - name: PORTUS_DATAPLANE_MEMORY_LIMIT
+            - name: MINKGW_DATAPLANE_MEMORY_LIMIT
               value: {{ .Values.dataplane.resources.limits.memory | quote }}
             {{- if .Values.grpcTls.enabled }}
             - name: GRPC_TLS_CERT
@@ -138,5 +133,5 @@ spec:
       volumes:
         - name: grpc-tls
           secret:
-            secretName: {{ include "portus-gateway.grpcTlsSecretName" . }}
+            secretName: {{ include "minkgw.grpcTlsSecretName" . }}
       {{- end }}

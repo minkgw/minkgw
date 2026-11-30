@@ -1,9 +1,8 @@
 # Release: a `vX.Y.Z` tag publishes multi-arch images and the Helm chart to GHCR.
 #
-#   ghcr.io/portus-gateway/controller:X.Y.Z (+ latest)   linux/amd64, linux/arm64
-#   ghcr.io/portus-gateway/dataplane:X.Y.Z  (+ latest)   linux/amd64, linux/arm64
-#   ghcr.io/portus-gateway/ledger:X.Y.Z     (+ latest)   linux/amd64, linux/arm64
-#   oci://ghcr.io/portus-gateway/charts/portus-gateway   version X.Y.Z
+#   ghcr.io/minkgw/controller:X.Y.Z (+ latest)   linux/amd64, linux/arm64
+#   ghcr.io/minkgw/dataplane:X.Y.Z  (+ latest)   linux/amd64, linux/arm64
+#   oci://ghcr.io/minkgw/charts/minkgw   version X.Y.Z
 #
 # Each architecture builds natively on its own runner (no QEMU) and pushes by
 # digest; a manifest list then joins them under the version tag. The chart's
@@ -19,7 +18,7 @@ permissions:
   packages: write
 
 env:
-  IMAGE_NS: ghcr.io/portus-gateway
+  IMAGE_NS: ghcr.io/minkgw
 
 jobs:
   images:
@@ -32,7 +31,7 @@ jobs:
       # native runner. (An include that itself introduced `arch` let the
       # second entry overwrite the first, and v0.2.0's first run built arm64 only.)
       matrix:
-        component: [controller, dataplane, ledger]
+        component: [controller, dataplane]
         arch: [amd64, arm64]
         include:
           - arch: amd64
@@ -76,7 +75,7 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        component: [controller, dataplane, ledger]
+        component: [controller, dataplane]
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -122,7 +121,7 @@ jobs:
           helm lint deploy/helm
           helm package deploy/helm --destination /tmp/chart
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
-          helm push "/tmp/chart/portus-gateway-$VERSION.tgz" "oci://$IMAGE_NS/charts"
+          helm push "/tmp/chart/minkgw-$VERSION.tgz" "oci://$IMAGE_NS/charts"
 
   release:
     name: github release
@@ -142,11 +141,11 @@ jobs:
           \`\`\`bash
           kubectl apply --server-side --force-conflicts \\
             -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.2/experimental-install.yaml
-          helm install portus oci://$IMAGE_NS/charts/portus-gateway --version $VERSION \\
-            --namespace portus --create-namespace
+          helm install minkgw oci://$IMAGE_NS/charts/minkgw --version $VERSION \\
+            --namespace minkgw --create-namespace
           \`\`\`
 
-          Images: \`$IMAGE_NS/controller:$VERSION\`, \`$IMAGE_NS/dataplane:$VERSION\`, \`$IMAGE_NS/ledger:$VERSION\` (linux/amd64, linux/arm64).
+          Images: \`$IMAGE_NS/controller:$VERSION\`, \`$IMAGE_NS/dataplane:$VERSION\` (linux/amd64, linux/arm64).
 
           See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/$GITHUB_REF_NAME/CHANGELOG.md) for what changed.
           NOTES

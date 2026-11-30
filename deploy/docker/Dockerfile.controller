@@ -15,12 +15,12 @@ COPY proto/ proto/
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=cargo-target-controller-release,target=/src/target \
-    cargo build --release -p portus-controller \
-    && mkdir -p /out && cp /src/target/release/portus-controller /out/portus-controller
+    cargo build --release -p minkgw-controller \
+    && mkdir -p /out && cp /src/target/release/minkgw-controller /out/minkgw-controller
 
 FROM scratch
 
-COPY --from=builder /out/portus-controller /controller
+COPY --from=builder /out/minkgw-controller /controller
 
 USER 1000
 
