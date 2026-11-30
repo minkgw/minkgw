@@ -104,27 +104,21 @@ nightly when `main` advances) or locally via `make conformance-run`.
 
 ## Architecture
 
-```
-                    ┌──────────────────────────────────┐
-                    │         Kubernetes API            │
-                    │  Gateway  HTTPRoute  GRPCRoute    │
-                    │  TLSRoute TCPRoute   UDPRoute     │
-                    │  ListenerSet  BackendTLSPolicy    │
-                    └──────────┬───────────────────────┘
-                               │ watch
-                    ┌──────────▼───────────────────────┐
-                    │        minkgw-controller          │
-                    │  Reconcilers → ConfigStore        │
-                    │       → compile_config()          │
-                    │       → CompiledConfig (proto)    │
-                    └──────────┬───────────────────────┘
-                               │ gRPC stream (mTLS)
-              ┌────────────────┼────────────────┐
-              ▼                ▼                ▼
-     ┌────────────┐   ┌────────────┐   ┌────────────┐
-     │  dataplane │   │  dataplane │   │  dataplane │
-     │   (rama)   │   │   (rama)   │   │   (rama)   │
-     └────────────┘   └────────────┘   └────────────┘
+```mermaid
+flowchart TD
+    subgraph K8s["Kubernetes API"]
+        L7["Gateway · ListenerSet · HTTPRoute · GRPCRoute"]
+        L4["TLSRoute · TCPRoute · UDPRoute · BackendTLSPolicy"]
+    end
+
+    subgraph Controller["minkgw-controller"]
+        Reconcilers["Reconcilers"] --> Store["ConfigStore"] --> Compiler["compile_config()"]
+    end
+
+    K8s -- "watch" --> Controller
+    Controller -- "CompiledConfig over mTLS gRPC" --> DP1["dataplane (Rama)"]
+    Controller -- "CompiledConfig over mTLS gRPC" --> DP2["dataplane (Rama)"]
+    Controller -- "CompiledConfig over mTLS gRPC" --> DP3["dataplane (Rama)"]
 ```
 
 The **controller** watches Gateway API CRDs via the kube-rs runtime and provisions a dataplane

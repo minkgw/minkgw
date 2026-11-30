@@ -4,66 +4,56 @@ minkgw is a Kubernetes Gateway API implementation in Rust; its data plane serves
 
 ## System Overview
 
-```
-                         Kubernetes API Server
-                                 |
-                    watches (kube-rs controllers)
-                                 |
-                                 v
-  +----------------------------------------------------------+
-  |                     minkgw-controller                      |
-  |                                                          |
-  |  +-------------------+    +---------------------------+  |
-  |  | Main Tokio Runtime|    | Compilation Thread        |  |
-  |  |                   |    | (dedicated OS thread,     |  |
-  |  | GatewayClass  ----+--->| single-thread tokio RT)   |  |
-  |  | Gateway       ----|    |                           |  |
-  |  | HTTPRoute     ----|    | change_notify.notified()  |  |
-  |  | GRPCRoute     ----|    | 100ms debounce            |  |
-  |  | TLSRoute      ----|    | compile_config()          |  |
-  |  | TCPRoute      ----|    | fingerprint check         |  |
-  |  | EndpointSlice ----|    | watch::Sender::send()     |  |
-  |  | Service       ----|    +---------------------------+  |
-  |  | Secret        ----|                                   |
-  |  | ReferenceGrant---|    +---------------------------+   |
-  |  | BackendTLS    ---|    | gRPC Server Thread        |   |
-  |  | ListenerSet   ---|    | (dedicated OS thread,     |   |
-  |  +-------------------+   |  multi-thread(2) tokio)   |   |
-  |           |              |                           |   |
-  |           v              | WatchStream -> proto      |   |
-  |    +-------------+       | StreamConfig RPC          |   |
-  |    | ConfigStore |------>+---------------------------+   |
-  |    | (DashMap)   |                                       |
-  +----------------------------------------------------------+
-                                 |
-                          gRPC stream (proto)
-                                 |
-                                 v
-  +----------------------------------------------------------+
-  |        minkgw-dataplane (core + Rama adapter)            |
-  |                                                          |
-  |  +----------------------------+                          |
-  |  | Config Receiver Thread     |                          |
-  |  | (dedicated OS thread,      |                          |
-  |  |  single-thread tokio RT)   |                          |
-  |  |                            |                          |
-  |  | connect_and_stream()       |                          |
-  |  | build_listener_buckets     |                          |
-  |  | build_lb_map_from_proto    |                          |
-  |  | ArcSwap::store()  ---------+---> ProxySnapshot        |
-  |  +----------------------------+     ServiceLbMap         |
-  |                                     L4Config             |
-  |                                     TlsCertSlot          |
-  |                                         |                |
-  |          +------------------------------+--------+       |
-  |          |              |               |        |       |
-  |          v              v               v        v       |
-  |    +-----------+  +-----------+  +----------+ +------+   |
-  |    | Rama      |  | Rama      |  | SNI Mux  | | L4   |   |
-  |    | HTTP :80  |  | HTTPS     |<-| :443 TCP | | Proxy|   |
-  |    | (h2c)     |  | (hand-off)|  | (peek)   | | :NNN |   |
-  |    +-----------+  +-----------+  +----------+ +------+   |
-  +----------------------------------------------------------+
+```mermaid
+flowchart TD
+    K8s["Kubernetes API Server"]
+
+    subgraph Controller["minkgw-controller"]
+        direction TB
+        subgraph MainRT["Main Tokio Runtime — kube-rs controllers"]
+            GWReconcilers["GatewayClass · Gateway · ListenerSet · ReferenceGrant · BackendTLSPolicy"]
+            RouteReconcilers["HTTPRoute · GRPCRoute · TLSRoute · TCPRoute · UDPRoute"]
+            CoreReconcilers["EndpointSlice · Service · Secret · ConfigMap · Namespace"]
+        end
+
+        Store["ConfigStore (DashMap)"]
+
+        subgraph CompileRT["Compilation Thread — single-thread tokio RT"]
+            Compile["change_notify → 100ms debounce → compile_config() → fingerprint → watch::Sender"]
+        end
+
+        subgraph GrpcRT["gRPC Server Thread — 2-worker tokio RT"]
+            GrpcServer["WatchStream → StreamConfig RPC"]
+        end
+
+        MainRT --> Store
+        Store --> Compile
+        Compile --> GrpcServer
+    end
+
+    subgraph Dataplane["minkgw-dataplane — core + Rama adapter"]
+        direction TB
+        subgraph ReceiverRT["Config Receiver Thread — single-thread tokio RT"]
+            Receiver["connect_and_stream() → build_listener_buckets · build_lb_map_from_proto → ArcSwap::store()"]
+        end
+
+        Slots["ArcSwap Slots: ProxySnapshot · ServiceLbMap · L4Config · TlsCertSlot"]
+
+        RamaHTTP["Rama HTTP :80 (h2c)"]
+        RamaHTTPS["Rama HTTPS (hand-off)"]
+        SniMux["SNI Mux :443 TCP (peek)"]
+        L4Proxy["L4 / UDP Proxy :NNN"]
+
+        Receiver --> Slots
+        Slots --> RamaHTTP
+        Slots --> RamaHTTPS
+        Slots --> SniMux
+        Slots --> L4Proxy
+        SniMux -- "hand-off" --> RamaHTTPS
+    end
+
+    K8s -- "watches" --> MainRT
+    GrpcServer -- "CompiledConfig gRPC stream (mTLS)" --> Receiver
 ```
 
 The system has three distinct runtime boundaries in each binary, all isolated by OS threads with their own single-threaded tokio runtimes. This isolation is deliberate — it guarantees that reconciler storms can't starve the compilation loop, and that neither can starve the gRPC server.
@@ -241,35 +231,22 @@ Mirror backends are fire-and-forget. The router spawns a tokio task per mirror t
 
 An HTTPS or TLS listener port is shared between three modes of traffic, and the SNI decision (`l4_proxy::handle_l4_connection`, `sni_mux_decision_for_port`) sorts them out per port. The listener manager accepts the raw TCP connection and peeks the ClientHello to extract the SNI extension without consuming bytes from the socket. `:443` below stands for any such port.
 
-```
-  Client
-    |
-    |  TLS ClientHello (SNI: foo.example.com)
-    v
-+-------------------------------------------+
-|           SNI Multiplexer (:443)          |
-|                                           |
-|   peek 4KB -> extract SNI via rustls      |
-|   sni_mux_decision():                     |
-|                                           |
-|   1. Find best matching TLS listener      |
-|      (exact > *.subdomain > *.tld > any)  |
-|   2. Look up route within that listener   |
-|                                           |
-|   Decision:                               |
-|   +-- Passthrough: copy_bidirectional     |
-|   |   to backend (TLS untouched)          |
-|   |                                       |
-|   +-- TlsTerminate: accept TLS handshake, |
-|   |   then copy_bidirectional plaintext   |
-|   |   to backend (TLSRoute Terminate)     |
-|   |                                       |
-|   +-- Terminate: hand the socket to       |
-|   |   Rama HTTPS (in-process channel)     |
-|   |                                       |
-|   +-- Reject: drop connection             |
-|       (SNI matches listener but no route) |
-+-------------------------------------------+
+```mermaid
+flowchart TD
+    Client["Client"] -- "TLS ClientHello (SNI: foo.example.com)" --> Peek
+
+    subgraph Mux["SNI Multiplexer (:443)"]
+        Peek["Peek 4KB → extract SNI via rustls"]
+        Match["1. Find best matching TLS listener (exact > *.subdomain > *.tld > any)"]
+        Lookup["2. Look up route within that listener"]
+        Decide{"sni_mux_decision()"}
+        Peek --> Match --> Lookup --> Decide
+    end
+
+    Decide -- "Passthrough" --> Passthrough["copy_bidirectional to backend (TLS untouched)"]
+    Decide -- "TlsTerminate" --> TlsTerminate["Accept TLS handshake → copy_bidirectional plaintext (TLSRoute Terminate)"]
+    Decide -- "Terminate" --> Terminate["Hand socket to Rama HTTPS (in-process channel)"]
+    Decide -- "Reject" --> Reject["Drop connection (SNI matches listener, no route)"]
 ```
 
 The decision logic in `sni_mux_decision()`:
