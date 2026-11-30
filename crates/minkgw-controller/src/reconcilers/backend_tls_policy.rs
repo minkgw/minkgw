@@ -250,14 +250,17 @@ pub fn reconcile_inner(
     Ok(conditions)
 }
 
-/// Find which Gateways are ancestors of this BackendTLSPolicy.
-/// An ancestor Gateway is one that has accepted routes referencing the target Service(s).
-pub fn find_ancestor_gateways(
+/// Find all Gateways that are ancestors of this BackendTLSPolicy in
+/// deterministic sorted order, without capping at [`MAX_POLICY_ANCESTORS`].
+fn collect_ancestor_gateways(
     policy: &BackendTLSPolicy,
     store: &ConfigStore,
 ) -> Vec<(String, String)> {
     let namespace = policy.metadata.namespace.as_deref().unwrap_or_default();
-    let target_services: Vec<(String, String)> = policy.spec.target_refs.iter()
+    let target_services: Vec<(String, String)> = policy
+        .spec
+        .target_refs
+        .iter()
         .map(|t| (namespace.to_string(), t.name.clone()))
         .collect();
 
@@ -266,7 +269,9 @@ pub fn find_ancestor_gateways(
         let route = entry.value();
         let references_target = route.rules.iter().any(|rule| {
             rule.backend_refs.iter().any(|br| {
-                target_services.iter().any(|(ns, name)| br.namespace == *ns && br.name == *name)
+                target_services
+                    .iter()
+                    .any(|(ns, name)| br.namespace == *ns && br.name == *name)
             })
         });
         if references_target {
@@ -295,9 +300,17 @@ pub fn find_ancestor_gateways(
         }
     }
 
-    // `status.ancestors` allows at most 16 items; deterministic order so the
-    // truncation and the status diff are stable across reconciles.
     ancestors.sort();
+    ancestors
+}
+
+/// Find which Gateways are ancestors of this BackendTLSPolicy, capped at
+/// [`MAX_POLICY_ANCESTORS`].
+pub fn find_ancestor_gateways(
+    policy: &BackendTLSPolicy,
+    store: &ConfigStore,
+) -> Vec<(String, String)> {
+    let mut ancestors = collect_ancestor_gateways(policy, store);
     ancestors.truncate(MAX_POLICY_ANCESTORS);
     ancestors
 }
@@ -305,11 +318,37 @@ pub fn find_ancestor_gateways(
 /// Gateway API `PolicyStatus.ancestors` `MaxItems`.
 pub const MAX_POLICY_ANCESTORS: usize = 16;
 
+/// Single source of truth for how `status.ancestors` is partitioned under the
+/// 16-item API limit, used identically by payload serialization, diffing, and
+/// overflow signaling.
+struct AncestorStatusPlan<'a> {
+    foreign: Vec<&'a PolicyAncestorStatus>,
+    publishable: Vec<(String, String)>,
+    unrepresentable: Vec<(String, String)>,
+}
+
+fn plan_ancestor_status<'a>(
+    existing_ancestors: &'a [PolicyAncestorStatus],
+    desired_ancestors: &[(String, String)],
+) -> AncestorStatusPlan<'a> {
+    let foreign: Vec<&PolicyAncestorStatus> = existing_ancestors
+        .iter()
+        .filter(|a| a.controller_name != CONTROLLER_NAME)
+        .take(MAX_POLICY_ANCESTORS)
+        .collect();
+    let available = MAX_POLICY_ANCESTORS.saturating_sub(foreign.len());
+    let split = desired_ancestors.len().min(available);
+    AncestorStatusPlan {
+        foreign,
+        publishable: desired_ancestors[..split].to_vec(),
+        unrepresentable: desired_ancestors[split..].to_vec(),
+    }
+}
+
 fn build_status_payload(
     name: &str,
     namespace: &str,
-    existing_ancestors: &[PolicyAncestorStatus],
-    ancestor_gateways: &[(String, String)],
+    plan: &AncestorStatusPlan<'_>,
     desired_conditions: &[Condition],
 ) -> serde_json::Value {
     let conditions_json: Vec<_> = desired_conditions
@@ -326,7 +365,7 @@ fn build_status_payload(
         })
         .collect();
 
-    let ours = ancestor_gateways.iter().map(|(gw_ns, gw_name)| {
+    let ours = plan.publishable.iter().map(|(gw_ns, gw_name)| {
         json!({
             "ancestorRef": {
                 "group": "gateway.networking.k8s.io",
@@ -339,12 +378,11 @@ fn build_status_payload(
         })
     });
 
-    let ancestors_json: Vec<_> = existing_ancestors
+    let ancestors_json: Vec<_> = plan
+        .foreign
         .iter()
-        .filter(|a| a.controller_name != CONTROLLER_NAME)
         .filter_map(|a| serde_json::to_value(a).ok())
         .chain(ours)
-        .take(MAX_POLICY_ANCESTORS)
         .collect();
 
     json!({
@@ -358,7 +396,7 @@ fn build_status_payload(
 fn own_ancestor_conditions(
     existing_ancestors: &[PolicyAncestorStatus],
     policy_namespace: &str,
-    desired_ancestors: &[(String, String)],
+    publishable_ancestors: &[(String, String)],
     desired_conditions: &[Condition],
 ) -> Vec<Condition> {
     let existing_ours: Vec<&PolicyAncestorStatus> = existing_ancestors
@@ -366,7 +404,7 @@ fn own_ancestor_conditions(
         .filter(|a| a.controller_name == CONTROLLER_NAME)
         .collect();
 
-    if desired_ancestors.is_empty() && existing_ours.is_empty() {
+    if publishable_ancestors.is_empty() && existing_ours.is_empty() {
         return desired_conditions.to_vec();
     }
 
@@ -379,7 +417,7 @@ fn own_ancestor_conditions(
             )
         })
         .collect();
-    let desired_refs: Vec<(&str, &str)> = desired_ancestors
+    let desired_refs: Vec<(&str, &str)> = publishable_ancestors
         .iter()
         .map(|(ns, name)| (ns.as_str(), name.as_str()))
         .collect();
@@ -401,6 +439,47 @@ fn own_ancestor_conditions(
     Vec::new()
 }
 
+/// Build a Kubernetes core `v1/Event` signaling on an ancestor Gateway that a
+/// BackendTLSPolicy could not be represented in `status.ancestors` because the
+/// 16-item API limit was reached.
+fn build_unrepresentable_ancestor_event(
+    policy_namespace: &str,
+    policy_name: &str,
+    gw_namespace: &str,
+    gw_name: &str,
+) -> (String, serde_json::Value) {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    (policy_namespace, policy_name, gw_namespace, gw_name).hash(&mut hasher);
+    let event_name = format!("minkgw-btls-limit-{:016x}", hasher.finish());
+    let payload = json!({
+        "apiVersion": "v1",
+        "kind": "Event",
+        "metadata": {
+            "name": event_name,
+            "namespace": gw_namespace,
+        },
+        "involvedObject": {
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "namespace": gw_namespace,
+            "name": gw_name,
+        },
+        "type": "Warning",
+        "reason": "PolicyAncestorLimitExceeded",
+        "message": format!(
+            "BackendTLSPolicy {policy_namespace}/{policy_name} cannot add Gateway {gw_namespace}/{gw_name} to status.ancestors (limit {MAX_POLICY_ANCESTORS} reached); policy is unimplementable for this ancestor"
+        ),
+        "reportingComponent": CONTROLLER_NAME,
+        "source": {
+            "component": CONTROLLER_NAME,
+        },
+    });
+    (event_name, payload)
+}
+
 pub async fn reconcile_backend_tls_policy(
     policy: Arc<BackendTLSPolicy>,
     ctx: Arc<ReconcileContext>,
@@ -416,28 +495,25 @@ pub async fn reconcile_backend_tls_policy(
     let name = policy.metadata.name.as_deref().unwrap_or_default();
     let namespace = policy.metadata.namespace.as_deref().unwrap_or_default();
 
-    // BackendTLSPolicy uses per-ancestor status format.
-    let ancestor_gateways = find_ancestor_gateways(&policy, &ctx.store);
+    // BackendTLSPolicy uses per-ancestor status format (max 16 items).
+    // Compute the publishable slice once so serialization, diffing, and
+    // overflow signaling agree on the exact same ancestor set.
+    let all_ancestors = collect_ancestor_gateways(&policy, &ctx.store);
     let existing_ancestors: &[PolicyAncestorStatus] = policy
         .status
         .as_ref()
         .map(|s| s.ancestors.as_slice())
         .unwrap_or(&[]);
+    let plan = plan_ancestor_status(existing_ancestors, &all_ancestors);
 
-    let desired_status = build_status_payload(
-        name,
-        namespace,
-        existing_ancestors,
-        &ancestor_gateways,
-        &desired_conditions,
-    );
-
+    let desired_status = build_status_payload(name, namespace, &plan, &desired_conditions);
     let current_conditions = own_ancestor_conditions(
         existing_ancestors,
         namespace,
-        &ancestor_gateways,
+        &plan.publishable,
         &desired_conditions,
     );
+    let status_will_patch = !status::conditions_equal(&current_conditions, &desired_conditions);
 
     let api: Api<BackendTLSPolicy> = Api::namespaced(ctx.client.clone(), namespace);
     if let Err(e) = status::patch_status_if_changed(
@@ -458,6 +534,37 @@ pub async fn reconcile_backend_tls_policy(
             e
         );
         return Err(e.into());
+    }
+
+    if !plan.unrepresentable.is_empty() && (status_will_patch || plan.publishable.is_empty()) {
+        use k8s_openapi::api::core::v1::Event;
+        use kube::api::{Patch, PatchParams};
+
+        let pp = PatchParams::apply(super::FIELD_MANAGER).force();
+        for (gw_ns, gw_name) in &plan.unrepresentable {
+            log::warn!(
+                "BackendTLSPolicy {}/{}: status.ancestors is full ({} items); ancestor Gateway {}/{} cannot be represented",
+                namespace,
+                name,
+                MAX_POLICY_ANCESTORS,
+                gw_ns,
+                gw_name
+            );
+            let (event_name, event_payload) =
+                build_unrepresentable_ancestor_event(namespace, name, gw_ns, gw_name);
+            let event_api: Api<Event> = Api::namespaced(ctx.client.clone(), gw_ns);
+            if let Err(e) = event_api
+                .patch(&event_name, &pp, &Patch::Apply(&event_payload))
+                .await
+            {
+                log::debug!(
+                    "failed to emit PolicyAncestorLimitExceeded event for Gateway {}/{}: {}",
+                    gw_ns,
+                    gw_name,
+                    e
+                );
+            }
+        }
     }
 
     // Siblings on the same target and data plane acks re-run this policy
@@ -977,13 +1084,9 @@ mod tests {
             conditions: vec![status::build_condition("Accepted", false, "Pending", "old", 1)],
         };
 
-        let payload = build_status_payload(
-            "tls-pol",
-            "ns",
-            &[foreign, stale_ours],
-            &[("ns".to_string(), "my-gw".to_string())],
-            &desired_conditions,
-        );
+        let existing = vec![foreign, stale_ours];
+        let plan = plan_ancestor_status(&existing, &[("ns".to_string(), "my-gw".to_string())]);
+        let payload = build_status_payload("tls-pol", "ns", &plan, &desired_conditions);
 
         let ancestors = payload["status"]["ancestors"].as_array().unwrap();
         assert_eq!(ancestors.len(), 2);
@@ -994,6 +1097,73 @@ mod tests {
         assert_eq!(ancestors[1]["ancestorRef"]["namespace"], "ns");
         assert_eq!(ancestors[1]["conditions"][0]["type"], "Accepted");
         assert_eq!(ancestors[1]["conditions"][0]["status"], "True");
+    }
+
+    #[test]
+    fn test_capped_ancestors_with_foreign_entry_is_idempotent_on_second_reconcile() {
+        use crate::gateway_types::ParentReference;
+
+        let desired_conditions = vec![status::build_condition(
+            "Accepted",
+            true,
+            "Accepted",
+            "Policy accepted",
+            1,
+        )];
+        let foreign = PolicyAncestorStatus {
+            ancestor_ref: ParentReference {
+                group: Some("gateway.networking.k8s.io".to_string()),
+                kind: Some("Gateway".to_string()),
+                name: "foreign-gw".to_string(),
+                namespace: Some("ns".to_string()),
+                ..Default::default()
+            },
+            controller_name: "example.com/other-controller".to_string(),
+            conditions: vec![status::build_condition("Accepted", true, "Accepted", "theirs", 1)],
+        };
+        let desired_16: Vec<(String, String)> = (0..16)
+            .map(|i| ("ns".to_string(), format!("gw-{i:02}")))
+            .collect();
+
+        // First reconcile: 1 foreign + 16 desired local => 15 publishable + 1 unrepresentable.
+        let existing_foreign = [foreign];
+        let plan1 = plan_ancestor_status(&existing_foreign, &desired_16);
+        assert_eq!(plan1.foreign.len(), 1);
+        assert_eq!(plan1.publishable.len(), 15);
+        assert_eq!(plan1.unrepresentable, vec![("ns".to_string(), "gw-15".to_string())]);
+
+        let payload = build_status_payload("tls-pol", "ns", &plan1, &desired_conditions);
+        let serialized_ancestors: Vec<PolicyAncestorStatus> =
+            serde_json::from_value(payload["status"]["ancestors"].clone()).unwrap();
+        assert_eq!(serialized_ancestors.len(), MAX_POLICY_ANCESTORS);
+
+        // Second reconcile with the capped status persisted: comparator uses the
+        // exact same publishable set (15 local entries), so no patch is issued.
+        let plan2 = plan_ancestor_status(&serialized_ancestors, &desired_16);
+        assert_eq!(plan2.publishable, plan1.publishable);
+        assert_eq!(plan2.unrepresentable, plan1.unrepresentable);
+        let current = own_ancestor_conditions(
+            &serialized_ancestors,
+            "ns",
+            &plan2.publishable,
+            &desired_conditions,
+        );
+        assert!(
+            status::conditions_equal(&current, &desired_conditions),
+            "second reconcile of capped status must not trigger another patch"
+        );
+
+        // Overflow signaling event targets the unrepresentable ancestor Gateway.
+        let (event_name, event) =
+            build_unrepresentable_ancestor_event("ns", "tls-pol", "ns", "gw-15");
+        assert!(event_name.starts_with("minkgw-btls-limit-"));
+        assert_eq!(event["kind"], "Event");
+        assert_eq!(event["type"], "Warning");
+        assert_eq!(event["reason"], "PolicyAncestorLimitExceeded");
+        assert_eq!(event["involvedObject"]["kind"], "Gateway");
+        assert_eq!(event["involvedObject"]["name"], "gw-15");
+        assert_eq!(event["involvedObject"]["namespace"], "ns");
+        assert_eq!(event["reportingComponent"], CONTROLLER_NAME);
     }
 
     #[test]

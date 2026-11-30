@@ -162,11 +162,16 @@ jobs:
             --set controller.image.repository=minkgw/controller \
             --set controller.image.tag=ci \
             --set controller.image.pullPolicy=Never \
+            --set controller.resources.requests.cpu=50m \
+            --set controller.resources.requests.memory=64Mi \
             --set dataplane.image.repository=minkgw/dataplane \
             --set dataplane.image.tag=ci \
             --set dataplane.image.pullPolicy=Never \
             --set dataplane.service.type=ClusterIP \
             --set dataplane.replicasPerGateway=1 \
+            --set dataplane.resources.requests.cpu=10m \
+            --set dataplane.resources.requests.memory=32Mi \
+            --set dataplane.threads=1 \
             --wait
 
       - name: Run in-cluster conformance suite
@@ -198,6 +203,7 @@ jobs:
         run: |
           kubectl get pods -A || true
           kubectl get gateways -A || true
+          kubectl get events -n gateway-conformance-infra --sort-by=.lastTimestamp | tail -40 || true
           kubectl logs -n minkgw -l app.kubernetes.io/component=controller --tail=200 || true
 
       - name: Upload conformance report and log

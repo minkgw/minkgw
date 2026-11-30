@@ -1,141 +1,299 @@
 #!/usr/bin/env python3
 """Extract and verify the conformance report and exit status from an in-cluster run log."""
 import argparse
+import json
 import re
+import subprocess
 import sys
 
-EXPECTED_PROFILES = (
-    "GATEWAY-HTTP",
-    "GATEWAY-GRPC",
-    "GATEWAY-TLS",
-    "GATEWAY-TCP",
-    "GATEWAY-UDP",
-)
+EXPECTED_GATEWAY_API_VERSION = "v1.6.2"
+EXPECTED_GATEWAY_API_CHANNEL = "experimental"
+
+# Pinned Gateway API v1.6.2 profile expectations: (min_core_passed, min_extended_passed).
+EXPECTED_PROFILES = {
+    "GATEWAY-HTTP": (37, 56),
+    "GATEWAY-GRPC": (15, 9),
+    "GATEWAY-TLS": (20, 14),
+    "GATEWAY-TCP": (19, 9),
+    "GATEWAY-UDP": (20, 9),
+}
+
+# Pinned distinct direct-child `TestConformance/<case>` cases for v1.6.2 across all 5 profiles.
+EXPECTED_CASES = frozenset({
+    "BackendTLSPolicy",
+    "BackendTLSPolicyConflictResolution",
+    "BackendTLSPolicyInvalidCACertificateRef",
+    "BackendTLSPolicyInvalidKind",
+    "BackendTLSPolicyObservedGenerationBump",
+    "BackendTLSPolicySANValidation",
+    "GRPCExactMethodMatching",
+    "GRPCRouteHeaderMatching",
+    "GRPCRouteListenerHostnameMatching",
+    "GRPCRouteNamedRule",
+    "GRPCRouteWeight",
+    "GatewayClassObservedGenerationBump",
+    "GatewayFrontendClientCertificateValidation",
+    "GatewayFrontendClientCertificateValidationInsecureFallback",
+    "GatewayFrontendInvalidDefaultClientCertificateValidation",
+    "GatewayHTTPListenerIsolation",
+    "GatewayInfrastructure",
+    "GatewayInvalidFrontendClientCertificateValidation",
+    "GatewayInvalidParametersRef",
+    "GatewayInvalidRouteKind",
+    "GatewayInvalidTLSBackendConfiguration",
+    "GatewayInvalidTLSConfiguration",
+    "GatewayListenerUnsupportedProtocol",
+    "GatewayModifyListeners",
+    "GatewayObservedGenerationBump",
+    "GatewayOptionalAddressValue",
+    "GatewaySecretInvalidReferenceGrant",
+    "GatewaySecretMissingReferenceGrant",
+    "GatewaySecretReferenceGrantAllInNamespace",
+    "GatewaySecretReferenceGrantSpecific",
+    "GatewayTLSBackendClientCertificate",
+    "GatewayWithAttachedRoutes",
+    "GatewayWithAttachedRoutesWithPort8080",
+    "HTTPRoute303Redirect",
+    "HTTPRoute307Redirect",
+    "HTTPRoute308Redirect",
+    "HTTPRouteBackendProtocolH2C",
+    "HTTPRouteBackendProtocolWebSocket",
+    "HTTPRouteBackendRequestHeaderModifier",
+    "HTTPRouteCORS",
+    "HTTPRouteCrossNamespace",
+    "HTTPRouteDisallowedKind",
+    "HTTPRouteExactPathMatching",
+    "HTTPRouteHTTPSListener",
+    "HTTPRouteHTTPSListenerDetectMisdirectedRequests",
+    "HTTPRouteHeaderMatching",
+    "HTTPRouteHostnameIntersection",
+    "HTTPRouteInvalidBackendRefUnknownKind",
+    "HTTPRouteInvalidCrossNamespaceBackendRef",
+    "HTTPRouteInvalidCrossNamespaceParentRef",
+    "HTTPRouteInvalidNonExistentBackendRef",
+    "HTTPRouteInvalidParentRefNotMatchingListenerPort",
+    "HTTPRouteInvalidParentRefNotMatchingSectionName",
+    "HTTPRouteInvalidParentRefSectionNameNotMatchingPort",
+    "HTTPRouteInvalidReferenceGrant",
+    "HTTPRouteListenerHostnameMatching",
+    "HTTPRouteListenerPortMatching",
+    "HTTPRouteMatching",
+    "HTTPRouteMatchingAcrossRoutes",
+    "HTTPRouteMethodMatching",
+    "HTTPRouteMultipleGateways",
+    "HTTPRouteNamedRule",
+    "HTTPRouteNoBackendRefs",
+    "HTTPRouteObservedGenerationBump",
+    "HTTPRoutePartiallyInvalidViaInvalidReferenceGrant",
+    "HTTPRoutePathMatchOrder",
+    "HTTPRouteQueryParamMatching",
+    "HTTPRouteRedirectHostAndStatus",
+    "HTTPRouteRedirectPath",
+    "HTTPRouteRedirectPort",
+    "HTTPRouteRedirectPortAndScheme",
+    "HTTPRouteRedirectScheme",
+    "HTTPRouteReferenceGrant",
+    "HTTPRouteRequestHeaderModifier",
+    "HTTPRouteRequestHeaderModifierBackendWeights",
+    "HTTPRouteRequestMirror",
+    "HTTPRouteRequestMultipleMirrors",
+    "HTTPRouteRequestPercentageMirror",
+    "HTTPRouteResponseHeaderModifier",
+    "HTTPRouteRetry",
+    "HTTPRouteRewriteHost",
+    "HTTPRouteRewritePath",
+    "HTTPRouteServiceTypes",
+    "HTTPRouteSimpleSameNamespace",
+    "HTTPRouteTimeoutBackendRequest",
+    "HTTPRouteTimeoutRequest",
+    "HTTPRouteWeight",
+    "ListenerSetAllowedNamespaceNone",
+    "ListenerSetAllowedNamespaceSame",
+    "ListenerSetAllowedNamespaceSelector",
+    "ListenerSetAllowedRoutesNamespaces",
+    "ListenerSetAllowedRoutesSupportedKinds",
+    "ListenerSetDefaultNotAllowed",
+    "ListenerSetDualParentRefIndependence",
+    "ListenerSetGatewayParentSectionNameNotFound",
+    "ListenerSetHTTPRouting",
+    "ListenerSetHostnameConflict",
+    "ListenerSetProtocolConflict",
+    "ListenerSetReferenceGrant",
+    "ListenerSetRouteStatusScopedToParentRef",
+    "TCPRouteInvalidBackendRefNonexistent",
+    "TCPRouteInvalidCrossNamespaceBackendRef",
+    "TCPRouteInvalidNonTCPListener",
+    "TCPRouteMultipleRoutesAttachment",
+    "TCPRouteParentRefAttachAll",
+    "TCPRouteParentRefPortAndSectionName",
+    "TCPRouteReferenceGrant",
+    "TCPRouteWeightedRouting",
+    "TLSRouteHostnameIntersection",
+    "TLSRouteInvalidBackendRefNonexistent",
+    "TLSRouteInvalidBackendRefUnknownKind",
+    "TLSRouteInvalidNoMatchingListener",
+    "TLSRouteInvalidNoMatchingListenerHostname",
+    "TLSRouteInvalidReferenceGrant",
+    "TLSRouteListenerMixedTerminationNotSupported",
+    "TLSRouteListenerPassthroughSupportedKinds",
+    "TLSRouteListenerTerminateNotSupported",
+    "TLSRouteListenerTerminateSupportedKinds",
+    "TLSRouteMixedTerminationSameNamespace",
+    "TLSRouteSimpleSameNamespace",
+    "TLSRouteTerminateSimpleSameNamespace",
+    "UDPRoute",
+    "UDPRouteInvalidBackendRefNonexistent",
+    "UDPRouteInvalidCrossNamespaceBackendRef",
+    "UDPRouteMultipleRoutesAttachment",
+    "UDPRouteNotAllowedByListeners",
+    "UDPRouteParentRefAttachAllListeners",
+    "UDPRouteParentRefPortAndSectionName",
+    "UDPRouteReferenceGrant",
+    "UDPRouteWeightedRouting",
+})
 
 
-def parse_profile_reports(report_yaml: str) -> dict[str, dict]:
-    """Parse Gateway API ConformanceReport `profiles:` YAML without external deps.
+def load_yaml(text: str) -> dict:
+    """Parse YAML via PyYAML (or system python3's PyYAML / yq fallback)."""
+    try:
+        import yaml  # type: ignore
 
-    Matches the deterministic 2-space indented YAML produced by `sigs.k8s.io/yaml`
-    for `sigs.k8s.io/gateway-api/conformance/apis/v1.ConformanceReport`.
-    """
-    lines = report_yaml.splitlines()
-    in_profiles = False
-    raw_items: list[list[str]] = []
+        data = yaml.safe_load(text)
+        if not isinstance(data, dict):
+            raise ValueError("conformance report YAML did not decode to a mapping")
+        return data
+    except ModuleNotFoundError:
+        pass
 
-    for line in lines:
-        if not in_profiles:
-            if re.match(r"^profiles:\s*$", line):
-                in_profiles = True
+    for cmd in (
+        [
+            "/usr/bin/python3",
+            "-c",
+            "import json, sys, yaml; json.dump(yaml.safe_load(sys.stdin), sys.stdout)",
+        ],
+        ["yq", "-o=json", "."],
+        ["yq", "."],
+    ):
+        try:
+            proc = subprocess.run(cmd, input=text, capture_output=True, text=True, check=True)
+            data = json.loads(proc.stdout)
+            if isinstance(data, dict):
+                return data
+        except (FileNotFoundError, subprocess.CalledProcessError, json.JSONDecodeError):
             continue
-        if line and not line[0].isspace() and not line.startswith("-"):
-            break
-        if line.startswith("- "):
-            raw_items.append(["  " + line[2:]])
-        elif line.startswith("-"):
-            raw_items.append([])
-        elif raw_items:
-            raw_items[-1].append(line)
 
-    profiles: dict[str, dict] = {}
-    for item_lines in raw_items:
-        name = None
-        sections: dict[str, dict] = {}
-        section = None
-        subsection = None
-        for line in item_lines:
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            indent = len(line) - len(line.lstrip(" "))
-            if indent == 2:
-                section = None
-                subsection = None
-                m = re.match(r"^([A-Za-z0-9_]+):\s*(.*)$", stripped)
-                if not m:
-                    continue
-                key, val = m.group(1), m.group(2).strip().strip("'\"")
-                if key == "name":
-                    name = val
-                elif key in ("core", "extended"):
-                    section = key
-                    sections.setdefault(key, {"result": None, "statistics": {}})
-            elif indent == 4 and section is not None:
-                subsection = None
-                m = re.match(r"^([A-Za-z0-9_]+):\s*(.*)$", stripped)
-                if not m:
-                    continue
-                key, val = m.group(1), m.group(2).strip().strip("'\"")
-                if key == "result":
-                    sections[section]["result"] = val
-                elif key == "statistics":
-                    subsection = "statistics"
-            elif indent == 6 and section is not None and subsection == "statistics":
-                m = re.match(r"^(Passed|Skipped|Failed):\s*(\d+)\s*$", stripped, re.I)
-                if m:
-                    sections[section]["statistics"][m.group(1).lower()] = int(m.group(2))
-        if name:
-            profiles[name] = sections
-    return profiles
+    raise RuntimeError(
+        "PyYAML is required to parse the conformance report (install python3-yaml or pyyaml)"
+    )
 
 
-def validate_full_report(report_yaml: str | None) -> list[str]:
-    """Verify a full conformance run produced a passing 5-profile report with no skips."""
+def _stat(stats: dict, key: str) -> int:
+    for candidate in (key, key.lower(), key.capitalize()):
+        if candidate in stats and isinstance(stats[candidate], int):
+            return stats[candidate]
+    return 0
+
+
+def validate_full_run(report_yaml: str | None, passed_cases: set[str]) -> list[str]:
+    """Verify full v1.6.2 coverage across all 130 cases and all 5 profiles."""
     errors: list[str] = []
+
+    missing_cases = sorted(EXPECTED_CASES - passed_cases)
+    if missing_cases:
+        sample = ", ".join(missing_cases[:10])
+        suffix = f" (+{len(missing_cases) - 10} more)" if len(missing_cases) > 10 else ""
+        errors.append(
+            f"missing {len(missing_cases)}/{len(EXPECTED_CASES)} expected TestConformance cases: {sample}{suffix}"
+        )
+
     if not report_yaml:
-        return ["missing conformance report in log"]
+        errors.append("missing conformance report in log")
+        return errors
 
-    profiles = parse_profile_reports(report_yaml)
-    missing = [p for p in EXPECTED_PROFILES if p not in profiles]
-    if missing:
-        errors.append(f"missing profiles in report: {', '.join(missing)}")
+    try:
+        report = load_yaml(report_yaml)
+    except Exception as exc:
+        errors.append(f"failed to parse conformance report YAML: {exc}")
+        return errors
 
-    for name in EXPECTED_PROFILES:
-        data = profiles.get(name)
-        if data is None:
+    if report.get("kind") != "ConformanceReport":
+        errors.append(f"unexpected report kind={report.get('kind')!r} (expected 'ConformanceReport')")
+    if report.get("gatewayAPIVersion") != EXPECTED_GATEWAY_API_VERSION:
+        errors.append(
+            f"unexpected gatewayAPIVersion={report.get('gatewayAPIVersion')!r} "
+            f"(expected {EXPECTED_GATEWAY_API_VERSION!r})"
+        )
+    if report.get("gatewayAPIChannel") != EXPECTED_GATEWAY_API_CHANNEL:
+        errors.append(
+            f"unexpected gatewayAPIChannel={report.get('gatewayAPIChannel')!r} "
+            f"(expected {EXPECTED_GATEWAY_API_CHANNEL!r})"
+        )
+
+    raw_profiles = report.get("profiles")
+    if not isinstance(raw_profiles, list):
+        errors.append("report missing 'profiles' list")
+        return errors
+
+    by_name: dict[str, dict] = {}
+    for item in raw_profiles:
+        if isinstance(item, dict) and isinstance(item.get("name"), str):
+            by_name[item["name"]] = item
+
+    missing_profiles = [name for name in EXPECTED_PROFILES if name not in by_name]
+    if missing_profiles:
+        errors.append(f"missing profiles in report: {', '.join(missing_profiles)}")
+
+    verified_parts: list[str] = []
+    for name, (min_core, min_ext) in EXPECTED_PROFILES.items():
+        profile = by_name.get(name)
+        if profile is None:
             continue
-        core = data.get("core")
-        if not core:
-            errors.append(f"{name}: missing core status")
+
+        core = profile.get("core")
+        if not isinstance(core, dict):
+            errors.append(f"{name}: missing core section")
         else:
             res = core.get("result")
-            stats = core.get("statistics", {})
-            passed = stats.get("passed", 0)
-            skipped = stats.get("skipped", 0)
-            failed = stats.get("failed", 0)
+            stats = core.get("statistics") if isinstance(core.get("statistics"), dict) else {}
+            passed = _stat(stats, "Passed")
+            skipped = _stat(stats, "Skipped")
+            failed = _stat(stats, "Failed")
             if res != "success":
                 errors.append(f"{name}.core: result={res!r} (expected 'success')")
-            if failed != 0:
+            if failed != 0 or core.get("failedTests"):
                 errors.append(f"{name}.core: Failed={failed}")
-            if skipped != 0:
+            if skipped != 0 or core.get("skippedTests"):
                 errors.append(f"{name}.core: Skipped={skipped}")
-            if passed <= 0:
-                errors.append(f"{name}.core: Passed={passed} (expected > 0)")
+            if passed < min_core:
+                errors.append(f"{name}.core: Passed={passed} (expected >= {min_core})")
 
-        ext = data.get("extended")
-        if ext is not None:
+        ext = profile.get("extended")
+        if not isinstance(ext, dict):
+            errors.append(f"{name}: missing extended section (expected >= {min_ext} extended passes)")
+        else:
             res = ext.get("result")
-            stats = ext.get("statistics", {})
-            skipped = stats.get("skipped", 0)
-            failed = stats.get("failed", 0)
+            stats = ext.get("statistics") if isinstance(ext.get("statistics"), dict) else {}
+            passed = _stat(stats, "Passed")
+            skipped = _stat(stats, "Skipped")
+            failed = _stat(stats, "Failed")
             if res != "success":
                 errors.append(f"{name}.extended: result={res!r} (expected 'success')")
-            if failed != 0:
+            if failed != 0 or ext.get("failedTests"):
                 errors.append(f"{name}.extended: Failed={failed}")
-            if skipped != 0:
+            if skipped != 0 or ext.get("skippedTests"):
                 errors.append(f"{name}.extended: Skipped={skipped}")
+            if passed < min_ext:
+                errors.append(f"{name}.extended: Passed={passed} (expected >= {min_ext})")
+
+        if isinstance(core, dict) and isinstance(ext, dict):
+            cs = core.get("statistics") or {}
+            es = ext.get("statistics") or {}
+            verified_parts.append(
+                f"{name}:core={_stat(cs, 'Passed')}+ext={_stat(es, 'Passed')}"
+            )
 
     if not errors:
-        parts = []
-        for name in EXPECTED_PROFILES:
-            data = profiles[name]
-            cs = data["core"]["statistics"]
-            desc = f"{name}:core={cs.get('passed', 0)}"
-            if "extended" in data:
-                es = data["extended"]["statistics"]
-                desc += f"+ext={es.get('passed', 0)}"
-            parts.append(desc)
-        print("profiles verified: " + ", ".join(parts))
+        print("profiles verified: " + ", ".join(verified_parts))
 
     return errors
 
@@ -145,7 +303,7 @@ def main() -> int:
     parser.add_argument(
         "--require-full",
         action="store_true",
-        help="Require a conformance report covering all 5 profiles with 0 failures and 0 skips.",
+        help="Require full v1.6.2 coverage across all 130 cases and all 5 profiles with 0 failures and 0 skips.",
     )
     parser.add_argument("log_path")
     parser.add_argument("report_path")
@@ -166,25 +324,30 @@ def main() -> int:
     else:
         print("no conformance report in log")
 
-    passed = len(re.findall(r"^    --- PASS:", text, re.M))
-    failed = re.findall(r"^\s*--- FAIL: (\S+)", text, re.M)
+    # Count distinct direct-child `TestConformance/<case>` outcomes only, while
+    # still failing if any top-level or nested `--- FAIL:` line appears.
+    passed_cases = set(re.findall(r"^    --- PASS: TestConformance/([^/\s]+)\b", text, re.M))
+    failed_cases = sorted(set(re.findall(r"^    --- FAIL: TestConformance/([^/\s]+)\b", text, re.M)))
+    any_failures = sorted(set(re.findall(r"^\s*--- FAIL: (\S+)", text, re.M)))
     status = re.search(r"=====CONFORMANCE-EXIT=(\d+)=====", text)
     code = int(status.group(1)) if status else 1
 
     errors: list[str] = []
-    if passed == 0:
-        errors.append("no passing conformance subtests recorded in log")
-    if failed:
-        errors.append(f"{len(failed)} failed test(s)")
+    if not passed_cases:
+        errors.append("no passing direct TestConformance/<case> subtests recorded in log")
+    if failed_cases:
+        errors.append(f"{len(failed_cases)} failed TestConformance case(s)")
+    elif any_failures:
+        errors.append(f"{len(any_failures)} failed test(s): {', '.join(any_failures)}")
     if args.require_full:
-        errors.extend(validate_full_report(report_yaml))
+        errors.extend(validate_full_run(report_yaml, passed_cases))
 
     if errors and code == 0:
         code = 1
 
-    print(f"PASS={passed} FAIL={len(failed)} exit={code}")
-    for name in failed:
-        print(f"  FAIL {name}")
+    print(f"PASS={len(passed_cases)} FAIL={len(failed_cases)} exit={code}")
+    for name in failed_cases:
+        print(f"  FAIL TestConformance/{name}")
     for err in errors:
         print(f"  ERROR {err}")
     return code

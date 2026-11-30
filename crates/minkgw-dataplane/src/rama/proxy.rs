@@ -312,20 +312,24 @@ impl ProxyService {
         let mut retries_left = if retrying { plan.max_retries } else { 0 };
         let mut incoming = Incoming { method, version, uri };
 
-        let mut response = loop {
-            let deadline = match minkgw_dataplane_core::plan::attempt_timeout(
+        let (mut response, response_deadline) = loop {
+            let now = Instant::now();
+            let attempt_deadline = match minkgw_dataplane_core::plan::attempt_timeout(
                 overall_deadline,
                 plan.backend_request_timeout,
-                Instant::now(),
+                now,
             ) {
                 minkgw_dataplane_core::plan::AttemptTimeout::None => None,
-                minkgw_dataplane_core::plan::AttemptTimeout::Duration(d) => Some(d),
+                minkgw_dataplane_core::plan::AttemptTimeout::Duration(d) => Some(now + d),
                 minkgw_dataplane_core::plan::AttemptTimeout::Expired => {
-                    break status_response(if plan.has_timeout {
-                        StatusCode::GATEWAY_TIMEOUT
-                    } else {
-                        StatusCode::BAD_GATEWAY
-                    });
+                    break (
+                        status_response(if plan.has_timeout {
+                            StatusCode::GATEWAY_TIMEOUT
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        }),
+                        None,
+                    );
                 }
             };
             let Some(backend) = pool.select() else {
@@ -345,7 +349,7 @@ impl ProxyService {
                 (std::mem::take(&mut headers), std::mem::take(&mut incoming.uri))
             };
             let (upstream, target) = self.upstream_request(&incoming, attempt_uri, attempt_headers, plan, backend, body);
-            match self.attempt(upstream, target, deadline).await {
+            match self.attempt(upstream, target, attempt_deadline).await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     if let Some(out) = self.outliers.responded(pool, &backend, status) {
@@ -356,7 +360,7 @@ impl ProxyService {
                         info!("upstream {} answered {status}, retrying ({retries_left} left)", plan.service_name);
                         continue;
                     }
-                    break resp;
+                    break (resp, attempt_deadline);
                 }
                 Err(AttemptError::Connect(why)) => {
                     self.metrics.upstream_connect_errors_total.with_label_values(&[plan.service_name.as_ref()]).inc();
@@ -369,25 +373,28 @@ impl ProxyService {
                         continue;
                     }
                     warn!("upstream connect failed for {}: {why}", plan.service_name);
-                    break status_response(StatusCode::BAD_GATEWAY);
+                    break (status_response(StatusCode::BAD_GATEWAY), None);
                 }
                 Err(AttemptError::Timeout) => {
-                    break status_response(if plan.has_timeout {
-                        StatusCode::GATEWAY_TIMEOUT
-                    } else {
-                        StatusCode::BAD_GATEWAY
-                    });
+                    break (
+                        status_response(if plan.has_timeout {
+                            StatusCode::GATEWAY_TIMEOUT
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        }),
+                        None,
+                    );
                 }
                 Err(AttemptError::Exchange(why)) => {
                     warn!("upstream exchange with {} failed: {why}", plan.service_name);
-                    break status_response(StatusCode::BAD_GATEWAY);
+                    break (status_response(StatusCode::BAD_GATEWAY), None);
                 }
                 Err(AttemptError::BodyTooLarge) => {
                     let mut resp = status_response(StatusCode::PAYLOAD_TOO_LARGE);
                     // The unread remainder of the body would otherwise be
                     // parsed as the next request on this connection.
                     resp.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
-                    break resp;
+                    break (resp, None);
                 }
             }
         };
@@ -414,6 +421,12 @@ impl ProxyService {
             return response;
         }
 
+        // Gateway API defines request and backendRequest timeouts through
+        // receipt of the full backend response body, not just response headers.
+        if let Some(dl) = response_deadline {
+            response = response.map(|body| Body::new(DeadlineBody::new(body, dl)));
+        }
+
         let mut sink = HeadersMut(response.headers_mut());
         plan.response_headers.apply(&mut sink);
         if let Some((origin, cors, has_credentials)) = &plan.cors {
@@ -422,10 +435,10 @@ impl ProxyService {
         response
     }
 
-    async fn attempt(&self, req: Request, target: UpstreamTarget, deadline: Option<Duration>) -> Result<Response, AttemptError> {
+    async fn attempt(&self, req: Request, target: UpstreamTarget, deadline: Option<Instant>) -> Result<Response, AttemptError> {
         let fut = self.client.send(req, target);
         let result = match deadline {
-            Some(d) => match tokio::time::timeout(d, fut).await {
+            Some(dl) => match tokio::time::timeout_at(tokio::time::Instant::from_std(dl), fut).await {
                 Ok(r) => r,
                 Err(_) => return Err(AttemptError::Timeout),
             },
@@ -581,6 +594,63 @@ fn status_response(status: StatusCode) -> Response {
     resp
 }
 
+#[derive(Debug)]
+struct BodyTimeoutError;
+
+impl std::fmt::Display for BodyTimeoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("upstream response body exceeded timeout")
+    }
+}
+
+impl std::error::Error for BodyTimeoutError {}
+
+/// Bounds a streamed upstream response body by an absolute deadline, so
+/// `timeouts.backendRequest` and `timeouts.request` cover receipt of the full
+/// response body rather than ending once response headers arrive.
+struct DeadlineBody {
+    inner: Body,
+    sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+impl DeadlineBody {
+    fn new(inner: Body, deadline: Instant) -> Self {
+        Self {
+            inner,
+            sleep: Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))),
+        }
+    }
+}
+
+impl StreamingBody for DeadlineBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<rama::http::body::Frame<Self::Data>, Self::Error>>> {
+        use std::future::Future;
+        use std::task::Poll;
+
+        if self.inner.is_end_stream() {
+            return Poll::Ready(None);
+        }
+        if self.sleep.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Some(Err(Box::new(BodyTimeoutError))));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> rama::http::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,7 +680,7 @@ mod tests {
     }
 
     async fn spawn_delayed_backend(
-        steps: Vec<(Duration, u16)>,
+        steps: Vec<(Duration, u16, Duration)>,
     ) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -627,20 +697,27 @@ mod tests {
                     break;
                 };
                 let step_idx = hits_bg.fetch_add(1, Ordering::SeqCst);
-                let (delay, code) = steps
+                let (header_delay, code, body_delay) = steps
                     .get(step_idx)
                     .copied()
-                    .unwrap_or_else(|| *steps.last().unwrap_or(&(Duration::ZERO, 200)));
+                    .unwrap_or_else(|| *steps.last().unwrap_or(&(Duration::ZERO, 200, Duration::ZERO)));
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let _ = stream.read(&mut buf).await;
-                    if !delay.is_zero() {
-                        tokio::time::sleep(delay).await;
+                    if !header_delay.is_zero() {
+                        tokio::time::sleep(header_delay).await;
                     }
-                    let resp = format!(
-                        "HTTP/1.1 {code} OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    let head = format!(
+                        "HTTP/1.1 {code} OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
                     );
-                    let _ = stream.write_all(resp.as_bytes()).await;
+                    if stream.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                    if !body_delay.is_zero() {
+                        tokio::time::sleep(body_delay).await;
+                    }
+                    let _ = stream.write_all(b"ok").await;
                     let _ = stream.shutdown().await;
                 });
             }
@@ -713,7 +790,7 @@ mod tests {
 
     #[tokio::test]
     async fn backend_request_timeout_fires_even_when_request_timeout_is_larger() {
-        let (addr, _hits) = spawn_delayed_backend(vec![(Duration::from_millis(700), 200)]).await;
+        let (addr, _hits) = spawn_delayed_backend(vec![(Duration::from_millis(700), 200, Duration::ZERO)]).await;
         let (proxy, plan) = test_proxy_and_plan(
             addr,
             Some(Duration::from_secs(10)),
@@ -734,6 +811,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn backend_request_timeout_terminates_slow_response_body_after_headers() {
+        // Backend sends 200 + Content-Length immediately, then stalls 600ms
+        // before sending its 2-byte body. With backendRequest=100ms the body
+        // stream must terminate with an error rather than delivering the body.
+        let (addr, _hits) = spawn_delayed_backend(vec![(Duration::ZERO, 200, Duration::from_millis(600))]).await;
+        let (proxy, plan) = test_proxy_and_plan(
+            addr,
+            Some(Duration::from_secs(10)),
+            Some(Duration::from_millis(100)),
+            0,
+            vec![],
+        );
+        let req = Request::builder().uri("/slow-body").body(Body::empty()).unwrap();
+        let started = Instant::now();
+        let resp = proxy.forward(req, &plan, None, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_res = resp.into_body().collect().await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            body_res.is_err(),
+            "slow response body must error once backendRequest deadline expires"
+        );
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "expected slow body to abort near 100ms, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn overall_request_timeout_terminates_slow_body_after_retry() {
+        // Attempt 1 spends 140ms and returns 500 -> retried.
+        // Attempt 2 sends 200 headers immediately, then stalls 300ms before its
+        // body. Remaining overall budget (~120ms) is tighter than
+        // backendRequest (400ms), so the body must terminate near ~260ms total.
+        let (addr, _hits) = spawn_delayed_backend(vec![
+            (Duration::from_millis(140), 500, Duration::ZERO),
+            (Duration::ZERO, 200, Duration::from_millis(300)),
+        ])
+        .await;
+        let (proxy, plan) = test_proxy_and_plan(
+            addr,
+            Some(Duration::from_millis(260)),
+            Some(Duration::from_millis(400)),
+            2,
+            vec![500],
+        );
+        let req = Request::builder().uri("/retry-slow-body").body(Body::empty()).unwrap();
+        let started = Instant::now();
+        let resp = proxy.forward(req, &plan, None, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_res = resp.into_body().collect().await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            body_res.is_err(),
+            "slow body on retry must be terminated by remaining overall request deadline"
+        );
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "expected overall request deadline (~260ms) to abort slow retry body, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn overall_request_timeout_budget_is_shared_across_retries() {
         use std::sync::atomic::Ordering;
 
@@ -742,8 +884,8 @@ mod tests {
         // of the 270ms overall request budget, so attempt 2 must time out
         // instead of getting a fresh 270ms window and succeeding with 200.
         let (addr, hits) = spawn_delayed_backend(vec![
-            (Duration::from_millis(160), 500),
-            (Duration::from_millis(160), 200),
+            (Duration::from_millis(160), 500, Duration::ZERO),
+            (Duration::from_millis(160), 200, Duration::ZERO),
         ])
         .await;
         let (proxy, plan) = test_proxy_and_plan(
@@ -771,8 +913,8 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         let (addr, hits) = spawn_delayed_backend(vec![
-            (Duration::from_millis(60), 500),
-            (Duration::from_millis(60), 200),
+            (Duration::from_millis(60), 500, Duration::ZERO),
+            (Duration::from_millis(60), 200, Duration::from_millis(20)),
         ])
         .await;
         let (proxy, plan) = test_proxy_and_plan(
@@ -786,6 +928,8 @@ mod tests {
         let resp = proxy.forward(req, &plan, None, None).await;
 
         assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.expect("body within deadline succeeds").to_bytes();
+        assert_eq!(body.as_ref(), b"ok");
         assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }
