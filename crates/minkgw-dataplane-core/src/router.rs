@@ -595,9 +595,24 @@ pub fn spawn_mirror_request(
 // ArcSwap to reduce atomic operations (one load instead of 4-6 per request).
 // ---------------------------------------------------------------------------
 
+/// Fully qualified backend Service identity `(namespace, service_name, port)`.
+pub type NamespacedBackendKey = (Arc<str>, Arc<str>, u16);
+
+/// Explicit `BackendTLSPolicy` state for a backend Service/port.
+///
+/// Absence from the map strictly means *no* `BackendTLSPolicy` targets this
+/// backend. `Invalid` means a policy targets this backend but failed validation
+/// or CA PEM parsing; data planes MUST fail closed instead of downgrading to
+/// plaintext.
+#[derive(Debug, Clone)]
+pub enum BackendTlsEntry {
+    Valid(Arc<BackendTlsInfo>),
+    Invalid(Arc<str>),
+}
+
 /// All per-request config maps bundled into a single atomic snapshot.
 /// One `ArcSwap::load()` (2-3 atomics) replaces 4-6 separate loads (8-18 atomics).
-/// BackendTLS configuration from BackendTLSPolicy, stored per (service, port).
+/// BackendTLS configuration from BackendTLSPolicy, stored per (namespace, service, port).
 /// CA certs are parsed to DER at config build time (not per-request); the
 /// network stack keeps its own view in `stack`.
 pub struct BackendTlsInfo {
@@ -674,10 +689,9 @@ pub struct ProxySnapshot {
     /// Consulted when no port-specific bucket claims the request.
     pub any_port_listeners: Vec<ListenerBucket>,
     pub lbs: HashMap<(Arc<str>, u16), Arc<Pool>>,
-    /// BackendTLSPolicy: per-backend TLS config for proxy-to-backend connections.
-    /// `Arc` so `request_filter` can cache a handle in `RouterCtx` without cloning
-    /// the CA bundle.
-    pub backend_tls: HashMap<(Arc<str>, u16), Arc<BackendTlsInfo>>,
+    /// BackendTLSPolicy: per-backend TLS state keyed by `(namespace, service, port)`.
+    /// Absence means no policy targets the backend; `Invalid` fails closed.
+    pub backend_tls: HashMap<NamespacedBackendKey, BackendTlsEntry>,
     /// Client certificate this data plane's Gateway presents to TLS backends
     /// (`spec.tls.backend.clientCertificateRef`).
     pub backend_client_cert: Option<Arc<ClientIdentity>>,
@@ -685,6 +699,57 @@ pub struct ProxySnapshot {
     /// was built from. `apply_config` reuses the existing `LoadBalancer` (and its
     /// health state) when the signature is unchanged.
     pub lb_signatures: HashMap<(Arc<str>, u16), u64>,
+}
+
+impl ProxySnapshot {
+    /// Look up `BackendTlsEntry` by exact `(namespace, service, port)`.
+    pub fn lookup_backend_tls(
+        &self,
+        namespace: &str,
+        service: &str,
+        port: u16,
+    ) -> Option<&BackendTlsEntry> {
+        lookup_backend_tls_entry(&self.backend_tls, namespace, service, port)
+    }
+
+    /// Look up `BackendTlsEntry` by `(service, port)` for route types that do
+    /// not yet carry a backend namespace (HTTP/gRPC routes prior to schema v3).
+    /// Checks the empty-namespace key first, then matches any namespaced entry
+    /// for `(service, port)`, failing closed if any matching entry is `Invalid`.
+    pub fn lookup_backend_tls_by_name(
+        &self,
+        service: &str,
+        port: u16,
+    ) -> Option<&BackendTlsEntry> {
+        if let Some(entry) = self
+            .backend_tls
+            .get(&(Arc::from(""), Arc::from(service), port))
+        {
+            return Some(entry);
+        }
+        let mut found: Option<&BackendTlsEntry> = None;
+        for ((_, svc, p), entry) in &self.backend_tls {
+            if svc.as_ref() == service && *p == port {
+                if matches!(entry, BackendTlsEntry::Invalid(_)) {
+                    return Some(entry);
+                }
+                if found.is_none() {
+                    found = Some(entry);
+                }
+            }
+        }
+        found
+    }
+}
+
+/// Look up a `BackendTlsEntry` in a namespaced map by `(namespace, service, port)`.
+pub fn lookup_backend_tls_entry<'a>(
+    map: &'a HashMap<NamespacedBackendKey, BackendTlsEntry>,
+    namespace: &str,
+    service: &str,
+    port: u16,
+) -> Option<&'a BackendTlsEntry> {
+    map.get(&(Arc::from(namespace), Arc::from(service), port))
 }
 
 impl Default for ProxySnapshot {

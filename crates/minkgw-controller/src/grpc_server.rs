@@ -76,12 +76,15 @@ impl ConfigDistribution for ConfigServer {
             req.last_applied_fingerprint,
         );
 
-        // Validate schema version compatibility (major version must match)
-        let our_major = "1"; // hardcoded for Phase 6
-        let their_major = req.schema_version.split('.').next().unwrap_or("0");
-        if their_major != our_major && !req.schema_version.is_empty() {
+        // Validate schema version compatibility (major version must match).
+        // Reject older major versions (e.g. 1.x) and empty versions so an
+        // incompatible dataplane cannot accept a 2.x snapshot and silently drop
+        // fail-closed fields like BackendTlsConfig.invalid as unknown proto3 fields.
+        let our_major = minkgw_types::SCHEMA_MAJOR;
+        let their_major = req.schema_version.split('.').next().unwrap_or("");
+        if req.schema_version.is_empty() || their_major != our_major {
             return Err(Status::failed_precondition(format!(
-                "incompatible schema version: {} (expected major version {})",
+                "incompatible schema version: '{}' (expected major version {})",
                 req.schema_version, our_major
             )));
         }
@@ -169,7 +172,7 @@ mod tests {
         let request = Request::new(ConfigRequest {
             node_id: "test-node".to_string(),
             last_known_version: 0,
-            schema_version: "1.0.0".to_string(),
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
             last_applied_version: 0,
             last_applied_fingerprint: 0,
             gateway_namespace: "ns".to_string(),
@@ -188,7 +191,7 @@ mod tests {
 
         // Send a real config
         let config = CompiledConfig {
-            schema_version: "1.0.0".to_string(),
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
             version: 42,
             ..Default::default()
         };
@@ -200,7 +203,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(received.version, 42);
-        assert_eq!(received.schema_version, "1.0.0");
+        assert_eq!(received.schema_version, minkgw_types::SCHEMA_VERSION);
     }
 
     #[tokio::test]
@@ -223,7 +226,7 @@ mod tests {
         let request = Request::new(ConfigRequest {
             node_id: "test-node".to_string(),
             last_known_version: 0,
-            schema_version: "1.0.0".to_string(),
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
             last_applied_version: 0,
             last_applied_fingerprint: 0x5150,
             gateway_namespace: "ns".to_string(),
@@ -248,7 +251,7 @@ mod tests {
         let request = Request::new(ConfigRequest {
             node_id: "dp-a".to_string(),
             last_known_version: 0,
-            schema_version: "1.0.0".to_string(),
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
             last_applied_version: 0,
             last_applied_fingerprint: 0,
             gateway_namespace: "ns".to_string(),
@@ -275,7 +278,7 @@ mod tests {
             ..Default::default()
         };
         tx.send(CompiledConfig {
-            schema_version: "1.0.0".into(),
+            schema_version: minkgw_types::SCHEMA_VERSION.into(),
             version: 7,
             fingerprint: 0xffff,
             routes: vec![mk_route("a", "svc-a"), mk_route("b", "svc-b")],
@@ -310,7 +313,7 @@ mod tests {
         let request = Request::new(ConfigRequest {
             node_id: "dp-gone".to_string(),
             last_known_version: 0,
-            schema_version: "1.0.0".to_string(),
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
             last_applied_version: 0,
             last_applied_fingerprint: 0x77,
             gateway_namespace: "ns".to_string(),
@@ -405,7 +408,7 @@ mod tests {
         let request = Request::new(ConfigRequest {
             node_id: "anon".to_string(),
             last_known_version: 0,
-            schema_version: "1.0.0".to_string(),
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
             last_applied_version: 0,
             last_applied_fingerprint: 0,
             gateway_namespace: String::new(),
@@ -414,5 +417,51 @@ mod tests {
         let err = server.stream_config(request).await.err().expect("must be rejected");
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
         assert!(store.data_plane_applied.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_stream_config_rejects_incompatible_schema_versions() {
+        let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
+        let store = Arc::new(ConfigStore::new());
+        let server = ConfigServer { tx, store: Arc::clone(&store) };
+
+        for bad_version in ["1.0.0", "1.9.0", "", "3.0.0"] {
+            let request = Request::new(ConfigRequest {
+                node_id: format!("dp-{bad_version}"),
+                last_known_version: 0,
+                schema_version: bad_version.to_string(),
+                last_applied_version: 0,
+                last_applied_fingerprint: 0,
+                gateway_namespace: "ns".to_string(),
+                gateway_name: "gw".to_string(),
+            });
+            let err = server
+                .stream_config(request)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("schema_version '{bad_version}' must be rejected"));
+            assert_eq!(
+                err.code(),
+                tonic::Code::FailedPrecondition,
+                "schema_version '{bad_version}' should fail with FailedPrecondition"
+            );
+        }
+        assert!(store.data_plane_applied.is_empty());
+
+        for ok_version in ["2.0.0", "2.1.0"] {
+            let request = Request::new(ConfigRequest {
+                node_id: format!("dp-{ok_version}"),
+                last_known_version: 0,
+                schema_version: ok_version.to_string(),
+                last_applied_version: 0,
+                last_applied_fingerprint: 0,
+                gateway_namespace: "ns".to_string(),
+                gateway_name: "gw".to_string(),
+            });
+            assert!(
+                server.stream_config(request).await.is_ok(),
+                "schema_version '{ok_version}' should be accepted"
+            );
+        }
     }
 }

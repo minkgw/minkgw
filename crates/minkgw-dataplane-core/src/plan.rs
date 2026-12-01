@@ -20,8 +20,8 @@ use crate::router::{
     cors_allow_origin_value, cors_headers_value, cors_methods_value, cors_origin_matches,
     detect_misdirected_request, header_str, listener_scheme_and_port,
     lookup_domain_wildcard_bucket, select_listener_bucket, select_weighted_backend,
-    spawn_mirror_request, BackendTlsInfo, ClientIdentity, CorsConfig, ListenerBucket,
-    PathRoute, ProxySnapshot, RequestHeaders, DEFAULT_MAX_REQUEST_BODY_BYTES,
+    spawn_mirror_request, BackendTlsEntry, BackendTlsInfo, ClientIdentity, CorsConfig,
+    ListenerBucket, PathRoute, ProxySnapshot, RequestHeaders, DEFAULT_MAX_REQUEST_BODY_BYTES,
 };
 use crate::types::BackendProtocol;
 
@@ -359,7 +359,19 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
 
     let key = (Arc::clone(&service_name), port);
     let pool = snap.lbs.get(&key).cloned();
-    let backend_tls = snap.backend_tls.get(&key).cloned();
+    let backend_tls = match snap.lookup_backend_tls_by_name(&service_name, port) {
+        Some(BackendTlsEntry::Valid(info)) => Some(Arc::clone(info)),
+        Some(BackendTlsEntry::Invalid(reason)) => {
+            log::warn!(
+                "BackendTLSPolicy for {}:{} is invalid ({}); rejecting request with 502 instead of plaintext fallback",
+                service_name,
+                port,
+                reason
+            );
+            return Plan::Respond(Reply::empty(502));
+        }
+        None => None,
+    };
     let client_identity = snap.backend_client_cert.clone();
 
     let route_metrics = match &pool {
@@ -832,5 +844,20 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(150), zero_listener.accept()).await.is_err(),
             "0% mirror must not receive any traffic"
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_backend_tls_policy_returns_502_without_plaintext_fallback() {
+        let mut snap = catch_all_snapshot("app.example.com", "backend");
+        snap.backend_tls.insert(
+            (Arc::from("default"), Arc::from("backend"), 8080),
+            BackendTlsEntry::Invalid(Arc::from("missing ca.crt")),
+        );
+
+        let headers = HeaderMap::new();
+        match plan_request(&snap, request_facts(&headers, "/", false), metrics()).await {
+            Plan::Respond(reply) => assert_eq!(reply.status, 502),
+            Plan::Forward(_) => panic!("invalid BackendTLSPolicy must fail closed with 502"),
+        }
     }
 }

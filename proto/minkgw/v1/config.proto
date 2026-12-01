@@ -183,6 +183,7 @@ message BackendGroup {
   uint32 port = 2;
   repeated BackendEndpoint endpoints = 3;
   optional BackendTlsConfig backend_tls = 5;
+  string service_namespace = 6;
   reserved 4;                      // removed: HealthCheckPolicy
 }
 
@@ -191,6 +192,10 @@ message BackendTlsConfig {
   string ca_cert_pem = 1;                       // resolved CA certificate PEM data
   string hostname = 2;                           // hostname for TLS server certificate verification
   repeated SubjectAltName subject_alt_names = 3; // additional SAN validation constraints
+  // True when a BackendTLSPolicy targets this Service/port (and is not superseded
+  // by an accepted policy) but failed validation/CA resolution. Data planes MUST
+  // fail closed instead of downgrading to plaintext.
+  bool invalid = 4;
 }
 
 message SubjectAltName {
@@ -246,6 +251,7 @@ message TlsPassthroughRoute {
   uint32 listener_port = 9;      // Gateway listener port
   string gateway_namespace = 10;
   string gateway_name = 11;
+  string backend_namespace = 12; // Namespace of backend_service for multi-ns isolation
 }
 
 message L4ProxyRoute {

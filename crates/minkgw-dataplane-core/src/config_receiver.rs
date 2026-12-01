@@ -612,48 +612,109 @@ pub fn build_lb_map_from_proto(
     (lb_map, signatures)
 }
 
-/// Build backend TLS map from proto BackendGroup messages.
-/// Maps (service_name, port) → BackendTlsInfo for backends with BackendTLSPolicy.
-/// Parses CA PEM certificates to DER at config-build time (not per-request).
+/// Build per-`(namespace, service_name, port)` `Pool` map for L4 TLS routes so
+/// identically named Services in different namespaces stay isolated.
+pub fn build_namespaced_lb_map_from_proto(
+    backends: &[minkgw_types::BackendGroup],
+) -> HashMap<crate::router::NamespacedBackendKey, Arc<Pool>> {
+    let mut lb_map = HashMap::new();
+    for group in backends {
+        let addrs: Vec<std::net::SocketAddr> = group
+            .endpoints
+            .iter()
+            .filter_map(|ep| format!("{}:{}", ep.address, ep.port).parse().ok())
+            .collect();
+        if addrs.is_empty() {
+            continue;
+        }
+        let key: crate::router::NamespacedBackendKey = (
+            Arc::from(group.service_namespace.as_str()),
+            Arc::from(group.service_name.as_str()),
+            group.port as u16,
+        );
+        lb_map.insert(key, Arc::new(Pool::new(addrs)));
+    }
+    lb_map
+}
+
+/// Build backend TLS map from proto `BackendGroup` messages.
+///
+/// Maps `(service_namespace, service_name, port)` → [`crate::router::BackendTlsEntry`].
+/// Absence from the map strictly means no `BackendTLSPolicy` targets this
+/// backend. Any `BackendTlsConfig` with `invalid == true`, empty `ca_cert_pem`,
+/// or unparseable PEM/DER certificates maps to `BackendTlsEntry::Invalid` and
+/// is never omitted so data planes fail closed instead of downgrading to plaintext.
 pub fn build_backend_tls_map_from_proto(
     backends: &[minkgw_types::BackendGroup],
-) -> HashMap<(Arc<str>, u16), Arc<crate::router::BackendTlsInfo>> {
+) -> HashMap<crate::router::NamespacedBackendKey, crate::router::BackendTlsEntry> {
+    use crate::router::{BackendTlsEntry, BackendTlsInfo};
+
     let mut tls_map = HashMap::new();
     for group in backends {
-        if let Some(ref tls) = group.backend_tls
-            && !tls.ca_cert_pem.is_empty() {
-                // Parse PEM → DER certificates at config time
-                let mut reader = std::io::BufReader::new(tls.ca_cert_pem.as_bytes());
-                let der_certs: Vec<Vec<u8>> = rustls_pemfile::certs(&mut reader)
-                    .filter_map(|r| r.ok())
-                    .map(|c| c.to_vec())
-                    .collect();
+        let Some(ref tls) = group.backend_tls else {
+            continue;
+        };
+        let key: crate::router::NamespacedBackendKey = (
+            Arc::from(group.service_namespace.as_str()),
+            Arc::from(group.service_name.as_str()),
+            group.port as u16,
+        );
+        if tls.invalid {
+            warn!(
+                "BackendTLSPolicy for {}/{}:{} marked invalid by controller; failing closed",
+                group.service_namespace, group.service_name, group.port
+            );
+            tls_map.insert(
+                key,
+                BackendTlsEntry::Invalid(Arc::from("BackendTLSPolicy failed controller validation")),
+            );
+            continue;
+        }
+        if tls.ca_cert_pem.trim().is_empty() {
+            warn!(
+                "BackendTLSPolicy for {}/{}:{} has empty CA PEM; failing closed",
+                group.service_namespace, group.service_name, group.port
+            );
+            tls_map.insert(
+                key,
+                BackendTlsEntry::Invalid(Arc::from("BackendTLSPolicy has empty CA certificate PEM")),
+            );
+            continue;
+        }
 
-                if der_certs.is_empty() {
-                    warn!(
-                        "BackendTLSPolicy for {}:{} has CA PEM but no parseable certificates",
-                        group.service_name, group.port
-                    );
-                    continue;
-                }
+        // Parse PEM → DER certificates at config time
+        let mut reader = std::io::BufReader::new(tls.ca_cert_pem.as_bytes());
+        let der_certs: Vec<Vec<u8>> = rustls_pemfile::certs(&mut reader)
+            .filter_map(|r| r.ok())
+            .map(|c| c.to_vec())
+            .collect();
 
-                let key = (
-                    Arc::from(group.service_name.as_str()) as Arc<str>,
-                    group.port as u16,
-                );
-                let sans: Vec<(String, String)> = tls.subject_alt_names.iter()
-                    .map(|san| (san.r#type.clone(), san.value.clone()))
-                    .collect();
-                tls_map.insert(
-                    key,
-                    Arc::new(crate::router::BackendTlsInfo {
-                        ca_certs_der: Arc::new(der_certs),
-                        stack: StackCache::default(),
-                        hostname: Arc::from(tls.hostname.as_str()),
-                        subject_alt_names: Arc::new(sans),
-                    }),
-                );
-            }
+        if der_certs.is_empty() {
+            warn!(
+                "BackendTLSPolicy for {}/{}:{} has CA PEM with no parseable certificates; failing closed",
+                group.service_namespace, group.service_name, group.port
+            );
+            tls_map.insert(
+                key,
+                BackendTlsEntry::Invalid(Arc::from("BackendTLSPolicy CA PEM contains no valid certificates")),
+            );
+            continue;
+        }
+
+        let sans: Vec<(String, String)> = tls
+            .subject_alt_names
+            .iter()
+            .map(|san| (san.r#type.clone(), san.value.clone()))
+            .collect();
+        tls_map.insert(
+            key,
+            BackendTlsEntry::Valid(Arc::new(BackendTlsInfo {
+                ca_certs_der: Arc::new(der_certs),
+                stack: StackCache::default(),
+                hostname: Arc::from(tls.hostname.as_str()),
+                subject_alt_names: Arc::new(sans),
+            })),
+        );
     }
     tls_map
 }
@@ -768,23 +829,23 @@ pub fn parse_client_cert_key(
 /// find the most specific matching listener and route within it.
 /// Supports both Passthrough and Terminate TLS modes.
 pub fn build_l4_config_from_proto(config: &minkgw_types::CompiledConfig) -> L4Config {
-    use crate::l4_proxy::{TlsPassthroughListener, TlsMode};
+    use crate::l4_proxy::{TlsBackendTarget, TlsMode, TlsPassthroughListener};
     use crate::tls::load_certified_key_from_pem;
 
     let mut l4 = L4Config::default();
 
     // Group routes by listener_hostname, tracking mode/cert/port per listener
     struct ListenerBuild {
-        routes: HashMap<String, (String, u16)>,
+        routes: HashMap<String, TlsBackendTarget>,
         tls_mode: TlsMode,
         cert: Option<Arc<rustls::sign::CertifiedKey>>,
         listener_port: u16,
     }
-    let mut listeners_map: HashMap<String, ListenerBuild> =
-        HashMap::new();
+    let mut listeners_map: HashMap<String, ListenerBuild> = HashMap::new();
 
     for tls_route in &config.tls_passthrough_routes {
-        let backend = (
+        let backend = TlsBackendTarget::new(
+            tls_route.backend_namespace.clone(),
             tls_route.backend_service.clone(),
             tls_route.backend_port as u16,
         );
@@ -853,6 +914,8 @@ pub fn build_l4_config_from_proto(config: &minkgw_types::CompiledConfig) -> L4Co
 
     l4.tcp_proxy = l4_targets(&config.tcp_proxy_routes);
     l4.udp_proxy = l4_targets(&config.udp_proxy_routes);
+    l4.backend_tls = build_backend_tls_map_from_proto(&config.backends);
+    l4.namespaced_lbs = build_namespaced_lb_map_from_proto(&config.backends);
 
     // Every HTTP/HTTPS Gateway listener port is bound by the listener manager
     // and handed to the matching stack service.
@@ -1071,7 +1134,7 @@ pub fn apply_config(mut config: minkgw_types::CompiledConfig, state: &ProxyState
         &current_snap.lbs,
         &current_snap.lb_signatures,
     );
-    let new_l4 = build_l4_config_from_proto(&config);
+    let mut new_l4 = build_l4_config_from_proto(&config);
 
     // Extract TLS certificates from all HTTPS listeners for SNI-based selection.
     // Each listener may have a different hostname and cert (e.g., *.example.com vs *.q.qumu.lol).
@@ -1106,10 +1169,12 @@ pub fn apply_config(mut config: minkgw_types::CompiledConfig, state: &ProxyState
     }
 
     // Atomic swap — one store for all per-request maps, plus the separate LB
-    // map for the L4 proxy thread.
-    let new_backend_tls = build_backend_tls_map_from_proto(&config.backends);
+    // map for the L4 proxy thread. Reuse the backend TLS map already parsed
+    // for L4Config and attach the Gateway's backend client cert to both.
+    let new_backend_tls = new_l4.backend_tls.clone();
     let (gw_ns, gw_name) = gateway_identity();
     let new_backend_client_cert = build_backend_client_cert_from_proto(&config, (&gw_ns, &gw_name));
+    new_l4.client_identity = new_backend_client_cert.clone();
     state.lbs.store(Arc::new(new_lbs.clone()));
     state.snapshot.store(Arc::new(ProxySnapshot {
         listeners_by_port: new_listeners_by_port,
@@ -1169,11 +1234,14 @@ pub fn next_backoff(current_ms: u64) -> u64 {
     (current_ms * 2).min(5_000)
 }
 
-/// Check if a schema version is compatible (major version must be 1).
+/// Check if `schema_version` matches `expected_major`.
+pub fn is_schema_compatible_for_major(schema_version: &str, expected_major: &str) -> bool {
+    !expected_major.is_empty() && schema_version.split('.').next() == Some(expected_major)
+}
+
+/// Check if a schema version is compatible with this data plane (major version must match [`minkgw_types::SCHEMA_MAJOR`]).
 pub fn is_schema_compatible(schema_version: &str) -> bool {
-    schema_version
-        .split('.')
-        .next() == Some("1")
+    is_schema_compatible_for_major(schema_version, minkgw_types::SCHEMA_MAJOR)
 }
 
 /// Legacy helper kept for the generation-only rule (controllers without
@@ -1373,7 +1441,7 @@ async fn connect_and_stream(
     let request = minkgw_types::ConfigRequest {
         node_id: node_id.clone(),
         last_known_version: applied.version,
-        schema_version: "1.0.0".to_string(),
+        schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
         last_applied_version: applied.version,
         last_applied_fingerprint: applied.fingerprint,
         gateway_namespace: gateway_namespace.clone(),
@@ -1396,8 +1464,9 @@ async fn connect_and_stream(
         // Schema version compatibility check (reject incompatible major version)
         if !is_schema_compatible(&config.schema_version) {
             log::error!(
-                "incompatible config schema version: {} (expected major version 1), keeping last good config",
-                config.schema_version
+                "incompatible config schema version: {} (expected major version {}), keeping last good config",
+                config.schema_version,
+                minkgw_types::SCHEMA_MAJOR
             );
             continue;
         }
@@ -1600,6 +1669,7 @@ mod tests {
     #[test]
     fn test_build_lb_map_from_proto() {
         let backends = vec![BackendGroup {
+            service_namespace: "default".to_string(),
             service_name: "svc".to_string(),
             port: 80,
             endpoints: vec![
@@ -1625,6 +1695,7 @@ mod tests {
 
     fn backend_group(addrs: &[&str]) -> BackendGroup {
         BackendGroup {
+            service_namespace: "default".to_string(),
             service_name: "svc".to_string(),
             port: 80,
             endpoints: addrs
@@ -1710,7 +1781,7 @@ mod tests {
         }
 
         let config = CompiledConfig {
-            schema_version: "1.0.0".to_string(),
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
             version: 1,
             routes: vec![RouteConfig {
                 host: "test.example.com".to_string(),
@@ -1723,6 +1794,7 @@ mod tests {
                 ..Default::default()
             }],
             backends: vec![BackendGroup {
+                service_namespace: "default".to_string(),
                 service_name: "test-svc".to_string(),
                 port: 8080,
                 endpoints: vec![BackendEndpoint {
@@ -1770,17 +1842,21 @@ mod tests {
 
     #[test]
     fn test_schema_version_compatible() {
-        assert!(is_schema_compatible("1.0.0"));
-        assert!(is_schema_compatible("1.2.3"));
-        assert!(is_schema_compatible("1.99.0"));
+        assert!(is_schema_compatible("2.0.0"));
+        assert!(is_schema_compatible("2.1.0"));
+        assert!(is_schema_compatible("2.99.0"));
     }
 
     #[test]
     fn test_schema_version_incompatible() {
-        assert!(!is_schema_compatible("2.0.0"));
-        assert!(!is_schema_compatible("3.1.0"));
+        assert!(!is_schema_compatible("1.0.0"));
+        assert!(!is_schema_compatible("1.9.0"));
+        assert!(!is_schema_compatible("3.0.0"));
         assert!(!is_schema_compatible("0.1.0"));
         assert!(!is_schema_compatible(""));
+        // Verify a 1.x dataplane rejects a 2.0.0 snapshot carrying BackendTlsConfig.invalid.
+        assert!(!is_schema_compatible_for_major("2.0.0", "1"));
+        assert!(is_schema_compatible_for_major("1.0.0", "1"));
     }
 
     // -----------------------------------------------------------------------
@@ -4887,7 +4963,7 @@ mod tests {
     /// Passthrough) on the same port 8883 and verify the resulting L4Config.
     #[test]
     fn test_build_l4_config_mixed_termination() {
-        use crate::l4_proxy::TlsMode;
+        use crate::l4_proxy::{TlsBackendTarget, TlsMode};
         // Install crypto provider for cert loading
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
@@ -4895,11 +4971,12 @@ mod tests {
         let cert = crate::tls::generate_self_signed_cert().unwrap();
 
         let config = minkgw_types::CompiledConfig {
-            schema_version: "1.0.0".to_string(),
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
             version: 1,
             tls_passthrough_routes: vec![
                 minkgw_types::TlsPassthroughRoute {
                     sni_hostnames: vec!["tls.example.com".to_string()],
+                    backend_namespace: "default".to_string(),
                     backend_service: "tcp-backend".to_string(),
                     backend_port: 3000,
                     listener_name: "tls-terminate".to_string(),
@@ -4913,6 +4990,7 @@ mod tests {
                 },
                 minkgw_types::TlsPassthroughRoute {
                     sni_hostnames: vec!["abc.example.com".to_string()],
+                    backend_namespace: "default".to_string(),
                     backend_service: "tcp-backend".to_string(),
                     backend_port: 8443,
                     listener_name: "tls-passthrough".to_string(),
@@ -4956,8 +5034,8 @@ mod tests {
         assert_eq!(terminate.listener_port, 8883);
         assert_eq!(
             terminate.routes.get("tls.example.com"),
-            Some(&("tcp-backend".to_string(), 3000u16)),
-            "Terminate listener should route tls.example.com to tcp-backend:3000"
+            Some(&TlsBackendTarget::new("default", "tcp-backend", 3000)),
+            "Terminate listener should route tls.example.com to default/tcp-backend:3000"
         );
 
         // Find the Passthrough listener
@@ -4978,8 +5056,8 @@ mod tests {
         assert_eq!(passthrough.listener_port, 8883);
         assert_eq!(
             passthrough.routes.get("abc.example.com"),
-            Some(&("tcp-backend".to_string(), 8443u16)),
-            "Passthrough listener should route abc.example.com to tcp-backend:8443"
+            Some(&TlsBackendTarget::new("default", "tcp-backend", 8443)),
+            "Passthrough listener should route abc.example.com to default/tcp-backend:8443"
         );
     }
 
@@ -5698,6 +5776,120 @@ mod tests {
             "proto default denominator 0 must fall back to 100/100"
         );
         assert!(pr.mirror_backends[2].should_mirror());
+    }
+
+    #[test]
+    fn backend_tls_map_distinguishes_absent_valid_and_invalid_and_isolates_namespaces() {
+        use crate::router::{lookup_backend_tls_entry, BackendTlsEntry};
+        let (cert_pem, _) = crate::tls::generate_self_signed_cert().unwrap();
+
+        let backends = vec![
+            // Absent policy -> omitted from map
+            BackendGroup {
+                service_namespace: "ns-plain".into(),
+                service_name: "backend".into(),
+                port: 8443,
+                endpoints: vec![BackendEndpoint { address: "10.0.0.1".into(), port: 8443 }],
+                backend_tls: None,
+            },
+            // Valid policy in ns-a
+            BackendGroup {
+                service_namespace: "ns-a".into(),
+                service_name: "backend".into(),
+                port: 8443,
+                endpoints: vec![BackendEndpoint { address: "10.0.0.2".into(), port: 8443 }],
+                backend_tls: Some(minkgw_types::BackendTlsConfig {
+                    ca_cert_pem: cert_pem.clone(),
+                    hostname: "a.example.com".into(),
+                    subject_alt_names: vec![],
+                    invalid: false,
+                }),
+            },
+            // Same-named Service in ns-b with different hostname
+            BackendGroup {
+                service_namespace: "ns-b".into(),
+                service_name: "backend".into(),
+                port: 8443,
+                endpoints: vec![BackendEndpoint { address: "10.0.0.3".into(), port: 8443 }],
+                backend_tls: Some(minkgw_types::BackendTlsConfig {
+                    ca_cert_pem: cert_pem,
+                    hostname: "b.example.com".into(),
+                    subject_alt_names: vec![],
+                    invalid: false,
+                }),
+            },
+            // Controller-flagged invalid policy -> Invalid (never omitted)
+            BackendGroup {
+                service_namespace: "ns-invalid-flag".into(),
+                service_name: "backend".into(),
+                port: 8443,
+                endpoints: vec![],
+                backend_tls: Some(minkgw_types::BackendTlsConfig {
+                    ca_cert_pem: String::new(),
+                    hostname: "bad.example.com".into(),
+                    subject_alt_names: vec![],
+                    invalid: true,
+                }),
+            },
+            // Empty PEM -> Invalid (never omitted)
+            BackendGroup {
+                service_namespace: "ns-empty-pem".into(),
+                service_name: "backend".into(),
+                port: 8443,
+                endpoints: vec![],
+                backend_tls: Some(minkgw_types::BackendTlsConfig {
+                    ca_cert_pem: "   ".into(),
+                    hostname: "empty.example.com".into(),
+                    subject_alt_names: vec![],
+                    invalid: false,
+                }),
+            },
+            // Malformed PEM -> Invalid (never omitted)
+            BackendGroup {
+                service_namespace: "ns-bad-pem".into(),
+                service_name: "backend".into(),
+                port: 8443,
+                endpoints: vec![],
+                backend_tls: Some(minkgw_types::BackendTlsConfig {
+                    ca_cert_pem: "NOT A CERTIFICATE".into(),
+                    hostname: "corrupt.example.com".into(),
+                    subject_alt_names: vec![],
+                    invalid: false,
+                }),
+            },
+        ];
+
+        let map = build_backend_tls_map_from_proto(&backends);
+        assert!(lookup_backend_tls_entry(&map, "ns-plain", "backend", 8443).is_none());
+
+        match lookup_backend_tls_entry(&map, "ns-a", "backend", 8443) {
+            Some(BackendTlsEntry::Valid(info)) => assert_eq!(info.hostname.as_ref(), "a.example.com"),
+            other => panic!("expected Valid for ns-a/backend:8443, got {other:?}"),
+        }
+        match lookup_backend_tls_entry(&map, "ns-b", "backend", 8443) {
+            Some(BackendTlsEntry::Valid(info)) => assert_eq!(info.hostname.as_ref(), "b.example.com"),
+            other => panic!("expected Valid for ns-b/backend:8443, got {other:?}"),
+        }
+        for ns in ["ns-invalid-flag", "ns-empty-pem", "ns-bad-pem"] {
+            assert!(
+                matches!(
+                    lookup_backend_tls_entry(&map, ns, "backend", 8443),
+                    Some(BackendTlsEntry::Invalid(_))
+                ),
+                "{ns}/backend:8443 must map to BackendTlsEntry::Invalid, never omitted"
+            );
+        }
+
+        // Namespaced LB pools stay isolated across ns-a and ns-b.
+        let lbs = build_namespaced_lb_map_from_proto(&backends);
+        assert_eq!(
+            lbs.get(&(Arc::from("ns-a"), Arc::from("backend"), 8443)).unwrap().select().unwrap().to_string(),
+            "10.0.0.2:8443"
+        );
+        assert_eq!(
+            lbs.get(&(Arc::from("ns-b"), Arc::from("backend"), 8443)).unwrap().select().unwrap().to_string(),
+            "10.0.0.3:8443"
+        );
     }
 
 }

@@ -8,6 +8,7 @@ pub mod leader_election;
 pub mod reconcilers;
 pub mod status;
 pub mod registry;
+pub mod rollout;
 pub mod store;
 
 use std::sync::Arc;
@@ -67,7 +68,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let store = Arc::new(ConfigStore::new());
     let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig {
-        schema_version: "1.0.0".to_string(),
+        schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
         ..Default::default()
     });
 

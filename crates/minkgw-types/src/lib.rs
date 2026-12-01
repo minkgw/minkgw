@@ -38,3 +38,12 @@ pub mod proto {
 
 // Re-export for convenience
 pub use proto::minkgw::config::v1::*;
+
+/// Current controller <-> dataplane config stream schema version.
+///
+/// Major version 2 adds security-critical `BackendTlsConfig.invalid` and
+/// namespaced backend identity (`BackendGroup.service_namespace`,
+/// `TlsPassthroughRoute.backend_namespace`), so `1.x` dataplanes must reject
+/// `2.0.0` snapshots and `2.0.0` controllers must reject `1.x` dataplanes.
+pub const SCHEMA_VERSION: &str = "2.0.0";
+pub const SCHEMA_MAJOR: &str = "2";
