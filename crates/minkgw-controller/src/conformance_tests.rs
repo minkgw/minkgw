@@ -3752,19 +3752,19 @@ mod tests {
             "upstream_tls should be enabled"
         );
 
-        // Backend should NOT have backend_tls (policy not accepted)
+        // Backend should carry an explicit invalid BackendTlsConfig marker so the
+        // dataplane fails closed instead of downgrading to plaintext.
         let backend = config.backends.iter()
-            .find(|b| b.service_name == "backendtlspolicy-nonexistent-test");
-        if let Some(backend) = backend {
-            assert!(
-                backend.backend_tls.is_none(),
-                "unaccepted BackendTLSPolicy should NOT set backend_tls"
-            );
-        }
+            .find(|b| b.service_name == "backendtlspolicy-nonexistent-test")
+            .expect("backend group should exist");
+        let tls = backend.backend_tls.as_ref()
+            .expect("unaccepted BackendTLSPolicy should emit invalid backend_tls marker");
+        assert!(tls.invalid, "unaccepted BackendTLSPolicy must set invalid=true");
+        assert!(tls.ca_cert_pem.is_empty(), "invalid BackendTLSPolicy must not carry CA PEM");
     }
 
     // -----------------------------------------------------------------------
-    // TEST: BackendTLSPolicy — invalid kind policy NOT applied
+    // TEST: BackendTLSPolicy — invalid kind policy fails closed
     // Mirrors: backendtlspolicy-invalid-kind.go
     // -----------------------------------------------------------------------
 
@@ -3797,13 +3797,12 @@ mod tests {
         let config = compile_config(&store);
 
         let backend = config.backends.iter()
-            .find(|b| b.service_name == "backendtlspolicy-invalid-kind-test");
-        if let Some(backend) = backend {
-            assert!(
-                backend.backend_tls.is_none(),
-                "rejected BackendTLSPolicy (invalid kind) should NOT set backend_tls"
-            );
-        }
+            .find(|b| b.service_name == "backendtlspolicy-invalid-kind-test")
+            .expect("backend group should exist");
+        let tls = backend.backend_tls.as_ref()
+            .expect("rejected BackendTLSPolicy (invalid kind) should emit invalid backend_tls marker");
+        assert!(tls.invalid, "rejected BackendTLSPolicy must set invalid=true");
+        assert!(tls.ca_cert_pem.is_empty(), "invalid BackendTLSPolicy must not carry CA PEM");
     }
 
     // -----------------------------------------------------------------------

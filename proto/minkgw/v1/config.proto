@@ -155,6 +155,10 @@ message RouteConfig {
   string gateway_namespace = 33;
   string gateway_name = 34;
 
+  // Namespace of service_name so same-name Services in different namespaces
+  // resolve independent endpoint pools and BackendTLSPolicy entries.
+  string service_namespace = 45;
+
   // Removed: policy-CRD fields (connect timeouts, rate limit, circuit breaker,
   // connection cap, auth, IP allowlist, body limit, retry_on, ext auth), the
   // AI gateway fields and the deprecated single mirror_backend.
@@ -183,6 +187,7 @@ message BackendGroup {
   uint32 port = 2;
   repeated BackendEndpoint endpoints = 3;
   optional BackendTlsConfig backend_tls = 5;
+  string service_namespace = 6;
   reserved 4;                      // removed: HealthCheckPolicy
 }
 
@@ -191,6 +196,10 @@ message BackendTlsConfig {
   string ca_cert_pem = 1;                       // resolved CA certificate PEM data
   string hostname = 2;                           // hostname for TLS server certificate verification
   repeated SubjectAltName subject_alt_names = 3; // additional SAN validation constraints
+  // True when a BackendTLSPolicy targets this Service/port (and is not superseded
+  // by an accepted policy) but failed validation/CA resolution. Data planes MUST
+  // fail closed instead of downgrading to plaintext.
+  bool invalid = 4;
 }
 
 message SubjectAltName {
@@ -246,6 +255,7 @@ message TlsPassthroughRoute {
   uint32 listener_port = 9;      // Gateway listener port
   string gateway_namespace = 10;
   string gateway_name = 11;
+  string backend_namespace = 12; // Namespace of backend_service for multi-ns isolation
 }
 
 message L4ProxyRoute {
@@ -271,6 +281,7 @@ message MirrorBackend {
   // numerator == 0 with denominator > 0 mirrors 0% of requests.
   uint32 numerator = 4;
   uint32 denominator = 5;
+  string service_namespace = 6;  // Namespace of service_name for multi-ns isolation
 }
 
 message WeightedBackend {
@@ -278,6 +289,7 @@ message WeightedBackend {
   uint32 port = 2;
   uint32 weight = 3;
   HeaderMutation request_headers = 4;  // Per-backend request header modification
+  string service_namespace = 5;        // Namespace of service_name for multi-ns isolation
 }
 
 message GrpcRouteMatch {

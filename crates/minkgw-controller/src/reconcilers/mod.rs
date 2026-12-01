@@ -137,6 +137,132 @@ mod parent_known_tests {
         assert!(!super::remove_route(&store, &store.tcp_routes, RouteKind::Tcp, &key));
     }
 
+    #[test]
+    fn store_route_includes_and_clears_mirror_backends_for_policy_triggers() {
+        use crate::gateway_types::{
+            BackendTLSPolicy, BackendTLSPolicySpec, BackendTLSPolicyTargetRef,
+            BackendTLSPolicyValidation,
+        };
+        use crate::store::{
+            BackendRefState, Event, HTTPFilterState, HTTPRouteRuleState, HTTPRouteState,
+            RouteKind, RouteState,
+        };
+        use kube::api::ObjectMeta;
+        use std::sync::Arc;
+
+        let store = ConfigStore::new();
+        let mut events = store.events.subscribe();
+        let key = NamespacedName { namespace: "apps".into(), name: "rt".into() };
+        let mirror_policy = Arc::new(BackendTLSPolicy {
+            metadata: ObjectMeta {
+                name: Some("mirror-btls".into()),
+                namespace: Some("apps".into()),
+                ..Default::default()
+            },
+            spec: BackendTLSPolicySpec {
+                target_refs: vec![BackendTLSPolicyTargetRef {
+                    group: String::new(),
+                    kind: "Service".into(),
+                    name: "mirror-svc".into(),
+                    section_name: Some("https".into()),
+                }],
+                validation: BackendTLSPolicyValidation {
+                    ca_certificate_refs: vec![],
+                    hostname: "mirror.internal".into(),
+                    subject_alt_names: vec![],
+                },
+            },
+            status: None,
+        });
+
+        let route_with_mirror = HTTPRouteState {
+            namespace: "apps".into(),
+            hostnames: vec!["app.example.com".into()],
+            parent_refs: vec![ParentRefState {
+                accepted: true,
+                resolved_refs: true,
+                ..pref(ParentKind::Gateway, "apps", "gw")
+            }],
+            rules: vec![HTTPRouteRuleState {
+                matches: vec![],
+                filters: vec![HTTPFilterState::RequestMirror {
+                    backend: BackendRefState {
+                        namespace: "apps".into(),
+                        name: "mirror-svc".into(),
+                        port: 8443,
+                        weight: 1,
+                        filters: vec![],
+                    },
+                    numerator: 100,
+                    denominator: 100,
+                }],
+                backend_refs: vec![BackendRefState {
+                    namespace: "apps".into(),
+                    name: "primary-svc".into(),
+                    port: 8080,
+                    weight: 1,
+                    filters: vec![],
+                }],
+                request_timeout_ms: None,
+                backend_request_timeout_ms: None,
+                retry: None,
+            }],
+            generation: 1,
+        };
+
+        // RouteState::backend_refs exposes both primary and mirror Services with exact ports.
+        let refs = route_with_mirror.backend_refs();
+        assert!(refs.iter().any(|b| b.namespace == "apps" && b.name == "primary-svc" && b.port == 8080));
+        assert!(refs.iter().any(|b| b.namespace == "apps" && b.name == "mirror-svc" && b.port == 8443));
+
+        // Storing the route publishes mirror-svc in Event::Route { backends }, waking mirror-btls.
+        assert!(super::store_route(
+            &store,
+            &store.http_routes,
+            RouteKind::Http,
+            key.clone(),
+            route_with_mirror.clone()
+        ));
+        let add_ev = events.try_recv().unwrap();
+        assert!(matches!(
+            &add_ev,
+            Event::Route { backends, .. }
+                if backends.contains(&NamespacedName { namespace: "apps".into(), name: "mirror-svc".into() })
+        ));
+        assert_eq!(
+            crate::triggers::backend_tls_policies_for(&add_ev, std::slice::from_ref(&mirror_policy)).len(),
+            1,
+            "adding mirror filter must wake BackendTLSPolicy targeting mirror-svc"
+        );
+
+        // Removing the mirror filter drops mirror-svc from backend_refs() AND still names
+        // mirror-svc in Event::Route { backends } so mirror-btls wakes to clear its ancestor.
+        let mut route_without_mirror = route_with_mirror;
+        route_without_mirror.rules[0].filters.clear();
+        assert!(
+            !route_without_mirror.backend_refs().iter().any(|b| b.name == "mirror-svc"),
+            "removed mirror must no longer appear in RouteState::backend_refs"
+        );
+        assert!(super::store_route(
+            &store,
+            &store.http_routes,
+            RouteKind::Http,
+            key,
+            route_without_mirror
+        ));
+        let remove_ev = events.try_recv().unwrap();
+        assert!(matches!(
+            &remove_ev,
+            Event::Route { backends, .. }
+                if backends.contains(&NamespacedName { namespace: "apps".into(), name: "mirror-svc".into() })
+        ));
+        assert_eq!(
+            crate::triggers::backend_tls_policies_for(&remove_ev, &[mirror_policy]).len(),
+            1,
+            "removing mirror filter must still wake BackendTLSPolicy targeting mirror-svc to clear stale ancestor"
+        );
+    }
+
     fn pref(kind: ParentKind, ns: &str, name: &str) -> ParentRefState {
         ParentRefState {
             parent_kind: kind,

@@ -65,6 +65,7 @@ pub const DEFAULT_MAX_REQUEST_BODY_BYTES: u64 = 10 * 1024 * 1024;
 /// A weighted backend with optional per-backend request header mutations.
 #[derive(Clone)]
 pub struct WeightedBackendEntry {
+    pub service_namespace: Arc<str>,
     pub service_name: Arc<str>,
     pub port: u16,
     pub weight: u32,
@@ -184,6 +185,7 @@ pub struct QueryParamMatchEntry {
 /// A single RequestMirror target and its sampling ratio (`numerator / denominator`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MirrorTarget {
+    pub service_namespace: Arc<str>,
     pub service_name: Arc<str>,
     pub port: u16,
     pub numerator: u32,
@@ -227,6 +229,7 @@ impl MirrorTarget {
 pub struct PathRoute {
     pub path: Arc<str>,
     pub match_type: PathMatchType,
+    pub service_namespace: Arc<str>,
     pub service_name: Arc<str>,
     pub port: u16,
     pub max_retries: u32,
@@ -522,39 +525,130 @@ pub fn select_weighted_backend(backends: &[WeightedBackendEntry], precomputed_to
 static MIRROR_SEMAPHORE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(128)));
 
-/// Spawn a fire-and-forget mirror request to the given backend.
+/// Total deadline covering TCP connect, optional TLS handshake, and HTTP/1.1
+/// request write for a fire-and-forget mirror task so a stalled mirror backend
+/// cannot pin a semaphore permit indefinitely.
+pub const DEFAULT_MIRROR_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Spawn a fire-and-forget mirror request to the given backend using
+/// [`DEFAULT_MIRROR_TIMEOUT`].
 /// Clones essential request info and sends a minimal HTTP/1.1 request.
 /// If the semaphore has no permits, the mirror is silently skipped.
 pub fn spawn_mirror_request(
+    mirror_namespace: &str,
     mirror_service: &Arc<str>,
     mirror_port: u16,
     method: &str,
     path: &str,
     host: &str,
     extra_headers: &[(String, String)],
-    lbs: &HashMap<(Arc<str>, u16), Arc<Pool>>,
+    snap: &ProxySnapshot,
 ) {
+    let _ = spawn_mirror_request_with_timeout(
+        mirror_namespace,
+        mirror_service,
+        mirror_port,
+        method,
+        path,
+        host,
+        extra_headers,
+        snap,
+        DEFAULT_MIRROR_TIMEOUT,
+    );
+}
+
+/// Like [`spawn_mirror_request`], bounding the entire connect + TLS handshake +
+/// write sequence with `timeout` so stalled backends drop cleanly and release
+/// their [`MIRROR_SEMAPHORE`] permit.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_mirror_request_with_timeout(
+    mirror_namespace: &str,
+    mirror_service: &Arc<str>,
+    mirror_port: u16,
+    method: &str,
+    path: &str,
+    host: &str,
+    extra_headers: &[(String, String)],
+    snap: &ProxySnapshot,
+    timeout: Duration,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let mirror_tls = match if !mirror_namespace.is_empty() {
+        snap.lookup_backend_tls(mirror_namespace, mirror_service, mirror_port)
+    } else {
+        snap.lookup_backend_tls_by_name(mirror_service, mirror_port)
+    } {
+        Some(BackendTlsEntry::Valid(info)) => Some(Arc::clone(info)),
+        Some(BackendTlsEntry::Invalid(reason)) => {
+            warn!(
+                "BackendTLSPolicy for mirror {}/{}:{} is invalid ({}); suppressing mirror request",
+                mirror_namespace, mirror_service, mirror_port, reason
+            );
+            return None;
+        }
+        None => None,
+    };
+
     let sem = Arc::clone(&MIRROR_SEMAPHORE);
     let permit = match sem.try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
-            warn!("mirror semaphore full, skipping mirror to {}:{}", mirror_service, mirror_port);
-            return;
+            warn!("mirror semaphore full, skipping mirror to {}/{}:{}", mirror_namespace, mirror_service, mirror_port);
+            return None;
         }
     };
 
-    let lb_key = (mirror_service.clone(), mirror_port);
-    let lb = match lbs.get(&lb_key) {
-        Some(lb) => Arc::clone(lb),
+    let lb = match snap.lookup_pool(mirror_namespace, mirror_service, mirror_port) {
+        Some(lb) => lb,
         None => {
-            warn!("no endpoints for mirror backend {}:{}", mirror_service, mirror_port);
-            return;
+            warn!("no endpoints for mirror backend {}/{}:{}", mirror_namespace, mirror_service, mirror_port);
+            return None;
         }
     };
 
     let Some(backend) = lb.select() else {
-        warn!("no ready endpoints for mirror backend {}:{}", mirror_service, mirror_port);
-        return;
+        warn!("no ready endpoints for mirror backend {}/{}:{}", mirror_namespace, mirror_service, mirror_port);
+        return None;
+    };
+
+    let mirror_tls_connector = match mirror_tls {
+        Some(tls_info) => {
+            // Fast path: reuse ClientConfig prebuilt once per snapshot in `apply_config`.
+            // Fall back to building on demand only for hand-crafted test snapshots.
+            let client_cfg = match snap.lookup_mirror_tls_config(
+                mirror_namespace,
+                mirror_service,
+                mirror_port,
+            ) {
+                Some(cached) => cached,
+                None => match crate::tls::build_mirror_tls_client_config(
+                    &tls_info,
+                    snap.backend_client_cert.as_deref(),
+                ) {
+                    Ok(cfg) => cfg,
+                    Err(e) => {
+                        warn!(
+                            "failed to build TLS config for mirror {}/{}:{}: {}; suppressing mirror",
+                            mirror_namespace, mirror_service, mirror_port, e
+                        );
+                        return None;
+                    }
+                },
+            };
+            let server_name = match rustls::pki_types::ServerName::try_from(
+                tls_info.hostname.as_ref().to_string(),
+            ) {
+                Ok(sn) => sn,
+                Err(e) => {
+                    warn!(
+                        "invalid BackendTLSPolicy hostname '{}' for mirror {}/{}:{}: {}; suppressing mirror",
+                        tls_info.hostname, mirror_namespace, mirror_service, mirror_port, e
+                    );
+                    return None;
+                }
+            };
+            Some((server_name, tokio_rustls::TlsConnector::from(client_cfg)))
+        }
+        None => None,
     };
 
     let addr_str = backend.to_string();
@@ -567,27 +661,50 @@ pub fn spawn_mirror_request(
         .map(|(k, v)| (k.replace(['\r', '\n'], ""), v.replace(['\r', '\n'], "")))
         .collect();
 
-    tokio::spawn(async move {
-        let _permit = permit; // held until task completes
-        match tokio::net::TcpStream::connect(&addr_str).await {
-            Ok(mut stream) => {
-                use tokio::io::AsyncWriteExt;
-                let mut request = format!(
-                    "{} {} HTTP/1.1\r\nHost: {}\r\n",
-                    method, safe_path, safe_host
-                );
-                for (k, v) in &safe_headers {
-                    request.push_str(&format!("{}: {}\r\n", k, v));
-                }
-                request.push_str("Connection: close\r\n\r\n");
+    Some(tokio::spawn(async move {
+        let _permit = permit; // held until task completes or deadline cancels the send
+        let mut request = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\n",
+            method, safe_path, safe_host
+        );
+        for (k, v) in &safe_headers {
+            request.push_str(&format!("{}: {}\r\n", k, v));
+        }
+        request.push_str("Connection: close\r\n\r\n");
+
+        let send_fut = async {
+            use tokio::io::AsyncWriteExt;
+            let mut stream = tokio::net::TcpStream::connect(&addr_str)
+                .await
+                .map_err(|e| format!("connect failed: {e}"))?;
+            if let Some((server_name, connector)) = mirror_tls_connector {
+                let mut tls_stream = connector
+                    .connect(server_name, stream)
+                    .await
+                    .map_err(|e| format!("TLS handshake failed: {e}"))?;
+                let _ = tls_stream.write_all(request.as_bytes()).await;
+                let _ = tls_stream.flush().await;
+                let _ = tls_stream.shutdown().await;
+            } else {
                 let _ = stream.write_all(request.as_bytes()).await;
-                // Ignore response (fire-and-forget)
+                let _ = stream.flush().await;
             }
-            Err(e) => {
+            Ok::<(), String>(())
+        };
+
+        match tokio::time::timeout(timeout, send_fut).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
                 warn!("mirror request to {} failed: {}", addr_str, e);
             }
+            Err(_) => {
+                warn!(
+                    "mirror request to {} timed out after {:?}; dropping connection",
+                    addr_str, timeout
+                );
+            }
         }
-    });
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -595,9 +712,24 @@ pub fn spawn_mirror_request(
 // ArcSwap to reduce atomic operations (one load instead of 4-6 per request).
 // ---------------------------------------------------------------------------
 
+/// Fully qualified backend Service identity `(namespace, service_name, port)`.
+pub type NamespacedBackendKey = (Arc<str>, Arc<str>, u16);
+
+/// Explicit `BackendTLSPolicy` state for a backend Service/port.
+///
+/// Absence from the map strictly means *no* `BackendTLSPolicy` targets this
+/// backend. `Invalid` means a policy targets this backend but failed validation
+/// or CA PEM parsing; data planes MUST fail closed instead of downgrading to
+/// plaintext.
+#[derive(Debug, Clone)]
+pub enum BackendTlsEntry {
+    Valid(Arc<BackendTlsInfo>),
+    Invalid(Arc<str>),
+}
+
 /// All per-request config maps bundled into a single atomic snapshot.
 /// One `ArcSwap::load()` (2-3 atomics) replaces 4-6 separate loads (8-18 atomics).
-/// BackendTLS configuration from BackendTLSPolicy, stored per (service, port).
+/// BackendTLS configuration from BackendTLSPolicy, stored per (namespace, service, port).
 /// CA certs are parsed to DER at config build time (not per-request); the
 /// network stack keeps its own view in `stack`.
 pub struct BackendTlsInfo {
@@ -673,18 +805,126 @@ pub struct ProxySnapshot {
     /// Buckets for routes compiled with listener_port=0 (no port scoping).
     /// Consulted when no port-specific bucket claims the request.
     pub any_port_listeners: Vec<ListenerBucket>,
+    /// Legacy `(service, port)` endpoint pools used only when a route has no
+    /// `service_namespace` (e.g. hand-constructed unit test fixtures).
     pub lbs: HashMap<(Arc<str>, u16), Arc<Pool>>,
-    /// BackendTLSPolicy: per-backend TLS config for proxy-to-backend connections.
-    /// `Arc` so `request_filter` can cache a handle in `RouterCtx` without cloning
-    /// the CA bundle.
-    pub backend_tls: HashMap<(Arc<str>, u16), Arc<BackendTlsInfo>>,
+    /// Namespaced `(namespace, service, port)` endpoint pools so same-name
+    /// Services in different namespaces stay isolated on the same Gateway.
+    pub namespaced_lbs: HashMap<NamespacedBackendKey, Arc<Pool>>,
+    /// BackendTLSPolicy: per-backend TLS state keyed by `(namespace, service, port)`.
+    /// Absence means no policy targets the backend; `Invalid` fails closed.
+    pub backend_tls: HashMap<NamespacedBackendKey, BackendTlsEntry>,
+    /// Prebuilt HTTP/1.1 `rustls::ClientConfig`s for `RequestMirror` targets
+    /// governed by a valid `BackendTLSPolicy`, built once per snapshot in
+    /// `apply_config` to avoid rebuilding trust roots and client credentials
+    /// on the primary request path.
+    pub mirror_tls_configs: HashMap<NamespacedBackendKey, Arc<rustls::ClientConfig>>,
     /// Client certificate this data plane's Gateway presents to TLS backends
     /// (`spec.tls.backend.clientCertificateRef`).
     pub backend_client_cert: Option<Arc<ClientIdentity>>,
-    /// Fingerprint of the endpoint set + health-check config each `LoadBalancer`
-    /// was built from. `apply_config` reuses the existing `LoadBalancer` (and its
-    /// health state) when the signature is unchanged.
+    /// Fingerprint of the endpoint set each `Pool` was built from.
+    /// `apply_config` reuses the existing `Pool` (and its health state) when
+    /// the signature is unchanged.
     pub lb_signatures: HashMap<(Arc<str>, u16), u64>,
+    pub namespaced_lb_signatures: HashMap<NamespacedBackendKey, u64>,
+}
+
+impl ProxySnapshot {
+    /// Look up the endpoint `Pool` for `(namespace, service, port)`.
+    ///
+    /// When `namespace` is non-empty, performs an exact namespaced lookup so
+    /// same-name Services in different namespaces never collide. Falls back to
+    /// the legacy `(service, port)` map only when `namespace` is empty.
+    pub fn lookup_pool(
+        &self,
+        namespace: &str,
+        service: &str,
+        port: u16,
+    ) -> Option<Arc<Pool>> {
+        if !namespace.is_empty() {
+            return self
+                .namespaced_lbs
+                .get(&(Arc::from(namespace), Arc::from(service), port))
+                .cloned();
+        }
+        self.lbs.get(&(Arc::from(service), port)).cloned()
+    }
+
+    /// Look up a snapshot-cached HTTP/1.1 `rustls::ClientConfig` for a
+    /// `RequestMirror` target.
+    pub fn lookup_mirror_tls_config(
+        &self,
+        namespace: &str,
+        service: &str,
+        port: u16,
+    ) -> Option<Arc<rustls::ClientConfig>> {
+        if !namespace.is_empty() {
+            return self
+                .mirror_tls_configs
+                .get(&(Arc::from(namespace), Arc::from(service), port))
+                .cloned();
+        }
+        if let Some(cfg) = self
+            .mirror_tls_configs
+            .get(&(Arc::from(""), Arc::from(service), port))
+        {
+            return Some(Arc::clone(cfg));
+        }
+        self.mirror_tls_configs
+            .iter()
+            .find(|((_, svc, p), _)| svc.as_ref() == service && *p == port)
+            .map(|(_, cfg)| Arc::clone(cfg))
+    }
+
+    /// Look up `BackendTlsEntry` by exact `(namespace, service, port)`.
+    pub fn lookup_backend_tls(
+        &self,
+        namespace: &str,
+        service: &str,
+        port: u16,
+    ) -> Option<&BackendTlsEntry> {
+        lookup_backend_tls_entry(&self.backend_tls, namespace, service, port)
+    }
+
+    /// Legacy fallback for routes with empty `service_namespace` (hand-crafted
+    /// unit test fixtures). Checks the empty-namespace key first, then matches
+    /// any namespaced entry for `(service, port)`, failing closed if any
+    /// matching entry is `Invalid`. Production routes always carry a non-empty
+    /// `service_namespace` and use [`Self::lookup_backend_tls`].
+    pub fn lookup_backend_tls_by_name(
+        &self,
+        service: &str,
+        port: u16,
+    ) -> Option<&BackendTlsEntry> {
+        if let Some(entry) = self
+            .backend_tls
+            .get(&(Arc::from(""), Arc::from(service), port))
+        {
+            return Some(entry);
+        }
+        let mut found: Option<&BackendTlsEntry> = None;
+        for ((_, svc, p), entry) in &self.backend_tls {
+            if svc.as_ref() == service && *p == port {
+                if matches!(entry, BackendTlsEntry::Invalid(_)) {
+                    return Some(entry);
+                }
+                if found.is_none() {
+                    found = Some(entry);
+                }
+            }
+        }
+        found
+    }
+}
+
+/// Look up a `BackendTlsEntry` in a namespaced map by `(namespace, service, port)`.
+pub fn lookup_backend_tls_entry<'a>(
+    map: &'a HashMap<NamespacedBackendKey, BackendTlsEntry>,
+    namespace: &str,
+    service: &str,
+    port: u16,
+) -> Option<&'a BackendTlsEntry> {
+    map.get(&(Arc::from(namespace), Arc::from(service), port))
 }
 
 impl Default for ProxySnapshot {
@@ -693,9 +933,12 @@ impl Default for ProxySnapshot {
             listeners_by_port: HashMap::new(),
             any_port_listeners: Vec::new(),
             lbs: HashMap::new(),
+            namespaced_lbs: HashMap::new(),
             backend_tls: HashMap::new(),
+            mirror_tls_configs: HashMap::new(),
             backend_client_cert: None,
             lb_signatures: HashMap::new(),
+            namespaced_lb_signatures: HashMap::new(),
         }
     }
 }
@@ -1052,6 +1295,7 @@ pub fn build_route_map(
                 PathRoute {
                     path,
                     match_type,
+                    service_namespace: Arc::from(""),
                     service_name: Arc::from(spec.service_name.as_str()),
                     port: spec.port,
                     max_retries: spec.retries.unwrap_or(0),
@@ -1140,6 +1384,7 @@ pub mod test_support {
         PathRoute {
             path: Arc::from(path),
             match_type,
+            service_namespace: Arc::from(""),
             service_name: Arc::from("test-svc"),
             port: 8080,
             max_retries: 0,
@@ -1922,6 +2167,7 @@ mod tests {
 
     fn make_weighted_backend(name: &str, port: u16, weight: u32) -> WeightedBackendEntry {
         WeightedBackendEntry {
+            service_namespace: Arc::from(""),
             service_name: Arc::from(name),
             port,
             weight,
@@ -2028,6 +2274,7 @@ mod tests {
     fn path_route_mirror_backend_set() {
         let mut route = make_path_route("/api", PathMatchType::Prefix);
         route.mirror_backends = vec![MirrorTarget {
+            service_namespace: Arc::from(""),
             service_name: Arc::from("mirror-svc"),
             port: 8080,
             numerator: 100,
@@ -2044,12 +2291,14 @@ mod tests {
         let mut route = make_path_route("/api", PathMatchType::Prefix);
         route.mirror_backends = vec![
             MirrorTarget {
+                service_namespace: Arc::from(""),
                 service_name: Arc::from("mirror-svc-1"),
                 port: 8080,
                 numerator: 100,
                 denominator: 100,
             },
             MirrorTarget {
+                service_namespace: Arc::from(""),
                 service_name: Arc::from("mirror-svc-2"),
                 port: 9090,
                 numerator: 50,
@@ -2065,6 +2314,7 @@ mod tests {
     #[test]
     fn mirror_target_sampling_handles_zero_omitted_percentage_and_subpercent() {
         let mk = |numerator, denominator| MirrorTarget {
+            service_namespace: Arc::from(""),
             service_name: Arc::from("mirror-svc"),
             port: 8080,
             numerator,

@@ -538,12 +538,16 @@ fn convert_filters(spec_filters: &[HTTPRouteFilterCRD], route_namespace: &str) -
                     (100, 100)
                 };
                 results.push(HTTPFilterState::RequestMirror {
-                    backend_namespace: br
-                        .namespace
-                        .clone()
-                        .unwrap_or_else(|| route_namespace.to_string()),
-                    backend_name: br.name.clone(),
-                    backend_port: br.port.unwrap_or(80),
+                    backend: BackendRefState {
+                        namespace: br
+                            .namespace
+                            .clone()
+                            .unwrap_or_else(|| route_namespace.to_string()),
+                        name: br.name.clone(),
+                        port: br.port.unwrap_or(80),
+                        weight: 1,
+                        filters: vec![],
+                    },
                     numerator,
                     denominator,
                 });
@@ -644,6 +648,72 @@ fn resolve_backend_refs(
     (backends, all_resolved, reason)
 }
 
+/// Convert rule-level filters while validating every `RequestMirror`
+/// `backendRef` against kind, `ReferenceGrant`, and target `Service` existence.
+///
+/// Unpermitted, invalid-kind, or missing mirror backends are dropped from the
+/// compiled filters and flip `resolved` to `false` with the corresponding
+/// Gateway API `ResolvedRefs` reason (`InvalidKind`, `RefNotPermitted`, or
+/// `BackendNotFound`).
+fn resolve_filters(
+    filters: &[HTTPRouteFilterCRD],
+    route_namespace: &str,
+    store: &ConfigStore,
+) -> (Vec<HTTPFilterState>, bool, &'static str) {
+    let mut results = Vec::new();
+    let mut all_resolved = true;
+    let mut reason = "ResolvedRefs";
+
+    for filter in filters {
+        if let HTTPRouteFilterCRD::RequestMirror { request_mirror } = filter {
+            let bref = &request_mirror.backend_ref;
+            let group = bref.group.as_deref().unwrap_or("");
+            let kind = bref.kind.as_deref().unwrap_or("Service");
+            if !group.is_empty() || kind != "Service" {
+                all_resolved = false;
+                reason = "InvalidKind";
+                continue;
+            }
+
+            let ns = bref.namespace.as_deref().unwrap_or(route_namespace);
+            if ns != route_namespace
+                && !is_reference_allowed(
+                    &store.reference_grants,
+                    route_namespace,
+                    "HTTPRoute",
+                    ns,
+                    "Service",
+                    Some(&bref.name),
+                )
+            {
+                all_resolved = false;
+                if reason == "ResolvedRefs" {
+                    reason = "RefNotPermitted";
+                }
+                continue;
+            }
+
+            let svc_exists = store.service_port_map.iter().any(|entry| {
+                let key = entry.key();
+                key.namespace == ns && key.name == bref.name
+            }) || store.endpoints.iter().any(|entry| {
+                let key = entry.key();
+                key.namespace == ns && key.name == bref.name
+            });
+            if !svc_exists {
+                all_resolved = false;
+                if reason == "ResolvedRefs" {
+                    reason = "BackendNotFound";
+                }
+                continue;
+            }
+        }
+        results.extend(convert_filters(std::slice::from_ref(filter), route_namespace));
+    }
+
+    (results, all_resolved, reason)
+}
+
 /// Main HTTPRoute reconciler entry point.
 ///
 /// Validates parentRef bindings, converts matches and filters, resolves backend
@@ -701,14 +771,15 @@ pub async fn reconcile_http_route(
 
     for rule_spec in &route.spec.rules {
         let (matches, has_invalid_regex) = convert_matches(&rule_spec.matches);
-        let filters = convert_filters(&rule_spec.filters, namespace);
+        let (filters, filters_resolved, filter_reason) =
+            resolve_filters(&rule_spec.filters, namespace, store);
         let (backend_refs, rule_resolved, rule_reason) =
             resolve_backend_refs(&rule_spec.backend_refs, namespace, store);
 
-        if !rule_resolved || has_invalid_regex {
+        if !rule_resolved || !filters_resolved || has_invalid_regex {
             all_rules_resolved = false;
             if resolved_reason == "ResolvedRefs" {
-                resolved_reason = rule_reason;
+                resolved_reason = if !rule_resolved { rule_reason } else { filter_reason };
             }
         }
 
@@ -1688,15 +1759,13 @@ mod tests {
         assert_eq!(result.len(), 1);
         match &result[0] {
             HTTPFilterState::RequestMirror {
-                backend_namespace,
-                backend_name,
-                backend_port,
+                backend,
                 numerator,
                 denominator,
             } => {
-                assert_eq!(backend_namespace, "mirror-ns");
-                assert_eq!(backend_name, "mirror-svc");
-                assert_eq!(*backend_port, 9090);
+                assert_eq!(backend.namespace, "mirror-ns");
+                assert_eq!(backend.name, "mirror-svc");
+                assert_eq!(backend.port, 9090);
                 assert_eq!((*numerator, *denominator), (100, 100)); // omitted = mirror all
             }
             _ => panic!("expected RequestMirror"),
@@ -1726,15 +1795,13 @@ mod tests {
         assert_eq!(result.len(), 1);
         match &result[0] {
             HTTPFilterState::RequestMirror {
-                backend_namespace,
-                backend_name,
-                backend_port,
+                backend,
                 numerator,
                 denominator,
             } => {
-                assert_eq!(backend_namespace, "my-namespace");
-                assert_eq!(backend_name, "mirror-svc");
-                assert_eq!(*backend_port, 80);
+                assert_eq!(backend.namespace, "my-namespace");
+                assert_eq!(backend.name, "mirror-svc");
+                assert_eq!(backend.port, 80);
                 assert_eq!((*numerator, *denominator), (100, 100));
             }
             _ => panic!("expected RequestMirror"),
@@ -1890,9 +1957,9 @@ mod tests {
         let mut mirror_names: Vec<&str> = result
             .iter()
             .filter_map(|f| match f {
-                HTTPFilterState::RequestMirror { backend_name, numerator, denominator, .. } => {
+                HTTPFilterState::RequestMirror { backend, numerator, denominator } => {
                     assert_eq!((*numerator, *denominator), (100, 100));
-                    Some(backend_name.as_str())
+                    Some(backend.name.as_str())
                 }
                 _ => None,
             })
@@ -3651,5 +3718,97 @@ mod tests {
             result[0].accepted,
             "should match the HTTP listener (protocol match)"
         );
+    }
+
+    #[test]
+    fn test_resolve_filters_enforces_mirror_reference_grant_and_backend_presence() {
+        use crate::gateway_types::HTTPRequestMirrorFilterCRD;
+
+        let store = ConfigStore::new();
+        // Register the mirror Service in ns-mirror so only ReferenceGrant gates it.
+        store.service_port_map.insert(
+            ServiceKey {
+                namespace: "ns-mirror".into(),
+                name: "mirror-svc".into(),
+                port: 8080,
+            },
+            8080,
+        );
+
+        let cross_ns_mirror = vec![HTTPRouteFilterCRD::RequestMirror {
+            request_mirror: HTTPRequestMirrorFilterCRD {
+                backend_ref: HTTPBackendRef {
+                    name: "mirror-svc".into(),
+                    namespace: Some("ns-mirror".into()),
+                    port: Some(8080),
+                    weight: None,
+                    group: None,
+                    kind: None,
+                    filters: vec![],
+                },
+                percent: Some(100),
+                fraction: None,
+            },
+        }];
+
+        // Without ReferenceGrant: mirror is omitted and ResolvedRefs fails with RefNotPermitted.
+        let (filters, resolved, reason) = resolve_filters(&cross_ns_mirror, "ns-app", &store);
+        assert!(filters.is_empty(), "unpermitted mirror must be dropped");
+        assert!(!resolved);
+        assert_eq!(reason, "RefNotPermitted");
+
+        // Add ReferenceGrant permitting ns-app HTTPRoute -> ns-mirror/mirror-svc.
+        store.reference_grants.insert(
+            NamespacedName {
+                namespace: "ns-mirror".into(),
+                name: "allow-app-mirror".into(),
+            },
+            ReferenceGrantState {
+                namespace: "ns-mirror".into(),
+                from: vec![ReferenceGrantFrom {
+                    group: "gateway.networking.k8s.io".into(),
+                    kind: "HTTPRoute".into(),
+                    namespace: "ns-app".into(),
+                }],
+                to: vec![ReferenceGrantTo {
+                    group: String::new(),
+                    kind: "Service".into(),
+                    name: Some("mirror-svc".into()),
+                }],
+            },
+        );
+
+        let (filters, resolved, reason) = resolve_filters(&cross_ns_mirror, "ns-app", &store);
+        assert_eq!(filters.len(), 1, "permitted mirror must be compiled");
+        assert!(resolved);
+        assert_eq!(reason, "ResolvedRefs");
+
+        // Triggers must wake the HTTPRoute when a ReferenceGrant changes in ns-mirror.
+        let route_crd = std::sync::Arc::new(HTTPRoute {
+            metadata: kube::api::ObjectMeta {
+                name: Some("rt".into()),
+                namespace: Some("ns-app".into()),
+                ..Default::default()
+            },
+            spec: crate::gateway_types::HTTPRouteSpec {
+                parent_refs: vec![],
+                hostnames: vec![],
+                rules: vec![crate::gateway_types::HTTPRouteRule {
+                    matches: vec![],
+                    filters: cross_ns_mirror,
+                    backend_refs: vec![],
+                    timeouts: None,
+                    retry: None,
+                }],
+            },
+            status: None,
+        });
+        let woken = crate::triggers::routes_for(
+            &crate::store::Event::ReferenceGrant {
+                namespace: "ns-mirror".into(),
+            },
+            &[route_crd],
+        );
+        assert_eq!(woken.len(), 1, "ReferenceGrant change in mirror namespace must trigger HTTPRoute");
     }
 }

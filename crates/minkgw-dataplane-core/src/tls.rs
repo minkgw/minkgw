@@ -657,6 +657,179 @@ fn read_cert_expiry_from_pem(cert_pem: &str) -> Option<f64> {
 }
 
 // ---------------------------------------------------------------------------
+// Backend TLS verification & client config (BackendTLSPolicy)
+// ---------------------------------------------------------------------------
+
+/// Standard WebPKI validation (chain + hostname) followed by a check that
+/// the end-entity certificate carries at least one required SubjectAltName.
+#[derive(Debug)]
+pub struct SanCheckingVerifier {
+    delegate: Arc<rustls::client::WebPkiServerVerifier>,
+    required_sans: Arc<Vec<(String, String)>>, // (type, value)
+}
+
+impl SanCheckingVerifier {
+    pub fn new(
+        delegate: Arc<rustls::client::WebPkiServerVerifier>,
+        required_sans: Arc<Vec<(String, String)>>,
+    ) -> Self {
+        Self {
+            delegate,
+            required_sans,
+        }
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for SanCheckingVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls_pki_types::CertificateDer<'_>,
+        intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        server_name: &rustls_pki_types::ServerName<'_>,
+        ocsp: &[u8],
+        now: rustls_pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        self.delegate
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)?;
+        if san_matches(end_entity.as_ref(), &self.required_sans) {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(format!(
+                "backend certificate does not match required SubjectAltNames: {:?}",
+                self.required_sans
+            )))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.delegate.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.delegate.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.delegate.supported_verify_schemes()
+    }
+}
+
+/// Returns true when at least one required `(type, value)` SAN appears in the
+/// X.509 certificate (`"Hostname"` -> DNSName, `"URI"` -> URI).
+pub fn san_matches(cert_der: &[u8], required: &[(String, String)]) -> bool {
+    let Ok((_, parsed)) = x509_parser::parse_x509_certificate(cert_der) else {
+        return false;
+    };
+    let cert_sans: Vec<(&str, String)> = parsed
+        .subject_alternative_name()
+        .ok()
+        .flatten()
+        .map(|ext| {
+            ext.value
+                .general_names
+                .iter()
+                .filter_map(|gn| match gn {
+                    x509_parser::prelude::GeneralName::DNSName(dns) => {
+                        Some(("Hostname", dns.to_string()))
+                    }
+                    x509_parser::prelude::GeneralName::URI(uri) => Some(("URI", uri.to_string())),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    required
+        .iter()
+        .any(|(t, v)| cert_sans.iter().any(|(ct, cv)| ct == t && cv == v))
+}
+
+/// Build a `rustls::ClientConfig` for originating TLS to a backend governed by
+/// a valid `BackendTLSPolicy` (`info`) and optional Gateway backend mTLS
+/// `client_identity`. Fails closed (returns `Err`) if no usable CA certificate
+/// is present or if verifier/client-auth construction fails.
+pub fn build_backend_tls_client_config(
+    info: &crate::router::BackendTlsInfo,
+    client_identity: Option<&crate::router::ClientIdentity>,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    for der in info.ca_certs_der.iter() {
+        let cert = rustls_pki_types::CertificateDer::from(der.clone());
+        if let Err(e) = roots.add(cert) {
+            error!("BackendTLSPolicy ({}): skipping invalid CA trust anchor: {e}", info.hostname);
+        }
+    }
+    if roots.is_empty() {
+        return Err(format!(
+            "BackendTLSPolicy ({}) has no usable CA trust anchors",
+            info.hostname
+        ));
+    }
+
+    let base = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("failed to configure TLS protocol versions: {e}"))?;
+
+    let with_verifier = if info.subject_alt_names.is_empty() {
+        base.with_root_certificates(Arc::new(roots))
+    } else {
+        let delegate = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider,
+        )
+        .build()
+        .map_err(|e| format!("failed to build WebPKI server verifier: {e}"))?;
+        let verifier = Arc::new(SanCheckingVerifier::new(
+            delegate,
+            Arc::clone(&info.subject_alt_names),
+        ));
+        base.dangerous().with_custom_certificate_verifier(verifier)
+    };
+
+    let client_config = match client_identity {
+        Some(id) => {
+            let cert_chain: Vec<rustls_pki_types::CertificateDer<'static>> = id
+                .cert_chain_der
+                .iter()
+                .map(|d| rustls_pki_types::CertificateDer::from(d.clone()))
+                .collect();
+            let private_key = rustls_pki_types::PrivateKeyDer::try_from(id.key_der.clone())
+                .map_err(|e| format!("invalid Gateway backend client private key: {e}"))?;
+            with_verifier
+                .with_client_auth_cert(cert_chain, private_key)
+                .map_err(|e| format!("failed to attach Gateway backend client certificate: {e}"))?
+        }
+        None => with_verifier.with_no_client_auth(),
+    };
+
+    Ok(Arc::new(client_config))
+}
+
+/// Build an HTTP/1.1 `rustls::ClientConfig` for fire-and-forget `RequestMirror`
+/// connections governed by a valid `BackendTLSPolicy` (`info`) and optional
+/// Gateway backend mTLS `client_identity`. Cached per snapshot on
+/// [`crate::router::ProxySnapshot`] so mirrored requests never rebuild trust
+/// roots or client credentials on the primary request path.
+pub fn build_mirror_tls_client_config(
+    info: &crate::router::BackendTlsInfo,
+    client_identity: Option<&crate::router::ClientIdentity>,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    let mut cfg = Arc::unwrap_or_clone(build_backend_tls_client_config(info, client_identity)?);
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 

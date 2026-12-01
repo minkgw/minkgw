@@ -111,8 +111,20 @@ impl RouteRefs for HTTPRoute {
         self.spec
             .rules
             .iter()
-            .flat_map(|r| r.backend_refs.iter())
-            .map(|b| service_key(b.namespace.as_deref(), &b.name, &ns))
+            .flat_map(|r| {
+                let direct = r
+                    .backend_refs
+                    .iter()
+                    .map(|b| service_key(b.namespace.as_deref(), &b.name, &ns));
+                let mirrors = r.filters.iter().filter_map(|f| match f {
+                    crate::gateway_types::HTTPRouteFilterCRD::RequestMirror { request_mirror } => {
+                        let b = &request_mirror.backend_ref;
+                        Some(service_key(b.namespace.as_deref(), &b.name, &ns))
+                    }
+                    _ => None,
+                });
+                direct.chain(mirrors)
+            })
             .collect()
     }
 }

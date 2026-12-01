@@ -72,35 +72,56 @@ pub fn scope_config(config: &CompiledConfig, namespace: &str, name: &str) -> Com
         .cloned()
         .collect();
 
-    let mut wanted: std::collections::HashSet<(&str, u32)> = std::collections::HashSet::new();
-    for r in &routes {
-        if !r.service_name.is_empty() {
-            wanted.insert((r.service_name.as_str(), r.port));
+    let mut wanted_by_name: std::collections::HashSet<(&str, u32)> = std::collections::HashSet::new();
+    let mut wanted_by_ns: std::collections::HashSet<(&str, &str, u32)> = std::collections::HashSet::new();
+    fn mark_backend<'a>(
+        wanted_by_ns: &mut std::collections::HashSet<(&'a str, &'a str, u32)>,
+        wanted_by_name: &mut std::collections::HashSet<(&'a str, u32)>,
+        ns: &'a str,
+        svc: &'a str,
+        port: u32,
+    ) {
+        if svc.is_empty() {
+            return;
         }
+        if !ns.is_empty() {
+            wanted_by_ns.insert((ns, svc, port));
+        } else {
+            wanted_by_name.insert((svc, port));
+        }
+    }
+    for r in &routes {
+        mark_backend(&mut wanted_by_ns, &mut wanted_by_name, &r.service_namespace, &r.service_name, r.port);
         for w in &r.weighted_backends {
-            wanted.insert((w.service_name.as_str(), w.port));
+            mark_backend(&mut wanted_by_ns, &mut wanted_by_name, &w.service_namespace, &w.service_name, w.port);
         }
         for m in &r.mirror_backends {
-            wanted.insert((m.service_name.as_str(), m.port));
+            mark_backend(&mut wanted_by_ns, &mut wanted_by_name, &m.service_namespace, &m.service_name, m.port);
         }
     }
     for t in &tls_passthrough_routes {
-        if !t.backend_service.is_empty() {
-            wanted.insert((t.backend_service.as_str(), t.backend_port));
-        }
+        mark_backend(&mut wanted_by_ns, &mut wanted_by_name, &t.backend_namespace, &t.backend_service, t.backend_port);
     }
     for t in tcp_proxy_routes.iter().chain(&udp_proxy_routes) {
-        if !t.backend_service.is_empty() {
-            wanted.insert((t.backend_service.as_str(), t.backend_port));
-        }
-        for w in &t.backends {
-            wanted.insert((w.service_name.as_str(), w.port));
+        if !t.backends.is_empty() {
+            for w in &t.backends {
+                mark_backend(&mut wanted_by_ns, &mut wanted_by_name, &w.service_namespace, &w.service_name, w.port);
+            }
+        } else {
+            mark_backend(&mut wanted_by_ns, &mut wanted_by_name, "", &t.backend_service, t.backend_port);
         }
     }
     let backends: Vec<BackendGroup> = config
         .backends
         .iter()
-        .filter(|b| wanted.contains(&(b.service_name.as_str(), b.port)))
+        .filter(|b| {
+            wanted_by_name.contains(&(b.service_name.as_str(), b.port))
+                || wanted_by_ns.contains(&(
+                    b.service_namespace.as_str(),
+                    b.service_name.as_str(),
+                    b.port,
+                ))
+        })
         .cloned()
         .collect();
 
@@ -456,12 +477,34 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     }
 
                     // Mirror backends may not have been declared as top-level
-                    // backendRefs; track them too so their endpoints are
-                    // resolved.
-                    for rc in &base_configs {
+                    // backendRefs; enforce ReferenceGrant (including grant
+                    // revocation) before emitting the mirror or resolving its
+                    // endpoints.
+                    for rc in base_configs.iter_mut() {
+                        rc.mirror_backends.retain(|mb| {
+                            let mb_ns = if !mb.service_namespace.is_empty() {
+                                mb.service_namespace.as_str()
+                            } else {
+                                hr.namespace.as_str()
+                            };
+                            mb_ns == hr.namespace
+                                || crate::reconcilers::is_reference_allowed(
+                                    &store.reference_grants,
+                                    &hr.namespace,
+                                    "HTTPRoute",
+                                    mb_ns,
+                                    "Service",
+                                    Some(&mb.service_name),
+                                )
+                        });
                         for mb in &rc.mirror_backends {
+                            let mb_ns = if !mb.service_namespace.is_empty() {
+                                mb.service_namespace.clone()
+                            } else {
+                                hr.namespace.clone()
+                            };
                             backend_keys.insert(ServiceKey {
-                                namespace: hr.namespace.clone(),
+                                namespace: mb_ns,
                                 name: mb.service_name.clone(),
                                 port: u16::try_from(mb.port).unwrap_or(0),
                             });
@@ -479,15 +522,18 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
 
                             // Cross-namespace grant revocation check
                             if !route.service_name.is_empty() {
-                                let backend_ns = rule
-                                    .backend_refs
-                                    .iter()
-                                    .find(|b| {
-                                        b.name == route.service_name
-                                            && b.port as u32 == route.port
-                                    })
-                                    .map(|b| b.namespace.as_str())
-                                    .unwrap_or(&hr.namespace);
+                                let backend_ns = if !route.service_namespace.is_empty() {
+                                    route.service_namespace.as_str()
+                                } else {
+                                    rule.backend_refs
+                                        .iter()
+                                        .find(|b| {
+                                            b.name == route.service_name
+                                                && b.port as u32 == route.port
+                                        })
+                                        .map(|b| b.namespace.as_str())
+                                        .unwrap_or(&hr.namespace)
+                                };
                                 if backend_ns != hr.namespace
                                     && !crate::reconcilers::is_reference_allowed(
                                         &store.reference_grants,
@@ -498,6 +544,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                                         Some(&route.service_name),
                                     )
                                 {
+                                    route.service_namespace = String::new();
                                     route.service_name = String::new();
                                     route.port = 0;
                                 }
@@ -624,6 +671,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                             .iter()
                             .map(|b| WeightedBackend {
                                 service_name: b.name.clone(),
+                                service_namespace: b.namespace.clone(),
                                 port: b.port as u32,
                                 weight: b.weight,
                                 request_headers: None,
@@ -684,6 +732,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                         routes.push(RouteConfig {
                             host: host.clone(),
                             paths: paths.clone(),
+                            service_namespace: primary.namespace.clone(),
                             service_name: primary.name.clone(),
                             port: primary.port as u32,
                             protocol: "GRPC".to_string(),
@@ -702,6 +751,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                         routes.push(RouteConfig {
                             host: host.clone(),
                             paths: paths.clone(),
+                            service_namespace: String::new(),
                             service_name: String::new(),
                             port: 0,
                             protocol: "GRPC".to_string(),
@@ -718,7 +768,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                         // Single backend
                         let backend_ref = &rule.backend_refs[0];
                         // Check if cross-namespace grant was revoked
-                        let (svc_name, svc_port) =
+                        let (svc_ns, svc_name, svc_port) =
                             if backend_ref.namespace != gr.namespace
                                 && !crate::reconcilers::is_reference_allowed(
                                     &store.reference_grants,
@@ -729,13 +779,18 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                                     Some(&backend_ref.name),
                                 )
                             {
-                                (String::new(), 0u32)
+                                (String::new(), String::new(), 0u32)
                             } else {
-                                (backend_ref.name.clone(), backend_ref.port as u32)
+                                (
+                                    backend_ref.namespace.clone(),
+                                    backend_ref.name.clone(),
+                                    backend_ref.port as u32,
+                                )
                             };
                         routes.push(RouteConfig {
                             host: host.clone(),
                             paths: paths.clone(),
+                            service_namespace: svc_ns,
                             service_name: svc_name,
                             port: svc_port,
                             protocol: "GRPC".to_string(),
@@ -762,9 +817,13 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         if route.service_name.is_empty() || route.protocol == "GRPC" {
             continue;
         }
-        let backend_ns = backend_ns_index
-            .get(&(route.service_name.clone(), u16::try_from(route.port).unwrap_or(0)))
-            .cloned();
+        let backend_ns = if !route.service_namespace.is_empty() {
+            Some(route.service_namespace.clone())
+        } else {
+            backend_ns_index
+                .get(&(route.service_name.clone(), u16::try_from(route.port).unwrap_or(0)))
+                .cloned()
+        };
         if let Some(ns) = backend_ns {
             let key = ServiceKey {
                 namespace: ns,
@@ -885,6 +944,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                 listener_port,
                 gateway_namespace: parent_ref.gateway_namespace.clone(),
                 gateway_name: parent_ref.gateway_name.clone(),
+                backend_namespace: backend.namespace.clone(),
             });
         } else if !effective_hostnames.is_empty() {
             // No backend but route has effective hostnames — register SNI so the
@@ -901,6 +961,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                 listener_port,
                 gateway_namespace: parent_ref.gateway_namespace.clone(),
                 gateway_name: parent_ref.gateway_name.clone(),
+                backend_namespace: String::new(),
             });
         }
     }
@@ -940,21 +1001,26 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
 
         // Look up BackendTLSPolicy targeting this Service.
         // Supports sectionName (targets a specific port name) and service-wide (no sectionName).
-        // sectionName match takes precedence; within each scope, oldest policy wins (GEP-713).
+        // sectionName match takes precedence; within each scope, an accepted policy wins
+        // over an invalid/conflicted one, and oldest wins among peers (GEP-713).
+        // When the winning policy for a scope is NOT accepted (e.g. missing/unparseable CA),
+        // emit BackendTlsConfig { invalid: true, .. } so the dataplane fails closed rather
+        // than downgrading to plaintext.
         let port_name = store
             .service_port_names
             .get(key)
             .map(|v| v.value().clone());
         let backend_tls = {
-            let mut section_match: Option<&crate::store::BackendTLSPolicyState> = None;
-            let mut service_wide: Option<&crate::store::BackendTLSPolicyState> = None;
+            let mut section_accepted: Option<&crate::store::BackendTLSPolicyState> = None;
+            let mut section_invalid: Option<&crate::store::BackendTLSPolicyState> = None;
+            let mut service_accepted: Option<&crate::store::BackendTLSPolicyState> = None;
+            let mut service_invalid: Option<&crate::store::BackendTLSPolicyState> = None;
             // We need to hold refs across iteration, so snapshot first
             let btls_snapshot: Vec<_> = store.backend_tls_policies.iter()
                 .map(|e| e.value().clone())
                 .collect();
             for policy in &btls_snapshot {
-                if !policy.accepted
-                    || policy.target.kind != "Service"
+                if policy.target.kind != "Service"
                     || policy.target.namespace != key.namespace
                     || policy.target.name != key.name
                 {
@@ -963,22 +1029,34 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                 if let Some(ref section) = policy.target.section_name {
                     // sectionName must match this port's name
                     if port_name.as_deref() == Some(section.as_str()) {
-                        section_match = Some(pick_oldest(section_match, Some(policy)).unwrap());
+                        if policy.accepted {
+                            section_accepted = Some(pick_oldest(section_accepted, Some(policy)).unwrap());
+                        } else {
+                            section_invalid = Some(pick_oldest(section_invalid, Some(policy)).unwrap());
+                        }
                     }
                 } else {
                     // Service-wide policy (no sectionName)
-                    service_wide = Some(pick_oldest(service_wide, Some(policy)).unwrap());
+                    if policy.accepted {
+                        service_accepted = Some(pick_oldest(service_accepted, Some(policy)).unwrap());
+                    } else {
+                        service_invalid = Some(pick_oldest(service_invalid, Some(policy)).unwrap());
+                    }
                 }
             }
-            // sectionName match takes precedence over service-wide
-            let winner = section_match.or(service_wide);
+            // Within each scope prefer an accepted policy over an invalid/conflicted one;
+            // sectionName match takes precedence over service-wide.
+            let section_winner = section_accepted.or(section_invalid);
+            let service_winner = service_accepted.or(service_invalid);
+            let winner = section_winner.or(service_winner);
             winner.map(|p| BackendTlsConfig {
-                ca_cert_pem: p.ca_cert_pem.clone(),
+                ca_cert_pem: if p.accepted { p.ca_cert_pem.clone() } else { String::new() },
                 hostname: p.hostname.clone(),
                 subject_alt_names: p.subject_alt_names.iter().map(|san| SubjectAltName {
                     r#type: san.san_type.clone(),
                     value: san.value.clone(),
                 }).collect(),
+                invalid: !p.accepted,
             })
         };
 
@@ -987,6 +1065,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             port: key.port as u32,
             endpoints,
             backend_tls,
+            service_namespace: key.namespace.clone(),
         });
     }
 
@@ -1004,7 +1083,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     }
 
     CompiledConfig {
-        schema_version: "1.0.0".to_string(),
+        schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
         version,
         routes,
         backends,
@@ -1098,6 +1177,7 @@ fn compile_l4_routes(
                     .iter()
                     .map(|b| WeightedBackend {
                         service_name: b.name.clone(),
+                        service_namespace: b.namespace.clone(),
                         port: b.port as u32,
                         weight: b.weight,
                         request_headers: None,
@@ -1343,15 +1423,14 @@ fn compile_http_rule(
                 });
             }
             HTTPFilterState::RequestMirror {
-                backend_namespace: _,
-                backend_name,
-                backend_port,
+                backend,
                 numerator,
                 denominator,
             } => {
                 mirror_backends.push(MirrorBackend {
-                    service_name: backend_name.clone(),
-                    port: *backend_port as u32,
+                    service_namespace: backend.namespace.clone(),
+                    service_name: backend.name.clone(),
+                    port: backend.port as u32,
                     numerator: *numerator,
                     denominator: *denominator,
                 });
@@ -1386,6 +1465,7 @@ fn compile_http_rule(
         rule.backend_refs
             .iter()
             .map(|b| WeightedBackend {
+                service_namespace: b.namespace.clone(),
                 service_name: b.name.clone(),
                 port: b.port as u32,
                 weight: b.weight,
@@ -1466,6 +1546,7 @@ fn compile_http_rule(
             result.push(RouteConfig {
                 host: default_host.to_string(),
                 paths: paths.clone(),
+                service_namespace: primary.namespace.clone(),
                 service_name: primary.name.clone(),
                 port: primary.port as u32,
                 protocol: "HTTP".to_string(),
@@ -1495,6 +1576,7 @@ fn compile_http_rule(
             result.push(RouteConfig {
                 host: default_host.to_string(),
                 paths: paths.clone(),
+                service_namespace: String::new(),
                 service_name: String::new(),
                 port: 0,
                 protocol: "HTTP".to_string(),
@@ -1522,6 +1604,7 @@ fn compile_http_rule(
                 result.push(RouteConfig {
                     host: default_host.to_string(),
                     paths: paths.clone(),
+                    service_namespace: backend_ref.namespace.clone(),
                     service_name: backend_ref.name.clone(),
                     port: backend_ref.port as u32,
                     protocol: "HTTP".to_string(),
@@ -1772,7 +1855,7 @@ mod tests {
     fn test_compile_empty_store() {
         let store = empty_store();
         let config = compile_config(&store);
-        assert_eq!(config.schema_version, "1.0.0");
+        assert_eq!(config.schema_version, minkgw_types::SCHEMA_VERSION);
         assert_eq!(config.version, 0); // version is set by compilation_loop, not compile_config
         assert!(config.routes.is_empty());
         assert!(config.backends.is_empty());
@@ -2216,16 +2299,24 @@ mod tests {
                     }],
                     filters: vec![
                         HTTPFilterState::RequestMirror {
-                            backend_namespace: "default".to_string(),
-                            backend_name: "mirror-svc-v2".to_string(),
-                            backend_port: 8080,
+                            backend: BackendRefState {
+                                namespace: "default".to_string(),
+                                name: "mirror-svc-v2".to_string(),
+                                port: 8080,
+                                weight: 1,
+                                filters: vec![],
+                            },
                             numerator: 100,
                             denominator: 100,
                         },
                         HTTPFilterState::RequestMirror {
-                            backend_namespace: "default".to_string(),
-                            backend_name: "mirror-svc-v3".to_string(),
-                            backend_port: 8080,
+                            backend: BackendRefState {
+                                namespace: "default".to_string(),
+                                name: "mirror-svc-v3".to_string(),
+                                port: 8080,
+                                weight: 1,
+                                filters: vec![],
+                            },
                             numerator: 0,
                             denominator: 100,
                         },
@@ -2277,16 +2368,24 @@ mod tests {
                     }],
                     filters: vec![
                         HTTPFilterState::RequestMirror {
-                            backend_namespace: "default".to_string(),
-                            backend_name: "mirror-svc".to_string(),
-                            backend_port: 8080,
+                            backend: BackendRefState {
+                                namespace: "default".to_string(),
+                                name: "mirror-svc".to_string(),
+                                port: 8080,
+                                weight: 1,
+                                filters: vec![],
+                            },
                             numerator: 20,
                             denominator: 100,
                         },
                         HTTPFilterState::RequestMirror {
-                            backend_namespace: "default".to_string(),
-                            backend_name: "mirror-subpct".to_string(),
-                            backend_port: 8080,
+                            backend: BackendRefState {
+                                namespace: "default".to_string(),
+                                name: "mirror-subpct".to_string(),
+                                port: 8080,
+                                weight: 1,
+                                filters: vec![],
+                            },
                             numerator: 1,
                             denominator: 1000,
                         },
@@ -3058,7 +3157,7 @@ mod tests {
         let config = rx.borrow_and_update().clone();
 
         assert_eq!(config.version, 1);
-        assert_eq!(config.schema_version, "1.0.0");
+        assert_eq!(config.schema_version, minkgw_types::SCHEMA_VERSION);
         assert_eq!(
             store
                 .compiled_version
@@ -6596,5 +6695,655 @@ mod tests {
         let rotated = compile_config(&store);
         assert_ne!(config_fingerprint(&config), config_fingerprint(&rotated));
         assert_ne!(own.fingerprint, scope_config(&rotated, "default", "mtls-gw").fingerprint);
+    }
+
+    #[test]
+    fn test_compile_backend_tls_policy_invalid_and_disappearing_ca_fails_closed() {
+        let store = empty_store();
+        let parent = setup_default_gateway(&store);
+        store.http_routes.insert(
+            NamespacedName { namespace: "default".into(), name: "r".into() },
+            HTTPRouteState {
+                namespace: "default".into(),
+                hostnames: vec!["app.example.com".into()],
+                parent_refs: vec![parent],
+                rules: vec![HTTPRouteRuleState {
+                    matches: vec![],
+                    backend_refs: vec![BackendRefState {
+                        namespace: "default".into(),
+                        name: "svc".into(),
+                        port: 443,
+                        weight: 1,
+                        filters: vec![],
+                    }],
+                    filters: vec![],
+                    request_timeout_ms: None,
+                    backend_request_timeout_ms: None,
+                    retry: None,
+                }],
+                generation: 1,
+            },
+        );
+
+        let target = crate::store::PolicyTargetKey {
+            group: String::new(),
+            kind: "Service".into(),
+            namespace: "default".into(),
+            name: "svc".into(),
+            section_name: None,
+        };
+
+        // 1. Valid policy initially accepted.
+        let policy_key = NamespacedName { namespace: "default".into(), name: "btls".into() };
+        store.backend_tls_policies.insert(
+            policy_key.clone(),
+            crate::store::BackendTLSPolicyState {
+                target: target.clone(),
+                ca_cert_pem: "VALID-CA-PEM".into(),
+                hostname: "svc.example.com".into(),
+                subject_alt_names: vec![],
+                generation: 1,
+                creation_timestamp: None,
+                accepted: true,
+            },
+        );
+        let valid_cfg = compile_config(&store);
+        let valid_tls = valid_cfg
+            .backends
+            .iter()
+            .find(|b| b.service_namespace == "default" && b.service_name == "svc")
+            .and_then(|b| b.backend_tls.as_ref())
+            .expect("valid policy should compile");
+        assert!(!valid_tls.invalid);
+        assert_eq!(valid_tls.ca_cert_pem, "VALID-CA-PEM");
+
+        // 2. A newer invalid/conflicted policy on the same scope must NOT override
+        //    the accepted policy.
+        let conflict_key = NamespacedName { namespace: "default".into(), name: "btls-bad".into() };
+        store.backend_tls_policies.insert(
+            conflict_key.clone(),
+            crate::store::BackendTLSPolicyState {
+                target: target.clone(),
+                ca_cert_pem: String::new(),
+                hostname: "other.example.com".into(),
+                subject_alt_names: vec![],
+                generation: 1,
+                creation_timestamp: None,
+                accepted: false,
+            },
+        );
+        let with_conflict = compile_config(&store);
+        let tls = with_conflict
+            .backends
+            .iter()
+            .find(|b| b.service_namespace == "default" && b.service_name == "svc")
+            .and_then(|b| b.backend_tls.as_ref())
+            .expect("accepted policy should still win over invalid sibling");
+        assert!(!tls.invalid);
+        assert_eq!(tls.ca_cert_pem, "VALID-CA-PEM");
+
+        // 3. Referenced CA ConfigMap disappears -> reconciler marks the policy
+        //    accepted=false with empty CA PEM. Compiler must emit invalid=true
+        //    with a distinct fingerprint (never omitting backend_tls).
+        store.backend_tls_policies.remove(&conflict_key);
+        store.backend_tls_policies.insert(
+            policy_key,
+            crate::store::BackendTLSPolicyState {
+                target,
+                ca_cert_pem: String::new(),
+                hostname: "svc.example.com".into(),
+                subject_alt_names: vec![],
+                generation: 1,
+                creation_timestamp: None,
+                accepted: false,
+            },
+        );
+        let invalid_cfg = compile_config(&store);
+        assert_ne!(
+            config_fingerprint(&valid_cfg),
+            config_fingerprint(&invalid_cfg),
+            "transition to invalid BackendTLSPolicy must change config fingerprint"
+        );
+        let invalid_tls = invalid_cfg
+            .backends
+            .iter()
+            .find(|b| b.service_namespace == "default" && b.service_name == "svc")
+            .and_then(|b| b.backend_tls.as_ref())
+            .expect("invalid policy must emit explicit invalid marker");
+        assert!(invalid_tls.invalid);
+        assert!(invalid_tls.ca_cert_pem.is_empty());
+    }
+
+    #[test]
+    fn test_compile_and_scope_same_named_tls_backends_in_two_namespaces() {
+        let store = empty_store();
+
+        let mk_tls_gw = |ns: &str, name: &str| {
+            store.gateways.insert(
+                NamespacedName { namespace: ns.into(), name: name.into() },
+                GatewayState {
+                    name: name.into(),
+                    namespace: ns.into(),
+                    listeners: vec![ListenerState {
+                        name: "tls-term".into(),
+                        port: 8443,
+                        protocol: "TLS".into(),
+                        hostname: None,
+                        tls_cert_refs: vec![(ns.into(), "gw-cert".into())],
+                        tls_mode: Some("Terminate".into()),
+                        allowed_routes: AllowedRoutesState {
+                            namespaces_from: "All".into(),
+                            namespace_selector: None,
+                        },
+                        accepted: true,
+                        resolved_refs: true,
+                        conflicted: false,
+                    }],
+                    generation: 1,
+                    allowed_listener_namespaces_from: None,
+                    allowed_listener_match_labels: Vec::new(),
+                },
+            );
+            store.secrets.insert(
+                NamespacedName { namespace: ns.into(), name: "gw-cert".into() },
+                crate::store::SecretState {
+                    data: HashMap::from([
+                        ("tls.crt".into(), "GW-CERT".into()),
+                        ("tls.key".into(), "GW-KEY".into()),
+                    ]),
+                },
+            );
+        };
+        mk_tls_gw("default", "gw-shared");
+        mk_tls_gw("ns-a", "gw-only-a");
+
+        // Endpoints for same-named Service `backend:8443` in two namespaces.
+        store.endpoints.insert(
+            ServiceKey { namespace: "ns-a".into(), name: "backend".into(), port: 8443 },
+            vec![BackendEndpoint { address: "10.0.1.1".into(), port: 8443 }],
+        );
+        store.endpoints.insert(
+            ServiceKey { namespace: "ns-b".into(), name: "backend".into(), port: 8443 },
+            vec![BackendEndpoint { address: "10.0.2.1".into(), port: 8443 }],
+        );
+
+        // Distinct BackendTLSPolicy per namespace.
+        store.backend_tls_policies.insert(
+            NamespacedName { namespace: "ns-a".into(), name: "btls-a".into() },
+            crate::store::BackendTLSPolicyState {
+                target: crate::store::PolicyTargetKey {
+                    group: String::new(),
+                    kind: "Service".into(),
+                    namespace: "ns-a".into(),
+                    name: "backend".into(),
+                    section_name: None,
+                },
+                ca_cert_pem: "CA-A".into(),
+                hostname: "a.internal".into(),
+                subject_alt_names: vec![],
+                generation: 1,
+                creation_timestamp: None,
+                accepted: true,
+            },
+        );
+        store.backend_tls_policies.insert(
+            NamespacedName { namespace: "ns-b".into(), name: "btls-b".into() },
+            crate::store::BackendTLSPolicyState {
+                target: crate::store::PolicyTargetKey {
+                    group: String::new(),
+                    kind: "Service".into(),
+                    namespace: "ns-b".into(),
+                    name: "backend".into(),
+                    section_name: None,
+                },
+                ca_cert_pem: "CA-B".into(),
+                hostname: "b.internal".into(),
+                subject_alt_names: vec![],
+                generation: 1,
+                creation_timestamp: None,
+                accepted: true,
+            },
+        );
+
+        let mk_parent = |gw_ns: &str, gw_name: &str| ParentRefState {
+            parent_kind: ParentKind::Gateway,
+            gateway_namespace: gw_ns.into(),
+            gateway_name: gw_name.into(),
+            section_name: Some("tls-term".into()),
+            port: None,
+            accepted: true,
+            resolved_refs: true,
+            reject_reason: None,
+        };
+
+        // Route A and Route B both attach to gw-shared (same Service name in two namespaces);
+        // route-a-only attaches to gw-only-a to verify per-Gateway namespace scoping.
+        store.tls_routes.insert(
+            NamespacedName { namespace: "ns-a".into(), name: "route-a".into() },
+            TLSRouteState {
+                namespace: "ns-a".into(),
+                hostnames: vec!["a.example.com".into()],
+                parent_refs: vec![mk_parent("default", "gw-shared")],
+                backend_refs: vec![BackendRefState {
+                    namespace: "ns-a".into(),
+                    name: "backend".into(),
+                    port: 8443,
+                    weight: 1,
+                    filters: vec![],
+                }],
+                generation: 1,
+                resolved_reason: "ResolvedRefs".into(),
+            },
+        );
+        store.tls_routes.insert(
+            NamespacedName { namespace: "ns-a".into(), name: "route-a-only".into() },
+            TLSRouteState {
+                namespace: "ns-a".into(),
+                hostnames: vec!["a-only.example.com".into()],
+                parent_refs: vec![mk_parent("ns-a", "gw-only-a")],
+                backend_refs: vec![BackendRefState {
+                    namespace: "ns-a".into(),
+                    name: "backend".into(),
+                    port: 8443,
+                    weight: 1,
+                    filters: vec![],
+                }],
+                generation: 1,
+                resolved_reason: "ResolvedRefs".into(),
+            },
+        );
+        store.tls_routes.insert(
+            NamespacedName { namespace: "ns-b".into(), name: "route-b".into() },
+            TLSRouteState {
+                namespace: "ns-b".into(),
+                hostnames: vec!["b.example.com".into()],
+                parent_refs: vec![mk_parent("default", "gw-shared")],
+                backend_refs: vec![BackendRefState {
+                    namespace: "ns-b".into(),
+                    name: "backend".into(),
+                    port: 8443,
+                    weight: 1,
+                    filters: vec![],
+                }],
+                generation: 1,
+                resolved_reason: "ResolvedRefs".into(),
+            },
+        );
+
+        let config = compile_config(&store);
+
+        // Shared Gateway gets both routes and both namespaced BackendGroups.
+        let shared = scope_config(&config, "default", "gw-shared");
+        assert_eq!(shared.tls_passthrough_routes.len(), 2);
+        assert_eq!(shared.backends.len(), 2);
+        let bg_a = shared.backends.iter().find(|b| b.service_namespace == "ns-a").expect("ns-a backend");
+        let bg_b = shared.backends.iter().find(|b| b.service_namespace == "ns-b").expect("ns-b backend");
+        assert_eq!(bg_a.endpoints[0].address, "10.0.1.1");
+        assert_eq!(bg_a.backend_tls.as_ref().unwrap().ca_cert_pem, "CA-A");
+        assert_eq!(bg_a.backend_tls.as_ref().unwrap().hostname, "a.internal");
+        assert_eq!(bg_b.endpoints[0].address, "10.0.2.1");
+        assert_eq!(bg_b.backend_tls.as_ref().unwrap().ca_cert_pem, "CA-B");
+        assert_eq!(bg_b.backend_tls.as_ref().unwrap().hostname, "b.internal");
+
+        // gw-only-a gets ONLY ns-a/backend:8443, never ns-b/backend:8443.
+        let only_a = scope_config(&config, "ns-a", "gw-only-a");
+        assert_eq!(only_a.tls_passthrough_routes.len(), 1);
+        assert_eq!(only_a.tls_passthrough_routes[0].backend_namespace, "ns-a");
+        assert_eq!(only_a.backends.len(), 1);
+        assert_eq!(only_a.backends[0].service_namespace, "ns-a");
+        assert_eq!(only_a.backends[0].backend_tls.as_ref().unwrap().ca_cert_pem, "CA-A");
+    }
+
+    #[test]
+    fn test_compile_and_scope_same_named_http_and_grpc_backends_in_multiple_namespaces() {
+        let store = empty_store();
+
+        let mk_http_gw = |ns: &str, name: &str| {
+            store.gateways.insert(
+                NamespacedName { namespace: ns.into(), name: name.into() },
+                GatewayState {
+                    name: name.into(),
+                    namespace: ns.into(),
+                    listeners: vec![ListenerState {
+                        name: "http".into(),
+                        port: 80,
+                        protocol: "HTTP".into(),
+                        hostname: None,
+                        tls_cert_refs: vec![],
+                        tls_mode: None,
+                        allowed_routes: AllowedRoutesState {
+                            namespaces_from: "All".into(),
+                            namespace_selector: None,
+                        },
+                        accepted: true,
+                        resolved_refs: true,
+                        conflicted: false,
+                    }],
+                    generation: 1,
+                    allowed_listener_namespaces_from: None,
+                    allowed_listener_match_labels: Vec::new(),
+                },
+            );
+        };
+        mk_http_gw("default", "gw-shared");
+        mk_http_gw("ns-c", "gw-only-c");
+
+        for (ns, ip) in [("ns-a", "10.1.0.1"), ("ns-b", "10.2.0.1"), ("ns-c", "10.3.0.1")] {
+            store.endpoints.insert(
+                ServiceKey { namespace: ns.into(), name: "api".into(), port: 443 },
+                vec![BackendEndpoint { address: ip.into(), port: 8443 }],
+            );
+        }
+
+        // ns-a/api:443 valid policy; ns-b/api:443 invalid policy; ns-c/api:443 no policy.
+        store.backend_tls_policies.insert(
+            NamespacedName { namespace: "ns-a".into(), name: "btls-a".into() },
+            crate::store::BackendTLSPolicyState {
+                target: crate::store::PolicyTargetKey {
+                    group: String::new(),
+                    kind: "Service".into(),
+                    namespace: "ns-a".into(),
+                    name: "api".into(),
+                    section_name: None,
+                },
+                ca_cert_pem: "CA-A".into(),
+                hostname: "a.internal".into(),
+                subject_alt_names: vec![],
+                generation: 1,
+                creation_timestamp: None,
+                accepted: true,
+            },
+        );
+        store.backend_tls_policies.insert(
+            NamespacedName { namespace: "ns-b".into(), name: "btls-b".into() },
+            crate::store::BackendTLSPolicyState {
+                target: crate::store::PolicyTargetKey {
+                    group: String::new(),
+                    kind: "Service".into(),
+                    namespace: "ns-b".into(),
+                    name: "api".into(),
+                    section_name: None,
+                },
+                ca_cert_pem: String::new(),
+                hostname: "b.internal".into(),
+                subject_alt_names: vec![],
+                generation: 1,
+                creation_timestamp: None,
+                accepted: false,
+            },
+        );
+
+        let mk_parent = |gw_ns: &str, gw_name: &str| ParentRefState {
+            parent_kind: ParentKind::Gateway,
+            gateway_namespace: gw_ns.into(),
+            gateway_name: gw_name.into(),
+            section_name: Some("http".into()),
+            port: None,
+            accepted: true,
+            resolved_refs: true,
+            reject_reason: None,
+        };
+
+        // Allow cross-namespace reference from ns-a HTTPRoute to ns-c/api for weighted split test.
+        store.reference_grants.insert(
+            NamespacedName { namespace: "ns-c".into(), name: "allow-ns-a".into() },
+            crate::store::ReferenceGrantState {
+                namespace: "ns-c".into(),
+                from: vec![crate::store::ReferenceGrantFrom {
+                    group: "gateway.networking.k8s.io".into(),
+                    kind: "HTTPRoute".into(),
+                    namespace: "ns-a".into(),
+                }],
+                to: vec![crate::store::ReferenceGrantTo {
+                    group: String::new(),
+                    kind: "Service".into(),
+                    name: Some("api".into()),
+                }],
+            },
+        );
+
+        // Weighted HTTP route in ns-a splitting between ns-a/api:443 and ns-c/api:443 on gw-shared.
+        store.http_routes.insert(
+            NamespacedName { namespace: "ns-a".into(), name: "route-a".into() },
+            HTTPRouteState {
+                namespace: "ns-a".into(),
+                hostnames: vec!["a.example.com".into()],
+                parent_refs: vec![mk_parent("default", "gw-shared")],
+                rules: vec![HTTPRouteRuleState {
+                    matches: vec![],
+                    filters: vec![],
+                    backend_refs: vec![
+                        BackendRefState {
+                            namespace: "ns-a".into(),
+                            name: "api".into(),
+                            port: 443,
+                            weight: 1,
+                            filters: vec![],
+                        },
+                        BackendRefState {
+                            namespace: "ns-c".into(),
+                            name: "api".into(),
+                            port: 443,
+                            weight: 1,
+                            filters: vec![],
+                        },
+                    ],
+                    request_timeout_ms: None,
+                    backend_request_timeout_ms: None,
+                    retry: None,
+                }],
+                generation: 1,
+            },
+        );
+
+        // gRPC route in ns-b targeting ns-b/api:443 on gw-shared.
+        store.grpc_routes.insert(
+            NamespacedName { namespace: "ns-b".into(), name: "grpc-b".into() },
+            crate::store::GRPCRouteState {
+                namespace: "ns-b".into(),
+                hostnames: vec!["b.example.com".into()],
+                parent_refs: vec![mk_parent("default", "gw-shared")],
+                rules: vec![crate::store::GRPCRouteRuleState {
+                    matches: vec![],
+                    backend_refs: vec![BackendRefState {
+                        namespace: "ns-b".into(),
+                        name: "api".into(),
+                        port: 443,
+                        weight: 1,
+                        filters: vec![],
+                    }],
+                }],
+                generation: 1,
+            },
+        );
+
+        // HTTP route in ns-c targeting ns-c/api:443 on gw-only-c (no policy on ns-c).
+        store.http_routes.insert(
+            NamespacedName { namespace: "ns-c".into(), name: "route-c".into() },
+            HTTPRouteState {
+                namespace: "ns-c".into(),
+                hostnames: vec!["c.example.com".into()],
+                parent_refs: vec![mk_parent("ns-c", "gw-only-c")],
+                rules: vec![HTTPRouteRuleState {
+                    matches: vec![],
+                    filters: vec![],
+                    backend_refs: vec![BackendRefState {
+                        namespace: "ns-c".into(),
+                        name: "api".into(),
+                        port: 443,
+                        weight: 1,
+                        filters: vec![],
+                    }],
+                    request_timeout_ms: None,
+                    backend_request_timeout_ms: None,
+                    retry: None,
+                }],
+                generation: 1,
+            },
+        );
+
+        let config = compile_config(&store);
+
+        // gw-shared gets all three namespaced api:443 groups and preserves exact namespaces on routes.
+        let shared = scope_config(&config, "default", "gw-shared");
+        assert_eq!(shared.backends.len(), 3);
+        let http_route = shared
+            .routes
+            .iter()
+            .find(|r| r.host == "a.example.com")
+            .expect("weighted HTTP route");
+        assert_eq!(http_route.service_namespace, "ns-a");
+        assert_eq!(http_route.weighted_backends.len(), 2);
+        assert_eq!(http_route.weighted_backends[0].service_namespace, "ns-a");
+        assert_eq!(http_route.weighted_backends[1].service_namespace, "ns-c");
+        let grpc_route = shared
+            .routes
+            .iter()
+            .find(|r| r.host == "b.example.com")
+            .expect("gRPC route");
+        assert_eq!(grpc_route.service_namespace, "ns-b");
+
+        // gw-only-c must include ONLY ns-c/api:443 (no BackendTLSPolicy), excluding ns-a's valid
+        // policy and ns-b's invalid policy despite identical service_name and port.
+        let only_c = scope_config(&config, "ns-c", "gw-only-c");
+        assert_eq!(only_c.routes.len(), 1);
+        assert_eq!(only_c.routes[0].service_namespace, "ns-c");
+        assert_eq!(only_c.backends.len(), 1);
+        assert_eq!(only_c.backends[0].service_namespace, "ns-c");
+        assert_eq!(only_c.backends[0].endpoints[0].address, "10.3.0.1");
+        assert!(only_c.backends[0].backend_tls.is_none());
+    }
+
+    #[test]
+    fn test_compile_mirror_enforces_reference_grant_and_revocation() {
+        let store = empty_store();
+
+        store.gateways.insert(
+            NamespacedName { namespace: "ns-app".into(), name: "gw".into() },
+            GatewayState {
+                name: "gw".into(),
+                namespace: "ns-app".into(),
+                listeners: vec![ListenerState {
+                    name: "http".into(),
+                    port: 80,
+                    protocol: "HTTP".into(),
+                    hostname: None,
+                    tls_cert_refs: vec![],
+                    tls_mode: None,
+                    allowed_routes: AllowedRoutesState {
+                        namespaces_from: "Same".into(),
+                        namespace_selector: None,
+                    },
+                    accepted: true,
+                    resolved_refs: true,
+                    conflicted: false,
+                }],
+                generation: 1,
+                allowed_listener_namespaces_from: None,
+                allowed_listener_match_labels: Vec::new(),
+            },
+        );
+        store.endpoints.insert(
+            ServiceKey { namespace: "ns-app".into(), name: "primary".into(), port: 8080 },
+            vec![BackendEndpoint { address: "10.0.0.1".into(), port: 8080 }],
+        );
+        store.endpoints.insert(
+            ServiceKey { namespace: "ns-mirror".into(), name: "shadow".into(), port: 8443 },
+            vec![BackendEndpoint { address: "10.0.9.1".into(), port: 8443 }],
+        );
+
+        store.http_routes.insert(
+            NamespacedName { namespace: "ns-app".into(), name: "rt".into() },
+            HTTPRouteState {
+                namespace: "ns-app".into(),
+                hostnames: vec!["app.example.com".into()],
+                parent_refs: vec![ParentRefState {
+                    parent_kind: ParentKind::Gateway,
+                    gateway_namespace: "ns-app".into(),
+                    gateway_name: "gw".into(),
+                    section_name: Some("http".into()),
+                    port: None,
+                    accepted: true,
+                    resolved_refs: true,
+                    reject_reason: None,
+                }],
+                rules: vec![HTTPRouteRuleState {
+                    matches: vec![],
+                    filters: vec![HTTPFilterState::RequestMirror {
+                        backend: BackendRefState {
+                            namespace: "ns-mirror".into(),
+                            name: "shadow".into(),
+                            port: 8443,
+                            weight: 1,
+                            filters: vec![],
+                        },
+                        numerator: 100,
+                        denominator: 100,
+                    }],
+                    backend_refs: vec![BackendRefState {
+                        namespace: "ns-app".into(),
+                        name: "primary".into(),
+                        port: 8080,
+                        weight: 1,
+                        filters: vec![],
+                    }],
+                    request_timeout_ms: None,
+                    backend_request_timeout_ms: None,
+                    retry: None,
+                }],
+                generation: 1,
+            },
+        );
+
+        // Absent ReferenceGrant: mirror is omitted from route and backends.
+        let ungranted = compile_config(&store);
+        assert_eq!(ungranted.routes.len(), 1);
+        assert!(
+            ungranted.routes[0].mirror_backends.is_empty(),
+            "ungranted cross-ns mirror must be omitted from compiled route"
+        );
+        assert!(
+            !ungranted.backends.iter().any(|b| b.service_namespace == "ns-mirror"),
+            "ungranted cross-ns mirror must not be added to compiled backends"
+        );
+
+        // With ReferenceGrant: mirror is included with exact service_namespace and backend endpoints.
+        let grant_key = NamespacedName {
+            namespace: "ns-mirror".into(),
+            name: "allow-mirror".into(),
+        };
+        store.reference_grants.insert(
+            grant_key.clone(),
+            crate::store::ReferenceGrantState {
+                namespace: "ns-mirror".into(),
+                from: vec![crate::store::ReferenceGrantFrom {
+                    group: "gateway.networking.k8s.io".into(),
+                    kind: "HTTPRoute".into(),
+                    namespace: "ns-app".into(),
+                }],
+                to: vec![crate::store::ReferenceGrantTo {
+                    group: String::new(),
+                    kind: "Service".into(),
+                    name: Some("shadow".into()),
+                }],
+            },
+        );
+        let granted = compile_config(&store);
+        assert_eq!(granted.routes[0].mirror_backends.len(), 1);
+        assert_eq!(granted.routes[0].mirror_backends[0].service_namespace, "ns-mirror");
+        assert_eq!(granted.routes[0].mirror_backends[0].service_name, "shadow");
+        assert!(
+            granted
+                .backends
+                .iter()
+                .any(|b| b.service_namespace == "ns-mirror" && b.service_name == "shadow"),
+            "granted mirror backend must be compiled into backends"
+        );
+
+        // Revoking the ReferenceGrant immediately drops the mirror even before route re-reconciles.
+        store.reference_grants.remove(&grant_key);
+        let revoked = compile_config(&store);
+        assert!(revoked.routes[0].mirror_backends.is_empty());
+        assert!(!revoked.backends.iter().any(|b| b.service_namespace == "ns-mirror"));
     }
 }

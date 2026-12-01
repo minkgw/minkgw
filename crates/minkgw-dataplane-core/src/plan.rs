@@ -20,8 +20,8 @@ use crate::router::{
     cors_allow_origin_value, cors_headers_value, cors_methods_value, cors_origin_matches,
     detect_misdirected_request, header_str, listener_scheme_and_port,
     lookup_domain_wildcard_bucket, select_listener_bucket, select_weighted_backend,
-    spawn_mirror_request, BackendTlsInfo, ClientIdentity, CorsConfig, ListenerBucket,
-    PathRoute, ProxySnapshot, RequestHeaders, DEFAULT_MAX_REQUEST_BODY_BYTES,
+    spawn_mirror_request, BackendTlsEntry, BackendTlsInfo, ClientIdentity, CorsConfig,
+    ListenerBucket, PathRoute, ProxySnapshot, RequestHeaders, DEFAULT_MAX_REQUEST_BODY_BYTES,
 };
 use crate::types::BackendProtocol;
 
@@ -331,7 +331,7 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
 
     // Weighted backend selection; per-backend request headers override the
     // rule's when present.
-    let (service_name, port, request_headers) =
+    let (service_namespace, service_name, port, request_headers) =
         match select_weighted_backend(&pr.weighted_backends, pr.total_weight) {
             Some(selected) => {
                 let own_headers = !selected.request_headers_add.is_empty()
@@ -346,9 +346,19 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
                 } else {
                     route_request_headers(pr)
                 };
-                (Arc::clone(&selected.service_name), selected.port, mutations)
+                (
+                    Arc::clone(&selected.service_namespace),
+                    Arc::clone(&selected.service_name),
+                    selected.port,
+                    mutations,
+                )
             }
-            None => (Arc::clone(&pr.service_name), pr.port, route_request_headers(pr)),
+            None => (
+                Arc::clone(&pr.service_namespace),
+                Arc::clone(&pr.service_name),
+                pr.port,
+                route_request_headers(pr),
+            ),
         };
 
     // A route with no valid backends (e.g. a cross-namespace ref without a
@@ -357,9 +367,25 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
         return Plan::Respond(Reply::empty(500));
     }
 
-    let key = (Arc::clone(&service_name), port);
-    let pool = snap.lbs.get(&key).cloned();
-    let backend_tls = snap.backend_tls.get(&key).cloned();
+    let pool = snap.lookup_pool(&service_namespace, &service_name, port);
+    let backend_tls = match if !service_namespace.is_empty() {
+        snap.lookup_backend_tls(&service_namespace, &service_name, port)
+    } else {
+        snap.lookup_backend_tls_by_name(&service_name, port)
+    } {
+        Some(BackendTlsEntry::Valid(info)) => Some(Arc::clone(info)),
+        Some(BackendTlsEntry::Invalid(reason)) => {
+            log::warn!(
+                "BackendTLSPolicy for {}/{}:{} is invalid ({}); rejecting request with 502 instead of plaintext fallback",
+                service_namespace,
+                service_name,
+                port,
+                reason
+            );
+            return Plan::Respond(Reply::empty(502));
+        }
+        None => None,
+    };
     let client_identity = snap.backend_client_cert.clone();
 
     let route_metrics = match &pool {
@@ -381,13 +407,14 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
             }
         });
         spawn_mirror_request(
+            &mirror.service_namespace,
             &mirror.service_name,
             mirror.port,
             facts.method,
             facts.path_and_query,
             host,
             &mirror_headers,
-            &snap.lbs,
+            snap,
         );
     }
 
@@ -792,12 +819,14 @@ mod tests {
         route.service_name = Arc::from("primary");
         route.mirror_backends = vec![
             crate::router::MirrorTarget {
+                service_namespace: Arc::from(""),
                 service_name: Arc::from("mirror-zero"),
                 port: zero_addr.port(),
                 numerator: 0,
                 denominator: 100,
             },
             crate::router::MirrorTarget {
+                service_namespace: Arc::from(""),
                 service_name: Arc::from("mirror-full"),
                 port: full_addr.port(),
                 numerator: 100,
@@ -832,5 +861,596 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(150), zero_listener.accept()).await.is_err(),
             "0% mirror must not receive any traffic"
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_backend_tls_policy_returns_502_without_plaintext_fallback() {
+        let mut snap = catch_all_snapshot("app.example.com", "backend");
+        snap.backend_tls.insert(
+            (Arc::from("default"), Arc::from("backend"), 8080),
+            BackendTlsEntry::Invalid(Arc::from("missing ca.crt")),
+        );
+
+        let headers = HeaderMap::new();
+        match plan_request(&snap, request_facts(&headers, "/", false), metrics()).await {
+            Plan::Respond(reply) => assert_eq!(reply.status, 502),
+            Plan::Forward(_) => panic!("invalid BackendTLSPolicy must fail closed with 502"),
+        }
+    }
+
+    #[tokio::test]
+    async fn same_name_services_across_namespaces_use_exact_pool_and_tls_policy() {
+        use crate::config_receiver::{apply_config, ProxyState};
+        use crate::router::BackendTlsEntry;
+        use minkgw_types::{
+            BackendEndpoint, BackendGroup, BackendTlsConfig, CompiledConfig, PathRule, RouteConfig,
+            WeightedBackend,
+        };
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+        let make_ca_pem = |cn: &str| {
+            let mut params = CertificateParams::new(vec![]).unwrap();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, cn);
+            let key = KeyPair::generate().unwrap();
+            params.self_signed(&key).unwrap().pem()
+        };
+        let ca_a = make_ca_pem("ns-a-ca");
+        let ca_d = make_ca_pem("ns-d-ca");
+
+        // Single Gateway with four namespaces that each expose `api:443`:
+        // - ns-a/api:443: valid BackendTLSPolicy (hostname a.internal, endpoint 10.0.1.1:8443)
+        // - ns-b/api:443: invalid BackendTLSPolicy (must fail closed with 502)
+        // - ns-c/api:443: no BackendTLSPolicy (must forward plaintext to 10.0.3.1:8443)
+        // - ns-d/api:443: valid BackendTLSPolicy (hostname d.internal, endpoint 10.0.4.1:8443)
+        let config = CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            version: 1,
+            routes: vec![
+                RouteConfig {
+                    host: "app.example.com".into(),
+                    paths: vec![PathRule { path: "/a".into(), match_type: "Prefix".into() }],
+                    service_namespace: "ns-a".into(),
+                    service_name: "api".into(),
+                    port: 443,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    ..Default::default()
+                },
+                RouteConfig {
+                    host: "app.example.com".into(),
+                    paths: vec![PathRule { path: "/b".into(), match_type: "Prefix".into() }],
+                    service_namespace: "ns-b".into(),
+                    service_name: "api".into(),
+                    port: 443,
+                    protocol: "GRPC".into(),
+                    listener_port: 80,
+                    ..Default::default()
+                },
+                RouteConfig {
+                    host: "app.example.com".into(),
+                    paths: vec![PathRule { path: "/c".into(), match_type: "Prefix".into() }],
+                    service_namespace: "ns-c".into(),
+                    service_name: "api".into(),
+                    port: 443,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    ..Default::default()
+                },
+                RouteConfig {
+                    host: "app.example.com".into(),
+                    paths: vec![PathRule { path: "/d".into(), match_type: "Prefix".into() }],
+                    service_namespace: "ns-d".into(),
+                    service_name: "api".into(),
+                    port: 443,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    ..Default::default()
+                },
+                // Weighted route splitting between ns-a/api:443 (valid TLS) and ns-c/api:443 (no TLS).
+                RouteConfig {
+                    host: "app.example.com".into(),
+                    paths: vec![PathRule { path: "/weighted".into(), match_type: "Prefix".into() }],
+                    service_namespace: "ns-a".into(),
+                    service_name: "api".into(),
+                    port: 443,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    weighted_backends: vec![
+                        WeightedBackend {
+                            service_namespace: "ns-a".into(),
+                            service_name: "api".into(),
+                            port: 443,
+                            weight: 1,
+                            request_headers: None,
+                        },
+                        WeightedBackend {
+                            service_namespace: "ns-c".into(),
+                            service_name: "api".into(),
+                            port: 443,
+                            weight: 1,
+                            request_headers: None,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+            backends: vec![
+                BackendGroup {
+                    service_namespace: "ns-a".into(),
+                    service_name: "api".into(),
+                    port: 443,
+                    endpoints: vec![BackendEndpoint { address: "10.0.1.1".into(), port: 8443 }],
+                    backend_tls: Some(BackendTlsConfig {
+                        ca_cert_pem: ca_a,
+                        hostname: "a.internal".into(),
+                        subject_alt_names: vec![],
+                        invalid: false,
+                    }),
+                },
+                BackendGroup {
+                    service_namespace: "ns-b".into(),
+                    service_name: "api".into(),
+                    port: 443,
+                    endpoints: vec![BackendEndpoint { address: "10.0.2.1".into(), port: 8443 }],
+                    backend_tls: Some(BackendTlsConfig {
+                        ca_cert_pem: String::new(),
+                        hostname: "b.internal".into(),
+                        subject_alt_names: vec![],
+                        invalid: true,
+                    }),
+                },
+                BackendGroup {
+                    service_namespace: "ns-c".into(),
+                    service_name: "api".into(),
+                    port: 443,
+                    endpoints: vec![BackendEndpoint { address: "10.0.3.1".into(), port: 8443 }],
+                    backend_tls: None,
+                },
+                BackendGroup {
+                    service_namespace: "ns-d".into(),
+                    service_name: "api".into(),
+                    port: 443,
+                    endpoints: vec![BackendEndpoint { address: "10.0.4.1".into(), port: 8443 }],
+                    backend_tls: Some(BackendTlsConfig {
+                        ca_cert_pem: ca_d,
+                        hostname: "d.internal".into(),
+                        subject_alt_names: vec![],
+                        invalid: false,
+                    }),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let state = ProxyState {
+            snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
+            lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
+            tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
+            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
+            l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(crate::l4_proxy::L4Config::default())),
+        };
+        apply_config(config, &state);
+        let snap = state.snapshot.load();
+
+        // Sanity-check that ns-b's invalid entry is stored, proving isolation comes from exact lookup.
+        assert!(matches!(
+            snap.lookup_backend_tls("ns-b", "api", 443),
+            Some(BackendTlsEntry::Invalid(_))
+        ));
+
+        let headers = HeaderMap::new();
+
+        // /a -> ns-a/api:443: exact endpoint 10.0.1.1:8443 and a.internal TLS policy.
+        let Plan::Forward(fa) = plan_request(&snap, request_facts(&headers, "/a", false), metrics()).await else {
+            panic!("/a should forward to ns-a/api:443");
+        };
+        assert_eq!(fa.pool.as_ref().unwrap().select().unwrap().to_string(), "10.0.1.1:8443");
+        assert_eq!(fa.backend_tls.as_ref().unwrap().hostname.as_ref(), "a.internal");
+
+        // /b -> ns-b/api:443 (gRPC): invalid policy fails closed with 502.
+        match plan_request(&snap, request_facts(&headers, "/b", false), metrics()).await {
+            Plan::Respond(reply) => assert_eq!(reply.status, 502),
+            Plan::Forward(_) => panic!("/b must fail closed with 502 due to ns-b invalid policy"),
+        }
+
+        // /c -> ns-c/api:443: NO policy of its own -> must NOT fail closed from ns-b or inherit ns-a/ns-d TLS.
+        let Plan::Forward(fc) = plan_request(&snap, request_facts(&headers, "/c", false), metrics()).await else {
+            panic!("/c should forward to ns-c/api:443 without being affected by other namespaces' policies");
+        };
+        assert_eq!(fc.pool.as_ref().unwrap().select().unwrap().to_string(), "10.0.3.1:8443");
+        assert!(fc.backend_tls.is_none(), "ns-c/api:443 has no BackendTLSPolicy");
+
+        // /d -> ns-d/api:443: exact endpoint 10.0.4.1:8443 and d.internal TLS policy (deterministic, no hash-order collision).
+        let Plan::Forward(fd) = plan_request(&snap, request_facts(&headers, "/d", false), metrics()).await else {
+            panic!("/d should forward to ns-d/api:443");
+        };
+        assert_eq!(fd.pool.as_ref().unwrap().select().unwrap().to_string(), "10.0.4.1:8443");
+        assert_eq!(fd.backend_tls.as_ref().unwrap().hostname.as_ref(), "d.internal");
+
+        // /weighted -> alternates between ns-a (10.0.1.1:8443 + a.internal TLS) and ns-c (10.0.3.1:8443 + no TLS).
+        let mut saw_a = false;
+        let mut saw_c = false;
+        for _ in 0..4 {
+            let Plan::Forward(fw) =
+                plan_request(&snap, request_facts(&headers, "/weighted", false), metrics()).await
+            else {
+                panic!("/weighted should forward");
+            };
+            let ep = fw.pool.as_ref().unwrap().select().unwrap().to_string();
+            match ep.as_str() {
+                "10.0.1.1:8443" => {
+                    assert_eq!(fw.backend_tls.as_ref().unwrap().hostname.as_ref(), "a.internal");
+                    saw_a = true;
+                }
+                "10.0.3.1:8443" => {
+                    assert!(fw.backend_tls.is_none());
+                    saw_c = true;
+                }
+                other => panic!("unexpected weighted endpoint {other}"),
+            }
+        }
+        assert!(saw_a && saw_c, "weighted route must select both ns-a and ns-c with matching pool and TLS");
+    }
+
+    #[tokio::test]
+    async fn mirror_request_enforces_backend_tls_policy_and_suppresses_invalid_without_blocking_primary() {
+        use crate::router::{BackendTlsEntry, BackendTlsInfo};
+        use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        // Build CA + leaf certificate for `mirror.internal`.
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = Issuer::new(ca_params, ca_key);
+
+        let mut leaf_params = CertificateParams::new(vec!["mirror.internal".to_string()]).unwrap();
+        leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_issuer).unwrap();
+
+        let server_tls_cfg = rustls::ServerConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf_cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_tls_cfg));
+
+        // Listener 1: TLS mirror backend with valid BackendTLSPolicy (`mirror.internal`).
+        let valid_tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let valid_tls_addr = valid_tls_listener.local_addr().unwrap();
+
+        // Listener 2: Mirror backend with INVALID BackendTLSPolicy (must never be dialed).
+        let invalid_tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let invalid_tls_addr = invalid_tls_listener.local_addr().unwrap();
+
+        // Listener 3: TLS mirror backend whose BackendTLSPolicy expects `wrong.internal` (handshake must fail; no plaintext).
+        let mismatch_tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mismatch_tls_addr = mismatch_tls_listener.local_addr().unwrap();
+
+        let mut route = crate::router::test_support::path_route("/", PathMatchType::Prefix);
+        route.service_namespace = Arc::from("ns-app");
+        route.service_name = Arc::from("primary");
+        route.port = 8080;
+        route.mirror_backends = vec![
+            crate::router::MirrorTarget {
+                service_namespace: Arc::from("ns-tls-ok"),
+                service_name: Arc::from("mirror-svc"),
+                port: valid_tls_addr.port(),
+                numerator: 100,
+                denominator: 100,
+            },
+            crate::router::MirrorTarget {
+                service_namespace: Arc::from("ns-tls-invalid"),
+                service_name: Arc::from("mirror-svc"),
+                port: invalid_tls_addr.port(),
+                numerator: 100,
+                denominator: 100,
+            },
+            crate::router::MirrorTarget {
+                service_namespace: Arc::from("ns-tls-mismatch"),
+                service_name: Arc::from("mirror-svc"),
+                port: mismatch_tls_addr.port(),
+                numerator: 100,
+                denominator: 100,
+            },
+        ];
+
+        let host_routes = HostRoutes {
+            exact_map: HashMap::new(),
+            rules: vec![route],
+            catch_all: None,
+        };
+        let bucket = ListenerBucket {
+            listener_hostname: Arc::from(""),
+            exact: HashMap::from([("app.example.com".to_string(), host_routes)]),
+            domain_wildcards: HashMap::new(),
+            catch_all: None,
+        };
+
+        let mut snap = ProxySnapshot::default();
+        snap.listeners_by_port.insert(80, vec![bucket]);
+        snap.namespaced_lbs.insert(
+            (Arc::from("ns-app"), Arc::from("primary"), 8080),
+            Arc::new(Pool::new(["10.0.0.1:8080".parse().unwrap()])),
+        );
+        snap.namespaced_lbs.insert(
+            (Arc::from("ns-tls-ok"), Arc::from("mirror-svc"), valid_tls_addr.port()),
+            Arc::new(Pool::new([valid_tls_addr])),
+        );
+        snap.namespaced_lbs.insert(
+            (Arc::from("ns-tls-invalid"), Arc::from("mirror-svc"), invalid_tls_addr.port()),
+            Arc::new(Pool::new([invalid_tls_addr])),
+        );
+        snap.namespaced_lbs.insert(
+            (Arc::from("ns-tls-mismatch"), Arc::from("mirror-svc"), mismatch_tls_addr.port()),
+            Arc::new(Pool::new([mismatch_tls_addr])),
+        );
+
+        let ca_der = ca_cert.der().to_vec();
+        snap.backend_tls.insert(
+            (Arc::from("ns-tls-ok"), Arc::from("mirror-svc"), valid_tls_addr.port()),
+            BackendTlsEntry::Valid(Arc::new(BackendTlsInfo {
+                ca_certs_der: Arc::new(vec![ca_der.clone()]),
+                hostname: Arc::from("mirror.internal"),
+                subject_alt_names: Arc::new(vec![]),
+                stack: Default::default(),
+            })),
+        );
+        snap.backend_tls.insert(
+            (Arc::from("ns-tls-invalid"), Arc::from("mirror-svc"), invalid_tls_addr.port()),
+            BackendTlsEntry::Invalid(Arc::from("missing ca.crt")),
+        );
+        snap.backend_tls.insert(
+            (Arc::from("ns-tls-mismatch"), Arc::from("mirror-svc"), mismatch_tls_addr.port()),
+            BackendTlsEntry::Valid(Arc::new(BackendTlsInfo {
+                ca_certs_der: Arc::new(vec![ca_der]),
+                hostname: Arc::from("wrong.internal"),
+                subject_alt_names: Arc::new(vec![]),
+                stack: Default::default(),
+            })),
+        );
+
+        // Primary request must still plan cleanly to Forward even though one mirror is invalid.
+        let headers = HeaderMap::new();
+        let Plan::Forward(fwd) =
+            plan_request(&snap, request_facts(&headers, "/tls-mirror", false), metrics()).await
+        else {
+            panic!("primary request must proceed even when a mirror has invalid TLS policy");
+        };
+        assert_eq!(fwd.service_name.as_ref(), "primary");
+
+        // 1. Valid TLS mirror completes verified TLS handshake and delivers the HTTP/1.1 request over TLS.
+        let (tcp, _) = tokio::time::timeout(Duration::from_secs(2), valid_tls_listener.accept())
+            .await
+            .expect("valid TLS mirror should connect")
+            .unwrap();
+        let mut tls_stream = tokio::time::timeout(Duration::from_secs(2), acceptor.accept(tcp))
+            .await
+            .expect("TLS accept should complete")
+            .expect("mirror client must speak verified TLS, not plaintext");
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), tls_stream.read_to_end(&mut buf)).await;
+        let req_text = String::from_utf8_lossy(&buf);
+        assert!(
+            req_text.starts_with("GET /tls-mirror HTTP/1.1\r\n"),
+            "expected HTTP/1.1 request over TLS, got {req_text:?}"
+        );
+
+        // 2. Invalid BackendTLSPolicy mirror is suppressed before connecting.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), invalid_tls_listener.accept())
+                .await
+                .is_err(),
+            "mirror with invalid BackendTLSPolicy must be suppressed without connecting"
+        );
+
+        // 3. Hostname-mismatched TLS mirror fails handshake and never sends plaintext.
+        let (mismatch_tcp, _) =
+            tokio::time::timeout(Duration::from_secs(2), mismatch_tls_listener.accept())
+                .await
+                .expect("mismatch TLS mirror connects before handshake")
+                .unwrap();
+        let handshake = tokio::time::timeout(Duration::from_secs(2), acceptor.accept(mismatch_tcp))
+            .await
+            .expect("handshake should finish");
+        match handshake {
+            Err(_) => {} // Client rejected server certificate during handshake.
+            Ok(mut s) => {
+                // Server may finish its side before client alert arrives; no HTTP request bytes may be sent.
+                let mut mismatch_buf = Vec::new();
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    s.read_to_end(&mut mismatch_buf),
+                )
+                .await;
+                assert!(
+                    mismatch_buf.is_empty(),
+                    "hostname-mismatched mirror must never transmit request bytes, got {:?}",
+                    String::from_utf8_lossy(&mismatch_buf)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mirror_request_deadline_cancels_stalled_tls_handshake_and_releases_permit() {
+        use crate::router::{
+            spawn_mirror_request_with_timeout, BackendTlsEntry, BackendTlsInfo,
+        };
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        // Stalled backend: accepts TCP connection and never completes TLS handshake.
+        let stalled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = stalled_listener.local_addr().unwrap();
+
+        let mut snap = ProxySnapshot::default();
+        snap.namespaced_lbs.insert(
+            (Arc::from("ns-stall"), Arc::from("mirror-stall"), stalled_addr.port()),
+            Arc::new(Pool::new([stalled_addr])),
+        );
+        snap.backend_tls.insert(
+            (Arc::from("ns-stall"), Arc::from("mirror-stall"), stalled_addr.port()),
+            BackendTlsEntry::Valid(Arc::new(BackendTlsInfo {
+                ca_certs_der: Arc::new(vec![ca_cert.der().to_vec()]),
+                hostname: Arc::from("stall.internal"),
+                subject_alt_names: Arc::new(vec![]),
+                stack: Default::default(),
+            })),
+        );
+
+        let svc: Arc<str> = Arc::from("mirror-stall");
+        let handle = spawn_mirror_request_with_timeout(
+            "ns-stall",
+            &svc,
+            stalled_addr.port(),
+            "GET",
+            "/stalled",
+            "app.example.com",
+            &[],
+            &snap,
+            Duration::from_millis(80),
+        )
+        .expect("mirror task should spawn and acquire semaphore permit");
+
+        // Server accepts TCP and intentionally stalls without replying with ServerHello.
+        let (mut server_stream, _) =
+            tokio::time::timeout(Duration::from_secs(2), stalled_listener.accept())
+                .await
+                .expect("mirror should open TCP connection")
+                .unwrap();
+
+        // Read ClientHello bytes, then wait for EOF proving the client dropped the stream on timeout.
+        let mut buf = [0u8; 512];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut closed = false;
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), server_stream.read(&mut buf)).await
+            {
+                Ok(Ok(0)) => {
+                    closed = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue, // drained ClientHello bytes; keep waiting for EOF
+                Ok(Err(_)) => {
+                    closed = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(closed, "stalled mirror TLS handshake must drop the TCP stream at its deadline");
+
+        // Awaiting the spawned task deterministically proves the task exited cleanly
+        // and dropped its OwnedSemaphorePermit back to MIRROR_SEMAPHORE.
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("stalled mirror task must exit promptly after deadline")
+            .expect("stalled mirror task must not panic");
+    }
+
+    #[tokio::test]
+    async fn apply_config_caches_mirror_tls_client_config_per_snapshot() {
+        use crate::config_receiver::{apply_config, ProxyState};
+        use minkgw_types::{
+            BackendEndpoint, BackendGroup, BackendTlsConfig, CompiledConfig, MirrorBackend,
+            PathRule, RouteConfig,
+        };
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_pem = ca_params.self_signed(&ca_key).unwrap().pem();
+
+        let config = CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            version: 1,
+            routes: vec![RouteConfig {
+                host: "app.example.com".into(),
+                paths: vec![PathRule { path: "/".into(), match_type: "Prefix".into() }],
+                service_namespace: "ns-app".into(),
+                service_name: "primary".into(),
+                port: 8080,
+                protocol: "HTTP".into(),
+                listener_port: 80,
+                mirror_backends: vec![MirrorBackend {
+                    service_namespace: "ns-mirror".into(),
+                    service_name: "shadow".into(),
+                    port: 8443,
+                    numerator: 100,
+                    denominator: 100,
+                }],
+                ..Default::default()
+            }],
+            backends: vec![
+                BackendGroup {
+                    service_namespace: "ns-app".into(),
+                    service_name: "primary".into(),
+                    port: 8080,
+                    endpoints: vec![BackendEndpoint { address: "10.0.0.1".into(), port: 8080 }],
+                    backend_tls: Some(BackendTlsConfig {
+                        ca_cert_pem: ca_pem.clone(),
+                        hostname: "primary.internal".into(),
+                        subject_alt_names: vec![],
+                        invalid: false,
+                    }),
+                },
+                BackendGroup {
+                    service_namespace: "ns-mirror".into(),
+                    service_name: "shadow".into(),
+                    port: 8443,
+                    endpoints: vec![BackendEndpoint { address: "10.0.0.2".into(), port: 8443 }],
+                    backend_tls: Some(BackendTlsConfig {
+                        ca_cert_pem: ca_pem,
+                        hostname: "shadow.internal".into(),
+                        subject_alt_names: vec![],
+                        invalid: false,
+                    }),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let state = ProxyState {
+            snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
+            lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
+            tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
+            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
+            l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(crate::l4_proxy::L4Config::default())),
+        };
+        apply_config(config, &state);
+        let snap = state.snapshot.load();
+
+        // Mirror target TLS ClientConfig is prebuilt once per snapshot and reused via Arc::ptr_eq.
+        let cfg1 = snap
+            .lookup_mirror_tls_config("ns-mirror", "shadow", 8443)
+            .expect("apply_config must prebuild mirror TLS ClientConfig");
+        let cfg2 = snap
+            .lookup_mirror_tls_config("ns-mirror", "shadow", 8443)
+            .expect("second lookup must hit snapshot cache");
+        assert!(Arc::ptr_eq(&cfg1, &cfg2), "mirror TLS ClientConfig must be reused per snapshot");
+        assert_eq!(cfg1.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        // Non-mirror backends do not populate mirror_tls_configs unnecessarily.
+        assert!(snap.lookup_mirror_tls_config("ns-app", "primary", 8080).is_none());
     }
 }
