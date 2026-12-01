@@ -216,6 +216,10 @@ make conformance-run              # all five profiles; report -> tests/conforman
 make conformance-run CONFORMANCE_RUN='TestConformance/HTTPRouteSimpleSameNamespace$$'
 ```
 
+## Acknowledgment
+
+The project forked [Portus-gateway/Portus@0.4.0](https://github.com/Portus-Gateway/Portus/tree/v0.4.0). Check it out if you want integrated LLM/MCP stuff. It's not in the fork network due to extensive changes that are not compatible with upstream code base or direction.
+
 ## License
 
 Apache-2.0
