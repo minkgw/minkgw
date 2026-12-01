@@ -121,7 +121,18 @@ jobs:
           helm lint deploy/helm
           helm package deploy/helm --destination /tmp/chart
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
-          helm push "/tmp/chart/minkgw-$VERSION.tgz" "oci://$IMAGE_NS/charts"
+          # Retry to absorb GHCR eventual-consistency 404s when Helm immediately
+          # tags a newly pushed manifest (helm/helm#31348).
+          for attempt in 1 2 3 4 5; do
+            if helm push "/tmp/chart/minkgw-$VERSION.tgz" "oci://$IMAGE_NS/charts"; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              exit 1
+            fi
+            echo "helm push attempt $attempt failed; retrying in 5s..."
+            sleep 5
+          done
 
   release:
     name: github release
@@ -149,4 +160,8 @@ jobs:
 
           See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/$GITHUB_REF_NAME/CHANGELOG.md) for what changed.
           NOTES
-          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file /tmp/notes.md --verify-tag
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists; skipping creation."
+          else
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file /tmp/notes.md --verify-tag
+          fi
