@@ -450,7 +450,17 @@ impl RouteState for HTTPRouteState {
         &self.parent_refs
     }
     fn backend_refs(&self) -> Vec<&BackendRefState> {
-        self.rules.iter().flat_map(|r| r.backend_refs.iter()).collect()
+        self.rules
+            .iter()
+            .flat_map(|r| {
+                let direct = r.backend_refs.iter();
+                let mirrors = r.filters.iter().filter_map(|f| match f {
+                    HTTPFilterState::RequestMirror { backend, .. } => Some(backend),
+                    _ => None,
+                });
+                direct.chain(mirrors)
+            })
+            .collect()
     }
 }
 
@@ -711,9 +721,7 @@ pub enum HTTPFilterState {
         path_type: Option<String>,
     },
     RequestMirror {
-        backend_namespace: String,
-        backend_name: String,
-        backend_port: u16,
+        backend: BackendRefState,
         /// Sampling ratio numerator/denominator.
         /// Omitting both percent and fraction defaults to 100/100 (mirror all);
         /// numerator == 0 with denominator > 0 mirrors 0% of requests.

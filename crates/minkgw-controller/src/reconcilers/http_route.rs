@@ -538,12 +538,16 @@ fn convert_filters(spec_filters: &[HTTPRouteFilterCRD], route_namespace: &str) -
                     (100, 100)
                 };
                 results.push(HTTPFilterState::RequestMirror {
-                    backend_namespace: br
-                        .namespace
-                        .clone()
-                        .unwrap_or_else(|| route_namespace.to_string()),
-                    backend_name: br.name.clone(),
-                    backend_port: br.port.unwrap_or(80),
+                    backend: BackendRefState {
+                        namespace: br
+                            .namespace
+                            .clone()
+                            .unwrap_or_else(|| route_namespace.to_string()),
+                        name: br.name.clone(),
+                        port: br.port.unwrap_or(80),
+                        weight: 1,
+                        filters: vec![],
+                    },
                     numerator,
                     denominator,
                 });
@@ -1755,15 +1759,13 @@ mod tests {
         assert_eq!(result.len(), 1);
         match &result[0] {
             HTTPFilterState::RequestMirror {
-                backend_namespace,
-                backend_name,
-                backend_port,
+                backend,
                 numerator,
                 denominator,
             } => {
-                assert_eq!(backend_namespace, "mirror-ns");
-                assert_eq!(backend_name, "mirror-svc");
-                assert_eq!(*backend_port, 9090);
+                assert_eq!(backend.namespace, "mirror-ns");
+                assert_eq!(backend.name, "mirror-svc");
+                assert_eq!(backend.port, 9090);
                 assert_eq!((*numerator, *denominator), (100, 100)); // omitted = mirror all
             }
             _ => panic!("expected RequestMirror"),
@@ -1793,15 +1795,13 @@ mod tests {
         assert_eq!(result.len(), 1);
         match &result[0] {
             HTTPFilterState::RequestMirror {
-                backend_namespace,
-                backend_name,
-                backend_port,
+                backend,
                 numerator,
                 denominator,
             } => {
-                assert_eq!(backend_namespace, "my-namespace");
-                assert_eq!(backend_name, "mirror-svc");
-                assert_eq!(*backend_port, 80);
+                assert_eq!(backend.namespace, "my-namespace");
+                assert_eq!(backend.name, "mirror-svc");
+                assert_eq!(backend.port, 80);
                 assert_eq!((*numerator, *denominator), (100, 100));
             }
             _ => panic!("expected RequestMirror"),
@@ -1957,9 +1957,9 @@ mod tests {
         let mut mirror_names: Vec<&str> = result
             .iter()
             .filter_map(|f| match f {
-                HTTPFilterState::RequestMirror { backend_name, numerator, denominator, .. } => {
+                HTTPFilterState::RequestMirror { backend, numerator, denominator } => {
                     assert_eq!((*numerator, *denominator), (100, 100));
-                    Some(backend_name.as_str())
+                    Some(backend.name.as_str())
                 }
                 _ => None,
             })

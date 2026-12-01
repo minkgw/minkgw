@@ -776,6 +776,58 @@ pub fn build_backend_tls_map_from_proto(
     tls_map
 }
 
+/// Prebuild HTTP/1.1 `rustls::ClientConfig`s once per snapshot for every unique
+/// `RequestMirror` target governed by a valid `BackendTLSPolicy`, so mirrored
+/// requests reuse the cached config instead of rebuilding trust roots and client
+/// credentials on the primary request path.
+pub fn build_mirror_tls_configs_from_proto(
+    routes: &[minkgw_types::RouteConfig],
+    backend_tls: &HashMap<crate::router::NamespacedBackendKey, crate::router::BackendTlsEntry>,
+    client_identity: Option<&crate::router::ClientIdentity>,
+) -> HashMap<crate::router::NamespacedBackendKey, Arc<rustls::ClientConfig>> {
+    use crate::router::BackendTlsEntry;
+
+    let mut configs = HashMap::new();
+    for route in routes {
+        for mb in &route.mirror_backends {
+            let Ok(port) = u16::try_from(mb.port) else { continue };
+            let key: crate::router::NamespacedBackendKey = (
+                Arc::from(mb.service_namespace.as_str()),
+                Arc::from(mb.service_name.as_str()),
+                port,
+            );
+            if configs.contains_key(&key) {
+                continue;
+            }
+            let entry = if !mb.service_namespace.is_empty() {
+                backend_tls.get(&key)
+            } else {
+                backend_tls.get(&key).or_else(|| {
+                    backend_tls
+                        .iter()
+                        .find(|((_, svc, p), _)| svc.as_ref() == mb.service_name && *p == port)
+                        .map(|(_, e)| e)
+                })
+            };
+            let Some(BackendTlsEntry::Valid(info)) = entry else {
+                continue;
+            };
+            match crate::tls::build_mirror_tls_client_config(info, client_identity) {
+                Ok(cfg) => {
+                    configs.insert(key, cfg);
+                }
+                Err(e) => {
+                    warn!(
+                        "failed to prebuild TLS config for mirror {}/{}:{}: {}",
+                        mb.service_namespace, mb.service_name, port, e
+                    );
+                }
+            }
+        }
+    }
+    configs
+}
+
 /// Frontend client validation per HTTPS listener port. All HTTPS listeners on
 /// a port share one policy (the Gateway API keys it by port); if two disagree
 /// the first wins and the conflict is logged.
@@ -1247,6 +1299,11 @@ pub fn apply_config(mut config: minkgw_types::CompiledConfig, state: &ProxyState
     let new_backend_tls = new_l4.backend_tls.clone();
     let (gw_ns, gw_name) = gateway_identity();
     let new_backend_client_cert = build_backend_client_cert_from_proto(&config, (&gw_ns, &gw_name));
+    let new_mirror_tls_configs = build_mirror_tls_configs_from_proto(
+        &config.routes,
+        &new_backend_tls,
+        new_backend_client_cert.as_deref(),
+    );
     new_l4.client_identity = new_backend_client_cert.clone();
     state.lbs.store(Arc::new(new_lbs.clone()));
     state.snapshot.store(Arc::new(ProxySnapshot {
@@ -1255,6 +1312,7 @@ pub fn apply_config(mut config: minkgw_types::CompiledConfig, state: &ProxyState
         lbs: new_lbs,
         namespaced_lbs: new_namespaced_lbs,
         backend_tls: new_backend_tls,
+        mirror_tls_configs: new_mirror_tls_configs,
         backend_client_cert: new_backend_client_cert,
         lb_signatures: new_lb_signatures,
         namespaced_lb_signatures: new_namespaced_lb_signatures,

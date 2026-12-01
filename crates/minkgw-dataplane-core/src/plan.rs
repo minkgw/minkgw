@@ -1284,4 +1284,173 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn mirror_request_deadline_cancels_stalled_tls_handshake_and_releases_permit() {
+        use crate::router::{
+            spawn_mirror_request_with_timeout, BackendTlsEntry, BackendTlsInfo,
+        };
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        // Stalled backend: accepts TCP connection and never completes TLS handshake.
+        let stalled_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = stalled_listener.local_addr().unwrap();
+
+        let mut snap = ProxySnapshot::default();
+        snap.namespaced_lbs.insert(
+            (Arc::from("ns-stall"), Arc::from("mirror-stall"), stalled_addr.port()),
+            Arc::new(Pool::new([stalled_addr])),
+        );
+        snap.backend_tls.insert(
+            (Arc::from("ns-stall"), Arc::from("mirror-stall"), stalled_addr.port()),
+            BackendTlsEntry::Valid(Arc::new(BackendTlsInfo {
+                ca_certs_der: Arc::new(vec![ca_cert.der().to_vec()]),
+                hostname: Arc::from("stall.internal"),
+                subject_alt_names: Arc::new(vec![]),
+                stack: Default::default(),
+            })),
+        );
+
+        let svc: Arc<str> = Arc::from("mirror-stall");
+        let handle = spawn_mirror_request_with_timeout(
+            "ns-stall",
+            &svc,
+            stalled_addr.port(),
+            "GET",
+            "/stalled",
+            "app.example.com",
+            &[],
+            &snap,
+            Duration::from_millis(80),
+        )
+        .expect("mirror task should spawn and acquire semaphore permit");
+
+        // Server accepts TCP and intentionally stalls without replying with ServerHello.
+        let (mut server_stream, _) =
+            tokio::time::timeout(Duration::from_secs(2), stalled_listener.accept())
+                .await
+                .expect("mirror should open TCP connection")
+                .unwrap();
+
+        // Read ClientHello bytes, then wait for EOF proving the client dropped the stream on timeout.
+        let mut buf = [0u8; 512];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut closed = false;
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), server_stream.read(&mut buf)).await
+            {
+                Ok(Ok(0)) => {
+                    closed = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue, // drained ClientHello bytes; keep waiting for EOF
+                Ok(Err(_)) => {
+                    closed = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(closed, "stalled mirror TLS handshake must drop the TCP stream at its deadline");
+
+        // Awaiting the spawned task deterministically proves the task exited cleanly
+        // and dropped its OwnedSemaphorePermit back to MIRROR_SEMAPHORE.
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("stalled mirror task must exit promptly after deadline")
+            .expect("stalled mirror task must not panic");
+    }
+
+    #[tokio::test]
+    async fn apply_config_caches_mirror_tls_client_config_per_snapshot() {
+        use crate::config_receiver::{apply_config, ProxyState};
+        use minkgw_types::{
+            BackendEndpoint, BackendGroup, BackendTlsConfig, CompiledConfig, MirrorBackend,
+            PathRule, RouteConfig,
+        };
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_pem = ca_params.self_signed(&ca_key).unwrap().pem();
+
+        let config = CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            version: 1,
+            routes: vec![RouteConfig {
+                host: "app.example.com".into(),
+                paths: vec![PathRule { path: "/".into(), match_type: "Prefix".into() }],
+                service_namespace: "ns-app".into(),
+                service_name: "primary".into(),
+                port: 8080,
+                protocol: "HTTP".into(),
+                listener_port: 80,
+                mirror_backends: vec![MirrorBackend {
+                    service_namespace: "ns-mirror".into(),
+                    service_name: "shadow".into(),
+                    port: 8443,
+                    numerator: 100,
+                    denominator: 100,
+                }],
+                ..Default::default()
+            }],
+            backends: vec![
+                BackendGroup {
+                    service_namespace: "ns-app".into(),
+                    service_name: "primary".into(),
+                    port: 8080,
+                    endpoints: vec![BackendEndpoint { address: "10.0.0.1".into(), port: 8080 }],
+                    backend_tls: Some(BackendTlsConfig {
+                        ca_cert_pem: ca_pem.clone(),
+                        hostname: "primary.internal".into(),
+                        subject_alt_names: vec![],
+                        invalid: false,
+                    }),
+                },
+                BackendGroup {
+                    service_namespace: "ns-mirror".into(),
+                    service_name: "shadow".into(),
+                    port: 8443,
+                    endpoints: vec![BackendEndpoint { address: "10.0.0.2".into(), port: 8443 }],
+                    backend_tls: Some(BackendTlsConfig {
+                        ca_cert_pem: ca_pem,
+                        hostname: "shadow.internal".into(),
+                        subject_alt_names: vec![],
+                        invalid: false,
+                    }),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let state = ProxyState {
+            snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
+            lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
+            tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
+            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
+            l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(crate::l4_proxy::L4Config::default())),
+        };
+        apply_config(config, &state);
+        let snap = state.snapshot.load();
+
+        // Mirror target TLS ClientConfig is prebuilt once per snapshot and reused via Arc::ptr_eq.
+        let cfg1 = snap
+            .lookup_mirror_tls_config("ns-mirror", "shadow", 8443)
+            .expect("apply_config must prebuild mirror TLS ClientConfig");
+        let cfg2 = snap
+            .lookup_mirror_tls_config("ns-mirror", "shadow", 8443)
+            .expect("second lookup must hit snapshot cache");
+        assert!(Arc::ptr_eq(&cfg1, &cfg2), "mirror TLS ClientConfig must be reused per snapshot");
+        assert_eq!(cfg1.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        // Non-mirror backends do not populate mirror_tls_configs unnecessarily.
+        assert!(snap.lookup_mirror_tls_config("ns-app", "primary", 8080).is_none());
+    }
 }

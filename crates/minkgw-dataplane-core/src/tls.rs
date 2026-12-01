@@ -815,6 +815,20 @@ pub fn build_backend_tls_client_config(
     Ok(Arc::new(client_config))
 }
 
+/// Build an HTTP/1.1 `rustls::ClientConfig` for fire-and-forget `RequestMirror`
+/// connections governed by a valid `BackendTLSPolicy` (`info`) and optional
+/// Gateway backend mTLS `client_identity`. Cached per snapshot on
+/// [`crate::router::ProxySnapshot`] so mirrored requests never rebuild trust
+/// roots or client credentials on the primary request path.
+pub fn build_mirror_tls_client_config(
+    info: &crate::router::BackendTlsInfo,
+    client_identity: Option<&crate::router::ClientIdentity>,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    let mut cfg = Arc::unwrap_or_clone(build_backend_tls_client_config(info, client_identity)?);
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

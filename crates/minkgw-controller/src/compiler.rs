@@ -1423,16 +1423,14 @@ fn compile_http_rule(
                 });
             }
             HTTPFilterState::RequestMirror {
-                backend_namespace,
-                backend_name,
-                backend_port,
+                backend,
                 numerator,
                 denominator,
             } => {
                 mirror_backends.push(MirrorBackend {
-                    service_namespace: backend_namespace.clone(),
-                    service_name: backend_name.clone(),
-                    port: *backend_port as u32,
+                    service_namespace: backend.namespace.clone(),
+                    service_name: backend.name.clone(),
+                    port: backend.port as u32,
                     numerator: *numerator,
                     denominator: *denominator,
                 });
@@ -2301,16 +2299,24 @@ mod tests {
                     }],
                     filters: vec![
                         HTTPFilterState::RequestMirror {
-                            backend_namespace: "default".to_string(),
-                            backend_name: "mirror-svc-v2".to_string(),
-                            backend_port: 8080,
+                            backend: BackendRefState {
+                                namespace: "default".to_string(),
+                                name: "mirror-svc-v2".to_string(),
+                                port: 8080,
+                                weight: 1,
+                                filters: vec![],
+                            },
                             numerator: 100,
                             denominator: 100,
                         },
                         HTTPFilterState::RequestMirror {
-                            backend_namespace: "default".to_string(),
-                            backend_name: "mirror-svc-v3".to_string(),
-                            backend_port: 8080,
+                            backend: BackendRefState {
+                                namespace: "default".to_string(),
+                                name: "mirror-svc-v3".to_string(),
+                                port: 8080,
+                                weight: 1,
+                                filters: vec![],
+                            },
                             numerator: 0,
                             denominator: 100,
                         },
@@ -2362,16 +2368,24 @@ mod tests {
                     }],
                     filters: vec![
                         HTTPFilterState::RequestMirror {
-                            backend_namespace: "default".to_string(),
-                            backend_name: "mirror-svc".to_string(),
-                            backend_port: 8080,
+                            backend: BackendRefState {
+                                namespace: "default".to_string(),
+                                name: "mirror-svc".to_string(),
+                                port: 8080,
+                                weight: 1,
+                                filters: vec![],
+                            },
                             numerator: 20,
                             denominator: 100,
                         },
                         HTTPFilterState::RequestMirror {
-                            backend_namespace: "default".to_string(),
-                            backend_name: "mirror-subpct".to_string(),
-                            backend_port: 8080,
+                            backend: BackendRefState {
+                                namespace: "default".to_string(),
+                                name: "mirror-subpct".to_string(),
+                                port: 8080,
+                                weight: 1,
+                                filters: vec![],
+                            },
                             numerator: 1,
                             denominator: 1000,
                         },
@@ -7256,9 +7270,13 @@ mod tests {
                 rules: vec![HTTPRouteRuleState {
                     matches: vec![],
                     filters: vec![HTTPFilterState::RequestMirror {
-                        backend_namespace: "ns-mirror".into(),
-                        backend_name: "shadow".into(),
-                        backend_port: 8443,
+                        backend: BackendRefState {
+                            namespace: "ns-mirror".into(),
+                            name: "shadow".into(),
+                            port: 8443,
+                            weight: 1,
+                            filters: vec![],
+                        },
                         numerator: 100,
                         denominator: 100,
                     }],
