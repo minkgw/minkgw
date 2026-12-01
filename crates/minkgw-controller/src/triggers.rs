@@ -345,6 +345,7 @@ pub fn backend_tls_policies_for(event: &Event, policies: &[Arc<BackendTLSPolicy>
                     && targets(p).iter().any(|t| t.namespace == target.namespace && t.name == target.name)
             }
             Event::Route { backends, .. } => targets(p).iter().any(|t| backends.contains(t)),
+            Event::Service(svc) => targets(p).iter().any(|t| t == svc),
             _ => false,
         }
     };

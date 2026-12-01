@@ -773,10 +773,11 @@ mod tests {
         use rama::http::server::HttpServer;
         use rama::net::address::Host;
         use rama::service::service_fn;
-        use rama::tls::client::TlsServerName;
+        use rama::tls::client::{NegotiatedTlsParameters, TlsServerName};
         use rama::tls::rustls::client::RustlsServerCertVerifier;
         use rama::tls::rustls::server::{DynamicConfigProvider, RustlsServerConfigExt, TlsAcceptorService};
         use rama::tls::server::TlsServerConfig;
+        use rama::tls::ApplicationProtocol;
         use rama::Service;
 
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -802,16 +803,28 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let grpc_backend = HttpServer::auto(Executor::default()).service(service_fn(|req: Request| async move {
-            assert_eq!(req.version(), Version::HTTP_2, "gRPC backend must receive HTTP/2");
-            Ok::<_, std::convert::Infallible>(
-                Response::builder()
-                    .status(200)
-                    .header("content-type", "application/grpc")
-                    .header("grpc-status", "0")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+        let negotiated_alpns: Arc<std::sync::Mutex<Vec<Option<ApplicationProtocol>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let negotiated_alpns_srv = Arc::clone(&negotiated_alpns);
+
+        let grpc_backend = HttpServer::auto(Executor::default()).service(service_fn(move |req: Request| {
+            let negotiated_alpns_srv = Arc::clone(&negotiated_alpns_srv);
+            async move {
+                assert_eq!(req.version(), Version::HTTP_2, "gRPC backend must receive HTTP/2");
+                let alpn = req
+                    .extensions()
+                    .get_ref::<NegotiatedTlsParameters>()
+                    .and_then(|p| p.application_layer_protocol.clone());
+                negotiated_alpns_srv.lock().unwrap().push(alpn);
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header("grpc-status", "0")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+            }
         }));
         let tls_service = TlsAcceptorService::new(
             TlsServerConfig::new().with_dynamic_config(Arc::new(FixedServerConfig(server_tls))),
@@ -865,12 +878,20 @@ mod tests {
             }
         };
 
-        // 1. Valid CA + matching hostname succeeds over HTTP/2 + TLS.
+        // 1. Valid CA + matching hostname succeeds over HTTP/2 + TLS with ALPN h2.
         let resp = send_grpc(trusted_ca_der.clone(), "grpc.example.com", vec![])
             .await
             .expect("valid CA and matching hostname must succeed over H2+TLS");
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.version(), Version::HTTP_2);
+        {
+            let seen = negotiated_alpns.lock().unwrap();
+            assert_eq!(
+                seen.as_slice(),
+                &[Some(ApplicationProtocol::HTTP_2)],
+                "TLS handshake must negotiate ALPN h2 on the server"
+            );
+        }
 
         // 2. Mismatched hostname fails TLS verification.
         assert!(
@@ -884,7 +905,7 @@ mod tests {
             "untrusted CA must fail TLS handshake"
         );
 
-        // 4. Matching SAN succeeds; non-matching required SAN fails verification.
+        // 4. Matching SAN succeeds (also negotiating ALPN h2); non-matching required SAN fails verification.
         let resp = send_grpc(
             trusted_ca_der.clone(),
             "grpc.example.com",
@@ -893,6 +914,14 @@ mod tests {
         .await
         .expect("matching SAN must succeed");
         assert_eq!(resp.status(), 200);
+        {
+            let seen = negotiated_alpns.lock().unwrap();
+            assert_eq!(
+                seen.as_slice(),
+                &[Some(ApplicationProtocol::HTTP_2), Some(ApplicationProtocol::HTTP_2)],
+                "both successful handshakes must negotiate ALPN h2 on the server"
+            );
+        }
 
         assert!(
             send_grpc(

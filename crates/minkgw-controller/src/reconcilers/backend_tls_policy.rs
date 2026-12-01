@@ -251,18 +251,35 @@ pub fn reconcile_inner(
 }
 
 /// Collect accepted ancestor Gateways for a single route referencing any of
-/// `target_services`. Resolves `ListenerSet` parents through `store.listener_sets`
-/// to their owning `Gateway`.
+/// `target_services` (matching `sectionName` against `store.service_port_names`
+/// when specified on the policy targetRef). Resolves `ListenerSet` parents
+/// through `store.listener_sets` to their owning `Gateway`.
 fn collect_route_ancestors<R: crate::store::RouteState>(
     route: &R,
-    target_services: &[(String, String)],
+    target_services: &[(String, String, Option<String>)],
     store: &ConfigStore,
     ancestors: &mut Vec<(String, String)>,
 ) {
     let references_target = route.backend_refs().into_iter().any(|br| {
-        target_services
-            .iter()
-            .any(|(ns, name)| br.namespace == *ns && br.name == *name)
+        target_services.iter().any(|(ns, name, section_name)| {
+            if br.namespace != *ns || br.name != *name {
+                return false;
+            }
+            match section_name {
+                None => true,
+                Some(sec) => {
+                    let key = crate::store::ServiceKey {
+                        namespace: br.namespace.clone(),
+                        name: br.name.clone(),
+                        port: br.port,
+                    };
+                    store
+                        .service_port_names
+                        .get(&key)
+                        .is_some_and(|p| p.value() == sec)
+                }
+            }
+        })
     });
     if !references_target {
         return;
@@ -303,11 +320,11 @@ fn collect_ancestor_gateways(
     store: &ConfigStore,
 ) -> Vec<(String, String)> {
     let namespace = policy.metadata.namespace.as_deref().unwrap_or_default();
-    let target_services: Vec<(String, String)> = policy
+    let target_services: Vec<(String, String, Option<String>)> = policy
         .spec
         .target_refs
         .iter()
-        .map(|t| (namespace.to_string(), t.name.clone()))
+        .map(|t| (namespace.to_string(), t.name.clone(), t.section_name.clone()))
         .collect();
 
     let mut ancestors: Vec<(String, String)> = Vec::new();
@@ -1678,5 +1695,130 @@ mod tests {
         let triggered = crate::triggers::backend_tls_policies_for(&ev, &policies);
         assert_eq!(triggered.len(), 1);
         assert_eq!(triggered[0].name, "tls-pol");
+
+        // Service port-name changes must also wake BackendTLSPolicy so sectionName
+        // ancestor filtering stays current when Service reconciles after policy/route.
+        let svc_ev = Event::Service(NamespacedName {
+            namespace: "ns".to_string(),
+            name: "grpc-backend".to_string(),
+        });
+        let triggered = crate::triggers::backend_tls_policies_for(&svc_ev, &policies);
+        assert_eq!(triggered.len(), 1);
+        assert_eq!(triggered[0].name, "grpc-pol");
+    }
+
+    #[test]
+    fn test_find_ancestor_gateway_respects_section_name_port_scope() {
+        use crate::store::*;
+
+        let store = ConfigStore::new();
+        // Multi-port Service: grpc on 8443, admin on 9443.
+        store.service_port_names.insert(
+            ServiceKey {
+                namespace: "backend-ns".to_string(),
+                name: "dual-svc".to_string(),
+                port: 8443,
+            },
+            "grpc".to_string(),
+        );
+        store.service_port_names.insert(
+            ServiceKey {
+                namespace: "backend-ns".to_string(),
+                name: "dual-svc".to_string(),
+                port: 9443,
+            },
+            "admin".to_string(),
+        );
+
+        // GRPCRoute on gw-grpc targets port 8443 ("grpc").
+        store.grpc_routes.insert(
+            NamespacedName {
+                namespace: "backend-ns".to_string(),
+                name: "grpc-rt".to_string(),
+            },
+            GRPCRouteState {
+                namespace: "backend-ns".to_string(),
+                hostnames: vec!["grpc.example.com".to_string()],
+                parent_refs: vec![ParentRefState {
+                    parent_kind: ParentKind::Gateway,
+                    gateway_namespace: "gw-ns".to_string(),
+                    gateway_name: "gw-grpc".to_string(),
+                    section_name: None,
+                    port: None,
+                    accepted: true,
+                    resolved_refs: true,
+                    reject_reason: None,
+                }],
+                rules: vec![GRPCRouteRuleState {
+                    matches: vec![],
+                    backend_refs: vec![BackendRefState {
+                        namespace: "backend-ns".to_string(),
+                        name: "dual-svc".to_string(),
+                        port: 8443,
+                        weight: 1,
+                        filters: vec![],
+                    }],
+                }],
+                generation: 1,
+            },
+        );
+
+        // HTTPRoute on gw-http targets port 9443 ("admin").
+        store.http_routes.insert(
+            NamespacedName {
+                namespace: "backend-ns".to_string(),
+                name: "http-rt".to_string(),
+            },
+            HTTPRouteState {
+                namespace: "backend-ns".to_string(),
+                hostnames: vec![],
+                parent_refs: vec![ParentRefState {
+                    parent_kind: ParentKind::Gateway,
+                    gateway_namespace: "gw-ns".to_string(),
+                    gateway_name: "gw-http".to_string(),
+                    section_name: None,
+                    port: None,
+                    accepted: true,
+                    resolved_refs: true,
+                    reject_reason: None,
+                }],
+                rules: vec![HTTPRouteRuleState {
+                    matches: vec![],
+                    filters: vec![],
+                    backend_refs: vec![BackendRefState {
+                        namespace: "backend-ns".to_string(),
+                        name: "dual-svc".to_string(),
+                        port: 9443,
+                        weight: 1,
+                        filters: vec![],
+                    }],
+                    request_timeout_ms: None,
+                    backend_request_timeout_ms: None,
+                    retry: None,
+                }],
+                generation: 1,
+            },
+        );
+
+        // Policy scoped to sectionName: "grpc" must report ONLY gw-grpc.
+        let scoped_policy =
+            make_policy("grpc-only-btls", "backend-ns", "dual-svc", Some("grpc"), "ca", "grpc.example.com");
+        assert_eq!(
+            find_ancestor_gateways(&scoped_policy, &store),
+            vec![("gw-ns".to_string(), "gw-grpc".to_string())],
+            "sectionName-scoped policy must not include Gateways targeting a different Service port"
+        );
+
+        // Service-wide policy (no sectionName) must still report BOTH Gateways.
+        let service_wide_policy =
+            make_policy("svc-wide-btls", "backend-ns", "dual-svc", None, "ca", "grpc.example.com");
+        assert_eq!(
+            find_ancestor_gateways(&service_wide_policy, &store),
+            vec![
+                ("gw-ns".to_string(), "gw-grpc".to_string()),
+                ("gw-ns".to_string(), "gw-http".to_string()),
+            ],
+            "service-wide policy must match routes targeting any port on the Service"
+        );
     }
 }
