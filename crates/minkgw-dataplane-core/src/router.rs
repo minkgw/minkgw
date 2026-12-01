@@ -538,6 +538,22 @@ pub fn spawn_mirror_request(
     extra_headers: &[(String, String)],
     snap: &ProxySnapshot,
 ) {
+    let mirror_tls = match if !mirror_namespace.is_empty() {
+        snap.lookup_backend_tls(mirror_namespace, mirror_service, mirror_port)
+    } else {
+        snap.lookup_backend_tls_by_name(mirror_service, mirror_port)
+    } {
+        Some(BackendTlsEntry::Valid(info)) => Some(Arc::clone(info)),
+        Some(BackendTlsEntry::Invalid(reason)) => {
+            warn!(
+                "BackendTLSPolicy for mirror {}/{}:{} is invalid ({}); suppressing mirror request",
+                mirror_namespace, mirror_service, mirror_port, reason
+            );
+            return;
+        }
+        None => None,
+    };
+
     let sem = Arc::clone(&MIRROR_SEMAPHORE);
     let permit = match sem.try_acquire_owned() {
         Ok(p) => p,
@@ -560,6 +576,40 @@ pub fn spawn_mirror_request(
         return;
     };
 
+    let client_identity = snap.backend_client_cert.clone();
+    let mirror_tls_connector = match mirror_tls {
+        Some(tls_info) => {
+            let mut client_cfg = match crate::tls::build_backend_tls_client_config(
+                &tls_info,
+                client_identity.as_deref(),
+            ) {
+                Ok(cfg) => Arc::unwrap_or_clone(cfg),
+                Err(e) => {
+                    warn!(
+                        "failed to build TLS config for mirror {}/{}:{}: {}; suppressing mirror",
+                        mirror_namespace, mirror_service, mirror_port, e
+                    );
+                    return;
+                }
+            };
+            client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            let server_name = match rustls::pki_types::ServerName::try_from(
+                tls_info.hostname.as_ref().to_string(),
+            ) {
+                Ok(sn) => sn,
+                Err(e) => {
+                    warn!(
+                        "invalid BackendTLSPolicy hostname '{}' for mirror {}/{}:{}: {}; suppressing mirror",
+                        tls_info.hostname, mirror_namespace, mirror_service, mirror_port, e
+                    );
+                    return;
+                }
+            };
+            Some((server_name, tokio_rustls::TlsConnector::from(Arc::new(client_cfg))))
+        }
+        None => None,
+    };
+
     let addr_str = backend.to_string();
     let method = method.to_string();
     // SEC-8: Strip CRLF from host/path/headers to prevent header injection in raw HTTP/1.1 request.
@@ -572,18 +622,33 @@ pub fn spawn_mirror_request(
 
     tokio::spawn(async move {
         let _permit = permit; // held until task completes
+        let mut request = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\n",
+            method, safe_path, safe_host
+        );
+        for (k, v) in &safe_headers {
+            request.push_str(&format!("{}: {}\r\n", k, v));
+        }
+        request.push_str("Connection: close\r\n\r\n");
+
         match tokio::net::TcpStream::connect(&addr_str).await {
             Ok(mut stream) => {
                 use tokio::io::AsyncWriteExt;
-                let mut request = format!(
-                    "{} {} HTTP/1.1\r\nHost: {}\r\n",
-                    method, safe_path, safe_host
-                );
-                for (k, v) in &safe_headers {
-                    request.push_str(&format!("{}: {}\r\n", k, v));
+                if let Some((server_name, connector)) = mirror_tls_connector {
+                    match connector.connect(server_name, stream).await {
+                        Ok(mut tls_stream) => {
+                            let _ = tls_stream.write_all(request.as_bytes()).await;
+                            let _ = tls_stream.flush().await;
+                            let _ = tls_stream.shutdown().await;
+                        }
+                        Err(e) => {
+                            warn!("mirror TLS handshake to {} failed: {}", addr_str, e);
+                        }
+                    }
+                } else {
+                    let _ = stream.write_all(request.as_bytes()).await;
+                    let _ = stream.flush().await;
                 }
-                request.push_str("Connection: close\r\n\r\n");
-                let _ = stream.write_all(request.as_bytes()).await;
                 // Ignore response (fire-and-forget)
             }
             Err(e) => {

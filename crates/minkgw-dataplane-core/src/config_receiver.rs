@@ -886,6 +886,16 @@ pub fn parse_client_cert_key(
 /// find the most specific matching listener and route within it.
 /// Supports both Passthrough and Terminate TLS modes.
 pub fn build_l4_config_from_proto(config: &minkgw_types::CompiledConfig) -> L4Config {
+    let namespaced_lbs = build_namespaced_lb_map_from_proto(&config.backends);
+    build_l4_config_from_proto_with_lbs(config, namespaced_lbs)
+}
+
+/// Like [`build_l4_config_from_proto`], reusing a pre-built namespaced pool map
+/// (e.g. from [`apply_config`]) instead of rebuilding pools from scratch.
+pub fn build_l4_config_from_proto_with_lbs(
+    config: &minkgw_types::CompiledConfig,
+    namespaced_lbs: HashMap<crate::router::NamespacedBackendKey, Arc<Pool>>,
+) -> L4Config {
     use crate::l4_proxy::{TlsBackendTarget, TlsMode, TlsPassthroughListener};
     use crate::tls::load_certified_key_from_pem;
 
@@ -972,7 +982,7 @@ pub fn build_l4_config_from_proto(config: &minkgw_types::CompiledConfig) -> L4Co
     l4.tcp_proxy = l4_targets(&config.tcp_proxy_routes);
     l4.udp_proxy = l4_targets(&config.udp_proxy_routes);
     l4.backend_tls = build_backend_tls_map_from_proto(&config.backends);
-    l4.namespaced_lbs = build_namespaced_lb_map_from_proto(&config.backends);
+    l4.namespaced_lbs = namespaced_lbs;
 
     // Every HTTP/HTTPS Gateway listener port is bound by the listener manager
     // and handed to the matching stack service.
@@ -1197,8 +1207,7 @@ pub fn apply_config(mut config: minkgw_types::CompiledConfig, state: &ProxyState
             &current_snap.namespaced_lbs,
             &current_snap.namespaced_lb_signatures,
         );
-    let mut new_l4 = build_l4_config_from_proto(&config);
-    new_l4.namespaced_lbs = new_namespaced_lbs.clone();
+    let mut new_l4 = build_l4_config_from_proto_with_lbs(&config, new_namespaced_lbs.clone());
 
     // Extract TLS certificates from all HTTPS listeners for SNI-based selection.
     // Each listener may have a different hostname and cert (e.g., *.example.com vs *.q.qumu.lol).

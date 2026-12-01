@@ -1094,4 +1094,194 @@ mod tests {
         }
         assert!(saw_a && saw_c, "weighted route must select both ns-a and ns-c with matching pool and TLS");
     }
+
+    #[tokio::test]
+    async fn mirror_request_enforces_backend_tls_policy_and_suppresses_invalid_without_blocking_primary() {
+        use crate::router::{BackendTlsEntry, BackendTlsInfo};
+        use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        // Build CA + leaf certificate for `mirror.internal`.
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = Issuer::new(ca_params, ca_key);
+
+        let mut leaf_params = CertificateParams::new(vec!["mirror.internal".to_string()]).unwrap();
+        leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_issuer).unwrap();
+
+        let server_tls_cfg = rustls::ServerConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf_cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_tls_cfg));
+
+        // Listener 1: TLS mirror backend with valid BackendTLSPolicy (`mirror.internal`).
+        let valid_tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let valid_tls_addr = valid_tls_listener.local_addr().unwrap();
+
+        // Listener 2: Mirror backend with INVALID BackendTLSPolicy (must never be dialed).
+        let invalid_tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let invalid_tls_addr = invalid_tls_listener.local_addr().unwrap();
+
+        // Listener 3: TLS mirror backend whose BackendTLSPolicy expects `wrong.internal` (handshake must fail; no plaintext).
+        let mismatch_tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mismatch_tls_addr = mismatch_tls_listener.local_addr().unwrap();
+
+        let mut route = crate::router::test_support::path_route("/", PathMatchType::Prefix);
+        route.service_namespace = Arc::from("ns-app");
+        route.service_name = Arc::from("primary");
+        route.port = 8080;
+        route.mirror_backends = vec![
+            crate::router::MirrorTarget {
+                service_namespace: Arc::from("ns-tls-ok"),
+                service_name: Arc::from("mirror-svc"),
+                port: valid_tls_addr.port(),
+                numerator: 100,
+                denominator: 100,
+            },
+            crate::router::MirrorTarget {
+                service_namespace: Arc::from("ns-tls-invalid"),
+                service_name: Arc::from("mirror-svc"),
+                port: invalid_tls_addr.port(),
+                numerator: 100,
+                denominator: 100,
+            },
+            crate::router::MirrorTarget {
+                service_namespace: Arc::from("ns-tls-mismatch"),
+                service_name: Arc::from("mirror-svc"),
+                port: mismatch_tls_addr.port(),
+                numerator: 100,
+                denominator: 100,
+            },
+        ];
+
+        let host_routes = HostRoutes {
+            exact_map: HashMap::new(),
+            rules: vec![route],
+            catch_all: None,
+        };
+        let bucket = ListenerBucket {
+            listener_hostname: Arc::from(""),
+            exact: HashMap::from([("app.example.com".to_string(), host_routes)]),
+            domain_wildcards: HashMap::new(),
+            catch_all: None,
+        };
+
+        let mut snap = ProxySnapshot::default();
+        snap.listeners_by_port.insert(80, vec![bucket]);
+        snap.namespaced_lbs.insert(
+            (Arc::from("ns-app"), Arc::from("primary"), 8080),
+            Arc::new(Pool::new(["10.0.0.1:8080".parse().unwrap()])),
+        );
+        snap.namespaced_lbs.insert(
+            (Arc::from("ns-tls-ok"), Arc::from("mirror-svc"), valid_tls_addr.port()),
+            Arc::new(Pool::new([valid_tls_addr])),
+        );
+        snap.namespaced_lbs.insert(
+            (Arc::from("ns-tls-invalid"), Arc::from("mirror-svc"), invalid_tls_addr.port()),
+            Arc::new(Pool::new([invalid_tls_addr])),
+        );
+        snap.namespaced_lbs.insert(
+            (Arc::from("ns-tls-mismatch"), Arc::from("mirror-svc"), mismatch_tls_addr.port()),
+            Arc::new(Pool::new([mismatch_tls_addr])),
+        );
+
+        let ca_der = ca_cert.der().to_vec();
+        snap.backend_tls.insert(
+            (Arc::from("ns-tls-ok"), Arc::from("mirror-svc"), valid_tls_addr.port()),
+            BackendTlsEntry::Valid(Arc::new(BackendTlsInfo {
+                ca_certs_der: Arc::new(vec![ca_der.clone()]),
+                hostname: Arc::from("mirror.internal"),
+                subject_alt_names: Arc::new(vec![]),
+                stack: Default::default(),
+            })),
+        );
+        snap.backend_tls.insert(
+            (Arc::from("ns-tls-invalid"), Arc::from("mirror-svc"), invalid_tls_addr.port()),
+            BackendTlsEntry::Invalid(Arc::from("missing ca.crt")),
+        );
+        snap.backend_tls.insert(
+            (Arc::from("ns-tls-mismatch"), Arc::from("mirror-svc"), mismatch_tls_addr.port()),
+            BackendTlsEntry::Valid(Arc::new(BackendTlsInfo {
+                ca_certs_der: Arc::new(vec![ca_der]),
+                hostname: Arc::from("wrong.internal"),
+                subject_alt_names: Arc::new(vec![]),
+                stack: Default::default(),
+            })),
+        );
+
+        // Primary request must still plan cleanly to Forward even though one mirror is invalid.
+        let headers = HeaderMap::new();
+        let Plan::Forward(fwd) =
+            plan_request(&snap, request_facts(&headers, "/tls-mirror", false), metrics()).await
+        else {
+            panic!("primary request must proceed even when a mirror has invalid TLS policy");
+        };
+        assert_eq!(fwd.service_name.as_ref(), "primary");
+
+        // 1. Valid TLS mirror completes verified TLS handshake and delivers the HTTP/1.1 request over TLS.
+        let (tcp, _) = tokio::time::timeout(Duration::from_secs(2), valid_tls_listener.accept())
+            .await
+            .expect("valid TLS mirror should connect")
+            .unwrap();
+        let mut tls_stream = tokio::time::timeout(Duration::from_secs(2), acceptor.accept(tcp))
+            .await
+            .expect("TLS accept should complete")
+            .expect("mirror client must speak verified TLS, not plaintext");
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), tls_stream.read_to_end(&mut buf)).await;
+        let req_text = String::from_utf8_lossy(&buf);
+        assert!(
+            req_text.starts_with("GET /tls-mirror HTTP/1.1\r\n"),
+            "expected HTTP/1.1 request over TLS, got {req_text:?}"
+        );
+
+        // 2. Invalid BackendTLSPolicy mirror is suppressed before connecting.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), invalid_tls_listener.accept())
+                .await
+                .is_err(),
+            "mirror with invalid BackendTLSPolicy must be suppressed without connecting"
+        );
+
+        // 3. Hostname-mismatched TLS mirror fails handshake and never sends plaintext.
+        let (mismatch_tcp, _) =
+            tokio::time::timeout(Duration::from_secs(2), mismatch_tls_listener.accept())
+                .await
+                .expect("mismatch TLS mirror connects before handshake")
+                .unwrap();
+        let handshake = tokio::time::timeout(Duration::from_secs(2), acceptor.accept(mismatch_tcp))
+            .await
+            .expect("handshake should finish");
+        match handshake {
+            Err(_) => {} // Client rejected server certificate during handshake.
+            Ok(mut s) => {
+                // Server may finish its side before client alert arrives; no HTTP request bytes may be sent.
+                let mut mismatch_buf = Vec::new();
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    s.read_to_end(&mut mismatch_buf),
+                )
+                .await;
+                assert!(
+                    mismatch_buf.is_empty(),
+                    "hostname-mismatched mirror must never transmit request bytes, got {:?}",
+                    String::from_utf8_lossy(&mismatch_buf)
+                );
+            }
+        }
+    }
 }

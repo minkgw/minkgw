@@ -477,9 +477,26 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     }
 
                     // Mirror backends may not have been declared as top-level
-                    // backendRefs; track them too so their endpoints are
-                    // resolved.
-                    for rc in &base_configs {
+                    // backendRefs; enforce ReferenceGrant (including grant
+                    // revocation) before emitting the mirror or resolving its
+                    // endpoints.
+                    for rc in base_configs.iter_mut() {
+                        rc.mirror_backends.retain(|mb| {
+                            let mb_ns = if !mb.service_namespace.is_empty() {
+                                mb.service_namespace.as_str()
+                            } else {
+                                hr.namespace.as_str()
+                            };
+                            mb_ns == hr.namespace
+                                || crate::reconcilers::is_reference_allowed(
+                                    &store.reference_grants,
+                                    &hr.namespace,
+                                    "HTTPRoute",
+                                    mb_ns,
+                                    "Service",
+                                    Some(&mb.service_name),
+                                )
+                        });
                         for mb in &rc.mirror_backends {
                             let mb_ns = if !mb.service_namespace.is_empty() {
                                 mb.service_namespace.clone()
@@ -7181,5 +7198,134 @@ mod tests {
         assert_eq!(only_c.backends[0].service_namespace, "ns-c");
         assert_eq!(only_c.backends[0].endpoints[0].address, "10.3.0.1");
         assert!(only_c.backends[0].backend_tls.is_none());
+    }
+
+    #[test]
+    fn test_compile_mirror_enforces_reference_grant_and_revocation() {
+        let store = empty_store();
+
+        store.gateways.insert(
+            NamespacedName { namespace: "ns-app".into(), name: "gw".into() },
+            GatewayState {
+                name: "gw".into(),
+                namespace: "ns-app".into(),
+                listeners: vec![ListenerState {
+                    name: "http".into(),
+                    port: 80,
+                    protocol: "HTTP".into(),
+                    hostname: None,
+                    tls_cert_refs: vec![],
+                    tls_mode: None,
+                    allowed_routes: AllowedRoutesState {
+                        namespaces_from: "Same".into(),
+                        namespace_selector: None,
+                    },
+                    accepted: true,
+                    resolved_refs: true,
+                    conflicted: false,
+                }],
+                generation: 1,
+                allowed_listener_namespaces_from: None,
+                allowed_listener_match_labels: Vec::new(),
+            },
+        );
+        store.endpoints.insert(
+            ServiceKey { namespace: "ns-app".into(), name: "primary".into(), port: 8080 },
+            vec![BackendEndpoint { address: "10.0.0.1".into(), port: 8080 }],
+        );
+        store.endpoints.insert(
+            ServiceKey { namespace: "ns-mirror".into(), name: "shadow".into(), port: 8443 },
+            vec![BackendEndpoint { address: "10.0.9.1".into(), port: 8443 }],
+        );
+
+        store.http_routes.insert(
+            NamespacedName { namespace: "ns-app".into(), name: "rt".into() },
+            HTTPRouteState {
+                namespace: "ns-app".into(),
+                hostnames: vec!["app.example.com".into()],
+                parent_refs: vec![ParentRefState {
+                    parent_kind: ParentKind::Gateway,
+                    gateway_namespace: "ns-app".into(),
+                    gateway_name: "gw".into(),
+                    section_name: Some("http".into()),
+                    port: None,
+                    accepted: true,
+                    resolved_refs: true,
+                    reject_reason: None,
+                }],
+                rules: vec![HTTPRouteRuleState {
+                    matches: vec![],
+                    filters: vec![HTTPFilterState::RequestMirror {
+                        backend_namespace: "ns-mirror".into(),
+                        backend_name: "shadow".into(),
+                        backend_port: 8443,
+                        numerator: 100,
+                        denominator: 100,
+                    }],
+                    backend_refs: vec![BackendRefState {
+                        namespace: "ns-app".into(),
+                        name: "primary".into(),
+                        port: 8080,
+                        weight: 1,
+                        filters: vec![],
+                    }],
+                    request_timeout_ms: None,
+                    backend_request_timeout_ms: None,
+                    retry: None,
+                }],
+                generation: 1,
+            },
+        );
+
+        // Absent ReferenceGrant: mirror is omitted from route and backends.
+        let ungranted = compile_config(&store);
+        assert_eq!(ungranted.routes.len(), 1);
+        assert!(
+            ungranted.routes[0].mirror_backends.is_empty(),
+            "ungranted cross-ns mirror must be omitted from compiled route"
+        );
+        assert!(
+            !ungranted.backends.iter().any(|b| b.service_namespace == "ns-mirror"),
+            "ungranted cross-ns mirror must not be added to compiled backends"
+        );
+
+        // With ReferenceGrant: mirror is included with exact service_namespace and backend endpoints.
+        let grant_key = NamespacedName {
+            namespace: "ns-mirror".into(),
+            name: "allow-mirror".into(),
+        };
+        store.reference_grants.insert(
+            grant_key.clone(),
+            crate::store::ReferenceGrantState {
+                namespace: "ns-mirror".into(),
+                from: vec![crate::store::ReferenceGrantFrom {
+                    group: "gateway.networking.k8s.io".into(),
+                    kind: "HTTPRoute".into(),
+                    namespace: "ns-app".into(),
+                }],
+                to: vec![crate::store::ReferenceGrantTo {
+                    group: String::new(),
+                    kind: "Service".into(),
+                    name: Some("shadow".into()),
+                }],
+            },
+        );
+        let granted = compile_config(&store);
+        assert_eq!(granted.routes[0].mirror_backends.len(), 1);
+        assert_eq!(granted.routes[0].mirror_backends[0].service_namespace, "ns-mirror");
+        assert_eq!(granted.routes[0].mirror_backends[0].service_name, "shadow");
+        assert!(
+            granted
+                .backends
+                .iter()
+                .any(|b| b.service_namespace == "ns-mirror" && b.service_name == "shadow"),
+            "granted mirror backend must be compiled into backends"
+        );
+
+        // Revoking the ReferenceGrant immediately drops the mirror even before route re-reconciles.
+        store.reference_grants.remove(&grant_key);
+        let revoked = compile_config(&store);
+        assert!(revoked.routes[0].mirror_backends.is_empty());
+        assert!(!revoked.backends.iter().any(|b| b.service_namespace == "ns-mirror"));
     }
 }
