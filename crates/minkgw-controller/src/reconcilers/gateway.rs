@@ -1237,34 +1237,23 @@ pub async fn reconcile_gateway(
         }
     });
 
-    // Build a combined list of all conditions (gateway + listener) for diff check.
-    // This ensures we detect changes in listener conditions (e.g., ResolvedRefs
-    // transitioning from False to True) without causing a write storm.
-    let all_desired_conditions: Vec<Condition> = gateway_conditions
-        .iter()
-        .cloned()
-        .chain(per_listener_conditions.iter().flat_map(|(_, conds, _)| conds.iter().cloned()))
-        .collect();
+    // Compare Gateway-level owned conditions and per-listener status (matching
+    // listeners by name and ignoring foreign-only obsolete listener remnants so
+    // SSA foreign conditions never trigger status patch loops).
+    let (all_current_conditions, all_desired_conditions) = owned_gateway_condition_diff_lists(
+        gw.status.as_ref(),
+        &gateway_conditions,
+        &per_listener_conditions,
+    );
 
-    // Collect all current conditions (gateway-level + listener-level)
-    let mut all_current_conditions: Vec<Condition> = gw
-        .status
-        .as_ref()
-        .map(|s| s.conditions.clone())
-        .unwrap_or_default();
-    if let Some(ref status) = gw.status {
-        for ls in &status.listeners {
-            all_current_conditions.extend(ls.conditions.clone());
-        }
-    }
-
-    // Also check if attachedRoutes changed (not captured by conditions diff)
     let attached_routes_changed = gw.status.as_ref().is_none_or(|s| {
-        s.listeners.iter().zip(listener_statuses.iter()).any(|(current, desired)| {
-            let desired_count = desired.get("attachedRoutes").and_then(|v| v.as_i64()).unwrap_or(0);
-            current.attached_routes != desired_count as i32
-        }) || s.listeners.len() != listener_statuses.len()
-            || s.attached_listener_sets.unwrap_or(0) != attached_listener_sets
+        s.attached_listener_sets.unwrap_or(0) != attached_listener_sets
+            || status::listeners_need_patch(
+                &s.listeners,
+                &per_listener_conditions,
+                &listener_statuses,
+                OWNED_LISTENER_CONDITIONS,
+            )
     });
 
     let conditions_changed = !status::conditions_equal(&all_current_conditions, &all_desired_conditions);
@@ -1335,6 +1324,56 @@ pub async fn reconcile_gateway(
     } else {
         Ok(Action::await_change())
     }
+}
+
+/// Condition types owned by minkgw on `Gateway.status.conditions`.
+pub const OWNED_GATEWAY_CONDITIONS: &[&str] = &[
+    "Accepted",
+    "Programmed",
+    "ResolvedRefs",
+    "InsecureFrontendValidationMode",
+];
+
+/// Condition types owned by minkgw on `Gateway.status.listeners[].conditions`.
+pub const OWNED_LISTENER_CONDITIONS: &[&str] = &[
+    "Accepted",
+    "Programmed",
+    "Conflicted",
+    "ResolvedRefs",
+];
+
+/// Extract normalized `(current, desired)` condition slices for Gateway status
+/// diffing. Filters both Gateway-level and per-Listener conditions to types
+/// owned by minkgw, matches listeners by name, and sorts each condition list by
+/// `type` so foreign conditions or SSA list reordering never cause spurious
+/// status patches.
+fn owned_gateway_condition_diff_lists(
+    current_status: Option<&crate::gateway_types::GatewayStatus>,
+    desired_gateway_conditions: &[Condition],
+    desired_listeners: &[(String, Vec<Condition>, Vec<(String, String)>)],
+) -> (Vec<Condition>, Vec<Condition>) {
+    let mut desired =
+        status::filter_and_sort_conditions(desired_gateway_conditions, OWNED_GATEWAY_CONDITIONS);
+    let mut current = current_status
+        .map(|s| status::filter_and_sort_conditions(&s.conditions, OWNED_GATEWAY_CONDITIONS))
+        .unwrap_or_default();
+
+    for (listener_name, desired_conds, _) in desired_listeners {
+        desired.extend(status::filter_and_sort_conditions(
+            desired_conds,
+            OWNED_LISTENER_CONDITIONS,
+        ));
+        if let Some(cur_listener) = current_status
+            .and_then(|s| s.listeners.iter().find(|l| l.name == *listener_name))
+        {
+            current.extend(status::filter_and_sort_conditions(
+                &cur_listener.conditions,
+                OWNED_LISTENER_CONDITIONS,
+            ));
+        }
+    }
+
+    (current, desired)
 }
 
 #[cfg(test)]
@@ -2656,5 +2695,157 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         );
         assert!(store.is_secret_referenced("default", "client"));
         assert!(!store.is_secret_referenced("default", "other"));
+    }
+
+    #[test]
+    fn foreign_conditions_and_ssa_reordering_do_not_trigger_gateway_status_diff() {
+        use crate::gateway_types::{GatewayStatus, ListenerStatus};
+
+        let gw_acc = status::build_condition("Accepted", true, "Accepted", "Gateway accepted", 2);
+        let gw_prog = status::build_condition("Programmed", true, "Programmed", "Programmed", 2);
+        let foreign_gw = status::build_condition(
+            "conformance.gateway.networking.k8s.io/StaleCondition",
+            true,
+            "ForeignReason",
+            "owned by another controller",
+            1,
+        );
+
+        let l_acc = status::build_condition("Accepted", true, "Accepted", "Listener accepted", 2);
+        let l_prog = status::build_condition("Programmed", true, "Programmed", "Listener programmed", 2);
+        let l_conf = status::build_condition("Conflicted", false, "NoConflicts", "No conflicts", 2);
+        let l_refs = status::build_condition("ResolvedRefs", true, "ResolvedRefs", "Resolved", 2);
+        let foreign_listener = status::build_condition(
+            "conformance.gateway.networking.k8s.io/ListenerForeignCondition",
+            false,
+            "Foreign",
+            "written by external tool",
+            1,
+        );
+
+        // Current status has foreign conditions on both Gateway and Listener,
+        // plus reversed listener and condition order.
+        let current_status = GatewayStatus {
+            addresses: vec![],
+            conditions: vec![gw_prog.clone(), foreign_gw, gw_acc.clone()],
+            listeners: vec![
+                ListenerStatus {
+                    name: "https".to_string(),
+                    attached_routes: 1,
+                    supported_kinds: vec![],
+                    conditions: vec![l_refs.clone(), l_conf.clone(), l_prog.clone(), l_acc.clone()],
+                },
+                ListenerStatus {
+                    name: "http".to_string(),
+                    attached_routes: 2,
+                    supported_kinds: vec![],
+                    conditions: vec![
+                        foreign_listener,
+                        l_prog.clone(),
+                        l_acc.clone(),
+                        l_refs.clone(),
+                        l_conf.clone(),
+                    ],
+                },
+            ],
+            attached_listener_sets: Some(0),
+        };
+
+        let desired_gw = vec![gw_acc.clone(), gw_prog.clone()];
+        let desired_listeners = vec![
+            (
+                "http".to_string(),
+                vec![l_acc.clone(), l_prog.clone(), l_conf.clone(), l_refs.clone()],
+                vec![],
+            ),
+            (
+                "https".to_string(),
+                vec![l_acc.clone(), l_prog.clone(), l_conf.clone(), l_refs.clone()],
+                vec![],
+            ),
+        ];
+
+        let (cur, des) = owned_gateway_condition_diff_lists(
+            Some(&current_status),
+            &desired_gw,
+            &desired_listeners,
+        );
+        assert!(
+            status::conditions_equal(&cur, &des),
+            "foreign conditions and SSA reordering must not trigger a Gateway status patch"
+        );
+
+        // Removing an owned condition (InsecureFrontendValidationMode) MUST still trigger a diff.
+        let mut with_insecure = current_status.clone();
+        with_insecure.conditions.push(status::build_condition(
+            "InsecureFrontendValidationMode",
+            true,
+            "ConfigurationChanged",
+            "fallback active",
+            2,
+        ));
+        let (cur, des) = owned_gateway_condition_diff_lists(
+            Some(&with_insecure),
+            &desired_gw,
+            &desired_listeners,
+        );
+        assert!(
+            !status::conditions_equal(&cur, &des),
+            "removal of an owned condition must trigger a Gateway status patch"
+        );
+
+        // Changing an owned listener condition MUST still trigger a diff.
+        let mut changed_listeners = desired_listeners.clone();
+        changed_listeners[0].1[3] =
+            status::build_condition("ResolvedRefs", false, "InvalidCertificateRef", "bad ref", 2);
+        let (cur, des) = owned_gateway_condition_diff_lists(
+            Some(&current_status),
+            &desired_gw,
+            &changed_listeners,
+        );
+        assert!(
+            !status::conditions_equal(&cur, &des),
+            "change in an owned listener condition must trigger a Gateway status patch"
+        );
+
+        // Removing a listener from spec while a foreign manager owns a condition
+        // on that listener: first reconcile must request cleanup while minkgw's
+        // owned condition is still present; second reconcile after our SSA apply
+        // drops our fields must leave the foreign-only listener entry alone.
+        let kept_desired = vec![desired_listeners[0].clone()];
+        let kept_json = vec![serde_json::json!({ "name": "http", "attachedRoutes": 2 })];
+        let mut with_removed_still_owned = current_status.clone();
+        with_removed_still_owned.listeners[0]
+            .conditions
+            .push(status::build_condition(
+                "conformance.gateway.networking.k8s.io/Foreign",
+                true,
+                "Seeded",
+                "foreign",
+                1,
+            ));
+        assert!(
+            status::listeners_need_patch(
+                &with_removed_still_owned.listeners,
+                &kept_desired,
+                &kept_json,
+                OWNED_LISTENER_CONDITIONS,
+            ),
+            "first reconcile after listener removal must prune minkgw-owned conditions"
+        );
+
+        let mut after_ssa_cleanup = with_removed_still_owned;
+        after_ssa_cleanup.listeners[0]
+            .conditions
+            .retain(|c| !OWNED_LISTENER_CONDITIONS.contains(&c.type_.as_str()));
+        assert!(
+            !status::listeners_need_patch(
+                &after_ssa_cleanup.listeners,
+                &kept_desired,
+                &kept_json,
+                OWNED_LISTENER_CONDITIONS,
+            ),
+            "second reconcile must ignore an obsolete listener retained solely by a foreign manager"
+        );
     }
 }

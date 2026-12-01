@@ -699,43 +699,22 @@ pub async fn reconcile_listener_set(
         }
     });
 
-    // Also detect listener-entry changes (attachedRoutes count, per-listener
-    // conditions) so status re-patches when routes attach/detach.
-    let attached_routes_changed = ls.status.as_ref().is_none_or(|s| {
-        if s.listeners.len() != listener_statuses.len() {
-            return true;
-        }
-        for (cur, desired) in s.listeners.iter().zip(listener_statuses.iter()) {
-            let desired_count = desired
-                .get("attachedRoutes")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            if cur.attached_routes as i64 != desired_count {
-                return true;
-            }
-            // Also compare per-listener condition statuses to catch
-            // conflict transitions.
-            let desired_conds = desired.get("conditions").and_then(|v| v.as_array());
-            if let Some(desired_conds) = desired_conds {
-                if cur.conditions.len() != desired_conds.len() {
-                    return true;
-                }
-                for (cc, dc) in cur.conditions.iter().zip(desired_conds.iter()) {
-                    let dt = dc.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    let ds = dc.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                    let dr = dc.get("reason").and_then(|v| v.as_str()).unwrap_or("");
-                    if cc.type_ != dt || cc.status != ds || cc.reason != dr {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    });
+    // Also detect listener-entry changes (attachedRoutes count, owned
+    // per-listener conditions) while ignoring foreign condition types and SSA
+    // list ordering.
+    let (owned_current_top, owned_desired_top) = (
+        status::filter_and_sort_conditions(current_conditions, OWNED_LISTENER_SET_CONDITIONS),
+        status::filter_and_sort_conditions(&top_conditions, OWNED_LISTENER_SET_CONDITIONS),
+    );
+    let listener_status_changed = listener_set_listeners_changed(
+        ls.status.as_ref(),
+        &per_listener,
+        &listener_statuses,
+    );
 
     let api: Api<ListenerSet> = Api::namespaced(ctx.client.clone(), &namespace);
-    if attached_routes_changed
-        || !status::conditions_equal(current_conditions, &top_conditions)
+    if listener_status_changed
+        || !status::conditions_equal(&owned_current_top, &owned_desired_top)
     {
         let pp = kube::api::PatchParams::apply("minkgw").force();
         status::with_write_timeout(
@@ -748,6 +727,32 @@ pub async fn reconcile_listener_set(
     // Parent Gateway, siblings, attached routes, Namespace labels and data
     // plane acks all re-run this ListenerSet through the store's events.
     Ok(Action::await_change())
+}
+
+/// Condition types owned by minkgw on `ListenerSet.status.conditions`.
+pub const OWNED_LISTENER_SET_CONDITIONS: &[&str] = &["Accepted", "Programmed"];
+
+/// Condition types owned by minkgw on `ListenerSet.status.listeners[].conditions`.
+pub const OWNED_LISTENER_CONDITIONS: &[&str] = &[
+    "Accepted",
+    "Programmed",
+    "Conflicted",
+    "ResolvedRefs",
+];
+
+fn listener_set_listeners_changed(
+    current_status: Option<&crate::gateway_types::ListenerSetStatus>,
+    desired_listeners: &[(String, Vec<Condition>, Vec<(String, String)>)],
+    listener_statuses: &[serde_json::Value],
+) -> bool {
+    current_status.is_none_or(|s| {
+        status::listeners_need_patch(
+            &s.listeners,
+            desired_listeners,
+            listener_statuses,
+            OWNED_LISTENER_CONDITIONS,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1033,5 +1038,77 @@ mod tests {
         };
         let labels = BTreeMap::new();
         assert!(!namespace_allowed(&allowed, "any-ns", "gw-ns", &labels));
+    }
+
+    #[test]
+    fn listener_set_status_diff_ignores_foreign_conditions() {
+        use crate::gateway_types::{ListenerSetStatus, ListenerStatus};
+
+        let acc = status::build_condition("Accepted", true, "Accepted", "Listener accepted", 1);
+        let prog = status::build_condition("Programmed", true, "Programmed", "Listener programmed", 1);
+        let refs = status::build_condition("ResolvedRefs", true, "ResolvedRefs", "All refs resolved", 1);
+        let conf = status::build_condition("Conflicted", false, "NoConflicts", "No conflicts", 1);
+        let foreign = status::build_condition(
+            "conformance.gateway.networking.k8s.io/Foreign",
+            true,
+            "Foreign",
+            "foreign",
+            1,
+        );
+
+        let cur = ListenerSetStatus {
+            conditions: vec![prog.clone(), foreign.clone(), acc.clone()],
+            listeners: vec![ListenerStatus {
+                name: "http".to_string(),
+                attached_routes: 3,
+                supported_kinds: vec![],
+                conditions: vec![foreign.clone(), refs.clone(), conf.clone(), prog.clone(), acc.clone()],
+            }],
+        };
+
+        let desired_listeners = vec![(
+            "http".to_string(),
+            vec![acc.clone(), prog.clone(), refs, conf],
+            vec![],
+        )];
+        let listener_statuses = vec![serde_json::json!({
+            "name": "http",
+            "attachedRoutes": 3,
+        })];
+
+        assert!(!listener_set_listeners_changed(
+            Some(&cur),
+            &desired_listeners,
+            &listener_statuses,
+        ));
+        let cur_top = status::filter_and_sort_conditions(&cur.conditions, OWNED_LISTENER_SET_CONDITIONS);
+        let des_top = status::filter_and_sort_conditions(&[acc.clone(), prog], OWNED_LISTENER_SET_CONDITIONS);
+        assert!(status::conditions_equal(&cur_top, &des_top));
+
+        let mut with_obsolete_owned = cur.clone();
+        with_obsolete_owned.listeners.push(ListenerStatus {
+            name: "removed".to_string(),
+            attached_routes: 0,
+            supported_kinds: vec![],
+            conditions: vec![acc, foreign.clone()],
+        });
+        assert!(listener_set_listeners_changed(
+            Some(&with_obsolete_owned),
+            &desired_listeners,
+            &listener_statuses,
+        ));
+
+        let mut with_obsolete_foreign_only = cur;
+        with_obsolete_foreign_only.listeners.push(ListenerStatus {
+            name: "removed".to_string(),
+            attached_routes: 0,
+            supported_kinds: vec![],
+            conditions: vec![foreign],
+        });
+        assert!(!listener_set_listeners_changed(
+            Some(&with_obsolete_foreign_only),
+            &desired_listeners,
+            &listener_statuses,
+        ));
     }
 }
