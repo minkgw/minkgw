@@ -8,7 +8,7 @@
 - `minkgw` preserves its core design principle: **standard Gateway API resources, no custom CRDs**.
 
 ### Goals
-1. Enforce authentication/authorization at the **Gateway / ListenerSet listener level** before routing via **GEP-5224** (`Listener.filters` with `type: ExternalAuth`, introduced in Gateway API v1.7.0 Experimental), covering both **`HTTPRoute`** and **`GRPCRoute`**.
+1. Enforce authentication/authorization at the **Gateway / ListenerSet listener level** before routing via **GEP-5224** (`listeners[].filters.requests` with `type: ExternalAuth`, introduced in Gateway API v1.7.0 Experimental), covering both **`HTTPRoute`** and **`GRPCRoute`**.
 2. Support per-route `ExternalAuth` on **`HTTPRoute`** via **GEP-1494** (`HTTPRouteRule.filters` with `type: ExternalAuth`) using the exact same dataplane evaluator.
 3. Speak **Envoy `ext_authz` v3 gRPC** (`protocol: GRPC`) natively, with full support for OIDC browser flows (`302` + `Location` + `Set-Cookie`, `OkHttpResponse.response_headers_to_add` for silent cookie refresh) and WIF API flows (`Authorization` bearer validation, `401` + `WWW-Authenticate`, upstream identity header injection).
 4. Enforce **fail-closed** security semantics and preserve **SNI/Host `421` misdirected-request isolation** so auth listeners cannot be bypassed via HTTP/2 connection coalescing.
@@ -26,13 +26,13 @@
 | Criterion | GEP-5224 + GEP-1494 (`ExternalAuth`) | Custom Policy CRD (GEP-713) |
 |---|---|---|
 | Custom CRDs to install/maintain | **None** (uses Gateway API v1.7.0 Experimental CRDs) | New CRD + schema versioning + RBAC + upgrade lifecycle |
-| Cluster-wide / SNI enforcement | **Yes** (`Gateway.spec.listeners[].filters`, admin-owned) | Yes (targets `Gateway` / `Listener`) |
+| Cluster-wide / SNI enforcement | **Yes** (`Gateway.spec.listeners[].filters.requests`, admin-owned) | Yes (targets `Gateway` / `Listener`) |
 | Covers both `HTTPRoute` and `GRPCRoute` | **Yes** at listener level (`GRPCRoute` has no route-level `ExternalAuth` in v1.7.0; per-method rules can live in the identity bridge via `:path`) | Yes (both listener and route level) |
 | Matches existing Envoy `ext_authz` bridge | **Exact protocol match** (`protocol: GRPC` specifies `envoy.service.auth.v3`) | Would duplicate the same config fields in a vendor CRD |
 | Reuses `BackendTLSPolicy` & `ReferenceGrant` | **Yes**, natively on `backendRef` | Must be wired explicitly |
 | Latency / operational footprint | One in-cluster gRPC callout to the identity bridge | Same for `ext_authz`; only faster if doing in-proxy JWT/JWKS |
 
-**Decision:** Implement **GEP-5224 (`Listener.filters` `ExternalAuth`) + GEP-1494 (`HTTPRouteRule.filters` `ExternalAuth`)** with **Envoy gRPC `ext_authz` v3** first.
+**Decision:** Implement **GEP-5224 (`listeners[].filters.requests` `ExternalAuth`) + GEP-1494 (`HTTPRouteRule.filters` `ExternalAuth`)** with **Envoy gRPC `ext_authz` v3** first.
 
 **Triggers to revisit a custom CRD later:**
 1. A hard requirement for **zero-hop, in-proxy JWT/JWKS validation** without an external auth service.
@@ -45,7 +45,7 @@
 
 ### 3.1 Listener-Scoped SNI Enforcement Model
 
-On port `443` (`HTTPS`), Gateway API selects listeners by SNI and hostname. Platform admins separate protected traffic from public/callback endpoints at the listener boundary:
+On port `443` (`HTTPS`), Gateway API selects listeners by SNI and hostname. Platform admins separate protected traffic from public/callback endpoints at the listener boundary. Note that on both `Gateway` and `ListenerSet`, `filters` is a container object (`ListenerFilters`) whose ordered list lives under `filters.requests` (whereas `HTTPRouteRule.filters` remains a flat list):
 
 ```yaml
 apiVersion: gateway.networking.k8s.io/v1
@@ -73,15 +73,16 @@ spec:
         mode: Terminate
         certificateRefs: [{ name: wildcard-example-tls }]
       filters:
-        - type: ExternalAuth
-          externalAuth:
-            protocol: GRPC
-            backendRef:
-              name: identity-bridge
-              namespace: auth-system
-              port: 9001
-            grpc:
-              allowedHeaders: [] # empty => forward all request headers (Cookie, Authorization, etc.)
+        requests:
+          - type: ExternalAuth
+            externalAuth:
+              protocol: GRPC
+              backendRef:
+                name: identity-bridge
+                namespace: auth-system
+                port: 9001
+              grpc:
+                allowedHeaders: [] # empty => forward all request headers (Cookie, Authorization, etc.)
 ```
 
 Because `auth.example.com` is an exact hostname match, it wins over `*.example.com` per `GatewayHTTPListenerIsolation` without requiring bypass rules inside the protected listener.
@@ -100,7 +101,7 @@ sequenceDiagram
     alt SNI listener != Host listener
         P-->>C: 421 Misdirected Request
     end
-    Note over P: 3. Pre-Routing Phase (GEP-5224 Listener.filters, strict order)
+    Note over P: 3. Pre-Routing Phase (GEP-5224 listeners[].filters.requests, strict order)
     P->>B: gRPC Authorization/Check (CheckRequest)
     alt Denied (code != OK) or Error/Timeout
         B-->>P: DeniedHttpResponse (302+Location+Set-Cookie / 401 / 403)
@@ -121,12 +122,13 @@ sequenceDiagram
 
 1. **421 Misdirected Request runs *before* pre-routing filters:**
    - Currently `detect_misdirected_request` runs inside `plan::plan_request` (`crates/minkgw-dataplane-core/src/plan.rs`).
-   - We must split listener resolution + 421 detection into a helper (`resolve_listener_and_check_misdirected`) called at the top of `ProxyService::handle` *before* running `Listener.filters`.
+   - We must split listener resolution + 421 detection into a helper (`resolve_listener_and_check_misdirected`) called at the top of `ProxyService::handle` *before* running `listeners[].filters.requests`.
    - This prevents an attacker from opening a TLS connection with SNI `auth.example.com` (unprotected listener) and sending `Host: api.example.com` over HTTP/2 connection coalescing to bypass the protected listener's auth filter.
 2. **GEP-5224 Listener Match Invariance:**
    - Pre-routing `ExternalAuth` responses **must not** mutate `Host` or `:authority` (which would invalidate the selected listener). If `OkHttpResponse.headers` attempts to set/append `host` or `:authority`, `minkgw` strips/ignores that header mutation and logs a warning (never re-selecting the listener).
 3. **Strict Fail-Closed Semantics:**
    - If an `ExternalAuth` filter cannot be resolved at config time (missing `ReferenceGrant`, invalid `backendRef` kind, unsupported protocol, unknown `ExtensionRef`), the controller marks the Listener or Route `ResolvedRefs=False` / `Accepted=False` and compiles a **fail-closed sentinel** (never silently skipping an auth filter and allowing unauthenticated traffic through).
+   - If a `BackendTLSPolicy` targets the auth Service but its CA reference is unresolved, missing, or unparseable (`BackendTlsEntry::Invalid`), the dataplane **must fail closed** (never downgrading the auth callout to plaintext).
    - At runtime, if the auth backend has no ready endpoints, returns a transport error, exceeds the auth timeout, or returns a malformed response, the dataplane rejects the request (`500` on missing endpoints/internal error, `504` on auth timeout, `502` on upstream auth connect/reset failure — never forwarding to the backend).
 4. **Preventing Client Header Spoofing:**
    - The identity bridge should either overwrite (`append_action: OVERWRITE_IF_EXISTS_OR_ADD`, the Envoy v3 default when `append == false`) trusted identity headers (`X-Auth-User`, `X-Auth-Groups`, etc.) or strip them via `OkHttpResponse.headers_to_remove` on every allowed request. `minkgw` honors both `append_action` (`APPEND_IF_EXISTS_OR_ADD`, `ADD_IF_ABSENT`, `OVERWRITE_IF_EXISTS_OR_ADD`, `OVERWRITE_IF_EXISTS`) and `headers_to_remove` faithfully.
@@ -188,7 +190,7 @@ Build both client and server stubs in `minkgw-types` (server stub is used by in-
 
 ### 5.3 Controller -> Dataplane Config Proto (`proto/minkgw/v1/config.proto`)
 
-Add `ExternalAuthConfig` without colliding with existing reserved field numbers (`RouteConfig` reserves `36..44`, so use `45`; `Listener` next free tag is `9`):
+Add `ExternalAuthConfig` and carry the **Service namespace** (`service_namespace`) on both `ExternalAuthConfig` and `BackendGroup` so identically named Services in different namespaces never collide during scoping or dataplane lookup (reusing the controller's `ServiceKey` `(namespace, name, port)` semantics end-to-end). Also add `invalid` on `BackendTlsConfig` (shared with [`docs/conformance-1.7-task-plan.md`](./conformance-1.7-task-plan.md) Task 3) so an invalid `BackendTLSPolicy` never downgrades to plaintext:
 
 ```protobuf
 message ExternalAuthConfig {
@@ -200,36 +202,43 @@ message ExternalAuthConfig {
   string http_path_prefix = 6;          // HTTP mode only
   uint32 forward_body_max_size = 7;     // 0 => do not buffer/forward body
   bool fail_closed_invalid = 8;         // True when filter failed controller validation (always reject)
+  string service_namespace = 9;         // Namespace of backendRef Service (always populated when valid)
 }
 ```
 
-- On `message Listener`: `repeated ExternalAuthConfig external_auth_filters = 9;` (ordered; GEP-5224 strict order).
-- On `message RouteConfig`: `repeated ExternalAuthConfig external_auth_filters = 45;` (GEP-1494 post-routing).
+- On `message BackendGroup`: add `string service_namespace = 6;` (populated from `ServiceKey.namespace` in `compiler.rs`).
+- On `message BackendTlsConfig`: add `bool invalid = 4;` (true when a matching `BackendTLSPolicy` targets this Service/port but failed CA/reference resolution).
+- On `message Listener`: `repeated ExternalAuthConfig external_auth_filters = 9;` (ordered; from `listeners[].filters.requests` per GEP-5224).
+- On `message RouteConfig`: `repeated ExternalAuthConfig external_auth_filters = 45;` (after reserved `36..44`; from `HTTPRouteRule.filters` per GEP-1494).
 
 ### 5.4 Controller Reconciliation & Status Rules
 
 - **CRD Types (`crates/minkgw-controller/src/gateway_types.rs`):**
-  - Add `ListenerFilter` (`type`: `ExternalAuth` | `ExtensionRef`, `external_auth: Option<HTTPExternalAuthFilter>`, `extension_ref: Option<LocalObjectReference>`) to `Listener` (used by both `Gateway` and `ListenerSet`).
-  - Add `HTTPRouteFilterCRD::ExternalAuth { external_auth: HTTPExternalAuthFilter }`.
+  - Model `ListenerFilters` once (`pub struct ListenerFilters { #[serde(default)] pub requests: Vec<ListenerFilter> }`) and attach `filters: Option<ListenerFilters>` to the shared `Listener` struct used by both `Gateway` and `ListenerSet`.
+  - Model `ListenerFilter` (`type`: `ExternalAuth` | `ExtensionRef`, `external_auth: Option<HTTPExternalAuthFilter>`, `extension_ref: Option<LocalObjectReference>`).
+  - Add `HTTPRouteFilterCRD::ExternalAuth { external_auth: HTTPExternalAuthFilter }` (preserving `HTTPRouteRule.filters` as a flat `Vec<HTTPRouteFilterCRD>`).
   - Define `HTTPExternalAuthFilter`, `GRPCAuthConfig`, `HTTPAuthConfig`, `ForwardBodyConfig` matching Gateway API v1.7.0 JSON schema (`maxSize: i32`).
 - **Validation & `ReferenceGrant`:**
-  - `Listener.filters` only valid on `HTTP` and `HTTPS` listeners (reject others with `Accepted=False/InvalidListenerFilter`).
-  - `ExtensionRef` on `Listener.filters` is unsupported initially -> `ResolvedRefs=False/InvalidListenerFilterRef` (and fail-closed sentinel).
+  - `Listener.filters` is only valid on `HTTP` and `HTTPS` listeners (reject others with `Accepted=False/InvalidListenerFilter`).
+  - `ExtensionRef` in `listeners[].filters.requests` is unsupported initially -> `ResolvedRefs=False/InvalidListenerFilterRef` (and fail-closed sentinel).
   - Cross-namespace `backendRef` requires a `ReferenceGrant` from `Gateway` (or `ListenerSet` / `HTTPRoute`) to core `Service`; missing grant -> `ResolvedRefs=False/RefNotPermitted` + fail-closed sentinel.
   - Non-existent Service or unsupported `group`/`kind` -> `ResolvedRefs=False/BackendNotFound` or `InvalidKind` + fail-closed sentinel.
   - Unknown/unsupported `ExternalAuth` protocol (e.g., if `HTTP` is deferred in Phase 1) -> `Accepted=False/UnsupportedValue` + fail-closed sentinel.
 - **Compiler & Scoping (`crates/minkgw-controller/src/compiler.rs`):**
-  - Register every valid `ExternalAuth` `backendRef` in `backend_keys` and `backend_ns_index` so `BackendGroup` (with `EndpointSlice` IPs and `BackendTLSPolicy`) is compiled automatically.
-  - Update `scope_config` so `wanted` backend keys also include Services referenced by `Listener.external_auth_filters` and `RouteConfig.external_auth_filters`.
+  - Register every valid `ExternalAuth` `backendRef` as a full `ServiceKey { namespace, name, port }` in `backend_keys` and emit `BackendGroup.service_namespace = key.namespace`.
+  - Update `scope_config` to scope `ExternalAuth` backends using `(service_namespace, service_name, port)` so two identically named Services in different namespaces cannot leak into or overwrite each other's endpoints or `BackendTLSPolicy`.
   - Update `triggers.rs` so `Gateway`, `ListenerSet`, and `HTTPRoute` re-reconcile when a `ReferenceGrant` or `Service` referenced by an `ExternalAuth` filter changes.
 
 ### 5.5 Dataplane `ext_authz` Client & Connection Management
 
 - **Client location:** `crates/minkgw-dataplane-core/src/ext_authz.rs` (keeps gRPC/auth logic stack-independent, matching `plan.rs` and `otel.rs`).
-- **Endpoint selection & pooling:**
-  - Look up `(service_name, port)` in `ProxySnapshot.lbs` (`Pool`) and `ProxySnapshot.backend_tls` (`Option<Arc<BackendTlsInfo>>`) + `ProxySnapshot.client_identity`.
+- **Namespaced endpoint & TLS lookup:**
+  - Index auth backend endpoint pools and `BackendTlsEntry` values in `ProxySnapshot` by full `ServiceKey`-equivalent `(Arc<str> /* namespace */, Arc<str> /* name */, u16 /* port */)` so the authorized Service, its `EndpointSlice` endpoints, and its `BackendTLSPolicy` stay paired even when another namespace defines a Service with the same name and port.
+  - Handle all three `BackendTlsEntry` outcomes explicitly:
+    - `Absent` (`None`): dial plaintext HTTP/2 to the identity bridge.
+    - `Valid(info)`: dial TLS with `BackendTlsInfo` (custom CA bundle, SNI hostname, SAN verifier via the shared `minkgw-dataplane-core/src/tls.rs` builder) + optional `Gateway.spec.tls.backend` mTLS `ClientIdentity`.
+    - `Invalid(reason)`: **fail closed immediately** (`502`/`500`) without dialing plaintext.
   - Cache `tonic::transport::Channel` per `(SocketAddr, tls_fingerprint)` in a `DashMap` with idle eviction / broken-channel replacement so HTTP/2 streams are multiplexed across a persistent connection pool rather than re-dialing per request.
-  - Honor `BackendTLSPolicy` (custom CA bundle, SNI hostname, SAN verifier via the shared `minkgw-dataplane-core/src/tls.rs` builder) and `Gateway.spec.tls.backend` mTLS client cert when dialing the identity bridge.
 - **Timeout:** Configurable via env `MINKGW_EXT_AUTHZ_TIMEOUT_MS` (default `5000` ms). Exceeding the deadline cancels the RPC and returns `504 Gateway Timeout`.
 - **Body buffering (`forwardBody.maxSize > 0`):**
   - Check `Content-Length` / `size_hint` first (fast-reject `> maxSize` with `413`).

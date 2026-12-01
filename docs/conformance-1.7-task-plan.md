@@ -58,30 +58,36 @@ Gateway API v1.7.0 raises the Go directive to `go 1.27.0`, updates Kubernetes de
 
 **Test unlocked:** `BackendTLSPolicyTLSRouteTerminate` (new; `GatewayTLSConformanceProfile` now includes `BackendTLSPolicy` extended features).
 
-**Current gap:**
+**Current gaps:**
 - `crates/minkgw-dataplane-core/src/l4_proxy.rs` (`handle_tls_terminate`) decrypts client TLS with `tokio_rustls::TlsAcceptor` and opens a plain TCP stream (`connect_upstream`), ignoring `BackendTLSPolicy`.
-- `BackendGroup.backend_tls` is already compiled in `compiler.rs` for `TLSRoute` backends (via `backend_keys` and `scope_config`) and parsed by `config_receiver::build_backend_tls_map_from_proto`.
+- `crates/minkgw-controller/src/compiler.rs` (line 956) currently skips any `BackendTLSPolicy` with `!policy.accepted`, and `crates/minkgw-dataplane-core/src/config_receiver.rs` (`build_backend_tls_map_from_proto`, lines 623–638) drops entries whose `ca_cert_pem` is empty or unparseable. Treating a missing map entry as "use plaintext" therefore conflates an **absent policy** with an **invalid policy** (such as a missing or corrupted CA ConfigMap), violating Gateway API's requirement that connections with an invalid `CACertificateRef` must fail rather than downgrade to plaintext.
 
 **Work items:**
-1. **Share SAN verification in `minkgw-dataplane-core`:**
+1. **Distinguish absent, valid, and invalid `BackendTLSPolicy` end-to-end:**
+   - In `proto/minkgw/v1/config.proto`, add `bool invalid = 4;` to `BackendTlsConfig`.
+   - In `crates/minkgw-controller/src/compiler.rs`, when resolving the winning `BackendTLSPolicy` for a target `(namespace, service, sectionName)`: if a policy targets that scope (and was not superseded by an older valid policy) but failed CA/reference resolution (`!accepted` due to `NoValidCACertificate` / unresolved CA refs), still emit `BackendTlsConfig { invalid: true, .. }` instead of omitting `backend_tls`.
+   - In `crates/minkgw-dataplane-core/src/router.rs` and `config_receiver.rs`, represent backend TLS policy entries with an explicit enum (`BackendTlsEntry::Valid(Arc<BackendTlsInfo>)` | `BackendTlsEntry::Invalid(Arc<str>)`), where absence from the map strictly means *no policy targets this backend*. Any `BackendTlsConfig` with `invalid == true`, empty `ca_cert_pem`, or unparseable PEM/DER certs maps to `BackendTlsEntry::Invalid`, never omitted.
+2. **Share SAN verification & client TLS config in `minkgw-dataplane-core`:**
    - Move `SanCheckingVerifier` and `san_matches` from `crates/minkgw-dataplane/src/rama/tls.rs` into `crates/minkgw-dataplane-core/src/tls.rs` (both crates already depend on `rustls` and `x509-parser`).
    - Add a helper `build_backend_tls_client_config(info: &BackendTlsInfo, client_identity: Option<&ClientIdentity>) -> Result<Arc<rustls::ClientConfig>, ...>` in `minkgw-dataplane-core/src/tls.rs` (custom root store from `ca_cert_pem`, optional `SanCheckingVerifier` when `subject_alt_names` is non-empty, optional client cert from `Gateway.spec.tls.backend`).
-2. **Plumb `BackendTlsInfo` into `L4Config`:**
-   - Add `backend_tls: HashMap<(String, u16), Arc<BackendTlsInfo>>` (and optional `client_identity: Option<Arc<ClientIdentity>>`) to `L4Config` in `crates/minkgw-dataplane-core/src/l4_proxy.rs`.
+3. **Plumb `BackendTlsEntry` into `L4Config`:**
+   - Add `backend_tls: HashMap<(String, u16), BackendTlsEntry>` (and optional `client_identity: Option<Arc<ClientIdentity>>`) to `L4Config` in `crates/minkgw-dataplane-core/src/l4_proxy.rs`.
    - Populate them inside `build_l4_config_from_proto` in `crates/minkgw-dataplane-core/src/config_receiver.rs` using `build_backend_tls_map_from_proto(&config.backends)` and `build_client_identity_from_proto(...)`.
-   - Include `backend_tls: Option<Arc<BackendTlsInfo>>` (or look up by `(service, port)`) in `MuxDecision::TlsTerminate`.
-3. **Originate TLS in `handle_tls_terminate`:**
-   - In `crates/minkgw-dataplane-core/src/l4_proxy.rs`, when `BackendTlsInfo` is present for `(service, backend_port)`:
-     - Build/cache the `tokio_rustls::TlsConnector` from `BackendTlsInfo` (+ optional Gateway `client_identity`).
-     - Perform `connector.connect(ServerName::try_from(info.hostname)?, upstream_tcp).await?` after `connect_upstream`.
-     - Proxy bidirectionally between the terminated client TLS stream and the re-encrypted upstream TLS stream (`proxy_streams(tls_stream, upstream_tls)`).
-   - Keep existing plain TCP behavior when no `BackendTLSPolicy` targets `(service, backend_port)`.
-4. **Tests:**
-   - Unit test in `l4_proxy.rs`: terminated TLS listener + backend TLS server with matching CA/hostname succeeds; mismatched hostname or untrusted CA fails handshake cleanly; SAN mismatch fails handshake.
-   - Compiler test in `compiler.rs`: `TLSRoute` Terminate backend receives `BackendGroup.backend_tls` and `scope_config` retains it.
+   - Include `backend_tls: Option<BackendTlsEntry>` (or look up by `(service, port)`) in `MuxDecision::TlsTerminate`.
+4. **Originate TLS or fail closed in `handle_tls_terminate` (and HTTP/gRPC proxy path):**
+   - In `crates/minkgw-dataplane-core/src/l4_proxy.rs`:
+     - `None` (no policy targets this backend): keep existing plain TCP forwarding.
+     - `Some(BackendTlsEntry::Valid(info))`: build/cache `tokio_rustls::TlsConnector`, run `connector.connect(ServerName::try_from(info.hostname)?, upstream_tcp).await?`, and proxy bidirectionally (`proxy_streams(tls_stream, upstream_tls)`).
+     - `Some(BackendTlsEntry::Invalid(reason))`: log and fail/close the connection immediately without dialing plaintext.
+   - Ensure the HTTP/gRPC path (`plan.rs` / `rama/proxy.rs`) also returns `502`/`500` on `BackendTlsEntry::Invalid` instead of downgrading to plaintext.
+5. **Tests (covering all three policy states):**
+   - Unit tests in `compiler.rs`, `config_receiver.rs`, and `l4_proxy.rs` covering:
+     1. **Absent policy:** terminated TLS listener proxies plaintext TCP to backend.
+     2. **Valid policy:** terminated TLS listener re-encrypts to backend TLS server with matching CA/hostname/SAN; mismatched hostname, untrusted CA, or SAN mismatch fails handshake.
+     3. **Invalid / disappearing CA:** referenced CA ConfigMap missing, deleted after initial acceptance, or containing unparseable PEM -> emits `BackendTlsEntry::Invalid` and fails the connection closed without plaintext fallback.
 
 **Acceptance criteria:**
-- `TestConformance/BackendTLSPolicyTLSRouteTerminate` passes with 0 skips.
+- `TestConformance/BackendTLSPolicyTLSRouteTerminate` passes with 0 skips, and invalid `BackendTLSPolicy` states never silently downgrade to plaintext.
 
 ---
 
@@ -98,7 +104,7 @@ Gateway API v1.7.0 raises the Go directive to `go 1.27.0`, updates Kubernetes de
 
 **Work items:**
 1. Add a deterministic label-value helper `label_gateway_name(name: &str) -> String` in `provisioner.rs`:
-   - If `name.len() <= 63`, return `name.to_string()` unchanged (preserves compatibility with existing label lookups and `GatewayInfrastructure` tests).
+   - If `name.len() <= 63`, return `name.to_string()` unchanged (preserves compatibility with existing label lookups and `GatewayInfrastructureMetadata` tests).
    - If `name.len() > 63`, truncate and append a deterministic short hash (e.g., `<first 54 chars trimmed of trailing '-'>-<8-char hex hash>`, ensuring <= 63 chars and valid DNS label/alphanumeric end).
 2. Use `label_gateway_name(&gw.name)` for `LABEL_GATEWAY_NAME` and `LABEL_GATEWAY_API_NAME` in `common_labels` and `pod_selector`.
 3. Update the `EndpointSlice` watch mapper in `crates/minkgw-controller/src/main.rs`: match `(label_name, ns)` against `gw_reader.state()` by checking `gw.name == label_name || label_gateway_name(&gw.name) == label_name` (or fallback directly when `<= 63` chars) so >63-char Gateways still re-reconcile on EndpointSlice changes.
@@ -154,17 +160,20 @@ Fix any edge case uncovered during live k3s execution (watch `HTTPRouteRuleOrder
 2. Update `deploy/conformance/extract-report.py`:
    - `EXPECTED_GATEWAY_API_VERSION = "v1.7.0"`
    - Update `EXPECTED_PROFILES` core/extended pass counts from the verified v1.7.0 report.
-   - Add the 10 new test names to `EXPECTED_CASES`:
-     - `BackendTLSPolicyGRPCRoute`
-     - `BackendTLSPolicyPreserveForeignStatus`
-     - `BackendTLSPolicyTLSRouteTerminate`
-     - `GRPCRouteMultipleGateways`
-     - `GatewayNameMaximumLength`
-     - `GatewayPreserveForeignConditions`
-     - `HTTPRoutePreserveForeignStatus`
-     - `HTTPRouteRetryWithBackendTimeout`
-     - `HTTPRouteRetryWithRequestTimeout`
-     - `HTTPRouteRuleOrder`
+   - Update `EXPECTED_CASES` (130 -> 140 cases):
+     - **Rename** `GatewayInfrastructure` -> `GatewayInfrastructureMetadata`.
+     - **Add** the 10 new test names:
+       - `BackendTLSPolicyGRPCRoute`
+       - `BackendTLSPolicyPreserveForeignStatus`
+       - `BackendTLSPolicyTLSRouteTerminate`
+       - `GRPCRouteMultipleGateways`
+       - `GatewayNameMaximumLength`
+       - `GatewayPreserveForeignConditions`
+       - `HTTPRoutePreserveForeignStatus`
+       - `HTTPRouteRetryWithBackendTimeout`
+       - `HTTPRouteRetryWithRequestTimeout`
+       - `HTTPRouteRuleOrder`
+     - Verify the live run's passed-name set matches `EXPECTED_CASES` exactly (no missing or unexpected case names).
 3. Run `python3 .github/scripts/test_conformance_scripts.py -v` and verify CI `conformance.yml` passes end-to-end.
 4. Update `README.md` (badge & conformance table), `docs/compliance-matrix.md` (flip planned Tier 1 rows to Supported with updated v1.7.0 date/counts), and `docs/deployment.md`.
 
