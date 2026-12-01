@@ -744,4 +744,194 @@ mod tests {
         assert_eq!(pool.events.with_label_values(&["returned"]).get(), returned + 1);
         assert_eq!(pool.events.with_label_values(&["reuse"]).get(), reuse + 1);
     }
+
+    fn ca_signed_server_cert(dns_name: &str) -> (Vec<u8>, String, String) {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.distinguished_name.push(DnType::CommonName, format!("{dns_name} CA"));
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_der = ca_cert.der().to_vec();
+        let issuer = Issuer::new(ca_params, ca_key);
+
+        let mut leaf = CertificateParams::new(vec![dns_name.to_string()]).unwrap();
+        leaf.distinguished_name.push(DnType::CommonName, dns_name.to_string());
+        leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
+        (ca_der, leaf_cert.pem(), leaf_key.serialize_pem())
+    }
+
+    /// Verifies the dataplane's HTTP/2 (gRPC) + TLS origination path against
+    /// BackendTLSPolicy trust anchors, SNI hostname, ALPN `h2`, and SAN checks.
+    #[tokio::test]
+    async fn h2_backend_tls_policy_validates_ca_hostname_and_san() {
+        use minkgw_dataplane_core::router::BackendTlsInfo;
+        use minkgw_dataplane_core::stack::StackCache;
+        use minkgw_dataplane_core::tls::{build_reloadable_tls_config, load_certified_key_from_pem, ReloadableCertResolver};
+        use rama::http::server::HttpServer;
+        use rama::net::address::Host;
+        use rama::service::service_fn;
+        use rama::tls::client::{NegotiatedTlsParameters, TlsServerName};
+        use rama::tls::rustls::client::RustlsServerCertVerifier;
+        use rama::tls::rustls::server::{DynamicConfigProvider, RustlsServerConfigExt, TlsAcceptorService};
+        use rama::tls::server::TlsServerConfig;
+        use rama::tls::ApplicationProtocol;
+        use rama::Service;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        struct FixedServerConfig(Arc<rustls::ServerConfig>);
+        impl DynamicConfigProvider for FixedServerConfig {
+            async fn get_config(
+                &self,
+                _client_hello: rustls::server::ClientHello<'_>,
+            ) -> Result<Arc<rustls::ServerConfig>, BoxError> {
+                Ok(Arc::clone(&self.0))
+            }
+        }
+
+        let (trusted_ca_der, cert_pem, key_pem) = ca_signed_server_cert("grpc.example.com");
+        let (untrusted_ca_der, _, _) = ca_signed_server_cert("other.example.com");
+
+        let certified_key = load_certified_key_from_pem(&cert_pem, &key_pem).unwrap();
+        let mut server_tls = build_reloadable_tls_config(Arc::new(ReloadableCertResolver::new(certified_key)));
+        server_tls.alpn_protocols = vec![b"h2".to_vec()];
+        let server_tls = Arc::new(server_tls);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let negotiated_alpns: Arc<std::sync::Mutex<Vec<Option<ApplicationProtocol>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let negotiated_alpns_srv = Arc::clone(&negotiated_alpns);
+
+        let grpc_backend = HttpServer::auto(Executor::default()).service(service_fn(move |req: Request| {
+            let negotiated_alpns_srv = Arc::clone(&negotiated_alpns_srv);
+            async move {
+                assert_eq!(req.version(), Version::HTTP_2, "gRPC backend must receive HTTP/2");
+                let alpn = req
+                    .extensions()
+                    .get_ref::<NegotiatedTlsParameters>()
+                    .and_then(|p| p.application_layer_protocol.clone());
+                negotiated_alpns_srv.lock().unwrap().push(alpn);
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header("grpc-status", "0")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+            }
+        }));
+        let tls_service = TlsAcceptorService::new(
+            TlsServerConfig::new().with_dynamic_config(Arc::new(FixedServerConfig(server_tls))),
+            grpc_backend,
+            false,
+        );
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let svc = tls_service.clone();
+                tokio::spawn(async move {
+                    let _ = svc.serve(rama::tcp::TcpStream::new(sock)).await;
+                });
+            }
+        });
+
+        let upstream = Upstream::new(Executor::default());
+        let send_grpc = |ca_der: Vec<u8>, hostname: &str, sans: Vec<(String, String)>| {
+            let upstream = &upstream;
+            let hostname = hostname.to_string();
+            async move {
+                let btls = BackendTlsInfo {
+                    ca_certs_der: Arc::new(vec![ca_der]),
+                    hostname: Arc::from(hostname.as_str()),
+                    subject_alt_names: Arc::new(sans),
+                    stack: StackCache::default(),
+                };
+                let view = crate::rama::tls::upstream_tls_for(&btls);
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(format!("https://{addr}/grpc.testing.TestService/UnaryCall"))
+                    .version(Version::HTTP_2)
+                    .header("content-type", "application/grpc")
+                    .body(Body::empty())
+                    .unwrap();
+                let ext = req.extensions();
+                ext.insert(TlsServerName(Host::try_from(hostname.as_str()).unwrap()));
+                ext.insert(view.trust.clone());
+                if let Some(verifier) = &view.verifier {
+                    ext.insert(RustlsServerCertVerifier(Arc::clone(verifier)));
+                }
+                let target = UpstreamTarget {
+                    addr,
+                    tls: true,
+                    tls_key: view.key | (1 << 63),
+                    h2: true,
+                };
+                upstream.send(req, target).await
+            }
+        };
+
+        // 1. Valid CA + matching hostname succeeds over HTTP/2 + TLS with ALPN h2.
+        let resp = send_grpc(trusted_ca_der.clone(), "grpc.example.com", vec![])
+            .await
+            .expect("valid CA and matching hostname must succeed over H2+TLS");
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.version(), Version::HTTP_2);
+        {
+            let seen = negotiated_alpns.lock().unwrap();
+            assert_eq!(
+                seen.as_slice(),
+                &[Some(ApplicationProtocol::HTTP_2)],
+                "TLS handshake must negotiate ALPN h2 on the server"
+            );
+        }
+
+        // 2. Mismatched hostname fails TLS verification.
+        assert!(
+            send_grpc(trusted_ca_der.clone(), "wrong.example.com", vec![]).await.is_err(),
+            "mismatched hostname must fail TLS handshake"
+        );
+
+        // 3. Untrusted CA fails TLS verification.
+        assert!(
+            send_grpc(untrusted_ca_der, "grpc.example.com", vec![]).await.is_err(),
+            "untrusted CA must fail TLS handshake"
+        );
+
+        // 4. Matching SAN succeeds (also negotiating ALPN h2); non-matching required SAN fails verification.
+        let resp = send_grpc(
+            trusted_ca_der.clone(),
+            "grpc.example.com",
+            vec![("Hostname".to_string(), "grpc.example.com".to_string())],
+        )
+        .await
+        .expect("matching SAN must succeed");
+        assert_eq!(resp.status(), 200);
+        {
+            let seen = negotiated_alpns.lock().unwrap();
+            assert_eq!(
+                seen.as_slice(),
+                &[Some(ApplicationProtocol::HTTP_2), Some(ApplicationProtocol::HTTP_2)],
+                "both successful handshakes must negotiate ALPN h2 on the server"
+            );
+        }
+
+        assert!(
+            send_grpc(
+                trusted_ca_der,
+                "grpc.example.com",
+                vec![("Hostname".to_string(), "other-san.example.com".to_string())],
+            )
+            .await
+            .is_err(),
+            "non-matching required SAN must fail TLS verification"
+        );
+    }
 }
