@@ -191,8 +191,11 @@ const MAX_ATOMIC_STATUS_CONFLICT_RETRIES: usize = 4;
 /// status is already up to date, or `Some(payload)` with the merged status
 /// payload. When `current` has a non-empty `metadata.resourceVersion`, it is
 /// injected into `payload.metadata.resourceVersion`. On HTTP 409 Conflict the
-/// latest object is re-read via `api.get(name)` and `build` is re-invoked to
-/// preserve the newer foreign entries before retrying.
+/// latest object is re-read via `api.get(name)`: if its `uid` or `generation`
+/// changed (object replaced or spec edited between read and apply), the 409
+/// error is returned so the caller's reconcile loop recomputes status from
+/// scratch; otherwise `build` is re-invoked to preserve newer foreign status
+/// entries before retrying.
 pub async fn patch_atomic_status_with_rv<K, F>(
     api: &Api<K>,
     name: &str,
@@ -203,6 +206,8 @@ where
     K: Resource + Serialize + DeserializeOwned + Clone + Debug,
     F: FnMut(&K) -> Option<serde_json::Value>,
 {
+    let expected_uid = initial.meta().uid.clone();
+    let expected_generation = initial.meta().generation;
     let mut current = initial.clone();
     let pp = PatchParams::apply("minkgw").force();
 
@@ -227,10 +232,17 @@ where
         .await
         {
             Ok(_) => return Ok(()),
-            Err(kube::Error::Api(ref ae))
-                if ae.code == 409 && attempt + 1 < MAX_ATOMIC_STATUS_CONFLICT_RETRIES =>
+            Err(err @ kube::Error::Api(_))
+                if matches!(&err, kube::Error::Api(ae) if ae.code == 409)
+                    && attempt + 1 < MAX_ATOMIC_STATUS_CONFLICT_RETRIES =>
             {
-                current = with_write_timeout("status conflict re-read", api.get(name)).await?;
+                let fresh = with_write_timeout("status conflict re-read", api.get(name)).await?;
+                if fresh.meta().uid != expected_uid
+                    || fresh.meta().generation != expected_generation
+                {
+                    return Err(err);
+                }
+                current = fresh;
             }
             Err(e) => return Err(e),
         }
@@ -809,5 +821,145 @@ mod tests {
             .find(|a| a.controller_name == CONTROLLER_NAME)
             .expect("minkgw ancestor written");
         assert_eq!(ours.conditions[0].message, "policy-minkgw-gen2");
+    }
+
+    #[tokio::test]
+    async fn patch_atomic_status_with_rv_aborts_retry_when_uid_or_generation_changes() {
+        use crate::gateway_types::HTTPRoute;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let stale_route: HTTPRoute = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": {
+                "name": "rt",
+                "namespace": "ns",
+                "uid": "uid-old",
+                "resourceVersion": "10",
+                "generation": 2
+            },
+            "spec": {},
+            "status": { "parents": [] }
+        }))
+        .unwrap();
+
+        let our_stale_parent = serde_json::json!({
+            "parentRef": { "name": "old-gw", "namespace": "ns" },
+            "controllerName": CONTROLLER_NAME,
+            "conditions": [{
+                "type": "Accepted",
+                "status": "True",
+                "reason": "Accepted",
+                "message": "minkgw-gen2",
+                "observedGeneration": 2,
+                "lastTransitionTime": "2025-01-02T00:00:00Z"
+            }]
+        });
+
+        // Case A: route was deleted and recreated under the same name with a
+        // fresh UID and generation 1 between read and apply.
+        let recreated_json = serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": {
+                "name": "rt",
+                "namespace": "ns",
+                "uid": "uid-replacement",
+                "resourceVersion": "15",
+                "generation": 1
+            },
+            "spec": {},
+            "status": { "parents": [] }
+        });
+        let state = Arc::new(Mutex::new(recreated_json));
+        let conflicts = Arc::new(AtomicUsize::new(0));
+        let build_calls = Arc::new(AtomicUsize::new(0));
+        let client = mock_rv_client(Arc::clone(&state), Arc::clone(&conflicts));
+        let api: Api<HTTPRoute> = Api::namespaced(client, "ns");
+
+        let build_calls_ref = Arc::clone(&build_calls);
+        let err = patch_atomic_status_with_rv(&api, "rt", &stale_route, |current| {
+            build_calls_ref.fetch_add(1, Ordering::SeqCst);
+            let existing = current
+                .status
+                .as_ref()
+                .map(|s| s.parents.as_slice())
+                .unwrap_or_default();
+            Some(serde_json::json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "HTTPRoute",
+                "metadata": { "name": "rt", "namespace": "ns" },
+                "status": {
+                    "parents": merge_route_parents(existing, vec![our_stale_parent.clone()])
+                }
+            }))
+        })
+        .await
+        .expect_err("replacement object must return 409 so reconcile restarts");
+
+        assert!(
+            matches!(err, kube::Error::Api(ref ae) if ae.code == 409),
+            "expected HTTP 409, got {err:?}"
+        );
+        assert_eq!(conflicts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            build_calls.load(Ordering::SeqCst),
+            1,
+            "must not rebuild or retry stale status onto replacement object"
+        );
+        let final_replacement: HTTPRoute =
+            serde_json::from_value(state.lock().unwrap().clone()).unwrap();
+        assert!(
+            final_replacement.status.unwrap().parents.is_empty(),
+            "replacement object must not receive old object's gen-2 parent status"
+        );
+
+        // Case B: same UID, but spec was edited (generation bumped 2 -> 3).
+        let edited_json = serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": {
+                "name": "rt",
+                "namespace": "ns",
+                "uid": "uid-old",
+                "resourceVersion": "16",
+                "generation": 3
+            },
+            "spec": {},
+            "status": { "parents": [] }
+        });
+        let edited_state = Arc::new(Mutex::new(edited_json));
+        let edited_conflicts = Arc::new(AtomicUsize::new(0));
+        let edited_builds = Arc::new(AtomicUsize::new(0));
+        let edited_client = mock_rv_client(Arc::clone(&edited_state), Arc::clone(&edited_conflicts));
+        let edited_api: Api<HTTPRoute> = Api::namespaced(edited_client, "ns");
+
+        let edited_builds_ref = Arc::clone(&edited_builds);
+        let err = patch_atomic_status_with_rv(&edited_api, "rt", &stale_route, |current| {
+            edited_builds_ref.fetch_add(1, Ordering::SeqCst);
+            let existing = current
+                .status
+                .as_ref()
+                .map(|s| s.parents.as_slice())
+                .unwrap_or_default();
+            Some(serde_json::json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "HTTPRoute",
+                "metadata": { "name": "rt", "namespace": "ns" },
+                "status": {
+                    "parents": merge_route_parents(existing, vec![our_stale_parent.clone()])
+                }
+            }))
+        })
+        .await
+        .expect_err("spec generation bump must return 409 so reconcile restarts");
+
+        assert!(matches!(err, kube::Error::Api(ref ae) if ae.code == 409));
+        assert_eq!(edited_conflicts.load(Ordering::SeqCst), 1);
+        assert_eq!(edited_builds.load(Ordering::SeqCst), 1);
+        let final_edited: HTTPRoute =
+            serde_json::from_value(edited_state.lock().unwrap().clone()).unwrap();
+        assert!(final_edited.status.unwrap().parents.is_empty());
     }
 }
