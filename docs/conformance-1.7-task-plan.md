@@ -1,0 +1,190 @@
+# Gateway API v1.7.0 Conformance Upgrade Task Plan
+
+## Goal
+
+Upgrade `minkgw` from Gateway API **v1.6.2 (130/130 tests)** to **v1.7.0** across all five conformance profiles (`GATEWAY-HTTP`, `GATEWAY-GRPC`, `GATEWAY-TLS`, `GATEWAY-TCP`, `GATEWAY-UDP`) with **0 failures and 0 skips**.
+
+- **Tier 1 (Required for v1.7.0 conformance badge & upstream `Conformant` status): 140/140 tests (+10 new)** — keeps `minkgw`'s current feature set at v1.7.0 parity, including all provisional tests. Estimated effort: **2–3 engineering days**.
+- **Tier 2 (Optional follow-ups — new/graduated Standard extended features): up to 146/146 tests (+6 more)** — opt-in extended features that can be tackled independently after Tier 1 lands. Estimated effort: **+2–4 engineering days**.
+
+> **Channel note:** With `HTTPRouteRetryCodes`, `TLSRouteModeMixed`, and `BackendTLSPolicySANValidation` graduating in v1.7.0, every feature `minkgw` currently claims is now in the **Standard** channel. We keep installing `experimental-install.yaml` in CI/dev because the planned auth work (`docs/auth-design.md`) uses Experimental GEP-5224/GEP-1494 CRDs, while an upstream conformance report for v1.7.0 can be generated against either channel.
+
+---
+
+## Tier 1 Tasks (v1.7.0 Conformance Parity — 140 Tests)
+
+### Task 1: Bump Toolchain, CRD Bundle, and Conformance Harness
+
+Gateway API v1.7.0 raises the Go directive to `go 1.27.0`, updates Kubernetes dependencies to `v0.37.1`, and renames/replaces two feature constants that `minkgw` claims.
+
+**Files to update:**
+- `tests/conformance/go.mod` & `tests/conformance/go.sum`: bump `go 1.26.1` -> `go 1.27.0`, `sigs.k8s.io/gateway-api` and `sigs.k8s.io/gateway-api/conformance` `v1.6.2` -> `v1.7.0` (`go mod tidy`).
+- `deploy/conformance/Dockerfile.runner`: bump `FROM golang:1.26-alpine AS builder` -> `FROM golang:1.27-alpine AS builder`.
+- `mise.toml`: bump `go = "1.26"` -> `go = "1.27"`.
+- `tests/conformance/conformance_test.go`:
+  - Replace `features.SupportGatewayInfrastructurePropagation` with `features.SupportGatewayInfrastructure`.
+  - Replace `features.SupportHTTPRouteRetry` with `features.SupportHTTPRouteRetryCodes`.
+  - Update comments referencing `v1.6`.
+- `deploy/helm/crds/listenerset.yaml`: refresh from `v1.7.0` `experimental-install.yaml` (includes GEP-5224 `filters` schema on `ListenerSet`).
+- `Makefile`: bump `GATEWAY_API_VERSION ?= v1.7.0`; verify `K3S_IMAGE` (`v1.36.4-k3s1`) applies v1.7.0 experimental CRDs cleanly (especially `+k8s:immutable` / new CEL rules and `safe-upgrades` VAP), bumping to `v1.37.x` if required.
+- `.github/workflows/conformance.yml` & `.github/workflows/release.yml`: bump `GATEWAY_API_VERSION` (and `K3S_VERSION` if bumped in `Makefile`).
+
+**Acceptance criteria:**
+- `make conformance-image` builds cleanly with Go 1.27 and `v1.7.0` modules.
+- `make gateway-api-crds` applies `v1.7.0` `experimental-install.yaml` cleanly on k3s with 0 validation errors.
+
+---
+
+### Task 2: `BackendTLSPolicy` Ancestor Discovery for `GRPCRoute` and `TLSRoute`
+
+**Tests unlocked:** `BackendTLSPolicyGRPCRoute` (new), `BackendTLSPolicyTLSRouteTerminate` (new, with Task 3).
+
+**Current gap:**
+- `crates/minkgw-controller/src/reconcilers/backend_tls_policy.rs` (`collect_ancestor_gateways`) only scans `store.http_routes`. It does not inspect `store.grpc_routes` or `store.tls_routes` (it only falls back to all same-namespace Gateways when `ancestors` is completely empty, which breaks whenever any `HTTPRoute` also targets the Service or across namespaces).
+- `crates/minkgw-controller/src/triggers.rs` (`backend_tls_policies_for`) already subscribes to `Event::Route { backends, .. }`, so verify `grpc_route.rs` and `tls_route.rs` publish `Event::Route` with their backend Service keys on insert/update/delete.
+
+**Work items:**
+1. Extend `collect_ancestor_gateways` in `crates/minkgw-controller/src/reconcilers/backend_tls_policy.rs` to also scan `store.grpc_routes` (checking accepted `parent_refs` for rules referencing any target Service) and `store.tls_routes` (checking accepted `parent_refs` for `backend_refs` referencing any target Service).
+2. Verify `grpc_route.rs` and `tls_route.rs` emit `Event::Route` with backend Service keys so `BackendTLSPolicy` status re-reconciles immediately when a `GRPCRoute` or `TLSRoute` attaches/detaches.
+3. Verify dataplane gRPC + TLS origination in `crates/minkgw-dataplane/src/rama/client.rs` and `proxy.rs` (`TargetHttpVersion(Version::HTTP_2)` + `Protocol::HTTPS` ALPN `h2` + `BackendTlsInfo` CA/SNI/SAN verification) against `BackendTLSPolicyGRPCRoute` (valid policy, mismatched hostname, mismatched CA cert).
+4. Add controller unit tests in `reconcilers/backend_tls_policy.rs` for `GRPCRoute` and `TLSRoute` ancestor discovery.
+
+**Acceptance criteria:**
+- `TestConformance/BackendTLSPolicyGRPCRoute` passes with 0 skips.
+
+---
+
+### Task 3: `BackendTLSPolicy` Re-encryption on `TLSRoute` Terminate Mode
+
+**Test unlocked:** `BackendTLSPolicyTLSRouteTerminate` (new; `GatewayTLSConformanceProfile` now includes `BackendTLSPolicy` extended features).
+
+**Current gap:**
+- `crates/minkgw-dataplane-core/src/l4_proxy.rs` (`handle_tls_terminate`) decrypts client TLS with `tokio_rustls::TlsAcceptor` and opens a plain TCP stream (`connect_upstream`), ignoring `BackendTLSPolicy`.
+- `BackendGroup.backend_tls` is already compiled in `compiler.rs` for `TLSRoute` backends (via `backend_keys` and `scope_config`) and parsed by `config_receiver::build_backend_tls_map_from_proto`.
+
+**Work items:**
+1. **Share SAN verification in `minkgw-dataplane-core`:**
+   - Move `SanCheckingVerifier` and `san_matches` from `crates/minkgw-dataplane/src/rama/tls.rs` into `crates/minkgw-dataplane-core/src/tls.rs` (both crates already depend on `rustls` and `x509-parser`).
+   - Add a helper `build_backend_tls_client_config(info: &BackendTlsInfo, client_identity: Option<&ClientIdentity>) -> Result<Arc<rustls::ClientConfig>, ...>` in `minkgw-dataplane-core/src/tls.rs` (custom root store from `ca_cert_pem`, optional `SanCheckingVerifier` when `subject_alt_names` is non-empty, optional client cert from `Gateway.spec.tls.backend`).
+2. **Plumb `BackendTlsInfo` into `L4Config`:**
+   - Add `backend_tls: HashMap<(String, u16), Arc<BackendTlsInfo>>` (and optional `client_identity: Option<Arc<ClientIdentity>>`) to `L4Config` in `crates/minkgw-dataplane-core/src/l4_proxy.rs`.
+   - Populate them inside `build_l4_config_from_proto` in `crates/minkgw-dataplane-core/src/config_receiver.rs` using `build_backend_tls_map_from_proto(&config.backends)` and `build_client_identity_from_proto(...)`.
+   - Include `backend_tls: Option<Arc<BackendTlsInfo>>` (or look up by `(service, port)`) in `MuxDecision::TlsTerminate`.
+3. **Originate TLS in `handle_tls_terminate`:**
+   - In `crates/minkgw-dataplane-core/src/l4_proxy.rs`, when `BackendTlsInfo` is present for `(service, backend_port)`:
+     - Build/cache the `tokio_rustls::TlsConnector` from `BackendTlsInfo` (+ optional Gateway `client_identity`).
+     - Perform `connector.connect(ServerName::try_from(info.hostname)?, upstream_tcp).await?` after `connect_upstream`.
+     - Proxy bidirectionally between the terminated client TLS stream and the re-encrypted upstream TLS stream (`proxy_streams(tls_stream, upstream_tls)`).
+   - Keep existing plain TCP behavior when no `BackendTLSPolicy` targets `(service, backend_port)`.
+4. **Tests:**
+   - Unit test in `l4_proxy.rs`: terminated TLS listener + backend TLS server with matching CA/hostname succeeds; mismatched hostname or untrusted CA fails handshake cleanly; SAN mismatch fails handshake.
+   - Compiler test in `compiler.rs`: `TLSRoute` Terminate backend receives `BackendGroup.backend_tls` and `scope_config` retains it.
+
+**Acceptance criteria:**
+- `TestConformance/BackendTLSPolicyTLSRouteTerminate` passes with 0 skips.
+
+---
+
+### Task 4: Support 253-Character Gateway Names (`GatewayNameMaximumLength`)
+
+**Test unlocked:** `GatewayNameMaximumLength` (new Core test).
+
+**Current gap:**
+- `crates/minkgw-controller/src/reconcilers/provisioner.rs`:
+  - `object_name(&gw.name, &gw.uid)` already truncates to <= 63 chars, **but** `common_labels` and `pod_selector` write `gw.name.clone()` verbatim into `gateway.minkgw.dev/name` (`LABEL_GATEWAY_NAME`) and `gateway.networking.k8s.io/gateway-name` (`LABEL_GATEWAY_API_NAME`).
+  - Kubernetes rejects any label value > 63 chars (`422 Invalid`), causing provisioning to fail.
+- `crates/minkgw-controller/src/reconcilers/gateway.rs` (lines 1191–1194): provisioning runs *before* `api.patch_status` and returns `Err(e.into())`, so `Gateway.status.conditions` never updates `observedGeneration`.
+- `crates/minkgw-controller/src/main.rs` (lines 154–163): the `EndpointSlice` watcher extracts `LABEL_GATEWAY_NAME` verbatim to construct `ObjectRef::new(name).within(ns)`.
+
+**Work items:**
+1. Add a deterministic label-value helper `label_gateway_name(name: &str) -> String` in `provisioner.rs`:
+   - If `name.len() <= 63`, return `name.to_string()` unchanged (preserves compatibility with existing label lookups and `GatewayInfrastructure` tests).
+   - If `name.len() > 63`, truncate and append a deterministic short hash (e.g., `<first 54 chars trimmed of trailing '-'>-<8-char hex hash>`, ensuring <= 63 chars and valid DNS label/alphanumeric end).
+2. Use `label_gateway_name(&gw.name)` for `LABEL_GATEWAY_NAME` and `LABEL_GATEWAY_API_NAME` in `common_labels` and `pod_selector`.
+3. Update the `EndpointSlice` watch mapper in `crates/minkgw-controller/src/main.rs`: match `(label_name, ns)` against `gw_reader.state()` by checking `gw.name == label_name || label_gateway_name(&gw.name) == label_name` (or fallback directly when `<= 63` chars) so >63-char Gateways still re-reconcile on EndpointSlice changes.
+4. Keep `GATEWAY_NAME` env var on the dataplane Deployment as the full untruncated `gw.name` so `scope_config` and gRPC `ConfigRequest` continue to match the exact `Gateway` name.
+5. Add unit tests in `provisioner.rs` covering 63-char and 253-char Gateway names (validating every generated `Deployment`, `Service`, `PDB`, and `Secret` metadata label is <= 63 chars and matches Kubernetes label regex).
+
+**Acceptance criteria:**
+- `TestConformance/GatewayNameMaximumLength` passes (status conditions reach latest `observedGeneration`, and per-Gateway resources provision cleanly without 422 errors).
+
+---
+
+### Task 5: Preserve Foreign Status Conditions on `Gateway` & `Listener`
+
+**Tests unlocked:** `GatewayPreserveForeignConditions` (new Core provisional), `HTTPRoutePreserveForeignStatus` (new Core provisional), `BackendTLSPolicyPreserveForeignStatus` (new Extended provisional).
+
+**Current gap:**
+- `crates/minkgw-controller/src/reconcilers/gateway.rs` (lines 1243–1270): `all_current_conditions` collects *every* condition on `gw.status.conditions` and `gw.status.listeners[].conditions` (including foreign condition types like `conformance.gateway.networking.k8s.io/StaleCondition`) and diffs against `all_desired_conditions` (which only contains `minkgw`'s own condition types).
+- Result: `conditions_equal` returns `false` on every reconcile, causing an infinite status-patch loop whenever a foreign condition exists.
+- Also verify whether Server-Side Apply (`Patch::Apply("minkgw").force()`) on `Gateway`, `HTTPRoute` (`merge_route_parents`), and `BackendTLSPolicy` preserves foreign entries' exact `lastTransitionTime` without modification.
+
+**Work items:**
+1. In `crates/minkgw-controller/src/reconcilers/gateway.rs`, define the exact sets of condition types owned by `minkgw`:
+   - Gateway level: `Accepted`, `Programmed`, `ResolvedRefs`, `InsecureFrontendValidationMode`.
+   - Listener level: `Accepted`, `Programmed`, `Conflicted`, `ResolvedRefs`.
+2. Filter `all_current_conditions` to only owned condition types before comparing with `all_desired_conditions`.
+3. Confirm SSA behavior on `Gateway` (`status.conditions` and `status.listeners[].conditions` both have `x-kubernetes-list-type: map` keyed by `type`), and verify `merge_route_parents` (`status.rs`) and `build_status_payload` (`reconcilers/backend_tls_policy.rs`) preserve foreign `lastTransitionTime` verbatim (RFC3339 second-precision round-trip).
+4. Add unit tests in `reconcilers/gateway.rs` asserting foreign conditions on Gateway and Listener status do not trigger spurious status diffs.
+
+**Acceptance criteria:**
+- `GatewayPreserveForeignConditions`, `HTTPRoutePreserveForeignStatus`, and `BackendTLSPolicyPreserveForeignStatus` all pass with 0 skips and no reconcile loop.
+
+---
+
+### Task 6: Verify Existing-Behavior v1.7.0 Tests
+
+Verify the remaining new/modified tests that are expected to pass with `minkgw`'s current implementation:
+- `GatewaySecretMissingReferenceGrant` (cross-ns nonexistent Secret without grant -> `RefNotPermitted`; already ordered before Secret lookup in `reconcilers/gateway.rs`).
+- `HTTPRouteRetry` (new `attempts: 0` test cases; `http_route.rs` preserves `Some(0)` and defaults `None` -> `1`, `rama/proxy.rs` skips retries when `max_retries == 0`).
+- `HTTPRouteRetryWithRequestTimeout` & `HTTPRouteRetryWithBackendTimeout` (provisional; `rama/proxy.rs` already shares `overall_deadline` across retries and applies `backend_request_timeout` per attempt).
+- `HTTPRouteRuleOrder` (identical matches -> first rule wins; invalid backend in first rule -> `500`, must not fall through to second rule).
+- `GRPCRouteMultipleGateways` (shared and dedicated gRPC routes across multiple Gateways).
+- `UDPRoute` (migrated upstream from CoreDNS port 53 to `udp-echo` port 8080) and `TCPRoute` (`v1alpha2` -> `v1` manifests).
+- `RouteMustHaveParents` stricter `observedGeneration` assertion across all route kinds.
+
+Fix any edge case uncovered during live k3s execution (watch `HTTPRouteRuleOrder`'s invalid-first-rule case closely).
+
+---
+
+### Task 7: Full In-Cluster Run, Report Guardrails, and Docs Refresh
+
+**Work items:**
+1. Run full in-cluster conformance suite (`make conformance-image && make conformance-run`) on k3s and verify **140/140 passed, 0 failed, 0 skipped**.
+2. Update `deploy/conformance/extract-report.py`:
+   - `EXPECTED_GATEWAY_API_VERSION = "v1.7.0"`
+   - Update `EXPECTED_PROFILES` core/extended pass counts from the verified v1.7.0 report.
+   - Add the 10 new test names to `EXPECTED_CASES`:
+     - `BackendTLSPolicyGRPCRoute`
+     - `BackendTLSPolicyPreserveForeignStatus`
+     - `BackendTLSPolicyTLSRouteTerminate`
+     - `GRPCRouteMultipleGateways`
+     - `GatewayNameMaximumLength`
+     - `GatewayPreserveForeignConditions`
+     - `HTTPRoutePreserveForeignStatus`
+     - `HTTPRouteRetryWithBackendTimeout`
+     - `HTTPRouteRetryWithRequestTimeout`
+     - `HTTPRouteRuleOrder`
+3. Run `python3 .github/scripts/test_conformance_scripts.py -v` and verify CI `conformance.yml` passes end-to-end.
+4. Update `README.md` (badge & conformance table), `docs/compliance-matrix.md` (flip planned Tier 1 rows to Supported with updated v1.7.0 date/counts), and `docs/deployment.md`.
+
+---
+
+## Tier 2 Optional Follow-Ups (New Standard Extended Features — +6 Tests)
+
+These are **not required** for a v1.7.0 conformance badge or upstream `Conformant` status, and can be delivered as separate follow-up PRs:
+
+| Feature | Tests | Effort | Implementation Notes |
+|---|---|---|---|
+| `GRPCRouteRequestHeaderModifier` | +1 | ~0.5 day | Wire `GRPCRouteRule.filters` (`RequestHeaderModifier`) in `gateway_types.rs`, `reconcilers/grpc_route.rs` (currently `filters: vec![]`), `store.rs`, and `compiler.rs`. Dataplane already applies `plan.request_headers` to gRPC requests. |
+| `HTTPRouteRetryConnectionError` | +1 | ~0.5–1 day | Graduated to Standard in v1.7.0. `rama/proxy.rs` already retries `AttemptError::Connect`; extend to safely retry TCP connection resets (`AttemptError::Exchange` on reset before response bytes) for retry-configured routes. |
+| `HTTPRouteBackendURLRewrite` | +1 (provisional) | ~0.5–1 day | Add `optional URLRewriteFilter url_rewrite = 5` to `WeightedBackend` in `proto/minkgw/v1/config.proto`, parse `URLRewrite` in `http_route.rs` backendRef filters, and apply per-backend rewrite in `plan.rs` / `rama/proxy.rs`. |
+| `GatewayRouteHostnameIntersectionPrecedence` | +3 (HTTP, gRPC, TLS) | ~1–1.5 days | **High priority for future releases:** upstream notes this is expected to move to Core conformance soon. Track original route hostname specificity alongside intersected hostname in `compiler.rs`, `router.rs`, and `l4_proxy.rs`. |
+
+---
+
+## Optional: Upstream Conformance Report Submission (`kubernetes-sigs/gateway-api`)
+
+Once Tier 1 passes on a tagged `minkgw` release (e.g., `v0.5.0`), open a PR to `kubernetes-sigs/gateway-api` adding:
+1. `conformance/list/implementations/minkgw-minkgw/details.yaml` (`ImplementationListDetails` matching `organization: minkgw`, `project: minkgw`).
+2. `conformance/reports/v1.7/minkgw-minkgw/README.md` (table of contents + reproduction steps) and `<channel>-<release-tag>-default-report.yaml` generated unmodified by the conformance suite.
