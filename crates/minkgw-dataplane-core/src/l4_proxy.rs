@@ -566,7 +566,15 @@ pub async fn connect_upstream_within(
     addr: &str,
     timeout: std::time::Duration,
 ) -> std::io::Result<tokio::net::TcpStream> {
-    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await {
+    with_connect_timeout(addr, timeout, tokio::net::TcpStream::connect(addr)).await
+}
+
+async fn with_connect_timeout(
+    addr: &str,
+    timeout: std::time::Duration,
+    connect: impl std::future::Future<Output = std::io::Result<tokio::net::TcpStream>>,
+) -> std::io::Result<tokio::net::TcpStream> {
+    match tokio::time::timeout(timeout, connect).await {
         Ok(result) => result,
         Err(_) => Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -1055,17 +1063,36 @@ mod tests {
         assert_eq!(&buf[..n], b"GET / HTTP/1.1\r\n", "no bytes consumed before hand-off");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn backend_connect_is_bounded() {
-        // 192.0.2.0/24 (TEST-NET-1) is unroutable: SYNs go unanswered.
-        let err = connect_upstream_within("192.0.2.1:9", std::time::Duration::from_millis(200))
+        let budget = std::time::Duration::from_millis(200);
+        let start = tokio::time::Instant::now();
+        let connect = with_connect_timeout("test", budget, std::future::pending());
+        let err = tokio::time::timeout(budget + std::time::Duration::from_millis(2), connect)
             .await
-            .expect_err("unanswered SYN must time out");
-        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
-        // A live listener connects normally.
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap().to_string();
-        connect_upstream_within(&addr, std::time::Duration::from_secs(2)).await.unwrap();
+            .expect("the connect deadline must fire")
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= budget, "deadline fired early");
+    }
+
+    #[tokio::test]
+    async fn backend_connect_preserves_refusal() {
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        let err = with_connect_timeout("test", UPSTREAM_CONNECT_TIMEOUT, std::future::ready(Err(refused)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+    }
+
+    #[tokio::test]
+    async fn backend_connect_reaches_a_local_listener() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = connect_upstream_within(&addr.to_string(), UPSTREAM_CONNECT_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), addr);
     }
 
     #[tokio::test]

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use log;
 use tokio::sync::watch;
@@ -3129,37 +3130,33 @@ mod tests {
         handle.abort();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn compilation_loop_still_compiles_under_continuous_churn() {
-        // Writes that never go quiet must not starve the loop: the quiet
-        // period is capped at COMPILE_DEBOUNCE.
         let store = Arc::new(ConfigStore::new());
-        let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
-        let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx));
-        tokio::time::sleep(COMPILE_QUIET * 2).await;
-        let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
-        let churn = tokio::spawn({
-            let store = Arc::clone(&store);
-            let gw_key = gw_key.clone();
-            async move {
-                // Writes closer together than COMPILE_QUIET, for ~360 ms.
-                for i in 0u16..360 {
-                    let ports: Vec<u16> = (0..=i % 7).map(|p| 80 + p).collect();
-                    store.insert_and_notify(&store.gateways, gw_key.clone(), bench_gateway(&ports));
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+        let (tx, rx) = watch::channel(CompiledConfig::default());
+        let mut worker = std::pin::pin!(compilation_loop(Arc::clone(&store), tx));
+        let key = NamespacedName { namespace: "default".into(), name: "gw".into() };
+        let mut port: u16 = 8000;
+        let tick = COMPILE_QUIET / 2;
+
+        for window in 1..=3 {
+            let deadline = Instant::now() + COMPILE_DEBOUNCE;
+            loop {
+                // Each write has a distinct fingerprint. Poll the real loop after
+                // every notification so the test controls time and task ordering.
+                port += 1;
+                store.insert_and_notify(&store.gateways, key.clone(), bench_gateway(&[port]));
+                assert!(futures::poll!(&mut worker).is_pending());
+                if Instant::now() == deadline {
+                    break;
                 }
+                assert_eq!(rx.borrow().version, window - 1, "burst should coalesce");
+                tokio::time::advance(tick.min(deadline - Instant::now())).await;
             }
-        });
-        let mut compiles = 0;
-        while tokio::time::timeout(COMPILE_DEBOUNCE * 3, rx.changed()).await.is_ok() {
-            rx.borrow_and_update();
-            compiles += 1;
+            let published = rx.borrow();
+            assert_eq!(published.version, window, "continuous writes must not starve publication");
+            assert_eq!(published.listeners[0].port, u32::from(port));
         }
-        churn.await.unwrap();
-        // ~360 ms of writes 1 ms apart: at least one compile per cap window, far fewer than writes.
-        assert!(compiles >= 3, "loop starved under churn: {compiles} compiles");
-        assert!(compiles <= 12, "quiet period not coalescing: {compiles} compiles");
-        handle.abort();
     }
 
     #[tokio::test]

@@ -34,4 +34,5 @@ rand = "0.10"
 zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true }
