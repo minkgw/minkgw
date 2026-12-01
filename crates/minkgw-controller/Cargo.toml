@@ -1,0 +1,41 @@
+[package]
+name = "minkgw-controller"
+version = "0.4.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Kubernetes Gateway API controller for minkgw"
+license = "Apache-2.0"
+repository = "https://github.com/minkgw/minkgw"
+keywords = ["kubernetes", "gateway-api", "controller", "networking"]
+categories = ["network-programming"]
+
+[dependencies]
+minkgw-types = { path = "../minkgw-types" }
+tonic = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+dashmap = { workspace = true }
+prost = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }
+futures = { workspace = true }
+kube = { workspace = true }
+k8s-openapi = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+schemars = { workspace = true }
+regex = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+serde_yaml_ng = { workspace = true }
+http = { workspace = true }
+tower = { version = "0.5", features = ["util"] }
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "pipeline"
+harness = false

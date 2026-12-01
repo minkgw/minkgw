@@ -1,12 +1,12 @@
 apiVersion: v2
-name: portus-gateway
-description: Portus Gateway - Kubernetes Gateway API implementation in Rust
+name: minkgw
+description: minkgw - Kubernetes Gateway API implementation in Rust
 type: application
 version: 0.4.0
 appVersion: "0.4.0"
-home: https://github.com/Portus-Gateway/Portus
+home: https://github.com/minkgw/minkgw
 sources:
-  - https://github.com/Portus-Gateway/Portus
+  - https://github.com/minkgw/minkgw
 keywords:
   - gateway-api
   - ingress

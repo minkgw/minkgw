@@ -14,14 +14,14 @@ COPY proto/ proto/
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=cargo-target-dataplane-release,target=/src/target \
-    cargo build --release -p portus-dataplane \
-    && mkdir -p /out && cp /src/target/release/portus-dataplane /out/portus-dataplane
+    cargo build --release -p minkgw-dataplane \
+    && mkdir -p /out && cp /src/target/release/minkgw-dataplane /out/minkgw-dataplane
 
 FROM scratch
 
-COPY --from=builder /out/portus-dataplane /dataplane
+COPY --from=builder /out/minkgw-dataplane /dataplane
 COPY --from=builder --chown=1000:1000 /tmp /tmp
-# Trust roots for standalone ACME's connection to the CA (Let's Encrypt).
+# System CA roots for outbound TLS (upstream HTTPS, OTLP exporter).
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
 USER 1000

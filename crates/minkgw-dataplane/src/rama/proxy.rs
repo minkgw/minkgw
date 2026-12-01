@@ -1,0 +1,883 @@
+//! The Rama request service: the core plans the request, this carries it
+//! out with Rama's HTTP client.
+//!
+//! Rama 0.4 has its own HTTP types (headers, method, URI) rather than the
+//! `http` crate's, so the core's header traits are implemented here on thin
+//! newtypes and nothing is copied per request beyond what forwarding needs.
+
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use log::{info, warn};
+use rama::error::BoxError;
+use rama::extensions::ExtensionsRef;
+use rama::http::body::util::{BodyExt, Full};
+use rama::http::header::{CONNECTION, CONTENT_LENGTH, HOST, UPGRADE, X_FORWARDED_FOR, X_REAL_IP};
+use rama::http::io::upgrade::handle_upgrade;
+use rama::http::{Body, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, StreamingBody, Version};
+use rama::net::address::{Authority, Host};
+use rama::net::client::{ConnectionError, ConnectionErrorDomain};
+use rama::net::stream::SocketInfo;
+use rama::net::uri::Uri;
+use rama::net::Protocol;
+use rama::tls::client::{ServerVerifyMode, TlsClientAuth, TlsServerName, TlsServerVerify};
+use rama::tls::rustls::client::RustlsServerCertVerifier;
+use rama::tls::SecureTransport;
+use rama::Service;
+
+use minkgw_dataplane_core::metrics::{status_label, ProxyMetrics};
+use minkgw_dataplane_core::outlier::Outliers;
+use minkgw_dataplane_core::plan::{
+    apply_cors_response_headers, plan_request, Forward, HeaderSink, Plan, Reply, RequestFacts,
+};
+use minkgw_dataplane_core::router::{access_log_enabled, should_retry_status, RequestHeaders, SnapshotSlot};
+use minkgw_dataplane_core::types::BackendProtocol;
+
+use super::client::{Upstream, UpstreamTarget};
+use super::tls::{client_auth_for, upstream_tls_for};
+
+/// Request bodies up to this size are buffered when the route allows retries,
+/// so a failed attempt can be replayed. Larger bodies stream and get one
+/// attempt.
+const RETRY_BUFFER_MAX: u64 = 64 * 1024;
+
+/// Read view of Rama's header map for the core.
+struct Headers<'a>(&'a HeaderMap);
+
+impl RequestHeaders for Headers<'_> {
+    fn get(&self, name: &str) -> Option<&[u8]> {
+        self.0.get(name).map(|v| v.as_bytes())
+    }
+    fn for_each(&self, f: &mut dyn FnMut(&str, &[u8])) {
+        for (name, value) in self.0.iter() {
+            f(name.as_str(), value.as_bytes());
+        }
+    }
+}
+
+/// Write view of Rama's header map for the core's mutations.
+struct HeadersMut<'a>(&'a mut HeaderMap);
+
+fn rama_name(name: &http::HeaderName) -> Option<HeaderName> {
+    HeaderName::from_bytes(name.as_str().as_bytes()).ok()
+}
+
+fn rama_value(value: &http::HeaderValue) -> Option<HeaderValue> {
+    HeaderValue::from_bytes(value.as_bytes()).ok()
+}
+
+impl HeaderSink for HeadersMut<'_> {
+    fn get(&self, name: &http::HeaderName) -> Option<&[u8]> {
+        self.0.get(name.as_str()).map(|v| v.as_bytes())
+    }
+    fn insert(&mut self, name: http::HeaderName, value: http::HeaderValue) {
+        if let (Some(n), Some(v)) = (rama_name(&name), rama_value(&value)) {
+            self.0.insert(n, v);
+        }
+    }
+    fn append(&mut self, name: http::HeaderName, value: http::HeaderValue) {
+        if let (Some(n), Some(v)) = (rama_name(&name), rama_value(&value)) {
+            self.0.append(n, v);
+        }
+    }
+    fn remove(&mut self, name: &http::HeaderName) {
+        self.0.remove(name.as_str());
+    }
+}
+
+pub struct ProxyService {
+    snapshot: SnapshotSlot,
+    metrics: Arc<ProxyMetrics>,
+    outliers: Arc<Outliers>,
+    client: Upstream,
+}
+
+impl ProxyService {
+    pub fn new(
+        snapshot: SnapshotSlot,
+        metrics: Arc<ProxyMetrics>,
+        outliers: Arc<Outliers>,
+        client: Upstream,
+    ) -> Self {
+        Self { snapshot, metrics, outliers, client }
+    }
+}
+
+impl Service<Request> for ProxyService {
+    type Output = Response;
+    type Error = Infallible;
+
+    async fn serve(&self, req: Request) -> Result<Self::Output, Self::Error> {
+        Ok(self.handle(req).await)
+    }
+}
+
+/// The parts of the downstream request the upstream attempts are built from.
+struct Incoming {
+    method: Method,
+    version: Version,
+    /// The downstream URI; each attempt sends it with the backend as authority.
+    uri: Uri,
+}
+
+#[derive(Debug, PartialEq)]
+enum AttemptError {
+    /// Nothing reached the backend (dial, TLS handshake).
+    Connect(String),
+    /// Our own deadline fired.
+    Timeout,
+    /// The exchange failed after the connection was up.
+    Exchange(String),
+    /// The request body grew past the route's limit while streaming.
+    BodyTooLarge,
+}
+
+impl ProxyService {
+    async fn handle(&self, req: Request) -> Response {
+        let start = Instant::now();
+
+        let socket = req.extensions().get_ref::<SocketInfo>().map(|s| (s.local_addr(), s.peer_addr()));
+        let local_port = socket.and_then(|(local, _)| local).map(|a| a.port).unwrap_or(80);
+        let peer_ip: Option<IpAddr> = socket.map(|(_, peer)| peer.ip_addr);
+        let sni: Option<String> = req
+            .extensions()
+            .get_ref::<SecureTransport>()
+            .and_then(|s| s.client_hello())
+            .and_then(|h| h.ext_server_name())
+            .map(|d| d.as_str().to_string());
+        let socket_is_tls = req.extensions().contains::<SecureTransport>();
+
+        // The Host value is a cheap handle on the request's own bytes; only an
+        // HTTP/2 request without one copies the URI's host.
+        let host_header: Option<HeaderValue> = req.headers().get(HOST).filter(|v| v.to_str().is_ok()).cloned();
+        let uri_host: Option<String> = match host_header {
+            Some(_) => None,
+            None => req.uri().host().map(|h| h.to_string()),
+        };
+        let raw_host: &str = host_header.as_ref().and_then(|v| v.to_str().ok()).or(uri_host.as_deref()).unwrap_or("");
+        let host = raw_host.split(':').next().unwrap_or(raw_host);
+
+        let (plan, logged) = {
+            let path: std::borrow::Cow<'_, str> =
+                req.uri().path().map(|p| p.as_encoded_str()).unwrap_or(std::borrow::Cow::Borrowed("/"));
+            let query: Option<std::borrow::Cow<'_, str>> = req.uri().query().map(|q| q.as_encoded_str());
+            let target: std::borrow::Cow<'_, str> = match &query {
+                Some(q) => std::borrow::Cow::Owned(format!("{path}?{q}")),
+                None => std::borrow::Cow::Borrowed(&path),
+            };
+            let snap = self.snapshot.load();
+            let facts = RequestFacts {
+                host,
+                path: &path,
+                path_and_query: &target,
+                query: query.as_deref(),
+                method: req.method().as_str(),
+                headers: &Headers(req.headers()),
+                local_port,
+                socket_is_tls,
+                sni: sni.as_deref(),
+                peer_ip,
+            };
+            match plan_request(&snap, facts, &self.metrics).await {
+                Plan::Respond(reply) => {
+                    let status = reply.status;
+                    self.metrics.request_total.with_label_values(&["no_route", status_label(status).as_str(), "http"]).inc();
+                    self.metrics.request_duration.with_label_values(&["no_route", "http"]).observe(start.elapsed().as_secs_f64());
+                    access_log(peer_ip, req.method().as_str(), &path, "no_route", status, start);
+                    return reply_response(reply);
+                }
+                Plan::Forward(plan) => {
+                    let logged = access_log_enabled().then(|| (req.method().as_str().to_string(), path.into_owned()));
+                    (plan, logged)
+                }
+            }
+        };
+
+        // HTTP/2 carries the authority in `:authority`, not a `Host` header;
+        // the backend must still see the client's authority, not ours.
+        let authority = if req.headers().contains_key(HOST) {
+            None
+        } else {
+            req.uri().authority().map(|a| a.to_string())
+        };
+
+        let response = self.forward(req, &plan, peer_ip, authority).await;
+        let status = response.status().as_u16();
+        let host_label = plan.service_name.as_ref();
+        plan.finish(status);
+        plan.metrics.duration.observe(start.elapsed().as_secs_f64());
+        if let Some((method, path)) = &logged {
+            access_log(peer_ip, method, path, host_label, status, start);
+        }
+        response
+    }
+
+    async fn forward(
+        &self,
+        req: Request,
+        plan: &Forward,
+        peer_ip: Option<IpAddr>,
+        authority: Option<String>,
+    ) -> Response {
+        let Some(pool) = plan.pool.as_ref() else {
+            return status_response(StatusCode::INTERNAL_SERVER_ERROR);
+        };
+
+        // An HTTP/1 upgrade (WebSocket): once the backend answers 101 the two
+        // upgraded byte streams are joined. The downstream half is only
+        // available after the 101 has been written, so it is taken as a future
+        // now and awaited in a spawned task.
+        let is_upgrade = req.version() <= Version::HTTP_11
+            && req
+                .headers()
+                .get(CONNECTION)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")))
+            && req.headers().contains_key(UPGRADE);
+        let downstream_upgrade = is_upgrade.then(|| handle_upgrade(&req));
+
+        let (parts, body) = req.into_parts();
+        // Content-Length bodies were checked when planning; this bounds the
+        // chunked and streamed ones as they flow to the backend.
+        let body = if plan.max_request_body_bytes > 0 {
+            body.limited(usize::try_from(plan.max_request_body_bytes).unwrap_or(usize::MAX))
+        } else {
+            body
+        };
+        let method = parts.method;
+        let version = parts.version;
+        let uri = parts.uri;
+        let mut headers = parts.headers;
+        if let Some(authority) = authority
+            && !headers.contains_key(HOST)
+            && let Ok(v) = HeaderValue::from_str(&authority)
+        {
+            headers.insert(HOST, v);
+        }
+
+        // Headers the backend sees: forwarded-for, host rewrite and the
+        // route's mutations, applied once; retries reuse the result.
+        if let Some(ip) = peer_ip
+            && let Ok(ip_value) = HeaderValue::from_str(&ip_text(ip))
+        {
+            let xff = match headers.get(X_FORWARDED_FOR) {
+                Some(existing) => {
+                    let mut merged = existing.as_bytes().to_vec();
+                    merged.extend_from_slice(b", ");
+                    merged.extend_from_slice(ip_value.as_bytes());
+                    HeaderValue::from_bytes(&merged).unwrap_or_else(|_| ip_value.clone())
+                }
+                None => ip_value.clone(),
+            };
+            headers.insert(X_FORWARDED_FOR, xff);
+            headers.insert(X_REAL_IP, ip_value);
+        }
+        if let Some(new_host) = &plan.rewrite_hostname
+            && let Ok(v) = HeaderValue::from_str(new_host)
+        {
+            headers.insert(HOST, v);
+        }
+        plan.request_headers.apply(&mut HeadersMut(&mut headers));
+        plan.apply_trace(&mut HeadersMut(&mut headers));
+
+        // Overall deadline for the entire request across body buffering and
+        // retries (HTTPRoute `timeouts.request`).
+        let overall_deadline = plan.request_timeout.map(|d| Instant::now() + d);
+
+        // Bodies are buffered for replay only when the route retries and the
+        // body is small; otherwise the body streams once and there is no retry.
+        let mut streaming: Option<Body> = None;
+        let mut buffered: Option<Bytes> = None;
+        let small = StreamingBody::size_hint(&body).exact().is_some_and(|n| n <= RETRY_BUFFER_MAX);
+        if plan.max_retries > 0 && small {
+            let collect = body.collect();
+            let collected = match overall_deadline {
+                Some(dl) => match tokio::time::timeout_at(tokio::time::Instant::from_std(dl), collect).await {
+                    Ok(res) => res,
+                    Err(_) => return status_response(StatusCode::GATEWAY_TIMEOUT),
+                },
+                None => collect.await,
+            };
+            match collected {
+                Ok(collected) => buffered = Some(collected.to_bytes()),
+                Err(_) => return status_response(StatusCode::BAD_REQUEST),
+            }
+        } else {
+            streaming = Some(body);
+        }
+        let retrying = buffered.is_some();
+        let mut retries_left = if retrying { plan.max_retries } else { 0 };
+        let mut incoming = Incoming { method, version, uri };
+
+        let (mut response, response_deadline) = loop {
+            let now = Instant::now();
+            let attempt_deadline = match minkgw_dataplane_core::plan::attempt_timeout(
+                overall_deadline,
+                plan.backend_request_timeout,
+                now,
+            ) {
+                minkgw_dataplane_core::plan::AttemptTimeout::None => None,
+                minkgw_dataplane_core::plan::AttemptTimeout::Duration(d) => Some(now + d),
+                minkgw_dataplane_core::plan::AttemptTimeout::Expired => {
+                    break (
+                        status_response(if plan.has_timeout {
+                            StatusCode::GATEWAY_TIMEOUT
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        }),
+                        None,
+                    );
+                }
+            };
+            let Some(backend) = pool.select() else {
+                return status_response(StatusCode::INTERNAL_SERVER_ERROR);
+            };
+            let body = match (&buffered, streaming.take()) {
+                (Some(b), _) => Body::new(Full::new(b.clone())),
+                (None, Some(b)) => b,
+                (None, None) => return status_response(StatusCode::BAD_GATEWAY),
+            };
+            // The single-attempt path moves the headers and the URI (a shared
+            // URI would be copied when its authority is set); only a retrying
+            // request pays for clones.
+            let (attempt_headers, attempt_uri) = if retrying {
+                (headers.clone(), incoming.uri.clone())
+            } else {
+                (std::mem::take(&mut headers), std::mem::take(&mut incoming.uri))
+            };
+            let (upstream, target) = self.upstream_request(&incoming, attempt_uri, attempt_headers, plan, backend, body);
+            match self.attempt(upstream, target, attempt_deadline).await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    if let Some(out) = self.outliers.responded(pool, &backend, status) {
+                        self.note_ejection(plan, &backend, out, &format!("{status} responses in a row"));
+                    }
+                    if should_retry_status(status, &plan.retry_codes, retries_left) {
+                        retries_left -= 1;
+                        info!("upstream {} answered {status}, retrying ({retries_left} left)", plan.service_name);
+                        continue;
+                    }
+                    break (resp, attempt_deadline);
+                }
+                Err(AttemptError::Connect(why)) => {
+                    self.metrics.upstream_connect_errors_total.with_label_values(&[plan.service_name.as_ref()]).inc();
+                    if let Some(out) = self.outliers.connect_failed(pool, &backend) {
+                        self.note_ejection(plan, &backend, out, "a connect failure");
+                    }
+                    if retries_left > 0 {
+                        retries_left -= 1;
+                        warn!("upstream connect failed for {} ({why}), retrying ({retries_left} left)", plan.service_name);
+                        continue;
+                    }
+                    warn!("upstream connect failed for {}: {why}", plan.service_name);
+                    break (status_response(StatusCode::BAD_GATEWAY), None);
+                }
+                Err(AttemptError::Timeout) => {
+                    break (
+                        status_response(if plan.has_timeout {
+                            StatusCode::GATEWAY_TIMEOUT
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        }),
+                        None,
+                    );
+                }
+                Err(AttemptError::Exchange(why)) => {
+                    warn!("upstream exchange with {} failed: {why}", plan.service_name);
+                    break (status_response(StatusCode::BAD_GATEWAY), None);
+                }
+                Err(AttemptError::BodyTooLarge) => {
+                    let mut resp = status_response(StatusCode::PAYLOAD_TOO_LARGE);
+                    // The unread remainder of the body would otherwise be
+                    // parsed as the next request on this connection.
+                    resp.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
+                    break (resp, None);
+                }
+            }
+        };
+
+        if response.status() == StatusCode::SWITCHING_PROTOCOLS
+            && let Some(downstream) = downstream_upgrade
+        {
+            let upstream = handle_upgrade(&response);
+            let service = plan.service_name.clone();
+            tokio::spawn(async move {
+                match tokio::join!(downstream, upstream) {
+                    (Ok(mut down), Ok(mut up)) => {
+                        if let Err(e) = tokio::io::copy_bidirectional(&mut down, &mut up).await {
+                            log::debug!("upgraded connection to {service} ended: {e}");
+                        }
+                    }
+                    (d, u) => warn!(
+                        "upgrade to {service} not completed: downstream {:?}, upstream {:?}",
+                        d.err().map(|e| e.to_string()),
+                        u.err().map(|e| e.to_string())
+                    ),
+                }
+            });
+            return response;
+        }
+
+        // Gateway API defines request and backendRequest timeouts through
+        // receipt of the full backend response body, not just response headers.
+        if let Some(dl) = response_deadline
+            && !response.body().is_end_stream()
+        {
+            let remaining = dl.saturating_duration_since(Instant::now());
+            response = response.map(|body| {
+                Body::new(rama::http::layer::timeout::DeadlineBody::new(remaining, body))
+            });
+        }
+
+        let mut sink = HeadersMut(response.headers_mut());
+        plan.response_headers.apply(&mut sink);
+        if let Some((origin, cors, has_credentials)) = &plan.cors {
+            apply_cors_response_headers(&mut sink, origin, cors, *has_credentials);
+        }
+        response
+    }
+
+    async fn attempt(&self, req: Request, target: UpstreamTarget, deadline: Option<Instant>) -> Result<Response, AttemptError> {
+        let fut = self.client.send(req, target);
+        let result = match deadline {
+            Some(dl) => match tokio::time::timeout_at(tokio::time::Instant::from_std(dl), fut).await {
+                Ok(r) => r,
+                Err(_) => return Err(AttemptError::Timeout),
+            },
+            None => fut.await,
+        };
+        result.map_err(|e| classify(&e))
+    }
+
+    /// The request one attempt sends and where it goes: same method and
+    /// target, the backend as the URI authority, the prepared headers, and
+    /// the TLS parameters as request extensions (read only when dialling).
+    fn upstream_request(
+        &self,
+        incoming: &Incoming,
+        uri: Uri,
+        headers: HeaderMap,
+        plan: &Forward,
+        backend: SocketAddr,
+        body: Body,
+    ) -> (Request, UpstreamTarget) {
+        let use_tls = plan.backend_tls.is_some() || plan.upstream_tls;
+        // The downstream URI with the backend as authority: path and query
+        // pass through untouched, no string round-trip. A URL rewrite is the
+        // one case that re-parses.
+        let mut uri = match &plan.rewrite_path {
+            Some(path) => format!("http://{backend}{path}").parse().unwrap_or(uri),
+            None => uri,
+        };
+        uri.set_scheme(if use_tls { Protocol::HTTPS } else { Protocol::HTTP });
+        uri.set_authority(Authority::from(backend));
+        let h2 = matches!(plan.protocol, BackendProtocol::Grpc | BackendProtocol::H2c);
+        let version = if h2 {
+            Version::HTTP_2
+        } else if incoming.version == Version::HTTP_2 {
+            Version::HTTP_11
+        } else {
+            incoming.version
+        };
+
+        let mut req = Request::new(body);
+        *req.method_mut() = incoming.method.clone();
+        *req.uri_mut() = uri;
+        *req.version_mut() = version;
+        *req.headers_mut() = headers;
+
+        let ext = req.extensions();
+        let mut tls_key: u64 = 0;
+        if use_tls {
+            let sni = plan.backend_tls.as_ref().map(|b| b.hostname.as_ref()).unwrap_or(plan.upstream_sni.as_ref());
+            if !sni.is_empty()
+                && let Ok(host) = Host::try_from(sni)
+            {
+                ext.insert(TlsServerName(host));
+            }
+            match plan.backend_tls.as_deref() {
+                Some(btls) => {
+                    let view = upstream_tls_for(btls);
+                    ext.insert(view.trust.clone());
+                    if let Some(verifier) = &view.verifier {
+                        ext.insert(RustlsServerCertVerifier(Arc::clone(verifier)));
+                    }
+                    tls_key ^= view.key;
+                }
+                None if !plan.upstream_verify => {
+                    ext.insert(TlsServerVerify(ServerVerifyMode::Disable));
+                    tls_key ^= 1;
+                }
+                None => {}
+            }
+            if let Some(identity) = plan.client_identity.as_ref() {
+                if let Some(auth) = client_auth_for(identity).as_ref() {
+                    ext.insert(TlsClientAuth(auth.clone()));
+                }
+                tls_key ^= (Arc::as_ptr(identity) as usize as u64).rotate_left(17);
+            }
+            // Plaintext and TLS never share a key even when nothing else differs.
+            tls_key |= 1 << 63;
+        }
+        (req, UpstreamTarget { addr: backend, tls: use_tls, tls_key, h2 })
+    }
+
+    fn note_ejection(&self, plan: &Forward, addr: &SocketAddr, out: Duration, why: &str) {
+        let svc = plan.service_name.as_ref();
+        self.metrics.upstream_ejections_total.with_label_values(&[svc]).inc();
+        warn!("ejected {addr} from {svc}:{} for {out:?} after {why}", plan.port);
+    }
+}
+
+/// An IP address as text without a heap allocation (an IPv6 address is at
+/// most 39 characters).
+fn ip_text(ip: IpAddr) -> arrayvec::ArrayString<45> {
+    let mut buf = arrayvec::ArrayString::<45>::new();
+    let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("{ip}"));
+    buf
+}
+
+fn access_log(peer_ip: Option<IpAddr>, method: &str, path: &str, host: &str, status: u16, start: Instant) {
+    if access_log_enabled() {
+        info!(
+            target: "minkgw_dataplane::access",
+            "{} {} {} {} {} {:.3}s",
+            peer_ip.map(|ip| ip.to_string()).unwrap_or_else(|| "-".into()),
+            method,
+            path,
+            host,
+            status,
+            start.elapsed().as_secs_f64()
+        );
+    }
+}
+
+/// Connection-phase failures (dial, TLS) are distinguished from failures of
+/// an established exchange so retries and outlier ejection only fire when
+/// the backend never answered.
+fn classify(err: &BoxError) -> AttemptError {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
+    while let Some(e) = cur {
+        if let Some(ce) = e.downcast_ref::<ConnectionError>() {
+            return match ce.domain() {
+                ConnectionErrorDomain::Transport | ConnectionErrorDomain::Application => AttemptError::Connect(ce.to_string()),
+                _ => AttemptError::Exchange(ce.to_string()),
+            };
+        }
+        if e.downcast_ref::<tokio::time::error::Elapsed>().is_some() {
+            return AttemptError::Timeout;
+        }
+        if e.downcast_ref::<rama::http::body::util::LengthLimitError>().is_some() {
+            return AttemptError::BodyTooLarge;
+        }
+        cur = e.source();
+    }
+    AttemptError::Exchange(err.to_string())
+}
+
+fn reply_response(reply: Reply) -> Response {
+    let mut resp = Response::new(Body::new(Full::new(reply.body)));
+    *resp.status_mut() = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    for (name, value) in &reply.headers {
+        if let (Some(n), Some(v)) = (rama_name(name), rama_value(value)) {
+            resp.headers_mut().insert(n, v);
+        }
+    }
+    if !reply.keepalive {
+        resp.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+    resp
+}
+
+fn status_response(status: StatusCode) -> Response {
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_body_over_the_route_limit_is_classified_as_too_large_wherever_it_sits_in_the_chain() {
+        let over = Body::new(Full::new(Bytes::from_static(b"0123456789"))).limited(4);
+        let direct: BoxError = Box::new(over.collect().await.expect_err("the limited body errors"));
+        assert_eq!(classify(&direct), AttemptError::BodyTooLarge);
+        #[derive(Debug)]
+        struct Wrapped(BoxError);
+        impl std::fmt::Display for Wrapped {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "sending request body")
+            }
+        }
+        impl std::error::Error for Wrapped {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(self.0.as_ref())
+            }
+        }
+        let inner: BoxError = Box::new(Body::new(Full::new(Bytes::from_static(b"0123456789"))).limited(4).collect().await.err().unwrap());
+        let nested: BoxError = Box::new(Wrapped(inner));
+        assert_eq!(classify(&nested), AttemptError::BodyTooLarge);
+        let other: BoxError = "connection reset".into();
+        assert!(matches!(classify(&other), AttemptError::Exchange(_)));
+    }
+
+    async fn spawn_delayed_backend(
+        steps: Vec<(Duration, u16, Duration)>,
+    ) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let step_idx = hits_bg.fetch_add(1, Ordering::SeqCst);
+                let (header_delay, code, body_delay) = steps
+                    .get(step_idx)
+                    .copied()
+                    .unwrap_or_else(|| *steps.last().unwrap_or(&(Duration::ZERO, 200, Duration::ZERO)));
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    if !header_delay.is_zero() {
+                        tokio::time::sleep(header_delay).await;
+                    }
+                    let head = format!(
+                        "HTTP/1.1 {code} OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
+                    );
+                    if stream.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                    if !body_delay.is_zero() {
+                        tokio::time::sleep(body_delay).await;
+                    }
+                    let _ = stream.write_all(b"ok").await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        (addr, hits)
+    }
+
+    fn test_metrics() -> Arc<ProxyMetrics> {
+        static METRICS: std::sync::OnceLock<Arc<ProxyMetrics>> = std::sync::OnceLock::new();
+        Arc::clone(METRICS.get_or_init(|| Arc::new(ProxyMetrics::new())))
+    }
+
+    fn test_proxy_and_plan(
+        addr: SocketAddr,
+        request_timeout: Option<Duration>,
+        backend_request_timeout: Option<Duration>,
+        max_retries: u32,
+        retry_codes: Vec<u16>,
+    ) -> (ProxyService, Forward) {
+        use minkgw_dataplane_core::metrics::RouteMetrics;
+        use minkgw_dataplane_core::outlier::OutlierConfig;
+        use minkgw_dataplane_core::plan::HeaderMutations;
+        use minkgw_dataplane_core::pool::Pool;
+        use rama::rt::Executor;
+
+        let metrics = test_metrics();
+        let service_name: Arc<str> = Arc::from("slow-backend");
+        let route_metrics = Arc::new(RouteMetrics::new(&metrics, &service_name, "http"));
+        let proxy = ProxyService::new(
+            SnapshotSlot::default(),
+            metrics,
+            Arc::new(Outliers::new(OutlierConfig::default())),
+            Upstream::new(Executor::default()),
+        );
+        let plan = Forward {
+            service_name,
+            port: addr.port(),
+            pool: Some(Arc::new(Pool::new([addr]))),
+            backend_tls: None,
+            client_identity: None,
+            upstream_tls: false,
+            upstream_sni: Arc::from(""),
+            upstream_verify: false,
+            protocol: BackendProtocol::Http,
+            backend_request_timeout,
+            request_timeout,
+            has_timeout: request_timeout.is_some() || backend_request_timeout.is_some(),
+            max_retries,
+            retry_codes: Arc::new(retry_codes),
+            max_request_body_bytes: 1024 * 1024,
+            request_headers: HeaderMutations {
+                add: Arc::new(Vec::new()),
+                set: Arc::new(Vec::new()),
+                remove: Arc::new(Vec::new()),
+            },
+            response_headers: HeaderMutations {
+                add: Arc::new(Vec::new()),
+                set: Arc::new(Vec::new()),
+                remove: Arc::new(Vec::new()),
+            },
+            rewrite_path: None,
+            rewrite_hostname: None,
+            cors: None,
+            metrics: route_metrics,
+            trace: None,
+        };
+        (proxy, plan)
+    }
+
+    #[tokio::test]
+    async fn backend_request_timeout_fires_even_when_request_timeout_is_larger() {
+        let (addr, _hits) = spawn_delayed_backend(vec![(Duration::from_millis(700), 200, Duration::ZERO)]).await;
+        let (proxy, plan) = test_proxy_and_plan(
+            addr,
+            Some(Duration::from_secs(10)),
+            Some(Duration::from_millis(120)),
+            0,
+            vec![],
+        );
+        let req = Request::builder().uri("/slow").body(Body::empty()).unwrap();
+        let started = Instant::now();
+        let resp = proxy.forward(req, &plan, None, None).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "expected backendRequest (~120ms) to abort before backend's 700ms reply, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn backend_request_timeout_terminates_slow_response_body_after_headers() {
+        // Backend sends 200 + Content-Length immediately, then stalls 600ms
+        // before sending its 2-byte body. With backendRequest=100ms the body
+        // stream must terminate with an error rather than delivering the body.
+        let (addr, _hits) = spawn_delayed_backend(vec![(Duration::ZERO, 200, Duration::from_millis(600))]).await;
+        let (proxy, plan) = test_proxy_and_plan(
+            addr,
+            Some(Duration::from_secs(10)),
+            Some(Duration::from_millis(100)),
+            0,
+            vec![],
+        );
+        let req = Request::builder().uri("/slow-body").body(Body::empty()).unwrap();
+        let started = Instant::now();
+        let resp = proxy.forward(req, &plan, None, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_res = resp.into_body().collect().await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            body_res.is_err(),
+            "slow response body must error once backendRequest deadline expires"
+        );
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "expected slow body to abort near 100ms, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn overall_request_timeout_terminates_slow_body_after_retry() {
+        // Attempt 1 spends 140ms and returns 500 -> retried.
+        // Attempt 2 sends 200 headers immediately, then stalls 300ms before its
+        // body. Remaining overall budget (~120ms) is tighter than
+        // backendRequest (400ms), so the body must terminate near ~260ms total.
+        let (addr, _hits) = spawn_delayed_backend(vec![
+            (Duration::from_millis(140), 500, Duration::ZERO),
+            (Duration::ZERO, 200, Duration::from_millis(300)),
+        ])
+        .await;
+        let (proxy, plan) = test_proxy_and_plan(
+            addr,
+            Some(Duration::from_millis(260)),
+            Some(Duration::from_millis(400)),
+            2,
+            vec![500],
+        );
+        let req = Request::builder().uri("/retry-slow-body").body(Body::empty()).unwrap();
+        let started = Instant::now();
+        let resp = proxy.forward(req, &plan, None, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_res = resp.into_body().collect().await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            body_res.is_err(),
+            "slow body on retry must be terminated by remaining overall request deadline"
+        );
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "expected overall request deadline (~260ms) to abort slow retry body, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn overall_request_timeout_budget_is_shared_across_retries() {
+        use std::sync::atomic::Ordering;
+
+        // Each attempt sleeps 160ms (< 220ms backendRequest timeout).
+        // Attempt 1 returns 500 -> retried; attempt 2 starts with ~110ms left
+        // of the 270ms overall request budget, so attempt 2 must time out
+        // instead of getting a fresh 270ms window and succeeding with 200.
+        let (addr, hits) = spawn_delayed_backend(vec![
+            (Duration::from_millis(160), 500, Duration::ZERO),
+            (Duration::from_millis(160), 200, Duration::ZERO),
+        ])
+        .await;
+        let (proxy, plan) = test_proxy_and_plan(
+            addr,
+            Some(Duration::from_millis(270)),
+            Some(Duration::from_millis(220)),
+            2,
+            vec![500],
+        );
+        let req = Request::builder().uri("/retry-budget").body(Body::empty()).unwrap();
+        let started = Instant::now();
+        let resp = proxy.forward(req, &plan, None, None).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "second attempt should have started and timed out");
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "overall request budget (~270ms) should cap total retry time, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_succeeds_when_attempts_fit_within_request_and_backend_timeouts() {
+        use std::sync::atomic::Ordering;
+
+        let (addr, hits) = spawn_delayed_backend(vec![
+            (Duration::from_millis(60), 500, Duration::ZERO),
+            (Duration::from_millis(60), 200, Duration::from_millis(20)),
+        ])
+        .await;
+        let (proxy, plan) = test_proxy_and_plan(
+            addr,
+            Some(Duration::from_millis(1000)),
+            Some(Duration::from_millis(300)),
+            2,
+            vec![500],
+        );
+        let req = Request::builder().uri("/retry-ok").body(Body::empty()).unwrap();
+        let resp = proxy.forward(req, &plan, None, None).await;
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.expect("body within deadline succeeds").to_bytes();
+        assert_eq!(body.as_ref(), b"ok");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+}

@@ -27,11 +27,11 @@ Only the latest release receives security updates. We do not backport fixes to o
 
 ## Security Model
 
-Portus has three trust domains with different threat exposure:
+minkgw has three trust domains with different threat exposure:
 
 **Controller (trusted).** Runs inside the Kubernetes cluster with RBAC-scoped access to Gateway API CRDs. It watches Gateways, HTTPRoutes, GRPCRoutes, TLSRoutes, TCPRoutes and UDPRoutes, reconciles them into a compiled configuration, and pushes that config to the dataplane over a gRPC stream. The controller is trusted infrastructure -- compromise of the controller means compromise of the routing configuration.
 
-**gRPC config stream (must be secured).** The config stream between controller and dataplane carries the full compiled routing configuration, including backend addresses, TLS certificate references, and authentication credentials. It runs over mTLS by default: the Helm chart generates a CA and a controller certificate on first install (`grpcTls.secretName` swaps in your own), the controller presents the certificate and requires client certificates signed by the CA, and it copies the Secret into each Gateway's namespace for the dataplane pods it provisions. `grpcTls.enabled=false` sends the stream in plaintext, which is only acceptable for local development.
+**gRPC config stream (must be secured).** The config stream between controller and dataplane carries the full compiled routing configuration, including backend addresses and TLS certificates/keys. It runs over mTLS by default: the Helm chart generates a CA and a controller certificate on first install (`grpcTls.secretName` swaps in your own), the controller presents the certificate and requires client certificates signed by the CA, and it copies the Secret into each Gateway's namespace for the dataplane pods it provisions. `grpcTls.enabled=false` sends the stream in plaintext, which is only acceptable for local development.
 
 **Dataplane (untrusted input).** The dataplane proxy handles external traffic from the internet. It is the primary attack surface. All request parsing, path matching, header inspection, and upstream routing happens here. The dataplane trusts only the compiled config it receives from the controller -- it does not access the Kubernetes API directly.
 
@@ -46,22 +46,15 @@ Portus has three trust domains with different threat exposure:
 - **Restrict access to controller port 50051.** Use a Kubernetes NetworkPolicy to ensure only dataplane pods can reach the controller's gRPC port.
 - **Use ReferenceGrants for cross-namespace references.** Do not rely on namespace boundaries alone -- create explicit ReferenceGrant resources to control which routes can reference which backends and secrets.
 - **Monitor `proxy_tls_cert_expiry_seconds`.** This metric tracks time until TLS certificate expiration on each listener. Alert before certificates expire.
-- **Monitor `proxy_circuit_breaker_state`.** This metric surfaces upstream service health. A persistent open state indicates a backend is failing and traffic is being shed.
 
 ## Security Features
 
-Portus's dataplane includes the following security controls:
+minkgw's dataplane includes the following security controls:
 
-**TLS.** TLS 1.2+ only, implemented with rustls backed by aws-lc-rs (FIPS-capable). No OpenSSL dependency. Certificate selection is SNI-based, with per-listener TLS configuration compiled from Kubernetes Secret references.
-
-**Authentication.** Password verification uses bcrypt with timing-safe comparison via the `subtle` crate, preventing timing side-channel attacks. Credential material is zeroized on drop to limit exposure in memory.
+**TLS.** TLS 1.2+ only, implemented with rustls backed by aws-lc-rs (FIPS-capable). No OpenSSL dependency. Certificate selection is SNI-based, with per-listener TLS configuration compiled from Kubernetes Secret references, and TLS private key material zeroized on drop.
 
 **Header injection prevention.** CRLF sequences in header values are rejected to prevent HTTP response splitting and header injection attacks.
 
-**IP spoofing prevention.** `X-Forwarded-For` handling uses the rightmost-untrusted-hop strategy, which is resistant to spoofing by upstream clients that prepend fake entries to the XFF chain.
-
-**Rate limiting and circuit breakers.** Per-route rate limiting and per-backend circuit breakers are configurable through Gateway API policy resources.
-
-**Request body size limits.** Configurable maximum request body size prevents resource exhaustion from oversized payloads.
+**Request body size limits.** A default 10 MiB maximum request body size prevents resource exhaustion from oversized payloads (enforced on both `Content-Length` and streamed bodies).
 
 **Regex safety.** All regex patterns used in route matching are pre-compiled at config load time and bounded in size to prevent ReDoS attacks.

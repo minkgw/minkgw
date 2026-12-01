@@ -14,12 +14,12 @@ COPY proto/ proto/
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=cargo-target-dataplane-debug,target=/src/target \
-    cargo build -p portus-dataplane \
-    && mkdir -p /out && cp /src/target/debug/portus-dataplane /out/portus-dataplane
+    cargo build -p minkgw-dataplane \
+    && mkdir -p /out && cp /src/target/debug/minkgw-dataplane /out/minkgw-dataplane
 
 FROM alpine:3.21
 
-COPY --from=builder /out/portus-dataplane /dataplane
+COPY --from=builder /out/minkgw-dataplane /dataplane
 COPY --from=builder --chown=1000:1000 /tmp /tmp
 
 USER 1000

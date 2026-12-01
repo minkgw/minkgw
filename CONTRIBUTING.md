@@ -1,13 +1,13 @@
-# Contributing to Portus
+# Contributing to minkgw
 
-Portus is a Kubernetes Gateway API implementation written in Rust, with its data plane on the Rama network stack. Contributions are welcome -- bug fixes, new features, conformance improvements, documentation, and performance work.
+minkgw is a Kubernetes Gateway API implementation written in Rust, with its data plane on the Rama network stack. Contributions are welcome -- bug fixes, new features, conformance improvements, documentation, and performance work.
 
 ## Getting Started
 
 ### Prerequisites
 
 - **Rust** (edition 2024, MSRV 1.98) -- install via [rustup](https://rustup.rs/)
-- **protoc** -- protobuf compiler, needed by the `portus-types` build script
+- **protoc** -- protobuf compiler, needed by the `minkgw-types` build script
 - **Docker** -- for building container images
 - **k3d** -- for running conformance tests against a local cluster
 - **mise** -- manages k3d, helm, kubectl, go, and protoc versions (`mise install` from the repo root)
@@ -15,19 +15,19 @@ Portus is a Kubernetes Gateway API implementation written in Rust, with its data
 ### Clone and Build
 
 ```bash
-git clone https://github.com/Portus-Gateway/Portus.git
-cd portus
+git clone https://github.com/minkgw/minkgw.git
+cd minkgw
 cargo build --workspace
 ```
 
-The workspace contains three crates:
+The workspace contains four crates:
 
 | Crate | Path | What it does |
 |-------|------|--------------|
-| `portus-controller` | `crates/portus-controller` | Kubernetes controller -- reconcilers, config store, compiler, gRPC server |
-| `portus-dataplane-core` | `crates/portus-dataplane-core` | Network-stack-independent data plane -- config receiver, router, policies, TLS, SNI mux, L4/UDP proxies |
-| `portus-dataplane` | `crates/portus-dataplane` | The data plane binary -- the core served on Rama, health/metrics |
-| `portus-types` | `crates/portus-types` | Protobuf-generated types shared between controller and dataplane |
+| `minkgw-controller` | `crates/minkgw-controller` | Kubernetes controller -- reconcilers, config store, compiler, gRPC server |
+| `minkgw-dataplane-core` | `crates/minkgw-dataplane-core` | Network-stack-independent data plane -- config receiver, router, TLS, SNI mux, L4/UDP proxies, OTLP tracing |
+| `minkgw-dataplane` | `crates/minkgw-dataplane` | The data plane binary -- the core served on Rama, health/metrics |
+| `minkgw-types` | `crates/minkgw-types` | Protobuf-generated types shared between controller and dataplane |
 
 ## Development Workflow
 
@@ -45,7 +45,7 @@ The `--test-threads=1` flag is required because some tests share state via `Conf
 To run a single test with output (useful for debugging with `eprintln!`):
 
 ```bash
-cargo test -p portus-controller -- test_name --nocapture
+cargo test -p minkgw-controller -- test_name --nocapture
 ```
 
 ### Building Container Images
@@ -54,8 +54,8 @@ The controller and dataplane each have their own Dockerfile. Tag images with a u
 
 ```bash
 TAG="dev-$(date +%s)"
-docker build -t portus-gateway/controller:$TAG -f deploy/docker/Dockerfile.controller .
-docker build -t portus-gateway/dataplane:$TAG -f deploy/docker/Dockerfile.dataplane .
+docker build -t minkgw/controller:$TAG -f deploy/docker/Dockerfile.controller .
+docker build -t minkgw/dataplane:$TAG -f deploy/docker/Dockerfile.dataplane .
 ```
 
 ### Running Conformance Tests
@@ -93,7 +93,7 @@ Use `Arc<str>` over `String` for shared immutable data. Minimize allocations in 
 
 ## Testing Approach
 
-Portus follows a test-driven development process, and we take it seriously because the data pipeline has multiple stages where subtle bugs can hide. If you're fixing a bug or adding a feature, we expect tests at each pipeline stage the change touches.
+minkgw follows a test-driven development process, and we take it seriously because the data pipeline has multiple stages where subtle bugs can hide. If you're fixing a bug or adding a feature, we expect tests at each pipeline stage the change touches.
 
 ### Pipeline Stages
 
@@ -133,10 +133,10 @@ Use GitHub Issues for bug reports and feature requests. Include:
 - What you expected to happen
 - What actually happened
 - Steps to reproduce (Gateway/Route YAML, curl commands, etc.)
-- Portus version and Kubernetes version
+- minkgw version and Kubernetes version
 
 For security vulnerabilities, do not open a public issue. Follow the process described in [SECURITY.md](SECURITY.md).
 
 ## License
 
-By contributing to Portus, you agree that your contributions will be licensed under the Apache-2.0 license.
+By contributing to minkgw, you agree that your contributions will be licensed under the Apache-2.0 license.

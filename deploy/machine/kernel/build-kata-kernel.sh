@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build the Kata Containers guest kernel that apple/container boots by default,
-# plus the Kubernetes networking options in portus-k8s.conf, for
+# plus the Kubernetes networking options in minkgw-k8s.conf, for
 # `container system kernel set`. Runs on any arm64 Linux with gcc; the intended
 # way is a throwaway container (about 12 min on an M4 with 10 vCPUs):
 #
@@ -17,14 +17,14 @@ apt-get update -q >/dev/null 2>&1 || ${SUDO:-} apt-get update -q >/dev/null
 KATA_REF=3.32.0
 WORK=${WORK:-/kernel}
 BUILD=${BUILD:-/build}; mkdir -p "$BUILD"
-FRAG=$WORK/portus-k8s.conf
+FRAG=$WORK/minkgw-k8s.conf
 ${SUDO:-} apt-get install -y -q build-essential flex bison libssl-dev libelf-dev bc bison python3 zstd git curl >/dev/null
 cd "$BUILD"
 [ -d kata-containers ] || git clone --depth 1 --branch "$KATA_REF" https://github.com/kata-containers/kata-containers.git
-cp "$FRAG" kata-containers/tools/packaging/kernel/configs/fragments/common/zz-portus-k8s.conf
+cp "$FRAG" kata-containers/tools/packaging/kernel/configs/fragments/common/zz-minkgw-k8s.conf
 cd kata-containers/tools/packaging/kernel
 KVER=$(awk '/^  kernel:/{p=1} p&&/version:/{gsub(/[" v]/,"",$2); print $2; exit}' ../../../versions.yaml)
-echo "kernel $KVER, fragments: common + arm64 + zz-portus-k8s.conf"
+echo "kernel $KVER, fragments: common + arm64 + zz-minkgw-k8s.conf"
 ./build-kernel.sh -a aarch64 -v "$KVER" -f setup
 ./build-kernel.sh -a aarch64 -v "$KVER" build
 OUT=$WORK/out; mkdir -p "$OUT"

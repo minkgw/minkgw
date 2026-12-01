@@ -1,5 +1,5 @@
 // Package conformance runs the Gateway API conformance test suite against
-// the Portus Gateway implementation.
+// the minkgw implementation.
 package conformance
 
 import (
@@ -17,7 +17,7 @@ func TestConformance(t *testing.T) {
 	opts := conformance.DefaultOptions(t)
 
 	// Gateway class name matching our controller
-	opts.GatewayClassName = "portus-gateway"
+	opts.GatewayClassName = "minkgw"
 
 	// Every conformance profile Gateway API v1.6 defines.
 	profiles := []suite.ConformanceProfileName{
@@ -116,11 +116,11 @@ func TestConformance(t *testing.T) {
 		version = "dev"
 	}
 	opts.Implementation = confv1.Implementation{
-		Organization: "Portus-Gateway",
-		Project:      "Portus",
-		URL:          "https://portus-gateway.dev",
+		Organization: "minkgw",
+		Project:      "minkgw",
+		URL:          "https://github.com/minkgw/minkgw",
 		Version:      version,
-		Contact:      []string{"@Nodstuff"},
+		Contact:      []string{"@minkgw"},
 	}
 
 	// Test isolation: give the controller time to process deletions between

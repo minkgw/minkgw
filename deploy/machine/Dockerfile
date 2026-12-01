@@ -1,8 +1,8 @@
 # Root filesystem for an apple/container "machine" that runs a single-node k3s
-# for Portus development and benchmarking on macOS without Docker Desktop.
+# for minkgw development and benchmarking on macOS without Docker Desktop.
 #
-#   container build -t portus/machine:dev -f deploy/machine/Dockerfile deploy/machine
-#   container machine create portus/machine:dev --name portus --cpus 10 --memory 12G
+#   container build -t minkgw/machine:dev -f deploy/machine/Dockerfile deploy/machine
+#   container machine create minkgw/machine:dev --name minkgw --cpus 10 --memory 12G
 #
 # systemd is PID 1 (machines need /sbin/init; systemd parks itself in
 # init.scope, which is what lets the kubelet delegate cgroup controllers).
