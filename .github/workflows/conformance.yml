@@ -245,6 +245,7 @@ jobs:
             sh -s - \
               --disable=traefik \
               --disable=servicelb \
+              --disable=gateway-api-crd \
               --write-kubeconfig-mode=644
           echo "KUBECONFIG=/etc/rancher/k3s/k3s.yaml" >> "$GITHUB_ENV"
           export KUBECONFIG=/etc/rancher/k3s/k3s.yaml

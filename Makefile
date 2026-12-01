@@ -100,6 +100,7 @@ k3d-up:
 		|| $(MISE) k3d cluster create $(K3D_CLUSTER) \
 			--image $(K3S_IMAGE) \
 			--k3s-arg "--disable=traefik@server:0" \
+			--k3s-arg "--disable=gateway-api-crd@server:0" \
 			--wait
 
 k3d-down:
