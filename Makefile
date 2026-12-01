@@ -119,15 +119,23 @@ build-dataplane: disk-check
 # ── Deploy ─────────────────────────────────────────────────────────────────────
 
 GATEWAY_API_VERSION ?= v1.7.0
-# Installs the pinned experimental CRD bundle. Skipped when the cluster already
-# has this bundle version: re-applying can fail on older API servers (the v1.7
+# Installs the pinned experimental CRD bundle. Skipped only when every expected
+# and installed Gateway API CRD already matches $(GATEWAY_API_VERSION) on the
+# experimental channel: re-applying can fail on older API servers (the v1.7
 # bundle uses CEL helpers such as format.dns1123Label() that need Kubernetes 1.32).
 gateway-api-crds:
-	@installed=$$($(MISE) kubectl get crd gateways.gateway.networking.k8s.io -o jsonpath='{.metadata.annotations.gateway\.networking\.k8s\.io/bundle-version}' 2>/dev/null); \
-	if [ "$$installed" = "$(GATEWAY_API_VERSION)" ]; then \
-		echo "Gateway API CRDs $(GATEWAY_API_VERSION) already installed"; \
+	@set -eu; \
+	if $(MISE) kubectl -n kube-system get helmchart.helm.cattle.io/gateway-api-crd >/dev/null 2>&1; then \
+		echo "ERROR: k3s bundled HelmChart kube-system/gateway-api-crd is active and will overwrite Gateway API CRDs (forceConflicts/takeOwnership)." >&2; \
+		echo "Recreate the cluster with --disable=gateway-api-crd (e.g. 'make clean && make k3d-up')." >&2; \
+		exit 1; \
+	fi; \
+	crds_json=$$($(MISE) kubectl get crd -o json); \
+	if printf '%s' "$$crds_json" | python3 deploy/conformance/check-gateway-crds.py --expected-version $(GATEWAY_API_VERSION) --expected-channel experimental; then \
+		echo "Gateway API CRDs $(GATEWAY_API_VERSION) (experimental) already installed"; \
 	else \
 		$(MISE) kubectl apply --server-side --force-conflicts -f https://github.com/kubernetes-sigs/gateway-api/releases/download/$(GATEWAY_API_VERSION)/experimental-install.yaml; \
+		$(MISE) kubectl get crd -o json | python3 deploy/conformance/check-gateway-crds.py --expected-version $(GATEWAY_API_VERSION) --expected-channel experimental; \
 	fi
 
 # Dev deploy: one dataplane Deployment + Service per Gateway. Gateway addresses
