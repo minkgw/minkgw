@@ -76,7 +76,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            .github/scripts
+            deploy/conformance
 
       - name: Test workflow helper scripts
         run: python3 .github/scripts/test_conformance_scripts.py -v
