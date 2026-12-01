@@ -242,9 +242,11 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 ///
 /// Names up to 63 characters are returned verbatim (preserving exact matching
 /// for `GatewayInfrastructureMetadata` label selectors). Longer names (Gateway
-/// names are DNS subdomains up to 253 characters) are truncated and suffixed
-/// with a deterministic 16-hex-character FNV-1a hash so two long names with a
-/// shared prefix never collide.
+/// names are RFC 1123 DNS subdomains up to 253 characters, which cannot contain
+/// `_`) are truncated and suffixed with `_<16-hex FNV-1a hash>`. Because `_` is
+/// allowed inside Kubernetes label values but forbidden in Gateway names,
+/// encoded long-name selectors can never collide with a literal short Gateway
+/// name in the same namespace.
 pub fn label_gateway_name(name: &str) -> String {
     const MAX_LABEL_LEN: usize = 63;
     const HASH_HEX_LEN: usize = 16;
@@ -257,7 +259,7 @@ pub fn label_gateway_name(name: &str) -> String {
         .chars()
         .take(max_prefix)
         .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '.') {
                 c
             } else {
                 '-'
@@ -268,23 +270,43 @@ pub fn label_gateway_name(name: &str) -> String {
         .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
         .trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
     if prefix.is_empty() {
-        format!("gw-{hash:016x}")
+        format!("gw_{hash:016x}")
     } else {
-        format!("{prefix}-{hash:016x}")
+        format!("{prefix}_{hash:016x}")
     }
 }
 
-/// Name of the generated objects for a Gateway: `minkgw-<name>-<uid prefix>`.
+/// True when `label` was produced by [`label_gateway_name`] for a >63-char
+/// Gateway name (uses `_`, which is forbidden in Gateway DNS subdomain names).
+pub fn is_encoded_gateway_label(label: &str) -> bool {
+    label.contains('_')
+}
+
+/// Name of the generated Secret, Deployment, and PodDisruptionBudget for a
+/// Gateway: `minkgw-<name>-<uid prefix>`.
 ///
 /// The UID suffix makes a deleted-and-recreated Gateway get fresh object
-/// names. Without it the new Service reuses the old name while the previous
-/// Endpoints/EndpointSlice objects are still being garbage-collected, and the
-/// endpoints controller stalls on `endpoints "..." already exists` - seen as
-/// `connection refused` to the new ClusterIP under the conformance suite's
-/// rapid delete/recreate cycles. Bounded to an RFC 1035 DNS label (63 chars,
-/// lowercase alphanumeric and `-`, so dotted Gateway names remain valid Service
-/// names).
+/// names. Bounded to 63 chars and valid as an RFC 1123 DNS subdomain, preserving
+/// dots in existing Gateway names so upgrading from earlier versions reuses
+/// already-provisioned Secrets, Deployments, and PDBs without creating
+/// duplicates. Services require RFC 1035 DNS labels (no dots) and use
+/// [`service_object_name`].
 pub fn object_name(gateway_name: &str, uid: &str) -> String {
+    let suffix: String = uid.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+    let suffix = if suffix.is_empty() { "nouid".to_string() } else { suffix.to_ascii_lowercase() };
+    let max_base = 63 - suffix.len() - 1;
+    let mut base = format!("minkgw-{}", gateway_name.to_ascii_lowercase());
+    if base.len() > max_base {
+        base.truncate(max_base);
+    }
+    format!("{}-{}", base.trim_end_matches(['-', '.']), suffix)
+}
+
+/// Name of the generated Service for a Gateway: RFC 1035 DNS label (<= 63
+/// chars, lowercase alphanumeric and `-`, replacing `.` with `-` so dotted
+/// Gateway names produce valid Kubernetes Service names). Identical to
+/// [`object_name`] for non-dotted Gateway names.
+pub fn service_object_name(gateway_name: &str, uid: &str) -> String {
     let suffix: String = uid.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
     let suffix = if suffix.is_empty() { "nouid".to_string() } else { suffix.to_ascii_lowercase() };
     let max_base = 63 - suffix.len() - 1;
@@ -339,15 +361,19 @@ pub fn pod_selector(gw: &GatewayRef) -> BTreeMap<String, String> {
     ])
 }
 
-fn metadata(gw: &GatewayRef, annotations: BTreeMap<String, String>) -> ObjectMeta {
+fn metadata_with_name(gw: &GatewayRef, name: String, annotations: BTreeMap<String, String>) -> ObjectMeta {
     ObjectMeta {
-        name: Some(object_name(&gw.name, &gw.uid)),
+        name: Some(name),
         namespace: Some(gw.namespace.clone()),
         labels: Some(common_labels(gw)),
         annotations: if annotations.is_empty() { None } else { Some(annotations) },
         owner_references: Some(vec![owner_reference(gw)]),
         ..Default::default()
     }
+}
+
+fn metadata(gw: &GatewayRef, annotations: BTreeMap<String, String>) -> ObjectMeta {
+    metadata_with_name(gw, object_name(&gw.name, &gw.uid), annotations)
 }
 
 /// Sorted, de-duplicated listener ports; health/metrics are never exposed.
@@ -384,7 +410,7 @@ pub fn desired_service(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Service {
         })
         .collect::<Vec<_>>();
     Service {
-        metadata: metadata(gw, annotations),
+        metadata: metadata_with_name(gw, service_object_name(&gw.name, &gw.uid), annotations),
         spec: Some(ServiceSpec {
             type_: Some(tpl.service_type.clone()),
             selector: Some(pod_selector(gw)),
@@ -751,10 +777,11 @@ pub async fn apply(client: &kube::Client, gw: &GatewayRef, tpl: &DataplaneTempla
     let pdbs: Api<PodDisruptionBudget> = Api::namespaced(client.clone(), ns);
     with_write_timeout("dataplane PDB apply", pdbs.patch(&name, &pp, &Patch::Apply(desired_pdb(gw, tpl)))).await?;
 
+    let svc_name = service_object_name(&gw.name, &gw.uid);
     let services: Api<Service> = Api::namespaced(client.clone(), ns);
     Ok(with_write_timeout(
         "Gateway Service apply",
-        services.patch(&name, &pp, &Patch::Apply(desired_service(gw, tpl))),
+        services.patch(&svc_name, &pp, &Patch::Apply(desired_service(gw, tpl))),
     )
     .await?)
 }
@@ -1243,10 +1270,27 @@ mod tests {
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
     }
 
+    fn is_valid_rfc1123_subdomain(v: &str) -> bool {
+        if v.is_empty() || v.len() > 253 {
+            return false;
+        }
+        v.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                && label.as_bytes().last().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                && label
+                    .as_bytes()
+                    .iter()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        })
+    }
+
     #[test]
-    fn label_gateway_name_keeps_short_names_and_hashes_over_63_chars() {
+    fn label_gateway_name_keeps_short_names_and_uses_disjoint_encoded_format_over_63_chars() {
         let exact_63 = "a".repeat(63);
         assert_eq!(label_gateway_name(&exact_63), exact_63);
+        assert!(!is_encoded_gateway_label(&exact_63));
 
         let name_64_a = format!("{}a", "x".repeat(63));
         let name_64_b = format!("{}b", "x".repeat(63));
@@ -1254,18 +1298,31 @@ mod tests {
         let label_b = label_gateway_name(&name_64_b);
         assert!(is_valid_k8s_label_value(&label_a), "invalid label: {label_a}");
         assert!(is_valid_k8s_label_value(&label_b), "invalid label: {label_b}");
+        assert!(is_encoded_gateway_label(&label_a), "encoded label must contain '_': {label_a}");
+        assert!(is_encoded_gateway_label(&label_b), "encoded label must contain '_': {label_b}");
         assert_ne!(label_a, label_b, "names differing after char 63 must not collide");
         assert_eq!(label_a, label_gateway_name(&name_64_a), "deterministic across calls");
+
+        // Encoded format uses `_` which is forbidden in Gateway names, so a literal
+        // short Gateway using `-` in the same position has a distinct selector.
+        let lookalike_short = label_a.replace('_', "-");
+        assert!(lookalike_short.len() <= 63);
+        assert_ne!(
+            label_gateway_name(&lookalike_short),
+            label_a,
+            "encoded long-name selector must remain disjoint from any literal short Gateway name"
+        );
 
         // Prefix ending in punctuation right at the truncation boundary still yields a valid label.
         let punctuated = format!("{}-.{}", "a".repeat(45), "b".repeat(30));
         let label_p = label_gateway_name(&punctuated);
         assert!(is_valid_k8s_label_value(&label_p), "invalid label: {label_p}");
-        assert!(!label_p.contains("--"), "trailing punctuation trimmed before separator: {label_p}");
+        assert!(is_encoded_gateway_label(&label_p));
+        assert!(!label_p.contains("-_") && !label_p.contains("._"), "trailing punctuation trimmed before '_': {label_p}");
     }
 
     #[test]
-    fn max_length_253_char_and_dotted_gateway_names_produce_valid_k8s_objects() {
+    fn max_length_253_char_gateway_name_produces_valid_k8s_objects() {
         // 253-char DNS subdomain with dots and dashes (mirrors GatewayNameMaximumLength).
         let label63 = format!("{}a", "g".repeat(62));
         let max_name = format!("{label63}.{label63}.{label63}.{}", "z".repeat(61));
@@ -1288,6 +1345,24 @@ mod tests {
 
         let expected_label = label_gateway_name(&max_name);
         assert!(is_valid_k8s_label_value(&expected_label));
+        assert!(is_encoded_gateway_label(&expected_label));
+
+        let svc_name = svc.metadata.name.as_deref().unwrap();
+        assert!(
+            is_valid_rfc1035_label(svc_name),
+            "Service metadata.name must be a valid RFC 1035 DNS label: {svc_name}"
+        );
+        for (kind, meta) in [
+            ("Deployment", &dep.metadata),
+            ("PDB", &pdb.metadata),
+            ("Secret", &secret.metadata),
+        ] {
+            let name = meta.name.as_deref().unwrap();
+            assert!(
+                name.len() <= 63 && is_valid_rfc1123_subdomain(name),
+                "{kind} metadata.name must be a valid RFC 1123 subdomain <= 63 chars: {name}"
+            );
+        }
 
         for (kind, meta) in [
             ("Service", &svc.metadata),
@@ -1295,15 +1370,6 @@ mod tests {
             ("PDB", &pdb.metadata),
             ("Secret", &secret.metadata),
         ] {
-            let name = meta.name.as_deref().unwrap();
-            assert!(
-                is_valid_rfc1035_label(name),
-                "{kind} metadata.name must be a valid RFC 1035 label: {name}"
-            );
-            assert!(
-                !name.contains('.'),
-                "{kind} metadata.name must sanitize dots: {name}"
-            );
             let owner = &meta.owner_references.as_ref().unwrap()[0];
             assert_eq!(
                 owner.name, max_name,
@@ -1343,6 +1409,45 @@ mod tests {
         assert_eq!(
             envs["OTEL_RESOURCE_ATTRIBUTES"],
             format!("k8s.namespace.name=infra,gateway.name={max_name}")
+        );
+    }
+
+    #[test]
+    fn dotted_gateway_upgrade_preserves_existing_secret_deployment_pdb_names_and_sanitizes_service() {
+        // Earlier versions could already have created the Secret, Deployment, and PDB
+        // for a dotted Gateway (e.g. `api.prod.example`) before the Service failed
+        // RFC 1035 validation. Upgrading must reuse the existing Secret/Deployment/PDB
+        // names (no duplicates) while giving the Service a valid RFC 1035 name.
+        let mut g = gw();
+        g.name = "api.prod.example".into();
+        let t = tpl();
+
+        let dep = desired_deployment(&g, &t);
+        let pdb = desired_pdb(&g, &t);
+        let src = source_secret(&[("ca.crt", "CA"), ("tls.crt", "CERT"), ("tls.key", "KEY")]);
+        let secret = desired_tls_secret(&g, &src).unwrap();
+        let svc = desired_service(&g, &t);
+
+        let expected_existing_name = "minkgw-api.prod.example-uid123";
+        assert_eq!(secret.metadata.name.as_deref(), Some(expected_existing_name));
+        assert_eq!(dep.metadata.name.as_deref(), Some(expected_existing_name));
+        assert_eq!(pdb.metadata.name.as_deref(), Some(expected_existing_name));
+        assert!(is_valid_rfc1123_subdomain(expected_existing_name));
+
+        // Deployment mounts the same preserved TLS Secret name.
+        let volumes = dep.spec.as_ref().unwrap().template.spec.as_ref().unwrap().volumes.as_ref().unwrap();
+        assert_eq!(
+            volumes[0].secret.as_ref().unwrap().secret_name.as_deref(),
+            Some(expected_existing_name)
+        );
+
+        // Service name replaces dots with dashes and selects the exact same pods.
+        let svc_name = svc.metadata.name.as_deref().unwrap();
+        assert_eq!(svc_name, "minkgw-api-prod-example-uid123");
+        assert!(is_valid_rfc1035_label(svc_name));
+        assert_eq!(
+            svc.spec.as_ref().unwrap().selector,
+            dep.spec.as_ref().unwrap().selector.match_labels
         );
     }
 
