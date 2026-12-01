@@ -101,6 +101,22 @@ pub fn merge_route_parents(
         .collect()
 }
 
+/// Filter a condition slice to the condition `type`s owned by this controller
+/// and return them sorted deterministically by `type`.
+///
+/// Used before [`conditions_equal`] on resources that use Server-Side Apply on
+/// `x-kubernetes-list-type: map` condition lists (`Gateway`, `ListenerSet`), so
+/// foreign conditions or SSA reordering never trigger spurious status patches.
+pub fn filter_and_sort_conditions(conditions: &[Condition], owned_types: &[&str]) -> Vec<Condition> {
+    let mut out: Vec<Condition> = conditions
+        .iter()
+        .filter(|c| owned_types.contains(&c.type_.as_str()))
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| a.type_.cmp(&b.type_));
+    out
+}
+
 /// The conditions this controller previously wrote on a route: the
 /// diff-before-write comparison must ignore other controllers' entries.
 pub fn own_parent_conditions(existing: &[RouteParentStatus]) -> Vec<Condition> {
@@ -250,5 +266,103 @@ mod tests {
         let a: Vec<Condition> = vec![];
         let b: Vec<Condition> = vec![];
         assert!(conditions_equal(&a, &b));
+    }
+
+    #[test]
+    fn filter_and_sort_conditions_ignores_foreign_and_normalizes_order() {
+        let foreign = build_condition(
+            "conformance.gateway.networking.k8s.io/StaleCondition",
+            true,
+            "Stale",
+            "written by foreign controller",
+            1,
+        );
+        let prog = build_condition("Programmed", true, "Programmed", "ready", 2);
+        let acc = build_condition("Accepted", true, "Accepted", "accepted", 2);
+
+        let current = vec![prog.clone(), foreign, acc.clone()];
+        let desired = vec![acc, prog];
+        let owned = &["Accepted", "Programmed"];
+
+        let cur_filtered = filter_and_sort_conditions(&current, owned);
+        let des_filtered = filter_and_sort_conditions(&desired, owned);
+        assert_eq!(cur_filtered.len(), 2);
+        assert_eq!(cur_filtered[0].type_, "Accepted");
+        assert_eq!(cur_filtered[1].type_, "Programmed");
+        assert!(conditions_equal(&cur_filtered, &des_filtered));
+    }
+
+    #[test]
+    fn merge_route_parents_preserves_foreign_last_transition_time_and_fields_verbatim() {
+        // Mirrors HTTPRoutePreserveForeignStatus: deserialize a foreign parent
+        // entry from K8s JSON with a specific RFC3339 lastTransitionTime and
+        // confirm merge_route_parents emits it identically without altering the
+        // timestamp or parentRef fields.
+        let foreign_json = serde_json::json!({
+            "parentRef": {
+                "group": "gateway.networking.k8s.io",
+                "kind": "Gateway",
+                "namespace": "foreign-ns",
+                "name": "foreign-gw",
+                "sectionName": "http",
+                "port": 80
+            },
+            "controllerName": "conformance.gateway.networking.k8s.io/foreign-controller",
+            "conditions": [{
+                "type": "Accepted",
+                "status": "True",
+                "reason": "Accepted",
+                "message": "foreign status",
+                "observedGeneration": 1,
+                "lastTransitionTime": "2025-01-02T03:04:05Z"
+            }]
+        });
+        let foreign: RouteParentStatus = serde_json::from_value(foreign_json.clone()).unwrap();
+        let ours_new = serde_json::json!({
+            "parentRef": { "name": "our-gw" },
+            "controllerName": CONTROLLER_NAME,
+            "conditions": []
+        });
+
+        let merged = merge_route_parents(&[foreign], vec![ours_new]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0], foreign_json);
+        assert_eq!(
+            merged[0]["conditions"][0]["lastTransitionTime"],
+            "2025-01-02T03:04:05Z"
+        );
+    }
+
+    #[test]
+    fn policy_ancestor_status_preserves_foreign_last_transition_time_verbatim() {
+        use crate::gateway_types::PolicyAncestorStatus;
+
+        // Mirrors BackendTLSPolicyPreserveForeignStatus: round-tripping a
+        // foreign PolicyAncestorStatus through serde preserves exact RFC3339
+        // lastTransitionTime and ancestorRef fields.
+        let foreign_json = serde_json::json!({
+            "ancestorRef": {
+                "group": "gateway.networking.k8s.io",
+                "kind": "Gateway",
+                "namespace": "foreign-ns",
+                "name": "foreign-gw"
+            },
+            "controllerName": "conformance.gateway.networking.k8s.io/foreign-controller",
+            "conditions": [{
+                "type": "Accepted",
+                "status": "True",
+                "reason": "Accepted",
+                "message": "foreign policy status",
+                "observedGeneration": 1,
+                "lastTransitionTime": "2024-06-15T12:34:56Z"
+            }]
+        });
+        let parsed: PolicyAncestorStatus = serde_json::from_value(foreign_json.clone()).unwrap();
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(serialized, foreign_json);
+        assert_eq!(
+            serialized["conditions"][0]["lastTransitionTime"],
+            "2024-06-15T12:34:56Z"
+        );
     }
 }
