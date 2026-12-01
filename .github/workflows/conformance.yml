@@ -246,6 +246,12 @@ jobs:
               --write-kubeconfig-mode=644
           echo "KUBECONFIG=/etc/rancher/k3s/k3s.yaml" >> "$GITHUB_ENV"
           export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+          for i in $(seq 1 60); do
+            if [ -n "$(kubectl get nodes -o name 2>/dev/null || true)" ]; then
+              break
+            fi
+            sleep 2
+          done
           kubectl wait --for=condition=Ready node --all --timeout=120s
           for i in $(seq 1 60); do
             if kubectl -n kube-system get deploy/coredns >/dev/null 2>&1; then
@@ -285,46 +291,53 @@ jobs:
           kubectl apply --server-side --force-conflicts \
             -f "https://github.com/kubernetes-sigs/gateway-api/releases/download/${GATEWAY_API_VERSION}/experimental-install.yaml"
 
+          rm -rf /tmp/chart
+          mkdir -p /tmp/chart
+          extra_helm_args=()
+
           if [ "$MODE" = "local" ]; then
             helm lint deploy/helm
             helm package deploy/helm \
               --version "$CHART_VERSION" \
               --app-version "$EXPECTED_IMAGE_TAG" \
               --destination /tmp/chart
-            helm upgrade --install minkgw "/tmp/chart/minkgw-${CHART_VERSION}.tgz" \
-              --namespace minkgw \
-              --create-namespace \
-              --set controller.image.repository=docker.io/minkgw/controller \
-              --set controller.image.pullPolicy=Never \
-              --set controller.resources.requests.cpu=50m \
-              --set controller.resources.requests.memory=64Mi \
-              --set dataplane.image.repository=docker.io/minkgw/dataplane \
-              --set dataplane.image.pullPolicy=Never \
-              --set dataplane.service.type=ClusterIP \
-              --set dataplane.replicasPerGateway=1 \
-              --set dataplane.resources.requests.cpu=10m \
-              --set dataplane.resources.requests.memory=32Mi \
-              --set dataplane.threads=1 \
-              --wait
+            chart_tgz="/tmp/chart/minkgw-${CHART_VERSION}.tgz"
+            extra_helm_args=(
+              --set controller.image.repository=docker.io/minkgw/controller
+              --set controller.image.pullPolicy=Never
+              --set dataplane.image.repository=docker.io/minkgw/dataplane
+              --set dataplane.image.pullPolicy=Never
+            )
             expected_controller_image="docker.io/minkgw/controller:${EXPECTED_IMAGE_TAG}"
             expected_dataplane_image="docker.io/minkgw/dataplane:${EXPECTED_IMAGE_TAG}"
             expected_pull_policy="Never"
             verified_impl_version="$IMPL_VERSION"
           else
-            # Verify unauthenticated OCI pull works (retries absorb brief GHCR
-            # propagation right after publish-chart).
-            chart_yaml=""
+            # Pull once unauthenticated from GHCR OCI (retries absorb brief GHCR
+            # propagation right after publish-chart), verify the pulled tarball's
+            # metadata, then install that exact tarball with chart image defaults.
             for attempt in 1 2 3 4 5; do
-              if chart_yaml="$(helm show chart "oci://${IMAGE_NS}/charts/minkgw" --version "$CHART_VERSION")"; then
+              if helm pull "oci://${IMAGE_NS}/charts/minkgw" --version "$CHART_VERSION" --destination /tmp/chart; then
                 break
               fi
               if [ "$attempt" -eq 5 ]; then
                 echo "::error::Failed to pull oci://${IMAGE_NS}/charts/minkgw:${CHART_VERSION} unauthenticated. Ensure GHCR packages (charts/minkgw, controller, dataplane) are public."
                 exit 1
               fi
-              echo "helm show chart attempt $attempt failed; retrying in 5s..."
+              echo "helm pull attempt $attempt failed; retrying in 5s..."
               sleep 5
             done
+
+            shopt -s nullglob
+            tarballs=(/tmp/chart/minkgw-*.tgz)
+            shopt -u nullglob
+            [ "${#tarballs[@]}" -eq 1 ] || {
+              echo "::error::Expected 1 pulled chart tarball in /tmp/chart, found ${#tarballs[@]}"
+              exit 1
+            }
+            chart_tgz="${tarballs[0]}"
+
+            chart_yaml="$(helm show chart "$chart_tgz")"
             printf '%s\n' "$chart_yaml"
 
             pulled_chart_version="$(printf '%s\n' "$chart_yaml" | yq -r .version)"
@@ -339,21 +352,6 @@ jobs:
               exit 1
             fi
 
-            # Install from GHCR OCI without overriding image repository, tag, or
-            # pullPolicy so the chart's defaults and unauthenticated GHCR pulls
-            # are exercised end-to-end.
-            helm upgrade --install minkgw "oci://${IMAGE_NS}/charts/minkgw" \
-              --version "$CHART_VERSION" \
-              --namespace minkgw \
-              --create-namespace \
-              --set controller.resources.requests.cpu=50m \
-              --set controller.resources.requests.memory=64Mi \
-              --set dataplane.service.type=ClusterIP \
-              --set dataplane.replicasPerGateway=1 \
-              --set dataplane.resources.requests.cpu=10m \
-              --set dataplane.resources.requests.memory=32Mi \
-              --set dataplane.threads=1 \
-              --wait
             expected_controller_image="${IMAGE_NS}/controller:${expected_app_version}"
             expected_dataplane_image="${IMAGE_NS}/dataplane:${expected_app_version}"
             expected_pull_policy="IfNotPresent"
@@ -363,6 +361,19 @@ jobs:
               verified_impl_version="$IMPL_VERSION"
             fi
           fi
+
+          helm upgrade --install minkgw "$chart_tgz" \
+            --namespace minkgw \
+            --create-namespace \
+            ${extra_helm_args[@]+"${extra_helm_args[@]}"} \
+            --set controller.resources.requests.cpu=50m \
+            --set controller.resources.requests.memory=64Mi \
+            --set dataplane.service.type=ClusterIP \
+            --set dataplane.replicasPerGateway=1 \
+            --set dataplane.resources.requests.cpu=10m \
+            --set dataplane.resources.requests.memory=32Mi \
+            --set dataplane.threads=1 \
+            --wait
 
           echo "VERIFIED_IMPL_VERSION=${verified_impl_version}" >> "$GITHUB_ENV"
 

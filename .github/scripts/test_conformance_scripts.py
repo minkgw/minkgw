@@ -190,6 +190,35 @@ class HelmPushOciTests(unittest.TestCase):
             with open(counter_file, encoding="utf-8") as fh:
                 self.assertEqual(fh.read().strip(), "3")
 
+    def test_rejects_invalid_attempt_and_delay_args(self) -> None:
+        push_script = os.path.join(SCRIPTS_DIR, "helm-push-oci.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = os.path.join(tmp, "invoked")
+            stub_helm = os.path.join(tmp, "helm")
+            with open(stub_helm, "w", encoding="utf-8") as fh:
+                fh.write(f"#!/usr/bin/env bash\ntouch {marker}\nexit 0\n")
+            os.chmod(stub_helm, stat.S_IRWXU)
+            env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"}
+
+            invalid_args = [
+                ("zero attempts", ["0", "0"]),
+                ("negative attempts", ["-1", "0"]),
+                ("non-numeric attempts", ["two", "0"]),
+                ("leading-zero attempts", ["01", "0"]),
+                ("negative delay", ["1", "-1"]),
+                ("non-numeric delay", ["1", "fast"]),
+            ]
+            for name, extra in invalid_args:
+                with self.subTest(name=name, extra=extra):
+                    res = subprocess.run(
+                        ["bash", push_script, "/tmp/fake.tgz", "oci://ghcr.io/minkgw/charts", *extra],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertFalse(os.path.exists(marker), "helm must not be invoked on invalid args")
+
 
 if __name__ == "__main__":
     unittest.main()
