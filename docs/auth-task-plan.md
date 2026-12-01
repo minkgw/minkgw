@@ -21,12 +21,13 @@ This plan implements the architecture specified in [`docs/auth-design.md`](./aut
 - Update `crates/minkgw-types/build.rs` to compile the `external_auth.proto` graph with `tonic_prost_build` (both client and server stubs, mirroring OTLP) and emit `cargo:rerun-if-changed` directives.
 - Export generated modules from `crates/minkgw-types/src/lib.rs` (e.g., `pub mod envoy { ... }`).
 
-### Task 1.2: Extend `proto/minkgw/v1/config.proto`
+### Task 1.2: Extend `proto/minkgw/v1/config.proto` & Bump `SCHEMA_VERSION` to `"2.0.0"`
 - Add `message ExternalAuthConfig` (protocol, `service_namespace`, `service_name`, `port`, `allowed_request_headers`, `allowed_response_headers`, `http_path_prefix`, `forward_body_max_size`, `fail_closed_invalid`).
 - Add `string service_namespace = 6;` to `message BackendGroup` so namespaced Services stay uniquely identified through scoping and dataplane lookup.
 - Add `bool invalid = 4;` to `message BackendTlsConfig` (shared with [`docs/conformance-1.7-task-plan.md`](./conformance-1.7-task-plan.md) Task 3) so an invalid `BackendTLSPolicy` is explicitly distinguishable from an absent policy.
 - Add `repeated ExternalAuthConfig external_auth_filters = 9;` to `message Listener`.
 - Add `repeated ExternalAuthConfig external_auth_filters = 45;` to `message RouteConfig` (after reserved `36..44`).
+- Bump `SCHEMA_VERSION` from `"1.0.0"` to `"2.0.0"` across controller and dataplane (`is_schema_compatible` requires major `"2"`, and `crates/minkgw-controller/src/grpc_server.rs` rejects `StreamConfig` from `1.x` dataplanes with `Code::FailedPrecondition`) so older dataplanes never silently ignore `external_auth_filters` or `BackendTlsConfig.invalid` during a rolling upgrade.
 - Verify `cargo test -p minkgw-types` compiles cleanly.
 
 ---
@@ -139,6 +140,9 @@ Add comprehensive integration tests in `minkgw-dataplane` / `minkgw-dataplane-co
     - **Absent policy:** plaintext gRPC callout succeeds.
     - **Valid policy:** TLS gRPC callout validates bridge cert against configured CA/hostname/SANs and succeeds; hostname/CA mismatch fails closed.
     - **Invalid / disappearing CA:** referenced CA ConfigMap deleted or unparseable -> `BackendTlsEntry::Invalid` fails the request closed without dialing plaintext.
+11. **Old/new dataplane schema compatibility (`1.0.0` vs. `2.0.0`):**
+    - A `1.0.0` dataplane rejects a `2.0.0` `CompiledConfig` carrying `external_auth_filters` or `BackendTlsConfig.invalid` via `is_schema_compatible` (never serving without auth or downgrading TLS to plaintext).
+    - The `2.0.0` controller rejects `StreamConfig` from a `1.0.0` dataplane (`Code::FailedPrecondition`) and accepts a `2.0.0` dataplane.
 
 ### Task 6.2: Live k3s Verification with Identity Bridge & Docs Update
 - Validate `Gateway` and `ListenerSet` manifests using `filters.requests` against the live v1.7.0 experimental CRDs.

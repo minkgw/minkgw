@@ -63,28 +63,33 @@ Gateway API v1.7.0 raises the Go directive to `go 1.27.0`, updates Kubernetes de
 - `crates/minkgw-controller/src/compiler.rs` (line 956) currently skips any `BackendTLSPolicy` with `!policy.accepted`, and `crates/minkgw-dataplane-core/src/config_receiver.rs` (`build_backend_tls_map_from_proto`, lines 623–638) drops entries whose `ca_cert_pem` is empty or unparseable. Treating a missing map entry as "use plaintext" therefore conflates an **absent policy** with an **invalid policy** (such as a missing or corrupted CA ConfigMap), violating Gateway API's requirement that connections with an invalid `CACertificateRef` must fail rather than downgrade to plaintext.
 
 **Work items:**
-1. **Distinguish absent, valid, and invalid `BackendTLSPolicy` end-to-end:**
-   - In `proto/minkgw/v1/config.proto`, add `bool invalid = 4;` to `BackendTlsConfig`.
-   - In `crates/minkgw-controller/src/compiler.rs`, when resolving the winning `BackendTLSPolicy` for a target `(namespace, service, sectionName)`: if a policy targets that scope (and was not superseded by an older valid policy) but failed CA/reference resolution (`!accepted` due to `NoValidCACertificate` / unresolved CA refs), still emit `BackendTlsConfig { invalid: true, .. }` instead of omitting `backend_tls`.
-   - In `crates/minkgw-dataplane-core/src/router.rs` and `config_receiver.rs`, represent backend TLS policy entries with an explicit enum (`BackendTlsEntry::Valid(Arc<BackendTlsInfo>)` | `BackendTlsEntry::Invalid(Arc<str>)`), where absence from the map strictly means *no policy targets this backend*. Any `BackendTlsConfig` with `invalid == true`, empty `ca_cert_pem`, or unparseable PEM/DER certs maps to `BackendTlsEntry::Invalid`, never omitted.
+1. **Distinguish absent, valid, and invalid `BackendTLSPolicy` end-to-end and carry backend namespace:**
+   - In `proto/minkgw/v1/config.proto`:
+     - Add `string service_namespace = 6;` to `BackendGroup`.
+     - Add `bool invalid = 4;` to `BackendTlsConfig`.
+     - Add `string backend_namespace = 12;` to `TlsPassthroughRoute` (populated from `backend.namespace` in `compiler.rs`).
+   - Bump `SCHEMA_VERSION` from `"1.0.0"` to `"2.0.0"` in controller and dataplane (`is_schema_compatible` checks major version `2`, and `grpc_server.rs` rejects `1.x` dataplanes with `Code::FailedPrecondition`) so older `1.x` dataplanes cannot silently accept a snapshot and drop `BackendTlsConfig.invalid` (or `ExternalAuthConfig`) as unknown proto3 fields. During upgrade, roll out `2.0.0` dataplane pods before relying on `BackendTlsConfig.invalid` enforcement; do not roll back to `1.x` while an invalid `BackendTLSPolicy` is active (see [`docs/auth-design.md`](./auth-design.md#57-schema-compatibility-rollout--rollback-rules)).
+   - In `crates/minkgw-controller/src/compiler.rs`, when resolving the winning `BackendTLSPolicy` for a target `(namespace, service, sectionName)`: if a policy targets that scope (and was not superseded by an older valid policy) but failed CA/reference resolution (`!accepted` due to `NoValidCACertificate` / unresolved CA refs), still emit `BackendTlsConfig { invalid: true, .. }` instead of omitting `backend_tls`. Update `scope_config` so `tls_passthrough_routes` wanted backends match by `(backend_namespace, backend_service, backend_port)`.
+   - In `crates/minkgw-dataplane-core/src/router.rs` and `config_receiver.rs`, represent backend TLS policy entries with an explicit enum (`BackendTlsEntry::Valid(Arc<BackendTlsInfo>)` | `BackendTlsEntry::Invalid(Arc<str>)`) keyed by `(Arc<str> /* namespace */, Arc<str> /* name */, u16 /* port */)`, where absence from the map strictly means *no policy targets this backend*. Any `BackendTlsConfig` with `invalid == true`, empty `ca_cert_pem`, or unparseable PEM/DER certs maps to `BackendTlsEntry::Invalid`, never omitted.
 2. **Share SAN verification & client TLS config in `minkgw-dataplane-core`:**
    - Move `SanCheckingVerifier` and `san_matches` from `crates/minkgw-dataplane/src/rama/tls.rs` into `crates/minkgw-dataplane-core/src/tls.rs` (both crates already depend on `rustls` and `x509-parser`).
    - Add a helper `build_backend_tls_client_config(info: &BackendTlsInfo, client_identity: Option<&ClientIdentity>) -> Result<Arc<rustls::ClientConfig>, ...>` in `minkgw-dataplane-core/src/tls.rs` (custom root store from `ca_cert_pem`, optional `SanCheckingVerifier` when `subject_alt_names` is non-empty, optional client cert from `Gateway.spec.tls.backend`).
-3. **Plumb `BackendTlsEntry` into `L4Config`:**
-   - Add `backend_tls: HashMap<(String, u16), BackendTlsEntry>` (and optional `client_identity: Option<Arc<ClientIdentity>>`) to `L4Config` in `crates/minkgw-dataplane-core/src/l4_proxy.rs`.
-   - Populate them inside `build_l4_config_from_proto` in `crates/minkgw-dataplane-core/src/config_receiver.rs` using `build_backend_tls_map_from_proto(&config.backends)` and `build_client_identity_from_proto(...)`.
-   - Include `backend_tls: Option<BackendTlsEntry>` (or look up by `(service, port)`) in `MuxDecision::TlsTerminate`.
+3. **Plumb namespaced `BackendTlsEntry` and backend identity into `L4Config`:**
+   - Key `L4Config.backend_tls` by `(Arc<str> /* namespace */, Arc<str> /* name */, u16 /* port */)` (reusing the exact same namespaced map built by `build_backend_tls_map_from_proto(&config.backends)`) and store optional `client_identity: Option<Arc<ClientIdentity>>` on `L4Config` in `crates/minkgw-dataplane-core/src/l4_proxy.rs`.
+   - Carry the resolved `(backend_namespace, backend_service, backend_port)` identity on L4 TLS route entries and `MuxDecision::TlsTerminate` (and resolve `L4Config` endpoints + `BackendTlsEntry` by `(namespace, service, port)` so identically named Services in different namespaces stay isolated).
 4. **Originate TLS or fail closed in `handle_tls_terminate` (and HTTP/gRPC proxy path):**
    - In `crates/minkgw-dataplane-core/src/l4_proxy.rs`:
-     - `None` (no policy targets this backend): keep existing plain TCP forwarding.
+     - `None` (no policy targets this `(namespace, service, port)`): keep existing plain TCP forwarding.
      - `Some(BackendTlsEntry::Valid(info))`: build/cache `tokio_rustls::TlsConnector`, run `connector.connect(ServerName::try_from(info.hostname)?, upstream_tcp).await?`, and proxy bidirectionally (`proxy_streams(tls_stream, upstream_tls)`).
      - `Some(BackendTlsEntry::Invalid(reason))`: log and fail/close the connection immediately without dialing plaintext.
    - Ensure the HTTP/gRPC path (`plan.rs` / `rama/proxy.rs`) also returns `502`/`500` on `BackendTlsEntry::Invalid` instead of downgrading to plaintext.
-5. **Tests (covering all three policy states):**
-   - Unit tests in `compiler.rs`, `config_receiver.rs`, and `l4_proxy.rs` covering:
+5. **Tests (covering policy states, multi-namespace disambiguation, and schema rollout):**
+   - Unit tests in `compiler.rs`, `config_receiver.rs`, `grpc_server.rs`, and `l4_proxy.rs` covering:
      1. **Absent policy:** terminated TLS listener proxies plaintext TCP to backend.
      2. **Valid policy:** terminated TLS listener re-encrypts to backend TLS server with matching CA/hostname/SAN; mismatched hostname, untrusted CA, or SAN mismatch fails handshake.
      3. **Invalid / disappearing CA:** referenced CA ConfigMap missing, deleted after initial acceptance, or containing unparseable PEM -> emits `BackendTlsEntry::Invalid` and fails the connection closed without plaintext fallback.
+     4. **Same-named Services in two namespaces:** two `TLSRoute` Terminate routes on the same Gateway targeting `ns-a/backend:8443` and `ns-b/backend:8443` with distinct `BackendTLSPolicy` configs (different CA/hostname) -> assert each route resolves and verifies against its own namespace's TLS policy and endpoints.
+     5. **Old/new schema version compatibility:** a `1.0.0` dataplane rejects a `2.0.0` snapshot carrying `BackendTlsConfig.invalid` via `is_schema_compatible`; the `2.0.0` controller rejects `StreamConfig` from a `1.0.0` dataplane (`FailedPrecondition`) and accepts `2.0.0`.
 
 **Acceptance criteria:**
 - `TestConformance/BackendTLSPolicyTLSRouteTerminate` passes with 0 skips, and invalid `BackendTLSPolicy` states never silently downgrade to plaintext.

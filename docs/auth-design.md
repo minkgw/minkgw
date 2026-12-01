@@ -252,6 +252,16 @@ message ExternalAuthConfig {
 - **OpenTelemetry tracing:**
   - Inject W3C `traceparent` into the outgoing `ext_authz` gRPC metadata so traces correlate end-to-end across `minkgw` -> identity bridge -> upstream backend.
 
+### 5.7 Schema Compatibility, Rollout & Rollback Rules
+
+Because `ExternalAuthConfig` (`Listener.external_auth_filters`, `RouteConfig.external_auth_filters`), `BackendGroup.service_namespace`, `TlsPassthroughRoute.backend_namespace`, and `BackendTlsConfig.invalid` are security-critical protobuf additions, an older `1.x` dataplane (whose `is_schema_compatible` accepts any major version `1` and whose proto3 decoder ignores unknown fields) would otherwise accept a new snapshot while silently dropping auth enforcement or downgrading invalid TLS policies to plaintext.
+
+To enforce a hard version boundary during upgrades:
+- **Schema major version bump (`"1.0.0"` -> `"2.0.0"`):** Both the new controller and new dataplane bump `SCHEMA_VERSION` to `"2.0.0"`. Existing `1.x` dataplanes automatically reject `"2.0.0"` `CompiledConfig` snapshots in `config_receiver::is_schema_compatible` rather than applying them with stripped security fields.
+- **Controller-side stream gate (`crates/minkgw-controller/src/grpc_server.rs`):** `StreamConfig` inspects `ConfigRequest.schema_version` and rejects any dataplane presenting major version `< 2` with `tonic::Code::FailedPrecondition`, preventing an older dataplane from receiving a `2.0.0` config or ACKing `ReportApplied` / `Programmed=True`.
+- **Operational upgrade order:** Upgrade controller and `MINKGW_DATAPLANE_IMAGE` together via Helm so each per-Gateway dataplane Deployment rolls onto `2.0.0` pods. Confirm every serving Gateway dataplane Deployment is running `2.0.0` (`Programmed=True` on the new fingerprint) before creating `ExternalAuth` filters or relying on `BackendTlsConfig.invalid` enforcement.
+- **Rollback rule:** Do **not** roll back controller or dataplane images to `1.x` while any `Gateway`, `ListenerSet`, or `HTTPRoute` has active `ExternalAuth` filters or an invalid `BackendTLSPolicy`. Remove or disable those policies (or drain affected listeners) before rolling back, because a `1.x` controller ignores `listeners[].filters.requests` / `ExternalAuth` and a `1.x` dataplane cannot enforce `2.0.0` fields.
+
 ---
 
 ## 6. Future Extension: HTTP `ExternalAuth` (`protocol: HTTP`)
