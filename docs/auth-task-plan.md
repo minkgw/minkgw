@@ -2,7 +2,7 @@
 
 This plan implements the architecture specified in [`docs/auth-design.md`](./auth-design.md): Gateway/Listener-level pre-routing `ExternalAuth` (**GEP-5224**) and `HTTPRoute`-level post-routing `ExternalAuth` (**GEP-1494**) using the **Envoy `ext_authz` v3 gRPC protocol**.
 
-**Prerequisite:** Task 1 of [`docs/conformance-1.7-task-plan.md`](./conformance-1.7-task-plan.md) (Gateway API `v1.7.0` experimental CRDs installed in dev/CI and `deploy/helm/crds/listenerset.yaml` updated with `Listener.filters`).
+**Prerequisites:** Tasks 1 and 3 of [`docs/conformance-1.7-task-plan.md`](./conformance-1.7-task-plan.md) — Task 1 for Gateway API `v1.7.0` experimental CRDs (and `deploy/helm/crds/listenerset.yaml` updated with `Listener.filters`), and Task 3 for `BackendGroup.service_namespace`, `BackendTlsConfig.invalid`, the shared three-state `BackendTlsEntry` / TLS client builder in `minkgw-dataplane-core`, and schema `"2.0.0"` (which Task 1.2 builds upon for `"3.0.0"`).
 
 **Estimated total effort:** ~4–5 engineering days (Phases 1–4 + Phase 6), plus ~1–2 days if optional Phase 5 (HTTP forward-auth protocol) is included.
 
