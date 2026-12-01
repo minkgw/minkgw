@@ -1,22 +1,39 @@
-# Gateway API conformance suite (v1.6.2 experimental, all 5 profiles).
+# Gateway API conformance suite (v1.6.2 experimental, all 5 profiles) on k3s,
+# exercising the GHCR OCI Helm chart and GHCR controller/dataplane images.
 #
 # Runs:
 #   - On pull requests when the `run-conformance` label is applied and on
-#     subsequent pushes while the label is present.
-#   - Manually via workflow_dispatch (from any branch/PR once on main).
+#     subsequent pushes while the label is present. Same-repository PRs build
+#     and push per-commit CI images (`ci-<sha>`) and OCI chart
+#     (`0.0.0-ci-<sha>`) to GHCR; fork PRs use a read-only local path (import
+#     images into k3s and install the locally packaged chart).
+#   - Manually via workflow_dispatch (from any branch/PR once on main). Supply
+#     an exact SemVer `chart_version` (e.g. `0.4.1`) to test an already-
+#     published GHCR release without building; leave it empty to build and push
+#     per-commit CI artifacts to GHCR first.
 #   - Nightly on main, skipped automatically when main has not advanced since
 #     the last verified full conformance run.
 #
-# Conformance tests must pass before merging changes to main.
+# The conformance job never logs in to GHCR so same-repo and release runs verify
+# public package visibility for end users. Conformance tests must pass before
+# merging to main.
 name: conformance
 run-name: >-
-  ${{ (github.event_name != 'workflow_dispatch' || (inputs.run_filter || 'TestConformance') == 'TestConformance')
-      && 'conformance: full'
-      || format('conformance: filtered ({0})', inputs.run_filter) }}
+  ${{ github.event_name == 'workflow_dispatch' && inputs.chart_version != ''
+      && ((inputs.run_filter || 'TestConformance') == 'TestConformance'
+          && format('conformance: release {0}', inputs.chart_version)
+          || format('conformance: release {0} ({1})', inputs.chart_version, inputs.run_filter))
+      || ((github.event_name != 'workflow_dispatch' || (inputs.run_filter || 'TestConformance') == 'TestConformance')
+          && 'conformance: full'
+          || format('conformance: filtered ({0})', inputs.run_filter)) }}
 
 on:
   workflow_dispatch:
     inputs:
+      chart_version:
+        description: "Exact published GHCR chart version to test (e.g. 0.4.1); leave empty to build and push CI artifacts"
+        required: false
+        default: ""
       run_filter:
         description: "Go test -run filter"
         required: false
@@ -28,17 +45,14 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 concurrency:
   group: conformance-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 
 env:
-  K3D_CLUSTER: minkgw-conformance
-  K3D_VERSION: v5.9.0
-  K3D_SHA256: 06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0
-  K3S_IMAGE: rancher/k3s:v1.36.4-k3s1
+  IMAGE_NS: ghcr.io/minkgw
+  K3S_VERSION: v1.36.4+k3s1
   GATEWAY_API_VERSION: v1.6.2
 
 jobs:
@@ -49,51 +63,134 @@ jobs:
       || (github.event.action == 'labeled' && github.event.label.name == 'run-conformance')
       || (github.event.action == 'synchronize' && contains(github.event.pull_request.labels.*.name, 'run-conformance'))
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     outputs:
       should_run: ${{ steps.decide.outputs.should_run }}
+      mode: ${{ steps.decide.outputs.mode }}
+      publish: ${{ steps.decide.outputs.publish }}
+      chart_version: ${{ steps.decide.outputs.chart_version }}
+      image_tag: ${{ steps.decide.outputs.image_tag }}
+      impl_version: ${{ steps.decide.outputs.impl_version }}
     steps:
-      - name: Decide whether main advanced since last passing full run
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Test workflow helper scripts
+        run: python3 .github/scripts/test_conformance_scripts.py -v
+
+      - name: Decide whether to run and resolve conformance target
         id: decide
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          CHART_VERSION_INPUT: ${{ inputs.chart_version }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" != "schedule" ]; then
-            echo "Trigger (${{ github.event_name }}); running conformance suite."
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          last_sha=""
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            last_sha="$(gh run list \
+              --repo "${GITHUB_REPOSITORY}" \
+              --workflow conformance.yml \
+              --branch main \
+              --status success \
+              --limit 20 \
+              --json headSha,displayTitle \
+              --jq '[.[] | select(.displayTitle == "conformance: full")][0].headSha // ""')"
+            echo "Current main SHA:           ${GITHUB_SHA}"
+            echo "Last passing full main SHA: ${last_sha:-<none>}"
           fi
+          LAST_FULL_SHA="$last_sha" python3 .github/scripts/resolve-conformance-target.py
 
-          last_sha="$(gh run list \
-            --repo "${{ github.repository }}" \
-            --workflow conformance.yml \
-            --branch main \
-            --status success \
-            --limit 20 \
-            --json headSha,displayTitle \
-            --jq '[.[] | select(.displayTitle == "conformance: full")][0].headSha // ""')"
-
-          echo "Current main SHA:           ${{ github.sha }}"
-          echo "Last passing full main SHA: ${last_sha:-<none>}"
-
-          if [ -n "$last_sha" ] && [ "$last_sha" = "${{ github.sha }}" ]; then
-            echo "main has not advanced since the last verified full conformance run; skipping."
-            echo "should_run=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "main advanced (or no prior full passing run); running conformance suite."
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
-          fi
-
-  conformance:
-    name: gateway-api conformance
+  publish-images:
+    name: publish ${{ matrix.component }} image
     needs: check
-    if: needs.check.outputs.should_run == 'true'
+    if: needs.check.outputs.should_run == 'true' && needs.check.outputs.publish == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        component: [controller, dataplane]
     steps:
       - uses: actions/checkout@v4
 
-      - name: Free runner disk space for Docker builds and k3d
+      - name: Free runner disk space for Docker build
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ${{ matrix.component }} image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.${{ matrix.component }}
+          platforms: linux/amd64
+          provenance: false
+          push: true
+          tags: ${{ env.IMAGE_NS }}/${{ matrix.component }}:${{ needs.check.outputs.image_tag }}
+          cache-from: type=gha,scope=conformance-${{ matrix.component }}
+          cache-to: type=gha,scope=conformance-${{ matrix.component }},mode=max
+
+  publish-chart:
+    name: publish helm chart
+    needs: [check, publish-images]
+    if: needs.check.outputs.should_run == 'true' && needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+
+      - name: Lint, package, and push OCI chart
+        env:
+          CHART_VERSION: ${{ needs.check.outputs.chart_version }}
+          IMAGE_TAG: ${{ needs.check.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          helm lint deploy/helm
+          helm package deploy/helm \
+            --version "$CHART_VERSION" \
+            --app-version "$IMAGE_TAG" \
+            --destination /tmp/chart
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          .github/scripts/helm-push-oci.sh "/tmp/chart/minkgw-${CHART_VERSION}.tgz" "oci://${IMAGE_NS}/charts"
+
+  conformance:
+    name: gateway-api conformance
+    needs: [check, publish-images, publish-chart]
+    if: >-
+      always()
+      && !cancelled()
+      && needs.check.outputs.should_run == 'true'
+      && (
+        needs.check.outputs.publish == 'false'
+        || (needs.publish-images.result == 'success' && needs.publish-chart.result == 'success')
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free runner disk space for k3s and image builds
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
           df -h
@@ -102,76 +199,175 @@ jobs:
       - uses: azure/setup-helm@v4
       - uses: azure/setup-kubectl@v4
 
-      - name: Install k3d
-        run: |
-          set -euo pipefail
-          curl -fsSL --retry 3 "https://github.com/k3d-io/k3d/releases/download/${K3D_VERSION}/k3d-linux-amd64" -o /tmp/k3d
-          echo "${K3D_SHA256}  /tmp/k3d" | sha256sum -c -
-          sudo install -m 0755 /tmp/k3d /usr/local/bin/k3d
-          k3d version
-
-      - name: Lint Helm chart
-        run: helm lint deploy/helm
-
-      - name: Build controller image
+      - name: Build controller image (fork PR local mode)
+        if: needs.check.outputs.mode == 'local'
         uses: docker/build-push-action@v6
         with:
           context: .
           file: deploy/docker/Dockerfile.controller
+          platforms: linux/amd64
+          provenance: false
           load: true
-          tags: minkgw/controller:ci
+          tags: minkgw/controller:${{ needs.check.outputs.image_tag }}
           cache-from: type=gha,scope=conformance-controller
-          cache-to: type=gha,scope=conformance-controller,mode=max
 
-      - name: Build dataplane image
+      - name: Build dataplane image (fork PR local mode)
+        if: needs.check.outputs.mode == 'local'
         uses: docker/build-push-action@v6
         with:
           context: .
           file: deploy/docker/Dockerfile.dataplane
+          platforms: linux/amd64
+          provenance: false
           load: true
-          tags: minkgw/dataplane:ci
+          tags: minkgw/dataplane:${{ needs.check.outputs.image_tag }}
           cache-from: type=gha,scope=conformance-dataplane
-          cache-to: type=gha,scope=conformance-dataplane,mode=max
 
       - name: Build conformance runner image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: deploy/conformance/Dockerfile.runner
+          platforms: linux/amd64
+          provenance: false
           load: true
           tags: minkgw/conformance:ci
           cache-from: type=gha,scope=conformance-runner
-          cache-to: type=gha,scope=conformance-runner,mode=max
+          cache-to: ${{ needs.check.outputs.mode != 'local' && 'type=gha,scope=conformance-runner,mode=max' || '' }}
 
-      - name: Create k3d cluster and import images
+      - name: Install and start k3s
         run: |
           set -euo pipefail
-          k3d cluster create "$K3D_CLUSTER" \
-            --image "$K3S_IMAGE" \
-            --k3s-arg "--disable=traefik@server:0" \
-            --wait
-          k3d image import \
-            minkgw/controller:ci \
-            minkgw/dataplane:ci \
-            minkgw/conformance:ci \
-            -c "$K3D_CLUSTER"
+          curl -fsSL --retry 3 https://get.k3s.io | \
+            INSTALL_K3S_VERSION="${K3S_VERSION}" \
+            sh -s - \
+              --disable=traefik \
+              --disable=servicelb \
+              --write-kubeconfig-mode=644
+          echo "KUBECONFIG=/etc/rancher/k3s/k3s.yaml" >> "$GITHUB_ENV"
+          export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+          for i in $(seq 1 60); do
+            if [ -n "$(kubectl get nodes -o name 2>/dev/null || true)" ]; then
+              break
+            fi
+            sleep 2
+          done
+          kubectl wait --for=condition=Ready node --all --timeout=120s
+          for i in $(seq 1 60); do
+            if kubectl -n kube-system get deploy/coredns >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          kubectl -n kube-system rollout status deploy/coredns --timeout=120s
+          kubectl get nodes -o wide
+
+      - name: Import local images into k3s
+        env:
+          MODE: ${{ needs.check.outputs.mode }}
+          IMAGE_TAG: ${{ needs.check.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          import_image() {
+            local ref="$1"
+            docker save "$ref" | sudo k3s ctr -n k8s.io images import -
+            docker rmi "$ref" || true
+            sudo k3s ctr -n k8s.io images ls -q | grep -Fx "docker.io/${ref}"
+          }
+          import_image "minkgw/conformance:ci"
+          if [ "$MODE" = "local" ]; then
+            import_image "minkgw/controller:${IMAGE_TAG}"
+            import_image "minkgw/dataplane:${IMAGE_TAG}"
+          fi
 
       - name: Install Gateway API CRDs and minkgw
+        env:
+          MODE: ${{ needs.check.outputs.mode }}
+          CHART_VERSION: ${{ needs.check.outputs.chart_version }}
+          EXPECTED_IMAGE_TAG: ${{ needs.check.outputs.image_tag }}
+          IMPL_VERSION: ${{ needs.check.outputs.impl_version }}
         run: |
           set -euo pipefail
           kubectl apply --server-side --force-conflicts \
             -f "https://github.com/kubernetes-sigs/gateway-api/releases/download/${GATEWAY_API_VERSION}/experimental-install.yaml"
-          helm upgrade --install minkgw deploy/helm \
+
+          rm -rf /tmp/chart
+          mkdir -p /tmp/chart
+          extra_helm_args=()
+
+          if [ "$MODE" = "local" ]; then
+            helm lint deploy/helm
+            helm package deploy/helm \
+              --version "$CHART_VERSION" \
+              --app-version "$EXPECTED_IMAGE_TAG" \
+              --destination /tmp/chart
+            chart_tgz="/tmp/chart/minkgw-${CHART_VERSION}.tgz"
+            extra_helm_args=(
+              --set controller.image.repository=docker.io/minkgw/controller
+              --set controller.image.pullPolicy=Never
+              --set dataplane.image.repository=docker.io/minkgw/dataplane
+              --set dataplane.image.pullPolicy=Never
+            )
+            expected_controller_image="docker.io/minkgw/controller:${EXPECTED_IMAGE_TAG}"
+            expected_dataplane_image="docker.io/minkgw/dataplane:${EXPECTED_IMAGE_TAG}"
+            expected_pull_policy="Never"
+            verified_impl_version="$IMPL_VERSION"
+          else
+            # Pull once unauthenticated from GHCR OCI (retries absorb brief GHCR
+            # propagation right after publish-chart), verify the pulled tarball's
+            # metadata, then install that exact tarball with chart image defaults.
+            for attempt in 1 2 3 4 5; do
+              if helm pull "oci://${IMAGE_NS}/charts/minkgw" --version "$CHART_VERSION" --destination /tmp/chart; then
+                break
+              fi
+              if [ "$attempt" -eq 5 ]; then
+                echo "::error::Failed to pull oci://${IMAGE_NS}/charts/minkgw:${CHART_VERSION} unauthenticated. Ensure GHCR packages (charts/minkgw, controller, dataplane) are public."
+                exit 1
+              fi
+              echo "helm pull attempt $attempt failed; retrying in 5s..."
+              sleep 5
+            done
+
+            shopt -s nullglob
+            tarballs=(/tmp/chart/minkgw-*.tgz)
+            shopt -u nullglob
+            [ "${#tarballs[@]}" -eq 1 ] || {
+              echo "::error::Expected 1 pulled chart tarball in /tmp/chart, found ${#tarballs[@]}"
+              exit 1
+            }
+            chart_tgz="${tarballs[0]}"
+
+            chart_yaml="$(helm show chart "$chart_tgz")"
+            printf '%s\n' "$chart_yaml"
+
+            pulled_chart_version="$(printf '%s\n' "$chart_yaml" | yq -r .version)"
+            if [ "$pulled_chart_version" != "$CHART_VERSION" ]; then
+              echo "::error::Pulled chart version (${pulled_chart_version}) != requested version (${CHART_VERSION})"
+              exit 1
+            fi
+
+            expected_app_version="$(printf '%s\n' "$chart_yaml" | yq -r .appVersion)"
+            if [ "$MODE" = "ghcr" ] && [ "$expected_app_version" != "$EXPECTED_IMAGE_TAG" ]; then
+              echo "::error::Chart appVersion (${expected_app_version}) != expected CI image tag (${EXPECTED_IMAGE_TAG})"
+              exit 1
+            fi
+
+            expected_controller_image="${IMAGE_NS}/controller:${expected_app_version}"
+            expected_dataplane_image="${IMAGE_NS}/dataplane:${expected_app_version}"
+            expected_pull_policy="IfNotPresent"
+            if [ "$MODE" = "release" ]; then
+              verified_impl_version="$pulled_chart_version"
+            else
+              verified_impl_version="$IMPL_VERSION"
+            fi
+          fi
+
+          helm upgrade --install minkgw "$chart_tgz" \
             --namespace minkgw \
             --create-namespace \
-            --set controller.image.repository=minkgw/controller \
-            --set controller.image.tag=ci \
-            --set controller.image.pullPolicy=Never \
+            ${extra_helm_args[@]+"${extra_helm_args[@]}"} \
             --set controller.resources.requests.cpu=50m \
             --set controller.resources.requests.memory=64Mi \
-            --set dataplane.image.repository=minkgw/dataplane \
-            --set dataplane.image.tag=ci \
-            --set dataplane.image.pullPolicy=Never \
             --set dataplane.service.type=ClusterIP \
             --set dataplane.replicasPerGateway=1 \
             --set dataplane.resources.requests.cpu=10m \
@@ -179,12 +375,37 @@ jobs:
             --set dataplane.threads=1 \
             --wait
 
+          echo "VERIFIED_IMPL_VERSION=${verified_impl_version}" >> "$GITHUB_ENV"
+
+          controller_image="$(kubectl -n minkgw get deploy minkgw-controller -o jsonpath='{.spec.template.spec.containers[0].image}')"
+          controller_pull_policy="$(kubectl -n minkgw get deploy minkgw-controller -o jsonpath='{.spec.template.spec.containers[0].imagePullPolicy}')"
+          dataplane_image="$(kubectl -n minkgw get deploy minkgw-controller -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="MINKGW_DATAPLANE_IMAGE")].value}')"
+          dataplane_pull_policy="$(kubectl -n minkgw get deploy minkgw-controller -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="MINKGW_DATAPLANE_PULL_POLICY")].value}')"
+          echo "Controller image: ${controller_image} (pullPolicy=${controller_pull_policy})"
+          echo "Dataplane image:  ${dataplane_image} (pullPolicy=${dataplane_pull_policy})"
+          [ "$controller_image" = "$expected_controller_image" ] || {
+            echo "::error::Unexpected controller image: ${controller_image} (expected ${expected_controller_image})"
+            exit 1
+          }
+          [ "$controller_pull_policy" = "$expected_pull_policy" ] || {
+            echo "::error::Unexpected controller imagePullPolicy: ${controller_pull_policy} (expected ${expected_pull_policy})"
+            exit 1
+          }
+          [ "$dataplane_image" = "$expected_dataplane_image" ] || {
+            echo "::error::Unexpected dataplane image: ${dataplane_image} (expected ${expected_dataplane_image})"
+            exit 1
+          }
+          [ "$dataplane_pull_policy" = "$expected_pull_policy" ] || {
+            echo "::error::Unexpected dataplane imagePullPolicy: ${dataplane_pull_policy} (expected ${expected_pull_policy})"
+            exit 1
+          }
+
       - name: Run in-cluster conformance suite
         env:
-          CONFORMANCE_IMAGE: minkgw/conformance:ci
+          CONFORMANCE_IMAGE: docker.io/minkgw/conformance:ci
           CONFORMANCE_RUN: ${{ inputs.run_filter || 'TestConformance' }}
           CONFORMANCE_TIMEOUT: 40m
-          CONFORMANCE_IMPL_VERSION: ${{ github.sha }}
+          CONFORMANCE_IMPL_VERSION: ${{ env.VERIFIED_IMPL_VERSION }}
         run: |
           set -euo pipefail
           python3 deploy/conformance/render-job.py | kubectl apply -f -
@@ -208,6 +429,8 @@ jobs:
         run: |
           kubectl get pods -A || true
           kubectl get gateways -A || true
+          kubectl get events -n minkgw --sort-by=.lastTimestamp | tail -30 || true
+          kubectl get events -n minkgw-conformance --sort-by=.lastTimestamp | tail -20 || true
           kubectl get events -n gateway-conformance-infra --sort-by=.lastTimestamp | tail -40 || true
           kubectl logs -n minkgw -l app.kubernetes.io/component=controller --tail=200 || true
 
@@ -222,6 +445,9 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Clean up cluster
+      - name: Clean up k3s
         if: always()
-        run: k3d cluster delete "$K3D_CLUSTER" || true
+        run: |
+          if [ -x /usr/local/bin/k3s-uninstall.sh ]; then
+            sudo /usr/local/bin/k3s-uninstall.sh || true
+          fi
