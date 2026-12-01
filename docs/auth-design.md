@@ -254,13 +254,22 @@ message ExternalAuthConfig {
 
 ### 5.7 Schema Compatibility, Rollout & Rollback Rules
 
-Because `ExternalAuthConfig` (`Listener.external_auth_filters`, `RouteConfig.external_auth_filters`), `BackendGroup.service_namespace`, `TlsPassthroughRoute.backend_namespace`, and `BackendTlsConfig.invalid` are security-critical protobuf additions, an older `1.x` dataplane (whose `is_schema_compatible` accepts any major version `1` and whose proto3 decoder ignores unknown fields) would otherwise accept a new snapshot while silently dropping auth enforcement or downgrading invalid TLS policies to plaintext.
+Because `BackendGroup.service_namespace`, `TlsPassthroughRoute.backend_namespace`, `BackendTlsConfig.invalid`, and `ExternalAuthConfig` (`Listener.external_auth_filters`, `RouteConfig.external_auth_filters`) are security-critical protobuf additions, an older dataplane whose `is_schema_compatible` accepts the same major version would silently ignore unknown proto3 fields and continue serving without auth enforcement or downgrade an invalid `BackendTLSPolicy` to plaintext.
 
-To enforce a hard version boundary during upgrades:
-- **Schema major version bump (`"1.0.0"` -> `"2.0.0"`):** Both the new controller and new dataplane bump `SCHEMA_VERSION` to `"2.0.0"`. Existing `1.x` dataplanes automatically reject `"2.0.0"` `CompiledConfig` snapshots in `config_receiver::is_schema_compatible` rather than applying them with stripped security fields.
-- **Controller-side stream gate (`crates/minkgw-controller/src/grpc_server.rs`):** `StreamConfig` inspects `ConfigRequest.schema_version` and rejects any dataplane presenting major version `< 2` with `tonic::Code::FailedPrecondition`, preventing an older dataplane from receiving a `2.0.0` config or ACKing `ReportApplied` / `Programmed=True`.
-- **Operational upgrade order:** Upgrade controller and `MINKGW_DATAPLANE_IMAGE` together via Helm so each per-Gateway dataplane Deployment rolls onto `2.0.0` pods. Confirm every serving Gateway dataplane Deployment is running `2.0.0` (`Programmed=True` on the new fingerprint) before creating `ExternalAuth` filters or relying on `BackendTlsConfig.invalid` enforcement.
-- **Rollback rule:** Do **not** roll back controller or dataplane images to `1.x` while any `Gateway`, `ListenerSet`, or `HTTPRoute` has active `ExternalAuth` filters or an invalid `BackendTLSPolicy`. Remove or disable those policies (or drain affected listeners) before rolling back, because a `1.x` controller ignores `listeners[].filters.requests` / `ExternalAuth` and a `1.x` dataplane cannot enforce `2.0.0` fields.
+To enforce hard boundaries even when the v1.7.0 conformance milestone and the auth milestone ship independently:
+- **Distinct schema major versions per milestone:**
+  - **`"2.0.0"` (v1.7.0 Conformance milestone, [`conformance-1.7-task-plan.md`](./conformance-1.7-task-plan.md) Task 3):** adds `BackendGroup.service_namespace`, `TlsPassthroughRoute.backend_namespace`, and `BackendTlsConfig.invalid`. `1.x` dataplanes reject `"2.0.0"` snapshots; a `2.0.0` controller rejects `1.x` dataplanes (`Code::FailedPrecondition`).
+  - **`"3.0.0"` (Auth milestone, [`auth-task-plan.md`](./auth-task-plan.md)):** adds `ExternalAuthConfig` on `Listener` and `RouteConfig`. Both `1.x` and TLS-only `2.0.0` dataplanes reject `"3.0.0"` snapshots in `config_receiver::is_schema_compatible`; a `3.0.0` controller rejects any dataplane with major version `< 3` (`Code::FailedPrecondition`).
+  - *(If both milestones are shipped together in a single release before any `2.0.0` dataplane is released, a single jump to `"2.0.0"` suffices; allocating `"2.0.0"` and `"3.0.0"` keeps independent releases safe by construction.)*
+- **Controller-side stream gate (`crates/minkgw-controller/src/grpc_server.rs`):** `StreamConfig` inspects `ConfigRequest.schema_version` and rejects any dataplane presenting a major version below the controller's `SCHEMA_VERSION` with `tonic::Code::FailedPrecondition`, preventing older pods from receiving configs they cannot enforce or ACKing `ReportApplied`.
+- **Concrete rollout verification (do *not* rely on `Gateway` `Programmed=True`):**
+  - `store::is_programmed_for` reports `Programmed=True` as soon as **any** single replica matches the current fingerprint (or the previous fingerprint within `PROGRAMMED_GRACE`), and a rejected older pod keeps serving its last good config until terminated. In a multi-replica Gateway, `Programmed=True` can flip while an older pod is still serving live traffic.
+  - Before enabling `ExternalAuth` filters (or relying on `BackendTlsConfig.invalid`), operators **must** confirm every serving replica has upgraded:
+    1. Upgrade controller and `MINKGW_DATAPLANE_IMAGE` together via Helm and wait for every per-Gateway dataplane `Deployment` rollout to complete (`kubectl rollout status deploy/<gw-dataplane> -n <ns>` with `updatedReplicas == replicas == availableReplicas` and `observedGeneration == generation`).
+    2. Verify every Ready endpoint in each Gateway's `EndpointSlice` belongs to a pod running the required dataplane image (`>= 2.0.0` for TLS-invalid enforcement; `>= 3.0.0` for `ExternalAuth`), with zero older-revision pods still Ready.
+- **Rollback rules:**
+  - Do **not** roll back from `3.0.0` to `2.0.0` or `1.x` while any `Gateway`, `ListenerSet`, or `HTTPRoute` has active `ExternalAuth` filters — remove/disable those filters (or drain affected listeners) first, since `2.0.0` and `1.x` controllers/dataplanes do not enforce `ExternalAuth`.
+  - Do **not** roll back to `1.x` while an invalid `BackendTLSPolicy` is active — resolve or remove it first.
 
 ---
 
