@@ -250,6 +250,52 @@ pub fn reconcile_inner(
     Ok(conditions)
 }
 
+/// Collect accepted ancestor Gateways for a single route referencing any of
+/// `target_services`. Resolves `ListenerSet` parents through `store.listener_sets`
+/// to their owning `Gateway`.
+fn collect_route_ancestors<R: crate::store::RouteState>(
+    route: &R,
+    target_services: &[(String, String)],
+    store: &ConfigStore,
+    ancestors: &mut Vec<(String, String)>,
+) {
+    let references_target = route.backend_refs().into_iter().any(|br| {
+        target_services
+            .iter()
+            .any(|(ns, name)| br.namespace == *ns && br.name == *name)
+    });
+    if !references_target {
+        return;
+    }
+
+    for parent in route.parent_refs() {
+        if !parent.accepted {
+            continue;
+        }
+        let gw = match parent.parent_kind {
+            crate::store::ParentKind::Gateway => {
+                (parent.gateway_namespace.clone(), parent.gateway_name.clone())
+            }
+            crate::store::ParentKind::ListenerSet => {
+                let ls_key = NamespacedName {
+                    namespace: parent.gateway_namespace.clone(),
+                    name: parent.gateway_name.clone(),
+                };
+                match store.listener_sets.get(&ls_key) {
+                    Some(ls) if ls.accepted => (
+                        ls.parent_gateway.namespace.clone(),
+                        ls.parent_gateway.name.clone(),
+                    ),
+                    _ => continue,
+                }
+            }
+        };
+        if !ancestors.contains(&gw) {
+            ancestors.push(gw);
+        }
+    }
+}
+
 /// Find all Gateways that are ancestors of this BackendTLSPolicy in
 /// deterministic sorted order, without capping at [`MAX_POLICY_ANCESTORS`].
 fn collect_ancestor_gateways(
@@ -266,24 +312,13 @@ fn collect_ancestor_gateways(
 
     let mut ancestors: Vec<(String, String)> = Vec::new();
     for entry in store.http_routes.iter() {
-        let route = entry.value();
-        let references_target = route.rules.iter().any(|rule| {
-            rule.backend_refs.iter().any(|br| {
-                target_services
-                    .iter()
-                    .any(|(ns, name)| br.namespace == *ns && br.name == *name)
-            })
-        });
-        if references_target {
-            for parent in &route.parent_refs {
-                if parent.accepted {
-                    let gw = (parent.gateway_namespace.clone(), parent.gateway_name.clone());
-                    if !ancestors.contains(&gw) {
-                        ancestors.push(gw);
-                    }
-                }
-            }
-        }
+        collect_route_ancestors(entry.value(), &target_services, store, &mut ancestors);
+    }
+    for entry in store.grpc_routes.iter() {
+        collect_route_ancestors(entry.value(), &target_services, store, &mut ancestors);
+    }
+    for entry in store.tls_routes.iter() {
+        collect_route_ancestors(entry.value(), &target_services, store, &mut ancestors);
     }
 
     // Fallback while no reconciled route references the target yet (the policy
@@ -1282,5 +1317,366 @@ mod tests {
         assert_eq!(events[0].1, "gw-16");
         assert_eq!(events[0].3["reason"], "PolicyAncestorLimitExceeded");
         assert_eq!(events[0].3["involvedObject"]["name"], "gw-16");
+    }
+
+    #[test]
+    fn test_find_ancestor_gateway_from_grpc_route() {
+        use crate::store::*;
+
+        let store = ConfigStore::new();
+        // Policy lives in "backend-ns", GRPCRoute attaches to a Gateway in "gw-ns".
+        // Without scanning grpc_routes, fallback only checks Gateways in "backend-ns"
+        // (and when an HTTPRoute also targets the Service, fallback doesn't even run).
+        store.grpc_routes.insert(
+            NamespacedName { namespace: "backend-ns".to_string(), name: "grpc-route".to_string() },
+            GRPCRouteState {
+                namespace: "backend-ns".to_string(),
+                hostnames: vec!["grpc.example.com".to_string()],
+                parent_refs: vec![
+                    ParentRefState {
+                        parent_kind: ParentKind::Gateway,
+                        gateway_namespace: "gw-ns".to_string(),
+                        gateway_name: "gw-grpc".to_string(),
+                        section_name: None,
+                        port: None,
+                        accepted: true,
+                        resolved_refs: true,
+                        reject_reason: None,
+                    },
+                    ParentRefState {
+                        parent_kind: ParentKind::Gateway,
+                        gateway_namespace: "gw-ns".to_string(),
+                        gateway_name: "gw-rejected".to_string(),
+                        section_name: None,
+                        port: None,
+                        accepted: false,
+                        resolved_refs: true,
+                        reject_reason: Some("NotAllowedByListeners".to_string()),
+                    },
+                ],
+                rules: vec![GRPCRouteRuleState {
+                    matches: vec![],
+                    backend_refs: vec![BackendRefState {
+                        namespace: "backend-ns".to_string(),
+                        name: "grpc-svc".to_string(),
+                        port: 8443,
+                        weight: 1,
+                        filters: vec![],
+                    }],
+                }],
+                generation: 1,
+            },
+        );
+
+        let policy = make_policy("grpc-btls", "backend-ns", "grpc-svc", None, "ca", "grpc.example.com");
+        assert_eq!(
+            find_ancestor_gateways(&policy, &store),
+            vec![("gw-ns".to_string(), "gw-grpc".to_string())],
+            "GRPCRoute's accepted Gateway must be discovered (and unaccepted ignored)"
+        );
+
+        // Adding an HTTPRoute targeting the same Service on another Gateway must
+        // keep BOTH Gateways in deterministic sorted order.
+        store.http_routes.insert(
+            NamespacedName { namespace: "backend-ns".to_string(), name: "http-route".to_string() },
+            HTTPRouteState {
+                namespace: "backend-ns".to_string(),
+                hostnames: vec![],
+                parent_refs: vec![ParentRefState {
+                    parent_kind: ParentKind::Gateway,
+                    gateway_namespace: "gw-ns".to_string(),
+                    gateway_name: "gw-http".to_string(),
+                    section_name: None,
+                    port: None,
+                    accepted: true,
+                    resolved_refs: true,
+                    reject_reason: None,
+                }],
+                rules: vec![HTTPRouteRuleState {
+                    matches: vec![],
+                    filters: vec![],
+                    backend_refs: vec![BackendRefState {
+                        namespace: "backend-ns".to_string(),
+                        name: "grpc-svc".to_string(),
+                        port: 8443,
+                        weight: 1,
+                        filters: vec![],
+                    }],
+                    request_timeout_ms: None,
+                    backend_request_timeout_ms: None,
+                    retry: None,
+                }],
+                generation: 1,
+            },
+        );
+
+        assert_eq!(
+            find_ancestor_gateways(&policy, &store),
+            vec![
+                ("gw-ns".to_string(), "gw-grpc".to_string()),
+                ("gw-ns".to_string(), "gw-http".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_find_ancestor_gateway_from_tls_route() {
+        use crate::store::*;
+
+        let store = ConfigStore::new();
+        store.tls_routes.insert(
+            NamespacedName { namespace: "backend-ns".to_string(), name: "tls-route".to_string() },
+            TLSRouteState {
+                namespace: "backend-ns".to_string(),
+                hostnames: vec!["tls.example.com".to_string()],
+                parent_refs: vec![
+                    ParentRefState {
+                        parent_kind: ParentKind::Gateway,
+                        gateway_namespace: "gw-ns".to_string(),
+                        gateway_name: "gw-tls".to_string(),
+                        section_name: Some("tls-term".to_string()),
+                        port: None,
+                        accepted: true,
+                        resolved_refs: true,
+                        reject_reason: None,
+                    },
+                    ParentRefState {
+                        parent_kind: ParentKind::Gateway,
+                        gateway_namespace: "gw-ns".to_string(),
+                        gateway_name: "gw-unaccepted".to_string(),
+                        section_name: None,
+                        port: None,
+                        accepted: false,
+                        resolved_refs: true,
+                        reject_reason: Some("NoMatchingParent".to_string()),
+                    },
+                ],
+                backend_refs: vec![BackendRefState {
+                    namespace: "backend-ns".to_string(),
+                    name: "tls-svc".to_string(),
+                    port: 8443,
+                    weight: 1,
+                    filters: vec![],
+                }],
+                generation: 1,
+                resolved_reason: "ResolvedRefs".to_string(),
+            },
+        );
+
+        let policy = make_policy("tls-btls", "backend-ns", "tls-svc", None, "ca", "tls.example.com");
+        assert_eq!(
+            find_ancestor_gateways(&policy, &store),
+            vec![("gw-ns".to_string(), "gw-tls".to_string())],
+            "TLSRoute's accepted Gateway must be discovered (and unaccepted ignored)"
+        );
+    }
+
+    #[test]
+    fn test_find_ancestor_gateway_resolves_listener_set_parent() {
+        use crate::store::*;
+
+        let store = ConfigStore::new();
+        store.listener_sets.insert(
+            NamespacedName { namespace: "ls-ns".to_string(), name: "ls-accepted".to_string() },
+            ListenerSetState {
+                name: "ls-accepted".to_string(),
+                namespace: "ls-ns".to_string(),
+                parent_gateway: NamespacedName {
+                    namespace: "gw-ns".to_string(),
+                    name: "parent-gw".to_string(),
+                },
+                listeners: vec![],
+                accepted: true,
+                generation: 1,
+                not_accepted_reason: None,
+                creation_timestamp: 0,
+            },
+        );
+        store.listener_sets.insert(
+            NamespacedName { namespace: "ls-ns".to_string(), name: "ls-rejected".to_string() },
+            ListenerSetState {
+                name: "ls-rejected".to_string(),
+                namespace: "ls-ns".to_string(),
+                parent_gateway: NamespacedName {
+                    namespace: "gw-ns".to_string(),
+                    name: "rejected-parent-gw".to_string(),
+                },
+                listeners: vec![],
+                accepted: false,
+                generation: 1,
+                not_accepted_reason: Some("NotAllowed".to_string()),
+                creation_timestamp: 0,
+            },
+        );
+
+        store.http_routes.insert(
+            NamespacedName { namespace: "app".to_string(), name: "via-ls".to_string() },
+            HTTPRouteState {
+                namespace: "app".to_string(),
+                hostnames: vec![],
+                parent_refs: vec![
+                    ParentRefState {
+                        parent_kind: ParentKind::ListenerSet,
+                        gateway_namespace: "ls-ns".to_string(),
+                        gateway_name: "ls-accepted".to_string(),
+                        section_name: None,
+                        port: None,
+                        accepted: true,
+                        resolved_refs: true,
+                        reject_reason: None,
+                    },
+                    ParentRefState {
+                        parent_kind: ParentKind::ListenerSet,
+                        gateway_namespace: "ls-ns".to_string(),
+                        gateway_name: "ls-rejected".to_string(),
+                        section_name: None,
+                        port: None,
+                        accepted: true,
+                        resolved_refs: true,
+                        reject_reason: None,
+                    },
+                ],
+                rules: vec![HTTPRouteRuleState {
+                    matches: vec![],
+                    filters: vec![],
+                    backend_refs: vec![BackendRefState {
+                        namespace: "app".to_string(),
+                        name: "svc".to_string(),
+                        port: 443,
+                        weight: 1,
+                        filters: vec![],
+                    }],
+                    request_timeout_ms: None,
+                    backend_request_timeout_ms: None,
+                    retry: None,
+                }],
+                generation: 1,
+            },
+        );
+
+        let policy = make_policy("pol", "app", "svc", None, "ca", "svc.example.com");
+        assert_eq!(
+            find_ancestor_gateways(&policy, &store),
+            vec![("gw-ns".to_string(), "parent-gw".to_string())],
+            "accepted ListenerSet parent must resolve to its parent Gateway"
+        );
+    }
+
+    #[test]
+    fn test_grpc_and_tls_route_reconcilers_trigger_backend_tls_policy_updates() {
+        use crate::gateway_types::{
+            GRPCBackendRef, GRPCRoute, GRPCRouteRule, GRPCRouteSpec, ParentReference,
+            TLSBackendRef, TLSRoute, TLSRouteRule, TLSRouteSpec,
+        };
+        use crate::store::*;
+
+        let store = ConfigStore::new();
+        let allow_same = AllowedRoutesState {
+            namespaces_from: "Same".to_string(),
+            namespace_selector: None,
+        };
+        store.gateways.insert(
+            NamespacedName { namespace: "ns".to_string(), name: "gw".to_string() },
+            GatewayState {
+                name: "gw".to_string(),
+                namespace: "ns".to_string(),
+                listeners: vec![
+                    ListenerState {
+                        name: "https".to_string(),
+                        port: 443,
+                        protocol: "HTTPS".to_string(),
+                        hostname: None,
+                        accepted: true,
+                        conflicted: false,
+                        resolved_refs: true,
+                        allowed_routes: allow_same.clone(),
+                        tls_cert_refs: vec![],
+                        tls_mode: Some("Terminate".to_string()),
+                    },
+                    ListenerState {
+                        name: "tls".to_string(),
+                        port: 8443,
+                        protocol: "TLS".to_string(),
+                        hostname: Some("tls.example.com".to_string()),
+                        accepted: true,
+                        conflicted: false,
+                        resolved_refs: true,
+                        allowed_routes: allow_same,
+                        tls_cert_refs: vec![],
+                        tls_mode: Some("Terminate".to_string()),
+                    },
+                ],
+                generation: 1,
+                allowed_listener_namespaces_from: None,
+                allowed_listener_match_labels: Vec::new(),
+            },
+        );
+
+        let grpc_policy = Arc::new(make_policy("grpc-pol", "ns", "grpc-backend", None, "ca", "grpc.example.com"));
+        let tls_policy = Arc::new(make_policy("tls-pol", "ns", "tls-backend", None, "ca", "tls.example.com"));
+        let policies = vec![grpc_policy, tls_policy];
+
+        let mut rx = store.events.subscribe();
+
+        let grpc_route = GRPCRoute {
+            metadata: ObjectMeta {
+                name: Some("grpc-rt".to_string()),
+                namespace: Some("ns".to_string()),
+                generation: Some(1),
+                ..Default::default()
+            },
+            spec: GRPCRouteSpec {
+                parent_refs: vec![ParentReference {
+                    name: "gw".to_string(),
+                    section_name: Some("https".to_string()),
+                    ..Default::default()
+                }],
+                hostnames: vec!["grpc.example.com".to_string()],
+                rules: vec![GRPCRouteRule {
+                    matches: vec![],
+                    backend_refs: vec![GRPCBackendRef {
+                        name: "grpc-backend".to_string(),
+                        port: Some(8443),
+                        ..Default::default()
+                    }],
+                }],
+            },
+            status: None,
+        };
+        crate::reconcilers::grpc_route::reconcile_grpc_route_inner(&grpc_route, &store).unwrap();
+        let ev = rx.try_recv().expect("GRPCRoute reconcile must publish Event::Route");
+        let triggered = crate::triggers::backend_tls_policies_for(&ev, &policies);
+        assert_eq!(triggered.len(), 1);
+        assert_eq!(triggered[0].name, "grpc-pol");
+
+        let tls_route = TLSRoute {
+            metadata: ObjectMeta {
+                name: Some("tls-rt".to_string()),
+                namespace: Some("ns".to_string()),
+                generation: Some(1),
+                ..Default::default()
+            },
+            spec: TLSRouteSpec {
+                parent_refs: vec![ParentReference {
+                    name: "gw".to_string(),
+                    section_name: Some("tls".to_string()),
+                    ..Default::default()
+                }],
+                hostnames: vec!["tls.example.com".to_string()],
+                rules: vec![TLSRouteRule {
+                    backend_refs: vec![TLSBackendRef {
+                        name: "tls-backend".to_string(),
+                        port: Some(8443),
+                        ..Default::default()
+                    }],
+                }],
+            },
+            status: None,
+        };
+        crate::reconcilers::tls_route::reconcile_tls_route_inner(&tls_route, &store).unwrap();
+        let ev = rx.try_recv().expect("TLSRoute reconcile must publish Event::Route");
+        let triggered = crate::triggers::backend_tls_policies_for(&ev, &policies);
+        assert_eq!(triggered.len(), 1);
+        assert_eq!(triggered[0].name, "tls-pol");
     }
 }

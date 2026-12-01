@@ -29,3 +29,4 @@ arrayvec = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 rustls-pki-types = { workspace = true }
+rcgen = "0.14"

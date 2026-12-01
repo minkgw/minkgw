@@ -2283,6 +2283,7 @@ dependencies = [
  "minkgw-dataplane-core",
  "prometheus",
  "rama",
+ "rcgen",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
