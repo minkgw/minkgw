@@ -121,18 +121,7 @@ jobs:
           helm lint deploy/helm
           helm package deploy/helm --destination /tmp/chart
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
-          # Retry to absorb GHCR eventual-consistency 404s when Helm immediately
-          # tags a newly pushed manifest (helm/helm#31348).
-          for attempt in 1 2 3 4 5; do
-            if helm push "/tmp/chart/minkgw-$VERSION.tgz" "oci://$IMAGE_NS/charts"; then
-              exit 0
-            fi
-            if [ "$attempt" -eq 5 ]; then
-              exit 1
-            fi
-            echo "helm push attempt $attempt failed; retrying in 5s..."
-            sleep 5
-          done
+          .github/scripts/helm-push-oci.sh "/tmp/chart/minkgw-$VERSION.tgz" "oci://$IMAGE_NS/charts"
 
   release:
     name: github release
