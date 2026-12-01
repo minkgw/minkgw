@@ -2,8 +2,8 @@ apiVersion: v2
 name: minkgw
 description: minkgw - Kubernetes Gateway API implementation in Rust
 type: application
-version: 0.4.0
-appVersion: "0.4.0"
+version: 0.4.1
+appVersion: "0.4.1"
 home: https://github.com/minkgw/minkgw
 sources:
   - https://github.com/minkgw/minkgw
