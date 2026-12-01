@@ -166,8 +166,7 @@ async fn httproute_rule_order_first_rule_wins_and_invalid_first_rule_does_not_fa
         any_port_listeners,
         lbs,
         lb_signatures,
-        backend_tls: Default::default(),
-        backend_client_cert: None,
+        ..ProxySnapshot::default()
     };
     let metrics = ProxyMetrics::new();
 
