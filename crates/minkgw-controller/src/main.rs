@@ -123,6 +123,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .owns(Api::<k8s_openapi::api::apps::v1::Deployment>::all(client.clone()), Default::default());
     let gw_reader_for_cm = gw_ctrl.store();
     let gw_reader_for_secret = gw_ctrl.store();
+    let gw_reader_for_eps = gw_ctrl.store();
     let gw_reader_for_events = gw_ctrl.store();
     let gw_event_store = ctx.store.clone();
     let gw_ctrl = gw_ctrl
@@ -151,15 +152,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|gw| ObjectRef::from_obj(gw.as_ref()))
                 .collect::<Vec<_>>()
         }))
-        .watches(Api::<EndpointSlice>::all(client.clone()), Default::default(), cache_then(ctx.store.clone(), reconcile_endpointslice_inner, |eps| {
-            let labels = eps.metadata.labels.as_ref();
-            match (
-                labels.and_then(|l| l.get(reconcilers::provisioner::LABEL_GATEWAY_NAME)),
-                labels.and_then(|l| l.get(reconcilers::provisioner::LABEL_GATEWAY_NAMESPACE)),
-            ) {
-                (Some(name), Some(ns)) => vec![ObjectRef::new(name).within(ns)],
-                _ => Vec::new(),
-            }
+        .watches(Api::<EndpointSlice>::all(client.clone()), Default::default(), cache_then(ctx.store.clone(), reconcile_endpointslice_inner, move |eps| {
+            gateways_for_endpointslice(eps, &gw_reader_for_eps.state())
         }))
         .reconcile_on(on_events(&ctx.store, gw_reader_for_events, move |event, reader| {
             gateways_for(event, &reader.state(), &gw_event_store)
@@ -644,4 +638,121 @@ where
             None => false,
         }
     })
+}
+
+/// Map a dataplane Service's `EndpointSlice` back to its owning `Gateway`(s).
+///
+/// Gateway names longer than 63 characters are deterministically truncated and
+/// hashed in `LABEL_GATEWAY_NAME` by `provisioner::label_gateway_name`, so we
+/// match against the Gateway reflector store first and fall back to the raw
+/// label value only when no cached Gateway matches yet.
+fn gateways_for_endpointslice(
+    eps: &EndpointSlice,
+    gateways: &[Arc<Gateway>],
+) -> Vec<ObjectRef<Gateway>> {
+    let labels = eps.metadata.labels.as_ref();
+    let (Some(label_name), Some(ns)) = (
+        labels.and_then(|l| l.get(reconcilers::provisioner::LABEL_GATEWAY_NAME)),
+        labels.and_then(|l| l.get(reconcilers::provisioner::LABEL_GATEWAY_NAMESPACE)),
+    ) else {
+        return Vec::new();
+    };
+    let matched: Vec<ObjectRef<Gateway>> = gateways
+        .iter()
+        .filter(|gw| {
+            gw.metadata.namespace.as_deref() == Some(ns.as_str())
+                && gw.metadata.name.as_deref().is_some_and(|gw_name| {
+                    gw_name == label_name.as_str()
+                        || reconcilers::provisioner::label_gateway_name(gw_name) == *label_name
+                })
+        })
+        .map(|gw| ObjectRef::from_obj(gw.as_ref()))
+        .collect();
+    if !matched.is_empty() {
+        return matched;
+    }
+    vec![ObjectRef::new(label_name).within(ns)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gateway_types::GatewaySpec;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+    use std::collections::BTreeMap;
+
+    fn make_gw(ns: &str, name: &str) -> Arc<Gateway> {
+        Arc::new(Gateway {
+            metadata: ObjectMeta {
+                namespace: Some(ns.to_string()),
+                name: Some(name.to_string()),
+                ..Default::default()
+            },
+            spec: GatewaySpec {
+                gateway_class_name: "minkgw".to_string(),
+                listeners: vec![],
+                addresses: vec![],
+                infrastructure: None,
+                allowed_listeners: None,
+                tls: None,
+            },
+            status: None,
+        })
+    }
+
+    fn make_eps(gw_ns: &str, gw_name: &str) -> EndpointSlice {
+        EndpointSlice {
+            metadata: ObjectMeta {
+                namespace: Some(gw_ns.to_string()),
+                name: Some("svc-abc".to_string()),
+                labels: Some(BTreeMap::from([
+                    (
+                        reconcilers::provisioner::LABEL_GATEWAY_NAME.to_string(),
+                        reconcilers::provisioner::label_gateway_name(gw_name),
+                    ),
+                    (
+                        reconcilers::provisioner::LABEL_GATEWAY_NAMESPACE.to_string(),
+                        gw_ns.to_string(),
+                    ),
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn gateways_for_endpointslice_maps_253_char_gateway_names() {
+        let long_name = format!("{}.{}", "g".repeat(126), "h".repeat(126));
+        assert_eq!(long_name.len(), 253);
+
+        let gws = vec![
+            make_gw("infra", "short-gw"),
+            make_gw("infra", &long_name),
+            make_gw("other", &long_name),
+        ];
+
+        // 253-char Gateway resolves via truncated/hashed label to the exact full name.
+        let eps_long = make_eps("infra", &long_name);
+        let refs = gateways_for_endpointslice(&eps_long, &gws);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].name, long_name);
+        assert_eq!(refs[0].namespace.as_deref(), Some("infra"));
+
+        // Short Gateway resolves identically.
+        let eps_short = make_eps("infra", "short-gw");
+        let refs = gateways_for_endpointslice(&eps_short, &gws);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].name, "short-gw");
+        assert_eq!(refs[0].namespace.as_deref(), Some("infra"));
+
+        // Unrelated EndpointSlice without minkgw labels returns nothing.
+        let unrelated = EndpointSlice::default();
+        assert!(gateways_for_endpointslice(&unrelated, &gws).is_empty());
+
+        // Fallback when reflector cache is empty still maps short names.
+        let fallback = gateways_for_endpointslice(&eps_short, &[]);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].name, "short-gw");
+    }
 }

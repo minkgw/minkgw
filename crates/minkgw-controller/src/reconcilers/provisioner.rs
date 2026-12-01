@@ -221,6 +221,59 @@ pub struct GatewayRef {
     pub infra_annotations: BTreeMap<String, String>,
 }
 
+/// Deterministic 64-bit FNV-1a hash used to derive stable, Kubernetes-safe
+/// label suffixes for Gateway names longer than 63 characters. Unlike
+/// `DefaultHasher`, FNV-1a is guaranteed identical across Rust releases and
+/// controller restarts, which is required because `Deployment.spec.selector`
+/// is immutable once created.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+/// Label value for a Gateway name (max 63 characters, Kubernetes label value
+/// syntax `(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?`).
+///
+/// Names up to 63 characters are returned verbatim (preserving exact matching
+/// for `GatewayInfrastructureMetadata` label selectors). Longer names (Gateway
+/// names are DNS subdomains up to 253 characters) are truncated and suffixed
+/// with a deterministic 16-hex-character FNV-1a hash so two long names with a
+/// shared prefix never collide.
+pub fn label_gateway_name(name: &str) -> String {
+    const MAX_LABEL_LEN: usize = 63;
+    const HASH_HEX_LEN: usize = 16;
+    if name.len() <= MAX_LABEL_LEN {
+        return name.to_string();
+    }
+    let hash = fnv1a_64(name.as_bytes());
+    let max_prefix = MAX_LABEL_LEN - 1 - HASH_HEX_LEN; // 46
+    let prefix_raw: String = name
+        .chars()
+        .take(max_prefix)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let prefix = prefix_raw
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+        .trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+    if prefix.is_empty() {
+        format!("gw-{hash:016x}")
+    } else {
+        format!("{prefix}-{hash:016x}")
+    }
+}
+
 /// Name of the generated objects for a Gateway: `minkgw-<name>-<uid prefix>`.
 ///
 /// The UID suffix makes a deleted-and-recreated Gateway get fresh object
@@ -228,12 +281,24 @@ pub struct GatewayRef {
 /// Endpoints/EndpointSlice objects are still being garbage-collected, and the
 /// endpoints controller stalls on `endpoints "..." already exists` - seen as
 /// `connection refused` to the new ClusterIP under the conformance suite's
-/// rapid delete/recreate cycles. Bounded to a DNS label (63 chars).
+/// rapid delete/recreate cycles. Bounded to an RFC 1035 DNS label (63 chars,
+/// lowercase alphanumeric and `-`, so dotted Gateway names remain valid Service
+/// names).
 pub fn object_name(gateway_name: &str, uid: &str) -> String {
     let suffix: String = uid.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
     let suffix = if suffix.is_empty() { "nouid".to_string() } else { suffix.to_ascii_lowercase() };
     let max_base = 63 - suffix.len() - 1;
-    let mut base = format!("minkgw-{gateway_name}");
+    let sanitized: String = gateway_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let mut base = format!("minkgw-{sanitized}");
     if base.len() > max_base {
         base.truncate(max_base);
     }
@@ -255,11 +320,12 @@ fn owner_reference(gw: &GatewayRef) -> OwnerReference {
 /// cannot override the identity labels.
 pub fn common_labels(gw: &GatewayRef) -> BTreeMap<String, String> {
     let mut labels = gw.infra_labels.clone();
+    let gw_label = label_gateway_name(&gw.name);
     labels.insert(LABEL_MANAGED_BY.into(), "minkgw".into());
     labels.insert(LABEL_COMPONENT.into(), "dataplane".into());
-    labels.insert(LABEL_GATEWAY_NAME.into(), gw.name.clone());
+    labels.insert(LABEL_GATEWAY_NAME.into(), gw_label.clone());
     labels.insert(LABEL_GATEWAY_NAMESPACE.into(), gw.namespace.clone());
-    labels.insert(LABEL_GATEWAY_API_NAME.into(), gw.name.clone());
+    labels.insert(LABEL_GATEWAY_API_NAME.into(), gw_label);
     labels
 }
 
@@ -268,7 +334,7 @@ pub fn pod_selector(gw: &GatewayRef) -> BTreeMap<String, String> {
     BTreeMap::from([
         (LABEL_MANAGED_BY.to_string(), "minkgw".to_string()),
         (LABEL_COMPONENT.to_string(), "dataplane".to_string()),
-        (LABEL_GATEWAY_NAME.to_string(), gw.name.clone()),
+        (LABEL_GATEWAY_NAME.to_string(), label_gateway_name(&gw.name)),
         (LABEL_GATEWAY_NAMESPACE.to_string(), gw.namespace.clone()),
     ])
 }
@@ -1146,6 +1212,138 @@ mod tests {
         // ClusterIP services are never "pending".
         svc.spec.as_mut().unwrap().type_ = Some("ClusterIP".into());
         assert!(!load_balancer_pending(&svc));
+    }
+
+    fn is_valid_k8s_label_value(v: &str) -> bool {
+        if v.is_empty() {
+            return true;
+        }
+        if v.len() > 63 {
+            return false;
+        }
+        let bytes = v.as_bytes();
+        bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }
+
+    fn is_valid_rfc1035_label(v: &str) -> bool {
+        if v.is_empty() || v.len() > 63 {
+            return false;
+        }
+        let bytes = v.as_bytes();
+        bytes.first().is_some_and(|b| b.is_ascii_lowercase())
+            && bytes
+                .last()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    }
+
+    #[test]
+    fn label_gateway_name_keeps_short_names_and_hashes_over_63_chars() {
+        let exact_63 = "a".repeat(63);
+        assert_eq!(label_gateway_name(&exact_63), exact_63);
+
+        let name_64_a = format!("{}a", "x".repeat(63));
+        let name_64_b = format!("{}b", "x".repeat(63));
+        let label_a = label_gateway_name(&name_64_a);
+        let label_b = label_gateway_name(&name_64_b);
+        assert!(is_valid_k8s_label_value(&label_a), "invalid label: {label_a}");
+        assert!(is_valid_k8s_label_value(&label_b), "invalid label: {label_b}");
+        assert_ne!(label_a, label_b, "names differing after char 63 must not collide");
+        assert_eq!(label_a, label_gateway_name(&name_64_a), "deterministic across calls");
+
+        // Prefix ending in punctuation right at the truncation boundary still yields a valid label.
+        let punctuated = format!("{}-.{}", "a".repeat(45), "b".repeat(30));
+        let label_p = label_gateway_name(&punctuated);
+        assert!(is_valid_k8s_label_value(&label_p), "invalid label: {label_p}");
+        assert!(!label_p.contains("--"), "trailing punctuation trimmed before separator: {label_p}");
+    }
+
+    #[test]
+    fn max_length_253_char_and_dotted_gateway_names_produce_valid_k8s_objects() {
+        // 253-char DNS subdomain with dots and dashes (mirrors GatewayNameMaximumLength).
+        let label63 = format!("{}a", "g".repeat(62));
+        let max_name = format!("{label63}.{label63}.{label63}.{}", "z".repeat(61));
+        assert_eq!(max_name.len(), 253);
+
+        let mut g = gw();
+        g.name = max_name.clone();
+        let mut t = tpl();
+        t.tracing = Some(TracingTemplate {
+            endpoint: "http://otel:4317".into(),
+            sampler: None,
+            sampler_arg: None,
+        });
+
+        let svc = desired_service(&g, &t);
+        let dep = desired_deployment(&g, &t);
+        let pdb = desired_pdb(&g, &t);
+        let src = source_secret(&[("ca.crt", "CA"), ("tls.crt", "CERT"), ("tls.key", "KEY")]);
+        let secret = desired_tls_secret(&g, &src).unwrap();
+
+        let expected_label = label_gateway_name(&max_name);
+        assert!(is_valid_k8s_label_value(&expected_label));
+
+        for (kind, meta) in [
+            ("Service", &svc.metadata),
+            ("Deployment", &dep.metadata),
+            ("PDB", &pdb.metadata),
+            ("Secret", &secret.metadata),
+        ] {
+            let name = meta.name.as_deref().unwrap();
+            assert!(
+                is_valid_rfc1035_label(name),
+                "{kind} metadata.name must be a valid RFC 1035 label: {name}"
+            );
+            assert!(
+                !name.contains('.'),
+                "{kind} metadata.name must sanitize dots: {name}"
+            );
+            let owner = &meta.owner_references.as_ref().unwrap()[0];
+            assert_eq!(
+                owner.name, max_name,
+                "{kind} ownerReference.name must retain full untruncated Gateway name"
+            );
+            let labels = meta.labels.as_ref().unwrap();
+            for (k, v) in labels {
+                assert!(
+                    is_valid_k8s_label_value(v),
+                    "{kind} label {k}={v} must be a valid K8s label value"
+                );
+            }
+            assert_eq!(labels[LABEL_GATEWAY_NAME], expected_label);
+            assert_eq!(labels[LABEL_GATEWAY_API_NAME], expected_label);
+        }
+
+        // Selectors match pod template labels and stay valid.
+        let dep_spec = dep.spec.as_ref().unwrap();
+        let pod_labels = dep_spec.template.metadata.as_ref().unwrap().labels.as_ref().unwrap();
+        for (k, v) in pod_labels {
+            assert!(is_valid_k8s_label_value(v), "pod label {k}={v} must be valid");
+        }
+        for (k, v) in dep_spec.selector.match_labels.as_ref().unwrap() {
+            assert_eq!(pod_labels.get(k), Some(v));
+        }
+        for (k, v) in svc.spec.as_ref().unwrap().selector.as_ref().unwrap() {
+            assert_eq!(pod_labels.get(k), Some(v));
+        }
+        for (k, v) in pdb.spec.as_ref().unwrap().selector.as_ref().unwrap().match_labels.as_ref().unwrap() {
+            assert_eq!(pod_labels.get(k), Some(v));
+        }
+
+        // Dataplane env vars retain the full untruncated Gateway name so gRPC
+        // ConfigRequest and compiler::scope_config match the Gateway object.
+        let envs = pod_env(dep);
+        assert_eq!(envs["GATEWAY_NAME"], max_name);
+        assert_eq!(
+            envs["OTEL_RESOURCE_ATTRIBUTES"],
+            format!("k8s.namespace.name=infra,gateway.name={max_name}")
+        );
     }
 
 }
