@@ -1237,29 +1237,23 @@ pub async fn reconcile_gateway(
         }
     });
 
-    // Build normalized (current, desired) condition lists limited to condition
-    // types owned by minkgw, with listeners matched by name and sorted by type.
-    // Foreign conditions (e.g., conformance.gateway.networking.k8s.io/*) are
-    // preserved by Server-Side Apply and must not trigger status patch loops.
+    // Compare Gateway-level owned conditions and per-listener status (matching
+    // listeners by name and ignoring foreign-only obsolete listener remnants so
+    // SSA foreign conditions never trigger status patch loops).
     let (all_current_conditions, all_desired_conditions) = owned_gateway_condition_diff_lists(
         gw.status.as_ref(),
         &gateway_conditions,
         &per_listener_conditions,
     );
 
-    // Also check if attachedRoutes or attachedListenerSets changed (matching
-    // listeners by name so SSA reordering never causes spurious patches).
     let attached_routes_changed = gw.status.as_ref().is_none_or(|s| {
-        s.listeners.len() != listener_statuses.len()
-            || s.attached_listener_sets.unwrap_or(0) != attached_listener_sets
-            || listener_statuses.iter().any(|desired| {
-                let desired_name = desired.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let desired_count = desired.get("attachedRoutes").and_then(|v| v.as_i64()).unwrap_or(0);
-                s.listeners
-                    .iter()
-                    .find(|cur| cur.name == desired_name)
-                    .is_none_or(|cur| cur.attached_routes != desired_count as i32)
-            })
+        s.attached_listener_sets.unwrap_or(0) != attached_listener_sets
+            || status::listeners_need_patch(
+                &s.listeners,
+                &per_listener_conditions,
+                &listener_statuses,
+                OWNED_LISTENER_CONDITIONS,
+            )
     });
 
     let conditions_changed = !status::conditions_equal(&all_current_conditions, &all_desired_conditions);
@@ -2812,6 +2806,46 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         assert!(
             !status::conditions_equal(&cur, &des),
             "change in an owned listener condition must trigger a Gateway status patch"
+        );
+
+        // Removing a listener from spec while a foreign manager owns a condition
+        // on that listener: first reconcile must request cleanup while minkgw's
+        // owned condition is still present; second reconcile after our SSA apply
+        // drops our fields must leave the foreign-only listener entry alone.
+        let kept_desired = vec![desired_listeners[0].clone()];
+        let kept_json = vec![serde_json::json!({ "name": "http", "attachedRoutes": 2 })];
+        let mut with_removed_still_owned = current_status.clone();
+        with_removed_still_owned.listeners[0]
+            .conditions
+            .push(status::build_condition(
+                "conformance.gateway.networking.k8s.io/Foreign",
+                true,
+                "Seeded",
+                "foreign",
+                1,
+            ));
+        assert!(
+            status::listeners_need_patch(
+                &with_removed_still_owned.listeners,
+                &kept_desired,
+                &kept_json,
+                OWNED_LISTENER_CONDITIONS,
+            ),
+            "first reconcile after listener removal must prune minkgw-owned conditions"
+        );
+
+        let mut after_ssa_cleanup = with_removed_still_owned;
+        after_ssa_cleanup.listeners[0]
+            .conditions
+            .retain(|c| !OWNED_LISTENER_CONDITIONS.contains(&c.type_.as_str()));
+        assert!(
+            !status::listeners_need_patch(
+                &after_ssa_cleanup.listeners,
+                &kept_desired,
+                &kept_json,
+                OWNED_LISTENER_CONDITIONS,
+            ),
+            "second reconcile must ignore an obsolete listener retained solely by a foreign manager"
         );
     }
 }

@@ -312,21 +312,6 @@ pub async fn reconcile_grpc_route(
             desired_conditions.push(resolved_cond);
         }
 
-        let existing_parents = route.status.as_ref().map(|s| s.parents.as_slice()).unwrap_or_default();
-        let current_conditions = status::own_parent_conditions(existing_parents);
-
-        let desired_status = json!({
-            "apiVersion": "gateway.networking.k8s.io/v1",
-            "kind": "GRPCRoute",
-            "metadata": {
-                "name": name,
-                "namespace": namespace,
-            },
-            "status": {
-                "parents": status::merge_route_parents(existing_parents, parent_statuses)
-            }
-        });
-
         let accepted_count = stored.parent_refs.iter().filter(|pr| pr.accepted).count();
         log::info!(
             "GRPCRoute {}/{}: gen={}, parents={}/{} accepted, rules={}",
@@ -334,13 +319,27 @@ pub async fn reconcile_grpc_route(
         );
 
         let api: Api<GRPCRoute> = Api::namespaced(ctx.client.clone(), namespace);
-        if let Err(e) = status::patch_status_if_changed(
-            &api,
-            name,
-            desired_status,
-            &current_conditions,
-            &desired_conditions,
-        )
+        if let Err(e) = status::patch_atomic_status_with_rv(&api, name, route.as_ref(), |current| {
+            let existing_parents = current
+                .status
+                .as_ref()
+                .map(|s| s.parents.as_slice())
+                .unwrap_or_default();
+            if status::conditions_equal(&status::own_parent_conditions(existing_parents), &desired_conditions) {
+                return None;
+            }
+            Some(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "GRPCRoute",
+                "metadata": {
+                    "name": name,
+                    "namespace": namespace,
+                },
+                "status": {
+                    "parents": status::merge_route_parents(existing_parents, parent_statuses.clone())
+                }
+            }))
+        })
         .await
         {
             log::warn!("failed to write GRPCRoute status for {}/{}: {}; retrying", namespace, name, e);

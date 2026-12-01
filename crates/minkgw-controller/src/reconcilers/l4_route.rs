@@ -383,29 +383,24 @@ pub async fn reconcile_l4_route<K: L4Route>(
             desired_conditions.push(resolved_cond);
         }
 
-        let existing_parents = route.status_parents();
-        let current_conditions = status::own_parent_conditions(existing_parents);
-
-        let desired_status = json!({
-            "apiVersion": "gateway.networking.k8s.io/v1",
-            "kind": K::KIND,
-            "metadata": {
-                "name": name,
-                "namespace": namespace,
-            },
-            "status": {
-                "parents": status::merge_route_parents(existing_parents, parent_statuses)
-            }
-        });
-
         let api: Api<K> = Api::namespaced(ctx.client.clone(), namespace);
-        if let Err(e) = status::patch_status_if_changed(
-            &api,
-            name,
-            desired_status,
-            &current_conditions,
-            &desired_conditions,
-        )
+        if let Err(e) = status::patch_atomic_status_with_rv(&api, name, route.as_ref(), |current| {
+            let existing_parents = current.status_parents();
+            if status::conditions_equal(&status::own_parent_conditions(existing_parents), &desired_conditions) {
+                return None;
+            }
+            Some(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": K::KIND,
+                "metadata": {
+                    "name": name,
+                    "namespace": namespace,
+                },
+                "status": {
+                    "parents": status::merge_route_parents(existing_parents, parent_statuses.clone())
+                }
+            }))
+        })
         .await
         {
             log::warn!("failed to write {} status for {}/{}: {}; retrying", K::KIND, namespace, name, e);

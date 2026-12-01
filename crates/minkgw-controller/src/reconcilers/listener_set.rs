@@ -745,34 +745,14 @@ fn listener_set_listeners_changed(
     desired_listeners: &[(String, Vec<Condition>, Vec<(String, String)>)],
     listener_statuses: &[serde_json::Value],
 ) -> bool {
-    let Some(s) = current_status else {
-        return true;
-    };
-    if s.listeners.len() != desired_listeners.len() {
-        return true;
-    }
-    for ((lname, desired_conds, _), desired_json) in
-        desired_listeners.iter().zip(listener_statuses.iter())
-    {
-        let Some(cur) = s.listeners.iter().find(|l| l.name == *lname) else {
-            return true;
-        };
-        let desired_count = desired_json
-            .get("attachedRoutes")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        if cur.attached_routes as i64 != desired_count {
-            return true;
-        }
-        let cur_owned =
-            status::filter_and_sort_conditions(&cur.conditions, OWNED_LISTENER_CONDITIONS);
-        let des_owned =
-            status::filter_and_sort_conditions(desired_conds, OWNED_LISTENER_CONDITIONS);
-        if !status::conditions_equal(&cur_owned, &des_owned) {
-            return true;
-        }
-    }
-    false
+    current_status.is_none_or(|s| {
+        status::listeners_need_patch(
+            &s.listeners,
+            desired_listeners,
+            listener_statuses,
+            OWNED_LISTENER_CONDITIONS,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1082,7 +1062,7 @@ mod tests {
                 name: "http".to_string(),
                 attached_routes: 3,
                 supported_kinds: vec![],
-                conditions: vec![foreign, refs.clone(), conf.clone(), prog.clone(), acc.clone()],
+                conditions: vec![foreign.clone(), refs.clone(), conf.clone(), prog.clone(), acc.clone()],
             }],
         };
 
@@ -1102,7 +1082,33 @@ mod tests {
             &listener_statuses,
         ));
         let cur_top = status::filter_and_sort_conditions(&cur.conditions, OWNED_LISTENER_SET_CONDITIONS);
-        let des_top = status::filter_and_sort_conditions(&[acc, prog], OWNED_LISTENER_SET_CONDITIONS);
+        let des_top = status::filter_and_sort_conditions(&[acc.clone(), prog], OWNED_LISTENER_SET_CONDITIONS);
         assert!(status::conditions_equal(&cur_top, &des_top));
+
+        let mut with_obsolete_owned = cur.clone();
+        with_obsolete_owned.listeners.push(ListenerStatus {
+            name: "removed".to_string(),
+            attached_routes: 0,
+            supported_kinds: vec![],
+            conditions: vec![acc, foreign.clone()],
+        });
+        assert!(listener_set_listeners_changed(
+            Some(&with_obsolete_owned),
+            &desired_listeners,
+            &listener_statuses,
+        ));
+
+        let mut with_obsolete_foreign_only = cur;
+        with_obsolete_foreign_only.listeners.push(ListenerStatus {
+            name: "removed".to_string(),
+            attached_routes: 0,
+            supported_kinds: vec![],
+            conditions: vec![foreign],
+        });
+        assert!(!listener_set_listeners_changed(
+            Some(&with_obsolete_foreign_only),
+            &desired_listeners,
+            &listener_statuses,
+        ));
     }
 }

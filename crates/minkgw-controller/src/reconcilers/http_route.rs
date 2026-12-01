@@ -852,31 +852,31 @@ pub async fn reconcile_http_route(
 
     super::store_route(store, &store.http_routes, RouteKind::Http, key, route_state);
 
-    // Write per-parentRef status conditions to Kubernetes, keeping other
-    // controllers' entries.
-    let existing_parents = route.status.as_ref().map(|s| s.parents.as_slice()).unwrap_or_default();
-    let current_conditions = status::own_parent_conditions(existing_parents);
-
-    let desired_status = json!({
-        "apiVersion": "gateway.networking.k8s.io/v1",
-        "kind": "HTTPRoute",
-        "metadata": {
-            "name": name,
-            "namespace": namespace,
-        },
-        "status": {
-            "parents": status::merge_route_parents(existing_parents, parent_statuses)
-        }
-    });
-
+    // Write per-parentRef status conditions to Kubernetes with optimistic
+    // resourceVersion concurrency so concurrent writes by other controllers are
+    // re-read and preserved rather than overwritten.
     let api: Api<HTTPRoute> = Api::namespaced(ctx.client.clone(), namespace);
-    if let Err(e) = status::patch_status_if_changed(
-        &api,
-        name,
-        desired_status,
-        &current_conditions,
-        &desired_conditions,
-    )
+    if let Err(e) = status::patch_atomic_status_with_rv(&api, name, route.as_ref(), |current| {
+        let existing_parents = current
+            .status
+            .as_ref()
+            .map(|s| s.parents.as_slice())
+            .unwrap_or_default();
+        if status::conditions_equal(&status::own_parent_conditions(existing_parents), &desired_conditions) {
+            return None;
+        }
+        Some(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": {
+                "name": name,
+                "namespace": namespace,
+            },
+            "status": {
+                "parents": status::merge_route_parents(existing_parents, parent_statuses.clone())
+            }
+        }))
+    })
     .await
     {
         log::warn!("failed to write HTTPRoute status for {}/{}: {}; retrying", namespace, name, e);

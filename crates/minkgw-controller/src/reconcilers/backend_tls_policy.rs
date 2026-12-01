@@ -511,32 +511,32 @@ pub async fn reconcile_backend_tls_policy(
     let namespace = policy.metadata.namespace.as_deref().unwrap_or_default();
 
     // BackendTLSPolicy uses per-ancestor status format (max 16 items).
-    // Compute the publishable slice once so serialization, diffing, and
-    // overflow signaling agree on the exact same ancestor set.
+    // Patch with optimistic resourceVersion concurrency so concurrent foreign
+    // status writes are re-read and merged rather than overwritten; record the
+    // final overflow events from whichever snapshot wins.
     let all_ancestors = collect_ancestor_gateways(&policy, &ctx.store);
-    let existing_ancestors: &[PolicyAncestorStatus] = policy
-        .status
-        .as_ref()
-        .map(|s| s.ancestors.as_slice())
-        .unwrap_or(&[]);
-    let plan = plan_ancestor_status(existing_ancestors, &all_ancestors);
-
-    let desired_status = build_status_payload(name, namespace, &plan, &desired_conditions);
-    let current_conditions = own_ancestor_conditions(
-        existing_ancestors,
-        namespace,
-        &plan.publishable,
-        &desired_conditions,
-    );
+    let mut overflow_events = Vec::new();
 
     let api: Api<BackendTLSPolicy> = Api::namespaced(ctx.client.clone(), namespace);
-    if let Err(e) = status::patch_status_if_changed(
-        &api,
-        name,
-        desired_status,
-        &current_conditions,
-        &desired_conditions,
-    )
+    if let Err(e) = status::patch_atomic_status_with_rv(&api, name, policy.as_ref(), |current| {
+        let existing_ancestors: &[PolicyAncestorStatus] = current
+            .status
+            .as_ref()
+            .map(|s| s.ancestors.as_slice())
+            .unwrap_or(&[]);
+        let plan = plan_ancestor_status(existing_ancestors, &all_ancestors);
+        overflow_events = overflow_events_for_plan(namespace, name, &plan);
+        let current_conditions = own_ancestor_conditions(
+            existing_ancestors,
+            namespace,
+            &plan.publishable,
+            &desired_conditions,
+        );
+        if status::conditions_equal(&current_conditions, &desired_conditions) {
+            return None;
+        }
+        Some(build_status_payload(name, namespace, &plan, &desired_conditions))
+    })
     .await
     {
         // Surface the failure so error_policy_backend_tls requeues in 30 s
@@ -553,7 +553,6 @@ pub async fn reconcile_backend_tls_policy(
     // Reconcile overflow events independently of whether policy status patched:
     // adding a 17th ancestor that sorts last leaves the 16 published entries
     // unchanged, and prior event write failures also need to be retried.
-    let overflow_events = overflow_events_for_plan(namespace, name, &plan);
     if !overflow_events.is_empty() {
         use k8s_openapi::api::core::v1::Event;
         use kube::api::{Patch, PatchParams};
