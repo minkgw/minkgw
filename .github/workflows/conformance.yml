@@ -1,4 +1,4 @@
-# Gateway API conformance suite (v1.6.2 experimental, all 5 profiles) on k3s,
+# Gateway API conformance suite (v1.7.0 experimental, all 5 profiles) on k3s,
 # exercising the GHCR OCI Helm chart and GHCR controller/dataplane images.
 #
 # Runs:
@@ -52,8 +52,8 @@ concurrency:
 
 env:
   IMAGE_NS: ghcr.io/minkgw
-  K3S_VERSION: v1.36.4+k3s1
-  GATEWAY_API_VERSION: v1.6.2
+  K3S_VERSION: v1.37.2+k3s1
+  GATEWAY_API_VERSION: v1.7.0
 
 jobs:
   check:
