@@ -5484,4 +5484,356 @@ fn insert_http_route_multi_parent(
         assert_eq!(cc.cert_pem, "CLIENT-CERT");
         assert_eq!(cc.key_pem, "CLIENT-KEY");
     }
+
+    // -----------------------------------------------------------------------
+    // TEST: HTTPRouteRuleOrder (Gateway API v1.7.0)
+    // Mirrors: httproute-rule-order.yaml
+    //   1. Two rules with identical Exact path + headers (reordered) -> rule 0 wins.
+    //   2. Rule 0 targets nonexistent Service, Rule 1 targets valid Service ->
+    //      rule 0 wins with empty endpoints (-> HTTP 500), never falls through.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_e2e_httproute_rule_order_identical_matches_and_invalid_first_rule() {
+        let store = empty_store();
+        let ns = "gateway-conformance-infra";
+        let parent = setup_gateway_no_hostname(&store, ns, "same-namespace");
+
+        store.endpoints.insert(
+            ServiceKey { namespace: ns.into(), name: "infra-backend-v1".into(), port: 8080 },
+            vec![BackendEndpoint { address: "10.0.0.1".into(), port: 8080 }],
+        );
+        store.endpoints.insert(
+            ServiceKey { namespace: ns.into(), name: "infra-backend-v2".into(), port: 8080 },
+            vec![BackendEndpoint { address: "10.0.0.2".into(), port: 8080 }],
+        );
+
+        // Route 1: identical matches (headers in opposite order) -> first rule wins.
+        store.http_routes.insert(
+            NamespacedName { namespace: ns.into(), name: "rule-order".into() },
+            HTTPRouteState {
+                namespace: ns.into(),
+                hostnames: vec![],
+                parent_refs: vec![parent.clone()],
+                rules: vec![
+                    HTTPRouteRuleState {
+                        matches: vec![HTTPRouteMatchState {
+                            path: Some(("/rule-order".into(), "Exact".into())),
+                            headers: vec![
+                                ("x-version".into(), "one".into(), "Exact".into()),
+                                ("x-color".into(), "blue".into(), "Exact".into()),
+                            ],
+                            method: None,
+                            query_params: vec![],
+                        }],
+                        backend_refs: vec![BackendRefState {
+                            namespace: ns.into(),
+                            name: "infra-backend-v1".into(),
+                            port: 8080,
+                            weight: 1,
+                            filters: vec![],
+                        }],
+                        filters: vec![],
+                        request_timeout_ms: None,
+                        backend_request_timeout_ms: None,
+                        retry: None,
+                    },
+                    HTTPRouteRuleState {
+                        matches: vec![HTTPRouteMatchState {
+                            path: Some(("/rule-order".into(), "Exact".into())),
+                            headers: vec![
+                                ("x-color".into(), "blue".into(), "Exact".into()),
+                                ("x-version".into(), "one".into(), "Exact".into()),
+                            ],
+                            method: None,
+                            query_params: vec![],
+                        }],
+                        backend_refs: vec![BackendRefState {
+                            namespace: ns.into(),
+                            name: "infra-backend-v2".into(),
+                            port: 8080,
+                            weight: 1,
+                            filters: vec![],
+                        }],
+                        filters: vec![],
+                        request_timeout_ms: None,
+                        backend_request_timeout_ms: None,
+                        retry: None,
+                    },
+                ],
+                generation: 1,
+            },
+        );
+
+        // Route 2: invalid first rule (nonexistent backend) followed by valid rule.
+        store.http_routes.insert(
+            NamespacedName { namespace: ns.into(), name: "rule-order-invalid-backend".into() },
+            HTTPRouteState {
+                namespace: ns.into(),
+                hostnames: vec![],
+                parent_refs: vec![parent],
+                rules: vec![
+                    HTTPRouteRuleState {
+                        matches: vec![HTTPRouteMatchState {
+                            path: Some(("/rule-order-invalid-backend".into(), "Exact".into())),
+                            headers: vec![],
+                            method: None,
+                            query_params: vec![],
+                        }],
+                        backend_refs: vec![BackendRefState {
+                            namespace: ns.into(),
+                            name: "nonexistent".into(),
+                            port: 8080,
+                            weight: 1,
+                            filters: vec![],
+                        }],
+                        filters: vec![],
+                        request_timeout_ms: None,
+                        backend_request_timeout_ms: None,
+                        retry: None,
+                    },
+                    HTTPRouteRuleState {
+                        matches: vec![HTTPRouteMatchState {
+                            path: Some(("/rule-order-invalid-backend".into(), "Exact".into())),
+                            headers: vec![],
+                            method: None,
+                            query_params: vec![],
+                        }],
+                        backend_refs: vec![BackendRefState {
+                            namespace: ns.into(),
+                            name: "infra-backend-v2".into(),
+                            port: 8080,
+                            weight: 1,
+                            filters: vec![],
+                        }],
+                        filters: vec![],
+                        request_timeout_ms: None,
+                        backend_request_timeout_ms: None,
+                        retry: None,
+                    },
+                ],
+                generation: 1,
+            },
+        );
+
+        let config = compile_config(&store);
+
+        let matched = match_request(
+            &config,
+            "example.com",
+            "/rule-order",
+            "GET",
+            &[("x-color", "blue"), ("x-version", "one")],
+        )
+        .expect("identical match route should match");
+        assert_eq!(
+            matched.service_name(),
+            "infra-backend-v1",
+            "first matching rule must take precedence over second identical rule"
+        );
+
+        let invalid = match_request(&config, "example.com", "/rule-order-invalid-backend", "GET", &[])
+            .expect("invalid first rule must match rather than being dropped");
+        assert_eq!(
+            invalid.service_name(),
+            "nonexistent",
+            "invalid first rule must win and must not fall through to second rule"
+        );
+        let bg = config
+            .backends
+            .iter()
+            .find(|b| b.service_name == "nonexistent" && b.port == 8080)
+            .expect("nonexistent backend group present");
+        assert!(bg.endpoints.is_empty(), "nonexistent backend has no endpoints -> HTTP 500");
+    }
+
+    // -----------------------------------------------------------------------
+    // TEST: HTTPRouteRetry attempts=0 (Gateway API v1.7.0)
+    // Mirrors: httproute-retry.yaml (/retry/code-all-attempts-0)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_e2e_httproute_retry_zero_attempts_compiles_zero() {
+        let store = empty_store();
+        let ns = "gateway-conformance-infra";
+        let parent = setup_gateway_no_hostname(&store, ns, "same-namespace");
+
+        store.http_routes.insert(
+            NamespacedName { namespace: ns.into(), name: "retries".into() },
+            HTTPRouteState {
+                namespace: ns.into(),
+                hostnames: vec![],
+                parent_refs: vec![parent],
+                rules: vec![HTTPRouteRuleState {
+                    matches: vec![HTTPRouteMatchState {
+                        path: Some(("/retry/code-all-attempts-0".into(), "Prefix".into())),
+                        headers: vec![],
+                        method: None,
+                        query_params: vec![],
+                    }],
+                    backend_refs: vec![BackendRefState {
+                        namespace: ns.into(),
+                        name: "infra-backend-v3".into(),
+                        port: 8080,
+                        weight: 1,
+                        filters: vec![],
+                    }],
+                    filters: vec![],
+                    request_timeout_ms: None,
+                    backend_request_timeout_ms: None,
+                    retry: Some(RouteRetryState {
+                        codes: vec![500, 502, 503, 504],
+                        attempts: 0,
+                    }),
+                }],
+                generation: 1,
+            },
+        );
+
+        let config = compile_config(&store);
+        let matched = match_request(&config, "example.com", "/retry/code-all-attempts-0", "GET", &[])
+            .expect("retry route should match");
+        assert_eq!(matched.route.max_retries, 0, "attempts=0 must compile to max_retries=0");
+        assert_eq!(matched.route.retry_codes, vec![500, 502, 503, 504]);
+    }
+
+    // -----------------------------------------------------------------------
+    // TEST: GRPCRouteMultipleGateways (Gateway API v1.7.0)
+    // Shared GRPCRoute attaches to two Gateways; dedicated GRPCRoute attaches
+    // to only one. scope_config isolates each Gateway cleanly.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_e2e_grpcroute_multiple_gateways_scoping() {
+        // Mirrors upstream Gateway API v1.7.0 `tests/grpcroute-multiple-gateways.yaml`:
+        // - `multiple-gateways-shared-route` attaches to both `same-namespace` and
+        //   `all-namespaces` and routes `GrpcEcho/Echo` -> `grpc-infra-backend-v1`.
+        // - `same-namespace-dedicated-route` attaches only to `same-namespace` and
+        //   routes `GrpcEcho/EchoTwo` -> `grpc-infra-backend-v2`.
+        // - `all-namespaces-dedicated-route` attaches only to `all-namespaces` and
+        //   routes `GrpcEcho/EchoTwo` -> `grpc-infra-backend-v3`.
+        // All three routes omit `hostnames`, so both Gateways receive identical
+        // authority + method requests and must resolve their own dedicated backend.
+        let store = empty_store();
+        let ns = "gateway-conformance-infra";
+        let same_ns_parent = setup_gateway_no_hostname(&store, ns, "same-namespace");
+        let all_ns_parent = setup_gateway_no_hostname(&store, ns, "all-namespaces");
+
+        for (svc, ip) in [
+            ("grpc-infra-backend-v1", "10.0.1.1"),
+            ("grpc-infra-backend-v2", "10.0.1.2"),
+            ("grpc-infra-backend-v3", "10.0.1.3"),
+        ] {
+            store.endpoints.insert(
+                ServiceKey { namespace: ns.into(), name: svc.into(), port: 8080 },
+                vec![BackendEndpoint { address: ip.into(), port: 8080 }],
+            );
+        }
+
+        let grpc_service = "gateway_api_conformance.echo_basic.grpcecho.GrpcEcho";
+
+        store.grpc_routes.insert(
+            NamespacedName { namespace: ns.into(), name: "multiple-gateways-shared-route".into() },
+            GRPCRouteState {
+                namespace: ns.into(),
+                hostnames: vec![],
+                parent_refs: vec![same_ns_parent.clone(), all_ns_parent.clone()],
+                rules: vec![GRPCRouteRuleState {
+                    matches: vec![GRPCRouteMatchState {
+                        service: Some(grpc_service.into()),
+                        method: Some("Echo".into()),
+                        match_type: "Exact".into(),
+                        headers: vec![],
+                    }],
+                    backend_refs: vec![BackendRefState {
+                        namespace: ns.into(),
+                        name: "grpc-infra-backend-v1".into(),
+                        port: 8080,
+                        weight: 1,
+                        filters: vec![],
+                    }],
+                }],
+                generation: 1,
+            },
+        );
+
+        store.grpc_routes.insert(
+            NamespacedName { namespace: ns.into(), name: "same-namespace-dedicated-route".into() },
+            GRPCRouteState {
+                namespace: ns.into(),
+                hostnames: vec![],
+                parent_refs: vec![same_ns_parent],
+                rules: vec![GRPCRouteRuleState {
+                    matches: vec![GRPCRouteMatchState {
+                        service: Some(grpc_service.into()),
+                        method: Some("EchoTwo".into()),
+                        match_type: "Exact".into(),
+                        headers: vec![],
+                    }],
+                    backend_refs: vec![BackendRefState {
+                        namespace: ns.into(),
+                        name: "grpc-infra-backend-v2".into(),
+                        port: 8080,
+                        weight: 1,
+                        filters: vec![],
+                    }],
+                }],
+                generation: 1,
+            },
+        );
+
+        store.grpc_routes.insert(
+            NamespacedName { namespace: ns.into(), name: "all-namespaces-dedicated-route".into() },
+            GRPCRouteState {
+                namespace: ns.into(),
+                hostnames: vec![],
+                parent_refs: vec![all_ns_parent],
+                rules: vec![GRPCRouteRuleState {
+                    matches: vec![GRPCRouteMatchState {
+                        service: Some(grpc_service.into()),
+                        method: Some("EchoTwo".into()),
+                        match_type: "Exact".into(),
+                        headers: vec![],
+                    }],
+                    backend_refs: vec![BackendRefState {
+                        namespace: ns.into(),
+                        name: "grpc-infra-backend-v3".into(),
+                        port: 8080,
+                        weight: 1,
+                        filters: vec![],
+                    }],
+                }],
+                generation: 1,
+            },
+        );
+
+        let config = compile_config(&store);
+        let same_ns_gw = crate::compiler::scope_config(&config, ns, "same-namespace");
+        let all_ns_gw = crate::compiler::scope_config(&config, ns, "all-namespaces");
+
+        assert_eq!(same_ns_gw.routes.len(), 2);
+        assert_eq!(all_ns_gw.routes.len(), 2);
+
+        let authority = "echo.example.com";
+        let echo_path = format!("/{grpc_service}/Echo");
+        let echo_two_path = format!("/{grpc_service}/EchoTwo");
+
+        // Gateway `same-namespace`: Echo -> v1, EchoTwo -> v2.
+        let same_echo = match_request(&same_ns_gw, authority, &echo_path, "POST", &[])
+            .expect("same-namespace should match shared Echo route");
+        assert_eq!(same_echo.service_name(), "grpc-infra-backend-v1");
+
+        let same_echo_two = match_request(&same_ns_gw, authority, &echo_two_path, "POST", &[])
+            .expect("same-namespace should match its dedicated EchoTwo route");
+        assert_eq!(same_echo_two.service_name(), "grpc-infra-backend-v2");
+
+        // Gateway `all-namespaces`: Echo -> v1, EchoTwo -> v3 (same authority and path!).
+        let all_echo = match_request(&all_ns_gw, authority, &echo_path, "POST", &[])
+            .expect("all-namespaces should match shared Echo route");
+        assert_eq!(all_echo.service_name(), "grpc-infra-backend-v1");
+
+        let all_echo_two = match_request(&all_ns_gw, authority, &echo_two_path, "POST", &[])
+            .expect("all-namespaces should match its dedicated EchoTwo route");
+        assert_eq!(all_echo_two.service_name(), "grpc-infra-backend-v3");
+    }
 }
