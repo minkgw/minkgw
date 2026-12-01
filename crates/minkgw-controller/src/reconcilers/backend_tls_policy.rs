@@ -338,20 +338,11 @@ fn collect_ancestor_gateways(
         collect_route_ancestors(entry.value(), &target_services, store, &mut ancestors);
     }
 
-    // Fallback while no reconciled route references the target yet (the policy
-    // is often created before, or in the same instant as, its route): the
-    // Gateways in the policy's own namespace. Never other namespaces — with
-    // many Gateways in the cluster that blew past the API's 16-ancestor cap and
-    // the status write was rejected (422) until the 300 s requeue.
-    if ancestors.is_empty() {
-        for entry in store.gateways.iter() {
-            let gw = entry.value();
-            if gw.namespace == namespace {
-                ancestors.push((gw.namespace.clone(), gw.name.clone()));
-            }
-        }
-    }
-
+    // Never fabricate ancestors from unrelated Gateways in the policy's
+    // namespace when no reconciled route matches the target Service/sectionName:
+    // route and Service watches (`triggers::backend_tls_policies_for`) re-run
+    // this reconciler as soon as matching routes or Service port names appear
+    // or are removed.
     ancestors.sort();
     ancestors
 }
@@ -1023,22 +1014,22 @@ mod tests {
     }
 
     #[test]
-    fn test_find_ancestor_gateway_no_routes_falls_back_to_all() {
+    fn test_find_ancestor_gateway_no_routes_returns_empty() {
         use crate::store::*;
 
         let store = ConfigStore::new();
 
+        // Unrelated Gateways in the same or other namespaces must never be
+        // reported as ancestors when no route references the target Service.
         store.gateways.insert(
             NamespacedName { namespace: "ns".to_string(), name: "gw-x".to_string() },
             GatewayState {
                 name: "gw-x".to_string(), namespace: "ns".to_string(),
                 listeners: vec![], generation: 1,
                 allowed_listener_namespaces_from: None,
-            allowed_listener_match_labels: Vec::new(),
-        },
+                allowed_listener_match_labels: Vec::new(),
+            },
         );
-
-        // A Gateway in another namespace is never an ancestor.
         store.gateways.insert(
             NamespacedName { namespace: "elsewhere".to_string(), name: "gw-far".to_string() },
             GatewayState {
@@ -1049,36 +1040,66 @@ mod tests {
             },
         );
 
-        // No routes reference the target service
         let policy = make_policy("test-pol", "ns", "orphan-svc", None, "ca", "example.com");
         let ancestors = find_ancestor_gateways(&policy, &store);
 
-        assert_eq!(ancestors, vec![("ns".to_string(), "gw-x".to_string())],
-            "fallback is the policy's own namespace only");
+        assert!(
+            ancestors.is_empty(),
+            "policy with no referencing routes must report no ancestors, got {ancestors:?}"
+        );
     }
 
-    /// Live failure 2026-09-05: with 27 Gateways in the store the fallback
-    /// produced 27 ancestors and the API server rejected the status
-    /// (`status.ancestors: Too many: 27: must have at most 16 items`), so the
-    /// policy never became Accepted for the suite.
+    /// With >16 ancestor Gateways referencing the target Service, status.ancestors
+    /// must be deterministically sorted and capped at the 16-item API maximum
+    /// (`status.ancestors: must have at most 16 items`).
     #[test]
     fn test_find_ancestor_gateways_capped_at_api_maximum() {
         use crate::store::*;
 
         let store = ConfigStore::new();
+        let mut parent_refs = Vec::new();
         for i in 0..27 {
             let name = format!("gw-{i:02}");
             store.gateways.insert(
                 NamespacedName { namespace: "ns".to_string(), name: name.clone() },
                 GatewayState {
-                    name, namespace: "ns".to_string(),
+                    name: name.clone(), namespace: "ns".to_string(),
                     listeners: vec![], generation: 1,
                     allowed_listener_namespaces_from: None,
                     allowed_listener_match_labels: Vec::new(),
                 },
             );
+            parent_refs.push(ParentRefState {
+                parent_kind: ParentKind::Gateway,
+                gateway_namespace: "ns".to_string(),
+                gateway_name: name,
+                section_name: None, port: None,
+                accepted: true, resolved_refs: true, reject_reason: None,
+            });
         }
-        let policy = make_policy("test-pol", "ns", "orphan-svc", None, "ca", "example.com");
+        store.http_routes.insert(
+            NamespacedName { namespace: "ns".to_string(), name: "wide-route".to_string() },
+            HTTPRouteState {
+                namespace: "ns".to_string(),
+                hostnames: vec![],
+                parent_refs,
+                rules: vec![HTTPRouteRuleState {
+                    matches: vec![],
+                    filters: vec![],
+                    backend_refs: vec![BackendRefState {
+                        namespace: "ns".to_string(),
+                        name: "target-svc".to_string(),
+                        port: 443, weight: 1, filters: vec![],
+                    }],
+                    request_timeout_ms: None,
+                    backend_request_timeout_ms: None,
+                    retry: None,
+                }],
+                generation: 1,
+            },
+        );
+
+        let policy = make_policy("test-pol", "ns", "target-svc", None, "ca", "example.com");
         let ancestors = find_ancestor_gateways(&policy, &store);
         assert_eq!(ancestors.len(), MAX_POLICY_ANCESTORS);
         let names: Vec<&str> = ancestors.iter().map(|(_, n)| n.as_str()).collect();
@@ -1086,8 +1107,13 @@ mod tests {
         sorted.sort();
         assert_eq!(names, sorted, "deterministic order so truncation is stable");
         assert_eq!(names[0], "gw-00");
+        assert_eq!(names[MAX_POLICY_ANCESTORS - 1], "gw-15");
 
-        // Route-derived ancestors are exact even when many Gateways exist.
+        // Replacing wide-route with a single-Gateway route yields only gw-26.
+        store.http_routes.remove(&NamespacedName {
+            namespace: "ns".to_string(),
+            name: "wide-route".to_string(),
+        });
         store.http_routes.insert(
             NamespacedName { namespace: "ns".to_string(), name: "route".to_string() },
             HTTPRouteState {
@@ -1105,7 +1131,7 @@ mod tests {
                     filters: vec![],
                     backend_refs: vec![BackendRefState {
                         namespace: "ns".to_string(),
-                        name: "orphan-svc".to_string(),
+                        name: "target-svc".to_string(),
                         port: 443, weight: 1, filters: vec![],
                     }],
                     request_timeout_ms: None,
@@ -1709,9 +1735,26 @@ mod tests {
 
     #[test]
     fn test_find_ancestor_gateway_respects_section_name_port_scope() {
+        use crate::gateway_types::ParentReference;
         use crate::store::*;
 
         let store = ConfigStore::new();
+        // Unrelated Gateway in the policy's own namespace — must NEVER be
+        // fabricated as an ancestor when no route targets the policy's port.
+        store.gateways.insert(
+            NamespacedName {
+                namespace: "backend-ns".to_string(),
+                name: "gw-local".to_string(),
+            },
+            GatewayState {
+                name: "gw-local".to_string(),
+                namespace: "backend-ns".to_string(),
+                listeners: vec![],
+                generation: 1,
+                allowed_listener_namespaces_from: None,
+                allowed_listener_match_labels: Vec::new(),
+            },
+        );
         // Multi-port Service: grpc on 8443, admin on 9443.
         store.service_port_names.insert(
             ServiceKey {
@@ -1809,7 +1852,7 @@ mod tests {
             "sectionName-scoped policy must not include Gateways targeting a different Service port"
         );
 
-        // Service-wide policy (no sectionName) must still report BOTH Gateways.
+        // Service-wide policy (no sectionName) must still report BOTH route Gateways (never gw-local).
         let service_wide_policy =
             make_policy("svc-wide-btls", "backend-ns", "dual-svc", None, "ca", "grpc.example.com");
         assert_eq!(
@@ -1820,5 +1863,51 @@ mod tests {
             ],
             "service-wide policy must match routes targeting any port on the Service"
         );
+
+        // Remove the last route that used the "grpc" port (only the "admin"
+        // HTTPRoute remains, plus the unrelated local Gateway in backend-ns).
+        store.grpc_routes.remove(&NamespacedName {
+            namespace: "backend-ns".to_string(),
+            name: "grpc-rt".to_string(),
+        });
+        assert!(
+            find_ancestor_gateways(&scoped_policy, &store).is_empty(),
+            "removing the last route on sectionName 'grpc' must yield empty ancestors, never local Gateway fallback"
+        );
+        assert_eq!(
+            find_ancestor_gateways(&service_wide_policy, &store),
+            vec![("gw-ns".to_string(), "gw-http".to_string())],
+            "service-wide policy must still track the remaining admin-port Gateway"
+        );
+
+        // Removing minkgw's previously published gw-grpc ancestor triggers a status cleanup write.
+        let desired_conds = vec![status::build_condition("Accepted", true, "Accepted", "ok", 1)];
+        let prev_status = vec![PolicyAncestorStatus {
+            ancestor_ref: ParentReference {
+                group: Some("gateway.networking.k8s.io".to_string()),
+                kind: Some("Gateway".to_string()),
+                namespace: Some("gw-ns".to_string()),
+                name: "gw-grpc".to_string(),
+                section_name: None,
+                port: None,
+            },
+            controller_name: CONTROLLER_NAME.to_string(),
+            conditions: desired_conds.clone(),
+        }];
+        let current_after_removal =
+            own_ancestor_conditions(&prev_status, "backend-ns", &[], &desired_conds);
+        assert!(
+            !status::conditions_equal(&current_after_removal, &desired_conds),
+            "empty desired ancestors must request status cleanup when stale gw-grpc entry remains"
+        );
+
+        // Removing the remaining admin route leaves zero referencing routes;
+        // both policies must report empty ancestors (never gw-local).
+        store.http_routes.remove(&NamespacedName {
+            namespace: "backend-ns".to_string(),
+            name: "http-rt".to_string(),
+        });
+        assert!(find_ancestor_gateways(&scoped_policy, &store).is_empty());
+        assert!(find_ancestor_gateways(&service_wide_policy, &store).is_empty());
     }
 }
