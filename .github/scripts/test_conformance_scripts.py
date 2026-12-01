@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Table tests for .github/scripts/resolve-conformance-target.py and helm-push-oci.sh."""
+"""Table tests for conformance helper scripts (resolve-conformance-target.py, helm-push-oci.sh, extract-report.py)."""
 import importlib.util
 import os
 import stat
@@ -218,6 +218,130 @@ class HelmPushOciTests(unittest.TestCase):
                     )
                     self.assertNotEqual(res.returncode, 0)
                     self.assertFalse(os.path.exists(marker), "helm must not be invoked on invalid args")
+
+
+class ExtractReportV17Tests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.repo_root = os.path.dirname(os.path.dirname(SCRIPTS_DIR))
+        cls.script_path = os.path.join(cls.repo_root, "deploy", "conformance", "extract-report.py")
+        spec = importlib.util.spec_from_file_location("extract_report", cls.script_path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        cls.extract_report = module
+
+    def _build_report_yaml(
+        self,
+        *,
+        version: str = "v1.7.0",
+        channel: str = "experimental",
+        profiles: dict[str, tuple[int, int]] | None = None,
+    ) -> str:
+        counts = profiles or self.extract_report.EXPECTED_PROFILES
+        lines = [
+            "apiVersion: gateway.networking.k8s.io/v1",
+            "kind: ConformanceReport",
+            f"gatewayAPIVersion: {version}",
+            f"gatewayAPIChannel: {channel}",
+            "profiles:",
+        ]
+        for name, (core_passed, ext_passed) in counts.items():
+            lines.extend(
+                [
+                    f"  - name: {name}",
+                    "    core:",
+                    "      result: success",
+                    "      statistics:",
+                    f"        Passed: {core_passed}",
+                    "        Skipped: 0",
+                    "        Failed: 0",
+                    "    extended:",
+                    "      result: success",
+                    "      statistics:",
+                    f"        Passed: {ext_passed}",
+                    "        Skipped: 0",
+                    "        Failed: 0",
+                ]
+            )
+        return "\n".join(lines) + "\n"
+
+    def _build_run_log(self, cases: set[str], report_yaml: str) -> str:
+        pass_lines = [f"    --- PASS: TestConformance/{name} (0.01s)" for name in sorted(cases)]
+        return (
+            "\n".join(pass_lines)
+            + "\n=====CONFORMANCE-REPORT-BEGIN=====\n"
+            + report_yaml
+            + "=====CONFORMANCE-REPORT-END=====\n"
+            + "=====CONFORMANCE-EXIT=0=====\n"
+        )
+
+    def test_v170_full_run_passes_validator_and_cli(self) -> None:
+        self.assertEqual(self.extract_report.EXPECTED_GATEWAY_API_VERSION, "v1.7.0")
+        self.assertEqual(len(self.extract_report.EXPECTED_CASES), 140)
+        self.assertIn("GatewayInfrastructureMetadata", self.extract_report.EXPECTED_CASES)
+        self.assertNotIn("GatewayInfrastructure", self.extract_report.EXPECTED_CASES)
+
+        report_yaml = self._build_report_yaml()
+        passed = set(self.extract_report.EXPECTED_CASES)
+        self.assertEqual(self.extract_report.validate_full_run(report_yaml, passed), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "run.log")
+            out_report = os.path.join(tmp, "report.yaml")
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write(self._build_run_log(passed, report_yaml))
+
+            res = subprocess.run(
+                ["python3", self.script_path, "--require-full", log_path, out_report],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("PASS=140 FAIL=0 exit=0", res.stdout)
+            self.assertTrue(os.path.exists(out_report))
+
+    def test_v170_full_run_rejects_missing_newly_required_case(self) -> None:
+        report_yaml = self._build_report_yaml()
+        for omitted in ("HTTPRouteRuleOrder", "BackendTLSPolicyTLSRouteTerminate"):
+            with self.subTest(omitted=omitted):
+                passed = set(self.extract_report.EXPECTED_CASES) - {omitted}
+                errors = self.extract_report.validate_full_run(report_yaml, passed)
+                self.assertTrue(
+                    any(omitted in err and "missing 1/140" in err for err in errors),
+                    f"expected missing-case error for {omitted}, got {errors}",
+                )
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    log_path = os.path.join(tmp, "run.log")
+                    out_report = os.path.join(tmp, "report.yaml")
+                    with open(log_path, "w", encoding="utf-8") as fh:
+                        fh.write(self._build_run_log(passed, report_yaml))
+                    res = subprocess.run(
+                        ["python3", self.script_path, "--require-full", log_path, out_report],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn(omitted, res.stdout)
+
+    def test_v170_full_run_rejects_old_version_and_under_counted_profiles(self) -> None:
+        passed = set(self.extract_report.EXPECTED_CASES)
+        old_version_errors = self.extract_report.validate_full_run(
+            self._build_report_yaml(version="v1.6.2"), passed
+        )
+        self.assertTrue(
+            any("unexpected gatewayAPIVersion='v1.6.2'" in err for err in old_version_errors),
+            old_version_errors,
+        )
+
+        old_counts = dict(self.extract_report.EXPECTED_PROFILES)
+        old_counts["GATEWAY-HTTP"] = (37, 56)
+        count_errors = self.extract_report.validate_full_run(
+            self._build_report_yaml(profiles=old_counts), passed
+        )
+        self.assertTrue(any("GATEWAY-HTTP.core: Passed=37" in err for err in count_errors), count_errors)
+        self.assertTrue(any("GATEWAY-HTTP.extended: Passed=56" in err for err in count_errors), count_errors)
 
 
 if __name__ == "__main__":
