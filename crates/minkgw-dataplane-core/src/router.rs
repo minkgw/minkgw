@@ -65,6 +65,7 @@ pub const DEFAULT_MAX_REQUEST_BODY_BYTES: u64 = 10 * 1024 * 1024;
 /// A weighted backend with optional per-backend request header mutations.
 #[derive(Clone)]
 pub struct WeightedBackendEntry {
+    pub service_namespace: Arc<str>,
     pub service_name: Arc<str>,
     pub port: u16,
     pub weight: u32,
@@ -184,6 +185,7 @@ pub struct QueryParamMatchEntry {
 /// A single RequestMirror target and its sampling ratio (`numerator / denominator`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MirrorTarget {
+    pub service_namespace: Arc<str>,
     pub service_name: Arc<str>,
     pub port: u16,
     pub numerator: u32,
@@ -227,6 +229,7 @@ impl MirrorTarget {
 pub struct PathRoute {
     pub path: Arc<str>,
     pub match_type: PathMatchType,
+    pub service_namespace: Arc<str>,
     pub service_name: Arc<str>,
     pub port: u16,
     pub max_retries: u32,
@@ -526,34 +529,34 @@ static MIRROR_SEMAPHORE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
 /// Clones essential request info and sends a minimal HTTP/1.1 request.
 /// If the semaphore has no permits, the mirror is silently skipped.
 pub fn spawn_mirror_request(
+    mirror_namespace: &str,
     mirror_service: &Arc<str>,
     mirror_port: u16,
     method: &str,
     path: &str,
     host: &str,
     extra_headers: &[(String, String)],
-    lbs: &HashMap<(Arc<str>, u16), Arc<Pool>>,
+    snap: &ProxySnapshot,
 ) {
     let sem = Arc::clone(&MIRROR_SEMAPHORE);
     let permit = match sem.try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
-            warn!("mirror semaphore full, skipping mirror to {}:{}", mirror_service, mirror_port);
+            warn!("mirror semaphore full, skipping mirror to {}/{}:{}", mirror_namespace, mirror_service, mirror_port);
             return;
         }
     };
 
-    let lb_key = (mirror_service.clone(), mirror_port);
-    let lb = match lbs.get(&lb_key) {
-        Some(lb) => Arc::clone(lb),
+    let lb = match snap.lookup_pool(mirror_namespace, mirror_service, mirror_port) {
+        Some(lb) => lb,
         None => {
-            warn!("no endpoints for mirror backend {}:{}", mirror_service, mirror_port);
+            warn!("no endpoints for mirror backend {}/{}:{}", mirror_namespace, mirror_service, mirror_port);
             return;
         }
     };
 
     let Some(backend) = lb.select() else {
-        warn!("no ready endpoints for mirror backend {}:{}", mirror_service, mirror_port);
+        warn!("no ready endpoints for mirror backend {}/{}:{}", mirror_namespace, mirror_service, mirror_port);
         return;
     };
 
@@ -688,20 +691,46 @@ pub struct ProxySnapshot {
     /// Buckets for routes compiled with listener_port=0 (no port scoping).
     /// Consulted when no port-specific bucket claims the request.
     pub any_port_listeners: Vec<ListenerBucket>,
+    /// Legacy `(service, port)` endpoint pools used only when a route has no
+    /// `service_namespace` (e.g. hand-constructed unit test fixtures).
     pub lbs: HashMap<(Arc<str>, u16), Arc<Pool>>,
+    /// Namespaced `(namespace, service, port)` endpoint pools so same-name
+    /// Services in different namespaces stay isolated on the same Gateway.
+    pub namespaced_lbs: HashMap<NamespacedBackendKey, Arc<Pool>>,
     /// BackendTLSPolicy: per-backend TLS state keyed by `(namespace, service, port)`.
     /// Absence means no policy targets the backend; `Invalid` fails closed.
     pub backend_tls: HashMap<NamespacedBackendKey, BackendTlsEntry>,
     /// Client certificate this data plane's Gateway presents to TLS backends
     /// (`spec.tls.backend.clientCertificateRef`).
     pub backend_client_cert: Option<Arc<ClientIdentity>>,
-    /// Fingerprint of the endpoint set + health-check config each `LoadBalancer`
-    /// was built from. `apply_config` reuses the existing `LoadBalancer` (and its
-    /// health state) when the signature is unchanged.
+    /// Fingerprint of the endpoint set each `Pool` was built from.
+    /// `apply_config` reuses the existing `Pool` (and its health state) when
+    /// the signature is unchanged.
     pub lb_signatures: HashMap<(Arc<str>, u16), u64>,
+    pub namespaced_lb_signatures: HashMap<NamespacedBackendKey, u64>,
 }
 
 impl ProxySnapshot {
+    /// Look up the endpoint `Pool` for `(namespace, service, port)`.
+    ///
+    /// When `namespace` is non-empty, performs an exact namespaced lookup so
+    /// same-name Services in different namespaces never collide. Falls back to
+    /// the legacy `(service, port)` map only when `namespace` is empty.
+    pub fn lookup_pool(
+        &self,
+        namespace: &str,
+        service: &str,
+        port: u16,
+    ) -> Option<Arc<Pool>> {
+        if !namespace.is_empty() {
+            return self
+                .namespaced_lbs
+                .get(&(Arc::from(namespace), Arc::from(service), port))
+                .cloned();
+        }
+        self.lbs.get(&(Arc::from(service), port)).cloned()
+    }
+
     /// Look up `BackendTlsEntry` by exact `(namespace, service, port)`.
     pub fn lookup_backend_tls(
         &self,
@@ -712,10 +741,11 @@ impl ProxySnapshot {
         lookup_backend_tls_entry(&self.backend_tls, namespace, service, port)
     }
 
-    /// Look up `BackendTlsEntry` by `(service, port)` for route types that do
-    /// not yet carry a backend namespace (HTTP/gRPC routes prior to schema v3).
-    /// Checks the empty-namespace key first, then matches any namespaced entry
-    /// for `(service, port)`, failing closed if any matching entry is `Invalid`.
+    /// Legacy fallback for routes with empty `service_namespace` (hand-crafted
+    /// unit test fixtures). Checks the empty-namespace key first, then matches
+    /// any namespaced entry for `(service, port)`, failing closed if any
+    /// matching entry is `Invalid`. Production routes always carry a non-empty
+    /// `service_namespace` and use [`Self::lookup_backend_tls`].
     pub fn lookup_backend_tls_by_name(
         &self,
         service: &str,
@@ -758,9 +788,11 @@ impl Default for ProxySnapshot {
             listeners_by_port: HashMap::new(),
             any_port_listeners: Vec::new(),
             lbs: HashMap::new(),
+            namespaced_lbs: HashMap::new(),
             backend_tls: HashMap::new(),
             backend_client_cert: None,
             lb_signatures: HashMap::new(),
+            namespaced_lb_signatures: HashMap::new(),
         }
     }
 }
@@ -1117,6 +1149,7 @@ pub fn build_route_map(
                 PathRoute {
                     path,
                     match_type,
+                    service_namespace: Arc::from(""),
                     service_name: Arc::from(spec.service_name.as_str()),
                     port: spec.port,
                     max_retries: spec.retries.unwrap_or(0),
@@ -1205,6 +1238,7 @@ pub mod test_support {
         PathRoute {
             path: Arc::from(path),
             match_type,
+            service_namespace: Arc::from(""),
             service_name: Arc::from("test-svc"),
             port: 8080,
             max_retries: 0,
@@ -1987,6 +2021,7 @@ mod tests {
 
     fn make_weighted_backend(name: &str, port: u16, weight: u32) -> WeightedBackendEntry {
         WeightedBackendEntry {
+            service_namespace: Arc::from(""),
             service_name: Arc::from(name),
             port,
             weight,
@@ -2093,6 +2128,7 @@ mod tests {
     fn path_route_mirror_backend_set() {
         let mut route = make_path_route("/api", PathMatchType::Prefix);
         route.mirror_backends = vec![MirrorTarget {
+            service_namespace: Arc::from(""),
             service_name: Arc::from("mirror-svc"),
             port: 8080,
             numerator: 100,
@@ -2109,12 +2145,14 @@ mod tests {
         let mut route = make_path_route("/api", PathMatchType::Prefix);
         route.mirror_backends = vec![
             MirrorTarget {
+                service_namespace: Arc::from(""),
                 service_name: Arc::from("mirror-svc-1"),
                 port: 8080,
                 numerator: 100,
                 denominator: 100,
             },
             MirrorTarget {
+                service_namespace: Arc::from(""),
                 service_name: Arc::from("mirror-svc-2"),
                 port: 9090,
                 numerator: 50,
@@ -2130,6 +2168,7 @@ mod tests {
     #[test]
     fn mirror_target_sampling_handles_zero_omitted_percentage_and_subpercent() {
         let mk = |numerator, denominator| MirrorTarget {
+            service_namespace: Arc::from(""),
             service_name: Arc::from("mirror-svc"),
             port: 8080,
             numerator,

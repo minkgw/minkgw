@@ -361,6 +361,7 @@ pub fn build_listener_buckets_from_proto(
                 PathRoute {
                     path,
                     match_type,
+                    service_namespace: Arc::from(spec.service_namespace.as_str()),
                     service_name: Arc::from(spec.service_name.as_str()),
                     port,
                     max_retries: spec.max_retries,
@@ -397,6 +398,7 @@ pub fn build_listener_buckets_from_proto(
                                 (mb.numerator, mb.denominator)
                             };
                             crate::router::MirrorTarget {
+                                service_namespace: Arc::from(mb.service_namespace.as_str()),
                                 service_name: Arc::from(mb.service_name.as_str()),
                                 port: mb.port as u16,
                                 numerator,
@@ -411,6 +413,7 @@ pub fn build_listener_buckets_from_proto(
                             let (req_add, req_set, req_remove) =
                                 parse_header_mutations_from_proto(&wb.request_headers);
                             crate::router::WeightedBackendEntry {
+                                service_namespace: Arc::from(wb.service_namespace.as_str()),
                                 service_name: Arc::from(wb.service_name.as_str()),
                                 port: wb.port as u16,
                                 weight: wb.weight,
@@ -560,6 +563,23 @@ pub fn lb_signature(group: &minkgw_types::BackendGroup) -> u64 {
     h.finish()
 }
 
+/// Parse a Kubernetes EndpointSlice `(address, port)` pair into a `SocketAddr`.
+///
+/// Kubernetes supplies bare IPv4 (`"10.0.0.1"`) or bare IPv6 (`"2001:db8::1"`)
+/// addresses without brackets. Parsing as [`std::net::IpAddr`] and constructing
+/// [`std::net::SocketAddr::new`] handles both families cleanly; already-bracketed
+/// IPv6 literals fall back to `SocketAddr::from_str`. Port `0` and values above
+/// `u16::MAX` are rejected.
+pub fn parse_endpoint_socket_addr(address: &str, port: u32) -> Option<std::net::SocketAddr> {
+    let port = u16::try_from(port).ok().filter(|&p| p > 0)?;
+    if let Ok(ip) = address.parse::<std::net::IpAddr>() {
+        return Some(std::net::SocketAddr::new(ip, port));
+    }
+    format!("{}:{}", address, port)
+        .parse::<std::net::SocketAddr>()
+        .ok()
+}
+
 /// Build the per-(service, port) `Pool` map.
 ///
 /// A `Pool` whose endpoint set is unchanged since the previous snapshot is
@@ -590,11 +610,11 @@ pub fn build_lb_map_from_proto(
         let addrs: Vec<std::net::SocketAddr> = group
             .endpoints
             .iter()
-            .filter_map(|ep| match format!("{}:{}", ep.address, ep.port).parse() {
-                Ok(addr) => Some(addr),
-                Err(_) => {
+            .filter_map(|ep| match parse_endpoint_socket_addr(&ep.address, ep.port) {
+                Some(addr) => Some(addr),
+                None => {
                     warn!(
-                        "backend {}:{}: endpoint '{}:{}' is not an IP address and port; skipped",
+                        "backend {}:{}: endpoint '{}:{}' is not a valid IP address and port; skipped",
                         group.service_name, group.port, ep.address, ep.port
                     );
                     None
@@ -612,29 +632,66 @@ pub fn build_lb_map_from_proto(
     (lb_map, signatures)
 }
 
-/// Build per-`(namespace, service_name, port)` `Pool` map for L4 TLS routes so
-/// identically named Services in different namespaces stay isolated.
-pub fn build_namespaced_lb_map_from_proto(
+/// Build per-`(namespace, service_name, port)` `Pool` map with pool reuse across
+/// snapshots so identically named Services in different namespaces stay isolated
+/// while preserving round-robin position and outlier state across reloads.
+pub fn build_namespaced_lb_map_from_proto_with_reuse(
     backends: &[minkgw_types::BackendGroup],
-) -> HashMap<crate::router::NamespacedBackendKey, Arc<Pool>> {
+    existing: &HashMap<crate::router::NamespacedBackendKey, Arc<Pool>>,
+    existing_signatures: &HashMap<crate::router::NamespacedBackendKey, u64>,
+) -> (
+    HashMap<crate::router::NamespacedBackendKey, Arc<Pool>>,
+    HashMap<crate::router::NamespacedBackendKey, u64>,
+) {
     let mut lb_map = HashMap::new();
+    let mut signatures = HashMap::new();
+
     for group in backends {
-        let addrs: Vec<std::net::SocketAddr> = group
-            .endpoints
-            .iter()
-            .filter_map(|ep| format!("{}:{}", ep.address, ep.port).parse().ok())
-            .collect();
-        if addrs.is_empty() {
-            continue;
-        }
         let key: crate::router::NamespacedBackendKey = (
             Arc::from(group.service_namespace.as_str()),
             Arc::from(group.service_name.as_str()),
             group.port as u16,
         );
+        let sig = lb_signature(group);
+        if existing_signatures.get(&key) == Some(&sig)
+            && let Some(lb) = existing.get(&key)
+        {
+            lb_map.insert(key.clone(), Arc::clone(lb));
+            signatures.insert(key, sig);
+            continue;
+        }
+
+        let addrs: Vec<std::net::SocketAddr> = group
+            .endpoints
+            .iter()
+            .filter_map(|ep| match parse_endpoint_socket_addr(&ep.address, ep.port) {
+                Some(addr) => Some(addr),
+                None => {
+                    warn!(
+                        "backend {}/{}:{}: endpoint '{}:{}' is not a valid IP address and port; skipped",
+                        group.service_namespace, group.service_name, group.port, ep.address, ep.port
+                    );
+                    None
+                }
+            })
+            .collect();
+        if addrs.is_empty() {
+            continue;
+        }
+
+        signatures.insert(key.clone(), sig);
         lb_map.insert(key, Arc::new(Pool::new(addrs)));
     }
-    lb_map
+
+    (lb_map, signatures)
+}
+
+/// Build per-`(namespace, service_name, port)` `Pool` map so identically named
+/// Services in different namespaces stay isolated.
+pub fn build_namespaced_lb_map_from_proto(
+    backends: &[minkgw_types::BackendGroup],
+) -> HashMap<crate::router::NamespacedBackendKey, Arc<Pool>> {
+    build_namespaced_lb_map_from_proto_with_reuse(backends, &HashMap::new(), &HashMap::new()).0
 }
 
 /// Build backend TLS map from proto `BackendGroup` messages.
@@ -1134,7 +1191,14 @@ pub fn apply_config(mut config: minkgw_types::CompiledConfig, state: &ProxyState
         &current_snap.lbs,
         &current_snap.lb_signatures,
     );
+    let (new_namespaced_lbs, new_namespaced_lb_signatures) =
+        build_namespaced_lb_map_from_proto_with_reuse(
+            &config.backends,
+            &current_snap.namespaced_lbs,
+            &current_snap.namespaced_lb_signatures,
+        );
     let mut new_l4 = build_l4_config_from_proto(&config);
+    new_l4.namespaced_lbs = new_namespaced_lbs.clone();
 
     // Extract TLS certificates from all HTTPS listeners for SNI-based selection.
     // Each listener may have a different hostname and cert (e.g., *.example.com vs *.q.qumu.lol).
@@ -1180,9 +1244,11 @@ pub fn apply_config(mut config: minkgw_types::CompiledConfig, state: &ProxyState
         listeners_by_port: new_listeners_by_port,
         any_port_listeners: new_any_port_listeners,
         lbs: new_lbs,
+        namespaced_lbs: new_namespaced_lbs,
         backend_tls: new_backend_tls,
         backend_client_cert: new_backend_client_cert,
         lb_signatures: new_lb_signatures,
+        namespaced_lb_signatures: new_namespaced_lb_signatures,
     }));
     state.l4_config.store(Arc::new(new_l4));
 
@@ -3882,18 +3948,21 @@ mod tests {
                     port: 8080,
                     weight: 70,
                     request_headers: None,
+                    ..Default::default()
                 },
                 WeightedBackend {
                     service_name: "infra-backend-v2".to_string(),
                     port: 8080,
                     weight: 30,
                     request_headers: None,
+                    ..Default::default()
                 },
                 WeightedBackend {
                     service_name: "infra-backend-v3".to_string(),
                     port: 8080,
                     weight: 0,
                     request_headers: None,
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -4836,18 +4905,21 @@ mod tests {
                     port: 8080,
                     weight: 70,
                     request_headers: None,
+                    ..Default::default()
                 },
                 WeightedBackend {
                     service_name: "grpc-infra-backend-v2".to_string(),
                     port: 8080,
                     weight: 30,
                     request_headers: None,
+                    ..Default::default()
                 },
                 WeightedBackend {
                     service_name: "grpc-infra-backend-v3".to_string(),
                     port: 8080,
                     weight: 0,
                     request_headers: None,
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -5739,18 +5811,21 @@ mod tests {
                     port: 8081,
                     numerator: 0,
                     denominator: 100,
+                    ..Default::default()
                 },
                 minkgw_types::MirrorBackend {
                     service_name: "mirror-subpct".to_string(),
                     port: 8082,
                     numerator: 1,
                     denominator: 1000,
+                    ..Default::default()
                 },
                 minkgw_types::MirrorBackend {
                     service_name: "mirror-default".to_string(),
                     port: 8083,
                     numerator: 0,
                     denominator: 0,
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -5889,6 +5964,61 @@ mod tests {
         assert_eq!(
             lbs.get(&(Arc::from("ns-b"), Arc::from("backend"), 8443)).unwrap().select().unwrap().to_string(),
             "10.0.0.3:8443"
+        );
+    }
+
+    #[test]
+    fn pool_builders_preserve_bare_ipv6_endpointslice_addresses_and_reject_invalid_ports() {
+        let backends = vec![BackendGroup {
+            service_namespace: "ipv6-ns".into(),
+            service_name: "tls-backend".into(),
+            port: 443,
+            endpoints: vec![
+                // Kubernetes EndpointSlice supplies bare IPv6 without brackets.
+                BackendEndpoint { address: "2001:db8::1".into(), port: 8443 },
+                // Invalid ports and non-IP hostnames must be skipped cleanly.
+                BackendEndpoint { address: "2001:db8::2".into(), port: 0 },
+                BackendEndpoint { address: "2001:db8::3".into(), port: 70_000 },
+                BackendEndpoint { address: "not-an-ip".into(), port: 8443 },
+            ],
+            backend_tls: None,
+        }];
+
+        let expected: std::net::SocketAddr = "[2001:db8::1]:8443".parse().unwrap();
+
+        let (legacy_lbs, _) = build_lb_map_from_proto(&backends, &HashMap::new(), &HashMap::new());
+        let legacy_pool = legacy_lbs
+            .get(&(Arc::from("tls-backend"), 443))
+            .expect("legacy pool should include bare IPv6 endpoint");
+        assert_eq!(legacy_pool.select(), Some(expected));
+
+        let namespaced_lbs = build_namespaced_lb_map_from_proto(&backends);
+        let ns_pool = namespaced_lbs
+            .get(&(Arc::from("ipv6-ns"), Arc::from("tls-backend"), 443))
+            .expect("namespaced pool should include bare IPv6 endpoint");
+        assert_eq!(ns_pool.select(), Some(expected));
+
+        // L4Config built from CompiledConfig also resolves the IPv6-only TLSRoute backend.
+        let cfg = CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            version: 1,
+            backends,
+            ..Default::default()
+        };
+        let l4 = build_l4_config_from_proto(&cfg);
+        let target = crate::l4_proxy::TlsBackendTarget::new("ipv6-ns", "tls-backend", 443);
+        let selected = l4
+            .namespaced_lbs
+            .get(&(
+                Arc::from(target.namespace.as_str()),
+                Arc::from(target.service.as_str()),
+                target.port,
+            ))
+            .and_then(|pool| pool.select());
+        assert_eq!(
+            selected,
+            Some(expected),
+            "IPv6-only TLSRoute backend must be selectable from L4Config::namespaced_lbs"
         );
     }
 

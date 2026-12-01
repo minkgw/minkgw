@@ -331,7 +331,7 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
 
     // Weighted backend selection; per-backend request headers override the
     // rule's when present.
-    let (service_name, port, request_headers) =
+    let (service_namespace, service_name, port, request_headers) =
         match select_weighted_backend(&pr.weighted_backends, pr.total_weight) {
             Some(selected) => {
                 let own_headers = !selected.request_headers_add.is_empty()
@@ -346,9 +346,19 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
                 } else {
                     route_request_headers(pr)
                 };
-                (Arc::clone(&selected.service_name), selected.port, mutations)
+                (
+                    Arc::clone(&selected.service_namespace),
+                    Arc::clone(&selected.service_name),
+                    selected.port,
+                    mutations,
+                )
             }
-            None => (Arc::clone(&pr.service_name), pr.port, route_request_headers(pr)),
+            None => (
+                Arc::clone(&pr.service_namespace),
+                Arc::clone(&pr.service_name),
+                pr.port,
+                route_request_headers(pr),
+            ),
         };
 
     // A route with no valid backends (e.g. a cross-namespace ref without a
@@ -357,13 +367,17 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
         return Plan::Respond(Reply::empty(500));
     }
 
-    let key = (Arc::clone(&service_name), port);
-    let pool = snap.lbs.get(&key).cloned();
-    let backend_tls = match snap.lookup_backend_tls_by_name(&service_name, port) {
+    let pool = snap.lookup_pool(&service_namespace, &service_name, port);
+    let backend_tls = match if !service_namespace.is_empty() {
+        snap.lookup_backend_tls(&service_namespace, &service_name, port)
+    } else {
+        snap.lookup_backend_tls_by_name(&service_name, port)
+    } {
         Some(BackendTlsEntry::Valid(info)) => Some(Arc::clone(info)),
         Some(BackendTlsEntry::Invalid(reason)) => {
             log::warn!(
-                "BackendTLSPolicy for {}:{} is invalid ({}); rejecting request with 502 instead of plaintext fallback",
+                "BackendTLSPolicy for {}/{}:{} is invalid ({}); rejecting request with 502 instead of plaintext fallback",
+                service_namespace,
                 service_name,
                 port,
                 reason
@@ -393,13 +407,14 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
             }
         });
         spawn_mirror_request(
+            &mirror.service_namespace,
             &mirror.service_name,
             mirror.port,
             facts.method,
             facts.path_and_query,
             host,
             &mirror_headers,
-            &snap.lbs,
+            snap,
         );
     }
 
@@ -804,12 +819,14 @@ mod tests {
         route.service_name = Arc::from("primary");
         route.mirror_backends = vec![
             crate::router::MirrorTarget {
+                service_namespace: Arc::from(""),
                 service_name: Arc::from("mirror-zero"),
                 port: zero_addr.port(),
                 numerator: 0,
                 denominator: 100,
             },
             crate::router::MirrorTarget {
+                service_namespace: Arc::from(""),
                 service_name: Arc::from("mirror-full"),
                 port: full_addr.port(),
                 numerator: 100,
@@ -859,5 +876,222 @@ mod tests {
             Plan::Respond(reply) => assert_eq!(reply.status, 502),
             Plan::Forward(_) => panic!("invalid BackendTLSPolicy must fail closed with 502"),
         }
+    }
+
+    #[tokio::test]
+    async fn same_name_services_across_namespaces_use_exact_pool_and_tls_policy() {
+        use crate::config_receiver::{apply_config, ProxyState};
+        use crate::router::BackendTlsEntry;
+        use minkgw_types::{
+            BackendEndpoint, BackendGroup, BackendTlsConfig, CompiledConfig, PathRule, RouteConfig,
+            WeightedBackend,
+        };
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+        let make_ca_pem = |cn: &str| {
+            let mut params = CertificateParams::new(vec![]).unwrap();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, cn);
+            let key = KeyPair::generate().unwrap();
+            params.self_signed(&key).unwrap().pem()
+        };
+        let ca_a = make_ca_pem("ns-a-ca");
+        let ca_d = make_ca_pem("ns-d-ca");
+
+        // Single Gateway with four namespaces that each expose `api:443`:
+        // - ns-a/api:443: valid BackendTLSPolicy (hostname a.internal, endpoint 10.0.1.1:8443)
+        // - ns-b/api:443: invalid BackendTLSPolicy (must fail closed with 502)
+        // - ns-c/api:443: no BackendTLSPolicy (must forward plaintext to 10.0.3.1:8443)
+        // - ns-d/api:443: valid BackendTLSPolicy (hostname d.internal, endpoint 10.0.4.1:8443)
+        let config = CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            version: 1,
+            routes: vec![
+                RouteConfig {
+                    host: "app.example.com".into(),
+                    paths: vec![PathRule { path: "/a".into(), match_type: "Prefix".into() }],
+                    service_namespace: "ns-a".into(),
+                    service_name: "api".into(),
+                    port: 443,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    ..Default::default()
+                },
+                RouteConfig {
+                    host: "app.example.com".into(),
+                    paths: vec![PathRule { path: "/b".into(), match_type: "Prefix".into() }],
+                    service_namespace: "ns-b".into(),
+                    service_name: "api".into(),
+                    port: 443,
+                    protocol: "GRPC".into(),
+                    listener_port: 80,
+                    ..Default::default()
+                },
+                RouteConfig {
+                    host: "app.example.com".into(),
+                    paths: vec![PathRule { path: "/c".into(), match_type: "Prefix".into() }],
+                    service_namespace: "ns-c".into(),
+                    service_name: "api".into(),
+                    port: 443,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    ..Default::default()
+                },
+                RouteConfig {
+                    host: "app.example.com".into(),
+                    paths: vec![PathRule { path: "/d".into(), match_type: "Prefix".into() }],
+                    service_namespace: "ns-d".into(),
+                    service_name: "api".into(),
+                    port: 443,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    ..Default::default()
+                },
+                // Weighted route splitting between ns-a/api:443 (valid TLS) and ns-c/api:443 (no TLS).
+                RouteConfig {
+                    host: "app.example.com".into(),
+                    paths: vec![PathRule { path: "/weighted".into(), match_type: "Prefix".into() }],
+                    service_namespace: "ns-a".into(),
+                    service_name: "api".into(),
+                    port: 443,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    weighted_backends: vec![
+                        WeightedBackend {
+                            service_namespace: "ns-a".into(),
+                            service_name: "api".into(),
+                            port: 443,
+                            weight: 1,
+                            request_headers: None,
+                        },
+                        WeightedBackend {
+                            service_namespace: "ns-c".into(),
+                            service_name: "api".into(),
+                            port: 443,
+                            weight: 1,
+                            request_headers: None,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+            backends: vec![
+                BackendGroup {
+                    service_namespace: "ns-a".into(),
+                    service_name: "api".into(),
+                    port: 443,
+                    endpoints: vec![BackendEndpoint { address: "10.0.1.1".into(), port: 8443 }],
+                    backend_tls: Some(BackendTlsConfig {
+                        ca_cert_pem: ca_a,
+                        hostname: "a.internal".into(),
+                        subject_alt_names: vec![],
+                        invalid: false,
+                    }),
+                },
+                BackendGroup {
+                    service_namespace: "ns-b".into(),
+                    service_name: "api".into(),
+                    port: 443,
+                    endpoints: vec![BackendEndpoint { address: "10.0.2.1".into(), port: 8443 }],
+                    backend_tls: Some(BackendTlsConfig {
+                        ca_cert_pem: String::new(),
+                        hostname: "b.internal".into(),
+                        subject_alt_names: vec![],
+                        invalid: true,
+                    }),
+                },
+                BackendGroup {
+                    service_namespace: "ns-c".into(),
+                    service_name: "api".into(),
+                    port: 443,
+                    endpoints: vec![BackendEndpoint { address: "10.0.3.1".into(), port: 8443 }],
+                    backend_tls: None,
+                },
+                BackendGroup {
+                    service_namespace: "ns-d".into(),
+                    service_name: "api".into(),
+                    port: 443,
+                    endpoints: vec![BackendEndpoint { address: "10.0.4.1".into(), port: 8443 }],
+                    backend_tls: Some(BackendTlsConfig {
+                        ca_cert_pem: ca_d,
+                        hostname: "d.internal".into(),
+                        subject_alt_names: vec![],
+                        invalid: false,
+                    }),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let state = ProxyState {
+            snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
+            lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
+            tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
+            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
+            l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(crate::l4_proxy::L4Config::default())),
+        };
+        apply_config(config, &state);
+        let snap = state.snapshot.load();
+
+        // Sanity-check that ns-b's invalid entry is stored, proving isolation comes from exact lookup.
+        assert!(matches!(
+            snap.lookup_backend_tls("ns-b", "api", 443),
+            Some(BackendTlsEntry::Invalid(_))
+        ));
+
+        let headers = HeaderMap::new();
+
+        // /a -> ns-a/api:443: exact endpoint 10.0.1.1:8443 and a.internal TLS policy.
+        let Plan::Forward(fa) = plan_request(&snap, request_facts(&headers, "/a", false), metrics()).await else {
+            panic!("/a should forward to ns-a/api:443");
+        };
+        assert_eq!(fa.pool.as_ref().unwrap().select().unwrap().to_string(), "10.0.1.1:8443");
+        assert_eq!(fa.backend_tls.as_ref().unwrap().hostname.as_ref(), "a.internal");
+
+        // /b -> ns-b/api:443 (gRPC): invalid policy fails closed with 502.
+        match plan_request(&snap, request_facts(&headers, "/b", false), metrics()).await {
+            Plan::Respond(reply) => assert_eq!(reply.status, 502),
+            Plan::Forward(_) => panic!("/b must fail closed with 502 due to ns-b invalid policy"),
+        }
+
+        // /c -> ns-c/api:443: NO policy of its own -> must NOT fail closed from ns-b or inherit ns-a/ns-d TLS.
+        let Plan::Forward(fc) = plan_request(&snap, request_facts(&headers, "/c", false), metrics()).await else {
+            panic!("/c should forward to ns-c/api:443 without being affected by other namespaces' policies");
+        };
+        assert_eq!(fc.pool.as_ref().unwrap().select().unwrap().to_string(), "10.0.3.1:8443");
+        assert!(fc.backend_tls.is_none(), "ns-c/api:443 has no BackendTLSPolicy");
+
+        // /d -> ns-d/api:443: exact endpoint 10.0.4.1:8443 and d.internal TLS policy (deterministic, no hash-order collision).
+        let Plan::Forward(fd) = plan_request(&snap, request_facts(&headers, "/d", false), metrics()).await else {
+            panic!("/d should forward to ns-d/api:443");
+        };
+        assert_eq!(fd.pool.as_ref().unwrap().select().unwrap().to_string(), "10.0.4.1:8443");
+        assert_eq!(fd.backend_tls.as_ref().unwrap().hostname.as_ref(), "d.internal");
+
+        // /weighted -> alternates between ns-a (10.0.1.1:8443 + a.internal TLS) and ns-c (10.0.3.1:8443 + no TLS).
+        let mut saw_a = false;
+        let mut saw_c = false;
+        for _ in 0..4 {
+            let Plan::Forward(fw) =
+                plan_request(&snap, request_facts(&headers, "/weighted", false), metrics()).await
+            else {
+                panic!("/weighted should forward");
+            };
+            let ep = fw.pool.as_ref().unwrap().select().unwrap().to_string();
+            match ep.as_str() {
+                "10.0.1.1:8443" => {
+                    assert_eq!(fw.backend_tls.as_ref().unwrap().hostname.as_ref(), "a.internal");
+                    saw_a = true;
+                }
+                "10.0.3.1:8443" => {
+                    assert!(fw.backend_tls.is_none());
+                    saw_c = true;
+                }
+                other => panic!("unexpected weighted endpoint {other}"),
+            }
+        }
+        assert!(saw_a && saw_c, "weighted route must select both ns-a and ns-c with matching pool and TLS");
     }
 }
