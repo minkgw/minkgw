@@ -38,15 +38,13 @@ fn pod_dataplane_image(pod: &Pod) -> Option<&str> {
         .status
         .as_ref()
         .and_then(|s| s.container_statuses.as_ref())
-    {
-        if let Some(cs) = statuses
+        && let Some(cs) = statuses
             .iter()
             .find(|c| c.name == "dataplane" || c.name == "minkgw-dataplane")
             .or_else(|| statuses.first())
-            && !cs.image.is_empty()
-        {
-            return Some(cs.image.as_str());
-        }
+        && !cs.image.is_empty()
+    {
+        return Some(cs.image.as_str());
     }
     pod.spec
         .as_ref()

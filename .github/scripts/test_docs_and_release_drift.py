@@ -333,6 +333,89 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
                 f"expected at least {min_count} helm OCI install/upgrade command(s) in {rel}",
             )
 
+    def test_workflow_helm_rust_and_node24_action_pins(self) -> None:
+        mise = tomllib.loads(self._read("mise.toml"))
+        mise_helm_major = str(mise["tools"]["helm"])
+
+        workflow_dir = pathlib.Path(REPO_ROOT, ".github", "workflows")
+        workflow_files = sorted(workflow_dir.glob("*.yml"))
+        self.assertTrue(workflow_files, "expected workflow files in .github/workflows/")
+
+        helm_versions: dict[str, str] = {}
+        setup_helm_re = re.compile(r"uses:\s*azure/setup-helm@\S+")
+        pinned_helm_re = re.compile(
+            r"uses:\s*azure/setup-helm@\S+\n\s+with:\n\s+version:\s*\$\{\{\s*env\.HELM_VERSION\s*\}\}"
+        )
+        # Minimum major versions that target Node 24 (or composite) rather than deprecated Node 20.
+        min_action_major = {
+            "actions/checkout": 5,
+            "actions/upload-artifact": 6,
+            "actions/download-artifact": 7,
+            "azure/setup-helm": 5,
+            "azure/setup-kubectl": 5,
+            "docker/setup-buildx-action": 4,
+            "docker/login-action": 4,
+            "docker/build-push-action": 7,
+            "Swatinem/rust-cache": 2,
+            "dtolnay/rust-toolchain": 1,
+        }
+        uses_re = re.compile(r"uses:\s*([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@v(\d+)\b")
+
+        for wf_path in workflow_files:
+            rel = str(wf_path.relative_to(REPO_ROOT))
+            text = wf_path.read_text(encoding="utf-8")
+
+            setup_count = len(setup_helm_re.findall(text))
+            if setup_count:
+                helm_ver = self._require_match(
+                    r"^\s*HELM_VERSION:\s*(v\d+\.\d+\.\d+)\s*$", text, f"{rel} HELM_VERSION", re.M
+                ).group(1)
+                helm_versions[rel] = helm_ver
+                self.assertTrue(
+                    helm_ver.startswith(f"v{mise_helm_major}."),
+                    f"{rel} HELM_VERSION {helm_ver!r} does not match mise.toml helm major {mise_helm_major!r}",
+                )
+                pinned_count = len(pinned_helm_re.findall(text))
+                self.assertEqual(
+                    pinned_count,
+                    setup_count,
+                    f"{rel} has {setup_count} azure/setup-helm step(s) but only {pinned_count} pin env.HELM_VERSION",
+                )
+
+            for action, major_str in uses_re.findall(text):
+                major = int(major_str)
+                floor = min_action_major.get(action)
+                if floor is not None:
+                    self.assertGreaterEqual(
+                        major,
+                        floor,
+                        f"{rel} uses {action}@v{major} (minimum Node 24+ major is v{floor})",
+                    )
+
+        self.assertGreaterEqual(len(helm_versions), 3, f"expected HELM_VERSION in >=3 workflows, got {helm_versions}")
+        self.assertEqual(
+            len(set(helm_versions.values())),
+            1,
+            f"workflow HELM_VERSION mismatch across workflows: {helm_versions}",
+        )
+
+        # Rust toolchain pin alignment across Cargo.toml, ci-checks.yml, Dockerfiles, and README.md.
+        workspace = tomllib.loads(self._read("Cargo.toml"))
+        rust_msrv = workspace["workspace"]["package"]["rust-version"]
+        ci_checks = self._read(".github", "workflows", "ci-checks.yml")
+        ci_rust = self._require_match(
+            r"^\s*RUST_VERSION:\s*(\d+\.\d+\.\d+)\s*$", ci_checks, "ci-checks.yml RUST_VERSION", re.M
+        ).group(1)
+        self.assertEqual(
+            ".".join(ci_rust.split(".")[:2]),
+            rust_msrv,
+            f"ci-checks.yml RUST_VERSION ({ci_rust}) minor must match Cargo.toml rust-version ({rust_msrv})",
+        )
+        self._assert_contains(self._read("README.md"), f"rust-{rust_msrv}%2B-", "README.md Rust badge")
+        for df in sorted(pathlib.Path(REPO_ROOT, "deploy", "docker").glob("Dockerfile.*")):
+            rel_df = str(df.relative_to(REPO_ROOT))
+            self._assert_contains(df.read_text(encoding="utf-8"), f"FROM rust:{rust_msrv}-alpine", rel_df)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -117,6 +117,9 @@ pub fn filter_and_sort_conditions(conditions: &[Condition], owned_types: &[&str]
     out
 }
 
+/// `(listener_name, desired_conditions, supported_kinds)` tuple built during status reconciliation.
+pub type DesiredListenerStatus = (String, Vec<Condition>, Vec<(String, String)>);
+
 /// Compare current vs. desired listener status entries for `Gateway` and
 /// `ListenerSet` (both use `x-kubernetes-list-type: map` keyed by `name`).
 ///
@@ -130,7 +133,7 @@ pub fn filter_and_sort_conditions(conditions: &[Condition], owned_types: &[&str]
 ///   infinite reconcile loop.
 pub fn listeners_need_patch(
     current_listeners: &[crate::gateway_types::ListenerStatus],
-    desired_listeners: &[(String, Vec<Condition>, Vec<(String, String)>)],
+    desired_listeners: &[DesiredListenerStatus],
     listener_statuses: &[serde_json::Value],
     owned_condition_types: &[&str],
 ) -> bool {
