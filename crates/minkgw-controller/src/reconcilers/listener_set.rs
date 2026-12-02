@@ -742,7 +742,7 @@ pub const OWNED_LISTENER_CONDITIONS: &[&str] = &[
 
 fn listener_set_listeners_changed(
     current_status: Option<&crate::gateway_types::ListenerSetStatus>,
-    desired_listeners: &[(String, Vec<Condition>, Vec<(String, String)>)],
+    desired_listeners: &[status::DesiredListenerStatus],
     listener_statuses: &[serde_json::Value],
 ) -> bool {
     current_status.is_none_or(|s| {

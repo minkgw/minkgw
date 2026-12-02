@@ -1,5 +1,5 @@
 # Fast CI checks that run on every PR and push to main (independent of the
-# heavy k3s conformance suite so doc drift never suppresses nightly conformance).
+# heavy k3s conformance suite so doc/lint checks never suppress nightly conformance).
 name: ci-checks
 
 on:
@@ -14,14 +14,20 @@ concurrency:
   group: ci-checks-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  HELM_VERSION: v3.22.1
+  RUST_VERSION: 1.98.0
+
 jobs:
   scripts-docs-chart:
     name: scripts, docs drift, and helm lint
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
+        with:
+          version: ${{ env.HELM_VERSION }}
 
       - name: Test conformance helper scripts
         run: python3 -W error .github/scripts/test_conformance_scripts.py -v
@@ -31,3 +37,28 @@ jobs:
 
       - name: Lint Helm chart
         run: helm lint deploy/helm
+
+  rust:
+    name: rust clippy and tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      # Note: `cargo fmt --all -- --check` will be enabled here after the
+      # dedicated bulk-formatting PR lands.
+      - name: Run cargo clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run cargo test
+        run: cargo test --locked --workspace --no-fail-fast -- --test-threads=1 -q

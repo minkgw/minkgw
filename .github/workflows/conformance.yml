@@ -54,6 +54,7 @@ env:
   IMAGE_NS: ghcr.io/minkgw
   K3S_VERSION: v1.37.2+k3s1
   GATEWAY_API_VERSION: v1.7.0
+  HELM_VERSION: v3.22.1
 
 jobs:
   check:
@@ -74,7 +75,7 @@ jobs:
       image_tag: ${{ steps.decide.outputs.image_tag }}
       impl_version: ${{ steps.decide.outputs.impl_version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: |
             .github/scripts
@@ -122,22 +123,22 @@ jobs:
       matrix:
         component: [controller, dataplane]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Free runner disk space for Docker build
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
           df -h
 
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push ${{ matrix.component }} image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: deploy/docker/Dockerfile.${{ matrix.component }}
@@ -158,8 +159,10 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
+        with:
+          version: ${{ env.HELM_VERSION }}
 
       - name: Lint, package, and push OCI chart
         env:
@@ -191,20 +194,22 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Free runner disk space for k3s and image builds
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
           df -h
 
-      - uses: docker/setup-buildx-action@v3
-      - uses: azure/setup-helm@v4
-      - uses: azure/setup-kubectl@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: azure/setup-helm@v5
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - uses: azure/setup-kubectl@v5
 
       - name: Build controller image (fork PR local mode)
         if: needs.check.outputs.mode == 'local'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: deploy/docker/Dockerfile.controller
@@ -216,7 +221,7 @@ jobs:
 
       - name: Build dataplane image (fork PR local mode)
         if: needs.check.outputs.mode == 'local'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: deploy/docker/Dockerfile.dataplane
@@ -227,7 +232,7 @@ jobs:
           cache-from: type=gha,scope=conformance-dataplane
 
       - name: Build conformance runner image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: deploy/conformance/Dockerfile.runner
@@ -439,7 +444,7 @@ jobs:
 
       - name: Upload conformance report and log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: conformance-report
           path: |

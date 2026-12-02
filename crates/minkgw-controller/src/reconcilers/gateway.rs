@@ -916,15 +916,12 @@ pub async fn reconcile_gateway(
                             .get(&route.namespace)
                             .map(|v| v.value().clone())
                             .unwrap_or_default();
-                        if !crate::reconcilers::http_route::namespace_allowed(
+                        crate::reconcilers::http_route::namespace_allowed(
                             &li.allowed_routes,
                             &route.namespace,
                             &gateway_key.namespace,
                             &route_ns_labels,
-                        ) {
-                            return false;
-                        }
-                        true
+                        )
                     } else {
                         false
                     }
@@ -945,10 +942,7 @@ pub async fn reconcile_gateway(
                         return sn == listener_name;
                     }
                     if let Some(li) = listener_info {
-                        if li.protocol != "HTTP" && li.protocol != "HTTPS" {
-                            return false;
-                        }
-                        true
+                        li.protocol == "HTTP" || li.protocol == "HTTPS"
                     } else {
                         false
                     }
@@ -1350,7 +1344,7 @@ pub const OWNED_LISTENER_CONDITIONS: &[&str] = &[
 fn owned_gateway_condition_diff_lists(
     current_status: Option<&crate::gateway_types::GatewayStatus>,
     desired_gateway_conditions: &[Condition],
-    desired_listeners: &[(String, Vec<Condition>, Vec<(String, String)>)],
+    desired_listeners: &[status::DesiredListenerStatus],
 ) -> (Vec<Condition>, Vec<Condition>) {
     let mut desired =
         status::filter_and_sort_conditions(desired_gateway_conditions, OWNED_GATEWAY_CONDITIONS);
@@ -1984,15 +1978,12 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                     .get(&route.namespace)
                     .map(|v| v.value().clone())
                     .unwrap_or_default();
-                if !crate::reconcilers::http_route::namespace_allowed(
+                crate::reconcilers::http_route::namespace_allowed(
                     &listener.allowed_routes,
                     &route.namespace,
                     &gateway_key.namespace,
                     &route_ns_labels,
-                ) {
-                    return false;
-                }
-                true
+                )
             })
         }).count() as i64
     }

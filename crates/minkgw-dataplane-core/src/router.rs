@@ -534,6 +534,7 @@ pub const DEFAULT_MIRROR_TIMEOUT: Duration = Duration::from_secs(5);
 /// [`DEFAULT_MIRROR_TIMEOUT`].
 /// Clones essential request info and sends a minimal HTTP/1.1 request.
 /// If the semaphore has no permits, the mirror is silently skipped.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_mirror_request(
     mirror_namespace: &str,
     mirror_service: &Arc<str>,
