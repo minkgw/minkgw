@@ -499,7 +499,8 @@ class CheckGatewayCrdsTests(unittest.TestCase):
         )
 
     def test_makefile_and_workflow_defaults_are_supported_bundles(self) -> None:
-        makefile = open(os.path.join(REPO_ROOT, "Makefile"), encoding="utf-8").read()
+        with open(os.path.join(REPO_ROOT, "Makefile"), encoding="utf-8") as fh:
+            makefile = fh.read()
         ver_match = re.search(r"^GATEWAY_API_VERSION\s*\?=\s*(\S+)", makefile, re.M)
         ch_match = re.search(r"^GATEWAY_API_CHANNEL\s*\?=\s*(\S+)", makefile, re.M)
         self.assertIsNotNone(ver_match)
@@ -513,7 +514,8 @@ class CheckGatewayCrdsTests(unittest.TestCase):
 
         workflow_path = os.path.join(REPO_ROOT, ".github", "workflows", "conformance.yml")
         if os.path.exists(workflow_path):
-            workflow = open(workflow_path, encoding="utf-8").read()
+            with open(workflow_path, encoding="utf-8") as fh:
+                workflow = fh.read()
             wf_ver = re.search(r"^\s*GATEWAY_API_VERSION:\s*(\S+)", workflow, re.M)
             self.assertIsNotNone(wf_ver)
             assert wf_ver is not None
