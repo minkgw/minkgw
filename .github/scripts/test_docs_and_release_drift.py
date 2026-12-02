@@ -425,6 +425,7 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
             rust_msrv,
             f"ci-checks.yml RUST_VERSION ({ci_rust}) minor must match Cargo.toml rust-version ({rust_msrv})",
         )
+        self._assert_contains(ci_checks, "cargo fmt --all -- --check", "ci-checks.yml")
         self._assert_contains(ci_checks, "cargo clippy --locked ", "ci-checks.yml")
         self._assert_contains(ci_checks, "cargo test --locked ", "ci-checks.yml")
         self._assert_contains(self._read("README.md"), f"rust-{rust_msrv}%2B-", "README.md Rust badge")

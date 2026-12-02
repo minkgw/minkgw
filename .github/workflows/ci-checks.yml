@@ -39,7 +39,7 @@ jobs:
         run: helm lint deploy/helm
 
   rust:
-    name: rust clippy and tests
+    name: rust fmt, clippy, and tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -47,7 +47,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: ${{ env.RUST_VERSION }}
-          components: clippy
+          components: clippy, rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Install protoc
@@ -55,8 +59,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends protobuf-compiler
 
-      # Note: `cargo fmt --all -- --check` will be enabled here after the
-      # dedicated bulk-formatting PR lands.
       - name: Run cargo clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
