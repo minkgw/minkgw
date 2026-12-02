@@ -101,7 +101,7 @@ Cross-architecture builds go through QEMU and are slow (the release workflow avo
 
 ### Releasing
 
-Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`: a preflight job checks that the tag matches `deploy/helm/Chart.yaml`, workspace crate versions, `CHANGELOG.md`, and docs `--version` pins before native `linux/amd64` and `linux/arm64` image builds push by digest and join into one manifest list (`X.Y.Z` and `latest`), the chart pushes to `oci://ghcr.io/minkgw/charts/minkgw`, and a GitHub release is created with the install commands. Because docs pin the chart version in `Chart.yaml`, tag `vX.Y.Z` on the merge commit as soon as a version-bump PR merges, then verify the published artifacts by dispatching `.github/workflows/conformance.yml` with `chart_version=X.Y.Z`.
+Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`: a preflight job checks that the tag matches `deploy/helm/Chart.yaml`, workspace crate versions, `CHANGELOG.md`, and docs `--version` pins before native `linux/amd64` and `linux/arm64` image builds push by digest and join into one manifest list (`X.Y.Z` and `latest`), the chart pushes to `oci://ghcr.io/minkgw/charts/minkgw`, and a GitHub release is created with the install commands. Because `ci-checks` requires the docs' `--version` pins to equal `Chart.yaml`'s version (for stable releases), tag `vX.Y.Z` on the merge commit as soon as a version-bump PR merges, then verify the published artifacts by dispatching `.github/workflows/conformance.yml` with `chart_version=X.Y.Z`.
 
 ## k3d Local Development
 

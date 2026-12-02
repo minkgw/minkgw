@@ -10,10 +10,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-checks-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   scripts-docs-chart:
     name: scripts, docs drift, and helm lint
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: azure/setup-helm@v4

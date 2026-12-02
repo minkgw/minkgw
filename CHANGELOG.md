@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.4.2] - 2026-12-02
 
+> **Upgrade notes (`0.4.1` → `0.4.2`):** Config stream `SCHEMA_VERSION` bumped from `1.0.0` to `2.0.0`. During an upgrade from `0.4.1`, the `0.4.2` controller rejects `1.x` dataplanes with `FailedPrecondition`; existing `0.4.1` dataplanes keep serving their last known config until their per-Gateway dataplane `Deployment` rolls over to `0.4.2`. `Gateway` `Programmed=True` alone does not prove every dataplane replica has rolled — wait for every Gateway dataplane `Deployment` rollout to finish and verify all Ready `EndpointSlice` pods run `0.4.2` before relying on invalid-`BackendTLSPolicy` fail-closed enforcement. Do not roll back to `0.4.1` while an invalid `BackendTLSPolicy` is active.
+
 ### Added
 
 - **Gateway API v1.7.0 conformance (140/140 tests, 0 failures, 0 skips across HTTP, GRPC, TLS, TCP, and UDP profiles):**
@@ -17,19 +19,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- **Config stream `SCHEMA_VERSION` bumped from `1.0.0` to `2.0.0`:** carries explicit backend namespaces across HTTP/gRPC/weighted/mirror/L4 routes and `BackendTlsConfig.invalid` fail-closed sentinels; the `0.4.2` controller rejects `1.x` dataplanes with `FailedPrecondition`.
-  - **Upgrade notes:** during an upgrade from `0.4.1`, `1.x` dataplanes are rejected by the `0.4.2` controller and keep serving their last known config until their per-Gateway dataplane `Deployment` rolls to `0.4.2`. `Gateway` `Programmed=True` alone does not prove every dataplane replica has rolled over — wait for every Gateway dataplane `Deployment` rollout to finish and verify all Ready `EndpointSlice` pods run `0.4.2` before relying on invalid-`BackendTLSPolicy` fail-closed enforcement. Do not roll back to `0.4.1` while an invalid `BackendTLSPolicy` is active.
+- **Config stream `SCHEMA_VERSION` bumped from `1.0.0` to `2.0.0`:** carries explicit backend namespaces across HTTP/gRPC/weighted/mirror/L4 routes and `BackendTlsConfig.invalid` fail-closed sentinels; the `0.4.2` controller rejects `1.x` dataplanes with `FailedPrecondition` (see upgrade notes above).
 - **Conformance toolchain and CRDs bumped to Gateway API `v1.7.0`, Go `1.27`, and `k3s v1.37.2+k3s1`** (passing `--disable=gateway-api-crd` in CI, `Makefile`, and machine k3s config); refreshed bundled `ListenerSet` CRD (`deploy/helm/crds/listenerset.yaml`).
-
-### Security
-
-- **Cross-namespace `HTTPRoute` `RequestMirror` ReferenceGrant enforcement:** cross-namespace mirror targets without a matching `ReferenceGrant` are now rejected (`ResolvedRefs=False/RefNotPermitted`) and excluded from compiled mirror configuration instead of being silently mirrored.
 
 ### Fixed
 
-- **Namespace-scoped backend pools and TLS config:** backend endpoint pools and `BackendTLSPolicy` entries are now keyed by `(namespace, service, port)`, so identically named Services in different namespaces no longer collide.
-- **IPv6 `EndpointSlice` addresses:** bare IPv6 endpoint addresses are now bracketed before parsing instead of being silently dropped.
+- **IPv6 `EndpointSlice` addresses:** bare IPv6 `EndpointSlice` addresses are now parsed as `IpAddr` + port instead of being dropped (and port `0` is rejected).
 - **`BackendTLSPolicy` ancestor scoping:** removed the blind same-namespace Gateway fallback when a `BackendTLSPolicy` targets a Service with no matching routes.
+
+### Security
+
+- **Namespace-scoped backend pools and TLS config:** backend endpoint pools and `BackendTLSPolicy` entries are now keyed by `(namespace, service, port)`, preventing identically named Services in different namespaces from sharing an endpoint pool or TLS policy.
+- **Cross-namespace `HTTPRoute` `RequestMirror` ReferenceGrant enforcement:** cross-namespace mirror targets without a matching `ReferenceGrant` are now rejected (`ResolvedRefs=False/RefNotPermitted`) and excluded from compiled mirror configuration instead of being silently mirrored.
 
 ## [0.4.1] - 2026-11-30
 

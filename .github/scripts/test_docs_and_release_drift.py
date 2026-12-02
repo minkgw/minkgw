@@ -9,7 +9,6 @@ import importlib.util
 import os
 import pathlib
 import re
-import sys
 import unittest
 
 try:
@@ -29,8 +28,9 @@ def _load_module(name: str, path: str):
     return module
 
 
-def _iter_doc_markdown_files() -> list[pathlib.Path]:
-    """Return root *.md (excluding historical CHANGELOG.md) plus docs/**/*.md."""
+def _iter_user_doc_markdown_files() -> list[pathlib.Path]:
+    """Return user-facing docs: root *.md (except historical CHANGELOG.md) plus docs/**/*.md
+    excluding historical design/task-plan docs (`*-task-plan.md`, `*-design.md`)."""
     root = pathlib.Path(REPO_ROOT)
     files: list[pathlib.Path] = []
     for md in sorted(root.glob("*.md")):
@@ -39,8 +39,23 @@ def _iter_doc_markdown_files() -> list[pathlib.Path]:
         files.append(md)
     docs_dir = root / "docs"
     if docs_dir.is_dir():
-        files.extend(sorted(docs_dir.rglob("*.md")))
+        for md in sorted(docs_dir.rglob("*.md")):
+            if md.name.endswith(("-task-plan.md", "-design.md")):
+                continue
+            files.append(md)
     return files
+
+
+def _expand_workspace_members(raw_members: list[str]) -> list[pathlib.Path]:
+    root = pathlib.Path(REPO_ROOT)
+    expanded: list[pathlib.Path] = []
+    for entry in raw_members:
+        matches = sorted(p for p in root.glob(entry) if p.is_dir())
+        if matches:
+            expanded.extend(matches)
+        else:
+            expanded.append(root / entry)
+    return expanded
 
 
 class DocsAndReleaseDriftTests(unittest.TestCase):
@@ -90,9 +105,13 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
             self.assertEqual(mod_ver, gw_ver)
 
         url_re = re.compile(r"https://github\.com/kubernetes-sigs/gateway-api/releases/download/(v[^/\s]+)/")
-        required_url_sources = {"README.md", os.path.join("docs", "deployment.md"), os.path.join(".github", "workflows", "release.yml")}
+        required_url_sources = {
+            "README.md",
+            os.path.join("docs", "deployment.md"),
+            os.path.join(".github", "workflows", "release.yml"),
+        }
         seen_url_sources: set[str] = set()
-        candidates = [pathlib.Path(REPO_ROOT, ".github", "workflows", "release.yml"), *_iter_doc_markdown_files()]
+        candidates = [pathlib.Path(REPO_ROOT, ".github", "workflows", "release.yml"), *_iter_user_doc_markdown_files()]
         for path in candidates:
             rel = str(path.relative_to(REPO_ROOT))
             text = path.read_text(encoding="utf-8")
@@ -173,12 +192,14 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
             r"^K3S_IMAGE\s*\?=\s*(rancher/k3s:v\d+\.\d+\.\d+-k3s\d+)", makefile, "Makefile K3S_IMAGE", re.M
         ).group(1)
         expected_k3s_ver = k3s_image.split(":", 1)[1].replace("-k3s", "+k3s")
+        self._assert_contains(makefile, '--k3s-arg "--disable=gateway-api-crd@server:0"', "Makefile k3d-up")
 
         conformance_wf = self._read(".github", "workflows", "conformance.yml")
         wf_k3s_ver = self._require_match(
             r"^\s*K3S_VERSION:\s*(\S+)", conformance_wf, "conformance.yml K3S_VERSION", re.M
         ).group(1)
         self.assertEqual(wf_k3s_ver, expected_k3s_ver)
+        self._assert_contains(conformance_wf, "--disable=gateway-api-crd", ".github/workflows/conformance.yml")
 
         deployment_md = self._read("docs", "deployment.md")
         k3s_refs = re.findall(r"rancher/k3s:v\d+\.\d+\.\d+-k3s\d+", deployment_md)
@@ -186,12 +207,11 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
         for ref in k3s_refs:
             self.assertEqual(ref, k3s_image, f"stale k3s image {ref!r} in docs/deployment.md")
 
-        # Both Quick Start and Deployment docs must document the k3s >= v1.37 CRD addon caveat.
-        for rel_parts in (("README.md",), ("docs", "deployment.md")):
-            text = self._read(*rel_parts)
-            src = os.path.join(*rel_parts)
-            self._assert_contains(text, "k3s >= v1.37", src)
-            self._assert_contains(text, "--disable=gateway-api-crd", src)
+        # Assert the exact install-time k3s >= v1.37 caveat in both Quick Start and Deployment docs
+        # (independent of the k3d section so removing/changing the install note is caught).
+        k3s_note_prefix = "On k3s >= v1.37, set `--disable=gateway-api-crd` before first start"
+        self._assert_contains(self._read("README.md"), k3s_note_prefix, "README.md install note")
+        self._assert_contains(deployment_md, k3s_note_prefix, "docs/deployment.md install note")
 
         go_mod = self._read("tests", "conformance", "go.mod")
         go_minor = self._require_match(r"^go\s+(\d+\.\d+)(?:\.\d+)?\b", go_mod, "go.mod go directive", re.M).group(1)
@@ -230,11 +250,12 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
                 f"Cargo.toml [workspace.package].version ({workspace_pkg_version!r}) != Chart.yaml ({chart_version!r})",
             )
 
-        members = workspace["workspace"]["members"]
+        members = _expand_workspace_members(workspace["workspace"]["members"])
         self.assertTrue(members, "workspace Cargo.toml must list member crates")
         member_names: set[str] = set()
-        for member in members:
-            crate_toml = tomllib.loads(self._read(*member.split("/"), "Cargo.toml"))
+        for member_dir in members:
+            rel_toml = str(member_dir.relative_to(REPO_ROOT) / "Cargo.toml")
+            crate_toml = tomllib.loads(self._read(rel_toml))
             pkg = crate_toml["package"]
             member_names.add(pkg["name"])
             raw_ver = pkg.get("version")
@@ -245,7 +266,7 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
             self.assertEqual(
                 resolved_ver,
                 chart_version,
-                f"{member}/Cargo.toml version ({resolved_ver!r}) must match Chart.yaml ({chart_version!r})",
+                f"{rel_toml} version ({resolved_ver!r}) must match Chart.yaml ({chart_version!r})",
             )
 
         cargo_lock = tomllib.loads(self._read("Cargo.lock"))
@@ -260,23 +281,33 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
             f"Cargo.lock workspace crate versions must match Chart.yaml ({chart_version!r})",
         )
 
+        # Require Chart.yaml version to be the FIRST `## [...]` release heading in CHANGELOG.md with an ISO date.
         changelog = self._read("CHANGELOG.md")
-        self._require_match(
-            rf"^## \[{re.escape(chart_version)}\](?:\s|$)",
-            changelog,
-            f"CHANGELOG.md heading ## [{chart_version}]",
-            re.M,
+        first_heading = self._require_match(
+            r"^## \[([^\]]+)\](.*)$", changelog, "first CHANGELOG.md release heading", re.M
         )
+        self.assertEqual(
+            first_heading.group(1),
+            chart_version,
+            f"first CHANGELOG.md heading [{first_heading.group(1)}] != Chart.yaml ({chart_version})",
+        )
+        if not re.match(r"^\s+-\s+\d{4}-\d{2}-\d{2}\s*$", first_heading.group(2)):
+            self.fail(
+                f"first CHANGELOG.md heading ## [{chart_version}]{first_heading.group(2)} "
+                "must include an ISO release date (YYYY-MM-DD)"
+            )
 
-        # Scan all root *.md (except historical CHANGELOG.md) and docs/**/*.md for OCI helm commands.
-        # Collapse shell line continuations so multi-line `helm ... --version X` commands match cleanly,
-        # and accept unquoted, single-quoted, double-quoted, and `--version=X` forms.
+        # Skip pinning README/docs to prerelease chart versions (e.g. 0.5.0-rc.1).
+        if "-" in chart_version:
+            return
+
+        # Scan user-facing docs for OCI helm commands, ignoring placeholder versions (<ver> / $VERSION).
         helm_cmd_re = re.compile(r"helm\s+[^\n]*oci://ghcr\.io/minkgw/charts/minkgw[^\n]*")
         ver_flag_re = re.compile(r"""--version(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s'"`]+))""")
         min_expected = {"README.md": 2, os.path.join("docs", "deployment.md"): 1}
         found_counts: dict[str, int] = {}
 
-        for path in _iter_doc_markdown_files():
+        for path in _iter_user_doc_markdown_files():
             rel = str(path.relative_to(REPO_ROOT))
             collapsed = path.read_text(encoding="utf-8").replace("\\\n", " ")
             cmds = helm_cmd_re.findall(collapsed)
@@ -287,6 +318,8 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
                 if ver_match is None:
                     self.fail(f"helm OCI command missing --version in {rel}: {cmd}")
                 ver = next(g for g in ver_match.groups() if g is not None)
+                if ver.startswith(("$", "<")):
+                    continue
                 self.assertEqual(
                     ver,
                     chart_version,
