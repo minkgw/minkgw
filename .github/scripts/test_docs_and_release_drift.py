@@ -346,20 +346,24 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
         pinned_helm_re = re.compile(
             r"uses:\s*azure/setup-helm@\S+\n\s+with:\n\s+version:\s*\$\{\{\s*env\.HELM_VERSION\s*\}\}"
         )
-        # Minimum major versions that target Node 24 (or composite) rather than deprecated Node 20.
-        min_action_major = {
-            "actions/checkout": 5,
-            "actions/upload-artifact": 6,
-            "actions/download-artifact": 7,
-            "azure/setup-helm": 5,
-            "azure/setup-kubectl": 5,
-            "docker/setup-buildx-action": 4,
-            "docker/login-action": 4,
-            "docker/build-push-action": 7,
-            "Swatinem/rust-cache": 2,
-            "dtolnay/rust-toolchain": 1,
-        }
-        uses_re = re.compile(r"uses:\s*([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@v(\d+)\b")
+        # Exact action refs verified offline to target Node 24 (`runs.using: node24`)
+        # or `runs.using: composite`. Checking the full ref catches sub-major pins
+        # that still target Node 20 (e.g. `Swatinem/rust-cache@v2.7.5`) as well as
+        # newly introduced unreviewed actions.
+        verified_action_refs = frozenset({
+            "actions/checkout@v7",
+            "actions/upload-artifact@v7",
+            "actions/download-artifact@v8",
+            "azure/setup-helm@v5",
+            "azure/setup-kubectl@v5",
+            "docker/setup-buildx-action@v4",
+            "docker/login-action@v4",
+            "docker/build-push-action@v7",
+            "Swatinem/rust-cache@v2",
+            "dtolnay/rust-toolchain@v1",
+        })
+        uses_re = re.compile(r"""^\s*(?:-\s*)?uses:\s*['"]?([^\s'"#]+)['"]?""", re.M)
+        seen_action_refs: set[str] = set()
 
         for wf_path in workflow_files:
             rel = str(wf_path.relative_to(REPO_ROOT))
@@ -382,15 +386,23 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
                     f"{rel} has {setup_count} azure/setup-helm step(s) but only {pinned_count} pin env.HELM_VERSION",
                 )
 
-            for action, major_str in uses_re.findall(text):
-                major = int(major_str)
-                floor = min_action_major.get(action)
-                if floor is not None:
-                    self.assertGreaterEqual(
-                        major,
-                        floor,
-                        f"{rel} uses {action}@v{major} (minimum Node 24+ major is v{floor})",
-                    )
+            for ref in uses_re.findall(text):
+                if ref.startswith("./"):
+                    continue
+                seen_action_refs.add(ref)
+                self.assertIn(
+                    ref,
+                    verified_action_refs,
+                    f"{rel} uses unverified action ref {ref!r} "
+                    "(verify `runs.using: node24` or `composite` and add to verified_action_refs)",
+                )
+
+        unused_refs = sorted(verified_action_refs - seen_action_refs)
+        self.assertEqual(
+            unused_refs,
+            [],
+            f"verified_action_refs contains unused entries: {unused_refs}",
+        )
 
         self.assertGreaterEqual(len(helm_versions), 3, f"expected HELM_VERSION in >=3 workflows, got {helm_versions}")
         self.assertEqual(
@@ -399,7 +411,7 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
             f"workflow HELM_VERSION mismatch across workflows: {helm_versions}",
         )
 
-        # Rust toolchain pin alignment across Cargo.toml, ci-checks.yml, Dockerfiles, and README.md.
+        # Rust toolchain pin alignment and --locked enforcement across Cargo.toml, ci-checks.yml, Dockerfiles, and README.md.
         workspace = tomllib.loads(self._read("Cargo.toml"))
         rust_msrv = workspace["workspace"]["package"]["rust-version"]
         ci_checks = self._read(".github", "workflows", "ci-checks.yml")
@@ -411,6 +423,8 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
             rust_msrv,
             f"ci-checks.yml RUST_VERSION ({ci_rust}) minor must match Cargo.toml rust-version ({rust_msrv})",
         )
+        self._assert_contains(ci_checks, "cargo clippy --locked ", "ci-checks.yml")
+        self._assert_contains(ci_checks, "cargo test --locked ", "ci-checks.yml")
         self._assert_contains(self._read("README.md"), f"rust-{rust_msrv}%2B-", "README.md Rust badge")
         for df in sorted(pathlib.Path(REPO_ROOT, "deploy", "docker").glob("Dockerfile.*")):
             rel_df = str(df.relative_to(REPO_ROOT))
