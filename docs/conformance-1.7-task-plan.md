@@ -4,10 +4,10 @@
 
 Upgrade `minkgw` from Gateway API **v1.6.2 (130/130 tests)** to **v1.7.0** across all five conformance profiles (`GATEWAY-HTTP`, `GATEWAY-GRPC`, `GATEWAY-TLS`, `GATEWAY-TCP`, `GATEWAY-UDP`) with **0 failures and 0 skips**.
 
-- **Tier 1 (Required for v1.7.0 conformance badge & upstream `Conformant` status): 140/140 tests (+10 new)** — keeps `minkgw`'s current feature set at v1.7.0 parity, including all provisional tests. Estimated effort: **2–3 engineering days**.
-- **Tier 2 (Optional follow-ups — new/graduated Standard extended features): up to 146/146 tests (+6 more)** — opt-in extended features that can be tackled independently after Tier 1 lands. Estimated effort: **+2–4 engineering days**.
+- **Tier 1 (Required for v1.7.0 conformance badge & upstream `Conformant` status): 140/140 tests (+10 new)** — **Complete** (PRs #4–#10 merged + Task 7 docs refresh; verified **140/140 passed, 0 failed, 0 skipped** across all 5 profiles on Gateway API v1.7.0 experimental in CI run [#46791587774](https://github.com/minkgw/minkgw/actions/runs/46791587774): `GATEWAY-HTTP` 40+60, `GATEWAY-GRPC` 17+11, `GATEWAY-TLS` 21+16, `GATEWAY-TCP` 20+10, `GATEWAY-UDP` 21+10).
+- **Tier 2 (Optional follow-ups — new/graduated Standard extended features): up to 146/146 tests (+6 more)** — opt-in extended features that can be tackled independently after Tier 1. Estimated effort: **+2–4 engineering days**.
 
-> **Channel note:** With `HTTPRouteRetryCodes`, `TLSRouteModeMixed`, and `BackendTLSPolicySANValidation` graduating in v1.7.0, every feature `minkgw` currently claims is now in the **Standard** channel. We keep installing `experimental-install.yaml` in CI/dev because the planned auth work (`docs/auth-design.md`) uses Experimental GEP-5224/GEP-1494 CRDs, while an upstream conformance report for v1.7.0 can be generated against either channel.
+> **Channel note:** With `HTTPRouteRetryCodes`, `TLSRouteModeMixed`, and `BackendTLSPolicySANValidation` graduating in v1.7.0, every feature `minkgw` currently claims is now in the **Standard** channel. We keep installing `experimental-install.yaml` in CI/dev because the planned auth work (`docs/auth-design.md`) uses Experimental GEP-5224/GEP-1494 fields, while an upstream conformance report for v1.7.0 can be generated against either channel.
 
 ---
 
@@ -112,6 +112,7 @@ Gateway API v1.7.0 raises the Go directive to `go 1.27.0`, updates Kubernetes de
 1. Add a deterministic label-value helper `label_gateway_name(name: &str) -> String` in `provisioner.rs`:
    - If `name.len() <= 63`, return `name.to_string()` unchanged (preserves compatibility with existing label lookups and `GatewayInfrastructureMetadata` tests).
    - If `name.len() > 63`, truncate and append a deterministic short hash (e.g., `<first 54 chars trimmed of trailing '-'>-<8-char hex hash>`, ensuring <= 63 chars and valid DNS label/alphanumeric end).
+   - *As implemented:* names > 63 chars encode label values as `<first <=46 chars>_<16-hex FNV-1a-64>` (prefixed with `gw_` if the sanitized prefix is empty), while provisioned object names use `minkgw-<name>-<first 8 alnum chars of uid>` truncated to 63 chars (with RFC 1035 DNS-label sanitization for Services).
 2. Use `label_gateway_name(&gw.name)` for `LABEL_GATEWAY_NAME` and `LABEL_GATEWAY_API_NAME` in `common_labels` and `pod_selector`.
 3. Update the `EndpointSlice` watch mapper in `crates/minkgw-controller/src/main.rs`: match `(label_name, ns)` against `gw_reader.state()` by checking `gw.name == label_name || label_gateway_name(&gw.name) == label_name` (or fallback directly when `<= 63` chars) so >63-char Gateways still re-reconcile on EndpointSlice changes.
 4. Keep `GATEWAY_NAME` env var on the dataplane Deployment as the full untruncated `gw.name` so `scope_config` and gRPC `ConfigRequest` continue to match the exact `Gateway` name.
@@ -200,6 +201,6 @@ These are **not required** for a v1.7.0 conformance badge or upstream `Conforman
 
 ## Optional: Upstream Conformance Report Submission (`kubernetes-sigs/gateway-api`)
 
-Once Tier 1 passes on a tagged `minkgw` release (e.g., `v0.5.0`), open a PR to `kubernetes-sigs/gateway-api` adding:
+Once Tier 1 passes on a tagged `minkgw` release (e.g., `v0.4.2`), open a PR to `kubernetes-sigs/gateway-api` adding:
 1. `conformance/list/implementations/minkgw-minkgw/details.yaml` (`ImplementationListDetails` matching `organization: minkgw`, `project: minkgw`).
 2. `conformance/reports/v1.7/minkgw-minkgw/README.md` (table of contents + reproduction steps) and `<channel>-<release-tag>-default-report.yaml` generated unmodified by the conformance suite.

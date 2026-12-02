@@ -126,7 +126,7 @@ CHECK_GATEWAY_CRDS   = $(PYTHON) deploy/conformance/check-gateway-crds.py --expe
 # pairs are enforced by deploy/conformance/check-gateway-crds.py). Skipped only
 # when every expected and installed Gateway API CRD already matches: re-applying
 # can fail on older API servers (the v1.7 bundle uses CEL helpers such as
-# format.dns1123Label() that need Kubernetes 1.32).
+# format.dns1123Subdomain() and format.qualifiedName() that need Kubernetes 1.32).
 gateway-api-crds:
 	@set -eu; \
 	$(CHECK_GATEWAY_CRDS) --validate-bundle; \

@@ -493,7 +493,7 @@ pub struct HTTPRouteRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeouts: Option<HTTPRouteTimeouts>,
 
-    /// Retry configuration for this rule (Gateway API v1.6 `HTTPRouteRetry`).
+    /// Retry configuration for this rule (Gateway API `HTTPRouteRetry`; conformance feature `HTTPRouteRetryCodes`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<HTTPRouteRetry>,
 }

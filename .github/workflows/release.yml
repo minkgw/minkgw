@@ -5,8 +5,9 @@
 #   oci://ghcr.io/minkgw/charts/minkgw   version X.Y.Z
 #
 # Each architecture builds natively on its own runner (no QEMU) and pushes by
-# digest; a manifest list then joins them under the version tag. The chart's
-# `version` and `appVersion` must equal the tag.
+# digest; a manifest list then joins them under the version tag. A preflight
+# `verify` job checks that the tag matches `Chart.yaml`, workspace crates,
+# `Cargo.lock`, `CHANGELOG.md`, and docs before any images are built.
 name: release
 
 on:
@@ -21,8 +22,29 @@ env:
   IMAGE_NS: ghcr.io/minkgw
 
 jobs:
+  verify:
+    name: verify release metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: Verify tag matches Chart.yaml, Cargo, docs, and lint chart
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          chart="$(yq -r .version deploy/helm/Chart.yaml)"
+          app="$(yq -r .appVersion deploy/helm/Chart.yaml)"
+          [ "$chart" = "$VERSION" ] || { echo "Chart.yaml version $chart != tag $VERSION"; exit 1; }
+          [ "$app" = "$VERSION" ] || { echo "Chart.yaml appVersion $app != tag $VERSION"; exit 1; }
+          python3 -W error .github/scripts/test_docs_and_release_drift.py -v
+          helm lint deploy/helm
+
   images:
     name: ${{ matrix.component }} ${{ matrix.arch }}
+    needs: verify
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:
@@ -106,6 +128,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: azure/setup-helm@v4
+      # Belt-and-braces check right before packaging (preflight `verify` already ran this).
       - name: Chart version must match the tag
         run: |
           set -euo pipefail
@@ -147,7 +170,7 @@ jobs:
 
           Images: \`$IMAGE_NS/controller:$VERSION\`, \`$IMAGE_NS/dataplane:$VERSION\` (linux/amd64, linux/arm64).
 
-          See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/$GITHUB_REF_NAME/CHANGELOG.md) for what changed.
+          See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/$GITHUB_REF_NAME/CHANGELOG.md) for what changed and any upgrade notes.
           NOTES
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             echo "Release $GITHUB_REF_NAME already exists; skipping creation."

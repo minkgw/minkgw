@@ -137,8 +137,8 @@ make conformance-run CONFORMANCE_RUN='TestConformance/(GatewayFrontendClientCert
 ```
 Iterate on a subset, run the full suite once at the end. Never pipe `make conformance-run` through `head`: it kills the log stream but not the Job.
 
-The suite is pinned to Gateway API **v1.6.2** (experimental CRD bundle, `make gateway-api-crds`). The Go module needs Go 1.26: prefix with `GOTOOLCHAIN=auto` if `mise exec -- go version` is older.
+The suite is pinned to Gateway API **v1.7.0** (experimental CRD bundle, `make gateway-api-crds`). The Go module needs Go 1.27: prefix with `GOTOOLCHAIN=auto` if `mise exec -- go version` is older.
 
 Upstream conformance test Go code and YAML manifests are at:
-`~/go/pkg/mod/sigs.k8s.io/gateway-api/conformance@v1.6.2/tests/`
+`~/go/pkg/mod/sigs.k8s.io/gateway-api/conformance@v1.7.0/tests/`
 

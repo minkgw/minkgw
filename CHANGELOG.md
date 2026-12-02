@@ -4,6 +4,34 @@ All notable changes to minkgw are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.2] - 2026-12-02
+
+> **Upgrade notes (`0.4.1` → `0.4.2`):** Config stream `SCHEMA_VERSION` bumped from `1.0.0` to `2.0.0`. During an upgrade from `0.4.1`, the `0.4.2` controller rejects `1.x` dataplanes with `FailedPrecondition`; existing `0.4.1` dataplanes keep serving their last known config until their per-Gateway dataplane `Deployment` rolls over to `0.4.2`. `Gateway` `Programmed=True` alone does not prove every dataplane replica has rolled — wait for every Gateway dataplane `Deployment` rollout to finish and verify all Ready `EndpointSlice` pods run `0.4.2` before relying on invalid-`BackendTLSPolicy` fail-closed enforcement. Do not roll back to `0.4.1` while an invalid `BackendTLSPolicy` is active.
+
+### Added
+
+- **Gateway API v1.7.0 conformance (140/140 tests, 0 failures, 0 skips across HTTP, GRPC, TLS, TCP, and UDP profiles):**
+  - **`BackendTLSPolicy` ancestor discovery across `GRPCRoute`, `TLSRoute`, and `HTTPRoute` `RequestMirror` targets** (`BackendTLSPolicyGRPCRoute`, `BackendTLSPolicyTLSRouteTerminate`), including `sectionName` port scoping and stale ancestor cleanup when routes or mirror filters are removed.
+  - **`TLSRoute` Terminate upstream TLS re-encryption** with `BackendTLSPolicy` CA, hostname, SAN verification, optional Gateway backend client certificate, and fail-closed enforcement on invalid `BackendTLSPolicy` state (never downgrading to plaintext) across HTTP, gRPC, L4 TLS, and bounded/cached `RequestMirror` transport.
+  - **253-character Gateway name support (`GatewayNameMaximumLength`):** deterministic `<prefix>_<16-hex FNV-1a-64>` label encoding for Gateway names > 63 characters, RFC 1035 DNS-label sanitization for Services, and encoded-label `EndpointSlice` watch matching.
+  - **Foreign status/condition preservation** (`GatewayPreserveForeignConditions`, `HTTPRoutePreserveForeignStatus`, `BackendTLSPolicyPreserveForeignStatus`): atomic status patches merge owned conditions and parent/ancestor entries while preserving foreign controller state and guarding against concurrent object replacement or spec edits on `409 Conflict`.
+- **Gateway API CRD bundle validator** (`deploy/conformance/check-gateway-crds.py`) integrated into `make gateway-api-crds` and CI, rejecting active k3s bundled `kube-system/gateway-api-crd` charts and verifying all 14 v1.7.0 experimental CRDs.
+
+### Changed
+
+- **Config stream `SCHEMA_VERSION` bumped from `1.0.0` to `2.0.0`:** carries explicit backend namespaces across HTTP/gRPC/weighted/mirror/L4 routes and `BackendTlsConfig.invalid` fail-closed sentinels; the `0.4.2` controller rejects `1.x` dataplanes with `FailedPrecondition` (see upgrade notes above).
+- **Conformance toolchain and CRDs bumped to Gateway API `v1.7.0`, Go `1.27`, and `k3s v1.37.2+k3s1`** (passing `--disable=gateway-api-crd` in CI, `Makefile`, and machine k3s config); refreshed bundled `ListenerSet` CRD (`deploy/helm/crds/listenerset.yaml`).
+
+### Fixed
+
+- **IPv6 `EndpointSlice` addresses:** bare IPv6 `EndpointSlice` addresses are now parsed as `IpAddr` + port instead of being dropped (and port `0` is rejected).
+- **`BackendTLSPolicy` ancestor scoping:** removed the blind same-namespace Gateway fallback when a `BackendTLSPolicy` targets a Service with no matching routes.
+
+### Security
+
+- **Namespace-scoped backend pools and TLS config:** backend endpoint pools and `BackendTLSPolicy` entries are now keyed by `(namespace, service, port)`, preventing identically named Services in different namespaces from sharing an endpoint pool or TLS policy.
+- **Cross-namespace `HTTPRoute` `RequestMirror` ReferenceGrant enforcement:** cross-namespace mirror targets without a matching `ReferenceGrant` are now rejected (`ResolvedRefs=False/RefNotPermitted`) and excluded from compiled mirror configuration instead of being silently mirrored.
+
 ## [0.4.1] - 2026-11-30
 
 ### Changed

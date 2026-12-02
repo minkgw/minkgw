@@ -3,13 +3,13 @@
 A minimalist Kubernetes Gateway API implementation in Rust, serving traffic on [Rama](https://github.com/plabayo/rama).
 
 <!-- badges -->
-[![Gateway API Conformance](https://img.shields.io/badge/Gateway%20API-v1.6.2%20%C2%B7%20130%2F130-blue)](https://gateway-api.sigs.k8s.io/)
+[![Gateway API Conformance](https://img.shields.io/badge/Gateway%20API-v1.7.0%20%C2%B7%20140%2F140-blue)](https://gateway-api.sigs.k8s.io/)
 [![Rust](https://img.shields.io/badge/rust-1.98%2B-orange)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](#license)
 
 ## What minkgw is
 
-- **Standard Gateway API, nothing extra.** Gateway API v1.6.2 (`experimental` channel): `GatewayClass`,
+- **Standard Gateway API, nothing extra.** Gateway API v1.7.0: `GatewayClass`,
   `Gateway`, `ListenerSet`, `HTTPRoute`, `GRPCRoute`, `TLSRoute`, `TCPRoute`, `UDPRoute`,
   `ReferenceGrant`, and `BackendTLSPolicy`. No custom CRDs.
 - **Direct compilation over mTLS gRPC.** The controller watches Gateway API resources, compiles them
@@ -25,14 +25,18 @@ A minimalist Kubernetes Gateway API implementation in Rust, serving traffic on [
 Prerequisites: a Kubernetes 1.32+ cluster, `kubectl`, Helm 3.8+.
 
 ```bash
-# Gateway API CRDs (experimental channel: GRPCRoute, TLSRoute, TCPRoute, UDPRoute, ListenerSet)
+# Gateway API v1.7.0 CRDs (standard-install.yaml covers every feature minkgw
+# currently implements, though only experimental-install.yaml is CI-tested)
 kubectl apply --server-side --force-conflicts \
-  -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.2/experimental-install.yaml
+  -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
 
 # minkgw: controller, GatewayClass `minkgw`, mTLS material for the config stream
-helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.4.0 \
+helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.4.2 \
   --namespace minkgw --create-namespace
 ```
+
+On k3s >= v1.37, set `--disable=gateway-api-crd` before first start so its bundled chart does not
+overwrite the Gateway API CRDs.
 
 Images are published to `ghcr.io/minkgw/controller` and `ghcr.io/minkgw/dataplane` for
 `linux/amd64` and `linux/arm64`; the chart pins the tag matching its version.
@@ -82,22 +86,25 @@ curl -H "Host: app.example.com" http://$ADDR/
 
 ## Gateway API Conformance
 
-Gateway API **v1.6.2** (`experimental` channel) across all five conformance profiles:
+Gateway API **v1.7.0** (`experimental` channel) across all five conformance profiles (**140/140** tests, 0 failures, 0 skips):
 
 | Profile | Core | Extended |
 |---------|------|----------|
-| HTTP    | 37/37 | 56/56 |
-| GRPC    | 15/15 | 9/9 |
-| TLS     | 20/20 | 14/14 |
-| TCP     | 19/19 | 9/9 |
-| UDP     | 20/20 | 9/9 |
+| HTTP    | 40/40 | 60/60 |
+| GRPC    | 17/17 | 11/11 |
+| TLS     | 21/21 | 16/16 |
+| TCP     | 20/20 | 10/10 |
+| UDP     | 21/21 | 10/10 |
+
+*Per-profile counts overlap (shared Gateway, ReferenceGrant, ListenerSet, and Gateway infrastructure/address tests run in multiple profiles, so the table sums to 226 across profiles vs. 140 distinct tests). "0 skips" means zero skipped tests among claimed features; optional/Mesh features minkgw does not claim are skipped by the Go harness.*
 
 Extended features covered: HTTPRoute method and query matching, request mirroring (multiple and
-percentage-based), path and host rewrite, request and response header modification, H2C and
-WebSocket backends, destination port matching, request and backend timeouts, redirect status codes,
-CORS, ListenerSet, HTTP listener isolation, misdirected-request detection, BackendTLSPolicy with SAN
-validation, frontend and backend mTLS, TLS terminate/passthrough/mixed mode, HTTPRoute retry,
-TCPRoute, and UDPRoute.
+percentage-based, with `BackendTLSPolicy` enforcement), path and host rewrite, request and response
+header modification, H2C and WebSocket backends, destination port matching, request and backend
+timeouts, redirect status codes, CORS, ListenerSet, Gateway infrastructure metadata, HTTP listener
+isolation, misdirected-request detection, BackendTLSPolicy with SAN validation across HTTPRoute,
+GRPCRoute, and TLSRoute Terminate, frontend and backend mTLS, TLS terminate/passthrough/mixed mode,
+HTTPRoute retry codes (with request/backend timeouts), TCPRoute, and UDPRoute.
 
 Conformance runs in-cluster on k3s via `.github/workflows/conformance.yml` against the GHCR OCI
 chart and images (PRs labelled `run-conformance`, manual `workflow_dispatch` with an optional
@@ -145,7 +152,7 @@ dataplane: listeners, routes, backends, filters, and TLS material.
 ### Helm Values
 
 ```bash
-helm upgrade --install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.4.0 \
+helm upgrade --install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.4.2 \
   --namespace minkgw --create-namespace \
   --set dataplane.replicasPerGateway=3
 ```
