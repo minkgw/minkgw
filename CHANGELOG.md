@@ -17,8 +17,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- **Config stream `SCHEMA_VERSION` bumped from `1.0.0` to `2.0.0`:** carries explicit backend namespaces across HTTP/gRPC/weighted/mirror/L4 routes and `BackendTlsConfig.invalid` fail-closed sentinels; controller rejects older `1.x` dataplanes with `FailedPrecondition` and verifies all Ready `EndpointSlice` pods run `2.0.0` during rollout.
+- **Config stream `SCHEMA_VERSION` bumped from `1.0.0` to `2.0.0`:** carries explicit backend namespaces across HTTP/gRPC/weighted/mirror/L4 routes and `BackendTlsConfig.invalid` fail-closed sentinels; the `0.4.2` controller rejects `1.x` dataplanes with `FailedPrecondition`.
+  - **Upgrade notes:** during an upgrade from `0.4.1`, `1.x` dataplanes are rejected by the `0.4.2` controller and keep serving their last known config until their per-Gateway dataplane `Deployment` rolls to `0.4.2`. `Gateway` `Programmed=True` alone does not prove every dataplane replica has rolled over — wait for every Gateway dataplane `Deployment` rollout to finish and verify all Ready `EndpointSlice` pods run `0.4.2` before relying on invalid-`BackendTLSPolicy` fail-closed enforcement. Do not roll back to `0.4.1` while an invalid `BackendTLSPolicy` is active.
 - **Conformance toolchain and CRDs bumped to Gateway API `v1.7.0`, Go `1.27`, and `k3s v1.37.2+k3s1`** (passing `--disable=gateway-api-crd` in CI, `Makefile`, and machine k3s config); refreshed bundled `ListenerSet` CRD (`deploy/helm/crds/listenerset.yaml`).
+
+### Security
+
+- **Cross-namespace `HTTPRoute` `RequestMirror` ReferenceGrant enforcement:** cross-namespace mirror targets without a matching `ReferenceGrant` are now rejected (`ResolvedRefs=False/RefNotPermitted`) and excluded from compiled mirror configuration instead of being silently mirrored.
+
+### Fixed
+
+- **Namespace-scoped backend pools and TLS config:** backend endpoint pools and `BackendTLSPolicy` entries are now keyed by `(namespace, service, port)`, so identically named Services in different namespaces no longer collide.
+- **IPv6 `EndpointSlice` addresses:** bare IPv6 endpoint addresses are now bracketed before parsing instead of being silently dropped.
+- **`BackendTLSPolicy` ancestor scoping:** removed the blind same-namespace Gateway fallback when a `BackendTLSPolicy` targets a Service with no matching routes.
 
 ## [0.4.1] - 2026-11-30
 

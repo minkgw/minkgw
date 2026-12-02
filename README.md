@@ -26,7 +26,7 @@ Prerequisites: a Kubernetes 1.32+ cluster, `kubectl`, Helm 3.8+.
 
 ```bash
 # Gateway API v1.7.0 CRDs (standard-install.yaml covers every feature minkgw
-# currently implements; CI tests against experimental-install.yaml)
+# currently implements, though only experimental-install.yaml is CI-tested)
 kubectl apply --server-side --force-conflicts \
   -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
 
@@ -35,7 +35,7 @@ helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.4.2 \
   --namespace minkgw --create-namespace
 ```
 
-On k3s >= v1.37, start the server with `--disable=gateway-api-crd` so its bundled chart does not
+On k3s >= v1.37, set `--disable=gateway-api-crd` before first start so its bundled chart does not
 overwrite the Gateway API CRDs.
 
 Images are published to `ghcr.io/minkgw/controller` and `ghcr.io/minkgw/dataplane` for
@@ -96,7 +96,7 @@ Gateway API **v1.7.0** (`experimental` channel) across all five conformance prof
 | TCP     | 20/20 | 10/10 |
 | UDP     | 21/21 | 10/10 |
 
-*Per-profile counts overlap (shared Gateway, ListenerSet, and mTLS tests run in multiple profiles, so the table sums to 226 across profiles vs. 140 distinct tests). "0 skips" means zero skipped tests among claimed features; optional/Mesh features minkgw does not claim are skipped by the Go harness.*
+*Per-profile counts overlap (shared Gateway, ReferenceGrant, ListenerSet, and Gateway infrastructure/address tests run in multiple profiles, so the table sums to 226 across profiles vs. 140 distinct tests). "0 skips" means zero skipped tests among claimed features; optional/Mesh features minkgw does not claim are skipped by the Go harness.*
 
 Extended features covered: HTTPRoute method and query matching, request mirroring (multiple and
 percentage-based, with `BackendTLSPolicy` enforcement), path and host rewrite, request and response

@@ -1,0 +1,28 @@
+# Fast CI checks that run on every PR and push to main (independent of the
+# heavy k3s conformance suite so doc drift never suppresses nightly conformance).
+name: ci-checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  scripts-docs-chart:
+    name: scripts, docs drift, and helm lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+
+      - name: Test conformance helper scripts
+        run: python3 -W error .github/scripts/test_conformance_scripts.py -v
+
+      - name: Test docs and release metadata alignment
+        run: python3 -W error .github/scripts/test_docs_and_release_drift.py -v
+
+      - name: Lint Helm chart
+        run: helm lint deploy/helm

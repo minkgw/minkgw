@@ -21,8 +21,26 @@ env:
   IMAGE_NS: ghcr.io/minkgw
 
 jobs:
+  verify:
+    name: verify release metadata
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: Verify tag matches Chart.yaml, Cargo, docs, and lint chart
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          chart="$(yq -r .version deploy/helm/Chart.yaml)"
+          app="$(yq -r .appVersion deploy/helm/Chart.yaml)"
+          [ "$chart" = "$VERSION" ] || { echo "Chart.yaml version $chart != tag $VERSION"; exit 1; }
+          [ "$app" = "$VERSION" ] || { echo "Chart.yaml appVersion $app != tag $VERSION"; exit 1; }
+          python3 -W error .github/scripts/test_docs_and_release_drift.py -v
+          helm lint deploy/helm
+
   images:
     name: ${{ matrix.component }} ${{ matrix.arch }}
+    needs: verify
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:

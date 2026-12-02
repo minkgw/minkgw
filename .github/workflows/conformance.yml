@@ -77,14 +77,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           sparse-checkout: |
-            .claude
             .github/scripts
             .github/workflows
-            crates
             deploy/conformance
-            deploy/helm
-            docs
-            tests/conformance
 
       - name: Test workflow helper scripts
         run: python3 .github/scripts/test_conformance_scripts.py -v
