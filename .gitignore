@@ -9,7 +9,7 @@ tests/conformance/conformance-report.yaml
 
 # Python
 __pycache__/
-*.pyc
+*.py[cod]
 
 # OS
 .DS_Store

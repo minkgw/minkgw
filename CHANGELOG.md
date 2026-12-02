@@ -4,6 +4,22 @@ All notable changes to minkgw are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.2] - 2026-12-02
+
+### Added
+
+- **Gateway API v1.7.0 conformance (140/140 tests, 0 failures, 0 skips across HTTP, GRPC, TLS, TCP, and UDP profiles):**
+  - **`BackendTLSPolicy` ancestor discovery across `GRPCRoute`, `TLSRoute`, and `HTTPRoute` `RequestMirror` targets** (`BackendTLSPolicyGRPCRoute`, `BackendTLSPolicyTLSRouteTerminate`), including `sectionName` port scoping and stale ancestor cleanup when routes or mirror filters are removed.
+  - **`TLSRoute` Terminate upstream TLS re-encryption** with `BackendTLSPolicy` CA, hostname, SAN verification, optional Gateway backend client certificate, and fail-closed enforcement on invalid `BackendTLSPolicy` state (never downgrading to plaintext) across HTTP, gRPC, L4 TLS, and bounded/cached `RequestMirror` transport.
+  - **253-character Gateway name support (`GatewayNameMaximumLength`):** deterministic `<prefix>_<16-hex FNV-1a-64>` label encoding for Gateway names > 63 characters, RFC 1035 DNS-label sanitization for Services, and encoded-label `EndpointSlice` watch matching.
+  - **Foreign status/condition preservation** (`GatewayPreserveForeignConditions`, `HTTPRoutePreserveForeignStatus`, `BackendTLSPolicyPreserveForeignStatus`): atomic status patches merge owned conditions and parent/ancestor entries while preserving foreign controller state and guarding against concurrent object replacement or spec edits on `409 Conflict`.
+- **Gateway API CRD bundle validator** (`deploy/conformance/check-gateway-crds.py`) integrated into `make gateway-api-crds` and CI, rejecting active k3s bundled `kube-system/gateway-api-crd` charts and verifying all 14 v1.7.0 experimental CRDs.
+
+### Changed
+
+- **Config stream `SCHEMA_VERSION` bumped from `1.0.0` to `2.0.0`:** carries explicit backend namespaces across HTTP/gRPC/weighted/mirror/L4 routes and `BackendTlsConfig.invalid` fail-closed sentinels; controller rejects older `1.x` dataplanes with `FailedPrecondition` and verifies all Ready `EndpointSlice` pods run `2.0.0` during rollout.
+- **Conformance toolchain and CRDs bumped to Gateway API `v1.7.0`, Go `1.27`, and `k3s v1.37.2+k3s1`** (passing `--disable=gateway-api-crd` in CI, `Makefile`, and machine k3s config); refreshed bundled `ListenerSet` CRD (`deploy/helm/crds/listenerset.yaml`).
+
 ## [0.4.1] - 2026-11-30
 
 ### Changed

@@ -112,6 +112,7 @@ Gateway API v1.7.0 raises the Go directive to `go 1.27.0`, updates Kubernetes de
 1. Add a deterministic label-value helper `label_gateway_name(name: &str) -> String` in `provisioner.rs`:
    - If `name.len() <= 63`, return `name.to_string()` unchanged (preserves compatibility with existing label lookups and `GatewayInfrastructureMetadata` tests).
    - If `name.len() > 63`, truncate and append a deterministic short hash (e.g., `<first 54 chars trimmed of trailing '-'>-<8-char hex hash>`, ensuring <= 63 chars and valid DNS label/alphanumeric end).
+   - *As implemented:* names > 63 chars encode label values as `<first <=46 chars>_<16-hex FNV-1a-64>` (prefixed with `gw_` if the sanitized prefix is empty), while provisioned object names use `minkgw-<name>-<first 8 alnum chars of uid>` truncated to 63 chars (with RFC 1035 DNS-label sanitization for Services).
 2. Use `label_gateway_name(&gw.name)` for `LABEL_GATEWAY_NAME` and `LABEL_GATEWAY_API_NAME` in `common_labels` and `pod_selector`.
 3. Update the `EndpointSlice` watch mapper in `crates/minkgw-controller/src/main.rs`: match `(label_name, ns)` against `gw_reader.state()` by checking `gw.name == label_name || label_gateway_name(&gw.name) == label_name` (or fallback directly when `<= 63` chars) so >63-char Gateways still re-reconcile on EndpointSlice changes.
 4. Keep `GATEWAY_NAME` env var on the dataplane Deployment as the full untruncated `gw.name` so `scope_config` and gRPC `ConfigRequest` continue to match the exact `Gateway` name.
@@ -200,6 +201,6 @@ These are **not required** for a v1.7.0 conformance badge or upstream `Conforman
 
 ## Optional: Upstream Conformance Report Submission (`kubernetes-sigs/gateway-api`)
 
-Once Tier 1 passes on a tagged `minkgw` release (e.g., `v0.5.0`), open a PR to `kubernetes-sigs/gateway-api` adding:
+Once Tier 1 passes on a tagged `minkgw` release (e.g., `v0.4.2`), open a PR to `kubernetes-sigs/gateway-api` adding:
 1. `conformance/list/implementations/minkgw-minkgw/details.yaml` (`ImplementationListDetails` matching `organization: minkgw`, `project: minkgw`).
 2. `conformance/reports/v1.7/minkgw-minkgw/README.md` (table of contents + reproduction steps) and `<channel>-<release-tag>-default-report.yaml` generated unmodified by the conformance suite.

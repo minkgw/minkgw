@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Table tests for conformance helper scripts (resolve-conformance-target.py, helm-push-oci.sh, extract-report.py, check-gateway-crds.py)."""
+"""Table tests for conformance helper scripts and docs/release version alignment."""
 import contextlib
 import importlib.util
 import io
@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
@@ -931,6 +932,202 @@ class CheckGatewayCrdsTests(unittest.TestCase):
                     self._read_calls(calls_log),
                     [],
                     "kubectl must not be called for unsupported bundle",
+                )
+
+
+class DocsAndReleaseDriftTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.extract_report = _load_module(
+            "extract_report_drift",
+            os.path.join(REPO_ROOT, "deploy", "conformance", "extract-report.py"),
+        )
+
+    def _read(self, *parts: str) -> str:
+        path = os.path.join(REPO_ROOT, *parts)
+        self.assertTrue(
+            os.path.exists(path),
+            f"missing {os.path.join(*parts)} (check sparse-checkout list in .github/workflows/conformance.yml)",
+        )
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+
+    def _require_match(self, pattern: str, text: str, label: str, flags: int = 0) -> re.Match[str]:
+        match = re.search(pattern, text, flags)
+        self.assertIsNotNone(match, f"could not find {label} matching {pattern!r}")
+        assert match is not None
+        return match
+
+    def test_gateway_api_version_stays_aligned_across_docs_and_workflows(self) -> None:
+        makefile = self._read("Makefile")
+        gw_ver = self._require_match(
+            r"^GATEWAY_API_VERSION\s*\?=\s*(v\d+\.\d+\.\d+)", makefile, "Makefile GATEWAY_API_VERSION", re.M
+        ).group(1)
+        self.assertEqual(self.extract_report.EXPECTED_GATEWAY_API_VERSION, gw_ver)
+
+        conformance_wf = self._read(".github", "workflows", "conformance.yml")
+        wf_ver = self._require_match(
+            r"^\s*GATEWAY_API_VERSION:\s*(v\d+\.\d+\.\d+)", conformance_wf, "conformance.yml GATEWAY_API_VERSION", re.M
+        ).group(1)
+        self.assertEqual(wf_ver, gw_ver)
+
+        go_mod = self._read("tests", "conformance", "go.mod")
+        for mod in ("sigs.k8s.io/gateway-api", "sigs.k8s.io/gateway-api/conformance"):
+            mod_ver = self._require_match(
+                rf"^\s*{re.escape(mod)}\s+(v\d+\.\d+\.\d+)\b", go_mod, f"go.mod {mod}", re.M
+            ).group(1)
+            self.assertEqual(mod_ver, gw_ver)
+
+        url_re = re.compile(r"https://github\.com/kubernetes-sigs/gateway-api/releases/download/(v[^/\s]+)/")
+        for rel_parts in (("README.md",), ("docs", "deployment.md"), (".github", "workflows", "release.yml")):
+            text = self._read(*rel_parts)
+            found = url_re.findall(text)
+            self.assertTrue(found, f"expected at least one gateway-api release URL in {os.path.join(*rel_parts)}")
+            for ver in found:
+                self.assertEqual(ver, gw_ver, f"stale gateway-api URL {ver} in {os.path.join(*rel_parts)}")
+
+        claude_md = self._read(".claude", "CLAUDE.md")
+        self.assertIn(f"Gateway API **{gw_ver}**", claude_md)
+        self.assertIn(f"sigs.k8s.io/gateway-api/conformance@{gw_ver}/", claude_md)
+
+    def test_conformance_counts_stay_aligned_across_readme_and_compliance_matrix(self) -> None:
+        gw_ver = self.extract_report.EXPECTED_GATEWAY_API_VERSION
+        total_cases = len(self.extract_report.EXPECTED_CASES)
+        profiles: dict[str, tuple[int, int]] = self.extract_report.EXPECTED_PROFILES
+        profile_sum = sum(core + ext for core, ext in profiles.values())
+
+        readme = self._read("README.md")
+        self.assertIn(f"Gateway%20API-{gw_ver}%20%C2%B7%20{total_cases}%2F{total_cases}-", readme)
+        self.assertIn(f"Gateway API **{gw_ver}**", readme)
+        self.assertIn(f"**{total_cases}/{total_cases}**", readme)
+        self.assertIn(f"sums to {profile_sum} across profiles vs. {total_cases} distinct tests", readme)
+
+        table_rows = re.findall(
+            r"^\|\s*(HTTP|GRPC|TLS|TCP|UDP)\s*\|\s*(\d+)/(\d+)\s*\|\s*(\d+)/(\d+)\s*\|$",
+            readme,
+            re.M,
+        )
+        parsed_readme: dict[str, tuple[int, int]] = {}
+        for short_name, c_pass, c_total, e_pass, e_total in table_rows:
+            self.assertEqual(c_pass, c_total, f"README {short_name} core pass/total mismatch")
+            self.assertEqual(e_pass, e_total, f"README {short_name} extended pass/total mismatch")
+            parsed_readme[f"GATEWAY-{short_name}"] = (int(c_pass), int(e_pass))
+        self.assertEqual(parsed_readme, profiles, "README conformance table drifted from extract-report.py")
+
+        matrix = self._read("docs", "compliance-matrix.md")
+        self.assertIn(f"Gateway API {gw_ver}", matrix)
+        self.assertIn(f"{total_cases}/{total_cases} tests", matrix)
+        self.assertIn(f"**{total_cases} of {total_cases}** Gateway API **{gw_ver}**", matrix)
+        heading_prefixes = {
+            "GATEWAY-HTTP": "Core HTTP Features",
+            "GATEWAY-GRPC": "GRPC Features",
+            "GATEWAY-TLS": "TLS Features",
+            "GATEWAY-TCP": "TCP Features",
+            "GATEWAY-UDP": "UDP Features",
+        }
+        self.assertEqual(set(heading_prefixes), set(profiles))
+        for profile_name, heading in heading_prefixes.items():
+            core, ext = profiles[profile_name]
+            self.assertIn(f"### {heading} ({core}/{core} core, {ext}/{ext} extended)", matrix)
+
+    def test_k3s_and_go_versions_stay_aligned(self) -> None:
+        makefile = self._read("Makefile")
+        k3s_image = self._require_match(
+            r"^K3S_IMAGE\s*\?=\s*(rancher/k3s:v\d+\.\d+\.\d+-k3s\d+)", makefile, "Makefile K3S_IMAGE", re.M
+        ).group(1)
+        expected_k3s_ver = k3s_image.split(":", 1)[1].replace("-k3s", "+k3s")
+
+        conformance_wf = self._read(".github", "workflows", "conformance.yml")
+        wf_k3s_ver = self._require_match(
+            r"^\s*K3S_VERSION:\s*(\S+)", conformance_wf, "conformance.yml K3S_VERSION", re.M
+        ).group(1)
+        self.assertEqual(wf_k3s_ver, expected_k3s_ver)
+
+        deployment_md = self._read("docs", "deployment.md")
+        k3s_refs = re.findall(r"rancher/k3s:v\d+\.\d+\.\d+-k3s\d+", deployment_md)
+        self.assertGreaterEqual(len(k3s_refs), 2, "expected k3s image references in docs/deployment.md")
+        for ref in k3s_refs:
+            self.assertEqual(ref, k3s_image, f"stale k3s image {ref} in docs/deployment.md")
+
+        go_mod = self._read("tests", "conformance", "go.mod")
+        go_minor = self._require_match(r"^go\s+(\d+\.\d+)(?:\.\d+)?\b", go_mod, "go.mod go directive", re.M).group(1)
+
+        dockerfile = self._read("deploy", "conformance", "Dockerfile.runner")
+        docker_go = self._require_match(
+            r"^FROM\s+golang:(\d+\.\d+)-alpine\b", dockerfile, "Dockerfile.runner golang image", re.M
+        ).group(1)
+        self.assertEqual(docker_go, go_minor)
+
+        mise = tomllib.loads(self._read("mise.toml"))
+        self.assertEqual(mise["tools"]["go"], go_minor)
+
+        claude_md = self._read(".claude", "CLAUDE.md")
+        claude_go = self._require_match(r"needs Go (\d+\.\d+)\b", claude_md, "CLAUDE.md Go version").group(1)
+        self.assertEqual(claude_go, go_minor)
+
+    def test_chart_crate_changelog_and_doc_helm_versions_stay_aligned(self) -> None:
+        chart_yaml = self._read("deploy", "helm", "Chart.yaml")
+        chart_version = self._require_match(
+            r"^version:\s*['\"]?([^'\"\s]+)['\"]?\s*$", chart_yaml, "Chart.yaml version", re.M
+        ).group(1)
+        app_version = self._require_match(
+            r"^appVersion:\s*['\"]?([^'\"\s]+)['\"]?\s*$", chart_yaml, "Chart.yaml appVersion", re.M
+        ).group(1)
+        self.assertRegex(chart_version, r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
+        self.assertEqual(app_version, chart_version, "Chart.yaml appVersion must match version")
+
+        workspace = tomllib.loads(self._read("Cargo.toml"))
+        members = workspace["workspace"]["members"]
+        self.assertTrue(members, "workspace Cargo.toml must list member crates")
+        member_names: set[str] = set()
+        for member in members:
+            crate_toml = tomllib.loads(self._read(*member.split("/"), "Cargo.toml"))
+            pkg = crate_toml["package"]
+            member_names.add(pkg["name"])
+            self.assertEqual(
+                pkg["version"],
+                chart_version,
+                f"{member}/Cargo.toml version must match Chart.yaml ({chart_version})",
+            )
+
+        cargo_lock = tomllib.loads(self._read("Cargo.lock"))
+        lock_versions = {
+            pkg["name"]: pkg["version"]
+            for pkg in cargo_lock.get("package", [])
+            if pkg.get("name") in member_names and "source" not in pkg
+        }
+        self.assertEqual(
+            lock_versions,
+            {name: chart_version for name in member_names},
+            f"Cargo.lock workspace crate versions must match Chart.yaml ({chart_version})",
+        )
+
+        changelog = self._read("CHANGELOG.md")
+        self.assertRegex(
+            changelog,
+            re.compile(rf"^## \[{re.escape(chart_version)}\](?:\s|$)", re.M),
+            f"CHANGELOG.md must contain a ## [{chart_version}] heading",
+        )
+
+        # Collapse shell line continuations so multi-line `helm ... --version X` commands match cleanly.
+        helm_cmd_re = re.compile(r"helm\s+[^\n]*oci://ghcr\.io/minkgw/charts/minkgw[^\n]*")
+        ver_flag_re = re.compile(r"--version(?:=|\s+)([^\s'\"`]+)")
+        for rel_parts, min_count in ((("README.md",), 2), (("docs", "deployment.md"), 1)):
+            collapsed = self._read(*rel_parts).replace("\\\n", " ")
+            cmds = helm_cmd_re.findall(collapsed)
+            self.assertGreaterEqual(
+                len(cmds),
+                min_count,
+                f"expected at least {min_count} helm OCI install/upgrade commands in {os.path.join(*rel_parts)}",
+            )
+            for cmd in cmds:
+                ver_match = ver_flag_re.search(cmd)
+                self.assertIsNotNone(ver_match, f"helm command missing --version in {os.path.join(*rel_parts)}: {cmd}")
+                assert ver_match is not None
+                self.assertEqual(
+                    ver_match.group(1),
+                    chart_version,
+                    f"helm --version {ver_match.group(1)} != Chart.yaml {chart_version} in {os.path.join(*rel_parts)}",
                 )
 
 

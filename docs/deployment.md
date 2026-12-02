@@ -12,19 +12,21 @@ minkgw is a Kubernetes Gateway API implementation in Rust. It deploys as a contr
 
 ### Gateway API CRDs
 
-minkgw uses the experimental channel of the Gateway API CRDs because it depends on GRPCRoute, TLSRoute, TCPRoute, UDPRoute and ListenerSet, which are not in the standard channel:
+Gateway API v1.7.0's standard bundle (`standard-install.yaml`) includes all ten CRDs and every feature minkgw currently implements. The project tests against the experimental bundle (and planned auth work uses experimental fields):
 
 ```bash
 kubectl apply --server-side --force-conflicts \
   -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
 ```
 
+On k3s >= v1.37, start the server with `--disable=gateway-api-crd` so its bundled chart does not overwrite the Gateway API CRDs.
+
 ### Helm chart
 
 The chart is published to GHCR as an OCI artifact with every release, and its images (`ghcr.io/minkgw/controller`, `ghcr.io/minkgw/dataplane`, `linux/amd64` and `linux/arm64`) are tagged with the same version, which the chart pins as its `appVersion`:
 
 ```bash
-helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.4.0 \
+helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.4.2 \
   --namespace minkgw --create-namespace
 ```
 
@@ -35,7 +37,7 @@ The chart creates:
 - the **ServiceAccount**, **ClusterRole** and **ClusterRoleBinding** for the controller, plus a Role for its leader-election Lease;
 - the mTLS **Secret** for the config stream (see below).
 
-Dataplanes are not chart objects. For every accepted Gateway the controller provisions a dataplane **Deployment** (`dataplane.replicasPerGateway` pods), a **Service** (`dataplane.service.type`, one port per listener) and a **PodDisruptionBudget** in the Gateway's namespace, all owned by the Gateway and garbage-collected with it. The `dataplane.*` values are the template for those objects. Generated objects are named `minkgw-<gateway>-<uid prefix>` (truncated to 63 characters, with RFC 1035 DNS-label sanitization for Services), labelled `gateway.minkgw.dev/name` / `gateway.minkgw.dev/namespace` and `gateway.networking.k8s.io/gateway-name` (using a deterministic `<prefix>_<16-hex>` FNV-1a suffix when a Gateway name exceeds 63 characters), and carry the Gateway's `spec.infrastructure.labels` / `.annotations`. Each dataplane receives only its Gateway's config over the gRPC stream and has no Kubernetes API access. The Gateway's `status.addresses` is the Service's address (the LoadBalancer ingress once assigned, the ClusterIP otherwise), published once the controller can reach a ready dataplane through it.
+Dataplanes are not chart objects. For every accepted Gateway the controller provisions a dataplane **Deployment** (`dataplane.replicasPerGateway` pods), a **Service** (`dataplane.service.type`, one port per listener) and a **PodDisruptionBudget** in the Gateway's namespace, all owned by the Gateway and garbage-collected with it. The `dataplane.*` values are the template for those objects. Provisioned object names are `minkgw-<gateway>-<first 8 alnum chars of uid>` (truncated to 63 characters, with RFC 1035 DNS-label sanitization for Services). Objects are labelled `gateway.minkgw.dev/name`, `gateway.minkgw.dev/namespace`, and `gateway.networking.k8s.io/gateway-name`, and carry the Gateway's `spec.infrastructure.labels` / `.annotations`. For Gateway names up to 63 characters the gateway-name label value is verbatim; for names over 63 characters it is `<first <=46 chars>_<16-hex FNV-1a-64>` (with a `gw_` fallback prefix if the truncated prefix has no alphanumeric characters), so `-l gateway.networking.k8s.io/gateway-name=<name>` will not match objects of Gateways with names over 63 characters. Each dataplane receives only its Gateway's config over the gRPC stream and has no Kubernetes API access. The Gateway's `status.addresses` is the Service's address (the LoadBalancer ingress once assigned, the ClusterIP otherwise), published once the controller can reach a ready dataplane through it.
 
 ### Upgrading
 
@@ -113,7 +115,7 @@ make k3d-up
 
 This creates a k3d cluster named `minkgw-local` running `rancher/k3s:v1.37.2-k3s1` without host port mappings (local dev deploys per-Gateway dataplanes with `ClusterIP` Services and runs conformance in-cluster). It disables Traefik (k3s's default ingress controller) since minkgw replaces it, and disables k3s's bundled `gateway-api-crd` addon (shipped by default in k3s >= v1.37) so minkgw installs and validates the pinned Gateway API experimental CRDs cleanly.
 
-To create the cluster manually (add `-p` mappings if you want to reach a `LoadBalancer` Gateway directly from the host):
+To create the cluster manually (to reach a Gateway from the host via `-p` port mappings, also install with `dataplane.service.type=LoadBalancer` since `make deploy` sets `ClusterIP`; note that k3s ServiceLB binds each host port to at most one `LoadBalancer` Service at a time):
 
 ```bash
 k3d cluster create minkgw-local \

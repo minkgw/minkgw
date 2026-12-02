@@ -9,7 +9,7 @@ A minimalist Kubernetes Gateway API implementation in Rust, serving traffic on [
 
 ## What minkgw is
 
-- **Standard Gateway API, nothing extra.** Gateway API v1.7.0 (`experimental` channel): `GatewayClass`,
+- **Standard Gateway API, nothing extra.** Gateway API v1.7.0: `GatewayClass`,
   `Gateway`, `ListenerSet`, `HTTPRoute`, `GRPCRoute`, `TLSRoute`, `TCPRoute`, `UDPRoute`,
   `ReferenceGrant`, and `BackendTLSPolicy`. No custom CRDs.
 - **Direct compilation over mTLS gRPC.** The controller watches Gateway API resources, compiles them
@@ -25,14 +25,18 @@ A minimalist Kubernetes Gateway API implementation in Rust, serving traffic on [
 Prerequisites: a Kubernetes 1.32+ cluster, `kubectl`, Helm 3.8+.
 
 ```bash
-# Gateway API CRDs (experimental channel: GRPCRoute, TLSRoute, TCPRoute, UDPRoute, ListenerSet)
+# Gateway API v1.7.0 CRDs (standard-install.yaml covers every feature minkgw
+# currently implements; CI tests against experimental-install.yaml)
 kubectl apply --server-side --force-conflicts \
   -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
 
 # minkgw: controller, GatewayClass `minkgw`, mTLS material for the config stream
-helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.4.0 \
+helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.4.2 \
   --namespace minkgw --create-namespace
 ```
+
+On k3s >= v1.37, start the server with `--disable=gateway-api-crd` so its bundled chart does not
+overwrite the Gateway API CRDs.
 
 Images are published to `ghcr.io/minkgw/controller` and `ghcr.io/minkgw/dataplane` for
 `linux/amd64` and `linux/arm64`; the chart pins the tag matching its version.
@@ -92,6 +96,8 @@ Gateway API **v1.7.0** (`experimental` channel) across all five conformance prof
 | TCP     | 20/20 | 10/10 |
 | UDP     | 21/21 | 10/10 |
 
+*Per-profile counts overlap (shared Gateway, ListenerSet, and mTLS tests run in multiple profiles, so the table sums to 226 across profiles vs. 140 distinct tests). "0 skips" means zero skipped tests among claimed features; optional/Mesh features minkgw does not claim are skipped by the Go harness.*
+
 Extended features covered: HTTPRoute method and query matching, request mirroring (multiple and
 percentage-based, with `BackendTLSPolicy` enforcement), path and host rewrite, request and response
 header modification, H2C and WebSocket backends, destination port matching, request and backend
@@ -146,7 +152,7 @@ dataplane: listeners, routes, backends, filters, and TLS material.
 ### Helm Values
 
 ```bash
-helm upgrade --install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.4.0 \
+helm upgrade --install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.4.2 \
   --namespace minkgw --create-namespace \
   --set dataplane.replicasPerGateway=3
 ```
