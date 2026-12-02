@@ -363,14 +363,50 @@ class CheckGatewayCrdsTests(unittest.TestCase):
             annotations[self.mod.CHANNEL_ANNOTATION] = channel
         return {"metadata": {"name": name, "annotations": annotations}}
 
+    # Independently specified inventory of all 14 CustomResourceDefinitions in
+    # Gateway API v1.7.0 experimental-install.yaml (never derived from mod.EXPECTED_CRDS).
+    OFFICIAL_V17_EXPERIMENTAL_CRDS: tuple[str, ...] = (
+        "backendtlspolicies.gateway.networking.k8s.io",
+        "gatewayclasses.gateway.networking.k8s.io",
+        "gateways.gateway.networking.k8s.io",
+        "grpcroutes.gateway.networking.k8s.io",
+        "httproutes.gateway.networking.k8s.io",
+        "listenersets.gateway.networking.k8s.io",
+        "referencegrants.gateway.networking.k8s.io",
+        "tcproutes.gateway.networking.k8s.io",
+        "tlsroutes.gateway.networking.k8s.io",
+        "udproutes.gateway.networking.k8s.io",
+        "xbackends.gateway.networking.x-k8s.io",
+        "xbackendtrafficpolicies.gateway.networking.x-k8s.io",
+        "xmeshes.gateway.networking.x-k8s.io",
+        "xtelemetrypolicies.gateway.networking.x-k8s.io",
+    )
+
     def _full_v17_crds(self) -> list[dict]:
-        return [self._crd(name) for name in self.mod.EXPECTED_CRDS] + [
+        return [self._crd(name) for name in self.OFFICIAL_V17_EXPERIMENTAL_CRDS] + [
             {"metadata": {"name": "widgets.example.com", "annotations": {}}},
         ]
 
     def test_accepts_consistent_v170_experimental_crds_and_ignores_unrelated_crds(self) -> None:
+        self.assertEqual(len(self.mod.EXPECTED_CRDS), 14)
+        self.assertEqual(set(self.mod.EXPECTED_CRDS), set(self.OFFICIAL_V17_EXPERIMENTAL_CRDS))
         errors = self.mod.check_crds({"items": self._full_v17_crds()}, "v1.7.0", "experimental")
         self.assertEqual(errors, [])
+
+    def test_rejects_omission_of_any_official_experimental_crd(self) -> None:
+        for omitted in (
+            "xbackends.gateway.networking.x-k8s.io",
+            "xbackendtrafficpolicies.gateway.networking.x-k8s.io",
+            "xmeshes.gateway.networking.x-k8s.io",
+            "xtelemetrypolicies.gateway.networking.x-k8s.io",
+        ):
+            with self.subTest(omitted=omitted):
+                items = [
+                    i for i in self._full_v17_crds() if i["metadata"]["name"] != omitted
+                ]
+                errors = self.mod.check_crds({"items": items}, "v1.7.0", "experimental")
+                joined = "\n".join(errors)
+                self.assertIn(omitted, joined, f"omitting {omitted} must fail validation")
 
     def test_detects_mixed_version_standard_channel_missing_and_stale_extra_crds(self) -> None:
         # Gateways is v1.7.0 experimental, but httproutes is v1.6.3 and tcproutes is standard,

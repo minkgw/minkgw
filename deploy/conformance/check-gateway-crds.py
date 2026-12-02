@@ -32,6 +32,10 @@ EXPECTED_CRDS: tuple[str, ...] = (
     "tcproutes.gateway.networking.k8s.io",
     "tlsroutes.gateway.networking.k8s.io",
     "udproutes.gateway.networking.k8s.io",
+    "xbackends.gateway.networking.x-k8s.io",
+    "xbackendtrafficpolicies.gateway.networking.x-k8s.io",
+    "xmeshes.gateway.networking.x-k8s.io",
+    "xtelemetrypolicies.gateway.networking.x-k8s.io",
 )
 
 
