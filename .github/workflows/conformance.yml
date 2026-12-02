@@ -78,6 +78,7 @@ jobs:
         with:
           sparse-checkout: |
             .github/scripts
+            .github/workflows
             deploy/conformance
 
       - name: Test workflow helper scripts

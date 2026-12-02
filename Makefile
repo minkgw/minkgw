@@ -118,9 +118,10 @@ build-dataplane: disk-check
 
 # ── Deploy ─────────────────────────────────────────────────────────────────────
 
+PYTHON              ?= python3
 GATEWAY_API_VERSION ?= v1.7.0
 GATEWAY_API_CHANNEL ?= experimental
-CHECK_GATEWAY_CRDS   = python3 deploy/conformance/check-gateway-crds.py --expected-version $(GATEWAY_API_VERSION) --expected-channel $(GATEWAY_API_CHANNEL)
+CHECK_GATEWAY_CRDS   = $(PYTHON) deploy/conformance/check-gateway-crds.py --expected-version $(GATEWAY_API_VERSION) --expected-channel $(GATEWAY_API_CHANNEL)
 # Installs the pinned Gateway API CRD bundle (supported `(version, channel)`
 # pairs are enforced by deploy/conformance/check-gateway-crds.py). Skipped only
 # when every expected and installed Gateway API CRD already matches: re-applying

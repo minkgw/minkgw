@@ -409,13 +409,16 @@ class CheckGatewayCrdsTests(unittest.TestCase):
         helm_crd_fail: bool = False,
         helmchart_present: bool = False,
         helmchart_fail: bool = False,
+        apply_fail: bool = False,
+        before_fail: bool = False,
+        after_fail: bool = False,
         before: str | dict | None = None,
         after: str | dict | None = None,
-    ) -> tuple[dict[str, str], str, str]:
+    ) -> tuple[dict[str, str], str]:
         bin_dir = os.path.join(tmp, "bin")
         os.makedirs(bin_dir, exist_ok=True)
+        calls_log = os.path.join(tmp, "kubectl.calls")
         apply_marker = os.path.join(tmp, "applied")
-        called_marker = os.path.join(tmp, "kubectl_called")
         before_path = os.path.join(tmp, "before.json")
         after_path = os.path.join(tmp, "after.json")
 
@@ -433,21 +436,50 @@ class CheckGatewayCrdsTests(unittest.TestCase):
         elif helm_crd_present:
             helm_crd_block = "echo 'customresourcedefinition.apiextensions.k8s.io/helmcharts.helm.cattle.io'\n  exit 0"
         else:
-            helm_crd_block = "exit 0"
+            # Mirror real kubectl: NotFound exits 1 unless --ignore-not-found was passed.
+            helm_crd_block = (
+                "if [[ \"$*\" != *\"--ignore-not-found\"* ]]; then\n"
+                "    echo 'Error from server (NotFound): crd helmcharts.helm.cattle.io not found' >&2\n"
+                "    exit 1\n"
+                "  fi\n"
+                "  exit 0"
+            )
 
         if helmchart_fail:
             chart_block = "echo 'Error from server (Forbidden): helmcharts' >&2\n  exit 1"
         elif helmchart_present:
             chart_block = "echo 'helmchart.helm.cattle.io/gateway-api-crd'\n  exit 0"
         else:
-            chart_block = "exit 0"
+            chart_block = (
+                "if [[ \"$*\" != *\"--ignore-not-found\"* ]]; then\n"
+                "    echo 'Error from server (NotFound): helmchart gateway-api-crd not found' >&2\n"
+                "    exit 1\n"
+                "  fi\n"
+                "  exit 0"
+            )
+
+        apply_block = (
+            "echo 'Error from server: apply failed' >&2\n  exit 1"
+            if apply_fail
+            else f"touch \"{apply_marker}\"\n  exit 0"
+        )
+        before_block = (
+            "echo 'Error from server: get crd before apply failed' >&2\n  exit 1"
+            if before_fail
+            else f"cat \"{before_path}\""
+        )
+        after_block = (
+            "echo 'Error from server: get crd after apply failed' >&2\n  exit 1"
+            if after_fail
+            else f"cat \"{after_path}\""
+        )
 
         fake_kubectl = os.path.join(bin_dir, "kubectl")
         with open(fake_kubectl, "w", encoding="utf-8") as fh:
             fh.write(
                 "#!/usr/bin/env bash\n"
                 "set -euo pipefail\n"
-                f"touch \"{called_marker}\"\n"
+                f"printf '%s\\n' \"$*\" >> \"{calls_log}\"\n"
                 "if [[ \"$*\" == *\"helmcharts.helm.cattle.io\"* ]]; then\n"
                 f"  {helm_crd_block}\n"
                 "fi\n"
@@ -455,18 +487,24 @@ class CheckGatewayCrdsTests(unittest.TestCase):
                 f"  {chart_block}\n"
                 "fi\n"
                 "if [[ \"$1\" == \"apply\" ]]; then\n"
-                f"  touch \"{apply_marker}\"\n"
-                "  exit 0\n"
+                f"  {apply_block}\n"
                 "fi\n"
                 f"if [[ -f \"{apply_marker}\" ]]; then\n"
-                f"  cat \"{after_path}\"\n"
+                f"  {after_block}\n"
                 "else\n"
-                f"  cat \"{before_path}\"\n"
+                f"  {before_block}\n"
                 "fi\n"
             )
         os.chmod(fake_kubectl, stat.S_IRWXU)
         env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
-        return env, apply_marker, called_marker
+        return env, calls_log
+
+    @staticmethod
+    def _read_calls(calls_log: str) -> list[str]:
+        if not os.path.exists(calls_log):
+            return []
+        with open(calls_log, encoding="utf-8") as fh:
+            return fh.read().splitlines()
 
     def _run_make(
         self,
@@ -479,6 +517,7 @@ class CheckGatewayCrdsTests(unittest.TestCase):
             [
                 "make",
                 "MISE=",
+                f"PYTHON={sys.executable}",
                 f"GATEWAY_API_VERSION={version}",
                 f"GATEWAY_API_CHANNEL={channel}",
                 "gateway-api-crds",
@@ -513,17 +552,21 @@ class CheckGatewayCrdsTests(unittest.TestCase):
         )
 
         workflow_path = os.path.join(REPO_ROOT, ".github", "workflows", "conformance.yml")
-        if os.path.exists(workflow_path):
-            with open(workflow_path, encoding="utf-8") as fh:
-                workflow = fh.read()
-            wf_ver = re.search(r"^\s*GATEWAY_API_VERSION:\s*(\S+)", workflow, re.M)
-            self.assertIsNotNone(wf_ver)
-            assert wf_ver is not None
-            self.assertIn(
-                (wf_ver.group(1), ch_match.group(1)),
-                self.mod.EXPECTED_CRDS_BY_BUNDLE,
-                "conformance.yml GATEWAY_API_VERSION must exist in EXPECTED_CRDS_BY_BUNDLE",
-            )
+        self.assertTrue(
+            os.path.exists(workflow_path),
+            "conformance.yml must be present in checkout (check sparse-checkout list in conformance.yml)",
+        )
+        with open(workflow_path, encoding="utf-8") as fh:
+            workflow = fh.read()
+        wf_ver = re.search(r"^\s*GATEWAY_API_VERSION:\s*(\S+)", workflow, re.M)
+        self.assertIsNotNone(wf_ver)
+        assert wf_ver is not None
+        self.assertIn(
+            (wf_ver.group(1), ch_match.group(1)),
+            self.mod.EXPECTED_CRDS_BY_BUNDLE,
+            "conformance.yml GATEWAY_API_VERSION must exist in EXPECTED_CRDS_BY_BUNDLE",
+        )
+        self.assertEqual(wf_ver.group(1), ver_match.group(1))
 
     def test_accepts_consistent_v170_experimental_crds_and_ignores_unrelated_crds(self) -> None:
         items = self._full_v17_crds() + [
@@ -646,30 +689,36 @@ class CheckGatewayCrdsTests(unittest.TestCase):
 
     def test_make_fails_loudly_when_bundled_k3s_chart_is_active(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            env, apply_marker, _ = self._write_fake_kubectl(tmp, helmchart_present=True)
+            env, calls_log = self._write_fake_kubectl(tmp, helmchart_present=True)
             res = self._run_make(env)
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("kube-system/gateway-api-crd", res.stderr)
             self.assertIn("--disable=gateway-api-crd", res.stderr)
             self.assertIn("make k3d-down k3d-up", res.stderr)
-            self.assertFalse(os.path.exists(apply_marker))
+            self.assertEqual(
+                self._read_calls(calls_log),
+                [
+                    "get crd helmcharts.helm.cattle.io --ignore-not-found -o name",
+                    "-n kube-system get helmchart.helm.cattle.io/gateway-api-crd --ignore-not-found -o name",
+                ],
+            )
 
-    def test_make_propagates_crd_and_helmchart_probe_errors(self) -> None:
-        for label, kwargs in (
-            ("helmcharts CRD lookup forbidden", {"helm_crd_fail": True}),
-            ("gateway-api-crd HelmChart lookup forbidden", {"helmchart_fail": True}),
+    def test_make_propagates_kubectl_errors(self) -> None:
+        for label, kwargs, expected_err in (
+            ("helmcharts CRD lookup forbidden", {"helm_crd_fail": True, "before": {"items": self._full_v17_crds()}}, "Forbidden"),
+            ("gateway-api-crd HelmChart lookup forbidden", {"helmchart_fail": True, "before": {"items": self._full_v17_crds()}}, "Forbidden"),
+            ("get crd before apply fails", {"before_fail": True}, "get crd before apply failed"),
+            ("kubectl apply fails", {"before": {"items": []}, "apply_fail": True}, "apply failed"),
+            ("get crd after apply fails", {"before": {"items": []}, "after_fail": True}, "get crd after apply failed"),
         ):
             with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
-                env, apply_marker, _ = self._write_fake_kubectl(
-                    tmp,
-                    before={"items": self._full_v17_crds()},
-                    **kwargs,
-                )
+                env, calls_log = self._write_fake_kubectl(tmp, **kwargs)
                 res = self._run_make(env)
                 self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
-                self.assertIn("Forbidden", res.stderr)
+                self.assertIn(expected_err, res.stderr)
                 self.assertNotIn("already installed", res.stdout)
-                self.assertFalse(os.path.exists(apply_marker))
+                if label in ("helmcharts CRD lookup forbidden", "gateway-api-crd HelmChart lookup forbidden", "get crd before apply fails"):
+                    self.assertFalse(any(c.startswith("apply ") for c in self._read_calls(calls_log)))
 
     def test_make_applies_when_crds_mismatch_and_succeeds_after_recheck(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -680,7 +729,7 @@ class CheckGatewayCrdsTests(unittest.TestCase):
                 self.mod.VERSION_ANNOTATION,
                 "v1.6.3",
             )
-            env, apply_marker, _ = self._write_fake_kubectl(
+            env, calls_log = self._write_fake_kubectl(
                 tmp,
                 before={"items": mixed_items},
                 after={"items": self._full_v17_crds()},
@@ -688,72 +737,95 @@ class CheckGatewayCrdsTests(unittest.TestCase):
             res = self._run_make(env)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertNotIn("already installed", res.stdout)
-            self.assertIn(f"==> installing Gateway API CRDs {GATEWAY_API_VERSION}", res.stdout)
+            self.assertIn(f"==> installing Gateway API CRDs {GATEWAY_API_VERSION} (experimental)", res.stdout)
             self.assertIn("httproutes.gateway.networking.k8s.io (bundle-version=v1.6.3", res.stderr)
-            self.assertTrue(os.path.exists(apply_marker), "kubectl apply must run when any CRD mismatches")
+            self.assertEqual(
+                self._read_calls(calls_log),
+                [
+                    "get crd helmcharts.helm.cattle.io --ignore-not-found -o name",
+                    "-n kube-system get helmchart.helm.cattle.io/gateway-api-crd --ignore-not-found -o name",
+                    "get crd -o json",
+                    f"apply --server-side --force-conflicts -f https://github.com/kubernetes-sigs/gateway-api/releases/download/{GATEWAY_API_VERSION}/experimental-install.yaml",
+                    "get crd -o json",
+                ],
+            )
 
     def test_make_skips_apply_when_all_crds_match_even_on_non_k3s_cluster(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            env, apply_marker, _ = self._write_fake_kubectl(
+            env, calls_log = self._write_fake_kubectl(
                 tmp,
                 helm_crd_present=False,
                 before={"items": self._full_v17_crds()},
             )
-            # Also verify hermeticity: an exported GATEWAY_API_VERSION must not override CLI pinning.
+            # Also verify hermeticity: exported env vars must not override CLI pinning.
             env["GATEWAY_API_VERSION"] = "v1.8.0"
+            env["GATEWAY_API_CHANNEL"] = "standard"
             res = self._run_make(env)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertIn("already installed", res.stdout)
-            self.assertFalse(os.path.exists(apply_marker), "kubectl apply must not run when all CRDs match")
+            self.assertEqual(
+                self._read_calls(calls_log),
+                [
+                    "get crd helmcharts.helm.cattle.io --ignore-not-found -o name",
+                    "get crd -o json",
+                ],
+            )
 
     def test_make_fails_when_stale_crd_remains_after_apply(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             stale_items = self._full_v17_crds() + [
                 self._crd("xlistenersets.gateway.networking.x-k8s.io", version="v1.4.0", channel="experimental")
             ]
-            env, apply_marker, _ = self._write_fake_kubectl(
+            env, calls_log = self._write_fake_kubectl(
                 tmp,
                 before={"items": stale_items},
                 after={"items": stale_items},
             )
             res = self._run_make(env)
             self.assertNotEqual(res.returncode, 0)
-            self.assertTrue(os.path.exists(apply_marker))
+            self.assertTrue(any(c.startswith("apply ") for c in self._read_calls(calls_log)))
             self.assertIn("xlistenersets.gateway.networking.x-k8s.io (bundle-version=v1.4.0", res.stderr)
             self.assertIn("still inconsistent after apply", res.stderr)
 
     def test_make_aborts_without_applying_on_malformed_json_from_kubectl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            env, apply_marker, _ = self._write_fake_kubectl(tmp, before="{broken-json")
+            env, calls_log = self._write_fake_kubectl(tmp, before="{broken-json")
             res = self._run_make(env)
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("failed to parse kubectl CRD JSON", res.stderr)
             self.assertFalse(
-                os.path.exists(apply_marker),
+                any(c.startswith("apply ") for c in self._read_calls(calls_log)),
                 "checker exit code 2 (bad input) must abort without invoking kubectl apply",
             )
 
     def test_make_reports_parse_error_without_inconsistent_message_on_post_apply_exit_2(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            env, apply_marker, _ = self._write_fake_kubectl(
+            env, calls_log = self._write_fake_kubectl(
                 tmp,
                 before={"items": []},
                 after="{broken-after-apply",
             )
             res = self._run_make(env)
             self.assertNotEqual(res.returncode, 0)
-            self.assertTrue(os.path.exists(apply_marker))
+            self.assertTrue(any(c.startswith("apply ") for c in self._read_calls(calls_log)))
             self.assertIn("failed to parse kubectl CRD JSON", res.stderr)
             self.assertNotIn("still inconsistent after apply", res.stderr)
 
-    def test_make_fails_fast_on_unsupported_version_before_contacting_kubectl(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            env, apply_marker, called_marker = self._write_fake_kubectl(tmp, before={"items": []})
-            res = self._run_make(env, version="v1.6.2")
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn("unsupported Gateway API bundle v1.6.2 (experimental)", res.stderr)
-            self.assertFalse(os.path.exists(called_marker), "kubectl must not be called for unsupported bundle")
-            self.assertFalse(os.path.exists(apply_marker))
+    def test_make_fails_fast_on_unsupported_bundle_before_contacting_kubectl(self) -> None:
+        for label, version, channel in (
+            ("unsupported version", "v1.6.2", "experimental"),
+            ("unsupported channel", GATEWAY_API_VERSION, "standard"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                env, calls_log = self._write_fake_kubectl(tmp, before={"items": []})
+                res = self._run_make(env, version=version, channel=channel)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(f"unsupported Gateway API bundle {version} ({channel})", res.stderr)
+                self.assertEqual(
+                    self._read_calls(calls_log),
+                    [],
+                    "kubectl must not be called for unsupported bundle",
+                )
 
 
 if __name__ == "__main__":

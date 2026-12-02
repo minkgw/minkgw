@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Verify installed Gateway API CRDs match the expected bundle version and channel.
 
-Reads `kubectl get crd -o json` from stdin and exits:
+Reads `kubectl get crd -o json` from stdin (or validates the bundle pair alone
+with `--validate-bundle`) and exits:
   - 0: every expected Gateway API CRD for the bundle is present AND every
        installed CRD carrying `gateway.networking.k8s.io/bundle-version` or
        `gateway.networking.k8s.io/channel` (as well as every expected CRD) has
-       the exact expected version and channel.
+       the exact expected version and channel (or `--validate-bundle` matched).
   - 1: one or more expected CRDs are missing or have a mismatched version/channel.
-  - 2: invalid JSON, malformed CRD list payload, or unsupported `(version, channel)`
-       bundle pair.
+  - 2: invalid JSON, malformed CRD list payload, unsupported `(version, channel)`
+       bundle pair, or any unexpected runtime error.
 
 Mirrors the cluster-wide check performed by the upstream Gateway API conformance
 suite (`getAPIVersionAndChannel`), catching mixed versions (e.g. a leftover v1.6.3
@@ -20,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import traceback
 
 VERSION_ANNOTATION = "gateway.networking.k8s.io/bundle-version"
 CHANNEL_ANNOTATION = "gateway.networking.k8s.io/channel"
@@ -129,7 +131,7 @@ def check_crds(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expected-version", required=True)
-    parser.add_argument("--expected-channel", default="experimental")
+    parser.add_argument("--expected-channel", required=True)
     parser.add_argument(
         "--validate-bundle",
         action="store_true",
@@ -150,11 +152,14 @@ def main(argv: list[str] | None = None) -> int:
         raw = sys.stdin.read()
         data = json.loads(raw)
         errors = check_crds(data, args.expected_version, args.expected_channel)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         print(f"error: failed to parse kubectl CRD JSON: {exc}", file=sys.stderr)
         return 2
-    except Exception as exc:
+    except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except Exception:
+        traceback.print_exc(file=sys.stderr)
         return 2
 
     if errors:
