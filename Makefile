@@ -119,24 +119,34 @@ build-dataplane: disk-check
 # ── Deploy ─────────────────────────────────────────────────────────────────────
 
 GATEWAY_API_VERSION ?= v1.7.0
+CHECK_GATEWAY_CRDS  := python3 deploy/conformance/check-gateway-crds.py --expected-version $(GATEWAY_API_VERSION) --expected-channel experimental
 # Installs the pinned experimental CRD bundle. Skipped only when every expected
 # and installed Gateway API CRD already matches $(GATEWAY_API_VERSION) on the
 # experimental channel: re-applying can fail on older API servers (the v1.7
 # bundle uses CEL helpers such as format.dns1123Label() that need Kubernetes 1.32).
 gateway-api-crds:
 	@set -eu; \
-	if $(MISE) kubectl -n kube-system get helmchart.helm.cattle.io/gateway-api-crd >/dev/null 2>&1; then \
-		echo "ERROR: k3s bundled HelmChart kube-system/gateway-api-crd is active and will overwrite Gateway API CRDs (forceConflicts/takeOwnership)." >&2; \
-		echo "Recreate the cluster with --disable=gateway-api-crd (e.g. 'make clean && make k3d-up')." >&2; \
-		exit 1; \
+	helm_api=$$($(MISE) kubectl api-resources --api-group=helm.cattle.io -o name); \
+	if printf '%s\n' "$$helm_api" | grep -q '^helmcharts'; then \
+		if [ -n "$$($(MISE) kubectl -n kube-system get helmchart.helm.cattle.io/gateway-api-crd --ignore-not-found -o name)" ]; then \
+			echo "ERROR: k3s bundled HelmChart kube-system/gateway-api-crd is active and will overwrite Gateway API CRDs (forceConflicts/takeOwnership)." >&2; \
+			echo "Restart k3s with --disable=gateway-api-crd (k3d: 'make k3d-down k3d-up')." >&2; \
+			exit 1; \
+		fi; \
 	fi; \
 	crds_json=$$($(MISE) kubectl get crd -o json); \
-	if printf '%s' "$$crds_json" | python3 deploy/conformance/check-gateway-crds.py --expected-version $(GATEWAY_API_VERSION) --expected-channel experimental; then \
-		echo "Gateway API CRDs $(GATEWAY_API_VERSION) (experimental) already installed"; \
-	else \
-		$(MISE) kubectl apply --server-side --force-conflicts -f https://github.com/kubernetes-sigs/gateway-api/releases/download/$(GATEWAY_API_VERSION)/experimental-install.yaml; \
-		$(MISE) kubectl get crd -o json | python3 deploy/conformance/check-gateway-crds.py --expected-version $(GATEWAY_API_VERSION) --expected-channel experimental; \
-	fi
+	rc=0; printf '%s' "$$crds_json" | $(CHECK_GATEWAY_CRDS) || rc=$$?; \
+	case $$rc in \
+		0) echo "Gateway API CRDs $(GATEWAY_API_VERSION) (experimental) already installed" ;; \
+		1) echo "==> installing Gateway API CRDs $(GATEWAY_API_VERSION) (experimental)"; \
+		   $(MISE) kubectl apply --server-side --force-conflicts -f https://github.com/kubernetes-sigs/gateway-api/releases/download/$(GATEWAY_API_VERSION)/experimental-install.yaml; \
+		   crds_json=$$($(MISE) kubectl get crd -o json); \
+		   if ! printf '%s' "$$crds_json" | $(CHECK_GATEWAY_CRDS); then \
+		       echo "ERROR: Gateway API CRDs still inconsistent after apply; delete the stale CRDs listed above or recreate the cluster." >&2; \
+		       exit 1; \
+		   fi ;; \
+		*) exit $$rc ;; \
+	esac
 
 # Dev deploy: one dataplane Deployment + Service per Gateway. Gateway addresses
 # are ClusterIPs, so the conformance suite runs in-cluster (`make conformance-run`).

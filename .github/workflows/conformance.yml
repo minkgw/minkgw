@@ -291,8 +291,7 @@ jobs:
           IMPL_VERSION: ${{ needs.check.outputs.impl_version }}
         run: |
           set -euo pipefail
-          kubectl apply --server-side --force-conflicts \
-            -f "https://github.com/kubernetes-sigs/gateway-api/releases/download/${GATEWAY_API_VERSION}/experimental-install.yaml"
+          make MISE= gateway-api-crds
 
           rm -rf /tmp/chart
           mkdir -p /tmp/chart

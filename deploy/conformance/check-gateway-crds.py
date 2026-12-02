@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Verify installed Gateway API CRDs match the expected bundle version and channel.
 
-Reads `kubectl get crd -o json` from stdin and exits 0 only when:
-  1. Every expected Gateway API CRD for the experimental bundle is present, AND
-  2. Every installed CRD carrying `gateway.networking.k8s.io/bundle-version` or
-     `gateway.networking.k8s.io/channel` (as well as every expected CRD) has the
-     exact expected version and channel.
+Reads `kubectl get crd -o json` from stdin and exits:
+  - 0: every expected Gateway API CRD for the experimental bundle is present AND
+       every installed CRD carrying `gateway.networking.k8s.io/bundle-version` or
+       `gateway.networking.k8s.io/channel` (as well as every expected CRD) has
+       the exact expected version and channel.
+  - 1: one or more expected CRDs are missing or have a mismatched version/channel.
+  - 2: invalid JSON or malformed CRD list payload (missing `items` array).
 
 Mirrors the cluster-wide check performed by the upstream Gateway API conformance
 suite (`getAPIVersionAndChannel`), catching mixed versions (e.g. a leftover v1.6.3
@@ -96,7 +98,11 @@ def main(argv: list[str] | None = None) -> int:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
         print(f"error: failed to parse kubectl CRD JSON: {exc}", file=sys.stderr)
-        return 1
+        return 2
+
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        print("error: invalid CRD list JSON: missing 'items' array", file=sys.stderr)
+        return 2
 
     errors = check_crds(data, args.expected_version, args.expected_channel)
     if errors:

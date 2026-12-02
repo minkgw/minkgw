@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Table tests for conformance helper scripts (resolve-conformance-target.py, helm-push-oci.sh, extract-report.py)."""
+"""Table tests for conformance helper scripts (resolve-conformance-target.py, helm-push-oci.sh, extract-report.py, check-gateway-crds.py)."""
 import importlib.util
+import json
 import os
 import stat
 import subprocess
@@ -8,14 +9,22 @@ import tempfile
 import unittest
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(os.path.dirname(SCRIPTS_DIR))
+GATEWAY_API_VERSION = "v1.7.0"
 
-_SPEC = importlib.util.spec_from_file_location(
+
+def _load_module(name: str, path: str):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+resolver = _load_module(
     "resolve_conformance_target",
     os.path.join(SCRIPTS_DIR, "resolve-conformance-target.py"),
 )
-assert _SPEC is not None and _SPEC.loader is not None
-resolver = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(resolver)
 
 SHA = "14cf51fe435d9c2ba007b24baca33cd7d63ef095"
 SHORT_SHA = SHA[:12]
@@ -223,18 +232,13 @@ class HelmPushOciTests(unittest.TestCase):
 class ExtractReportV17Tests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.repo_root = os.path.dirname(os.path.dirname(SCRIPTS_DIR))
-        cls.script_path = os.path.join(cls.repo_root, "deploy", "conformance", "extract-report.py")
-        spec = importlib.util.spec_from_file_location("extract_report", cls.script_path)
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        cls.extract_report = module
+        cls.script_path = os.path.join(REPO_ROOT, "deploy", "conformance", "extract-report.py")
+        cls.extract_report = _load_module("extract_report", cls.script_path)
 
     def _build_report_yaml(
         self,
         *,
-        version: str = "v1.7.0",
+        version: str = GATEWAY_API_VERSION,
         channel: str = "experimental",
         profiles: dict[str, tuple[int, int]] | None = None,
     ) -> str:
@@ -347,21 +351,8 @@ class ExtractReportV17Tests(unittest.TestCase):
 class CheckGatewayCrdsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.repo_root = os.path.dirname(os.path.dirname(SCRIPTS_DIR))
-        cls.script_path = os.path.join(cls.repo_root, "deploy", "conformance", "check-gateway-crds.py")
-        spec = importlib.util.spec_from_file_location("check_gateway_crds", cls.script_path)
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        cls.mod = module
-
-    def _crd(self, name: str, version: str | None = "v1.7.0", channel: str | None = "experimental") -> dict:
-        annotations: dict[str, str] = {}
-        if version is not None:
-            annotations[self.mod.VERSION_ANNOTATION] = version
-        if channel is not None:
-            annotations[self.mod.CHANNEL_ANNOTATION] = channel
-        return {"metadata": {"name": name, "annotations": annotations}}
+        cls.script_path = os.path.join(REPO_ROOT, "deploy", "conformance", "check-gateway-crds.py")
+        cls.mod = _load_module("check_gateway_crds", cls.script_path)
 
     # Independently specified inventory of all 14 CustomResourceDefinitions in
     # Gateway API v1.7.0 experimental-install.yaml (never derived from mod.EXPECTED_CRDS).
@@ -382,15 +373,92 @@ class CheckGatewayCrdsTests(unittest.TestCase):
         "xtelemetrypolicies.gateway.networking.x-k8s.io",
     )
 
+    def _crd(
+        self,
+        name: str,
+        version: str | None = GATEWAY_API_VERSION,
+        channel: str | None = "experimental",
+    ) -> dict:
+        annotations: dict[str, str] = {}
+        if version is not None:
+            annotations[self.mod.VERSION_ANNOTATION] = version
+        if channel is not None:
+            annotations[self.mod.CHANNEL_ANNOTATION] = channel
+        return {"metadata": {"name": name, "annotations": annotations}}
+
     def _full_v17_crds(self) -> list[dict]:
         return [self._crd(name) for name in self.OFFICIAL_V17_EXPERIMENTAL_CRDS] + [
             {"metadata": {"name": "widgets.example.com", "annotations": {}}},
         ]
 
+    def _write_fake_kubectl(
+        self,
+        tmp: str,
+        *,
+        helm_api_group: bool = True,
+        helmchart_present: bool = False,
+        before: str | dict | None = None,
+        after: str | dict | None = None,
+    ) -> tuple[dict[str, str], str]:
+        bin_dir = os.path.join(tmp, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        apply_marker = os.path.join(tmp, "applied")
+        before_path = os.path.join(tmp, "before.json")
+        after_path = os.path.join(tmp, "after.json")
+
+        for path, payload in ((before_path, before), (after_path, after)):
+            if payload is None:
+                continue
+            with open(path, "w", encoding="utf-8") as fh:
+                if isinstance(payload, str):
+                    fh.write(payload)
+                else:
+                    json.dump(payload, fh)
+
+        api_line = "echo 'helmcharts.helm.cattle.io'" if helm_api_group else "true"
+        chart_line = "echo 'helmchart.helm.cattle.io/gateway-api-crd'" if helmchart_present else "true"
+
+        fake_kubectl = os.path.join(bin_dir, "kubectl")
+        with open(fake_kubectl, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "if [[ \"$1\" == \"api-resources\" ]]; then\n"
+                f"  {api_line}\n"
+                "  exit 0\n"
+                "fi\n"
+                "if [[ \"$*\" == *\"helmchart.helm.cattle.io/gateway-api-crd\"* ]]; then\n"
+                f"  {chart_line}\n"
+                "  exit 0\n"
+                "fi\n"
+                "if [[ \"$1\" == \"apply\" ]]; then\n"
+                f"  touch \"{apply_marker}\"\n"
+                "  exit 0\n"
+                "fi\n"
+                f"if [[ -f \"{apply_marker}\" ]]; then\n"
+                f"  cat \"{after_path}\"\n"
+                "else\n"
+                f"  cat \"{before_path}\"\n"
+                "fi\n"
+            )
+        os.chmod(fake_kubectl, stat.S_IRWXU)
+        env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
+        return env, apply_marker
+
+    def _run_make(self, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["make", "MISE=", f"GATEWAY_API_VERSION={GATEWAY_API_VERSION}", "gateway-api-crds"],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
     def test_accepts_consistent_v170_experimental_crds_and_ignores_unrelated_crds(self) -> None:
         self.assertEqual(len(self.mod.EXPECTED_CRDS), 14)
         self.assertEqual(set(self.mod.EXPECTED_CRDS), set(self.OFFICIAL_V17_EXPERIMENTAL_CRDS))
-        errors = self.mod.check_crds({"items": self._full_v17_crds()}, "v1.7.0", "experimental")
+        errors = self.mod.check_crds({"items": self._full_v17_crds()}, GATEWAY_API_VERSION, "experimental")
         self.assertEqual(errors, [])
 
     def test_rejects_omission_of_any_official_experimental_crd(self) -> None:
@@ -404,13 +472,13 @@ class CheckGatewayCrdsTests(unittest.TestCase):
                 items = [
                     i for i in self._full_v17_crds() if i["metadata"]["name"] != omitted
                 ]
-                errors = self.mod.check_crds({"items": items}, "v1.7.0", "experimental")
+                errors = self.mod.check_crds({"items": items}, GATEWAY_API_VERSION, "experimental")
                 joined = "\n".join(errors)
                 self.assertIn(omitted, joined, f"omitting {omitted} must fail validation")
 
     def test_detects_mixed_version_standard_channel_missing_and_stale_extra_crds(self) -> None:
         # Gateways is v1.7.0 experimental, but httproutes is v1.6.3 and tcproutes is standard,
-        # plus an extra stale Gateway API CRD from v1.6.3 remains in the cluster.
+        # udproutes is missing, and a stale CRD from an older bundle (xlistenersets v1.4.0) remains.
         items = self._full_v17_crds()
         for item in items:
             if item["metadata"]["name"] == "httproutes.gateway.networking.k8s.io":
@@ -418,121 +486,111 @@ class CheckGatewayCrdsTests(unittest.TestCase):
             elif item["metadata"]["name"] == "tcproutes.gateway.networking.k8s.io":
                 item["metadata"]["annotations"][self.mod.CHANNEL_ANNOTATION] = "standard"
         items = [i for i in items if i["metadata"]["name"] != "udproutes.gateway.networking.k8s.io"]
-        items.append(self._crd("backendlbpolicies.gateway.networking.k8s.io", version="v1.6.3", channel="experimental"))
+        items.append(self._crd("xlistenersets.gateway.networking.x-k8s.io", version="v1.4.0", channel="experimental"))
 
-        errors = self.mod.check_crds({"items": items}, "v1.7.0", "experimental")
+        errors = self.mod.check_crds({"items": items}, GATEWAY_API_VERSION, "experimental")
         joined = "\n".join(errors)
         self.assertIn("udproutes.gateway.networking.k8s.io", joined)
         self.assertIn("httproutes.gateway.networking.k8s.io (bundle-version=v1.6.3", joined)
-        self.assertIn("tcproutes.gateway.networking.k8s.io (bundle-version=v1.7.0, channel=standard)", joined)
-        self.assertIn("backendlbpolicies.gateway.networking.k8s.io (bundle-version=v1.6.3", joined)
+        self.assertIn(
+            f"tcproutes.gateway.networking.k8s.io (bundle-version={GATEWAY_API_VERSION}, channel=standard)",
+            joined,
+        )
+        self.assertIn("xlistenersets.gateway.networking.x-k8s.io (bundle-version=v1.4.0", joined)
 
-    def test_make_gateway_api_crds_fails_loudly_when_bundled_k3s_chart_is_active(self) -> None:
-        import json as _json
-
-        with tempfile.TemporaryDirectory() as tmp:
-            bin_dir = os.path.join(tmp, "bin")
-            os.makedirs(bin_dir)
-            fake_kubectl = os.path.join(bin_dir, "kubectl")
-            with open(fake_kubectl, "w", encoding="utf-8") as fh:
-                fh.write(
-                    "#!/usr/bin/env bash\n"
-                    "if [[ \"$*\" == *\"helmchart.helm.cattle.io/gateway-api-crd\"* ]]; then\n"
-                    "  echo 'gateway-api-crd'\n"
-                    "  exit 0\n"
-                    "fi\n"
-                    "exit 1\n"
+    def test_cli_exit_codes_distinguish_match_mismatch_and_bad_input(self) -> None:
+        cases = [
+            ("consistent bundle", json.dumps({"items": self._full_v17_crds()}), 0),
+            ("missing CRDs", json.dumps({"items": []}), 1),
+            ("invalid JSON", "{not-json", 2),
+            ("missing items array", json.dumps({"kind": "CustomResourceDefinitionList"}), 2),
+        ]
+        for label, stdin_data, expected_rc in cases:
+            with self.subTest(case=label):
+                res = subprocess.run(
+                    [
+                        "python3",
+                        self.script_path,
+                        "--expected-version",
+                        GATEWAY_API_VERSION,
+                        "--expected-channel",
+                        "experimental",
+                    ],
+                    input=stdin_data,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
                 )
-            os.chmod(fake_kubectl, stat.S_IRWXU)
+                self.assertEqual(res.returncode, expected_rc, res.stdout + res.stderr)
 
-            env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
-            res = subprocess.run(
-                ["make", "MISE=", "gateway-api-crds"],
-                cwd=self.repo_root,
-                env=env,
-                capture_output=True,
-                text=True,
-            )
+    def test_make_fails_loudly_when_bundled_k3s_chart_is_active(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env, apply_marker = self._write_fake_kubectl(tmp, helmchart_present=True)
+            res = self._run_make(env)
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("kube-system/gateway-api-crd", res.stderr)
             self.assertIn("--disable=gateway-api-crd", res.stderr)
+            self.assertIn("make k3d-down k3d-up", res.stderr)
+            self.assertFalse(os.path.exists(apply_marker))
 
-            # Without the bundled chart, a mixed cluster must NOT print "already installed";
-            # it must report the mismatched CRD and invoke kubectl apply.
-            apply_marker = os.path.join(tmp, "applied")
+    def test_make_applies_when_crds_mismatch_and_succeeds_after_recheck(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
             mixed_items = self._full_v17_crds()
             for item in mixed_items:
                 if item["metadata"]["name"] == "httproutes.gateway.networking.k8s.io":
                     item["metadata"]["annotations"][self.mod.VERSION_ANNOTATION] = "v1.6.3"
-            mixed_path = os.path.join(tmp, "mixed.json")
-            clean_path = os.path.join(tmp, "clean.json")
-            with open(mixed_path, "w", encoding="utf-8") as fh:
-                _json.dump({"items": mixed_items}, fh)
-            with open(clean_path, "w", encoding="utf-8") as fh:
-                _json.dump({"items": self._full_v17_crds()}, fh)
-
-            with open(fake_kubectl, "w", encoding="utf-8") as fh:
-                fh.write(
-                    "#!/usr/bin/env bash\n"
-                    "if [[ \"$*\" == *\"helmchart.helm.cattle.io/gateway-api-crd\"* ]]; then\n"
-                    "  exit 1\n"
-                    "fi\n"
-                    f"if [[ \"$1\" == \"apply\" ]]; then\n"
-                    f"  touch \"{apply_marker}\"\n"
-                    f"  exit 0\n"
-                    f"fi\n"
-                    f"if [[ -f \"{apply_marker}\" ]]; then\n"
-                    f"  cat \"{clean_path}\"\n"
-                    f"else\n"
-                    f"  cat \"{mixed_path}\"\n"
-                    f"fi\n"
-                )
-            os.chmod(fake_kubectl, stat.S_IRWXU)
-
-            res2 = subprocess.run(
-                ["make", "MISE=", "gateway-api-crds"],
-                cwd=self.repo_root,
-                env=env,
-                capture_output=True,
-                text=True,
+            env, apply_marker = self._write_fake_kubectl(
+                tmp,
+                before={"items": mixed_items},
+                after={"items": self._full_v17_crds()},
             )
-            self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
-            self.assertNotIn("already installed", res2.stdout)
-            self.assertIn("httproutes.gateway.networking.k8s.io (bundle-version=v1.6.3", res2.stderr)
+            res = self._run_make(env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertNotIn("already installed", res.stdout)
+            self.assertIn(f"==> installing Gateway API CRDs {GATEWAY_API_VERSION}", res.stdout)
+            self.assertIn("httproutes.gateway.networking.k8s.io (bundle-version=v1.6.3", res.stderr)
             self.assertTrue(os.path.exists(apply_marker), "kubectl apply must run when any CRD mismatches")
 
-            # Clean v1.7.0 experimental cluster takes the shortcut without calling kubectl apply.
-            os.remove(apply_marker)
-            with open(mixed_path, "w", encoding="utf-8") as fh:
-                _json.dump({"items": self._full_v17_crds()}, fh)
-            res3 = subprocess.run(
-                ["make", "MISE=", "gateway-api-crds"],
-                cwd=self.repo_root,
-                env=env,
-                capture_output=True,
-                text=True,
+    def test_make_skips_apply_when_all_crds_match_even_on_non_k3s_cluster(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env, apply_marker = self._write_fake_kubectl(
+                tmp,
+                helm_api_group=False,
+                before={"items": self._full_v17_crds()},
             )
-            self.assertEqual(res3.returncode, 0, res3.stdout + res3.stderr)
-            self.assertIn("already installed", res3.stdout)
+            # Also verify hermeticity: an exported GATEWAY_API_VERSION must not override CLI pinning.
+            env["GATEWAY_API_VERSION"] = "v1.8.0"
+            res = self._run_make(env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("already installed", res.stdout)
             self.assertFalse(os.path.exists(apply_marker), "kubectl apply must not run when all CRDs match")
 
-            # If a stale older CRD remains even after apply, gateway-api-crds must fail naming it.
+    def test_make_fails_when_stale_crd_remains_after_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
             stale_items = self._full_v17_crds() + [
-                self._crd("backendlbpolicies.gateway.networking.k8s.io", version="v1.6.3", channel="experimental")
+                self._crd("xlistenersets.gateway.networking.x-k8s.io", version="v1.4.0", channel="experimental")
             ]
-            with open(mixed_path, "w", encoding="utf-8") as fh:
-                _json.dump({"items": stale_items}, fh)
-            with open(clean_path, "w", encoding="utf-8") as fh:
-                _json.dump({"items": stale_items}, fh)
-            res4 = subprocess.run(
-                ["make", "MISE=", "gateway-api-crds"],
-                cwd=self.repo_root,
-                env=env,
-                capture_output=True,
-                text=True,
+            env, apply_marker = self._write_fake_kubectl(
+                tmp,
+                before={"items": stale_items},
+                after={"items": stale_items},
             )
-            self.assertNotEqual(res4.returncode, 0)
-            self.assertIn("backendlbpolicies.gateway.networking.k8s.io (bundle-version=v1.6.3", res4.stderr)
+            res = self._run_make(env)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertTrue(os.path.exists(apply_marker))
+            self.assertIn("xlistenersets.gateway.networking.x-k8s.io (bundle-version=v1.4.0", res.stderr)
+            self.assertIn("still inconsistent after apply", res.stderr)
+
+    def test_make_aborts_without_applying_on_malformed_json_from_kubectl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env, apply_marker = self._write_fake_kubectl(tmp, before="{broken-json")
+            res = self._run_make(env)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("failed to parse kubectl CRD JSON", res.stderr)
+            self.assertFalse(
+                os.path.exists(apply_marker),
+                "checker exit code 2 (bad input) must abort without invoking kubectl apply",
+            )
 
 
 if __name__ == "__main__":
