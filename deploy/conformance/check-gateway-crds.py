@@ -7,7 +7,9 @@ with `--validate-bundle`) and exits:
        installed CRD carrying `gateway.networking.k8s.io/bundle-version` or
        `gateway.networking.k8s.io/channel` (as well as every expected CRD) has
        the exact expected version and channel (or `--validate-bundle` matched).
-  - 1: one or more expected CRDs are missing or have a mismatched version/channel.
+  - 1: one or more expected CRDs are missing, or any expected or annotated
+       Gateway API CRD (including stale CRDs from older bundles) has a
+       mismatched version/channel.
   - 2: invalid JSON, malformed CRD list payload, unsupported `(version, channel)`
        bundle pair, or any unexpected runtime error.
 

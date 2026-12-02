@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Table tests for conformance helper scripts (resolve-conformance-target.py, helm-push-oci.sh, extract-report.py, check-gateway-crds.py)."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -9,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(os.path.dirname(SCRIPTS_DIR))
@@ -513,6 +516,7 @@ class CheckGatewayCrdsTests(unittest.TestCase):
         version: str = GATEWAY_API_VERSION,
         channel: str = "experimental",
     ) -> subprocess.CompletedProcess[str]:
+        clean_env = {k: v for k, v in env.items() if k not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL")}
         return subprocess.run(
             [
                 "make",
@@ -523,7 +527,7 @@ class CheckGatewayCrdsTests(unittest.TestCase):
                 "gateway-api-crds",
             ],
             cwd=REPO_ROOT,
-            env=env,
+            env=clean_env,
             capture_output=True,
             text=True,
             timeout=60,
@@ -561,12 +565,11 @@ class CheckGatewayCrdsTests(unittest.TestCase):
         wf_ver = re.search(r"^\s*GATEWAY_API_VERSION:\s*(\S+)", workflow, re.M)
         self.assertIsNotNone(wf_ver)
         assert wf_ver is not None
-        self.assertIn(
-            (wf_ver.group(1), ch_match.group(1)),
-            self.mod.EXPECTED_CRDS_BY_BUNDLE,
-            "conformance.yml GATEWAY_API_VERSION must exist in EXPECTED_CRDS_BY_BUNDLE",
+        self.assertEqual(
+            wf_ver.group(1),
+            ver_match.group(1),
+            "conformance.yml env GATEWAY_API_VERSION must equal Makefile default",
         )
-        self.assertEqual(wf_ver.group(1), ver_match.group(1))
 
     def test_accepts_consistent_v170_experimental_crds_and_ignores_unrelated_crds(self) -> None:
         items = self._full_v17_crds() + [
@@ -687,6 +690,50 @@ class CheckGatewayCrdsTests(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, expected_rc, res.stdout + res.stderr)
 
+    def test_cli_handles_deeply_nested_json_and_requires_expected_channel(self) -> None:
+        deep_json = "[" * 100_000 + "]" * 100_000
+        res_rec = subprocess.run(
+            [
+                sys.executable,
+                self.script_path,
+                "--expected-version",
+                GATEWAY_API_VERSION,
+                "--expected-channel",
+                "experimental",
+            ],
+            input=deep_json,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res_rec.returncode, 2, res_rec.stdout + res_rec.stderr)
+        self.assertIn("failed to parse kubectl CRD JSON", res_rec.stderr)
+
+        res_missing_ch = subprocess.run(
+            [sys.executable, self.script_path, "--expected-version", GATEWAY_API_VERSION],
+            input='{"items": []}',
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res_missing_ch.returncode, 2, res_missing_ch.stdout + res_missing_ch.stderr)
+        self.assertIn("--expected-channel", res_missing_ch.stderr)
+
+    def test_main_catch_all_exits_2_with_traceback(self) -> None:
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(self.mod, "check_crds", side_effect=RuntimeError("boom")),
+            mock.patch.object(sys, "stdin", io.StringIO('{"items": []}')),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            rc = self.mod.main(
+                ["--expected-version", GATEWAY_API_VERSION, "--expected-channel", "experimental"]
+            )
+        self.assertEqual(rc, 2)
+        err = stderr_buf.getvalue()
+        self.assertIn("Traceback", err)
+        self.assertIn("RuntimeError: boom", err)
+
     def test_make_fails_loudly_when_bundled_k3s_chart_is_active(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env, calls_log = self._write_fake_kubectl(tmp, helmchart_present=True)
@@ -704,12 +751,44 @@ class CheckGatewayCrdsTests(unittest.TestCase):
             )
 
     def test_make_propagates_kubectl_errors(self) -> None:
-        for label, kwargs, expected_err in (
-            ("helmcharts CRD lookup forbidden", {"helm_crd_fail": True, "before": {"items": self._full_v17_crds()}}, "Forbidden"),
-            ("gateway-api-crd HelmChart lookup forbidden", {"helmchart_fail": True, "before": {"items": self._full_v17_crds()}}, "Forbidden"),
-            ("get crd before apply fails", {"before_fail": True}, "get crd before apply failed"),
-            ("kubectl apply fails", {"before": {"items": []}, "apply_fail": True}, "apply failed"),
-            ("get crd after apply fails", {"before": {"items": []}, "after_fail": True}, "get crd after apply failed"),
+        helm_crd = "get crd helmcharts.helm.cattle.io --ignore-not-found -o name"
+        chart = "-n kube-system get helmchart.helm.cattle.io/gateway-api-crd --ignore-not-found -o name"
+        get_crds = "get crd -o json"
+        apply_crds = (
+            "apply --server-side --force-conflicts -f "
+            f"https://github.com/kubernetes-sigs/gateway-api/releases/download/{GATEWAY_API_VERSION}/experimental-install.yaml"
+        )
+        for label, kwargs, expected_err, expected_calls in (
+            (
+                "helmcharts CRD lookup forbidden",
+                {"helm_crd_fail": True, "before": {"items": self._full_v17_crds()}},
+                "Forbidden",
+                [helm_crd],
+            ),
+            (
+                "gateway-api-crd HelmChart lookup forbidden",
+                {"helmchart_fail": True, "before": {"items": self._full_v17_crds()}},
+                "Forbidden",
+                [helm_crd, chart],
+            ),
+            (
+                "get crd before apply fails",
+                {"before_fail": True},
+                "get crd before apply failed",
+                [helm_crd, chart, get_crds],
+            ),
+            (
+                "kubectl apply fails",
+                {"before": {"items": []}, "apply_fail": True},
+                "apply failed",
+                [helm_crd, chart, get_crds, apply_crds],
+            ),
+            (
+                "get crd after apply fails",
+                {"before": {"items": []}, "after_fail": True},
+                "get crd after apply failed",
+                [helm_crd, chart, get_crds, apply_crds, get_crds],
+            ),
         ):
             with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
                 env, calls_log = self._write_fake_kubectl(tmp, **kwargs)
@@ -717,8 +796,9 @@ class CheckGatewayCrdsTests(unittest.TestCase):
                 self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
                 self.assertIn(expected_err, res.stderr)
                 self.assertNotIn("already installed", res.stdout)
-                if label in ("helmcharts CRD lookup forbidden", "gateway-api-crd HelmChart lookup forbidden", "get crd before apply fails"):
-                    self.assertFalse(any(c.startswith("apply ") for c in self._read_calls(calls_log)))
+                self.assertNotIn("failed to parse kubectl CRD JSON", res.stderr)
+                self.assertNotIn("still inconsistent after apply", res.stderr)
+                self.assertEqual(self._read_calls(calls_log), expected_calls)
 
     def test_make_applies_when_crds_mismatch_and_succeeds_after_recheck(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,4 +1,5 @@
 MISE        := mise exec --
+PYTHON      ?= python3
 # Where the cluster runs. `k3d`: Docker Desktop + k3d (default). `colima`: a
 # Colima vz VM running containerd + k3s (`colima start --vm-type vz --runtime
 # containerd --kubernetes`); images are built with nerdctl straight into the
@@ -78,7 +79,7 @@ disk-prune:
 	  case " $$keep " in *" $$img "*) ;; *) $(DOCKER) rmi "$$img" >/dev/null 2>&1 && echo "removed $$img";; esac; done
 ifeq ($(PLATFORM),k3d)
 	@keep="$$($(MISE) kubectl get deploy -n $(NAMESPACE) -o jsonpath='{.items[*].spec.template.spec.containers[*].image} {.items[*].spec.template.spec.containers[*].env[?(@.name=="MINKGW_DATAPLANE_IMAGE")].value}' 2>/dev/null) $(CONTROLLER_IMAGE) $(DATAPLANE_IMAGE) $(CONFORMANCE_IMAGE)"; \
-	for img in $$(docker exec $(K3D_NODE) crictl images -o json 2>/dev/null | python3 -c 'import sys,json; [print(t) for i in json.load(sys.stdin)["images"] for t in i["repoTags"]]' | sed 's#^docker.io/##' | awk '$$0 ~ "$(OUR_IMAGES)"'); do \
+	for img in $$(docker exec $(K3D_NODE) crictl images -o json 2>/dev/null | $(PYTHON) -c 'import sys,json; [print(t) for i in json.load(sys.stdin)["images"] for t in i["repoTags"]]' | sed 's#^docker.io/##' | awk '$$0 ~ "$(OUR_IMAGES)"'); do \
 	  case " $$keep " in *" $$img "*) ;; *) docker exec $(K3D_NODE) crictl rmi "docker.io/$$img" >/dev/null 2>&1 && echo "removed $$img from $(K3D_NODE)";; esac; done
 endif
 	@$(DOCKER) image prune -f >/dev/null 2>&1 || true
@@ -95,7 +96,7 @@ endif
 # ── Cluster ────────────────────────────────────────────────────────────────────
 
 k3d-up:
-	@$(MISE) k3d cluster list -o json | python3 -c "import sys,json; clusters=[c['name'] for c in json.load(sys.stdin)]; sys.exit(0 if '$(K3D_CLUSTER)' in clusters else 1)" 2>/dev/null \
+	@$(MISE) k3d cluster list -o json | $(PYTHON) -c "import sys,json; clusters=[c['name'] for c in json.load(sys.stdin)]; sys.exit(0 if '$(K3D_CLUSTER)' in clusters else 1)" 2>/dev/null \
 		&& echo "cluster $(K3D_CLUSTER) already exists" \
 		|| $(MISE) k3d cluster create $(K3D_CLUSTER) \
 			--image $(K3S_IMAGE) \
@@ -118,7 +119,6 @@ build-dataplane: disk-check
 
 # ── Deploy ─────────────────────────────────────────────────────────────────────
 
-PYTHON              ?= python3
 GATEWAY_API_VERSION ?= v1.7.0
 GATEWAY_API_CHANNEL ?= experimental
 CHECK_GATEWAY_CRDS   = $(PYTHON) deploy/conformance/check-gateway-crds.py --expected-version $(GATEWAY_API_VERSION) --expected-channel $(GATEWAY_API_CHANNEL)
@@ -200,13 +200,13 @@ conformance-run:
 	@for ns in gateway-conformance-infra gateway-conformance-app-backend gateway-conformance-web-backend gateway-conformance-mesh; do \
 		$(MISE) kubectl wait --for=delete ns/$$ns --timeout=180s >/dev/null 2>&1 || true; done
 	CONFORMANCE_IMAGE=$(CONFORMANCE_IMAGE) CONFORMANCE_RUN='$(CONFORMANCE_RUN)' CONFORMANCE_TIMEOUT=$(CONFORMANCE_TIMEOUT) CONFORMANCE_IMPL_VERSION=$(CONFORMANCE_IMPL_VERSION) \
-		python3 deploy/conformance/render-job.py | $(MISE) kubectl apply -f -
+		$(PYTHON) deploy/conformance/render-job.py | $(MISE) kubectl apply -f -
 	@echo "==> waiting for the conformance pod"
 	@for i in $$(seq 1 60); do \
 		phase=$$($(MISE) kubectl get pod -l app.kubernetes.io/name=minkgw-conformance -n minkgw-conformance -o jsonpath='{.items[0].status.phase}' 2>/dev/null); \
 		case "$$phase" in Running|Succeeded|Failed) break;; esac; sleep 3; done
 	$(MISE) kubectl logs -f job/conformance -n minkgw-conformance | tee /tmp/conformance-incluster.txt
-	@python3 deploy/conformance/extract-report.py $(if $(filter TestConformance,$(CONFORMANCE_RUN)),--require-full) /tmp/conformance-incluster.txt tests/conformance/conformance-report.yaml
+	@$(PYTHON) deploy/conformance/extract-report.py $(if $(filter TestConformance,$(CONFORMANCE_RUN)),--require-full) /tmp/conformance-incluster.txt tests/conformance/conformance-report.yaml
 
 conformance-clean:
 	-$(MISE) kubectl delete -f deploy/conformance/job.yaml --ignore-not-found
