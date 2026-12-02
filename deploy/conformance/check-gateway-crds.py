@@ -91,8 +91,11 @@ def check_crds(
                 f"invalid CRD list JSON: items[{idx}].metadata.annotations must be an object"
             )
         name = metadata.get("name")
-        if isinstance(name, str) and name:
-            by_name[name] = annotations or {}
+        if not isinstance(name, str) or not name:
+            raise ValueError(
+                f"invalid CRD list JSON: items[{idx}].metadata.name must be a non-empty string"
+            )
+        by_name[name] = annotations or {}
 
     missing = [name for name in expected if name not in by_name]
     mismatched: list[str] = []
@@ -127,6 +130,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expected-version", required=True)
     parser.add_argument("--expected-channel", default="experimental")
+    parser.add_argument(
+        "--validate-bundle",
+        action="store_true",
+        help="Validate (expected-version, expected-channel) without reading stdin",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -135,16 +143,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    raw = sys.stdin.read()
+    if args.validate_bundle:
+        return 0
+
     try:
+        raw = sys.stdin.read()
         data = json.loads(raw)
+        errors = check_crds(data, args.expected_version, args.expected_channel)
     except json.JSONDecodeError as exc:
         print(f"error: failed to parse kubectl CRD JSON: {exc}", file=sys.stderr)
         return 2
-
-    try:
-        errors = check_crds(data, args.expected_version, args.expected_channel)
-    except ValueError as exc:
+    except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
