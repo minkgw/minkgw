@@ -338,7 +338,9 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
         mise_helm_major = str(mise["tools"]["helm"])
 
         workflow_dir = pathlib.Path(REPO_ROOT, ".github", "workflows")
-        workflow_files = sorted(workflow_dir.glob("*.yml"))
+        workflow_files = sorted(
+            p for p in workflow_dir.iterdir() if p.is_file() and p.suffix in {".yml", ".yaml"}
+        )
         self.assertTrue(workflow_files, "expected workflow files in .github/workflows/")
 
         helm_versions: dict[str, str] = {}
