@@ -10,8 +10,9 @@ with `--validate-bundle`) and exits:
   - 1: one or more expected CRDs are missing, or any expected or annotated
        Gateway API CRD (including stale CRDs from older bundles) has a
        mismatched version/channel.
-  - 2: invalid JSON, malformed CRD list payload, unsupported `(version, channel)`
-       bundle pair, or any unexpected runtime error.
+  - 2: CLI usage errors (missing/invalid flags), invalid JSON, malformed CRD
+       list payload, unsupported `(version, channel)` bundle pair, or any
+       unexpected runtime error.
 
 Mirrors the cluster-wide check performed by the upstream Gateway API conformance
 suite (`getAPIVersionAndChannel`), catching mixed versions (e.g. a leftover v1.6.3

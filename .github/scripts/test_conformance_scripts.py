@@ -509,19 +509,22 @@ class CheckGatewayCrdsTests(unittest.TestCase):
         with open(calls_log, encoding="utf-8") as fh:
             return fh.read().splitlines()
 
+    _MAKE_ENV_LEAKS: tuple[str, ...] = ("MAKEFLAGS", "GNUMAKEFLAGS", "MFLAGS", "MAKELEVEL")
+
     def _run_make(
         self,
         env: dict[str, str],
         *,
         version: str = GATEWAY_API_VERSION,
         channel: str = "experimental",
+        python: str = sys.executable,
     ) -> subprocess.CompletedProcess[str]:
-        clean_env = {k: v for k, v in env.items() if k not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL")}
+        clean_env = {k: v for k, v in env.items() if k not in self._MAKE_ENV_LEAKS}
         return subprocess.run(
             [
                 "make",
                 "MISE=",
-                f"PYTHON={sys.executable}",
+                f"PYTHON={python}",
                 f"GATEWAY_API_VERSION={version}",
                 f"GATEWAY_API_CHANNEL={channel}",
                 "gateway-api-crds",
@@ -690,34 +693,33 @@ class CheckGatewayCrdsTests(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, expected_rc, res.stdout + res.stderr)
 
-    def test_cli_handles_deeply_nested_json_and_requires_expected_channel(self) -> None:
-        deep_json = "[" * 100_000 + "]" * 100_000
-        res_rec = subprocess.run(
-            [
-                sys.executable,
-                self.script_path,
-                "--expected-version",
-                GATEWAY_API_VERSION,
-                "--expected-channel",
-                "experimental",
-            ],
-            input=deep_json,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        self.assertEqual(res_rec.returncode, 2, res_rec.stdout + res_rec.stderr)
-        self.assertIn("failed to parse kubectl CRD JSON", res_rec.stderr)
+    def test_main_recursion_error_exits_2_without_traceback(self) -> None:
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                self.mod.json, "loads", side_effect=RecursionError("maximum recursion depth exceeded")
+            ),
+            mock.patch.object(sys, "stdin", io.StringIO("{}")),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            rc = self.mod.main(
+                ["--expected-version", GATEWAY_API_VERSION, "--expected-channel", "experimental"]
+            )
+        self.assertEqual(rc, 2)
+        err = stderr_buf.getvalue()
+        self.assertIn("failed to parse kubectl CRD JSON", err)
+        self.assertNotIn("Traceback", err)
 
-        res_missing_ch = subprocess.run(
+    def test_cli_requires_expected_channel(self) -> None:
+        res = subprocess.run(
             [sys.executable, self.script_path, "--expected-version", GATEWAY_API_VERSION],
             input='{"items": []}',
             capture_output=True,
             text=True,
             timeout=30,
         )
-        self.assertEqual(res_missing_ch.returncode, 2, res_missing_ch.stdout + res_missing_ch.stderr)
-        self.assertIn("--expected-channel", res_missing_ch.stderr)
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn("the following arguments are required: --expected-channel", res.stderr)
 
     def test_main_catch_all_exits_2_with_traceback(self) -> None:
         stderr_buf = io.StringIO()
@@ -733,6 +735,30 @@ class CheckGatewayCrdsTests(unittest.TestCase):
         err = stderr_buf.getvalue()
         self.assertIn("Traceback", err)
         self.assertIn("RuntimeError: boom", err)
+
+    def test_make_honors_python_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _ = self._write_fake_kubectl(
+                tmp,
+                before={"items": []},
+                after={"items": self._full_v17_crds()},
+            )
+            py_log = os.path.join(tmp, "python.calls")
+            py_wrapper = os.path.join(tmp, "bin", "custom-python")
+            with open(py_wrapper, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/usr/bin/env bash\n"
+                    f"printf '%s\\n' \"$*\" >> \"{py_log}\"\n"
+                    f"exec \"{sys.executable}\" \"$@\"\n"
+                )
+            os.chmod(py_wrapper, stat.S_IRWXU)
+
+            res = self._run_make(env, python=py_wrapper)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            py_calls = self._read_calls(py_log)
+            self.assertEqual(len(py_calls), 3, f"expected 3 checker invocations, got {py_calls}")
+            for call in py_calls:
+                self.assertIn("check-gateway-crds.py", call)
 
     def test_make_fails_loudly_when_bundled_k3s_chart_is_active(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
