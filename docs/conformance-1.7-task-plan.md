@@ -4,8 +4,8 @@
 
 Upgrade `minkgw` from Gateway API **v1.6.2 (130/130 tests)** to **v1.7.0** across all five conformance profiles (`GATEWAY-HTTP`, `GATEWAY-GRPC`, `GATEWAY-TLS`, `GATEWAY-TCP`, `GATEWAY-UDP`) with **0 failures and 0 skips**.
 
-- **Tier 1 (Required for v1.7.0 conformance badge & upstream `Conformant` status): 140/140 tests (+10 new)** — keeps `minkgw`'s current feature set at v1.7.0 parity, including all provisional tests. Estimated effort: **2–3 engineering days**.
-- **Tier 2 (Optional follow-ups — new/graduated Standard extended features): up to 146/146 tests (+6 more)** — opt-in extended features that can be tackled independently after Tier 1 lands. Estimated effort: **+2–4 engineering days**.
+- **Tier 1 (Required for v1.7.0 conformance badge & upstream `Conformant` status): 140/140 tests (+10 new)** — **Complete** (PRs #4–#10 merged + Task 7 docs refresh; verified **140/140 passed, 0 failed, 0 skipped** across all 5 profiles on Gateway API v1.7.0 experimental in CI run [#46791587774](https://github.com/minkgw/minkgw/actions/runs/46791587774): `GATEWAY-HTTP` 40+60, `GATEWAY-GRPC` 17+11, `GATEWAY-TLS` 21+16, `GATEWAY-TCP` 20+10, `GATEWAY-UDP` 21+10).
+- **Tier 2 (Optional follow-ups — new/graduated Standard extended features): up to 146/146 tests (+6 more)** — opt-in extended features that can be tackled independently after Tier 1. Estimated effort: **+2–4 engineering days**.
 
 > **Channel note:** With `HTTPRouteRetryCodes`, `TLSRouteModeMixed`, and `BackendTLSPolicySANValidation` graduating in v1.7.0, every feature `minkgw` currently claims is now in the **Standard** channel. We keep installing `experimental-install.yaml` in CI/dev because the planned auth work (`docs/auth-design.md`) uses Experimental GEP-5224/GEP-1494 CRDs, while an upstream conformance report for v1.7.0 can be generated against either channel.
 

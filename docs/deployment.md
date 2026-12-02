@@ -4,7 +4,7 @@ minkgw is a Kubernetes Gateway API implementation in Rust. It deploys as a contr
 
 ## Prerequisites
 
-- Kubernetes 1.32+ (the Gateway API v1.6 CRDs use CEL helpers older API servers lack)
+- Kubernetes 1.32+ (the Gateway API v1.7 CRDs use CEL helpers older API servers lack)
 - Helm 3.8+ (OCI registry support)
 - `kubectl` with cluster-admin access (the controller needs a ClusterRole for Gateway API resources, Secrets, Services, Deployments and EndpointSlices)
 
@@ -16,7 +16,7 @@ minkgw uses the experimental channel of the Gateway API CRDs because it depends 
 
 ```bash
 kubectl apply --server-side --force-conflicts \
-  -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.2/experimental-install.yaml
+  -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
 ```
 
 ### Helm chart
@@ -35,7 +35,7 @@ The chart creates:
 - the **ServiceAccount**, **ClusterRole** and **ClusterRoleBinding** for the controller, plus a Role for its leader-election Lease;
 - the mTLS **Secret** for the config stream (see below).
 
-Dataplanes are not chart objects. For every accepted Gateway the controller provisions a dataplane **Deployment** (`dataplane.replicasPerGateway` pods), a **Service** (`dataplane.service.type`, one port per listener) and a **PodDisruptionBudget** in the Gateway's namespace, all owned by the Gateway and garbage-collected with it. The `dataplane.*` values are the template for those objects. Generated objects are named `minkgw-<gateway>-<uid prefix>`, labelled `gateway.minkgw.dev/name` / `gateway.minkgw.dev/namespace` and `gateway.networking.k8s.io/gateway-name`, and carry the Gateway's `spec.infrastructure.labels` / `.annotations`. Each dataplane receives only its Gateway's config over the gRPC stream and has no Kubernetes API access. The Gateway's `status.addresses` is the Service's address (the LoadBalancer ingress once assigned, the ClusterIP otherwise), published once the controller can reach a ready dataplane through it.
+Dataplanes are not chart objects. For every accepted Gateway the controller provisions a dataplane **Deployment** (`dataplane.replicasPerGateway` pods), a **Service** (`dataplane.service.type`, one port per listener) and a **PodDisruptionBudget** in the Gateway's namespace, all owned by the Gateway and garbage-collected with it. The `dataplane.*` values are the template for those objects. Generated objects are named `minkgw-<gateway>-<uid prefix>` (truncated to 63 characters, with RFC 1035 DNS-label sanitization for Services), labelled `gateway.minkgw.dev/name` / `gateway.minkgw.dev/namespace` and `gateway.networking.k8s.io/gateway-name` (using a deterministic `<prefix>_<16-hex>` FNV-1a suffix when a Gateway name exceeds 63 characters), and carry the Gateway's `spec.infrastructure.labels` / `.annotations`. Each dataplane receives only its Gateway's config over the gRPC stream and has no Kubernetes API access. The Gateway's `status.addresses` is the Service's address (the LoadBalancer ingress once assigned, the ClusterIP otherwise), published once the controller can reach a ready dataplane through it.
 
 ### Upgrading
 
@@ -105,24 +105,19 @@ Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`: native `linux/amd64
 
 ### Cluster Creation
 
-The Makefile handles cluster creation with the correct port mappings:
+The Makefile handles cluster creation with the pinned k3s image and flags:
 
 ```bash
 make k3d-up
 ```
 
-This creates a k3d cluster named `minkgw-local` with ports 80, 443, 8080, 8090, 8443, and 8883 forwarded from the host to the k3d load balancer. It also disables Traefik (k3s's default ingress controller) since minkgw replaces it, and disables k3s's bundled `gateway-api-crd` addon (shipped by default in k3s >= v1.37) so minkgw installs and validates the pinned Gateway API experimental CRDs cleanly.
+This creates a k3d cluster named `minkgw-local` running `rancher/k3s:v1.37.2-k3s1` without host port mappings (local dev deploys per-Gateway dataplanes with `ClusterIP` Services and runs conformance in-cluster). It disables Traefik (k3s's default ingress controller) since minkgw replaces it, and disables k3s's bundled `gateway-api-crd` addon (shipped by default in k3s >= v1.37) so minkgw installs and validates the pinned Gateway API experimental CRDs cleanly.
 
-To create the cluster manually:
+To create the cluster manually (add `-p` mappings if you want to reach a `LoadBalancer` Gateway directly from the host):
 
 ```bash
 k3d cluster create minkgw-local \
-  -p "80:80@loadbalancer" \
-  -p "443:443@loadbalancer" \
-  -p "8080:8080@loadbalancer" \
-  -p "8090:8090@loadbalancer" \
-  -p "8443:8443@loadbalancer" \
-  -p "8883:8883@loadbalancer" \
+  --image rancher/k3s:v1.37.2-k3s1 \
   --k3s-arg "--disable=traefik@server:0" \
   --k3s-arg "--disable=gateway-api-crd@server:0" \
   --wait
