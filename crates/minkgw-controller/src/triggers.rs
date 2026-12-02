@@ -17,12 +17,13 @@
 use std::sync::Arc;
 
 use futures::{Stream, StreamExt};
-use kube::runtime::reflector::{ObjectRef, Store};
 use kube::Resource;
+use kube::runtime::reflector::{ObjectRef, Store};
 use tokio::sync::broadcast;
 
 use crate::gateway_types::{
-    BackendTLSPolicy, GRPCRoute, Gateway, HTTPRoute, ListenerSet, ParentReference, TCPRoute, TLSRoute, UDPRoute,
+    BackendTLSPolicy, GRPCRoute, Gateway, HTTPRoute, ListenerSet, ParentReference, TCPRoute,
+    TLSRoute, UDPRoute,
 };
 use crate::store::{ConfigStore, Event, NamespacedName, ParentKind};
 
@@ -46,9 +47,16 @@ where
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     log::warn!(
                         "{}: {n} store events missed; re-reconciling every object",
-                        std::any::type_name::<K>().rsplit("::").next().unwrap_or("controller")
+                        std::any::type_name::<K>()
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or("controller")
                     );
-                    reader.state().iter().map(|o| ObjectRef::from_obj(o.as_ref())).collect()
+                    reader
+                        .state()
+                        .iter()
+                        .map(|o| ObjectRef::from_obj(o.as_ref()))
+                        .collect()
                 }
                 Err(broadcast::error::RecvError::Closed) => return None,
             };
@@ -69,11 +77,18 @@ fn key_of<K: Resource<DynamicType = ()>>(obj: &K) -> NamespacedName {
 
 /// The parent a `parentRef` names, in store terms.
 pub fn parent_key(pr: &ParentReference, route_namespace: &str) -> (ParentKind, NamespacedName) {
-    let kind = if pr.kind.as_deref() == Some("ListenerSet") { ParentKind::ListenerSet } else { ParentKind::Gateway };
+    let kind = if pr.kind.as_deref() == Some("ListenerSet") {
+        ParentKind::ListenerSet
+    } else {
+        ParentKind::Gateway
+    };
     (
         kind,
         NamespacedName {
-            namespace: pr.namespace.clone().unwrap_or_else(|| route_namespace.to_string()),
+            namespace: pr
+                .namespace
+                .clone()
+                .unwrap_or_else(|| route_namespace.to_string()),
             name: pr.name.clone(),
         },
     )
@@ -91,7 +106,10 @@ pub trait RouteRefs: Resource<DynamicType = ()> + Clone + Send + Sync + 'static 
 
     fn parents(&self) -> Vec<(ParentKind, NamespacedName)> {
         let ns = self.meta().namespace.clone().unwrap_or_default();
-        self.parent_refs().iter().map(|pr| parent_key(pr, &ns)).collect()
+        self.parent_refs()
+            .iter()
+            .map(|pr| parent_key(pr, &ns))
+            .collect()
     }
 }
 
@@ -197,19 +215,31 @@ pub fn routes_for<K: RouteRefs>(event: &Event, routes: &[Arc<K>]) -> Vec<ObjectR
     let affected = |route: &K| -> bool {
         let ns = route.meta().namespace.clone().unwrap_or_default();
         match event {
-            Event::Gateway(gw) => route.parents().iter().any(|(k, p)| *k == ParentKind::Gateway && p == gw),
-            Event::ListenerSet { key, .. } => {
-                route.parents().iter().any(|(k, p)| *k == ParentKind::ListenerSet && p == key)
-            }
+            Event::Gateway(gw) => route
+                .parents()
+                .iter()
+                .any(|(k, p)| *k == ParentKind::Gateway && p == gw),
+            Event::ListenerSet { key, .. } => route
+                .parents()
+                .iter()
+                .any(|(k, p)| *k == ParentKind::ListenerSet && p == key),
             Event::Service(svc) => route.backend_services().contains(svc),
-            Event::ReferenceGrant { namespace } => {
-                route.backend_services().iter().any(|s| s.namespace != ns && s.namespace == *namespace)
-            }
+            Event::ReferenceGrant { namespace } => route
+                .backend_services()
+                .iter()
+                .any(|s| s.namespace != ns && s.namespace == *namespace),
             Event::Namespace(name) => ns == *name,
-            Event::GatewayClass(_) | Event::Route { .. } | Event::Policy { .. } | Event::Programmed(_) => false,
+            Event::GatewayClass(_)
+            | Event::Route { .. }
+            | Event::Policy { .. }
+            | Event::Programmed(_) => false,
         }
     };
-    routes.iter().filter(|r| affected(r)).map(|r| ObjectRef::from_obj(r.as_ref())).collect()
+    routes
+        .iter()
+        .filter(|r| affected(r))
+        .map(|r| ObjectRef::from_obj(r.as_ref()))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -263,9 +293,15 @@ fn gateway_uses_selectors(gw: &Gateway) -> bool {
 /// plane ack (`Programmed`), ReferenceGrants in a namespace their TLS refs
 /// reach into, and Namespace labels when a listener selects by label.
 /// ListenerSet parents in a route event are resolved through `store`.
-pub fn gateways_for(event: &Event, gateways: &[Arc<Gateway>], store: &ConfigStore) -> Vec<ObjectRef<Gateway>> {
+pub fn gateways_for(
+    event: &Event,
+    gateways: &[Arc<Gateway>],
+    store: &ConfigStore,
+) -> Vec<ObjectRef<Gateway>> {
     let by_key = |keys: Vec<NamespacedName>| -> Vec<ObjectRef<Gateway>> {
-        keys.into_iter().map(|k| ObjectRef::<Gateway>::new(&k.name).within(&k.namespace)).collect()
+        keys.into_iter()
+            .map(|k| ObjectRef::<Gateway>::new(&k.name).within(&k.namespace))
+            .collect()
     };
     match event {
         Event::GatewayClass(class) => gateways
@@ -280,7 +316,10 @@ pub fn gateways_for(event: &Event, gateways: &[Arc<Gateway>], store: &ConfigStor
                 .iter()
                 .filter_map(|(kind, key)| match kind {
                     ParentKind::Gateway => Some(key.clone()),
-                    ParentKind::ListenerSet => store.listener_sets.get(key).map(|ls| ls.parent_gateway.clone()),
+                    ParentKind::ListenerSet => store
+                        .listener_sets
+                        .get(key)
+                        .map(|ls| ls.parent_gateway.clone()),
                 })
                 .collect();
             keys.sort();
@@ -321,16 +360,26 @@ pub fn listener_sets_for(event: &Event, sets: &[Arc<ListenerSet>]) -> Vec<Object
     let affected = |ls: &ListenerSet| -> bool {
         match event {
             Event::Gateway(gw) | Event::Programmed(gw) => listener_set_parent(ls) == *gw,
-            Event::ListenerSet { key, parent } => listener_set_parent(ls) == *parent && key_of(ls) != *key,
+            Event::ListenerSet { key, parent } => {
+                listener_set_parent(ls) == *parent && key_of(ls) != *key
+            }
             Event::Route { parents, .. } => {
                 let me = key_of(ls);
-                parents.iter().any(|(k, p)| *k == ParentKind::ListenerSet && *p == me)
+                parents
+                    .iter()
+                    .any(|(k, p)| *k == ParentKind::ListenerSet && *p == me)
             }
             Event::Namespace(_) => true,
-            Event::GatewayClass(_) | Event::ReferenceGrant { .. } | Event::Service(_) | Event::Policy { .. } => false,
+            Event::GatewayClass(_)
+            | Event::ReferenceGrant { .. }
+            | Event::Service(_)
+            | Event::Policy { .. } => false,
         }
     };
-    sets.iter().filter(|ls| affected(ls)).map(|ls| ObjectRef::from_obj(ls.as_ref())).collect()
+    sets.iter()
+        .filter(|ls| affected(ls))
+        .map(|ls| ObjectRef::from_obj(ls.as_ref()))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -339,13 +388,19 @@ pub fn listener_sets_for(event: &Event, sets: &[Arc<ListenerSet>]) -> Vec<Object
 
 /// BackendTLSPolicy targets Services and reports ancestors from the routes that
 /// use them, so it also follows route changes naming one of its targets.
-pub fn backend_tls_policies_for(event: &Event, policies: &[Arc<BackendTLSPolicy>]) -> Vec<ObjectRef<BackendTLSPolicy>> {
+pub fn backend_tls_policies_for(
+    event: &Event,
+    policies: &[Arc<BackendTLSPolicy>],
+) -> Vec<ObjectRef<BackendTLSPolicy>> {
     let targets = |p: &BackendTLSPolicy| -> Vec<NamespacedName> {
         let ns = p.meta().namespace.clone().unwrap_or_default();
         p.spec
             .target_refs
             .iter()
-            .map(|t| NamespacedName { namespace: ns.clone(), name: t.name.clone() })
+            .map(|t| NamespacedName {
+                namespace: ns.clone(),
+                name: t.name.clone(),
+            })
             .collect()
     };
     let affected = |p: &BackendTLSPolicy| -> bool {
@@ -354,40 +409,62 @@ pub fn backend_tls_policies_for(event: &Event, policies: &[Arc<BackendTLSPolicy>
             Event::Policy { kind, key, target } => {
                 *kind == "BackendTLSPolicy"
                     && key_of(p) != *key
-                    && targets(p).iter().any(|t| t.namespace == target.namespace && t.name == target.name)
+                    && targets(p)
+                        .iter()
+                        .any(|t| t.namespace == target.namespace && t.name == target.name)
             }
             Event::Route { backends, .. } => targets(p).iter().any(|t| backends.contains(t)),
             Event::Service(svc) => targets(p).iter().any(|t| t == svc),
             _ => false,
         }
     };
-    policies.iter().filter(|p| affected(p)).map(|p| ObjectRef::from_obj(p.as_ref())).collect()
+    policies
+        .iter()
+        .filter(|p| affected(p))
+        .map(|p| ObjectRef::from_obj(p.as_ref()))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gateway_types::{
-        GatewayBackendTLS, GatewaySpec, GatewayTLS, GatewayTLSConfig, HTTPBackendRef, HTTPRouteRule, HTTPRouteSpec,
-        Listener, ListenerSetSpec, ParentGatewayReference, SecretObjectReference,
+        GatewayBackendTLS, GatewaySpec, GatewayTLS, GatewayTLSConfig, HTTPBackendRef,
+        HTTPRouteRule, HTTPRouteSpec, Listener, ListenerSetSpec, ParentGatewayReference,
+        SecretObjectReference,
     };
     use crate::store::{ListenerSetState, RouteKind};
     use kube::api::ObjectMeta;
 
     fn nn(ns: &str, name: &str) -> NamespacedName {
-        NamespacedName { namespace: ns.into(), name: name.into() }
+        NamespacedName {
+            namespace: ns.into(),
+            name: name.into(),
+        }
     }
 
     fn meta(ns: &str, name: &str) -> ObjectMeta {
-        ObjectMeta { namespace: Some(ns.into()), name: Some(name.into()), ..Default::default() }
+        ObjectMeta {
+            namespace: Some(ns.into()),
+            name: Some(name.into()),
+            ..Default::default()
+        }
     }
 
-    fn route(ns: &str, name: &str, parents: Vec<ParentReference>, backends: Vec<HTTPBackendRef>) -> Arc<HTTPRoute> {
+    fn route(
+        ns: &str,
+        name: &str,
+        parents: Vec<ParentReference>,
+        backends: Vec<HTTPBackendRef>,
+    ) -> Arc<HTTPRoute> {
         Arc::new(HTTPRoute {
             metadata: meta(ns, name),
             spec: HTTPRouteSpec {
                 parent_refs: parents,
-                rules: vec![HTTPRouteRule { backend_refs: backends, ..Default::default() }],
+                rules: vec![HTTPRouteRule {
+                    backend_refs: backends,
+                    ..Default::default()
+                }],
                 ..Default::default()
             },
             status: None,
@@ -404,18 +481,28 @@ mod tests {
     }
 
     fn backend(name: &str, ns: Option<&str>) -> HTTPBackendRef {
-        HTTPBackendRef { name: name.into(), namespace: ns.map(String::from), ..Default::default() }
+        HTTPBackendRef {
+            name: name.into(),
+            namespace: ns.map(String::from),
+            ..Default::default()
+        }
     }
 
     fn names<K: Resource<DynamicType = ()>>(refs: Vec<ObjectRef<K>>) -> Vec<String> {
-        let mut v: Vec<String> = refs.into_iter().map(|r| format!("{}/{}", r.namespace.unwrap_or_default(), r.name)).collect();
+        let mut v: Vec<String> = refs
+            .into_iter()
+            .map(|r| format!("{}/{}", r.namespace.unwrap_or_default(), r.name))
+            .collect();
         v.sort();
         v
     }
 
     #[test]
     fn parent_key_defaults_to_gateway_in_the_route_namespace() {
-        assert_eq!(parent_key(&parent("gw", None, None), "apps"), (ParentKind::Gateway, nn("apps", "gw")));
+        assert_eq!(
+            parent_key(&parent("gw", None, None), "apps"),
+            (ParentKind::Gateway, nn("apps", "gw"))
+        );
         assert_eq!(
             parent_key(&parent("ls", Some("infra"), Some("ListenerSet")), "apps"),
             (ParentKind::ListenerSet, nn("infra", "ls"))
@@ -426,13 +513,32 @@ mod tests {
     fn routes_follow_their_parents_only() {
         let routes = vec![
             route("apps", "a", vec![parent("gw", Some("infra"), None)], vec![]),
-            route("apps", "b", vec![parent("other", Some("infra"), None)], vec![]),
-            route("apps", "c", vec![parent("ls", Some("infra"), Some("ListenerSet"))], vec![]),
+            route(
+                "apps",
+                "b",
+                vec![parent("other", Some("infra"), None)],
+                vec![],
+            ),
+            route(
+                "apps",
+                "c",
+                vec![parent("ls", Some("infra"), Some("ListenerSet"))],
+                vec![],
+            ),
             route("infra", "d", vec![parent("gw", None, None)], vec![]),
         ];
-        assert_eq!(names(routes_for(&Event::Gateway(nn("infra", "gw")), &routes)), vec!["apps/a", "infra/d"]);
         assert_eq!(
-            names(routes_for(&Event::ListenerSet { key: nn("infra", "ls"), parent: nn("infra", "gw") }, &routes)),
+            names(routes_for(&Event::Gateway(nn("infra", "gw")), &routes)),
+            vec!["apps/a", "infra/d"]
+        );
+        assert_eq!(
+            names(routes_for(
+                &Event::ListenerSet {
+                    key: nn("infra", "ls"),
+                    parent: nn("infra", "gw")
+                },
+                &routes
+            )),
             vec!["apps/c"]
         );
         // A route naming a ListenerSet does not follow a Gateway of the same name.
@@ -443,18 +549,45 @@ mod tests {
     fn routes_follow_backend_services_grants_and_their_namespace() {
         let routes = vec![
             route("apps", "same-ns", vec![], vec![backend("svc", None)]),
-            route("apps", "cross-ns", vec![], vec![backend("svc", Some("backends"))]),
+            route(
+                "apps",
+                "cross-ns",
+                vec![],
+                vec![backend("svc", Some("backends"))],
+            ),
             route("other", "unrelated", vec![], vec![backend("svc", None)]),
         ];
-        assert_eq!(names(routes_for(&Event::Service(nn("apps", "svc")), &routes)), vec!["apps/same-ns"]);
-        assert_eq!(names(routes_for(&Event::Service(nn("backends", "svc")), &routes)), vec!["apps/cross-ns"]);
-        // Only a route reaching *into* the grant's namespace cares about it.
         assert_eq!(
-            names(routes_for(&Event::ReferenceGrant { namespace: "backends".into() }, &routes)),
+            names(routes_for(&Event::Service(nn("apps", "svc")), &routes)),
+            vec!["apps/same-ns"]
+        );
+        assert_eq!(
+            names(routes_for(&Event::Service(nn("backends", "svc")), &routes)),
             vec!["apps/cross-ns"]
         );
-        assert!(routes_for(&Event::ReferenceGrant { namespace: "apps".into() }, &routes).is_empty());
-        assert_eq!(names(routes_for(&Event::Namespace("other".into()), &routes)), vec!["other/unrelated"]);
+        // Only a route reaching *into* the grant's namespace cares about it.
+        assert_eq!(
+            names(routes_for(
+                &Event::ReferenceGrant {
+                    namespace: "backends".into()
+                },
+                &routes
+            )),
+            vec!["apps/cross-ns"]
+        );
+        assert!(
+            routes_for(
+                &Event::ReferenceGrant {
+                    namespace: "apps".into()
+                },
+                &routes
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            names(routes_for(&Event::Namespace("other".into()), &routes)),
+            vec!["other/unrelated"]
+        );
         // Events routes never depend on.
         assert!(routes_for(&Event::Programmed(nn("infra", "gw")), &routes).is_empty());
         assert!(routes_for(&Event::GatewayClass("minkgw".into()), &routes).is_empty());
@@ -463,7 +596,10 @@ mod tests {
     fn gateway(ns: &str, name: &str, class: &str) -> Gateway {
         Gateway {
             metadata: meta(ns, name),
-            spec: GatewaySpec { gateway_class_name: class.into(), ..Default::default() },
+            spec: GatewaySpec {
+                gateway_class_name: class.into(),
+                ..Default::default()
+            },
             status: None,
         }
     }
@@ -484,18 +620,45 @@ mod tests {
                 creation_timestamp: 0,
             },
         );
-        let gws = vec![Arc::new(gateway("infra", "gw", "minkgw")), Arc::new(gateway("infra", "foreign", "other"))];
-        assert_eq!(names(gateways_for(&Event::GatewayClass("minkgw".into()), &gws, &store)), vec!["infra/gw"]);
-        assert_eq!(names(gateways_for(&Event::Programmed(nn("infra", "gw")), &gws, &store)), vec!["infra/gw"]);
+        let gws = vec![
+            Arc::new(gateway("infra", "gw", "minkgw")),
+            Arc::new(gateway("infra", "foreign", "other")),
+        ];
         assert_eq!(
-            names(gateways_for(&Event::ListenerSet { key: nn("infra", "ls"), parent: nn("infra", "gw") }, &gws, &store)),
+            names(gateways_for(
+                &Event::GatewayClass("minkgw".into()),
+                &gws,
+                &store
+            )),
+            vec!["infra/gw"]
+        );
+        assert_eq!(
+            names(gateways_for(
+                &Event::Programmed(nn("infra", "gw")),
+                &gws,
+                &store
+            )),
+            vec!["infra/gw"]
+        );
+        assert_eq!(
+            names(gateways_for(
+                &Event::ListenerSet {
+                    key: nn("infra", "ls"),
+                    parent: nn("infra", "gw")
+                },
+                &gws,
+                &store
+            )),
             vec!["infra/gw"]
         );
         // Route parents: Gateways directly, ListenerSets through their parent; deduplicated.
         let ev = Event::Route {
             kind: RouteKind::Http,
             key: nn("apps", "r"),
-            parents: vec![(ParentKind::Gateway, nn("infra", "gw")), (ParentKind::ListenerSet, nn("infra", "ls"))],
+            parents: vec![
+                (ParentKind::Gateway, nn("infra", "gw")),
+                (ParentKind::ListenerSet, nn("infra", "ls")),
+            ],
             backends: vec![],
         };
         assert_eq!(names(gateways_for(&ev, &gws, &store)), vec!["infra/gw"]);
@@ -537,14 +700,35 @@ mod tests {
         let gws = vec![Arc::new(gw), Arc::new(mtls), Arc::new(plain)];
         let store = ConfigStore::new();
         assert_eq!(
-            names(gateways_for(&Event::ReferenceGrant { namespace: "certs".into() }, &gws, &store)),
+            names(gateways_for(
+                &Event::ReferenceGrant {
+                    namespace: "certs".into()
+                },
+                &gws,
+                &store
+            )),
             vec!["infra/gw"]
         );
         assert_eq!(
-            names(gateways_for(&Event::ReferenceGrant { namespace: "clients".into() }, &gws, &store)),
+            names(gateways_for(
+                &Event::ReferenceGrant {
+                    namespace: "clients".into()
+                },
+                &gws,
+                &store
+            )),
             vec!["infra/mtls"]
         );
-        assert!(gateways_for(&Event::ReferenceGrant { namespace: "infra".into() }, &gws, &store).is_empty());
+        assert!(
+            gateways_for(
+                &Event::ReferenceGrant {
+                    namespace: "infra".into()
+                },
+                &gws,
+                &store
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -556,17 +740,31 @@ mod tests {
             port: 80,
             protocol: "HTTP".into(),
             allowed_routes: Some(AllowedRoutes {
-                namespaces: Some(RouteNamespaces { from: Some("Selector".into()), selector: None }),
+                namespaces: Some(RouteNamespaces {
+                    from: Some("Selector".into()),
+                    selector: None,
+                }),
                 kinds: vec![],
             }),
             ..Default::default()
         }];
-        let gws = vec![Arc::new(selecting), Arc::new(gateway("infra", "plain", "minkgw"))];
+        let gws = vec![
+            Arc::new(selecting),
+            Arc::new(gateway("infra", "plain", "minkgw")),
+        ];
         let store = ConfigStore::new();
-        assert_eq!(names(gateways_for(&Event::Namespace("apps".into()), &gws, &store)), vec!["infra/sel"]);
+        assert_eq!(
+            names(gateways_for(&Event::Namespace("apps".into()), &gws, &store)),
+            vec!["infra/sel"]
+        );
     }
 
-    fn listener_set(ns: &str, name: &str, parent_ns: Option<&str>, parent: &str) -> Arc<ListenerSet> {
+    fn listener_set(
+        ns: &str,
+        name: &str,
+        parent_ns: Option<&str>,
+        parent: &str,
+    ) -> Arc<ListenerSet> {
         Arc::new(ListenerSet {
             metadata: meta(ns, name),
             spec: ListenerSetSpec {
@@ -589,17 +787,35 @@ mod tests {
             listener_set("apps", "b", Some("infra"), "gw"),
             listener_set("infra", "c", None, "other"),
         ];
-        assert_eq!(names(listener_sets_for(&Event::Gateway(nn("infra", "gw")), &sets)), vec!["apps/b", "infra/a"]);
-        assert_eq!(names(listener_sets_for(&Event::Programmed(nn("infra", "gw")), &sets)), vec!["apps/b", "infra/a"]);
+        assert_eq!(
+            names(listener_sets_for(&Event::Gateway(nn("infra", "gw")), &sets)),
+            vec!["apps/b", "infra/a"]
+        );
+        assert_eq!(
+            names(listener_sets_for(
+                &Event::Programmed(nn("infra", "gw")),
+                &sets
+            )),
+            vec!["apps/b", "infra/a"]
+        );
         // A sibling's change re-evaluates the others on the same parent, never the publisher.
         assert_eq!(
-            names(listener_sets_for(&Event::ListenerSet { key: nn("infra", "a"), parent: nn("infra", "gw") }, &sets)),
+            names(listener_sets_for(
+                &Event::ListenerSet {
+                    key: nn("infra", "a"),
+                    parent: nn("infra", "gw")
+                },
+                &sets
+            )),
             vec!["apps/b"]
         );
         let ev = Event::Route {
             kind: RouteKind::Http,
             key: nn("apps", "r"),
-            parents: vec![(ParentKind::ListenerSet, nn("apps", "b")), (ParentKind::Gateway, nn("infra", "a"))],
+            parents: vec![
+                (ParentKind::ListenerSet, nn("apps", "b")),
+                (ParentKind::Gateway, nn("infra", "a")),
+            ],
             backends: vec![],
         };
         assert_eq!(names(listener_sets_for(&ev, &sets)), vec!["apps/b"]);
@@ -607,7 +823,9 @@ mod tests {
 
     #[test]
     fn backend_tls_policies_follow_routes_that_use_their_target() {
-        use crate::gateway_types::{BackendTLSPolicySpec, BackendTLSPolicyTargetRef, BackendTLSPolicyValidation};
+        use crate::gateway_types::{
+            BackendTLSPolicySpec, BackendTLSPolicyTargetRef, BackendTLSPolicyValidation,
+        };
         let policy = Arc::new(BackendTLSPolicy {
             metadata: meta("apps", "tls"),
             spec: BackendTLSPolicySpec {
@@ -628,7 +846,10 @@ mod tests {
             parents: vec![],
             backends: vec![nn("apps", "svc")],
         };
-        assert_eq!(names(backend_tls_policies_for(&uses, &policies)), vec!["apps/tls"]);
+        assert_eq!(
+            names(backend_tls_policies_for(&uses, &policies)),
+            vec!["apps/tls"]
+        );
         let other = Event::Route {
             kind: RouteKind::Http,
             key: nn("apps", "r"),

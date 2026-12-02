@@ -16,12 +16,17 @@ fn init_logging() {
     // filtered-out messages have zero contention across worker threads.
     // LogTracer bridges the log:: macros (core and Rama) through tracing's filter path.
     use tracing_subscriber::prelude::*;
-    use tracing_subscriber::{fmt, EnvFilter};
+    use tracing_subscriber::{EnvFilter, fmt};
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::registry()
         .with(filter)
-        .with(fmt::layer().with_writer(std::io::stderr).with_target(true).with_ansi(false))
+        .with(
+            fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_target(true)
+                .with_ansi(false),
+        )
         .init();
     tracing_log::LogTracer::init().ok();
 }

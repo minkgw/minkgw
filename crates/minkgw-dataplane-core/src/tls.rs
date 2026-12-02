@@ -12,12 +12,12 @@
 //! - Self-signed bootstrap cert generation for immediate HTTPS startup
 
 use arc_swap::ArcSwap;
-use log::{error, info};
 #[cfg(test)]
 use log::warn;
+use log::{error, info};
+use rustls::ServerConfig;
 use rustls::server::ResolvesServerCert;
 use rustls::sign::CertifiedKey;
-use rustls::ServerConfig;
 use std::fmt;
 #[cfg(test)]
 use std::fs::File;
@@ -26,7 +26,6 @@ use std::io::BufReader;
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
-
 
 use crate::config_receiver::{ClientValidationMode, PortClientValidation, TlsCertSlot};
 use crate::metrics::ProxyMetrics;
@@ -132,9 +131,15 @@ impl ReloadableCertResolver {
         let exact_count = exact.len();
         let wildcard_count = wildcard.len();
         let has_default = default.is_some();
-        self.cert_map.store(Arc::new(CertMap { exact, wildcard, default }));
-        info!("updated TLS cert map: {} exact, {} wildcard, default={}",
-            exact_count, wildcard_count, has_default);
+        self.cert_map.store(Arc::new(CertMap {
+            exact,
+            wildcard,
+            default,
+        }));
+        info!(
+            "updated TLS cert map: {} exact, {} wildcard, default={}",
+            exact_count, wildcard_count, has_default
+        );
     }
 }
 
@@ -147,10 +152,7 @@ impl fmt::Debug for ReloadableCertResolver {
 }
 
 impl ResolvesServerCert for ReloadableCertResolver {
-    fn resolve(
-        &self,
-        client_hello: rustls::server::ClientHello<'_>,
-    ) -> Option<Arc<CertifiedKey>> {
+    fn resolve(&self, client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let map = self.cert_map.load();
 
         if let Some(sni) = client_hello.server_name() {
@@ -184,10 +186,7 @@ impl ResolvesServerCert for ReloadableCertResolver {
 /// Used when certificates are delivered via the gRPC config stream from the
 /// controller (e.g., from Kubernetes TLS Secrets). Returns a `CertifiedKey`
 /// suitable for use with rustls, or a descriptive error string on failure.
-pub fn load_certified_key_from_pem(
-    cert_pem: &str,
-    key_pem: &str,
-) -> Result<CertifiedKey, String> {
+pub fn load_certified_key_from_pem(cert_pem: &str, key_pem: &str) -> Result<CertifiedKey, String> {
     // Parse certificate chain from PEM string
     let mut cert_reader = std::io::BufReader::new(cert_pem.as_bytes());
     let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
@@ -215,10 +214,7 @@ pub fn load_certified_key_from_pem(
 /// Returns a `CertifiedKey` suitable for use with rustls, or a descriptive
 /// error string on failure.
 #[cfg(test)]
-pub fn load_certified_key(
-    cert_path: &str,
-    key_path: &str,
-) -> Result<CertifiedKey, String> {
+pub fn load_certified_key(cert_path: &str, key_path: &str) -> Result<CertifiedKey, String> {
     // Load certificate chain
     let cert_file = File::open(cert_path)
         .map_err(|e| format!("failed to open cert file '{}': {}", cert_path, e))?;
@@ -261,9 +257,7 @@ pub fn load_certified_key(
 /// Called from `main.rs` to create the `ServerConfig` that is passed to
 /// the network stack's TLS acceptor. The resolver
 /// is consulted on every TLS handshake, enabling lock-free cert hot-reload.
-pub fn build_reloadable_tls_config(
-    resolver: Arc<ReloadableCertResolver>,
-) -> ServerConfig {
+pub fn build_reloadable_tls_config(resolver: Arc<ReloadableCertResolver>) -> ServerConfig {
     let mut config = ServerConfig::builder_with_protocol_versions(&[
         &rustls::version::TLS12,
         &rustls::version::TLS13,
@@ -312,10 +306,15 @@ impl rustls::server::danger::ClientCertVerifier for InsecureFallbackVerifier {
         intermediates: &[rustls_pki_types::CertificateDer<'_>],
         now: rustls_pki_types::UnixTime,
     ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
-        match self.inner.verify_client_cert(end_entity, intermediates, now) {
+        match self
+            .inner
+            .verify_client_cert(end_entity, intermediates, now)
+        {
             Ok(v) => Ok(v),
             Err(e) => {
-                log::debug!("client certificate did not validate; accepting (AllowInsecureFallback): {e}");
+                log::debug!(
+                    "client certificate did not validate; accepting (AllowInsecureFallback): {e}"
+                );
                 Ok(rustls::server::danger::ClientCertVerified::assertion())
             }
         }
@@ -363,7 +362,9 @@ impl rustls::server::danger::ClientCertVerifier for RejectAllClientCerts {
         _intermediates: &[rustls_pki_types::CertificateDer<'_>],
         _now: rustls_pki_types::UnixTime,
     ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
-        Err(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer))
+        Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer,
+        ))
     }
 
     fn verify_tls12_signature(
@@ -372,7 +373,12 @@ impl rustls::server::danger::ClientCertVerifier for RejectAllClientCerts {
         cert: &rustls_pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
@@ -381,11 +387,18 @@ impl rustls::server::danger::ClientCertVerifier for RejectAllClientCerts {
         cert: &rustls_pki_types::CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.provider.signature_verification_algorithms.supported_schemes()
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -405,7 +418,10 @@ pub fn build_client_cert_verifier(
             match cert {
                 Ok(der) => {
                     if let Err(e) = roots.add(der) {
-                        error!("port {}: skipping CA certificate that is not a valid trust anchor: {e}", spec.port);
+                        error!(
+                            "port {}: skipping CA certificate that is not a valid trust anchor: {e}",
+                            spec.port
+                        );
                     }
                 }
                 Err(e) => error!("port {}: skipping unparseable CA PEM: {e}", spec.port),
@@ -417,21 +433,33 @@ pub fn build_client_cert_verifier(
             "port {}: client certificate validation has no usable CA certificate; rejecting all client certificates",
             spec.port
         );
-        Arc::new(RejectAllClientCerts { provider: Arc::new(provider) })
+        Arc::new(RejectAllClientCerts {
+            provider: Arc::new(provider),
+        })
     } else {
-        match rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::new(provider.clone()))
-            .build()
+        match rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(provider.clone()),
+        )
+        .build()
         {
             Ok(v) => v,
             Err(e) => {
-                error!("port {}: failed to build client certificate verifier ({e}); rejecting all client certificates", spec.port);
-                Arc::new(RejectAllClientCerts { provider: Arc::new(provider) })
+                error!(
+                    "port {}: failed to build client certificate verifier ({e}); rejecting all client certificates",
+                    spec.port
+                );
+                Arc::new(RejectAllClientCerts {
+                    provider: Arc::new(provider),
+                })
             }
         }
     };
     match spec.mode {
         ClientValidationMode::AllowValidOnly => strict,
-        ClientValidationMode::AllowInsecureFallback => Arc::new(InsecureFallbackVerifier { inner: strict }),
+        ClientValidationMode::AllowInsecureFallback => {
+            Arc::new(InsecureFallbackVerifier { inner: strict })
+        }
     }
 }
 
@@ -462,7 +490,10 @@ pub fn build_port_configs(
         .iter()
         .map(|spec| {
             let verifier = build_client_cert_verifier(spec);
-            (spec.port, Arc::new(build_client_auth_tls_config(Arc::clone(resolver), verifier)))
+            (
+                spec.port,
+                Arc::new(build_client_auth_tls_config(Arc::clone(resolver), verifier)),
+            )
         })
         .collect()
 }
@@ -481,7 +512,10 @@ pub struct PortServerConfigs {
 
 impl PortServerConfigs {
     pub fn store(&self, configs: hashbrown::HashMap<u16, Arc<ServerConfig>>) {
-        info!("client certificate validation active on {} HTTPS port(s)", configs.len());
+        info!(
+            "client certificate validation active on {} HTTPS port(s)",
+            configs.len()
+        );
         self.by_port.store(Arc::new(configs));
     }
 
@@ -566,10 +600,15 @@ pub fn start_tls_cert_hot_reload(
 ) {
     std::thread::spawn(move || {
         info!("TLS cert hot-reload thread started");
-        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
             Ok(rt) => rt,
             Err(e) => {
-                error!("TLS cert hot-reload: failed to build runtime: {e}; certs will not hot-reload");
+                error!(
+                    "TLS cert hot-reload: failed to build runtime: {e}; certs will not hot-reload"
+                );
                 return;
             }
         };
@@ -601,8 +640,10 @@ pub fn start_tls_cert_hot_reload(
                 continue;
             }
 
-            info!("TLS cert hot-reload: {} certificate(s) detected, validating...",
-                current.entries.len());
+            info!(
+                "TLS cert hot-reload: {} certificate(s) detected, validating...",
+                current.entries.len()
+            );
 
             let mut entries = Vec::new();
             let mut shortest_expiry: Option<f64> = None;
@@ -610,12 +651,13 @@ pub fn start_tls_cert_hot_reload(
             for entry in &current.entries {
                 match load_certified_key_from_pem(&entry.cert_pem, &entry.key_pem) {
                     Ok(certified_key) => {
-                        info!("TLS cert hot-reload: loaded cert for hostname='{}'",
-                            entry.hostname);
+                        info!(
+                            "TLS cert hot-reload: loaded cert for hostname='{}'",
+                            entry.hostname
+                        );
                         if let Some(expiry) = read_cert_expiry_from_pem(&entry.cert_pem) {
-                            shortest_expiry = Some(
-                                shortest_expiry.map_or(expiry, |prev: f64| prev.min(expiry))
-                            );
+                            shortest_expiry =
+                                Some(shortest_expiry.map_or(expiry, |prev: f64| prev.min(expiry)));
                         }
                         entries.push((entry.hostname.clone(), certified_key));
                     }
@@ -638,8 +680,11 @@ pub fn start_tls_cert_hot_reload(
 
                 if let Some(expiry) = shortest_expiry {
                     metrics.tls_cert_expiry_seconds.set(expiry);
-                    info!("TLS cert hot-reload: loaded {} cert(s), shortest expiry_ts={}",
-                        current.entries.len(), expiry);
+                    info!(
+                        "TLS cert hot-reload: loaded {} cert(s), shortest expiry_ts={}",
+                        current.entries.len(),
+                        expiry
+                    );
                 }
             } else {
                 error!("TLS cert hot-reload: ALL certificates invalid, keeping current certs");
@@ -766,7 +811,10 @@ pub fn build_backend_tls_client_config(
     for der in info.ca_certs_der.iter() {
         let cert = rustls_pki_types::CertificateDer::from(der.clone());
         if let Err(e) = roots.add(cert) {
-            error!("BackendTLSPolicy ({}): skipping invalid CA trust anchor: {e}", info.hostname);
+            error!(
+                "BackendTLSPolicy ({}): skipping invalid CA trust anchor: {e}",
+                info.hostname
+            );
         }
     }
     if roots.is_empty() {
@@ -783,12 +831,10 @@ pub fn build_backend_tls_client_config(
     let with_verifier = if info.subject_alt_names.is_empty() {
         base.with_root_certificates(Arc::new(roots))
     } else {
-        let delegate = rustls::client::WebPkiServerVerifier::builder_with_provider(
-            Arc::new(roots),
-            provider,
-        )
-        .build()
-        .map_err(|e| format!("failed to build WebPKI server verifier: {e}"))?;
+        let delegate =
+            rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|e| format!("failed to build WebPKI server verifier: {e}"))?;
         let verifier = Arc::new(SanCheckingVerifier::new(
             delegate,
             Arc::clone(&info.subject_alt_names),
@@ -900,7 +946,11 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         let cert_path = write_temp_file("cert.pem", TEST_CERT_PEM);
         let key_path = write_temp_file("key.pem", TEST_KEY_PEM);
         let result = load_certified_key(&cert_path, &key_path);
-        assert!(result.is_ok(), "should load valid cert+key: {:?}", result.err());
+        assert!(
+            result.is_ok(),
+            "should load valid cert+key: {:?}",
+            result.err()
+        );
         let ck = result.unwrap();
         assert!(!ck.cert.is_empty(), "cert chain should not be empty");
     }
@@ -915,7 +965,10 @@ mlMFuOUI1YNH4Hyldg8G3cWE
 
     #[test]
     fn test_load_certified_key_missing_file() {
-        let result = load_certified_key("/tmp/nonexistent-tls-cert-99999.pem", "/tmp/nonexistent-tls-key-99999.pem");
+        let result = load_certified_key(
+            "/tmp/nonexistent-tls-cert-99999.pem",
+            "/tmp/nonexistent-tls-key-99999.pem",
+        );
         assert!(result.is_err(), "should fail with missing files");
     }
 
@@ -971,7 +1024,11 @@ mlMFuOUI1YNH4Hyldg8G3cWE
     #[test]
     fn test_load_certified_key_from_pem_valid() {
         let result = load_certified_key_from_pem(TEST_CERT_PEM, TEST_KEY_PEM);
-        assert!(result.is_ok(), "should load valid cert+key from PEM strings: {:?}", result.err());
+        assert!(
+            result.is_ok(),
+            "should load valid cert+key from PEM strings: {:?}",
+            result.err()
+        );
         let ck = result.unwrap();
         assert!(!ck.cert.is_empty(), "cert chain should not be empty");
     }
@@ -1002,17 +1059,23 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         let after = resolver.certified_key.load_full();
         let after_ptr = Arc::as_ptr(&after);
 
-        assert_ne!(before_ptr, after_ptr, "swap should produce a different Arc pointer");
+        assert_ne!(
+            before_ptr, after_ptr,
+            "swap should produce a different Arc pointer"
+        );
     }
 
     #[test]
     fn test_generate_self_signed_cert_produces_valid_pem() {
-        let (cert_pem, key_pem) = generate_self_signed_cert()
-            .expect("self-signed cert generation should not fail");
+        let (cert_pem, key_pem) =
+            generate_self_signed_cert().expect("self-signed cert generation should not fail");
         // Must be loadable as a CertifiedKey
         let ck = load_certified_key_from_pem(&cert_pem, &key_pem)
             .expect("self-signed cert should produce valid CertifiedKey");
-        assert!(!ck.cert.is_empty(), "self-signed cert chain should not be empty");
+        assert!(
+            !ck.cert.is_empty(),
+            "self-signed cert chain should not be empty"
+        );
     }
 
     #[test]
@@ -1041,7 +1104,10 @@ mlMFuOUI1YNH4Hyldg8G3cWE
     fn test_read_cert_expiry_from_pem_returns_timestamp() {
         let expiry = read_cert_expiry_from_pem(TEST_CERT_PEM);
         assert!(expiry.is_some(), "should parse expiry from valid PEM");
-        assert!(expiry.unwrap() > 0.0, "expiry should be a positive timestamp");
+        assert!(
+            expiry.unwrap() > 0.0,
+            "expiry should be a positive timestamp"
+        );
     }
 
     #[test]
@@ -1212,15 +1278,21 @@ mod fingerprint_tests {
     fn rotated_cert_of_identical_length_changes_the_fingerprint() {
         let a = [entry("", "-----CERT-A-----", "-----KEY-A-----")];
         let b = [entry("", "-----CERT-B-----", "-----KEY-A-----")];
-        assert_eq!(a[0].cert_pem.len(), b[0].cert_pem.len(), "same length by construction");
+        assert_eq!(
+            a[0].cert_pem.len(),
+            b[0].cert_pem.len(),
+            "same length by construction"
+        );
         assert_ne!(tls_entries_fingerprint(&a), tls_entries_fingerprint(&b));
         // Same content, any order => same fingerprint.
         let two = [entry("x", "c1", "k1"), entry("y", "c2", "k2")];
         let two_rev = [entry("y", "c2", "k2"), entry("x", "c1", "k1")];
-        assert_eq!(tls_entries_fingerprint(&two), tls_entries_fingerprint(&two_rev));
+        assert_eq!(
+            tls_entries_fingerprint(&two),
+            tls_entries_fingerprint(&two_rev)
+        );
         assert_eq!(tls_entries_fingerprint(&[]), 0);
     }
-
 
     // -----------------------------------------------------------------------
     // Frontend client certificate validation
@@ -1228,17 +1300,23 @@ mod fingerprint_tests {
 
     /// A CA plus one leaf it signed: (ca_pem, leaf_cert_pem, leaf_key_pem).
     fn ca_signed_pair(cn: &str, client_auth: bool) -> (String, String, String) {
-        use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair,
+        };
         let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        ca_params.distinguished_name.push(DnType::CommonName, format!("{cn} CA"));
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, format!("{cn} CA"));
         let ca_key = KeyPair::generate().unwrap();
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
         let ca_pem = ca_cert.pem();
         let issuer = Issuer::new(ca_params, ca_key);
 
         let mut leaf = CertificateParams::new(vec![cn.to_string()]).unwrap();
-        leaf.distinguished_name.push(DnType::CommonName, cn.to_string());
+        leaf.distinguished_name
+            .push(DnType::CommonName, cn.to_string());
         leaf.extended_key_usages = vec![if client_auth {
             ExtendedKeyUsagePurpose::ClientAuth
         } else {
@@ -1250,7 +1328,11 @@ mod fingerprint_tests {
     }
 
     fn spec(port: u16, ca_pems: Vec<String>, mode: ClientValidationMode) -> PortClientValidation {
-        PortClientValidation { port, ca_cert_pems: ca_pems, mode }
+        PortClientValidation {
+            port,
+            ca_cert_pems: ca_pems,
+            mode,
+        }
     }
 
     /// Run a full TLS handshake over an in-memory pipe. Returns the server
@@ -1268,13 +1350,20 @@ mod fingerprint_tests {
         let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
         let client_config = match client_cert {
             Some((cert_pem, key_pem)) => {
-                let certs: Vec<_> = rustls_pemfile::certs(&mut cert_pem.as_bytes()).map(|c| c.unwrap()).collect();
-                let key = rustls_pemfile::private_key(&mut key_pem.as_bytes()).unwrap().unwrap();
+                let certs: Vec<_> = rustls_pemfile::certs(&mut cert_pem.as_bytes())
+                    .map(|c| c.unwrap())
+                    .collect();
+                let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
+                    .unwrap()
+                    .unwrap();
                 builder.with_client_auth_cert(certs, key).unwrap()
             }
             None => builder.with_no_client_auth(),
         };
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async move {
             let (client_io, server_io) = tokio::io::duplex(64 * 1024);
             let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
@@ -1286,9 +1375,14 @@ mod fingerprint_tests {
             let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
             let server = tokio::spawn(async move {
                 let result = async {
-                    let mut s = acceptor.accept(server_io).await.map_err(|e| e.to_string())?;
+                    let mut s = acceptor
+                        .accept(server_io)
+                        .await
+                        .map_err(|e| e.to_string())?;
                     let mut buf = [0u8; 1];
-                    tokio::io::AsyncReadExt::read_exact(&mut s, &mut buf).await.map_err(|e| e.to_string())?;
+                    tokio::io::AsyncReadExt::read_exact(&mut s, &mut buf)
+                        .await
+                        .map_err(|e| e.to_string())?;
                     Ok::<bool, String>(s.get_ref().1.peer_certificates().is_some())
                 }
                 .await;
@@ -1296,8 +1390,13 @@ mod fingerprint_tests {
                 result
             });
             let client = tokio::spawn(async move {
-                let mut c = connector.connect(name, client_io).await.map_err(|e| e.to_string())?;
-                tokio::io::AsyncWriteExt::write_all(&mut c, b"x").await.map_err(|e| e.to_string())?;
+                let mut c = connector
+                    .connect(name, client_io)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                tokio::io::AsyncWriteExt::write_all(&mut c, b"x")
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let _ = done_rx.await;
                 Ok::<(), String>(())
             });
@@ -1329,7 +1428,16 @@ mod fingerprint_tests {
         ));
         let (client_ca, client_cert, client_key) = ca_signed_pair("client", true);
         let (other_ca, other_cert, other_key) = ca_signed_pair("per-port-client", true);
-        Fixture { server_ca, resolver, client_ca, client_cert, client_key, other_ca, other_cert, other_key }
+        Fixture {
+            server_ca,
+            resolver,
+            client_ca,
+            client_cert,
+            client_key,
+            other_ca,
+            other_cert,
+            other_key,
+        }
     }
 
     #[test]
@@ -1337,14 +1445,35 @@ mod fingerprint_tests {
         let f = fixture();
         let cfg = Arc::new(build_client_auth_tls_config(
             Arc::clone(&f.resolver),
-            build_client_cert_verifier(&spec(443, vec![f.client_ca.clone()], ClientValidationMode::AllowValidOnly)),
+            build_client_cert_verifier(&spec(
+                443,
+                vec![f.client_ca.clone()],
+                ClientValidationMode::AllowValidOnly,
+            )),
         ));
 
-        assert_eq!(handshake(cfg.clone(), &f.server_ca, Some((&f.client_cert, &f.client_key))), Ok(true));
-        let other = handshake(cfg.clone(), &f.server_ca, Some((&f.other_cert, &f.other_key)));
-        assert!(other.is_err(), "certificate from another CA must be rejected: {other:?}");
+        assert_eq!(
+            handshake(
+                cfg.clone(),
+                &f.server_ca,
+                Some((&f.client_cert, &f.client_key))
+            ),
+            Ok(true)
+        );
+        let other = handshake(
+            cfg.clone(),
+            &f.server_ca,
+            Some((&f.other_cert, &f.other_key)),
+        );
+        assert!(
+            other.is_err(),
+            "certificate from another CA must be rejected: {other:?}"
+        );
         let none = handshake(cfg, &f.server_ca, None);
-        assert!(none.is_err(), "missing certificate must be rejected: {none:?}");
+        assert!(
+            none.is_err(),
+            "missing certificate must be rejected: {none:?}"
+        );
     }
 
     #[test]
@@ -1352,13 +1481,31 @@ mod fingerprint_tests {
         let f = fixture();
         let cfg = Arc::new(build_client_auth_tls_config(
             Arc::clone(&f.resolver),
-            build_client_cert_verifier(&spec(443, vec![f.client_ca.clone()], ClientValidationMode::AllowInsecureFallback)),
+            build_client_cert_verifier(&spec(
+                443,
+                vec![f.client_ca.clone()],
+                ClientValidationMode::AllowInsecureFallback,
+            )),
         ));
 
         // Valid: accepted and the certificate is visible to the server.
-        assert_eq!(handshake(cfg.clone(), &f.server_ca, Some((&f.client_cert, &f.client_key))), Ok(true));
+        assert_eq!(
+            handshake(
+                cfg.clone(),
+                &f.server_ca,
+                Some((&f.client_cert, &f.client_key))
+            ),
+            Ok(true)
+        );
         // Wrong CA: still accepted (the certificate is still presented).
-        assert_eq!(handshake(cfg.clone(), &f.server_ca, Some((&f.other_cert, &f.other_key))), Ok(true));
+        assert_eq!(
+            handshake(
+                cfg.clone(),
+                &f.server_ca,
+                Some((&f.other_cert, &f.other_key))
+            ),
+            Ok(true)
+        );
         // No certificate: accepted.
         assert_eq!(handshake(cfg, &f.server_ca, None), Ok(false));
     }
@@ -1368,7 +1515,14 @@ mod fingerprint_tests {
         let f = fixture();
         let cfg = Arc::new(build_reloadable_tls_config(Arc::clone(&f.resolver)));
         // A client willing to present a certificate is never asked for one.
-        assert_eq!(handshake(cfg.clone(), &f.server_ca, Some((&f.client_cert, &f.client_key))), Ok(false));
+        assert_eq!(
+            handshake(
+                cfg.clone(),
+                &f.server_ca,
+                Some((&f.client_cert, &f.client_key))
+            ),
+            Ok(false)
+        );
         assert_eq!(handshake(cfg, &f.server_ca, None), Ok(false));
     }
 
@@ -1377,9 +1531,20 @@ mod fingerprint_tests {
         let f = fixture();
         let cfg = Arc::new(build_client_auth_tls_config(
             Arc::clone(&f.resolver),
-            build_client_cert_verifier(&spec(443, vec!["not a pem".to_string()], ClientValidationMode::AllowValidOnly)),
+            build_client_cert_verifier(&spec(
+                443,
+                vec!["not a pem".to_string()],
+                ClientValidationMode::AllowValidOnly,
+            )),
         ));
-        assert!(handshake(cfg.clone(), &f.server_ca, Some((&f.client_cert, &f.client_key))).is_err());
+        assert!(
+            handshake(
+                cfg.clone(),
+                &f.server_ca,
+                Some((&f.client_cert, &f.client_key))
+            )
+            .is_err()
+        );
         assert!(handshake(cfg, &f.server_ca, None).is_err());
     }
 
@@ -1387,8 +1552,16 @@ mod fingerprint_tests {
     fn port_server_configs_pick_by_local_port() {
         let f = fixture();
         let specs = vec![
-            spec(443, vec![f.client_ca.clone()], ClientValidationMode::AllowValidOnly),
-            spec(8443, vec![f.other_ca.clone()], ClientValidationMode::AllowValidOnly),
+            spec(
+                443,
+                vec![f.client_ca.clone()],
+                ClientValidationMode::AllowValidOnly,
+            ),
+            spec(
+                8443,
+                vec![f.other_ca.clone()],
+                ClientValidationMode::AllowValidOnly,
+            ),
         ];
         let configs = build_port_configs(&specs, &f.resolver);
         assert_eq!(configs.len(), 2);
@@ -1398,31 +1571,91 @@ mod fingerprint_tests {
         let cfg_443 = chooser.config_for_port(443).expect("443 configured");
         let cfg_8443 = chooser.config_for_port(8443).expect("8443 configured");
         assert!(!Arc::ptr_eq(&cfg_443, &cfg_8443));
-        assert!(chooser.config_for_port(9443).is_none(), "ports without validation use the default config");
+        assert!(
+            chooser.config_for_port(9443).is_none(),
+            "ports without validation use the default config"
+        );
 
         // The per-port configs enforce their own CA: the 443 client is rejected on 8443.
-        assert_eq!(handshake(cfg_443.clone(), &f.server_ca, Some((&f.client_cert, &f.client_key))), Ok(true));
-        assert!(handshake(cfg_8443.clone(), &f.server_ca, Some((&f.client_cert, &f.client_key))).is_err());
-        assert_eq!(handshake(cfg_8443, &f.server_ca, Some((&f.other_cert, &f.other_key))), Ok(true));
+        assert_eq!(
+            handshake(
+                cfg_443.clone(),
+                &f.server_ca,
+                Some((&f.client_cert, &f.client_key))
+            ),
+            Ok(true)
+        );
+        assert!(
+            handshake(
+                cfg_8443.clone(),
+                &f.server_ca,
+                Some((&f.client_cert, &f.client_key))
+            )
+            .is_err()
+        );
+        assert_eq!(
+            handshake(cfg_8443, &f.server_ca, Some((&f.other_cert, &f.other_key))),
+            Ok(true)
+        );
     }
 
     #[test]
     fn client_validation_fingerprint_tracks_mode_ca_and_port() {
-        let base = vec![spec(443, vec!["A".to_string()], ClientValidationMode::AllowValidOnly)];
+        let base = vec![spec(
+            443,
+            vec!["A".to_string()],
+            ClientValidationMode::AllowValidOnly,
+        )];
         let same_other_order = vec![
-            spec(8443, vec!["B".to_string()], ClientValidationMode::AllowValidOnly),
-            spec(443, vec!["A".to_string()], ClientValidationMode::AllowValidOnly),
+            spec(
+                8443,
+                vec!["B".to_string()],
+                ClientValidationMode::AllowValidOnly,
+            ),
+            spec(
+                443,
+                vec!["A".to_string()],
+                ClientValidationMode::AllowValidOnly,
+            ),
         ];
         let two = vec![
-            spec(443, vec!["A".to_string()], ClientValidationMode::AllowValidOnly),
-            spec(8443, vec!["B".to_string()], ClientValidationMode::AllowValidOnly),
+            spec(
+                443,
+                vec!["A".to_string()],
+                ClientValidationMode::AllowValidOnly,
+            ),
+            spec(
+                8443,
+                vec!["B".to_string()],
+                ClientValidationMode::AllowValidOnly,
+            ),
         ];
-        assert_eq!(client_validation_fingerprint(&two), client_validation_fingerprint(&same_other_order));
-        assert_ne!(client_validation_fingerprint(&base), client_validation_fingerprint(&two));
-        let mode = vec![spec(443, vec!["A".to_string()], ClientValidationMode::AllowInsecureFallback)];
-        assert_ne!(client_validation_fingerprint(&base), client_validation_fingerprint(&mode));
-        let ca = vec![spec(443, vec!["C".to_string()], ClientValidationMode::AllowValidOnly)];
-        assert_ne!(client_validation_fingerprint(&base), client_validation_fingerprint(&ca));
+        assert_eq!(
+            client_validation_fingerprint(&two),
+            client_validation_fingerprint(&same_other_order)
+        );
+        assert_ne!(
+            client_validation_fingerprint(&base),
+            client_validation_fingerprint(&two)
+        );
+        let mode = vec![spec(
+            443,
+            vec!["A".to_string()],
+            ClientValidationMode::AllowInsecureFallback,
+        )];
+        assert_ne!(
+            client_validation_fingerprint(&base),
+            client_validation_fingerprint(&mode)
+        );
+        let ca = vec![spec(
+            443,
+            vec!["C".to_string()],
+            ClientValidationMode::AllowValidOnly,
+        )];
+        assert_ne!(
+            client_validation_fingerprint(&base),
+            client_validation_fingerprint(&ca)
+        );
         assert_eq!(client_validation_fingerprint(&[]), 0);
     }
 
@@ -1436,7 +1669,9 @@ mod fingerprint_tests {
     fn tls_config_offers_h2_and_http11() {
         let resolver = Arc::new(resolver_with_cert());
         let config = build_reloadable_tls_config(resolver);
-        assert_eq!(config.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+        assert_eq!(
+            config.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
     }
-
 }

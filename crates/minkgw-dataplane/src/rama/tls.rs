@@ -5,17 +5,19 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use rama::Service;
 use rama::crypto::pki_types::{CertificateDer, PrivateKeyDer};
 use rama::error::BoxError;
 use rama::extensions::ExtensionsRef;
 use rama::net::stream::SocketInfo;
 use rama::tcp::TcpStream;
 use rama::tls::client::{ClientAuth, ClientAuthData, TlsServerTrust, TlsServerTrustAnchors};
-use rama::tls::rustls::server::{DynamicConfigProvider, RustlsServerConfigExt, TlsAcceptorService, TlsStream};
+use rama::tls::rustls::server::{
+    DynamicConfigProvider, RustlsServerConfigExt, TlsAcceptorService, TlsStream,
+};
 use rama::tls::server::TlsServerConfig;
-use rama::Service;
-use rustls::client::danger::ServerCertVerifier;
 use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::ServerCertVerifier;
 use rustls::{RootCertStore, ServerConfig};
 
 use minkgw_dataplane_core::bootstrap::FrontendTls;
@@ -46,12 +48,18 @@ where
     type Error = BoxError;
 
     async fn serve(&self, stream: TcpStream) -> Result<Self::Output, Self::Error> {
-        let port = stream.extensions().get_ref::<SocketInfo>().and_then(|s| s.local_addr()).map(|a| a.port);
+        let port = stream
+            .extensions()
+            .get_ref::<SocketInfo>()
+            .and_then(|s| s.local_addr())
+            .map(|a| a.port);
         let config = port
             .and_then(|p| self.tls.port_configs.config_for_port(p))
             .unwrap_or_else(|| self.tls.server_config.clone());
         let tls_config = TlsServerConfig::new().with_dynamic_config(Arc::new(Fixed(config)));
-        TlsAcceptorService::new(tls_config, self.inner.clone(), true).serve(stream).await
+        TlsAcceptorService::new(tls_config, self.inner.clone(), true)
+            .serve(stream)
+            .await
     }
 }
 
@@ -61,7 +69,10 @@ where
 struct Fixed(Arc<ServerConfig>);
 
 impl DynamicConfigProvider for Fixed {
-    async fn get_config(&self, _client_hello: rustls::server::ClientHello<'_>) -> Result<Arc<ServerConfig>, BoxError> {
+    async fn get_config(
+        &self,
+        _client_hello: rustls::server::ClientHello<'_>,
+    ) -> Result<Arc<ServerConfig>, BoxError> {
         Ok(Arc::clone(&self.0))
     }
 }
@@ -81,8 +92,11 @@ pub fn upstream_tls_for(info: &BackendTlsInfo) -> Arc<UpstreamTls> {
 }
 
 fn build_upstream_tls(info: &BackendTlsInfo) -> UpstreamTls {
-    let certs: Vec<CertificateDer<'static>> =
-        info.ca_certs_der.iter().map(|der| CertificateDer::from(der.clone())).collect();
+    let certs: Vec<CertificateDer<'static>> = info
+        .ca_certs_der
+        .iter()
+        .map(|der| CertificateDer::from(der.clone()))
+        .collect();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for der in info.ca_certs_der.iter() {
         der.hash(&mut hasher);
@@ -101,8 +115,10 @@ fn build_upstream_tls(info: &BackendTlsInfo) -> UpstreamTls {
             .build()
             .ok()
             .map(|delegate| {
-                Arc::new(SanCheckingVerifier::new(delegate, Arc::clone(&info.subject_alt_names)))
-                    as Arc<dyn ServerCertVerifier>
+                Arc::new(SanCheckingVerifier::new(
+                    delegate,
+                    Arc::clone(&info.subject_alt_names),
+                )) as Arc<dyn ServerCertVerifier>
             })
     };
     let trust = match TlsServerTrustAnchors::try_new(certs) {
@@ -111,19 +127,29 @@ fn build_upstream_tls(info: &BackendTlsInfo) -> UpstreamTls {
         // BackendTlsEntry::Invalid), but if it did the default roots are the safe answer.
         Err(_) => TlsServerTrust::default_roots(),
     };
-    UpstreamTls { trust, verifier, key }
+    UpstreamTls {
+        trust,
+        verifier,
+        key,
+    }
 }
 
 /// The Gateway's backend client certificate as Rama's `ClientAuth`, built
 /// once and cached on the identity.
 pub fn client_auth_for(identity: &ClientIdentity) -> Arc<Option<ClientAuth>> {
     identity.stack.get_or_init(|| {
-        PrivateKeyDer::try_from(identity.key_der.clone()).ok().map(|private_key| {
-            ClientAuth::Single(ClientAuthData {
-                private_key,
-                cert_chain: identity.cert_chain_der.iter().map(|d| CertificateDer::from(d.clone())).collect(),
+        PrivateKeyDer::try_from(identity.key_der.clone())
+            .ok()
+            .map(|private_key| {
+                ClientAuth::Single(ClientAuthData {
+                    private_key,
+                    cert_chain: identity
+                        .cert_chain_der
+                        .iter()
+                        .map(|d| CertificateDer::from(d.clone()))
+                        .collect(),
+                })
             })
-        })
     })
 }
 
@@ -134,18 +160,36 @@ mod tests {
 
     fn self_signed_der() -> (Vec<Vec<u8>>, Vec<u8>) {
         let (cert_pem, key_pem) = generate_self_signed_cert().unwrap();
-        let chain = rustls_pemfile::certs(&mut cert_pem.as_bytes()).map(|c| c.unwrap().to_vec()).collect();
-        let key = rustls_pemfile::private_key(&mut key_pem.as_bytes()).unwrap().unwrap().secret_der().to_vec();
+        let chain = rustls_pemfile::certs(&mut cert_pem.as_bytes())
+            .map(|c| c.unwrap().to_vec())
+            .collect();
+        let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
+            .unwrap()
+            .unwrap()
+            .secret_der()
+            .to_vec();
         (chain, key)
     }
 
     #[test]
     fn san_check_matches_the_generated_localhost_name_only() {
         let (chain, _) = self_signed_der();
-        assert!(san_matches(&chain[0], &[("Hostname".into(), "localhost".into())]));
-        assert!(!san_matches(&chain[0], &[("Hostname".into(), "other".into())]));
-        assert!(!san_matches(&chain[0], &[("URI".into(), "localhost".into())]), "type must match too");
-        assert!(!san_matches(b"not a cert", &[("Hostname".into(), "localhost".into())]));
+        assert!(san_matches(
+            &chain[0],
+            &[("Hostname".into(), "localhost".into())]
+        ));
+        assert!(!san_matches(
+            &chain[0],
+            &[("Hostname".into(), "other".into())]
+        ));
+        assert!(
+            !san_matches(&chain[0], &[("URI".into(), "localhost".into())]),
+            "type must match too"
+        );
+        assert!(!san_matches(
+            b"not a cert",
+            &[("Hostname".into(), "localhost".into())]
+        ));
     }
 
     #[test]
@@ -169,7 +213,10 @@ mod tests {
         assert!(va.verifier.is_some(), "required SANs install the verifier");
         let vb = upstream_tls_for(&b);
         assert!(vb.verifier.is_none());
-        assert_ne!(va.key, vb.key, "different SAN requirements never share a pooled connection");
+        assert_ne!(
+            va.key, vb.key,
+            "different SAN requirements never share a pooled connection"
+        );
 
         let id = ClientIdentity::new(chain, key);
         let auth = client_auth_for(&id);

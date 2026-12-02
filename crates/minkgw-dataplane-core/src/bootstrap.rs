@@ -5,8 +5,8 @@
 //! A stack adapter calls [`bootstrap`] once and receives the handles it needs
 //! to serve traffic; nothing in here depends on which stack that is.
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -14,17 +14,17 @@ use hashbrown::HashMap;
 use log::{error, info, warn};
 use rustls::ServerConfig;
 
-use crate::config_receiver::{config_stream_loop, ProxyState, TlsCertSlot};
+use crate::config_receiver::{ProxyState, TlsCertSlot, config_stream_loop};
 use crate::l4_proxy::{self, Handoffs, L4Config, L4ConfigSlot};
 use crate::metrics::ProxyMetrics;
 use crate::outlier::{OutlierConfig, Outliers};
 use crate::readiness::Readiness;
+use crate::router;
 use crate::router::{ProxySnapshot, ServiceLbMap, SnapshotSlot};
 use crate::tls::{
-    build_reloadable_tls_config, generate_self_signed_cert, load_certified_key_from_pem,
-    start_tls_cert_hot_reload, PortServerConfigs, ReloadableCertResolver,
+    PortServerConfigs, ReloadableCertResolver, build_reloadable_tls_config,
+    generate_self_signed_cert, load_certified_key_from_pem, start_tls_cert_hot_reload,
 };
-use crate::router;
 
 /// Bound on accepted connections not yet picked up by the network stack (one
 /// queue each for HTTP and HTTPS). Beyond this the listener manager
@@ -105,7 +105,10 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
         })
     };
 
-    info!("waiting for first config from controller at {}", controller_addr);
+    info!(
+        "waiting for first config from controller at {}",
+        controller_addr
+    );
     let deadline = std::time::Instant::now() + FIRST_CONFIG_TIMEOUT;
     loop {
         if readiness.config_received.load(Ordering::Acquire) {
@@ -129,11 +132,15 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
     // HTTPS connections to the network stack over in-process channels on the
     // original socket, so the stack sees the real client address and port.
     let (http_tx, http_handoff) = tokio::sync::mpsc::channel::<std::net::TcpStream>(HANDOFF_QUEUE);
-    let (https_tx, https_handoff) = tokio::sync::mpsc::channel::<std::net::TcpStream>(HANDOFF_QUEUE);
+    let (https_tx, https_handoff) =
+        tokio::sync::mpsc::channel::<std::net::TcpStream>(HANDOFF_QUEUE);
     {
         let l4_cfg = l4_config.clone();
         let l4_lbs = lbs.clone();
-        let handoffs = Handoffs { http: http_tx, https: https_tx };
+        let handoffs = Handoffs {
+            http: http_tx,
+            https: https_tx,
+        };
         std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -187,8 +194,8 @@ fn frontend_tls(
                 "HTTPS listener using self-signed bootstrap certificate — no HTTPS listener \
                  certificate in the current config; replaced as soon as one arrives"
             );
-            let (cert_pem, key_pem) =
-                generate_self_signed_cert().map_err(|e| format!("failed to generate bootstrap cert: {e}"))?;
+            let (cert_pem, key_pem) = generate_self_signed_cert()
+                .map_err(|e| format!("failed to generate bootstrap cert: {e}"))?;
             load_certified_key_from_pem(&cert_pem, &key_pem)
                 .map_err(|e| format!("failed to parse self-signed bootstrap cert: {e}"))?
         }
@@ -207,7 +214,11 @@ fn frontend_tls(
         port_configs.clone(),
         metrics.clone(),
     );
-    Ok(FrontendTls { resolver, server_config, port_configs })
+    Ok(FrontendTls {
+        resolver,
+        server_config,
+        port_configs,
+    })
 }
 
 /// Log a fatal bootstrap error the way the process always has.

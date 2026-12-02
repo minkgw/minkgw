@@ -216,7 +216,11 @@ mod tests {
                 replicas: Some(replicas),
                 updated_replicas: Some(updated),
                 available_replicas: Some(available),
-                unavailable_replicas: if unavailable > 0 { Some(unavailable) } else { None },
+                unavailable_replicas: if unavailable > 0 {
+                    Some(unavailable)
+                } else {
+                    None
+                },
                 ..Default::default()
             }),
         }
@@ -280,7 +284,9 @@ mod tests {
         store
             .compiled_fingerprint
             .store(0x200, std::sync::atomic::Ordering::Release);
-        store.compiled_gateway_fingerprints.insert(gw.clone(), 0x200);
+        store
+            .compiled_gateway_fingerprints
+            .insert(gw.clone(), 0x200);
         // The single newly upgraded 2.0.0 replica ACKs the current fingerprint,
         // which is already sufficient for Gateway Programmed=True!
         assert!(store.record_applied("dp-new-1", gw.clone(), 0x200));
@@ -315,7 +321,9 @@ mod tests {
                     "expected deployment updatedReplicas pending reason, got: {reasons:?}"
                 );
                 assert!(
-                    reasons.iter().any(|r| r.contains("dp-old-1") && r.contains(OLD_IMAGE)),
+                    reasons
+                        .iter()
+                        .any(|r| r.contains("dp-old-1") && r.contains(OLD_IMAGE)),
                     "expected old Ready pod reason, got: {reasons:?}"
                 );
             }

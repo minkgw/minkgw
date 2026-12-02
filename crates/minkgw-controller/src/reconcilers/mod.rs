@@ -1,19 +1,19 @@
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 pub mod backend_tls_policy;
-pub mod policy_common;
-pub mod provisioner;
 pub mod configmap;
 pub mod endpointslice;
 pub mod gateway;
 pub mod gateway_class;
 pub mod grpc_route;
 pub mod http_route;
+pub mod l4_route;
 pub mod listener_set;
 pub mod namespace;
+pub mod policy_common;
+pub mod provisioner;
 pub mod reference_grant;
 pub mod secret;
 pub mod service;
-pub mod l4_route;
 pub mod tls_route;
 
 use crate::store::{ConfigStore, NamespacedName, ReferenceGrantState};
@@ -54,7 +54,12 @@ where
         backends.sort();
         backends.dedup();
     }
-    store.publish(crate::store::Event::Route { kind, key, parents, backends });
+    store.publish(crate::store::Event::Route {
+        kind,
+        key,
+        parents,
+        backends,
+    });
     true
 }
 
@@ -85,11 +90,17 @@ where
 /// controller manages. A route bound only to other implementations' (or not
 /// yet existing) parents is not stored: it is not ours to program or report
 /// on, and the parent's own event re-runs the route when it appears.
-pub fn any_parent_known(store: &crate::store::ConfigStore, prefs: &[crate::store::ParentRefState]) -> bool {
+pub fn any_parent_known(
+    store: &crate::store::ConfigStore,
+    prefs: &[crate::store::ParentRefState],
+) -> bool {
     prefs.iter().any(|p| parent_known(store, p))
 }
 
-pub fn parent_known(store: &crate::store::ConfigStore, pref: &crate::store::ParentRefState) -> bool {
+pub fn parent_known(
+    store: &crate::store::ConfigStore,
+    pref: &crate::store::ParentRefState,
+) -> bool {
     let key = crate::store::NamespacedName {
         namespace: pref.gateway_namespace.clone(),
         name: pref.gateway_name.clone(),
@@ -110,7 +121,10 @@ mod parent_known_tests {
         use crate::store::{Event, L4RouteState, RouteKind};
         let store = ConfigStore::new();
         let mut events = store.events.subscribe();
-        let key = NamespacedName { namespace: "apps".into(), name: "r".into() };
+        let key = NamespacedName {
+            namespace: "apps".into(),
+            name: "r".into(),
+        };
         let state = |gw: &str| L4RouteState {
             namespace: "apps".into(),
             parent_refs: vec![pref(ParentKind::Gateway, "infra", gw)],
@@ -119,12 +133,35 @@ mod parent_known_tests {
             creation_timestamp: None,
             resolved_refs_reason: None,
         };
-        assert!(super::store_route(&store, &store.tcp_routes, RouteKind::Tcp, key.clone(), state("a")));
-        assert!(matches!(events.try_recv().unwrap(), Event::Route { parents, .. } if parents == vec![(ParentKind::Gateway, NamespacedName { namespace: "infra".into(), name: "a".into() })]));
-        assert!(!super::store_route(&store, &store.tcp_routes, RouteKind::Tcp, key.clone(), state("a")), "unchanged");
+        assert!(super::store_route(
+            &store,
+            &store.tcp_routes,
+            RouteKind::Tcp,
+            key.clone(),
+            state("a")
+        ));
+        assert!(
+            matches!(events.try_recv().unwrap(), Event::Route { parents, .. } if parents == vec![(ParentKind::Gateway, NamespacedName { namespace: "infra".into(), name: "a".into() })])
+        );
+        assert!(
+            !super::store_route(
+                &store,
+                &store.tcp_routes,
+                RouteKind::Tcp,
+                key.clone(),
+                state("a")
+            ),
+            "unchanged"
+        );
         assert!(events.try_recv().is_err());
         // Re-pointed at Gateway b: a loses a route, b gains one; both are named.
-        assert!(super::store_route(&store, &store.tcp_routes, RouteKind::Tcp, key.clone(), state("b")));
+        assert!(super::store_route(
+            &store,
+            &store.tcp_routes,
+            RouteKind::Tcp,
+            key.clone(),
+            state("b")
+        ));
         match events.try_recv().unwrap() {
             Event::Route { parents, .. } => {
                 let names: Vec<&str> = parents.iter().map(|(_, k)| k.name.as_str()).collect();
@@ -132,9 +169,21 @@ mod parent_known_tests {
             }
             other => panic!("unexpected {other:?}"),
         }
-        assert!(super::remove_route(&store, &store.tcp_routes, RouteKind::Tcp, &key));
-        assert!(matches!(events.try_recv().unwrap(), Event::Route { parents, .. } if parents.len() == 1));
-        assert!(!super::remove_route(&store, &store.tcp_routes, RouteKind::Tcp, &key));
+        assert!(super::remove_route(
+            &store,
+            &store.tcp_routes,
+            RouteKind::Tcp,
+            &key
+        ));
+        assert!(
+            matches!(events.try_recv().unwrap(), Event::Route { parents, .. } if parents.len() == 1)
+        );
+        assert!(!super::remove_route(
+            &store,
+            &store.tcp_routes,
+            RouteKind::Tcp,
+            &key
+        ));
     }
 
     #[test]
@@ -144,15 +193,18 @@ mod parent_known_tests {
             BackendTLSPolicyValidation,
         };
         use crate::store::{
-            BackendRefState, Event, HTTPFilterState, HTTPRouteRuleState, HTTPRouteState,
-            RouteKind, RouteState,
+            BackendRefState, Event, HTTPFilterState, HTTPRouteRuleState, HTTPRouteState, RouteKind,
+            RouteState,
         };
         use kube::api::ObjectMeta;
         use std::sync::Arc;
 
         let store = ConfigStore::new();
         let mut events = store.events.subscribe();
-        let key = NamespacedName { namespace: "apps".into(), name: "rt".into() };
+        let key = NamespacedName {
+            namespace: "apps".into(),
+            name: "rt".into(),
+        };
         let mirror_policy = Arc::new(BackendTLSPolicy {
             metadata: ObjectMeta {
                 name: Some("mirror-btls".into()),
@@ -212,8 +264,14 @@ mod parent_known_tests {
 
         // RouteState::backend_refs exposes both primary and mirror Services with exact ports.
         let refs = route_with_mirror.backend_refs();
-        assert!(refs.iter().any(|b| b.namespace == "apps" && b.name == "primary-svc" && b.port == 8080));
-        assert!(refs.iter().any(|b| b.namespace == "apps" && b.name == "mirror-svc" && b.port == 8443));
+        assert!(
+            refs.iter()
+                .any(|b| b.namespace == "apps" && b.name == "primary-svc" && b.port == 8080)
+        );
+        assert!(
+            refs.iter()
+                .any(|b| b.namespace == "apps" && b.name == "mirror-svc" && b.port == 8443)
+        );
 
         // Storing the route publishes mirror-svc in Event::Route { backends }, waking mirror-btls.
         assert!(super::store_route(
@@ -230,7 +288,11 @@ mod parent_known_tests {
                 if backends.contains(&NamespacedName { namespace: "apps".into(), name: "mirror-svc".into() })
         ));
         assert_eq!(
-            crate::triggers::backend_tls_policies_for(&add_ev, std::slice::from_ref(&mirror_policy)).len(),
+            crate::triggers::backend_tls_policies_for(
+                &add_ev,
+                std::slice::from_ref(&mirror_policy)
+            )
+            .len(),
             1,
             "adding mirror filter must wake BackendTLSPolicy targeting mirror-svc"
         );
@@ -240,7 +302,10 @@ mod parent_known_tests {
         let mut route_without_mirror = route_with_mirror;
         route_without_mirror.rules[0].filters.clear();
         assert!(
-            !route_without_mirror.backend_refs().iter().any(|b| b.name == "mirror-svc"),
+            !route_without_mirror
+                .backend_refs()
+                .iter()
+                .any(|b| b.name == "mirror-svc"),
             "removed mirror must no longer appear in RouteState::backend_refs"
         );
         assert!(super::store_route(
@@ -282,7 +347,10 @@ mod parent_known_tests {
         // never in our store, so the route gets no entry from us.
         let store = ConfigStore::new();
         store.gateways.insert(
-            NamespacedName { namespace: "bench".into(), name: "minkgw".into() },
+            NamespacedName {
+                namespace: "bench".into(),
+                name: "minkgw".into(),
+            },
             GatewayState {
                 name: "minkgw".into(),
                 namespace: "bench".into(),
@@ -292,9 +360,18 @@ mod parent_known_tests {
                 allowed_listener_match_labels: Vec::new(),
             },
         );
-        assert!(parent_known(&store, &pref(ParentKind::Gateway, "bench", "minkgw")));
-        assert!(!parent_known(&store, &pref(ParentKind::Gateway, "bench", "agentgateway")));
-        assert!(!parent_known(&store, &pref(ParentKind::ListenerSet, "bench", "minkgw")), "kind matters");
+        assert!(parent_known(
+            &store,
+            &pref(ParentKind::Gateway, "bench", "minkgw")
+        ));
+        assert!(!parent_known(
+            &store,
+            &pref(ParentKind::Gateway, "bench", "agentgateway")
+        ));
+        assert!(
+            !parent_known(&store, &pref(ParentKind::ListenerSet, "bench", "minkgw")),
+            "kind matters"
+        );
     }
 }
 
@@ -327,9 +404,10 @@ pub fn hostname_matches(listener: &str, route: &str) -> bool {
     }
     // Route wildcard, listener exact: multi-level match allowed
     if let Some(r_suffix) = r.strip_prefix("*.")
-        && let Some(prefix) = l.strip_suffix(r_suffix).and_then(|p| p.strip_suffix('.')) {
-            return !prefix.is_empty();
-        }
+        && let Some(prefix) = l.strip_suffix(r_suffix).and_then(|p| p.strip_suffix('.'))
+    {
+        return !prefix.is_empty();
+    }
     false
 }
 
@@ -421,7 +499,15 @@ pub fn is_reference_allowed(
     to_kind: &str,
     to_name: Option<&str>,
 ) -> bool {
-    is_reference_allowed_from(grants, "gateway.networking.k8s.io", from_namespace, from_kind, to_namespace, to_kind, to_name)
+    is_reference_allowed_from(
+        grants,
+        "gateway.networking.k8s.io",
+        from_namespace,
+        from_kind,
+        to_namespace,
+        to_kind,
+        to_name,
+    )
 }
 
 /// [`is_reference_allowed`] for an explicit referencing API group.
@@ -455,10 +541,9 @@ pub fn is_reference_allowed_from(
                     if !to.group.is_empty() {
                         continue;
                     }
-                    if to.kind == to_kind
-                        && (to.name.is_none() || to.name.as_deref() == to_name) {
-                            return true;
-                        }
+                    if to.kind == to_kind && (to.name.is_none() || to.name.as_deref() == to_name) {
+                        return true;
+                    }
                 }
             }
         }

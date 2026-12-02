@@ -14,7 +14,7 @@ use rama::http::server::HttpServer;
 use rama::rt::Executor;
 use rama::tcp::server::TcpListener;
 
-use minkgw_dataplane_core::bootstrap::{fatal, Bootstrap};
+use minkgw_dataplane_core::bootstrap::{Bootstrap, fatal};
 use minkgw_dataplane_core::h2::{H2_CONNECTION_WINDOW, H2_STREAM_WINDOW};
 use minkgw_dataplane_core::runtime::worker_threads;
 

@@ -71,9 +71,11 @@ where
         match tokio::time::timeout(idle, reader.read(&mut buf)).await {
             Err(_elapsed) => {
                 // This direction is quiet; only give up if the other one is too.
-                let since_last = start.elapsed().saturating_sub(
-                    std::time::Duration::from_millis(last_activity.load(Ordering::Relaxed)),
-                );
+                let since_last = start
+                    .elapsed()
+                    .saturating_sub(std::time::Duration::from_millis(
+                        last_activity.load(Ordering::Relaxed),
+                    ));
                 if since_last >= idle {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
@@ -128,7 +130,10 @@ where
     match copy_bidirectional_idle(client, upstream, l4_idle_timeout()).await {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == ErrorKind::TimedOut => {
-            log::debug!("L4 session closed after {}s idle", l4_idle_timeout().as_secs());
+            log::debug!(
+                "L4 session closed after {}s idle",
+                l4_idle_timeout().as_secs()
+            );
             Ok(())
         }
         // A peer hanging up mid-stream (client closes after the handshake,
@@ -186,9 +191,7 @@ pub fn classify_client_hello(buf: &[u8]) -> ClientHelloPeek {
 ///
 /// `TcpStream::readable()` fires immediately while any bytes are queued, so a
 /// short sleep paces the re-peek when no new bytes have arrived.
-pub async fn peek_client_hello(
-    stream: &tokio::net::TcpStream,
-) -> std::io::Result<ClientHelloPeek> {
+pub async fn peek_client_hello(stream: &tokio::net::TcpStream) -> std::io::Result<ClientHelloPeek> {
     let mut buf = [0u8; CLIENT_HELLO_PEEK_BUF];
     let deadline = tokio::time::Instant::now() + CLIENT_HELLO_DEADLINE;
     let mut last_n = 0usize;
@@ -388,7 +391,11 @@ pub fn peek_sni(buf: &[u8]) -> Option<String> {
 #[derive(Debug)]
 pub enum MuxDecision {
     /// Forward the connection as-is to the backend (TLS passthrough).
-    Passthrough { namespace: String, service: String, port: u16 },
+    Passthrough {
+        namespace: String,
+        service: String,
+        port: u16,
+    },
     /// Forward the connection to the network stack's HTTPS listener (TLS termination for HTTPS/HTTPRoutes).
     Terminate,
     /// TLS Terminate mode for TLSRoute: decrypt TLS at the proxy and proxy to backend
@@ -542,11 +549,7 @@ fn lookup_route_in_listener<'a>(
 /// Resolve a backend address from the ServiceLbMap.
 ///
 /// Returns the backend address as "ip:port" or None if no endpoints found.
-pub fn resolve_backend(
-    lbs: &ServiceLbMap,
-    service: &str,
-    port: u16,
-) -> Option<String> {
+pub fn resolve_backend(lbs: &ServiceLbMap, service: &str, port: u16) -> Option<String> {
     let guard = lbs.load();
     let key = (Arc::from(service), port);
     Some(guard.get(&key)?.select()?.to_string())
@@ -759,7 +762,10 @@ async fn accept_loop(
         let permit = match L4_CONNECTION_SEMAPHORE.clone().try_acquire_owned() {
             Ok(p) => p,
             Err(_) => {
-                warn!("L4 connection limit reached (10000), dropping connection from {}", peer);
+                warn!(
+                    "L4 connection limit reached (10000), dropping connection from {}",
+                    peer
+                );
                 drop(stream);
                 continue;
             }
@@ -771,7 +777,10 @@ async fn accept_loop(
         tokio::spawn(async move {
             let _permit = permit; // held for connection duration
             if let Err(e) = handle_l4_connection(stream, peer, port, &cfg, &lb, &handoffs).await {
-                warn!("L4 proxy: connection from {} on port {} failed: {}", peer, port, e);
+                warn!(
+                    "L4 proxy: connection from {} on port {} failed: {}",
+                    peer, port, e
+                );
             }
         });
     }
@@ -794,18 +803,28 @@ pub async fn run_l4_proxy(l4_config: L4ConfigSlot, lbs: ServiceLbMap, handoffs: 
     let mut bound: HashMap<u16, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut bound_udp: HashMap<u16, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut warned_bind_failure: std::collections::HashSet<u16> = std::collections::HashSet::new();
-    let mut warned_udp_bind_failure: std::collections::HashSet<u16> = std::collections::HashSet::new();
+    let mut warned_udp_bind_failure: std::collections::HashSet<u16> =
+        std::collections::HashSet::new();
     let mut last_cfg: Option<Arc<L4Config>> = None;
 
     loop {
         let cfg = l4_config.load_full();
-        let cfg_changed = last_cfg.as_ref().is_none_or(|prev| !Arc::ptr_eq(prev, &cfg));
-        let any_dead = bound.values().chain(bound_udp.values()).any(|h| h.is_finished());
+        let cfg_changed = last_cfg
+            .as_ref()
+            .is_none_or(|prev| !Arc::ptr_eq(prev, &cfg));
+        let any_dead = bound
+            .values()
+            .chain(bound_udp.values())
+            .any(|h| h.is_finished());
 
         if cfg_changed || any_dead {
             // UDP listeners.
             let desired_udp = desired_udp_ports(&cfg);
-            let stale_udp: Vec<u16> = bound_udp.keys().copied().filter(|p| !desired_udp.contains(p)).collect();
+            let stale_udp: Vec<u16> = bound_udp
+                .keys()
+                .copied()
+                .filter(|p| !desired_udp.contains(p))
+                .collect();
             for port in stale_udp {
                 if let Some(h) = bound_udp.remove(&port) {
                     h.abort();
@@ -832,7 +851,10 @@ pub async fn run_l4_proxy(l4_config: L4ConfigSlot, lbs: ServiceLbMap, handoffs: 
                     }
                     Err(e) => {
                         if warned_udp_bind_failure.insert(port) {
-                            warn!("L4 proxy: failed to bind UDP port {} ({}); will retry", port, e);
+                            warn!(
+                                "L4 proxy: failed to bind UDP port {} ({}); will retry",
+                                port, e
+                            );
                         }
                     }
                 }
@@ -903,16 +925,25 @@ async fn handle_l4_connection(
     match port_role(&cfg, port) {
         PortRole::Tcp => {
             let Some(target) = cfg.tcp_proxy.get(&port) else {
-                log::debug!("L4 proxy: TCP listener on port {port} has no TCPRoute yet; dropping {peer}");
+                log::debug!(
+                    "L4 proxy: TCP listener on port {port} has no TCPRoute yet; dropping {peer}"
+                );
                 drop(stream);
                 return Ok(());
             };
-            let backend = target
-                .select()
-                .ok_or_else(|| format!("TCP route on port {port} has no backend with weight > 0"))?;
-            let addr = resolve_backend(lbs, &backend.service, backend.port)
-                .ok_or_else(|| format!("no endpoints for TCP backend {}:{}", backend.service, backend.port))?;
-            info!("L4 proxy: TCP connection from {} -> {} ({})", peer, addr, backend.service);
+            let backend = target.select().ok_or_else(|| {
+                format!("TCP route on port {port} has no backend with weight > 0")
+            })?;
+            let addr = resolve_backend(lbs, &backend.service, backend.port).ok_or_else(|| {
+                format!(
+                    "no endpoints for TCP backend {}:{}",
+                    backend.service, backend.port
+                )
+            })?;
+            info!(
+                "L4 proxy: TCP connection from {} -> {} ({})",
+                peer, addr, backend.service
+            );
             let upstream = connect_upstream(&addr).await?;
             proxy_streams(stream, upstream).await?;
             Ok(())
@@ -929,15 +960,23 @@ async fn handle_l4_connection(
             let sni = match peek_client_hello(&stream).await? {
                 ClientHelloPeek::Complete(sni) => sni,
                 ClientHelloPeek::Incomplete => {
-                    log::debug!("L4 proxy: ClientHello from {} incomplete after deadline", peer);
+                    log::debug!(
+                        "L4 proxy: ClientHello from {} incomplete after deadline",
+                        peer
+                    );
                     None
                 }
                 ClientHelloPeek::NotTls => None,
             };
             match sni_mux_decision_for_port(&cfg, sni.as_deref(), port) {
-                MuxDecision::Passthrough { namespace, service, port: backend_port } => {
-                    let addr = resolve_namespaced_backend(&cfg, lbs, &namespace, &service, backend_port)
-                        .ok_or_else(|| {
+                MuxDecision::Passthrough {
+                    namespace,
+                    service,
+                    port: backend_port,
+                } => {
+                    let addr =
+                        resolve_namespaced_backend(&cfg, lbs, &namespace, &service, backend_port)
+                            .ok_or_else(|| {
                             format!(
                                 "no endpoints for TLS backend {}/{}:{} (SNI={:?})",
                                 namespace, service, backend_port, sni
@@ -947,7 +986,12 @@ async fn handle_l4_connection(
                     let upstream = connect_upstream(&addr).await?;
                     proxy_streams(stream, upstream).await?;
                 }
-                MuxDecision::TlsTerminate { namespace, service, port: backend_port, cert } => {
+                MuxDecision::TlsTerminate {
+                    namespace,
+                    service,
+                    port: backend_port,
+                    cert,
+                } => {
                     let backend_tls = match crate::router::lookup_backend_tls_entry(
                         &cfg.backend_tls,
                         &namespace,
@@ -978,8 +1022,9 @@ async fn handle_l4_connection(
                             Some((info.hostname.to_string(), client_config))
                         }
                     };
-                    let addr = resolve_namespaced_backend(&cfg, lbs, &namespace, &service, backend_port)
-                        .ok_or_else(|| {
+                    let addr =
+                        resolve_namespaced_backend(&cfg, lbs, &namespace, &service, backend_port)
+                            .ok_or_else(|| {
                             format!(
                                 "no endpoints for TLS terminate backend {}/{}:{} (SNI={:?})",
                                 namespace, service, backend_port, sni
@@ -1095,20 +1140,31 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<std::net::TcpStream>(1);
         hand_off_to_stack(accepted, &tx).await.unwrap();
-        let handed = rx.recv().await.expect("stream delivered to the HTTPS service");
+        let handed = rx
+            .recv()
+            .await
+            .expect("stream delivered to the HTTPS service");
         assert_eq!(handed.peer_addr().unwrap(), client_addr);
         let mut handed = tokio::net::TcpStream::from_std(handed).unwrap();
         let mut buf = [0u8; 8];
-        let n = tokio::io::AsyncReadExt::read(&mut handed, &mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"\x16\x03\x01hello", "peeked bytes must survive the hand-off");
+        let n = tokio::io::AsyncReadExt::read(&mut handed, &mut buf)
+            .await
+            .unwrap();
+        assert_eq!(
+            &buf[..n],
+            b"\x16\x03\x01hello",
+            "peeked bytes must survive the hand-off"
+        );
     }
 
     #[test]
     fn desired_ports_include_http_and_https_listeners_and_skip_reserved() {
         let mut cfg = L4Config::default();
-        cfg.http_ports.extend([80, 8080, 9090 /* metrics: reserved */]);
+        cfg.http_ports
+            .extend([80, 8080, 9090 /* metrics: reserved */]);
         cfg.https_ports.extend([443, 8443]);
-        cfg.tcp_proxy.insert(9300, Arc::new(L4RouteTarget::new(vec![])));
+        cfg.tcp_proxy
+            .insert(9300, Arc::new(L4RouteTarget::new(vec![])));
         let ports = desired_l4_ports(&cfg);
         assert_eq!(
             ports.into_iter().collect::<Vec<_>>(),
@@ -1135,7 +1191,8 @@ mod tests {
         let mut cfg = L4Config::default();
         cfg.http_ports.insert(80);
         cfg.https_ports.insert(443);
-        cfg.tcp_proxy.insert(9300, Arc::new(L4RouteTarget::new(vec![])));
+        cfg.tcp_proxy
+            .insert(9300, Arc::new(L4RouteTarget::new(vec![])));
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "*.example.com".into(),
             routes: HashMap::new(),
@@ -1158,7 +1215,10 @@ mod tests {
     fn sni_decision_is_scoped_to_the_listener_port() {
         let mut cfg = L4Config::default();
         let mut routes = HashMap::new();
-        routes.insert("abc.example.com".to_string(), TlsBackendTarget::new("", "tls-backend", 443));
+        routes.insert(
+            "abc.example.com".to_string(),
+            TlsBackendTarget::new("", "tls-backend", 443),
+        );
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "*.example.com".into(),
             routes,
@@ -1188,7 +1248,10 @@ mod tests {
         let lbs: ServiceLbMap = Arc::new(ArcSwap::from_pointee(HashMap::new()));
         let (http_tx, mut http_rx) = tokio::sync::mpsc::channel::<std::net::TcpStream>(1);
         let (https_tx, mut https_rx) = tokio::sync::mpsc::channel::<std::net::TcpStream>(1);
-        let handoffs = Handoffs { http: http_tx, https: https_tx };
+        let handoffs = Handoffs {
+            http: http_tx,
+            https: https_tx,
+        };
 
         let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = front.local_addr().unwrap();
@@ -1196,13 +1259,23 @@ mod tests {
         let (accepted, peer) = front.accept().await.unwrap();
         client.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
 
-        handle_l4_connection(accepted, peer, 8080, &slot, &lbs, &handoffs).await.unwrap();
-        let handed = http_rx.try_recv().expect("HTTP port goes to the HTTP service");
+        handle_l4_connection(accepted, peer, 8080, &slot, &lbs, &handoffs)
+            .await
+            .unwrap();
+        let handed = http_rx
+            .try_recv()
+            .expect("HTTP port goes to the HTTP service");
         assert!(https_rx.try_recv().is_err());
         let mut handed = tokio::net::TcpStream::from_std(handed).unwrap();
         let mut buf = [0u8; 16];
-        let n = tokio::io::AsyncReadExt::read(&mut handed, &mut buf).await.unwrap();
-        assert_eq!(&buf[..n], b"GET / HTTP/1.1\r\n", "no bytes consumed before hand-off");
+        let n = tokio::io::AsyncReadExt::read(&mut handed, &mut buf)
+            .await
+            .unwrap();
+        assert_eq!(
+            &buf[..n],
+            b"GET / HTTP/1.1\r\n",
+            "no bytes consumed before hand-off"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1221,9 +1294,13 @@ mod tests {
     #[tokio::test]
     async fn backend_connect_preserves_refusal() {
         let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
-        let err = with_connect_timeout("test", UPSTREAM_CONNECT_TIMEOUT, std::future::ready(Err(refused)))
-            .await
-            .unwrap_err();
+        let err = with_connect_timeout(
+            "test",
+            UPSTREAM_CONNECT_TIMEOUT,
+            std::future::ready(Err(refused)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
     }
 
@@ -1245,7 +1322,9 @@ mod tests {
         let (accepted, _) = front.accept().await.unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel::<std::net::TcpStream>(1);
         drop(rx);
-        let err = hand_off_to_stack(accepted, &tx).await.expect_err("closed receiver must error");
+        let err = hand_off_to_stack(accepted, &tx)
+            .await
+            .expect_err("closed receiver must error");
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
     }
 
@@ -1402,8 +1481,14 @@ mod tests {
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "*.example.com".to_string(),
             routes: HashMap::from([
-                ("secure.example.com".to_string(), TlsBackendTarget::new("default", "backend-svc.default", 443)),
-                ("api.example.com".to_string(), TlsBackendTarget::new("default", "api-svc.default", 8443)),
+                (
+                    "secure.example.com".to_string(),
+                    TlsBackendTarget::new("default", "backend-svc.default", 443),
+                ),
+                (
+                    "api.example.com".to_string(),
+                    TlsBackendTarget::new("default", "api-svc.default", 8443),
+                ),
             ]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
@@ -1413,7 +1498,11 @@ mod tests {
         let routes = &cfg.tls_listeners[0].routes;
         assert_eq!(
             routes.get("secure.example.com"),
-            Some(&TlsBackendTarget::new("default", "backend-svc.default", 443))
+            Some(&TlsBackendTarget::new(
+                "default",
+                "backend-svc.default",
+                443
+            ))
         );
         assert_eq!(
             routes.get("api.example.com"),
@@ -1426,7 +1515,11 @@ mod tests {
         Arc::new(L4RouteTarget::new(
             backends
                 .iter()
-                .map(|(s, p, w)| L4Backend { service: (*s).to_string(), port: *p, weight: *w })
+                .map(|(s, p, w)| L4Backend {
+                    service: (*s).to_string(),
+                    port: *p,
+                    weight: *w,
+                })
                 .collect(),
         ))
     }
@@ -1434,13 +1527,18 @@ mod tests {
     #[test]
     fn test_l4_config_tcp_proxy_lookup() {
         let mut cfg = L4Config::default();
-        cfg.tcp_proxy.insert(5432, tcp_target(&[("pg-svc.default", 5432, 1)]));
-        cfg.tcp_proxy.insert(6379, tcp_target(&[("redis-svc.default", 6379, 1)]));
+        cfg.tcp_proxy
+            .insert(5432, tcp_target(&[("pg-svc.default", 5432, 1)]));
+        cfg.tcp_proxy
+            .insert(6379, tcp_target(&[("redis-svc.default", 6379, 1)]));
 
         let pg = cfg.tcp_proxy.get(&5432).unwrap().select().unwrap();
         assert_eq!((pg.service.as_str(), pg.port), ("pg-svc.default", 5432));
         let redis = cfg.tcp_proxy.get(&6379).unwrap().select().unwrap();
-        assert_eq!((redis.service.as_str(), redis.port), ("redis-svc.default", 6379));
+        assert_eq!(
+            (redis.service.as_str(), redis.port),
+            ("redis-svc.default", 6379)
+        );
         assert!(cfg.tcp_proxy.get(&3306).is_none());
     }
 
@@ -1500,10 +1598,18 @@ mod tests {
         let mut cfg = L4Config::default();
         cfg.udp_ports.insert(5300);
         cfg.udp_ports.insert(0);
-        cfg.udp_proxy.insert(5301, tcp_target(&[("udp-echo", 8080, 1)]));
+        cfg.udp_proxy
+            .insert(5301, tcp_target(&[("udp-echo", 8080, 1)]));
         cfg.tcp_ports.insert(5300);
-        assert_eq!(desired_udp_ports(&cfg).into_iter().collect::<Vec<_>>(), vec![5300, 5301]);
-        assert_eq!(desired_l4_ports(&cfg).into_iter().collect::<Vec<_>>(), vec![5300], "UDP ports are not TCP ports");
+        assert_eq!(
+            desired_udp_ports(&cfg).into_iter().collect::<Vec<_>>(),
+            vec![5300, 5301]
+        );
+        assert_eq!(
+            desired_l4_ports(&cfg).into_iter().collect::<Vec<_>>(),
+            vec![5300],
+            "UDP ports are not TCP ports"
+        );
     }
 
     // --- SNI multiplexer decision tests ---
@@ -1516,9 +1622,10 @@ mod tests {
         let mut cfg = L4Config::default();
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "*.example.com".to_string(),
-            routes: HashMap::from([
-                ("abc.example.com".to_string(), TlsBackendTarget::new("", "backend-svc.default", 8443)),
-            ]),
+            routes: HashMap::from([(
+                "abc.example.com".to_string(),
+                TlsBackendTarget::new("", "backend-svc.default", 8443),
+            )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
             listener_port: 0,
@@ -1564,18 +1671,20 @@ mod tests {
         let mut cfg = L4Config::default();
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "*.example.com".to_string(),
-            routes: HashMap::from([
-                ("*.example.com".to_string(), TlsBackendTarget::new("", "wildcard-backend", 443)),
-            ]),
+            routes: HashMap::from([(
+                "*.example.com".to_string(),
+                TlsBackendTarget::new("", "wildcard-backend", 443),
+            )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
             listener_port: 0,
         });
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "exact.other.com".to_string(),
-            routes: HashMap::from([
-                ("exact.other.com".to_string(), TlsBackendTarget::new("", "exact-backend", 443)),
-            ]),
+            routes: HashMap::from([(
+                "exact.other.com".to_string(),
+                TlsBackendTarget::new("", "exact-backend", 443),
+            )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
             listener_port: 0,
@@ -1583,14 +1692,20 @@ mod tests {
 
         // Wildcard matches subdomain
         let decision = sni_mux_decision(&cfg, Some("foo.example.com"));
-        assert!(matches!(decision, MuxDecision::Passthrough { .. }), "foo.example.com should match *.example.com");
+        assert!(
+            matches!(decision, MuxDecision::Passthrough { .. }),
+            "foo.example.com should match *.example.com"
+        );
         if let MuxDecision::Passthrough { service, .. } = &decision {
             assert_eq!(service, "wildcard-backend");
         }
 
         // Gateway API: multi-level subdomain DOES match wildcard for routing
         let decision = sni_mux_decision(&cfg, Some("bar.baz.example.com"));
-        assert!(matches!(decision, MuxDecision::Passthrough { .. }), "bar.baz.example.com should match *.example.com for routing");
+        assert!(
+            matches!(decision, MuxDecision::Passthrough { .. }),
+            "bar.baz.example.com should match *.example.com for routing"
+        );
 
         // Exact match still works
         let decision = sni_mux_decision(&cfg, Some("exact.other.com"));
@@ -1601,11 +1716,17 @@ mod tests {
 
         // Non-matching domain → Terminate
         let decision = sni_mux_decision(&cfg, Some("foo.different.com"));
-        assert!(matches!(decision, MuxDecision::Terminate), "foo.different.com should not match");
+        assert!(
+            matches!(decision, MuxDecision::Terminate),
+            "foo.different.com should not match"
+        );
 
         // Apex domain does NOT match wildcard (*.example.com doesn't match example.com)
         let decision = sni_mux_decision(&cfg, Some("example.com"));
-        assert!(matches!(decision, MuxDecision::Terminate), "example.com should not match *.example.com");
+        assert!(
+            matches!(decision, MuxDecision::Terminate),
+            "example.com should not match *.example.com"
+        );
     }
 
     #[test]
@@ -1634,8 +1755,14 @@ mod tests {
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "*.example.com".to_string(),
             routes: HashMap::from([
-                ("a.example.com".to_string(), TlsBackendTarget::new("", "svc-a.default", 443)),
-                ("b.example.com".to_string(), TlsBackendTarget::new("", "svc-b.default", 8443)),
+                (
+                    "a.example.com".to_string(),
+                    TlsBackendTarget::new("", "svc-a.default", 443),
+                ),
+                (
+                    "b.example.com".to_string(),
+                    TlsBackendTarget::new("", "svc-b.default", 8443),
+                ),
             ]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
@@ -1676,9 +1803,10 @@ mod tests {
         // A listener with wildcard hostname that has only one route
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "*.example.com".to_string(),
-            routes: HashMap::from([
-                ("app.example.com".to_string(), TlsBackendTarget::new("", "app-svc.default", 443)),
-            ]),
+            routes: HashMap::from([(
+                "app.example.com".to_string(),
+                TlsBackendTarget::new("", "app-svc.default", 443),
+            )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
             listener_port: 0,
@@ -1708,9 +1836,10 @@ mod tests {
         let mut cfg = L4Config::default();
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "*.example.com".to_string(),
-            routes: HashMap::from([
-                ("app.example.com".to_string(), TlsBackendTarget::new("", "app-svc.default", 443)),
-            ]),
+            routes: HashMap::from([(
+                "app.example.com".to_string(),
+                TlsBackendTarget::new("", "app-svc.default", 443),
+            )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
             listener_port: 0,
@@ -1743,9 +1872,10 @@ mod tests {
         let mut cfg = L4Config::default();
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "*.terminate.com".to_string(),
-            routes: HashMap::from([
-                ("app.terminate.com".to_string(), TlsBackendTarget::new("", "terminate-backend", 9443)),
-            ]),
+            routes: HashMap::from([(
+                "app.terminate.com".to_string(),
+                TlsBackendTarget::new("", "terminate-backend", 9443),
+            )]),
             tls_mode: TlsMode::Terminate,
             cert: Some(Arc::new(ck)),
             listener_port: 8443,
@@ -1786,9 +1916,10 @@ mod tests {
         let mut cfg = L4Config::default();
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "*.nocert.com".to_string(),
-            routes: HashMap::from([
-                ("app.nocert.com".to_string(), TlsBackendTarget::new("", "backend", 443)),
-            ]),
+            routes: HashMap::from([(
+                "app.nocert.com".to_string(),
+                TlsBackendTarget::new("", "backend", 443),
+            )]),
             tls_mode: TlsMode::Terminate,
             cert: None, // No cert
             listener_port: 8443,
@@ -1813,9 +1944,10 @@ mod tests {
         // Passthrough listener
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "*.passthrough.com".to_string(),
-            routes: HashMap::from([
-                ("app.passthrough.com".to_string(), TlsBackendTarget::new("", "pt-backend", 443)),
-            ]),
+            routes: HashMap::from([(
+                "app.passthrough.com".to_string(),
+                TlsBackendTarget::new("", "pt-backend", 443),
+            )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
             listener_port: 443,
@@ -1823,9 +1955,10 @@ mod tests {
         // Terminate listener
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "*.terminate.com".to_string(),
-            routes: HashMap::from([
-                ("app.terminate.com".to_string(), TlsBackendTarget::new("", "term-backend", 9443)),
-            ]),
+            routes: HashMap::from([(
+                "app.terminate.com".to_string(),
+                TlsBackendTarget::new("", "term-backend", 9443),
+            )]),
             tls_mode: TlsMode::Terminate,
             cert: Some(Arc::new(ck)),
             listener_port: 8443,
@@ -1861,18 +1994,20 @@ mod tests {
         let mut cfg = L4Config::default();
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "tls.example.com".to_string(),
-            routes: HashMap::from([
-                ("tls.example.com".to_string(), TlsBackendTarget::new("", "tcp-backend", 3000)),
-            ]),
+            routes: HashMap::from([(
+                "tls.example.com".to_string(),
+                TlsBackendTarget::new("", "tcp-backend", 3000),
+            )]),
             tls_mode: TlsMode::Terminate,
             cert: Some(Arc::new(ck)),
             listener_port: 8883,
         });
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "abc.example.com".to_string(),
-            routes: HashMap::from([
-                ("abc.example.com".to_string(), TlsBackendTarget::new("", "tcp-backend", 8443)),
-            ]),
+            routes: HashMap::from([(
+                "abc.example.com".to_string(),
+                TlsBackendTarget::new("", "tcp-backend", 8443),
+            )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
             listener_port: 8883,
@@ -1989,8 +2124,14 @@ mod tests {
     #[test]
     fn test_lookup_route_in_listener_exact_and_wildcard() {
         let routes = HashMap::from([
-            ("exact.example.com".to_string(), TlsBackendTarget::new("", "svc-exact", 443)),
-            ("*.example.com".to_string(), TlsBackendTarget::new("", "svc-wildcard", 443)),
+            (
+                "exact.example.com".to_string(),
+                TlsBackendTarget::new("", "svc-exact", 443),
+            ),
+            (
+                "*.example.com".to_string(),
+                TlsBackendTarget::new("", "svc-wildcard", 443),
+            ),
         ]);
 
         // Exact match wins
@@ -2024,9 +2165,10 @@ mod tests {
         // Terminate listener for tls.example.com → tcp-backend:3000
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "tls.example.com".to_string(),
-            routes: HashMap::from([
-                ("tls.example.com".to_string(), TlsBackendTarget::new("", "tcp-backend", 3000)),
-            ]),
+            routes: HashMap::from([(
+                "tls.example.com".to_string(),
+                TlsBackendTarget::new("", "tcp-backend", 3000),
+            )]),
             tls_mode: TlsMode::Terminate,
             cert: Some(Arc::new(ck)),
             listener_port: 8883,
@@ -2035,9 +2177,10 @@ mod tests {
         // Passthrough listener for abc.example.com → tcp-backend:8443
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "abc.example.com".to_string(),
-            routes: HashMap::from([
-                ("abc.example.com".to_string(), TlsBackendTarget::new("", "tcp-backend", 8443)),
-            ]),
+            routes: HashMap::from([(
+                "abc.example.com".to_string(),
+                TlsBackendTarget::new("", "tcp-backend", 8443),
+            )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
             listener_port: 8883,
@@ -2050,10 +2193,7 @@ mod tests {
                 assert_eq!(service, "tcp-backend", "abc.example.com service mismatch");
                 assert_eq!(*port, 8443, "abc.example.com port mismatch");
             }
-            other => panic!(
-                "abc.example.com should be Passthrough, got {:?}",
-                other
-            ),
+            other => panic!("abc.example.com should be Passthrough, got {:?}", other),
         }
 
         // tls.example.com → TlsTerminate to tcp-backend:3000
@@ -2063,10 +2203,7 @@ mod tests {
                 assert_eq!(service, "tcp-backend", "tls.example.com service mismatch");
                 assert_eq!(*port, 3000, "tls.example.com port mismatch");
             }
-            other => panic!(
-                "tls.example.com should be TlsTerminate, got {:?}",
-                other
-            ),
+            other => panic!("tls.example.com should be TlsTerminate, got {:?}", other),
         }
 
         // non.matching.com → Terminate (forward to the HTTPS stack, no TLS listener matches)
@@ -2157,7 +2294,10 @@ mod tests {
         });
         let (server, _) = listener.accept().await.unwrap();
         let started = std::time::Instant::now();
-        assert_eq!(peek_client_hello(&server).await.unwrap(), ClientHelloPeek::NotTls);
+        assert_eq!(
+            peek_client_hello(&server).await.unwrap(),
+            ClientHelloPeek::NotTls
+        );
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         client.await.unwrap();
     }
@@ -2183,7 +2323,10 @@ mod tests {
             assert_eq!(b[0], i);
             tokio::time::sleep(std::time::Duration::from_millis(40)).await;
         }
-        assert!(!proxy.is_finished(), "session must survive 400ms of one-way traffic");
+        assert!(
+            !proxy.is_finished(),
+            "session must survive 400ms of one-way traffic"
+        );
 
         // Now go silent on both sides: the session closes with TimedOut.
         let result = tokio::time::timeout(std::time::Duration::from_secs(2), proxy)
@@ -2236,23 +2379,38 @@ mod tests {
 
     /// Mint a CA and leaf cert signed by that CA for the given DNS names (and optional URI SANs).
     /// Returns `(ca_der, ca_pem, leaf_cert_pem, leaf_key_pem)`.
-    fn mint_ca_and_leaf(dns_names: &[&str], uri_sans: &[&str]) -> (Vec<u8>, String, String, String) {
-        use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType};
+    fn mint_ca_and_leaf(
+        dns_names: &[&str],
+        uri_sans: &[&str],
+    ) -> (Vec<u8>, String, String, String) {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair, SanType,
+        };
         let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        ca_params.distinguished_name.push(DnType::CommonName, format!("{} CA", dns_names[0]));
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, format!("{} CA", dns_names[0]));
         let ca_key = KeyPair::generate().unwrap();
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
         let ca_der = ca_cert.der().to_vec();
         let ca_pem = ca_cert.pem();
         let issuer = Issuer::new(ca_params, ca_key);
 
-        let mut leaf = CertificateParams::new(dns_names.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()).unwrap();
+        let mut leaf = CertificateParams::new(
+            dns_names
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
         for uri in uri_sans {
             leaf.subject_alt_names
                 .push(SanType::URI((*uri).to_string().try_into().unwrap()));
         }
-        leaf.distinguished_name.push(DnType::CommonName, dns_names[0].to_string());
+        leaf.distinguished_name
+            .push(DnType::CommonName, dns_names[0].to_string());
         leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         let leaf_key = KeyPair::generate().unwrap();
         let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
@@ -2260,7 +2418,11 @@ mod tests {
     }
 
     /// Spawn a backend TLS server that replies with `reply` to any connected TLS client.
-    async fn spawn_tls_backend(cert_pem: &str, key_pem: &str, reply: &'static [u8]) -> std::net::SocketAddr {
+    async fn spawn_tls_backend(
+        cert_pem: &str,
+        key_pem: &str,
+        reply: &'static [u8],
+    ) -> std::net::SocketAddr {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let ck = Arc::new(crate::tls::load_certified_key_from_pem(cert_pem, key_pem).unwrap());
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -2281,7 +2443,9 @@ mod tests {
                 tokio::spawn(async move {
                     if let Ok(mut tls) = acceptor.accept(sock).await {
                         let mut req = [0u8; 64];
-                        if let Ok(n) = tls.read(&mut req).await && n > 0 {
+                        if let Ok(n) = tls.read(&mut req).await
+                            && n > 0
+                        {
                             let _ = tls.write_all(reply).await;
                             let _ = tls.shutdown().await;
                         }
@@ -2302,16 +2466,23 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = rustls::RootCertStore::empty();
-        roots.add(rustls_pki_types::CertificateDer::from(ca_der.to_vec())).unwrap();
+        roots
+            .add(rustls_pki_types::CertificateDer::from(ca_der.to_vec()))
+            .unwrap();
         let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
-        let tcp = tokio::net::TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+        let tcp = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| e.to_string())?;
         let name = rustls_pki_types::ServerName::try_from(sni.to_string()).unwrap();
-        let mut tls = connector.connect(name, tcp).await.map_err(|e| e.to_string())?;
+        let mut tls = connector
+            .connect(name, tcp)
+            .await
+            .map_err(|e| e.to_string())?;
         tls.write_all(ping).await.map_err(|e| e.to_string())?;
         tls.flush().await.map_err(|e| e.to_string())?;
         let mut out = Vec::new();
@@ -2320,7 +2491,12 @@ mod tests {
     }
 
     /// Spawn a single-accept L4 listener running `handle_l4_connection` on an ephemeral port.
-    async fn spawn_l4_front(cfg: L4Config) -> (std::net::SocketAddr, tokio::task::JoinHandle<Result<(), String>>) {
+    async fn spawn_l4_front(
+        cfg: L4Config,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::task::JoinHandle<Result<(), String>>,
+    ) {
         let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let front_addr = front.local_addr().unwrap();
         let mut cfg = cfg;
@@ -2332,7 +2508,10 @@ mod tests {
         let lbs: ServiceLbMap = Arc::new(ArcSwap::from_pointee(HashMap::new()));
         let (http_tx, _http_rx) = tokio::sync::mpsc::channel(1);
         let (https_tx, _https_rx) = tokio::sync::mpsc::channel(1);
-        let handoffs = Handoffs { http: http_tx, https: https_tx };
+        let handoffs = Handoffs {
+            http: http_tx,
+            https: https_tx,
+        };
 
         let task = tokio::spawn(async move {
             let (sock, peer) = front.accept().await.map_err(|e| e.to_string())?;
@@ -2360,12 +2539,16 @@ mod tests {
         });
 
         let (gw_ca_der, _, gw_cert_pem, gw_key_pem) = mint_ca_and_leaf(&["plain.example.com"], &[]);
-        let gw_ck = Arc::new(crate::tls::load_certified_key_from_pem(&gw_cert_pem, &gw_key_pem).unwrap());
+        let gw_ck =
+            Arc::new(crate::tls::load_certified_key_from_pem(&gw_cert_pem, &gw_key_pem).unwrap());
 
         let mut cfg = L4Config::default();
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "plain.example.com".into(),
-            routes: HashMap::from([("plain.example.com".into(), TlsBackendTarget::new("default", "svc", 8080))]),
+            routes: HashMap::from([(
+                "plain.example.com".into(),
+                TlsBackendTarget::new("default", "svc", 8080),
+            )]),
             tls_mode: TlsMode::Terminate,
             cert: Some(gw_ck),
             listener_port: 0,
@@ -2389,10 +2572,13 @@ mod tests {
         use crate::stack::StackCache;
 
         let (gw_ca_der, _, gw_cert_pem, gw_key_pem) = mint_ca_and_leaf(&["edge.example.com"], &[]);
-        let gw_ck = Arc::new(crate::tls::load_certified_key_from_pem(&gw_cert_pem, &gw_key_pem).unwrap());
+        let gw_ck =
+            Arc::new(crate::tls::load_certified_key_from_pem(&gw_cert_pem, &gw_key_pem).unwrap());
 
-        let (be_ca_der, _, be_cert_pem, be_key_pem) =
-            mint_ca_and_leaf(&["backend.internal"], &["spiffe://cluster.local/ns/app/sa/backend"]);
+        let (be_ca_der, _, be_cert_pem, be_key_pem) = mint_ca_and_leaf(
+            &["backend.internal"],
+            &["spiffe://cluster.local/ns/app/sa/backend"],
+        );
         let (other_ca_der, _, _, _) = mint_ca_and_leaf(&["untrusted.internal"], &[]);
         let be_addr = spawn_tls_backend(&be_cert_pem, &be_key_pem, b"reencrypted-ok").await;
 
@@ -2400,7 +2586,10 @@ mod tests {
             let mut cfg = L4Config::default();
             cfg.tls_listeners.push(TlsPassthroughListener {
                 hostname: "edge.example.com".into(),
-                routes: HashMap::from([("edge.example.com".into(), TlsBackendTarget::new("app", "backend", 8443))]),
+                routes: HashMap::from([(
+                    "edge.example.com".into(),
+                    TlsBackendTarget::new("app", "backend", 8443),
+                )]),
                 tls_mode: TlsMode::Terminate,
                 cert: Some(Arc::clone(&gw_ck)),
                 listener_port: 0,
@@ -2425,7 +2614,10 @@ mod tests {
         let (front_addr, task) = spawn_l4_front(make_cfg(
             be_ca_der.clone(),
             "backend.internal",
-            vec![("URI".into(), "spiffe://cluster.local/ns/app/sa/backend".into())],
+            vec![(
+                "URI".into(),
+                "spiffe://cluster.local/ns/app/sa/backend".into(),
+            )],
         ))
         .await;
         let reply = tls_roundtrip(front_addr, "edge.example.com", &gw_ca_der, b"ping")
@@ -2461,7 +2653,10 @@ mod tests {
         let (front_addr, task) = spawn_l4_front(make_cfg(
             be_ca_der,
             "backend.internal",
-            vec![("URI".into(), "spiffe://cluster.local/ns/app/sa/wrong".into())],
+            vec![(
+                "URI".into(),
+                "spiffe://cluster.local/ns/app/sa/wrong".into(),
+            )],
         ))
         .await;
         let client_res = tls_roundtrip(front_addr, "edge.example.com", &gw_ca_der, b"ping").await;
@@ -2492,12 +2687,16 @@ mod tests {
         });
 
         let (gw_ca_der, _, gw_cert_pem, gw_key_pem) = mint_ca_and_leaf(&["badca.example.com"], &[]);
-        let gw_ck = Arc::new(crate::tls::load_certified_key_from_pem(&gw_cert_pem, &gw_key_pem).unwrap());
+        let gw_ck =
+            Arc::new(crate::tls::load_certified_key_from_pem(&gw_cert_pem, &gw_key_pem).unwrap());
 
         let mut cfg = L4Config::default();
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "badca.example.com".into(),
-            routes: HashMap::from([("badca.example.com".into(), TlsBackendTarget::new("app", "svc", 8443))]),
+            routes: HashMap::from([(
+                "badca.example.com".into(),
+                TlsBackendTarget::new("app", "svc", 8443),
+            )]),
             tls_mode: TlsMode::Terminate,
             cert: Some(gw_ck),
             listener_port: 0,
@@ -2512,9 +2711,16 @@ mod tests {
         );
 
         let (front_addr, task) = spawn_l4_front(cfg).await;
-        let client_res = tls_roundtrip(front_addr, "badca.example.com", &gw_ca_der, b"secret").await;
-        assert!(client_res.is_err(), "client connection must fail when BackendTLSPolicy is invalid");
-        assert!(task.await.unwrap().is_err(), "L4 handler must reject invalid BackendTLSPolicy");
+        let client_res =
+            tls_roundtrip(front_addr, "badca.example.com", &gw_ca_der, b"secret").await;
+        assert!(
+            client_res.is_err(),
+            "client connection must fail when BackendTLSPolicy is invalid"
+        );
+        assert!(
+            task.await.unwrap().is_err(),
+            "L4 handler must reject invalid BackendTLSPolicy"
+        );
         assert_eq!(
             backend_hits.load(Ordering::SeqCst),
             0,
@@ -2525,7 +2731,9 @@ mod tests {
     #[tokio::test]
     async fn tls_terminate_isolates_same_named_services_across_two_namespaces() {
         use crate::config_receiver::build_l4_config_from_proto;
-        use minkgw_types::{BackendEndpoint, BackendGroup, BackendTlsConfig, CompiledConfig, TlsPassthroughRoute};
+        use minkgw_types::{
+            BackendEndpoint, BackendGroup, BackendTlsConfig, CompiledConfig, TlsPassthroughRoute,
+        };
 
         let (gw_ca_der, _, gw_cert_pem, gw_key_pem) =
             mint_ca_and_leaf(&["a.example.com", "b.example.com"], &[]);

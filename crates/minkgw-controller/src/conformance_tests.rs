@@ -208,9 +208,10 @@ mod tests {
             };
 
             if let Some(s) = score
-                && best.as_ref().is_none_or(|(b, _)| s > *b) {
-                    best = Some((s, lh.to_string()));
-                }
+                && best.as_ref().is_none_or(|(b, _)| s > *b)
+            {
+                best = Some((s, lh.to_string()));
+            }
         }
 
         best.map(|(_, lh)| lh)
@@ -231,13 +232,12 @@ mod tests {
         } else {
             let path_matched = route.paths.iter().any(|pr| match pr.match_type.as_str() {
                 "Exact" => request_path == pr.path,
-                "Prefix"
-                    if request_path.starts_with(&pr.path) => {
-                        let plen = pr.path.len();
-                        request_path.len() == plen
-                            || request_path.as_bytes().get(plen) == Some(&b'/')
-                            || pr.path.ends_with('/')
-                    }
+                "Prefix" if request_path.starts_with(&pr.path) => {
+                    let plen = pr.path.len();
+                    request_path.len() == plen
+                        || request_path.as_bytes().get(plen) == Some(&b'/')
+                        || pr.path.ends_with('/')
+                }
                 _ => false,
             });
             if !path_matched {
@@ -253,10 +253,11 @@ mod tests {
         // Header matching (AND: all header_matches must pass)
         for hm in &route.header_matches {
             let header_matched = headers.iter().any(|(name, value)| {
-                name.eq_ignore_ascii_case(&hm.name) && match hm.match_type.as_str() {
-                    "Exact" | "" => *value == hm.value,
-                    _ => false,
-                }
+                name.eq_ignore_ascii_case(&hm.name)
+                    && match hm.match_type.as_str() {
+                        "Exact" | "" => *value == hm.value,
+                        _ => false,
+                    }
             });
             if !header_matched {
                 return false;
@@ -407,8 +408,8 @@ mod tests {
                 listeners: listener_states,
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-            allowed_listener_match_labels: Vec::new(),
-        },
+                allowed_listener_match_labels: Vec::new(),
+            },
         );
     }
 
@@ -583,10 +584,7 @@ mod tests {
 
         // NEGATIVE: GET /one/example → NO MATCH (exact, not prefix)
         let m = match_request(&config, "*", "/one/example", "GET", &[]);
-        assert!(
-            m.is_none(),
-            "GET /one/example should NOT match exact /one"
-        );
+        assert!(m.is_none(), "GET /one/example should NOT match exact /one");
 
         // NEGATIVE: GET /Two → NO MATCH (case sensitive)
         let m = match_request(&config, "*", "/Two", "GET", &[]);
@@ -726,10 +724,7 @@ mod tests {
 
         // NEGATIVE: GET / with color: purple → no rule matches this header value
         let m = match_request(&config, "*", "/", "GET", &[("color", "purple")]);
-        assert!(
-            m.is_none(),
-            "GET / with color: purple should NOT match"
-        );
+        assert!(m.is_none(), "GET / with color: purple should NOT match");
 
         // Positive: GET / with version: one → v1
         let m = match_request(&config, "*", "/", "GET", &[("version", "one")]);
@@ -744,7 +739,10 @@ mod tests {
             "GET",
             &[("version", "two"), ("color", "orange")],
         );
-        assert!(m.is_some(), "GET / with version:two + color:orange should match");
+        assert!(
+            m.is_some(),
+            "GET / with version:two + color:orange should match"
+        );
         assert_eq!(m.unwrap().service_name(), "infra-backend-v2");
 
         // NEGATIVE: GET / with version: two alone → should NOT match v2 (needs both headers)
@@ -769,7 +767,10 @@ mod tests {
             "GET",
             &[("version", "one"), ("extra", "stuff")],
         );
-        assert!(m.is_some(), "version: one with extra headers should still match v1");
+        assert!(
+            m.is_some(),
+            "version: one with extra headers should still match v1"
+        );
         assert_eq!(m.unwrap().service_name(), "infra-backend-v1");
     }
 
@@ -827,7 +828,10 @@ mod tests {
 
         // Verify redirect fields are present
         let route = &config.routes[0];
-        assert!(route.redirect.is_some(), "route should have redirect filter");
+        assert!(
+            route.redirect.is_some(),
+            "route should have redirect filter"
+        );
         let redir = route.redirect.as_ref().unwrap();
         assert_eq!(redir.scheme, "https");
         assert_eq!(redir.hostname, "new.example.com");
@@ -843,11 +847,17 @@ mod tests {
         // Positive: request matching works — /old matches
         let m = match_request(&config, "*", "/old", "GET", &[]);
         assert!(m.is_some(), "GET /old should match redirect route");
-        assert!(m.unwrap().has_redirect(), "matched route should have redirect");
+        assert!(
+            m.unwrap().has_redirect(),
+            "matched route should have redirect"
+        );
 
         // Positive: /old/sub matches (prefix)
         let m = match_request(&config, "*", "/old/sub", "GET", &[]);
-        assert!(m.is_some(), "GET /old/sub should match prefix redirect route");
+        assert!(
+            m.is_some(),
+            "GET /old/sub should match prefix redirect route"
+        );
 
         // Negative: / does not match
         let m = match_request(&config, "*", "/", "GET", &[]);
@@ -855,7 +865,10 @@ mod tests {
 
         // Negative: /new does not match
         let m = match_request(&config, "*", "/new", "GET", &[]);
-        assert!(m.is_none(), "GET /new should NOT match /old prefix redirect");
+        assert!(
+            m.is_none(),
+            "GET /new should NOT match /old prefix redirect"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -912,7 +925,10 @@ mod tests {
 
         let m = match_request(&config, "*", "/see-other", "POST", &[]);
         assert!(m.is_some(), "POST /see-other should match");
-        assert!(m.unwrap().has_redirect(), "matched route should be a redirect");
+        assert!(
+            m.unwrap().has_redirect(),
+            "matched route should be a redirect"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1022,7 +1038,8 @@ mod tests {
     #[test]
     fn test_e2e_backend_protocol_h2c() {
         let store = empty_store();
-        let parent = setup_gateway_no_hostname(&store, "gateway-conformance-infra", "same-namespace");
+        let parent =
+            setup_gateway_no_hostname(&store, "gateway-conformance-infra", "same-namespace");
 
         // Service port 8081 has appProtocol: kubernetes.io/h2c
         let svc_key = ServiceKey {
@@ -1031,9 +1048,17 @@ mod tests {
             port: 8081,
         };
         store.service_port_map.insert(svc_key.clone(), 3001);
-        store.service_app_protocols.insert(svc_key.clone(), "kubernetes.io/h2c".to_string());
+        store
+            .service_app_protocols
+            .insert(svc_key.clone(), "kubernetes.io/h2c".to_string());
 
-        add_endpoints(&store, "gateway-conformance-infra", "infra-backend-v1", 3001, &["10.0.0.1"]);
+        add_endpoints(
+            &store,
+            "gateway-conformance-infra",
+            "infra-backend-v1",
+            3001,
+            &["10.0.0.1"],
+        );
 
         let key = NamespacedName {
             namespace: "gateway-conformance-infra".to_string(),
@@ -1065,7 +1090,10 @@ mod tests {
 
         let config = compile_config(&store);
         assert_eq!(config.routes.len(), 1, "should compile h2c route");
-        assert_eq!(config.routes[0].protocol, "H2C", "protocol should be H2C for appProtocol: kubernetes.io/h2c");
+        assert_eq!(
+            config.routes[0].protocol, "H2C",
+            "protocol should be H2C for appProtocol: kubernetes.io/h2c"
+        );
         assert_eq!(config.routes[0].service_name, "infra-backend-v1");
     }
 
@@ -1077,7 +1105,8 @@ mod tests {
     #[test]
     fn test_e2e_backend_protocol_websocket() {
         let store = empty_store();
-        let parent = setup_gateway_no_hostname(&store, "gateway-conformance-infra", "same-namespace");
+        let parent =
+            setup_gateway_no_hostname(&store, "gateway-conformance-infra", "same-namespace");
 
         // Service port 8082 has appProtocol: kubernetes.io/ws
         let svc_key = ServiceKey {
@@ -1086,9 +1115,17 @@ mod tests {
             port: 8082,
         };
         store.service_port_map.insert(svc_key.clone(), 3000);
-        store.service_app_protocols.insert(svc_key.clone(), "kubernetes.io/ws".to_string());
+        store
+            .service_app_protocols
+            .insert(svc_key.clone(), "kubernetes.io/ws".to_string());
 
-        add_endpoints(&store, "gateway-conformance-infra", "infra-backend-v1", 3000, &["10.0.0.1"]);
+        add_endpoints(
+            &store,
+            "gateway-conformance-infra",
+            "infra-backend-v1",
+            3000,
+            &["10.0.0.1"],
+        );
 
         let key = NamespacedName {
             namespace: "gateway-conformance-infra".to_string(),
@@ -1120,7 +1157,10 @@ mod tests {
 
         let config = compile_config(&store);
         assert_eq!(config.routes.len(), 1, "should compile ws route");
-        assert_eq!(config.routes[0].protocol, "WS", "protocol should be WS for appProtocol: kubernetes.io/ws");
+        assert_eq!(
+            config.routes[0].protocol, "WS",
+            "protocol should be WS for appProtocol: kubernetes.io/ws"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1152,7 +1192,10 @@ mod tests {
                         query_params: vec![],
                     }],
                     filters: vec![HTTPFilterState::CORS {
-                        allow_origins: vec!["https://www.foo.com".to_string(), "https://*.bar.com".to_string()],
+                        allow_origins: vec![
+                            "https://www.foo.com".to_string(),
+                            "https://*.bar.com".to_string(),
+                        ],
                         allow_methods: vec!["GET".to_string(), "OPTIONS".to_string()],
                         allow_headers: vec!["x-header-1".to_string(), "x-header-2".to_string()],
                         expose_headers: vec!["x-header-3".to_string(), "x-header-4".to_string()],
@@ -1179,7 +1222,10 @@ mod tests {
         let route = &config.routes[0];
         assert!(route.cors.is_some(), "route should have CORS config");
         let cors = route.cors.as_ref().unwrap();
-        assert_eq!(cors.allow_origins, vec!["https://www.foo.com", "https://*.bar.com"]);
+        assert_eq!(
+            cors.allow_origins,
+            vec!["https://www.foo.com", "https://*.bar.com"]
+        );
         assert_eq!(cors.allow_methods, vec!["GET", "OPTIONS"]);
         assert_eq!(cors.allow_headers, vec!["x-header-1", "x-header-2"]);
         assert_eq!(cors.expose_headers, vec!["x-header-3", "x-header-4"]);
@@ -1281,7 +1327,11 @@ mod tests {
 
         // Check both have CORS configs
         for route in &config.routes {
-            assert!(route.cors.is_some(), "route {} should have CORS config", route.service_name);
+            assert!(
+                route.cors.is_some(),
+                "route {} should have CORS config",
+                route.service_name
+            );
         }
     }
 
@@ -1294,12 +1344,7 @@ mod tests {
         let store = empty_store();
 
         // Gateway with specific listener hostname: *.example.com
-        let parent = setup_gateway_with_hostname(
-            &store,
-            "default",
-            "wildcard-gw",
-            "*.example.com",
-        );
+        let parent = setup_gateway_with_hostname(&store, "default", "wildcard-gw", "*.example.com");
 
         // HTTPRoute with hostnames that partially intersect
         // Route hostname: foo.example.com (intersects with *.example.com)
@@ -1312,10 +1357,7 @@ mod tests {
             key,
             HTTPRouteState {
                 namespace: "default".to_string(),
-                hostnames: vec![
-                    "foo.example.com".to_string(),
-                    "bar.other.com".to_string(),
-                ],
+                hostnames: vec!["foo.example.com".to_string(), "bar.other.com".to_string()],
                 parent_refs: vec![parent],
                 rules: vec![HTTPRouteRuleState {
                     matches: vec![HTTPRouteMatchState {
@@ -1375,10 +1417,7 @@ mod tests {
 
         // NEGATIVE: example.com → NO MATCH (wildcard *.example.com doesn't match bare domain)
         let m = match_request(&config, "example.com", "/", "GET", &[]);
-        assert!(
-            m.is_none(),
-            "example.com should NOT match"
-        );
+        assert!(m.is_none(), "example.com should NOT match");
     }
 
     // -----------------------------------------------------------------------
@@ -1425,7 +1464,11 @@ mod tests {
 
         // First compile: route should exist
         let config_v1 = compile_config(&store);
-        assert_eq!(config_v1.routes.len(), 1, "should have 1 route after insert");
+        assert_eq!(
+            config_v1.routes.len(),
+            1,
+            "should have 1 route after insert"
+        );
         let m = match_request(&config_v1, "*", "/api", "GET", &[]);
         assert!(m.is_some(), "/api should match in v1");
 
@@ -1910,8 +1953,14 @@ mod tests {
             "route should be duplicated for each listener hostname"
         );
         let hosts: Vec<&str> = config.routes.iter().map(|r| r.host.as_str()).collect();
-        assert!(hosts.contains(&"api.example.com"), "should have api.example.com route");
-        assert!(hosts.contains(&"web.example.com"), "should have web.example.com route");
+        assert!(
+            hosts.contains(&"api.example.com"),
+            "should have api.example.com route"
+        );
+        assert!(
+            hosts.contains(&"web.example.com"),
+            "should have web.example.com route"
+        );
 
         // Positive: api.example.com matches
         let m = match_request(&config, "api.example.com", "/", "GET", &[]);
@@ -1927,7 +1976,10 @@ mod tests {
 
         // NEGATIVE: wildcard * → no match (specific hostnames only)
         let m = match_request(&config, "*", "/", "GET", &[]);
-        assert!(m.is_none(), "wildcard should NOT match specific-host routes");
+        assert!(
+            m.is_none(),
+            "wildcard should NOT match specific-host routes"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -2749,8 +2801,20 @@ mod tests {
             },
         );
 
-        add_endpoints(&store, "default", "grpc-infra-backend-v1", 8080, &["10.0.0.1"]);
-        add_endpoints(&store, "default", "grpc-infra-backend-v2", 8080, &["10.0.0.2"]);
+        add_endpoints(
+            &store,
+            "default",
+            "grpc-infra-backend-v1",
+            8080,
+            &["10.0.0.1"],
+        );
+        add_endpoints(
+            &store,
+            "default",
+            "grpc-infra-backend-v2",
+            8080,
+            &["10.0.0.2"],
+        );
 
         let config = compile_config(&store);
 
@@ -2816,9 +2880,11 @@ mod tests {
                             service: None,
                             method: None,
                             match_type: "Exact".to_string(),
-                            headers: vec![
-                                ("version".to_string(), "one".to_string(), "Exact".to_string()),
-                            ],
+                            headers: vec![(
+                                "version".to_string(),
+                                "one".to_string(),
+                                "Exact".to_string(),
+                            )],
                         }],
                         backend_refs: vec![BackendRefState {
                             namespace: "default".to_string(),
@@ -2834,9 +2900,11 @@ mod tests {
                             service: None,
                             method: None,
                             match_type: "Exact".to_string(),
-                            headers: vec![
-                                ("version".to_string(), "two".to_string(), "Exact".to_string()),
-                            ],
+                            headers: vec![(
+                                "version".to_string(),
+                                "two".to_string(),
+                                "Exact".to_string(),
+                            )],
                         }],
                         backend_refs: vec![BackendRefState {
                             namespace: "default".to_string(),
@@ -2853,8 +2921,16 @@ mod tests {
                             method: None,
                             match_type: "Exact".to_string(),
                             headers: vec![
-                                ("version".to_string(), "two".to_string(), "Exact".to_string()),
-                                ("color".to_string(), "orange".to_string(), "Exact".to_string()),
+                                (
+                                    "version".to_string(),
+                                    "two".to_string(),
+                                    "Exact".to_string(),
+                                ),
+                                (
+                                    "color".to_string(),
+                                    "orange".to_string(),
+                                    "Exact".to_string(),
+                                ),
                             ],
                         }],
                         backend_refs: vec![BackendRefState {
@@ -2872,17 +2948,21 @@ mod tests {
                                 service: None,
                                 method: None,
                                 match_type: "Exact".to_string(),
-                                headers: vec![
-                                    ("color".to_string(), "blue".to_string(), "Exact".to_string()),
-                                ],
+                                headers: vec![(
+                                    "color".to_string(),
+                                    "blue".to_string(),
+                                    "Exact".to_string(),
+                                )],
                             },
                             GRPCRouteMatchState {
                                 service: None,
                                 method: None,
                                 match_type: "Exact".to_string(),
-                                headers: vec![
-                                    ("color".to_string(), "green".to_string(), "Exact".to_string()),
-                                ],
+                                headers: vec![(
+                                    "color".to_string(),
+                                    "green".to_string(),
+                                    "Exact".to_string(),
+                                )],
                             },
                         ],
                         backend_refs: vec![BackendRefState {
@@ -2900,17 +2980,21 @@ mod tests {
                                 service: None,
                                 method: None,
                                 match_type: "Exact".to_string(),
-                                headers: vec![
-                                    ("color".to_string(), "red".to_string(), "Exact".to_string()),
-                                ],
+                                headers: vec![(
+                                    "color".to_string(),
+                                    "red".to_string(),
+                                    "Exact".to_string(),
+                                )],
                             },
                             GRPCRouteMatchState {
                                 service: None,
                                 method: None,
                                 match_type: "Exact".to_string(),
-                                headers: vec![
-                                    ("color".to_string(), "yellow".to_string(), "Exact".to_string()),
-                                ],
+                                headers: vec![(
+                                    "color".to_string(),
+                                    "yellow".to_string(),
+                                    "Exact".to_string(),
+                                )],
                             },
                         ],
                         backend_refs: vec![BackendRefState {
@@ -2926,8 +3010,20 @@ mod tests {
             },
         );
 
-        add_endpoints(&store, "default", "grpc-infra-backend-v1", 8080, &["10.0.0.1"]);
-        add_endpoints(&store, "default", "grpc-infra-backend-v2", 8080, &["10.0.0.2"]);
+        add_endpoints(
+            &store,
+            "default",
+            "grpc-infra-backend-v1",
+            8080,
+            &["10.0.0.1"],
+        );
+        add_endpoints(
+            &store,
+            "default",
+            "grpc-infra-backend-v2",
+            8080,
+            &["10.0.0.2"],
+        );
 
         let config = compile_config(&store);
 
@@ -2942,7 +3038,13 @@ mod tests {
         assert_eq!(m.unwrap().service_name(), "grpc-infra-backend-v2");
 
         // Test case 3: version=two AND color=orange → v1 (Rule 3 more specific, wins over Rule 2)
-        let m = match_request(&config, "*", request_path, "POST", &[("version", "two"), ("color", "orange")]);
+        let m = match_request(
+            &config,
+            "*",
+            request_path,
+            "POST",
+            &[("version", "two"), ("color", "orange")],
+        );
         assert!(m.is_some(), "version=two + color=orange should match");
         assert_eq!(m.unwrap().service_name(), "grpc-infra-backend-v1");
 
@@ -2991,7 +3093,13 @@ mod tests {
         );
 
         // Test case 11: version=one with extra headers still matches v1
-        let m = match_request(&config, "*", request_path, "POST", &[("version", "one"), ("extra", "stuff")]);
+        let m = match_request(
+            &config,
+            "*",
+            request_path,
+            "POST",
+            &[("version", "one"), ("extra", "stuff")],
+        );
         assert!(m.is_some(), "version=one with extra headers should match");
         assert_eq!(m.unwrap().service_name(), "grpc-infra-backend-v1");
     }
@@ -3219,9 +3327,27 @@ mod tests {
             },
         );
 
-        add_endpoints(&store, "default", "grpc-infra-backend-v1", 8080, &["10.0.0.1"]);
-        add_endpoints(&store, "default", "grpc-infra-backend-v2", 8080, &["10.0.0.2"]);
-        add_endpoints(&store, "default", "grpc-infra-backend-v3", 8080, &["10.0.0.3"]);
+        add_endpoints(
+            &store,
+            "default",
+            "grpc-infra-backend-v1",
+            8080,
+            &["10.0.0.1"],
+        );
+        add_endpoints(
+            &store,
+            "default",
+            "grpc-infra-backend-v2",
+            8080,
+            &["10.0.0.2"],
+        );
+        add_endpoints(
+            &store,
+            "default",
+            "grpc-infra-backend-v3",
+            8080,
+            &["10.0.0.3"],
+        );
 
         let config = compile_config(&store);
 
@@ -3384,7 +3510,8 @@ mod tests {
         // httproute-retry.yaml: two PathPrefix rules on same-namespace with
         // different codes/attempts; the compiled route carries each rule's own.
         let store = empty_store();
-        let parent = setup_gateway_no_hostname(&store, "gateway-conformance-infra", "same-namespace");
+        let parent =
+            setup_gateway_no_hostname(&store, "gateway-conformance-infra", "same-namespace");
         let rule = |prefix: &str, codes: Vec<u16>, attempts: u32| HTTPRouteRuleState {
             matches: vec![HTTPRouteMatchState {
                 path: Some((prefix.to_string(), "Prefix".to_string())),
@@ -3405,7 +3532,10 @@ mod tests {
             retry: Some(crate::store::RouteRetryState { codes, attempts }),
         };
         store.http_routes.insert(
-            NamespacedName { namespace: "gateway-conformance-infra".to_string(), name: "retries".to_string() },
+            NamespacedName {
+                namespace: "gateway-conformance-infra".to_string(),
+                name: "retries".to_string(),
+            },
             HTTPRouteState {
                 namespace: "gateway-conformance-infra".to_string(),
                 hostnames: vec![],
@@ -3417,7 +3547,13 @@ mod tests {
                 generation: 1,
             },
         );
-        add_endpoints(&store, "gateway-conformance-infra", "infra-backend-v3", 8080, &["10.0.0.3"]);
+        add_endpoints(
+            &store,
+            "gateway-conformance-infra",
+            "infra-backend-v3",
+            8080,
+            &["10.0.0.3"],
+        );
 
         let config = compile_config(&store);
         let r1 = match_request(&config, "*", "/retry/code-500-attempts-3", "GET", &[])
@@ -3475,24 +3611,37 @@ mod tests {
 
         // Service port mapping: 443 → 8443 (matching conformance YAML)
         store.service_port_map.insert(
-            ServiceKey { namespace: ns.to_string(), name: "backendtlspolicy-test".to_string(), port: 443 },
+            ServiceKey {
+                namespace: ns.to_string(),
+                name: "backendtlspolicy-test".to_string(),
+                port: 443,
+            },
             8443,
         );
         add_service_port_name(&store, ns, "backendtlspolicy-test", 443, "btls");
 
         // HTTPRoute → backendtlspolicy-test:443, exact path /backendtlspolicy
         add_http_route_with_exact_path_and_port(
-            &store, ns, "backendtlspolicy", parent,
-            "abc.example.com", "/backendtlspolicy",
-            "backendtlspolicy-test", 443,
+            &store,
+            ns,
+            "backendtlspolicy",
+            parent,
+            "abc.example.com",
+            "/backendtlspolicy",
+            "backendtlspolicy-test",
+            443,
         );
 
         // Valid BackendTLSPolicy targeting the service port
         store.backend_tls_policies.insert(
-            NamespacedName { namespace: ns.to_string(), name: "normative-test".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "normative-test".to_string(),
+            },
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, "backendtlspolicy-test", "btls"),
-                ca_cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----".to_string(),
+                ca_cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----"
+                    .to_string(),
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
@@ -3505,17 +3654,27 @@ mod tests {
 
         // Route should match on host abc.example.com (not wildcard)
         let m = match_request(&config, "abc.example.com", "/backendtlspolicy", "GET", &[]);
-        assert!(m.is_some(), "request to abc.example.com /backendtlspolicy should match");
+        assert!(
+            m.is_some(),
+            "request to abc.example.com /backendtlspolicy should match"
+        );
         assert_eq!(m.unwrap().service_name(), "backendtlspolicy-test");
 
         // BackendGroup should have backend_tls config
-        let backend = config.backends.iter()
+        let backend = config
+            .backends
+            .iter()
             .find(|b| b.service_name == "backendtlspolicy-test" && b.port == 443)
             .expect("backendtlspolicy-test:443 should be in backends");
-        let tls = backend.backend_tls.as_ref()
+        let tls = backend
+            .backend_tls
+            .as_ref()
             .expect("backend_tls should be set on backend with valid BackendTLSPolicy");
         assert_eq!(tls.hostname, "abc.example.com");
-        assert!(!tls.ca_cert_pem.is_empty(), "CA cert PEM should be populated");
+        assert!(
+            !tls.ca_cert_pem.is_empty(),
+            "CA cert PEM should be populated"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -3537,19 +3696,30 @@ mod tests {
             "backendtlspolicy-not-conflicted-test",
         ] {
             store.service_port_map.insert(
-                ServiceKey { namespace: ns.to_string(), name: svc.to_string(), port: 443 },
+                ServiceKey {
+                    namespace: ns.to_string(),
+                    name: svc.to_string(),
+                    port: 443,
+                },
                 8443,
             );
             add_endpoints(&store, ns, svc, 8443, &["10.0.0.1"]);
         }
         // not-conflicted-test also has port 8443
         store.service_port_map.insert(
-            ServiceKey { namespace: ns.to_string(), name: "backendtlspolicy-not-conflicted-test".to_string(), port: 8443 },
+            ServiceKey {
+                namespace: ns.to_string(),
+                name: "backendtlspolicy-not-conflicted-test".to_string(),
+                port: 8443,
+            },
             8443,
         );
 
         // HTTPRoute with 4 rules (exact match from conformance YAML)
-        let key = NamespacedName { namespace: ns.to_string(), name: "backendtlspolicy-conflict-resolution".to_string() };
+        let key = NamespacedName {
+            namespace: ns.to_string(),
+            name: "backendtlspolicy-conflict-resolution".to_string(),
+        };
         store.http_routes.insert(
             key,
             HTTPRouteState {
@@ -3559,55 +3729,92 @@ mod tests {
                 rules: vec![
                     HTTPRouteRuleState {
                         matches: vec![HTTPRouteMatchState {
-                            path: Some(("/backendtlspolicy-conflicted-without-section-name".to_string(), "Exact".to_string())),
-                            headers: vec![], method: None, query_params: vec![],
+                            path: Some((
+                                "/backendtlspolicy-conflicted-without-section-name".to_string(),
+                                "Exact".to_string(),
+                            )),
+                            headers: vec![],
+                            method: None,
+                            query_params: vec![],
                         }],
                         filters: vec![],
                         backend_refs: vec![BackendRefState {
                             namespace: ns.to_string(),
-                            name: "backendtlspolicy-conflicted-without-section-name-test".to_string(),
-                            port: 443, weight: 1, filters: vec![],
+                            name: "backendtlspolicy-conflicted-without-section-name-test"
+                                .to_string(),
+                            port: 443,
+                            weight: 1,
+                            filters: vec![],
                         }],
-                        request_timeout_ms: None, backend_request_timeout_ms: None, retry: None,
+                        request_timeout_ms: None,
+                        backend_request_timeout_ms: None,
+                        retry: None,
                     },
                     HTTPRouteRuleState {
                         matches: vec![HTTPRouteMatchState {
-                            path: Some(("/backendtlspolicy-conflicted-with-section-name".to_string(), "Exact".to_string())),
-                            headers: vec![], method: None, query_params: vec![],
+                            path: Some((
+                                "/backendtlspolicy-conflicted-with-section-name".to_string(),
+                                "Exact".to_string(),
+                            )),
+                            headers: vec![],
+                            method: None,
+                            query_params: vec![],
                         }],
                         filters: vec![],
                         backend_refs: vec![BackendRefState {
                             namespace: ns.to_string(),
                             name: "backendtlspolicy-conflicted-with-section-name-test".to_string(),
-                            port: 443, weight: 1, filters: vec![],
+                            port: 443,
+                            weight: 1,
+                            filters: vec![],
                         }],
-                        request_timeout_ms: None, backend_request_timeout_ms: None, retry: None,
+                        request_timeout_ms: None,
+                        backend_request_timeout_ms: None,
+                        retry: None,
                     },
                     HTTPRouteRuleState {
                         matches: vec![HTTPRouteMatchState {
-                            path: Some(("/backendtlspolicy-not-conflicted-with-section-name".to_string(), "Exact".to_string())),
-                            headers: vec![], method: None, query_params: vec![],
+                            path: Some((
+                                "/backendtlspolicy-not-conflicted-with-section-name".to_string(),
+                                "Exact".to_string(),
+                            )),
+                            headers: vec![],
+                            method: None,
+                            query_params: vec![],
                         }],
                         filters: vec![],
                         backend_refs: vec![BackendRefState {
                             namespace: ns.to_string(),
                             name: "backendtlspolicy-not-conflicted-test".to_string(),
-                            port: 443, weight: 1, filters: vec![],
+                            port: 443,
+                            weight: 1,
+                            filters: vec![],
                         }],
-                        request_timeout_ms: None, backend_request_timeout_ms: None, retry: None,
+                        request_timeout_ms: None,
+                        backend_request_timeout_ms: None,
+                        retry: None,
                     },
                     HTTPRouteRuleState {
                         matches: vec![HTTPRouteMatchState {
-                            path: Some(("/backendtlspolicy-not-conflicted-without-section-name".to_string(), "Exact".to_string())),
-                            headers: vec![], method: None, query_params: vec![],
+                            path: Some((
+                                "/backendtlspolicy-not-conflicted-without-section-name".to_string(),
+                                "Exact".to_string(),
+                            )),
+                            headers: vec![],
+                            method: None,
+                            query_params: vec![],
                         }],
                         filters: vec![],
                         backend_refs: vec![BackendRefState {
                             namespace: ns.to_string(),
                             name: "backendtlspolicy-not-conflicted-test".to_string(),
-                            port: 8443, weight: 1, filters: vec![],
+                            port: 8443,
+                            weight: 1,
+                            filters: vec![],
                         }],
-                        request_timeout_ms: None, backend_request_timeout_ms: None, retry: None,
+                        request_timeout_ms: None,
+                        backend_request_timeout_ms: None,
+                        retry: None,
                     },
                 ],
                 generation: 1,
@@ -3617,25 +3824,82 @@ mod tests {
         let config = compile_config(&store);
 
         // All 4 paths should route correctly on host abc.example.com
-        let m1 = match_request(&config, "abc.example.com", "/backendtlspolicy-conflicted-without-section-name", "GET", &[]);
-        assert!(m1.is_some(), "path /backendtlspolicy-conflicted-without-section-name should match");
-        assert_eq!(m1.unwrap().service_name(), "backendtlspolicy-conflicted-without-section-name-test");
+        let m1 = match_request(
+            &config,
+            "abc.example.com",
+            "/backendtlspolicy-conflicted-without-section-name",
+            "GET",
+            &[],
+        );
+        assert!(
+            m1.is_some(),
+            "path /backendtlspolicy-conflicted-without-section-name should match"
+        );
+        assert_eq!(
+            m1.unwrap().service_name(),
+            "backendtlspolicy-conflicted-without-section-name-test"
+        );
 
-        let m2 = match_request(&config, "abc.example.com", "/backendtlspolicy-conflicted-with-section-name", "GET", &[]);
-        assert!(m2.is_some(), "path /backendtlspolicy-conflicted-with-section-name should match");
-        assert_eq!(m2.unwrap().service_name(), "backendtlspolicy-conflicted-with-section-name-test");
+        let m2 = match_request(
+            &config,
+            "abc.example.com",
+            "/backendtlspolicy-conflicted-with-section-name",
+            "GET",
+            &[],
+        );
+        assert!(
+            m2.is_some(),
+            "path /backendtlspolicy-conflicted-with-section-name should match"
+        );
+        assert_eq!(
+            m2.unwrap().service_name(),
+            "backendtlspolicy-conflicted-with-section-name-test"
+        );
 
-        let m3 = match_request(&config, "abc.example.com", "/backendtlspolicy-not-conflicted-with-section-name", "GET", &[]);
-        assert!(m3.is_some(), "path /backendtlspolicy-not-conflicted-with-section-name should match");
-        assert_eq!(m3.unwrap().service_name(), "backendtlspolicy-not-conflicted-test");
+        let m3 = match_request(
+            &config,
+            "abc.example.com",
+            "/backendtlspolicy-not-conflicted-with-section-name",
+            "GET",
+            &[],
+        );
+        assert!(
+            m3.is_some(),
+            "path /backendtlspolicy-not-conflicted-with-section-name should match"
+        );
+        assert_eq!(
+            m3.unwrap().service_name(),
+            "backendtlspolicy-not-conflicted-test"
+        );
 
-        let m4 = match_request(&config, "abc.example.com", "/backendtlspolicy-not-conflicted-without-section-name", "GET", &[]);
-        assert!(m4.is_some(), "path /backendtlspolicy-not-conflicted-without-section-name should match");
-        assert_eq!(m4.unwrap().service_name(), "backendtlspolicy-not-conflicted-test");
+        let m4 = match_request(
+            &config,
+            "abc.example.com",
+            "/backendtlspolicy-not-conflicted-without-section-name",
+            "GET",
+            &[],
+        );
+        assert!(
+            m4.is_some(),
+            "path /backendtlspolicy-not-conflicted-without-section-name should match"
+        );
+        assert_eq!(
+            m4.unwrap().service_name(),
+            "backendtlspolicy-not-conflicted-test"
+        );
 
         // Verify route count — should be 4 routes (one per rule)
-        let abc_routes: Vec<_> = config.routes.iter().filter(|r| r.host == "abc.example.com").collect();
-        assert_eq!(abc_routes.len(), 4, "should compile 4 routes for abc.example.com, got {}", abc_routes.len());
+        let abc_routes: Vec<_> = config
+            .routes
+            .iter()
+            .filter(|r| r.host == "abc.example.com")
+            .collect();
+        assert_eq!(
+            abc_routes.len(),
+            4,
+            "should compile 4 routes for abc.example.com, got {}",
+            abc_routes.len()
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -3651,18 +3915,37 @@ mod tests {
         let parent = setup_gateway_no_hostname(&store, ns, "same-namespace");
 
         add_http_route_with_exact_path_and_port(
-            &store, ns, "backendtlspolicy", parent,
-            "abc.example.org", "/backendtlspolicy-host-mismatch",
-            "backendtlspolicy-host-mismatch-test", 443,
+            &store,
+            ns,
+            "backendtlspolicy",
+            parent,
+            "abc.example.org",
+            "/backendtlspolicy-host-mismatch",
+            "backendtlspolicy-host-mismatch-test",
+            443,
         );
-        add_service_port_name(&store, ns, "backendtlspolicy-host-mismatch-test", 443, "btls");
+        add_service_port_name(
+            &store,
+            ns,
+            "backendtlspolicy-host-mismatch-test",
+            443,
+            "btls",
+        );
 
         // Policy with hostname that doesn't match the backend cert
         store.backend_tls_policies.insert(
-            NamespacedName { namespace: ns.to_string(), name: "host-mismatch".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "host-mismatch".to_string(),
+            },
             BackendTLSPolicyState {
-                target: service_target_with_section(ns, "backendtlspolicy-host-mismatch-test", "btls"),
-                ca_cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----".to_string(),
+                target: service_target_with_section(
+                    ns,
+                    "backendtlspolicy-host-mismatch-test",
+                    "btls",
+                ),
+                ca_cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----"
+                    .to_string(),
                 hostname: "mismatch.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
@@ -3674,14 +3957,27 @@ mod tests {
         let config = compile_config(&store);
 
         // Route should still match (mismatch is a runtime TLS error, not a compile error)
-        let m = match_request(&config, "abc.example.org", "/backendtlspolicy-host-mismatch", "GET", &[]);
-        assert!(m.is_some(), "route should match even with hostname mismatch policy");
+        let m = match_request(
+            &config,
+            "abc.example.org",
+            "/backendtlspolicy-host-mismatch",
+            "GET",
+            &[],
+        );
+        assert!(
+            m.is_some(),
+            "route should match even with hostname mismatch policy"
+        );
 
         // Backend should have the mismatched TLS config (proxy will fail at TLS handshake)
-        let backend = config.backends.iter()
+        let backend = config
+            .backends
+            .iter()
             .find(|b| b.service_name == "backendtlspolicy-host-mismatch-test")
             .expect("backend should exist");
-        let tls = backend.backend_tls.as_ref()
+        let tls = backend
+            .backend_tls
+            .as_ref()
             .expect("backend_tls should be set even for mismatch");
         assert_eq!(tls.hostname, "mismatch.example.com");
     }
@@ -3708,20 +4004,32 @@ mod tests {
         let parent = setup_gateway_no_hostname(&store, ns, "same-namespace");
 
         add_http_route_with_exact_path_and_port(
-            &store, ns, "backendtlspolicy-invalid", parent,
-            "abc.example.com", "/backendtlspolicy-nonexistent-ca-certificate-ref",
-            "backendtlspolicy-nonexistent-test", 443,
+            &store,
+            ns,
+            "backendtlspolicy-invalid",
+            parent,
+            "abc.example.com",
+            "/backendtlspolicy-nonexistent-ca-certificate-ref",
+            "backendtlspolicy-nonexistent-test",
+            443,
         );
 
         // Service has appProtocol: HTTPS (matching conformance YAML)
         store.service_app_protocols.insert(
-            ServiceKey { namespace: ns.to_string(), name: "backendtlspolicy-nonexistent-test".to_string(), port: 443 },
+            ServiceKey {
+                namespace: ns.to_string(),
+                name: "backendtlspolicy-nonexistent-test".to_string(),
+                port: 443,
+            },
             "HTTPS".to_string(),
         );
 
         // Policy with accepted=false (controller rejected due to bad CA cert ref)
         store.backend_tls_policies.insert(
-            NamespacedName { namespace: ns.to_string(), name: "nonexistent-ca".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "nonexistent-ca".to_string(),
+            },
             BackendTLSPolicyState {
                 target: service_target(ns, "backendtlspolicy-nonexistent-test"),
                 ca_cert_pem: String::new(), // no cert resolved
@@ -3736,7 +4044,13 @@ mod tests {
         let config = compile_config(&store);
 
         // Route should still match (the HTTPRoute is valid)
-        let m = match_request(&config, "abc.example.com", "/backendtlspolicy-nonexistent-ca-certificate-ref", "GET", &[]);
+        let m = match_request(
+            &config,
+            "abc.example.com",
+            "/backendtlspolicy-nonexistent-ca-certificate-ref",
+            "GET",
+            &[],
+        );
         assert!(m.is_some(), "route should match");
         let route = m.unwrap().route;
 
@@ -3754,13 +4068,23 @@ mod tests {
 
         // Backend should carry an explicit invalid BackendTlsConfig marker so the
         // dataplane fails closed instead of downgrading to plaintext.
-        let backend = config.backends.iter()
+        let backend = config
+            .backends
+            .iter()
             .find(|b| b.service_name == "backendtlspolicy-nonexistent-test")
             .expect("backend group should exist");
-        let tls = backend.backend_tls.as_ref()
+        let tls = backend
+            .backend_tls
+            .as_ref()
             .expect("unaccepted BackendTLSPolicy should emit invalid backend_tls marker");
-        assert!(tls.invalid, "unaccepted BackendTLSPolicy must set invalid=true");
-        assert!(tls.ca_cert_pem.is_empty(), "invalid BackendTLSPolicy must not carry CA PEM");
+        assert!(
+            tls.invalid,
+            "unaccepted BackendTLSPolicy must set invalid=true"
+        );
+        assert!(
+            tls.ca_cert_pem.is_empty(),
+            "invalid BackendTLSPolicy must not carry CA PEM"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -3775,14 +4099,22 @@ mod tests {
         let parent = setup_gateway_no_hostname(&store, ns, "same-namespace");
 
         add_http_route_with_exact_path_and_port(
-            &store, ns, "backendtlspolicy-invalid-kind-test", parent,
-            "abc.example.com", "/backendtlspolicy-invalid-kind",
-            "backendtlspolicy-invalid-kind-test", 443,
+            &store,
+            ns,
+            "backendtlspolicy-invalid-kind-test",
+            parent,
+            "abc.example.com",
+            "/backendtlspolicy-invalid-kind",
+            "backendtlspolicy-invalid-kind-test",
+            443,
         );
 
         // Policy with accepted=false (controller rejected due to invalid CACertRef kind)
         store.backend_tls_policies.insert(
-            NamespacedName { namespace: ns.to_string(), name: "invalid-kind".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "invalid-kind".to_string(),
+            },
             BackendTLSPolicyState {
                 target: service_target(ns, "backendtlspolicy-invalid-kind-test"),
                 ca_cert_pem: String::new(),
@@ -3796,13 +4128,22 @@ mod tests {
 
         let config = compile_config(&store);
 
-        let backend = config.backends.iter()
+        let backend = config
+            .backends
+            .iter()
             .find(|b| b.service_name == "backendtlspolicy-invalid-kind-test")
             .expect("backend group should exist");
-        let tls = backend.backend_tls.as_ref()
-            .expect("rejected BackendTLSPolicy (invalid kind) should emit invalid backend_tls marker");
-        assert!(tls.invalid, "rejected BackendTLSPolicy must set invalid=true");
-        assert!(tls.ca_cert_pem.is_empty(), "invalid BackendTLSPolicy must not carry CA PEM");
+        let tls = backend.backend_tls.as_ref().expect(
+            "rejected BackendTLSPolicy (invalid kind) should emit invalid backend_tls marker",
+        );
+        assert!(
+            tls.invalid,
+            "rejected BackendTLSPolicy must set invalid=true"
+        );
+        assert!(
+            tls.ca_cert_pem.is_empty(),
+            "invalid BackendTLSPolicy must not carry CA PEM"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -3819,17 +4160,26 @@ mod tests {
 
         let svc = "backendtlspolicy-conflicted-without-section-name-test";
         add_http_route_with_exact_path_and_port(
-            &store, ns, "backendtlspolicy-conflict-resolution", parent,
-            "abc.example.com", "/backendtlspolicy-conflicted-without-section-name",
-            svc, 443,
+            &store,
+            ns,
+            "backendtlspolicy-conflict-resolution",
+            parent,
+            "abc.example.com",
+            "/backendtlspolicy-conflicted-without-section-name",
+            svc,
+            443,
         );
 
         // Policy 1: older (should win)
         store.backend_tls_policies.insert(
-            NamespacedName { namespace: ns.to_string(), name: "conflicted-without-section-name-1".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "conflicted-without-section-name-1".to_string(),
+            },
             BackendTLSPolicyState {
                 target: service_target(ns, svc),
-                ca_cert_pem: "-----BEGIN CERTIFICATE-----\nCA1\n-----END CERTIFICATE-----".to_string(),
+                ca_cert_pem: "-----BEGIN CERTIFICATE-----\nCA1\n-----END CERTIFICATE-----"
+                    .to_string(),
                 hostname: "other.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
@@ -3842,10 +4192,14 @@ mod tests {
 
         // Policy 2: newer (should lose — Conflicted)
         store.backend_tls_policies.insert(
-            NamespacedName { namespace: ns.to_string(), name: "conflicted-without-section-name-2".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "conflicted-without-section-name-2".to_string(),
+            },
             BackendTLSPolicyState {
                 target: service_target(ns, svc),
-                ca_cert_pem: "-----BEGIN CERTIFICATE-----\nCA2\n-----END CERTIFICATE-----".to_string(),
+                ca_cert_pem: "-----BEGIN CERTIFICATE-----\nCA2\n-----END CERTIFICATE-----"
+                    .to_string(),
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
@@ -3859,10 +4213,14 @@ mod tests {
         let config = compile_config(&store);
 
         // The oldest policy should win
-        let backend = config.backends.iter()
+        let backend = config
+            .backends
+            .iter()
             .find(|b| b.service_name == svc)
             .expect("backend should exist");
-        let tls = backend.backend_tls.as_ref()
+        let tls = backend
+            .backend_tls
+            .as_ref()
             .expect("winning policy should set backend_tls");
         assert_eq!(
             tls.hostname, "other.example.com",
@@ -3884,15 +4242,23 @@ mod tests {
 
         let svc = "backendtlspolicy-conflicted-with-section-name-test";
         add_http_route_with_exact_path_and_port(
-            &store, ns, "conflict-section", parent,
-            "abc.example.com", "/backendtlspolicy-conflicted-with-section-name",
-            svc, 443,
+            &store,
+            ns,
+            "conflict-section",
+            parent,
+            "abc.example.com",
+            "/backendtlspolicy-conflicted-with-section-name",
+            svc,
+            443,
         );
         add_service_port_name(&store, ns, svc, 443, "https-1");
 
         // Policy 1 with sectionName: older (should win)
         store.backend_tls_policies.insert(
-            NamespacedName { namespace: ns.to_string(), name: "conflicted-with-section-name-1".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "conflicted-with-section-name-1".to_string(),
+            },
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, svc, "https-1"),
                 ca_cert_pem: "CA1".to_string(),
@@ -3908,7 +4274,10 @@ mod tests {
 
         // Policy 2 with same sectionName: newer (should lose)
         store.backend_tls_policies.insert(
-            NamespacedName { namespace: ns.to_string(), name: "conflicted-with-section-name-2".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "conflicted-with-section-name-2".to_string(),
+            },
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, svc, "https-1"),
                 ca_cert_pem: "CA2".to_string(),
@@ -3924,10 +4293,14 @@ mod tests {
 
         let config = compile_config(&store);
 
-        let backend = config.backends.iter()
+        let backend = config
+            .backends
+            .iter()
             .find(|b| b.service_name == svc && b.port == 443)
             .expect("backend should exist");
-        let tls = backend.backend_tls.as_ref()
+        let tls = backend
+            .backend_tls
+            .as_ref()
             .expect("winning policy should set backend_tls");
         assert_eq!(
             tls.hostname, "other.example.com",
@@ -3953,23 +4326,36 @@ mod tests {
 
         // Route 1: /with-section → svc:443 (port name "https-1")
         add_http_route_with_exact_path_and_port(
-            &store, ns, "not-conflicted-with", parent.clone(),
-            "abc.example.com", "/backendtlspolicy-not-conflicted-with-section-name",
-            svc, 443,
+            &store,
+            ns,
+            "not-conflicted-with",
+            parent.clone(),
+            "abc.example.com",
+            "/backendtlspolicy-not-conflicted-with-section-name",
+            svc,
+            443,
         );
         add_service_port_name(&store, ns, svc, 443, "https-1");
 
         // Route 2: /without-section → svc:8443 (port name "https-2")
         add_http_route_with_exact_path_and_port(
-            &store, ns, "not-conflicted-without", parent,
-            "abc.example.com", "/backendtlspolicy-not-conflicted-without-section-name",
-            svc, 8443,
+            &store,
+            ns,
+            "not-conflicted-without",
+            parent,
+            "abc.example.com",
+            "/backendtlspolicy-not-conflicted-without-section-name",
+            svc,
+            8443,
         );
         add_service_port_name(&store, ns, svc, 8443, "https-2");
 
         // Policy with sectionName "https-1" → targets port 443 specifically
         store.backend_tls_policies.insert(
-            NamespacedName { namespace: ns.to_string(), name: "not-conflicted-with-section-name".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "not-conflicted-with-section-name".to_string(),
+            },
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, svc, "https-1"),
                 ca_cert_pem: "CA-section".to_string(),
@@ -3983,7 +4369,10 @@ mod tests {
 
         // Policy without sectionName → targets all ports (but sectionName policy takes precedence for port 443)
         store.backend_tls_policies.insert(
-            NamespacedName { namespace: ns.to_string(), name: "not-conflicted-without-section-name".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "not-conflicted-without-section-name".to_string(),
+            },
             BackendTLSPolicyState {
                 target: service_target(ns, svc),
                 ca_cert_pem: "CA-all".to_string(),
@@ -3998,10 +4387,14 @@ mod tests {
         let config = compile_config(&store);
 
         // Port 443: sectionName policy should win (more specific)
-        let backend_443 = config.backends.iter()
+        let backend_443 = config
+            .backends
+            .iter()
             .find(|b| b.service_name == svc && b.port == 443)
             .expect("backend on port 443 should exist");
-        let tls_443 = backend_443.backend_tls.as_ref()
+        let tls_443 = backend_443
+            .backend_tls
+            .as_ref()
             .expect("port 443 should have backend_tls from sectionName policy");
         assert_eq!(
             tls_443.hostname, "other.example.com",
@@ -4009,10 +4402,14 @@ mod tests {
         );
 
         // Port 8443: no-sectionName policy should apply (only one that covers this port)
-        let backend_8443 = config.backends.iter()
+        let backend_8443 = config
+            .backends
+            .iter()
             .find(|b| b.service_name == svc && b.port == 8443)
             .expect("backend on port 8443 should exist");
-        let tls_8443 = backend_8443.backend_tls.as_ref()
+        let tls_8443 = backend_8443
+            .backend_tls
+            .as_ref()
             .expect("port 8443 should have backend_tls from no-sectionName policy");
         assert_eq!(
             tls_8443.hostname, "abc.example.com",
@@ -4032,14 +4429,22 @@ mod tests {
         let parent = setup_gateway_no_hostname(&store, ns, "same-namespace");
 
         add_http_route_with_exact_path_and_port(
-            &store, ns, "san-dns-route", parent,
-            "abc.example.com", "/backendtlspolicy-san-dns",
-            "backendtlspolicy-san-dns-test", 443,
+            &store,
+            ns,
+            "san-dns-route",
+            parent,
+            "abc.example.com",
+            "/backendtlspolicy-san-dns",
+            "backendtlspolicy-san-dns-test",
+            443,
         );
         add_service_port_name(&store, ns, "backendtlspolicy-san-dns-test", 443, "btls");
 
         store.backend_tls_policies.insert(
-            NamespacedName { namespace: ns.to_string(), name: "san-dns".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "san-dns".to_string(),
+            },
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, "backendtlspolicy-san-dns-test", "btls"),
                 ca_cert_pem: "CA-PEM".to_string(),
@@ -4056,10 +4461,14 @@ mod tests {
 
         let config = compile_config(&store);
 
-        let backend = config.backends.iter()
+        let backend = config
+            .backends
+            .iter()
             .find(|b| b.service_name == "backendtlspolicy-san-dns-test")
             .expect("backend should exist");
-        let tls = backend.backend_tls.as_ref()
+        let tls = backend
+            .backend_tls
+            .as_ref()
             .expect("backend_tls should be set");
         assert_eq!(tls.hostname, "abc.example.com");
         assert_eq!(tls.subject_alt_names.len(), 1);
@@ -4079,14 +4488,22 @@ mod tests {
         let parent = setup_gateway_no_hostname(&store, ns, "same-namespace");
 
         add_http_route_with_exact_path_and_port(
-            &store, ns, "san-uri-route", parent,
-            "abc.example.com", "/backendtlspolicy-san-uri",
-            "backendtlspolicy-san-uri-test", 443,
+            &store,
+            ns,
+            "san-uri-route",
+            parent,
+            "abc.example.com",
+            "/backendtlspolicy-san-uri",
+            "backendtlspolicy-san-uri-test",
+            443,
         );
         add_service_port_name(&store, ns, "backendtlspolicy-san-uri-test", 443, "btls");
 
         store.backend_tls_policies.insert(
-            NamespacedName { namespace: ns.to_string(), name: "san-uri".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "san-uri".to_string(),
+            },
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, "backendtlspolicy-san-uri-test", "btls"),
                 ca_cert_pem: "CA-PEM".to_string(),
@@ -4103,14 +4520,21 @@ mod tests {
 
         let config = compile_config(&store);
 
-        let backend = config.backends.iter()
+        let backend = config
+            .backends
+            .iter()
             .find(|b| b.service_name == "backendtlspolicy-san-uri-test")
             .expect("backend should exist");
-        let tls = backend.backend_tls.as_ref()
+        let tls = backend
+            .backend_tls
+            .as_ref()
             .expect("backend_tls should be set");
         assert_eq!(tls.subject_alt_names.len(), 1);
         assert_eq!(tls.subject_alt_names[0].r#type, "URI");
-        assert_eq!(tls.subject_alt_names[0].value, "spiffe://abc.example.com/test-identity");
+        assert_eq!(
+            tls.subject_alt_names[0].value,
+            "spiffe://abc.example.com/test-identity"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -4125,16 +4549,34 @@ mod tests {
         let parent = setup_gateway_no_hostname(&store, ns, "same-namespace");
 
         add_http_route_with_exact_path_and_port(
-            &store, ns, "san-multi-route", parent,
-            "abc.example.com", "/backendtlspolicy-multiple-sans",
-            "backendtlspolicy-multiple-sans-test", 443,
+            &store,
+            ns,
+            "san-multi-route",
+            parent,
+            "abc.example.com",
+            "/backendtlspolicy-multiple-sans",
+            "backendtlspolicy-multiple-sans-test",
+            443,
         );
-        add_service_port_name(&store, ns, "backendtlspolicy-multiple-sans-test", 443, "btls");
+        add_service_port_name(
+            &store,
+            ns,
+            "backendtlspolicy-multiple-sans-test",
+            443,
+            "btls",
+        );
 
         store.backend_tls_policies.insert(
-            NamespacedName { namespace: ns.to_string(), name: "multiple-sans".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "multiple-sans".to_string(),
+            },
             BackendTLSPolicyState {
-                target: service_target_with_section(ns, "backendtlspolicy-multiple-sans-test", "btls"),
+                target: service_target_with_section(
+                    ns,
+                    "backendtlspolicy-multiple-sans-test",
+                    "btls",
+                ),
                 ca_cert_pem: "CA-PEM".to_string(),
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![
@@ -4155,12 +4597,20 @@ mod tests {
 
         let config = compile_config(&store);
 
-        let backend = config.backends.iter()
+        let backend = config
+            .backends
+            .iter()
             .find(|b| b.service_name == "backendtlspolicy-multiple-sans-test")
             .expect("backend should exist");
-        let tls = backend.backend_tls.as_ref()
+        let tls = backend
+            .backend_tls
+            .as_ref()
             .expect("backend_tls should be set");
-        assert_eq!(tls.subject_alt_names.len(), 2, "both SANs should compile through");
+        assert_eq!(
+            tls.subject_alt_names.len(),
+            2,
+            "both SANs should compile through"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -4176,7 +4626,10 @@ mod tests {
 
         // Policy targeting a DIFFERENT service
         store.backend_tls_policies.insert(
-            NamespacedName { namespace: ns.to_string(), name: "wrong-target".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "wrong-target".to_string(),
+            },
             BackendTLSPolicyState {
                 target: service_target(ns, "other-service"),
                 ca_cert_pem: "CA".to_string(),
@@ -4190,7 +4643,9 @@ mod tests {
 
         let config = compile_config(&store);
 
-        let backend = config.backends.iter()
+        let backend = config
+            .backends
+            .iter()
             .find(|b| b.service_name == "backend-svc");
         if let Some(backend) = backend {
             assert!(
@@ -4211,15 +4666,23 @@ mod tests {
         let parent = setup_gateway_no_hostname(&store, ns, "gw");
 
         add_http_route_with_exact_path_and_port(
-            &store, ns, "route", parent,
-            "example.com", "/test",
-            "backend-svc", 443,
+            &store,
+            ns,
+            "route",
+            parent,
+            "example.com",
+            "/test",
+            "backend-svc",
+            443,
         );
         add_service_port_name(&store, ns, "backend-svc", 443, "https");
 
         // Policy targets sectionName "grpc" but service port 443 is named "https"
         store.backend_tls_policies.insert(
-            NamespacedName { namespace: ns.to_string(), name: "wrong-section".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "wrong-section".to_string(),
+            },
             BackendTLSPolicyState {
                 target: service_target_with_section(ns, "backend-svc", "grpc"),
                 ca_cert_pem: "CA".to_string(),
@@ -4233,7 +4696,9 @@ mod tests {
 
         let config = compile_config(&store);
 
-        let backend = config.backends.iter()
+        let backend = config
+            .backends
+            .iter()
             .find(|b| b.service_name == "backend-svc" && b.port == 443);
         if let Some(backend) = backend {
             assert!(
@@ -4353,22 +4818,20 @@ mod tests {
         for (h, p, should_match) in cases {
             let m = match_request_on_port(&config, h, p, "GET", &[], 80);
             if *should_match {
-                assert!(
-                    m.is_some(),
-                    "host={} path={} should match a route",
-                    h, p
-                );
+                assert!(m.is_some(), "host={} path={} should match a route", h, p);
                 assert_eq!(
                     m.unwrap().service_name(),
                     "infra-backend-v1",
                     "host={} path={} matched wrong backend",
-                    h, p
+                    h,
+                    p
                 );
             } else {
                 assert!(
                     m.is_none(),
                     "host={} path={} should NOT match (listener isolation)",
-                    h, p
+                    h,
+                    p
                 );
             }
         }
@@ -4478,22 +4941,20 @@ mod tests {
         for (h, p, should_match) in cases {
             let m = match_request_on_port(&config, h, p, "GET", &[], 80);
             if *should_match {
-                assert!(
-                    m.is_some(),
-                    "host={} path={} should match a route",
-                    h, p
-                );
+                assert!(m.is_some(), "host={} path={} should match a route", h, p);
                 assert_eq!(
                     m.unwrap().service_name(),
                     "infra-backend-v1",
                     "host={} path={} matched wrong backend",
-                    h, p
+                    h,
+                    p
                 );
             } else {
                 assert!(
                     m.is_none(),
                     "host={} path={} should NOT match (listener isolation)",
-                    h, p
+                    h,
+                    p
                 );
             }
         }
@@ -4504,7 +4965,12 @@ mod tests {
     // -----------------------------------------------------------------------
     #[test]
     fn test_select_most_specific_listener() {
-        let listeners: &[&str] = &["", "*.example.com", "*.foo.example.com", "abc.foo.example.com"];
+        let listeners: &[&str] = &[
+            "",
+            "*.example.com",
+            "*.foo.example.com",
+            "abc.foo.example.com",
+        ];
 
         assert_eq!(
             select_most_specific_listener("bar.com", listeners).as_deref(),
@@ -4577,8 +5043,14 @@ mod tests {
             ns,
             gw,
             &[
-                ("listener-set-http-routing-1-listener-1", "listener-set-http-routing-1-listener-1.com"),
-                ("listener-set-http-routing-1-listener-2", "listener-set-http-routing-1-listener-2.com"),
+                (
+                    "listener-set-http-routing-1-listener-1",
+                    "listener-set-http-routing-1-listener-1.com",
+                ),
+                (
+                    "listener-set-http-routing-1-listener-2",
+                    "listener-set-http-routing-1-listener-2.com",
+                ),
             ],
         );
         insert_listener_set(
@@ -4588,8 +5060,14 @@ mod tests {
             ns,
             gw,
             &[
-                ("listener-set-http-routing-2-listener-1", "listener-set-http-routing-2-listener-1.com"),
-                ("listener-set-http-routing-2-listener-2", "listener-set-http-routing-2-listener-2.com"),
+                (
+                    "listener-set-http-routing-2-listener-1",
+                    "listener-set-http-routing-2-listener-1.com",
+                ),
+                (
+                    "listener-set-http-routing-2-listener-2",
+                    "listener-set-http-routing-2-listener-2.com",
+                ),
             ],
         );
 
@@ -4708,45 +5186,177 @@ mod tests {
             // /route goes to infra-backend-v1 everywhere (attaches-to-all).
             ("gateway-listener-1.com", "/route", Some("infra-backend-v1")),
             ("gateway-listener-2.com", "/route", Some("infra-backend-v1")),
-            ("listener-set-http-routing-1-listener-1.com", "/route", Some("infra-backend-v1")),
-            ("listener-set-http-routing-1-listener-2.com", "/route", Some("infra-backend-v1")),
-            ("listener-set-http-routing-2-listener-1.com", "/route", Some("infra-backend-v1")),
-            ("listener-set-http-routing-2-listener-2.com", "/route", Some("infra-backend-v1")),
+            (
+                "listener-set-http-routing-1-listener-1.com",
+                "/route",
+                Some("infra-backend-v1"),
+            ),
+            (
+                "listener-set-http-routing-1-listener-2.com",
+                "/route",
+                Some("infra-backend-v1"),
+            ),
+            (
+                "listener-set-http-routing-2-listener-1.com",
+                "/route",
+                Some("infra-backend-v1"),
+            ),
+            (
+                "listener-set-http-routing-2-listener-2.com",
+                "/route",
+                Some("infra-backend-v1"),
+            ),
             // /gateway-route works only on gateway listeners.
-            ("gateway-listener-1.com", "/gateway-route", Some("infra-backend-v2")),
-            ("gateway-listener-2.com", "/gateway-route", Some("infra-backend-v2")),
-            ("listener-set-http-routing-1-listener-1.com", "/gateway-route", None),
-            ("listener-set-http-routing-1-listener-2.com", "/gateway-route", None),
-            ("listener-set-http-routing-2-listener-1.com", "/gateway-route", None),
-            ("listener-set-http-routing-2-listener-2.com", "/gateway-route", None),
+            (
+                "gateway-listener-1.com",
+                "/gateway-route",
+                Some("infra-backend-v2"),
+            ),
+            (
+                "gateway-listener-2.com",
+                "/gateway-route",
+                Some("infra-backend-v2"),
+            ),
+            (
+                "listener-set-http-routing-1-listener-1.com",
+                "/gateway-route",
+                None,
+            ),
+            (
+                "listener-set-http-routing-1-listener-2.com",
+                "/gateway-route",
+                None,
+            ),
+            (
+                "listener-set-http-routing-2-listener-1.com",
+                "/gateway-route",
+                None,
+            ),
+            (
+                "listener-set-http-routing-2-listener-2.com",
+                "/gateway-route",
+                None,
+            ),
             // /gateway-section-route only on gateway-listener-1.
-            ("gateway-listener-1.com", "/gateway-section-route", Some("infra-backend-v3")),
+            (
+                "gateway-listener-1.com",
+                "/gateway-section-route",
+                Some("infra-backend-v3"),
+            ),
             ("gateway-listener-2.com", "/gateway-section-route", None),
-            ("listener-set-http-routing-1-listener-1.com", "/gateway-section-route", None),
-            ("listener-set-http-routing-1-listener-2.com", "/gateway-section-route", None),
-            ("listener-set-http-routing-2-listener-1.com", "/gateway-section-route", None),
-            ("listener-set-http-routing-2-listener-2.com", "/gateway-section-route", None),
+            (
+                "listener-set-http-routing-1-listener-1.com",
+                "/gateway-section-route",
+                None,
+            ),
+            (
+                "listener-set-http-routing-1-listener-2.com",
+                "/gateway-section-route",
+                None,
+            ),
+            (
+                "listener-set-http-routing-2-listener-1.com",
+                "/gateway-section-route",
+                None,
+            ),
+            (
+                "listener-set-http-routing-2-listener-2.com",
+                "/gateway-section-route",
+                None,
+            ),
             // /listener-set-http-routing-1-route only on LS1 listeners.
-            ("gateway-listener-1.com", "/listener-set-http-routing-1-route", None),
-            ("gateway-listener-2.com", "/listener-set-http-routing-1-route", None),
-            ("listener-set-http-routing-1-listener-1.com", "/listener-set-http-routing-1-route", Some("infra-backend-v2")),
-            ("listener-set-http-routing-1-listener-2.com", "/listener-set-http-routing-1-route", Some("infra-backend-v2")),
-            ("listener-set-http-routing-2-listener-1.com", "/listener-set-http-routing-1-route", None),
-            ("listener-set-http-routing-2-listener-2.com", "/listener-set-http-routing-1-route", None),
+            (
+                "gateway-listener-1.com",
+                "/listener-set-http-routing-1-route",
+                None,
+            ),
+            (
+                "gateway-listener-2.com",
+                "/listener-set-http-routing-1-route",
+                None,
+            ),
+            (
+                "listener-set-http-routing-1-listener-1.com",
+                "/listener-set-http-routing-1-route",
+                Some("infra-backend-v2"),
+            ),
+            (
+                "listener-set-http-routing-1-listener-2.com",
+                "/listener-set-http-routing-1-route",
+                Some("infra-backend-v2"),
+            ),
+            (
+                "listener-set-http-routing-2-listener-1.com",
+                "/listener-set-http-routing-1-route",
+                None,
+            ),
+            (
+                "listener-set-http-routing-2-listener-2.com",
+                "/listener-set-http-routing-1-route",
+                None,
+            ),
             // /listener-set-http-routing-1-section-route only on LS1-listener-1.
-            ("gateway-listener-1.com", "/listener-set-http-routing-1-section-route", None),
-            ("gateway-listener-2.com", "/listener-set-http-routing-1-section-route", None),
-            ("listener-set-http-routing-1-listener-1.com", "/listener-set-http-routing-1-section-route", Some("infra-backend-v3")),
-            ("listener-set-http-routing-1-listener-2.com", "/listener-set-http-routing-1-section-route", None),
-            ("listener-set-http-routing-2-listener-1.com", "/listener-set-http-routing-1-section-route", None),
-            ("listener-set-http-routing-2-listener-2.com", "/listener-set-http-routing-1-section-route", None),
+            (
+                "gateway-listener-1.com",
+                "/listener-set-http-routing-1-section-route",
+                None,
+            ),
+            (
+                "gateway-listener-2.com",
+                "/listener-set-http-routing-1-section-route",
+                None,
+            ),
+            (
+                "listener-set-http-routing-1-listener-1.com",
+                "/listener-set-http-routing-1-section-route",
+                Some("infra-backend-v3"),
+            ),
+            (
+                "listener-set-http-routing-1-listener-2.com",
+                "/listener-set-http-routing-1-section-route",
+                None,
+            ),
+            (
+                "listener-set-http-routing-2-listener-1.com",
+                "/listener-set-http-routing-1-section-route",
+                None,
+            ),
+            (
+                "listener-set-http-routing-2-listener-2.com",
+                "/listener-set-http-routing-1-section-route",
+                None,
+            ),
             // /listener-set-http-routing-2-route only on LS2 listeners.
-            ("gateway-listener-1.com", "/listener-set-http-routing-2-route", None),
-            ("gateway-listener-2.com", "/listener-set-http-routing-2-route", None),
-            ("listener-set-http-routing-1-listener-1.com", "/listener-set-http-routing-2-route", None),
-            ("listener-set-http-routing-1-listener-2.com", "/listener-set-http-routing-2-route", None),
-            ("listener-set-http-routing-2-listener-1.com", "/listener-set-http-routing-2-route", Some("infra-backend-v2")),
-            ("listener-set-http-routing-2-listener-2.com", "/listener-set-http-routing-2-route", Some("infra-backend-v2")),
+            (
+                "gateway-listener-1.com",
+                "/listener-set-http-routing-2-route",
+                None,
+            ),
+            (
+                "gateway-listener-2.com",
+                "/listener-set-http-routing-2-route",
+                None,
+            ),
+            (
+                "listener-set-http-routing-1-listener-1.com",
+                "/listener-set-http-routing-2-route",
+                None,
+            ),
+            (
+                "listener-set-http-routing-1-listener-2.com",
+                "/listener-set-http-routing-2-route",
+                None,
+            ),
+            (
+                "listener-set-http-routing-2-listener-1.com",
+                "/listener-set-http-routing-2-route",
+                Some("infra-backend-v2"),
+            ),
+            (
+                "listener-set-http-routing-2-listener-2.com",
+                "/listener-set-http-routing-2-route",
+                Some("infra-backend-v2"),
+            ),
         ];
 
         for (h, p, expected) in cases {
@@ -4756,21 +5366,20 @@ mod tests {
                     assert!(
                         m.is_some(),
                         "host={} path={} should match backend {}",
-                        h, p, backend
+                        h,
+                        p,
+                        backend
                     );
                     assert_eq!(
                         m.unwrap().service_name(),
                         *backend,
                         "host={} path={} wrong backend",
-                        h, p
+                        h,
+                        p
                     );
                 }
                 None => {
-                    assert!(
-                        m.is_none(),
-                        "host={} path={} should NOT match",
-                        h, p
-                    );
+                    assert!(m.is_none(), "host={} path={} should NOT match", h, p);
                 }
             }
         }
@@ -4847,7 +5456,10 @@ mod tests {
 
         let config = compile_config(&store);
         let m = match_request_on_port(&config, "ls.example.com", "/blocked", "GET", &[], 80);
-        assert!(m.is_none(), "route via unaccepted ListenerSet must not match");
+        assert!(
+            m.is_none(),
+            "route via unaccepted ListenerSet must not match"
+        );
     }
 
     /// ListenerSetAllowedRoutesNamespaces / "Cross-namespace ListenerSet"
@@ -4865,24 +5477,44 @@ mod tests {
         let host = "listener-set-listener-allowed-routes-cross-ns-same.com";
 
         store.gateways.insert(
-            NamespacedName { namespace: gw_ns.into(), name: gw.into() },
+            NamespacedName {
+                namespace: gw_ns.into(),
+                name: gw.into(),
+            },
             GatewayState {
                 name: gw.into(),
                 namespace: gw_ns.into(),
-                listeners: vec![make_http_listener("gateway-listener", 80, Some("gateway-listener.com"))],
+                listeners: vec![make_http_listener(
+                    "gateway-listener",
+                    80,
+                    Some("gateway-listener.com"),
+                )],
                 generation: 1,
                 allowed_listener_namespaces_from: Some("All".into()),
                 allowed_listener_match_labels: Vec::new(),
             },
         );
-        let mut same_listener = make_http_listener("listener-set-listener-allowed-routes-cross-ns-same", 80, Some(host));
-        same_listener.allowed_routes = AllowedRoutesState { namespaces_from: "Same".into(), namespace_selector: None };
+        let mut same_listener = make_http_listener(
+            "listener-set-listener-allowed-routes-cross-ns-same",
+            80,
+            Some(host),
+        );
+        same_listener.allowed_routes = AllowedRoutesState {
+            namespaces_from: "Same".into(),
+            namespace_selector: None,
+        };
         store.listener_sets.insert(
-            NamespacedName { namespace: ls_ns.into(), name: ls.into() },
+            NamespacedName {
+                namespace: ls_ns.into(),
+                name: ls.into(),
+            },
             crate::store::ListenerSetState {
                 name: ls.into(),
                 namespace: ls_ns.into(),
-                parent_gateway: NamespacedName { namespace: gw_ns.into(), name: gw.into() },
+                parent_gateway: NamespacedName {
+                    namespace: gw_ns.into(),
+                    name: gw.into(),
+                },
                 listeners: vec![same_listener],
                 accepted: true,
                 generation: 1,
@@ -4901,19 +5533,41 @@ mod tests {
             reject_reason: None,
         };
         // Route in the ListenerSet's namespace: allowed by "Same".
-        insert_http_route_multi_parent(&store, ls_ns, "route-in-listenerset-namespace", vec![ls_parent(true)], "/route-in-listenerset-namespace", "infra-backend-v1");
+        insert_http_route_multi_parent(
+            &store,
+            ls_ns,
+            "route-in-listenerset-namespace",
+            vec![ls_parent(true)],
+            "/route-in-listenerset-namespace",
+            "infra-backend-v1",
+        );
         add_endpoints(&store, ls_ns, "infra-backend-v1", 8080, &["10.0.0.1"]);
         // Route in the Gateway's namespace: the reconciler accepts against the
         // parent, but the compiler's per-listener filter must still exclude it.
-        insert_http_route_multi_parent(&store, gw_ns, "route-in-gateway-namespace", vec![ls_parent(true)], "/route-in-gateway-namespace", "infra-backend-v2");
+        insert_http_route_multi_parent(
+            &store,
+            gw_ns,
+            "route-in-gateway-namespace",
+            vec![ls_parent(true)],
+            "/route-in-gateway-namespace",
+            "infra-backend-v2",
+        );
         add_endpoints(&store, gw_ns, "infra-backend-v2", 8080, &["10.0.0.2"]);
 
         let config = compile_config(&store);
-        let m = match_request_on_port(&config, host, "/route-in-listenerset-namespace", "GET", &[], 80)
-            .expect("route in the ListenerSet namespace must be served");
+        let m = match_request_on_port(
+            &config,
+            host,
+            "/route-in-listenerset-namespace",
+            "GET",
+            &[],
+            80,
+        )
+        .expect("route in the ListenerSet namespace must be served");
         assert_eq!(m.route.service_name, "infra-backend-v1");
         assert!(
-            match_request_on_port(&config, host, "/route-in-gateway-namespace", "GET", &[], 80).is_none(),
+            match_request_on_port(&config, host, "/route-in-gateway-namespace", "GET", &[], 80)
+                .is_none(),
             "route in the Gateway namespace must not be served by a Same-namespace ListenerSet listener"
         );
     }
@@ -5086,7 +5740,11 @@ mod tests {
             &store,
             ns,
             "https-listener-detect-misdirected-requests-test-2",
-            parent_ref_section(ns, "same-namespace-with-https-listener", "https-with-hostname"),
+            parent_ref_section(
+                ns,
+                "same-namespace-with-https-listener",
+                "https-with-hostname",
+            ),
             &[],
             "/detect-misdirected-requests",
             "infra-backend-v2",
@@ -5136,28 +5794,80 @@ mod tests {
         let cases: Vec<Case> = vec![
             // SNI=example.org → catch-all listener.
             ("example.org", "example.org", matched("infra-backend-v1")),
-            ("example.org", "second-example.org", HttpsResult::Misdirected421),
-            ("example.org", "unknown-example.org", HttpsResult::NotFound404),
-
+            (
+                "example.org",
+                "second-example.org",
+                HttpsResult::Misdirected421,
+            ),
+            (
+                "example.org",
+                "unknown-example.org",
+                HttpsResult::NotFound404,
+            ),
             // SNI=second-example.org → exact listener.
-            ("second-example.org", "second-example.org", matched("infra-backend-v2")),
-            ("second-example.org", "example.org", HttpsResult::Misdirected421),
-            ("second-example.org", "unknown-example.org", HttpsResult::Misdirected421),
-
+            (
+                "second-example.org",
+                "second-example.org",
+                matched("infra-backend-v2"),
+            ),
+            (
+                "second-example.org",
+                "example.org",
+                HttpsResult::Misdirected421,
+            ),
+            (
+                "second-example.org",
+                "unknown-example.org",
+                HttpsResult::Misdirected421,
+            ),
             // SNI=third-example.wildcard.org → wildcard listener.
-            ("third-example.wildcard.org", "third-example.wildcard.org", matched("infra-backend-v3")),
-            ("third-example.wildcard.org", "fith-example.wildcard.org", matched("infra-backend-v3")),
-            ("third-example.wildcard.org", "fourth-example.wildcard.org", HttpsResult::Misdirected421),
-            ("third-example.wildcard.org", "second-example.org", HttpsResult::Misdirected421),
-            ("third-example.wildcard.org", "unknown-example.org", HttpsResult::Misdirected421),
-
+            (
+                "third-example.wildcard.org",
+                "third-example.wildcard.org",
+                matched("infra-backend-v3"),
+            ),
+            (
+                "third-example.wildcard.org",
+                "fith-example.wildcard.org",
+                matched("infra-backend-v3"),
+            ),
+            (
+                "third-example.wildcard.org",
+                "fourth-example.wildcard.org",
+                HttpsResult::Misdirected421,
+            ),
+            (
+                "third-example.wildcard.org",
+                "second-example.org",
+                HttpsResult::Misdirected421,
+            ),
+            (
+                "third-example.wildcard.org",
+                "unknown-example.org",
+                HttpsResult::Misdirected421,
+            ),
             // SNI=fourth-example.wildcard.org → exact listener.
-            ("fourth-example.wildcard.org", "fourth-example.wildcard.org", matched("infra-backend-v1")),
-            ("fourth-example.wildcard.org", "fith-example.wildcard.org", HttpsResult::Misdirected421),
-
+            (
+                "fourth-example.wildcard.org",
+                "fourth-example.wildcard.org",
+                matched("infra-backend-v1"),
+            ),
+            (
+                "fourth-example.wildcard.org",
+                "fith-example.wildcard.org",
+                HttpsResult::Misdirected421,
+            ),
             // SNI=unknown-example.org → catch-all listener (fallback).
-            ("unknown-example.org", "example.org", matched("infra-backend-v1")),
-            ("unknown-example.org", "unknown-example.org", HttpsResult::NotFound404),
+            (
+                "unknown-example.org",
+                "example.org",
+                matched("infra-backend-v1"),
+            ),
+            (
+                "unknown-example.org",
+                "unknown-example.org",
+                HttpsResult::NotFound404,
+            ),
         ];
 
         for (sni, host, expected) in &cases {
@@ -5169,100 +5879,104 @@ mod tests {
         }
     }
 
-fn make_http_listener(name: &str, port: u16, hostname: Option<&str>) -> crate::store::ListenerState {
-    crate::store::ListenerState {
-        name: name.to_string(),
-        port,
-        protocol: "HTTP".to_string(),
-        hostname: hostname.map(|s| s.to_string()),
-        accepted: true,
-        conflicted: false,
-        resolved_refs: true,
-        allowed_routes: crate::store::AllowedRoutesState {
-            namespaces_from: "All".to_string(),
-            namespace_selector: None,
-        },
-        tls_cert_refs: vec![],
-        tls_mode: None,
-    }
-}
-
-fn insert_listener_set(
-    store: &crate::store::ConfigStore,
-    ns: &str,
-    name: &str,
-    parent_ns: &str,
-    parent_name: &str,
-    listeners: &[(&str, &str)],
-) {
-    let key = crate::store::NamespacedName {
-        namespace: ns.to_string(),
-        name: name.to_string(),
-    };
-    let listener_states: Vec<crate::store::ListenerState> = listeners
-        .iter()
-        .map(|(n, h)| make_http_listener(n, 80, Some(h)))
-        .collect();
-    store.listener_sets.insert(
-        key,
-        crate::store::ListenerSetState {
+    fn make_http_listener(
+        name: &str,
+        port: u16,
+        hostname: Option<&str>,
+    ) -> crate::store::ListenerState {
+        crate::store::ListenerState {
             name: name.to_string(),
-            namespace: ns.to_string(),
-            parent_gateway: crate::store::NamespacedName {
-                namespace: parent_ns.to_string(),
-                name: parent_name.to_string(),
-            },
-            listeners: listener_states,
+            port,
+            protocol: "HTTP".to_string(),
+            hostname: hostname.map(|s| s.to_string()),
             accepted: true,
-            generation: 1,
-            not_accepted_reason: None,
-            creation_timestamp: 0,
-        },
-    );
-}
+            conflicted: false,
+            resolved_refs: true,
+            allowed_routes: crate::store::AllowedRoutesState {
+                namespaces_from: "All".to_string(),
+                namespace_selector: None,
+            },
+            tls_cert_refs: vec![],
+            tls_mode: None,
+        }
+    }
 
-fn insert_http_route_multi_parent(
-    store: &crate::store::ConfigStore,
-    ns: &str,
-    name: &str,
-    parent_refs: Vec<crate::store::ParentRefState>,
-    path_prefix: &str,
-    backend: &str,
-) {
-    use crate::store::*;
-    let key = NamespacedName {
-        namespace: ns.to_string(),
-        name: name.to_string(),
-    };
-    store.http_routes.insert(
-        key,
-        HTTPRouteState {
+    fn insert_listener_set(
+        store: &crate::store::ConfigStore,
+        ns: &str,
+        name: &str,
+        parent_ns: &str,
+        parent_name: &str,
+        listeners: &[(&str, &str)],
+    ) {
+        let key = crate::store::NamespacedName {
             namespace: ns.to_string(),
-            hostnames: vec![],
-            parent_refs,
-            rules: vec![HTTPRouteRuleState {
-                matches: vec![HTTPRouteMatchState {
-                    path: Some((path_prefix.to_string(), "Prefix".to_string())),
-                    headers: vec![],
-                    method: None,
-                    query_params: vec![],
-                }],
-                filters: vec![],
-                backend_refs: vec![BackendRefState {
-                    namespace: ns.to_string(),
-                    name: backend.to_string(),
-                    port: 8080,
-                    weight: 1,
+            name: name.to_string(),
+        };
+        let listener_states: Vec<crate::store::ListenerState> = listeners
+            .iter()
+            .map(|(n, h)| make_http_listener(n, 80, Some(h)))
+            .collect();
+        store.listener_sets.insert(
+            key,
+            crate::store::ListenerSetState {
+                name: name.to_string(),
+                namespace: ns.to_string(),
+                parent_gateway: crate::store::NamespacedName {
+                    namespace: parent_ns.to_string(),
+                    name: parent_name.to_string(),
+                },
+                listeners: listener_states,
+                accepted: true,
+                generation: 1,
+                not_accepted_reason: None,
+                creation_timestamp: 0,
+            },
+        );
+    }
+
+    fn insert_http_route_multi_parent(
+        store: &crate::store::ConfigStore,
+        ns: &str,
+        name: &str,
+        parent_refs: Vec<crate::store::ParentRefState>,
+        path_prefix: &str,
+        backend: &str,
+    ) {
+        use crate::store::*;
+        let key = NamespacedName {
+            namespace: ns.to_string(),
+            name: name.to_string(),
+        };
+        store.http_routes.insert(
+            key,
+            HTTPRouteState {
+                namespace: ns.to_string(),
+                hostnames: vec![],
+                parent_refs,
+                rules: vec![HTTPRouteRuleState {
+                    matches: vec![HTTPRouteMatchState {
+                        path: Some((path_prefix.to_string(), "Prefix".to_string())),
+                        headers: vec![],
+                        method: None,
+                        query_params: vec![],
+                    }],
                     filters: vec![],
+                    backend_refs: vec![BackendRefState {
+                        namespace: ns.to_string(),
+                        name: backend.to_string(),
+                        port: 8080,
+                        weight: 1,
+                        filters: vec![],
+                    }],
+                    request_timeout_ms: None,
+                    backend_request_timeout_ms: None,
+                    retry: None,
                 }],
-                request_timeout_ms: None,
-                backend_request_timeout_ms: None,
-                retry: None,
-            }],
-            generation: 1,
-        },
-    );
-}
+                generation: 1,
+            },
+        );
+    }
 
     // -----------------------------------------------------------------------
     // mTLS: GatewayFrontendClientCertificateValidation(+InsecureFallback),
@@ -5274,7 +5988,10 @@ fn insert_http_route_multi_parent(
     /// `https-with-hostname` on 8443 for second-example.org, both serving
     /// `tls-validity-checks-certificate`.
     fn client_validation_gateway(store: &ConfigStore, ns: &str, name: &str) {
-        let cert_ref = vec![(ns.to_string(), "tls-validity-checks-certificate".to_string())];
+        let cert_ref = vec![(
+            ns.to_string(),
+            "tls-validity-checks-certificate".to_string(),
+        )];
         let https = |lname: &str, port: u16, hostname: Option<&str>| ListenerState {
             name: lname.to_string(),
             port,
@@ -5291,7 +6008,10 @@ fn insert_http_route_multi_parent(
             tls_mode: Some("Terminate".to_string()),
         };
         store.gateways.insert(
-            NamespacedName { namespace: ns.to_string(), name: name.to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: name.to_string(),
+            },
             GatewayState {
                 name: name.to_string(),
                 namespace: ns.to_string(),
@@ -5309,16 +6029,24 @@ fn insert_http_route_multi_parent(
             ("tls-validity-checks-per-port-ca-certificate", "PER-PORT-CA"),
         ] {
             store.config_maps.insert(
-                NamespacedName { namespace: ns.to_string(), name: cm.to_string() },
+                NamespacedName {
+                    namespace: ns.to_string(),
+                    name: cm.to_string(),
+                },
                 crate::store::SecretState {
-                    data: std::collections::HashMap::from([("ca.crt".to_string(), pem.to_string())]),
+                    data: std::collections::HashMap::from([(
+                        "ca.crt".to_string(),
+                        pem.to_string(),
+                    )]),
                 },
             );
         }
         // Route 1: hostnames [example.org], no sectionName → both listeners are
         // candidates but only `https` (no hostname) intersects.
         insert_simple_http_route(
-            store, ns, &format!("{name}-test"),
+            store,
+            ns,
+            &format!("{name}-test"),
             ParentRefState {
                 parent_kind: ParentKind::Gateway,
                 gateway_namespace: ns.to_string(),
@@ -5329,21 +6057,36 @@ fn insert_http_route_multi_parent(
                 resolved_refs: true,
                 reject_reason: None,
             },
-            &["example.org"], "/", "infra-backend-v1", 8080,
+            &["example.org"],
+            "/",
+            "infra-backend-v1",
+            8080,
         );
         // Route 2: no hostnames, sectionName https-with-hostname.
         insert_simple_http_route(
-            store, ns, &format!("{name}-test-no-hostname"),
+            store,
+            ns,
+            &format!("{name}-test-no-hostname"),
             parent_ref_section(ns, name, "https-with-hostname"),
-            &[], "/", "infra-backend-v2", 8080,
+            &[],
+            "/",
+            "infra-backend-v2",
+            8080,
         );
         add_endpoints(store, ns, "infra-backend-v1", 8080, &["10.0.0.1"]);
         add_endpoints(store, ns, "infra-backend-v2", 8080, &["10.0.0.2"]);
     }
 
-    fn client_validation_refs(ns: &str, cm: &str, mode: &str) -> crate::store::ClientValidationOutcome {
+    fn client_validation_refs(
+        ns: &str,
+        cm: &str,
+        mode: &str,
+    ) -> crate::store::ClientValidationOutcome {
         crate::store::ClientValidationOutcome::Valid(crate::store::ClientValidationRefs {
-            ca_config_maps: vec![NamespacedName { namespace: ns.to_string(), name: cm.to_string() }],
+            ca_config_maps: vec![NamespacedName {
+                namespace: ns.to_string(),
+                name: cm.to_string(),
+            }],
             mode: mode.to_string(),
             ref_error: None,
         })
@@ -5356,12 +6099,23 @@ fn insert_http_route_multi_parent(
         let store = empty_store();
         client_validation_gateway(&store, ns, gw);
         store.gateway_tls.insert(
-            NamespacedName { namespace: ns.to_string(), name: gw.to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: gw.to_string(),
+            },
             crate::store::GatewayTlsState {
-                frontend_default: Some(client_validation_refs(ns, "tls-validity-checks-ca-certificate", "AllowValidOnly")),
+                frontend_default: Some(client_validation_refs(
+                    ns,
+                    "tls-validity-checks-ca-certificate",
+                    "AllowValidOnly",
+                )),
                 frontend_per_port: std::collections::HashMap::from([(
                     8443u16,
-                    client_validation_refs(ns, "tls-validity-checks-per-port-ca-certificate", "AllowValidOnly"),
+                    client_validation_refs(
+                        ns,
+                        "tls-validity-checks-per-port-ca-certificate",
+                        "AllowValidOnly",
+                    ),
                 )]),
                 backend_client_cert_ref: None,
             },
@@ -5370,19 +6124,35 @@ fn insert_http_route_multi_parent(
         let config = compile_config(&store);
 
         // Listener 443 validates against the default CA, 8443 against the per-port CA.
-        let l443 = config.listeners.iter().find(|l| l.port == 443).expect("443 listener");
-        let cv = l443.client_validation.as_ref().expect("443 asks for client certs");
+        let l443 = config
+            .listeners
+            .iter()
+            .find(|l| l.port == 443)
+            .expect("443 listener");
+        let cv = l443
+            .client_validation
+            .as_ref()
+            .expect("443 asks for client certs");
         assert_eq!(cv.ca_cert_pems, vec!["DEFAULT-CA".to_string()]);
         assert_eq!(cv.mode, "AllowValidOnly");
-        let l8443 = config.listeners.iter().find(|l| l.port == 8443).expect("8443 listener");
-        let cv = l8443.client_validation.as_ref().expect("8443 asks for client certs");
+        let l8443 = config
+            .listeners
+            .iter()
+            .find(|l| l.port == 8443)
+            .expect("8443 listener");
+        let cv = l8443
+            .client_validation
+            .as_ref()
+            .expect("8443 asks for client certs");
         assert_eq!(cv.ca_cert_pems, vec!["PER-PORT-CA".to_string()]);
         assert_eq!(cv.mode, "AllowValidOnly");
 
         // Routing is unchanged by mTLS: example.org:443 → v1, second-example.org:8443 → v2.
-        let m = match_request_on_port(&config, "example.org", "/", "GET", &[], 443).expect("443 route");
+        let m =
+            match_request_on_port(&config, "example.org", "/", "GET", &[], 443).expect("443 route");
         assert_eq!(m.service_name(), "infra-backend-v1");
-        let m = match_request_on_port(&config, "second-example.org", "/", "GET", &[], 8443).expect("8443 route");
+        let m = match_request_on_port(&config, "second-example.org", "/", "GET", &[], 8443)
+            .expect("8443 route");
         assert_eq!(m.service_name(), "infra-backend-v2");
         assert!(match_request_on_port(&config, "example.org", "/", "GET", &[], 8443).is_none());
     }
@@ -5394,24 +6164,48 @@ fn insert_http_route_multi_parent(
         let store = empty_store();
         client_validation_gateway(&store, ns, gw);
         store.gateway_tls.insert(
-            NamespacedName { namespace: ns.to_string(), name: gw.to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: gw.to_string(),
+            },
             crate::store::GatewayTlsState {
-                frontend_default: Some(client_validation_refs(ns, "tls-validity-checks-ca-certificate", "AllowInsecureFallback")),
+                frontend_default: Some(client_validation_refs(
+                    ns,
+                    "tls-validity-checks-ca-certificate",
+                    "AllowInsecureFallback",
+                )),
                 frontend_per_port: std::collections::HashMap::from([(
                     8443u16,
-                    client_validation_refs(ns, "tls-validity-checks-per-port-ca-certificate", "AllowInsecureFallback"),
+                    client_validation_refs(
+                        ns,
+                        "tls-validity-checks-per-port-ca-certificate",
+                        "AllowInsecureFallback",
+                    ),
                 )]),
                 backend_client_cert_ref: None,
             },
         );
         let config = compile_config(&store);
         for port in [443u16, 8443] {
-            let l = config.listeners.iter().find(|l| l.port == u32::from(port)).unwrap();
-            assert_eq!(l.client_validation.as_ref().unwrap().mode, "AllowInsecureFallback", "port {port}");
+            let l = config
+                .listeners
+                .iter()
+                .find(|l| l.port == u32::from(port))
+                .unwrap();
+            assert_eq!(
+                l.client_validation.as_ref().unwrap().mode,
+                "AllowInsecureFallback",
+                "port {port}"
+            );
         }
         // Per-Gateway slices keep the validation.
         let slice = crate::compiler::scope_config(&config, ns, gw);
-        assert!(slice.listeners.iter().all(|l| l.client_validation.is_some()));
+        assert!(
+            slice
+                .listeners
+                .iter()
+                .all(|l| l.client_validation.is_some())
+        );
     }
 
     /// `gateway-tls-backend-client-certificate.yaml`: HTTP listener, HTTPRoute to
@@ -5425,12 +6219,27 @@ fn insert_http_route_multi_parent(
         let store = empty_store();
         let parent = setup_gateway_no_hostname(&store, ns, gw);
         insert_simple_http_route(
-            &store, ns, gw, parent, &["abc.example.com"], "/",
-            "tls-backend-with-client-cert-validation", 443,
+            &store,
+            ns,
+            gw,
+            parent,
+            &["abc.example.com"],
+            "/",
+            "tls-backend-with-client-cert-validation",
+            443,
         );
-        add_endpoints(&store, ns, "tls-backend-with-client-cert-validation", 443, &["10.0.0.9"]);
+        add_endpoints(
+            &store,
+            ns,
+            "tls-backend-with-client-cert-validation",
+            443,
+            &["10.0.0.9"],
+        );
         store.backend_tls_policies.insert(
-            NamespacedName { namespace: ns.to_string(), name: format!("{gw}-test") },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: format!("{gw}-test"),
+            },
             crate::store::BackendTLSPolicyState {
                 target: crate::store::PolicyTargetKey {
                     group: String::new(),
@@ -5448,7 +6257,10 @@ fn insert_http_route_multi_parent(
             },
         );
         store.secrets.insert(
-            NamespacedName { namespace: ns.to_string(), name: "tls-checks-client-certificate".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "tls-checks-client-certificate".to_string(),
+            },
             crate::store::SecretState {
                 data: std::collections::HashMap::from([
                     ("tls.crt".to_string(), "CLIENT-CERT".to_string()),
@@ -5457,7 +6269,10 @@ fn insert_http_route_multi_parent(
             },
         );
         store.gateway_tls.insert(
-            NamespacedName { namespace: ns.to_string(), name: gw.to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: gw.to_string(),
+            },
             crate::store::GatewayTlsState {
                 backend_client_cert_ref: Some(NamespacedName {
                     namespace: ns.to_string(),
@@ -5469,18 +6284,34 @@ fn insert_http_route_multi_parent(
 
         let config = compile_config(&store);
         let route = match_request(&config, "abc.example.com", "/", "GET", &[]).expect("route");
-        assert_eq!(route.service_name(), "tls-backend-with-client-cert-validation");
-        let rc = config.routes.iter().find(|r| r.host == "abc.example.com").unwrap();
-        assert_eq!((rc.gateway_namespace.as_str(), rc.gateway_name.as_str()), (ns, gw));
+        assert_eq!(
+            route.service_name(),
+            "tls-backend-with-client-cert-validation"
+        );
+        let rc = config
+            .routes
+            .iter()
+            .find(|r| r.host == "abc.example.com")
+            .unwrap();
+        assert_eq!(
+            (rc.gateway_namespace.as_str(), rc.gateway_name.as_str()),
+            (ns, gw)
+        );
         let backend = config
             .backends
             .iter()
             .find(|b| b.service_name == "tls-backend-with-client-cert-validation" && b.port == 443)
             .expect("backend group");
-        assert_eq!(backend.backend_tls.as_ref().unwrap().ca_cert_pem, "BACKEND-CA");
+        assert_eq!(
+            backend.backend_tls.as_ref().unwrap().ca_cert_pem,
+            "BACKEND-CA"
+        );
         assert_eq!(config.gateway_backend_tls.len(), 1);
         let cc = &config.gateway_backend_tls[0];
-        assert_eq!((cc.gateway_namespace.as_str(), cc.gateway_name.as_str()), (ns, gw));
+        assert_eq!(
+            (cc.gateway_namespace.as_str(), cc.gateway_name.as_str()),
+            (ns, gw)
+        );
         assert_eq!(cc.cert_pem, "CLIENT-CERT");
         assert_eq!(cc.key_pem, "CLIENT-KEY");
     }
@@ -5500,17 +6331,34 @@ fn insert_http_route_multi_parent(
         let parent = setup_gateway_no_hostname(&store, ns, "same-namespace");
 
         store.endpoints.insert(
-            ServiceKey { namespace: ns.into(), name: "infra-backend-v1".into(), port: 8080 },
-            vec![BackendEndpoint { address: "10.0.0.1".into(), port: 8080 }],
+            ServiceKey {
+                namespace: ns.into(),
+                name: "infra-backend-v1".into(),
+                port: 8080,
+            },
+            vec![BackendEndpoint {
+                address: "10.0.0.1".into(),
+                port: 8080,
+            }],
         );
         store.endpoints.insert(
-            ServiceKey { namespace: ns.into(), name: "infra-backend-v2".into(), port: 8080 },
-            vec![BackendEndpoint { address: "10.0.0.2".into(), port: 8080 }],
+            ServiceKey {
+                namespace: ns.into(),
+                name: "infra-backend-v2".into(),
+                port: 8080,
+            },
+            vec![BackendEndpoint {
+                address: "10.0.0.2".into(),
+                port: 8080,
+            }],
         );
 
         // Route 1: identical matches (headers in opposite order) -> first rule wins.
         store.http_routes.insert(
-            NamespacedName { namespace: ns.into(), name: "rule-order".into() },
+            NamespacedName {
+                namespace: ns.into(),
+                name: "rule-order".into(),
+            },
             HTTPRouteState {
                 namespace: ns.into(),
                 hostnames: vec![],
@@ -5567,7 +6415,10 @@ fn insert_http_route_multi_parent(
 
         // Route 2: invalid first rule (nonexistent backend) followed by valid rule.
         store.http_routes.insert(
-            NamespacedName { namespace: ns.into(), name: "rule-order-invalid-backend".into() },
+            NamespacedName {
+                namespace: ns.into(),
+                name: "rule-order-invalid-backend".into(),
+            },
             HTTPRouteState {
                 namespace: ns.into(),
                 hostnames: vec![],
@@ -5632,8 +6483,14 @@ fn insert_http_route_multi_parent(
             "first matching rule must take precedence over second identical rule"
         );
 
-        let invalid = match_request(&config, "example.com", "/rule-order-invalid-backend", "GET", &[])
-            .expect("invalid first rule must match rather than being dropped");
+        let invalid = match_request(
+            &config,
+            "example.com",
+            "/rule-order-invalid-backend",
+            "GET",
+            &[],
+        )
+        .expect("invalid first rule must match rather than being dropped");
         assert_eq!(
             invalid.service_name(),
             "nonexistent",
@@ -5644,7 +6501,10 @@ fn insert_http_route_multi_parent(
             .iter()
             .find(|b| b.service_name == "nonexistent" && b.port == 8080)
             .expect("nonexistent backend group present");
-        assert!(bg.endpoints.is_empty(), "nonexistent backend has no endpoints -> HTTP 500");
+        assert!(
+            bg.endpoints.is_empty(),
+            "nonexistent backend has no endpoints -> HTTP 500"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -5659,7 +6519,10 @@ fn insert_http_route_multi_parent(
         let parent = setup_gateway_no_hostname(&store, ns, "same-namespace");
 
         store.http_routes.insert(
-            NamespacedName { namespace: ns.into(), name: "retries".into() },
+            NamespacedName {
+                namespace: ns.into(),
+                name: "retries".into(),
+            },
             HTTPRouteState {
                 namespace: ns.into(),
                 hostnames: vec![],
@@ -5691,9 +6554,18 @@ fn insert_http_route_multi_parent(
         );
 
         let config = compile_config(&store);
-        let matched = match_request(&config, "example.com", "/retry/code-all-attempts-0", "GET", &[])
-            .expect("retry route should match");
-        assert_eq!(matched.route.max_retries, 0, "attempts=0 must compile to max_retries=0");
+        let matched = match_request(
+            &config,
+            "example.com",
+            "/retry/code-all-attempts-0",
+            "GET",
+            &[],
+        )
+        .expect("retry route should match");
+        assert_eq!(
+            matched.route.max_retries, 0,
+            "attempts=0 must compile to max_retries=0"
+        );
         assert_eq!(matched.route.retry_codes, vec![500, 502, 503, 504]);
     }
 
@@ -5725,15 +6597,25 @@ fn insert_http_route_multi_parent(
             ("grpc-infra-backend-v3", "10.0.1.3"),
         ] {
             store.endpoints.insert(
-                ServiceKey { namespace: ns.into(), name: svc.into(), port: 8080 },
-                vec![BackendEndpoint { address: ip.into(), port: 8080 }],
+                ServiceKey {
+                    namespace: ns.into(),
+                    name: svc.into(),
+                    port: 8080,
+                },
+                vec![BackendEndpoint {
+                    address: ip.into(),
+                    port: 8080,
+                }],
             );
         }
 
         let grpc_service = "gateway_api_conformance.echo_basic.grpcecho.GrpcEcho";
 
         store.grpc_routes.insert(
-            NamespacedName { namespace: ns.into(), name: "multiple-gateways-shared-route".into() },
+            NamespacedName {
+                namespace: ns.into(),
+                name: "multiple-gateways-shared-route".into(),
+            },
             GRPCRouteState {
                 namespace: ns.into(),
                 hostnames: vec![],
@@ -5758,7 +6640,10 @@ fn insert_http_route_multi_parent(
         );
 
         store.grpc_routes.insert(
-            NamespacedName { namespace: ns.into(), name: "same-namespace-dedicated-route".into() },
+            NamespacedName {
+                namespace: ns.into(),
+                name: "same-namespace-dedicated-route".into(),
+            },
             GRPCRouteState {
                 namespace: ns.into(),
                 hostnames: vec![],
@@ -5783,7 +6668,10 @@ fn insert_http_route_multi_parent(
         );
 
         store.grpc_routes.insert(
-            NamespacedName { namespace: ns.into(), name: "all-namespaces-dedicated-route".into() },
+            NamespacedName {
+                namespace: ns.into(),
+                name: "all-namespaces-dedicated-route".into(),
+            },
             GRPCRouteState {
                 namespace: ns.into(),
                 hostnames: vec![],

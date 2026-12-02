@@ -32,7 +32,10 @@ where
     let conditions = reconcile()?;
     let after = policies.get(&key).map(|s| s.clone());
     if before != after
-        && let Some(target) = after.as_ref().or(before.as_ref()).map(|s| s.target().clone())
+        && let Some(target) = after
+            .as_ref()
+            .or(before.as_ref())
+            .map(|s| s.target().clone())
     {
         store.publish(Event::Policy { kind, key, target });
     }

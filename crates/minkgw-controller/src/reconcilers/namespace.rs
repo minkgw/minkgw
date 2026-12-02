@@ -66,4 +66,3 @@ pub fn forget(store: &crate::store::ConfigStore, name: &str) -> bool {
     }
     removed
 }
-

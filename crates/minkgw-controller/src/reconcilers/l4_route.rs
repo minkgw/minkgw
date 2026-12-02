@@ -12,27 +12,35 @@
 //! Uses shared `is_reference_allowed` from mod.rs for cross-namespace backend
 //! ref checking and the Service/EndpointSlice caches for `BackendNotFound`.
 
-use super::{is_reference_allowed, ReconcileContext, ReconcileError, CONTROLLER_NAME};
+use super::{CONTROLLER_NAME, ReconcileContext, ReconcileError, is_reference_allowed};
 use crate::gateway_types::{L4RouteRule, ParentReference, RouteParentStatus, TCPRoute, UDPRoute};
 use crate::reconcilers::http_route::namespace_allowed;
 use crate::status;
 use crate::store::{
-    BackendRefState, RouteKind, ConfigStore, L4RouteState, NamespacedName, ParentKind, ParentRefState,
+    BackendRefState, ConfigStore, L4RouteState, NamespacedName, ParentKind, ParentRefState,
+    RouteKind,
 };
 use dashmap::DashMap;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
+use kube::Resource;
 use kube::api::Api;
 use kube::runtime::controller::Action;
-use kube::Resource;
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::fmt::Debug;
 use std::sync::Arc;
 
 /// What the shared reconcile needs from a TCPRoute or UDPRoute.
 pub trait L4Route:
-    Resource<DynamicType = (), Scope = k8s_openapi::NamespaceResourceScope> + Clone + Debug + Serialize + DeserializeOwned + Send + Sync + 'static
+    Resource<DynamicType = (), Scope = k8s_openapi::NamespaceResourceScope>
+    + Clone
+    + Debug
+    + Serialize
+    + DeserializeOwned
+    + Send
+    + Sync
+    + 'static
 {
     /// Kind name used in status patches and ReferenceGrant `from` checks.
     const KIND: &'static str;
@@ -61,7 +69,10 @@ impl L4Route for TCPRoute {
         &self.spec.rules
     }
     fn status_parents(&self) -> &[RouteParentStatus] {
-        self.status.as_ref().map(|s| s.parents.as_slice()).unwrap_or_default()
+        self.status
+            .as_ref()
+            .map(|s| s.parents.as_slice())
+            .unwrap_or_default()
     }
 }
 
@@ -79,7 +90,10 @@ impl L4Route for UDPRoute {
         &self.spec.rules
     }
     fn status_parents(&self) -> &[RouteParentStatus] {
-        self.status.as_ref().map(|s| s.parents.as_slice()).unwrap_or_default()
+        self.status
+            .as_ref()
+            .map(|s| s.parents.as_slice())
+            .unwrap_or_default()
     }
 }
 
@@ -98,10 +112,7 @@ fn bind_to_parents_l4(
     let mut results = Vec::new();
 
     for pref in parent_refs {
-        let group = pref
-            .group
-            .as_deref()
-            .unwrap_or("gateway.networking.k8s.io");
+        let group = pref.group.as_deref().unwrap_or("gateway.networking.k8s.io");
         let kind = pref.kind.as_deref().unwrap_or("Gateway");
         if group != "gateway.networking.k8s.io" || kind != "Gateway" {
             continue;
@@ -144,7 +155,12 @@ fn bind_to_parents_l4(
 
         let allowed = |l: &&crate::store::ListenerState| {
             l.protocol == protocol
-                && namespace_allowed(&l.allowed_routes, route_namespace, &gw.namespace, route_ns_labels)
+                && namespace_allowed(
+                    &l.allowed_routes,
+                    route_namespace,
+                    &gw.namespace,
+                    route_ns_labels,
+                )
         };
         let (accepted, reject_reason) = if candidates.is_empty() {
             (false, Some("NoMatchingParent".to_string()))
@@ -199,8 +215,13 @@ pub fn reconcile_l4_route_inner<K: L4Route>(
         .get(namespace)
         .map(|v| v.value().clone())
         .unwrap_or_default();
-    let mut parent_refs =
-        bind_to_parents_l4(K::PROTOCOL, route.parent_refs(), namespace, &route_ns_labels, store);
+    let mut parent_refs = bind_to_parents_l4(
+        K::PROTOCOL,
+        route.parent_refs(),
+        namespace,
+        &route_ns_labels,
+        store,
+    );
 
     // Resolve backend refs from the first rule
     let mut backend_refs = Vec::new();
@@ -309,7 +330,11 @@ pub async fn reconcile_l4_route<K: L4Route>(
         let mut parent_statuses = Vec::new();
         let mut desired_conditions: Vec<Condition> = Vec::new();
 
-        for pref in stored.parent_refs.iter().filter(|p| super::parent_known(&ctx.store, p)) {
+        for pref in stored
+            .parent_refs
+            .iter()
+            .filter(|p| super::parent_known(&ctx.store, p))
+        {
             let (accepted_reason, accepted_msg) = if pref.accepted {
                 ("Accepted", "Route accepted by parent Gateway".to_string())
             } else {
@@ -321,7 +346,10 @@ pub async fn reconcile_l4_route<K: L4Route>(
                             K::PROTOCOL
                         ),
                     ),
-                    _ => ("NoMatchingParent", "No listener on the parent Gateway matches this parentRef".to_string()),
+                    _ => (
+                        "NoMatchingParent",
+                        "No listener on the parent Gateway matches this parentRef".to_string(),
+                    ),
                 }
             };
 
@@ -335,7 +363,10 @@ pub async fn reconcile_l4_route<K: L4Route>(
             let resolved_reason = if pref.resolved_refs {
                 "ResolvedRefs"
             } else {
-                stored.resolved_refs_reason.as_deref().unwrap_or("BackendNotFound")
+                stored
+                    .resolved_refs_reason
+                    .as_deref()
+                    .unwrap_or("BackendNotFound")
             };
             let resolved_cond = status::build_condition(
                 "ResolvedRefs",
@@ -343,7 +374,9 @@ pub async fn reconcile_l4_route<K: L4Route>(
                 resolved_reason,
                 match resolved_reason {
                     "ResolvedRefs" => "All backend references resolved",
-                    "RefNotPermitted" => "A cross-namespace backend reference is not permitted by any ReferenceGrant",
+                    "RefNotPermitted" => {
+                        "A cross-namespace backend reference is not permitted by any ReferenceGrant"
+                    }
                     _ => "One or more backend Services do not exist",
                 },
                 generation,
@@ -363,14 +396,16 @@ pub async fn reconcile_l4_route<K: L4Route>(
 
             let conditions_json: Vec<serde_json::Value> = [&accepted_cond, &resolved_cond]
                 .iter()
-                .map(|c| json!({
-                    "type": c.type_,
-                    "status": c.status,
-                    "reason": c.reason,
-                    "message": c.message,
-                    "observedGeneration": c.observed_generation,
-                    "lastTransitionTime": c.last_transition_time.0.to_string(),
-                }))
+                .map(|c| {
+                    json!({
+                        "type": c.type_,
+                        "status": c.status,
+                        "reason": c.reason,
+                        "message": c.message,
+                        "observedGeneration": c.observed_generation,
+                        "lastTransitionTime": c.last_transition_time.0.to_string(),
+                    })
+                })
                 .collect();
 
             parent_statuses.push(json!({
@@ -414,7 +449,9 @@ pub async fn reconcile_l4_route<K: L4Route>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gateway_types::{L4BackendRef, L4RouteRule, ParentReference, TCPRouteSpec, UDPRouteSpec};
+    use crate::gateway_types::{
+        L4BackendRef, L4RouteRule, ParentReference, TCPRouteSpec, UDPRouteSpec,
+    };
     use crate::store::{AllowedRoutesState, ConfigStore, GatewayState, ListenerState};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
@@ -508,7 +545,11 @@ mod tests {
         };
         store.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tcp", "TCP", 5432, true)]),
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("tcp", "TCP", 5432, true)],
+            ),
         );
 
         let parents = bind_to_parents_tcp(
@@ -534,7 +575,11 @@ mod tests {
         };
         store.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("http", "HTTP", 80, true)]),
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("http", "HTTP", 80, true)],
+            ),
         );
 
         let parents = bind_to_parents_tcp(
@@ -548,33 +593,81 @@ mod tests {
         );
         assert_eq!(parents.len(), 1);
         assert!(!parents[0].accepted);
-        assert_eq!(parents[0].reject_reason.as_deref(), Some("NotAllowedByListeners"));
+        assert_eq!(
+            parents[0].reject_reason.as_deref(),
+            Some("NotAllowedByListeners")
+        );
     }
 
     #[test]
     fn test_tcp_route_binds_by_port_and_by_section_and_port() {
         let store = ConfigStore::new();
         store.gateways.insert(
-            NamespacedName { namespace: "default".into(), name: "gw".into() },
-            make_gateway("gw", "default", vec![
-                make_listener("one", "TCP", 9300, true),
-                make_listener("two", "TCP", 9301, true),
-                make_listener("three", "TCP", 9302, true),
-            ]),
+            NamespacedName {
+                namespace: "default".into(),
+                name: "gw".into(),
+            },
+            make_gateway(
+                "gw",
+                "default",
+                vec![
+                    make_listener("one", "TCP", 9300, true),
+                    make_listener("two", "TCP", 9301, true),
+                    make_listener("three", "TCP", 9302, true),
+                ],
+            ),
         );
         let labels = std::collections::BTreeMap::new();
         // port only
-        let p = bind_to_parents_tcp(&[ParentReference { name: "gw".into(), port: Some(9300), ..Default::default() }], "default", &labels, &store);
+        let p = bind_to_parents_tcp(
+            &[ParentReference {
+                name: "gw".into(),
+                port: Some(9300),
+                ..Default::default()
+            }],
+            "default",
+            &labels,
+            &store,
+        );
         assert!(p[0].accepted && p[0].reject_reason.is_none(), "{:?}", p[0]);
         // section + port that agree
-        let p = bind_to_parents_tcp(&[ParentReference { name: "gw".into(), section_name: Some("three".into()), port: Some(9302), ..Default::default() }], "default", &labels, &store);
+        let p = bind_to_parents_tcp(
+            &[ParentReference {
+                name: "gw".into(),
+                section_name: Some("three".into()),
+                port: Some(9302),
+                ..Default::default()
+            }],
+            "default",
+            &labels,
+            &store,
+        );
         assert!(p[0].accepted);
         // section + port that disagree → no listener matches both
-        let p = bind_to_parents_tcp(&[ParentReference { name: "gw".into(), section_name: Some("three".into()), port: Some(9300), ..Default::default() }], "default", &labels, &store);
+        let p = bind_to_parents_tcp(
+            &[ParentReference {
+                name: "gw".into(),
+                section_name: Some("three".into()),
+                port: Some(9300),
+                ..Default::default()
+            }],
+            "default",
+            &labels,
+            &store,
+        );
         assert!(!p[0].accepted);
         assert_eq!(p[0].reject_reason.as_deref(), Some("NoMatchingParent"));
         // unknown port
-        let p = bind_to_parents_tcp(&[ParentReference { name: "gw".into(), port: Some(1), ..Default::default() }], "default", &labels, &store);
+        let p = bind_to_parents_tcp(
+            &[ParentReference {
+                name: "gw".into(),
+                port: Some(1),
+                ..Default::default()
+            }],
+            "default",
+            &labels,
+            &store,
+        );
         assert_eq!(p[0].reject_reason.as_deref(), Some("NoMatchingParent"));
     }
 
@@ -582,27 +675,58 @@ mod tests {
     fn test_tcp_route_without_section_or_port_attaches_to_all_tcp_listeners() {
         let store = ConfigStore::new();
         store.gateways.insert(
-            NamespacedName { namespace: "default".into(), name: "gw".into() },
-            make_gateway("gw", "default", vec![
-                make_listener("http", "HTTP", 80, true),
-                make_listener("one", "TCP", 9310, true),
-                make_listener("two", "TCP", 9311, true),
-            ]),
+            NamespacedName {
+                namespace: "default".into(),
+                name: "gw".into(),
+            },
+            make_gateway(
+                "gw",
+                "default",
+                vec![
+                    make_listener("http", "HTTP", 80, true),
+                    make_listener("one", "TCP", 9310, true),
+                    make_listener("two", "TCP", 9311, true),
+                ],
+            ),
         );
-        let p = bind_to_parents_tcp(&[ParentReference { name: "gw".into(), ..Default::default() }], "default", &std::collections::BTreeMap::new(), &store);
-        assert!(p[0].accepted, "a bare parentRef attaches to every TCP listener");
+        let p = bind_to_parents_tcp(
+            &[ParentReference {
+                name: "gw".into(),
+                ..Default::default()
+            }],
+            "default",
+            &std::collections::BTreeMap::new(),
+            &store,
+        );
+        assert!(
+            p[0].accepted,
+            "a bare parentRef attaches to every TCP listener"
+        );
     }
 
     #[test]
     fn test_tcp_route_section_name_pointing_at_http_listener_is_not_allowed() {
         let store = ConfigStore::new();
         store.gateways.insert(
-            NamespacedName { namespace: "default".into(), name: "gw".into() },
-            make_gateway("gw", "default", vec![make_listener("only-allow-http-routes", "HTTP", 5300, true)]),
+            NamespacedName {
+                namespace: "default".into(),
+                name: "gw".into(),
+            },
+            make_gateway(
+                "gw",
+                "default",
+                vec![make_listener("only-allow-http-routes", "HTTP", 5300, true)],
+            ),
         );
         let p = bind_to_parents_tcp(
-            &[ParentReference { name: "gw".into(), section_name: Some("only-allow-http-routes".into()), ..Default::default() }],
-            "default", &std::collections::BTreeMap::new(), &store,
+            &[ParentReference {
+                name: "gw".into(),
+                section_name: Some("only-allow-http-routes".into()),
+                ..Default::default()
+            }],
+            "default",
+            &std::collections::BTreeMap::new(),
+            &store,
         );
         assert!(!p[0].accepted);
         assert_eq!(p[0].reject_reason.as_deref(), Some("NotAllowedByListeners"));
@@ -616,26 +740,85 @@ mod tests {
         // (TLS listener -> NotAllowedByListeners, zero attached routes).
         let store = ConfigStore::new();
         store.gateways.insert(
-            NamespacedName { namespace: "default".into(), name: "gw".into() },
-            make_gateway("gw", "default", vec![
-                make_listener("coredns", "UDP", 5300, true),
-                make_listener("tcp", "TCP", 5300, true),
-                make_listener("tls", "TLS", 443, true),
-            ]),
+            NamespacedName {
+                namespace: "default".into(),
+                name: "gw".into(),
+            },
+            make_gateway(
+                "gw",
+                "default",
+                vec![
+                    make_listener("coredns", "UDP", 5300, true),
+                    make_listener("tcp", "TCP", 5300, true),
+                    make_listener("tls", "TLS", 443, true),
+                ],
+            ),
         );
         let labels = std::collections::BTreeMap::new();
-        let p = bind_to_parents_l4("UDP", &[ParentReference { name: "gw".into(), section_name: Some("coredns".into()), ..Default::default() }], "default", &labels, &store);
+        let p = bind_to_parents_l4(
+            "UDP",
+            &[ParentReference {
+                name: "gw".into(),
+                section_name: Some("coredns".into()),
+                ..Default::default()
+            }],
+            "default",
+            &labels,
+            &store,
+        );
         assert!(p[0].accepted);
-        let p = bind_to_parents_l4("UDP", &[ParentReference { name: "gw".into(), section_name: Some("tls".into()), ..Default::default() }], "default", &labels, &store);
+        let p = bind_to_parents_l4(
+            "UDP",
+            &[ParentReference {
+                name: "gw".into(),
+                section_name: Some("tls".into()),
+                ..Default::default()
+            }],
+            "default",
+            &labels,
+            &store,
+        );
         assert!(!p[0].accepted);
         assert_eq!(p[0].reject_reason.as_deref(), Some("NotAllowedByListeners"));
-        let p = bind_to_parents_l4("UDP", &[ParentReference { name: "gw".into(), section_name: Some("tcp".into()), ..Default::default() }], "default", &labels, &store);
-        assert_eq!(p[0].reject_reason.as_deref(), Some("NotAllowedByListeners"), "a TCP listener is not a UDPRoute parent");
+        let p = bind_to_parents_l4(
+            "UDP",
+            &[ParentReference {
+                name: "gw".into(),
+                section_name: Some("tcp".into()),
+                ..Default::default()
+            }],
+            "default",
+            &labels,
+            &store,
+        );
+        assert_eq!(
+            p[0].reject_reason.as_deref(),
+            Some("NotAllowedByListeners"),
+            "a TCP listener is not a UDPRoute parent"
+        );
         // Bare parentRef: attaches because a UDP listener exists.
-        let p = bind_to_parents_l4("UDP", &[ParentReference { name: "gw".into(), ..Default::default() }], "default", &labels, &store);
+        let p = bind_to_parents_l4(
+            "UDP",
+            &[ParentReference {
+                name: "gw".into(),
+                ..Default::default()
+            }],
+            "default",
+            &labels,
+            &store,
+        );
         assert!(p[0].accepted);
         // And a TCPRoute on the same Gateway binds the TCP listener, not the UDP one.
-        let p = bind_to_parents_tcp(&[ParentReference { name: "gw".into(), section_name: Some("coredns".into()), ..Default::default() }], "default", &labels, &store);
+        let p = bind_to_parents_tcp(
+            &[ParentReference {
+                name: "gw".into(),
+                section_name: Some("coredns".into()),
+                ..Default::default()
+            }],
+            "default",
+            &labels,
+            &store,
+        );
         assert_eq!(p[0].reject_reason.as_deref(), Some("NotAllowedByListeners"));
     }
 
@@ -643,23 +826,48 @@ mod tests {
     fn test_udp_route_lands_in_udp_routes_with_its_backends() {
         let store = ConfigStore::new();
         store.gateways.insert(
-            NamespacedName { namespace: "default".into(), name: "udp-gateway".into() },
-            make_gateway("udp-gateway", "default", vec![make_listener("coredns", "UDP", 5300, true)]),
+            NamespacedName {
+                namespace: "default".into(),
+                name: "udp-gateway".into(),
+            },
+            make_gateway(
+                "udp-gateway",
+                "default",
+                vec![make_listener("coredns", "UDP", 5300, true)],
+            ),
         );
         store.service_port_map.insert(
-            crate::store::ServiceKey { namespace: "default".into(), name: "coredns".into(), port: 53 },
+            crate::store::ServiceKey {
+                namespace: "default".into(),
+                name: "coredns".into(),
+                port: 53,
+            },
             53,
         );
         let route = make_udp_route(
             "udp-coredns",
             "default",
-            vec![ParentReference { name: "udp-gateway".into(), section_name: Some("coredns".into()), ..Default::default() }],
-            vec![L4BackendRef { name: "coredns".into(), port: Some(53), ..Default::default() }],
+            vec![ParentReference {
+                name: "udp-gateway".into(),
+                section_name: Some("coredns".into()),
+                ..Default::default()
+            }],
+            vec![L4BackendRef {
+                name: "coredns".into(),
+                port: Some(53),
+                ..Default::default()
+            }],
         );
         reconcile_l4_route_inner(&route, &store).unwrap();
-        let key = NamespacedName { namespace: "default".into(), name: "udp-coredns".into() };
+        let key = NamespacedName {
+            namespace: "default".into(),
+            name: "udp-coredns".into(),
+        };
         let stored = store.udp_routes.get(&key).expect("stored under udp_routes");
-        assert!(store.tcp_routes.get(&key).is_none(), "never under tcp_routes");
+        assert!(
+            store.tcp_routes.get(&key).is_none(),
+            "never under tcp_routes"
+        );
         assert!(stored.parent_refs[0].accepted);
         assert!(stored.parent_refs[0].resolved_refs);
         assert_eq!(stored.backend_refs[0].port, 53);
@@ -670,28 +878,52 @@ mod tests {
         // udproute-invalid-cross-namespace-backend-ref / udproute-reference-grant
         let store = ConfigStore::new();
         store.gateways.insert(
-            NamespacedName { namespace: "default".into(), name: "gw".into() },
-            make_gateway("gw", "default", vec![make_listener("udp", "UDP", 5300, true)]),
+            NamespacedName {
+                namespace: "default".into(),
+                name: "gw".into(),
+            },
+            make_gateway(
+                "gw",
+                "default",
+                vec![make_listener("udp", "UDP", 5300, true)],
+            ),
         );
         let route = make_udp_route(
             "cross",
             "default",
-            vec![ParentReference { name: "gw".into(), ..Default::default() }],
-            vec![L4BackendRef { name: "udp-echo".into(), namespace: Some("other".into()), port: Some(8080), ..Default::default() }],
+            vec![ParentReference {
+                name: "gw".into(),
+                ..Default::default()
+            }],
+            vec![L4BackendRef {
+                name: "udp-echo".into(),
+                namespace: Some("other".into()),
+                port: Some(8080),
+                ..Default::default()
+            }],
         );
         reconcile_l4_route_inner(&route, &store).unwrap();
-        let key = NamespacedName { namespace: "default".into(), name: "cross".into() };
+        let key = NamespacedName {
+            namespace: "default".into(),
+            name: "cross".into(),
+        };
         {
             // Scoped: a live DashMap guard would deadlock the re-reconcile below.
             let stored = store.udp_routes.get(&key).unwrap();
             assert!(stored.parent_refs[0].accepted);
             assert!(!stored.parent_refs[0].resolved_refs);
-            assert_eq!(stored.resolved_refs_reason.as_deref(), Some("RefNotPermitted"));
+            assert_eq!(
+                stored.resolved_refs_reason.as_deref(),
+                Some("RefNotPermitted")
+            );
         }
 
         // A ReferenceGrant from UDPRoute/default to Service in `other` fixes it.
         store.reference_grants.insert(
-            NamespacedName { namespace: "other".into(), name: "allow".into() },
+            NamespacedName {
+                namespace: "other".into(),
+                name: "allow".into(),
+            },
             crate::store::ReferenceGrantState {
                 namespace: "other".into(),
                 from: vec![crate::store::ReferenceGrantFrom {
@@ -699,11 +931,19 @@ mod tests {
                     kind: "UDPRoute".into(),
                     namespace: "default".into(),
                 }],
-                to: vec![crate::store::ReferenceGrantTo { group: String::new(), kind: "Service".into(), name: None }],
+                to: vec![crate::store::ReferenceGrantTo {
+                    group: String::new(),
+                    kind: "Service".into(),
+                    name: None,
+                }],
             },
         );
         store.service_port_map.insert(
-            crate::store::ServiceKey { namespace: "other".into(), name: "udp-echo".into(), port: 8080 },
+            crate::store::ServiceKey {
+                namespace: "other".into(),
+                name: "udp-echo".into(),
+                port: 8080,
+            },
             8080,
         );
         reconcile_l4_route_inner(&route, &store).unwrap();
@@ -724,7 +964,11 @@ mod tests {
         };
         store.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tcp", "TCP", 5432, true)]),
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("tcp", "TCP", 5432, true)],
+            ),
         );
 
         // First route binds successfully
@@ -789,11 +1033,19 @@ mod tests {
         };
         store.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tcp", "TCP", 5432, true)]),
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("tcp", "TCP", 5432, true)],
+            ),
         );
 
         store.service_port_map.insert(
-            crate::store::ServiceKey { namespace: "default".into(), name: "pg-svc".into(), port: 5432 },
+            crate::store::ServiceKey {
+                namespace: "default".into(),
+                name: "pg-svc".into(),
+                port: 5432,
+            },
             5432,
         );
         let route = make_tcp_route(
@@ -829,23 +1081,44 @@ mod tests {
     fn test_tcp_route_nonexistent_backend_is_backend_not_found() {
         let store = ConfigStore::new();
         store.gateways.insert(
-            NamespacedName { namespace: "default".into(), name: "my-gw".into() },
-            make_gateway("my-gw", "default", vec![make_listener("tcp", "TCP", 9300, true)]),
+            NamespacedName {
+                namespace: "default".into(),
+                name: "my-gw".into(),
+            },
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("tcp", "TCP", 9300, true)],
+            ),
         );
         let route = make_tcp_route(
             "tcp-route-invalid-backend-ref-nonexistent",
             "default",
-            vec![ParentReference { name: "my-gw".into(), section_name: Some("tcp".into()), ..Default::default() }],
-            vec![L4BackendRef { name: "nonexistent-service".into(), port: Some(8080), ..Default::default() }],
+            vec![ParentReference {
+                name: "my-gw".into(),
+                section_name: Some("tcp".into()),
+                ..Default::default()
+            }],
+            vec![L4BackendRef {
+                name: "nonexistent-service".into(),
+                port: Some(8080),
+                ..Default::default()
+            }],
         );
         reconcile_l4_route_inner(&route, &store).unwrap();
         let stored = store
             .tcp_routes
-            .get(&NamespacedName { namespace: "default".into(), name: "tcp-route-invalid-backend-ref-nonexistent".into() })
+            .get(&NamespacedName {
+                namespace: "default".into(),
+                name: "tcp-route-invalid-backend-ref-nonexistent".into(),
+            })
             .unwrap();
         assert!(stored.parent_refs[0].accepted, "route is still Accepted");
         assert!(!stored.parent_refs[0].resolved_refs);
-        assert_eq!(stored.resolved_refs_reason.as_deref(), Some("BackendNotFound"));
+        assert_eq!(
+            stored.resolved_refs_reason.as_deref(),
+            Some("BackendNotFound")
+        );
         // The backend is still recorded so the compiler can emit the route (it
         // simply has no endpoints until the Service appears).
         assert_eq!(stored.backend_refs.len(), 1);
@@ -860,7 +1133,11 @@ mod tests {
         };
         store.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tcp", "TCP", 5432, true)]),
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("tcp", "TCP", 5432, true)],
+            ),
         );
 
         let route = make_tcp_route(
@@ -887,7 +1164,10 @@ mod tests {
         };
         let stored = store.tcp_routes.get(&key).unwrap();
         assert!(!stored.parent_refs[0].resolved_refs);
-        assert_eq!(stored.resolved_refs_reason.as_deref(), Some("RefNotPermitted"));
+        assert_eq!(
+            stored.resolved_refs_reason.as_deref(),
+            Some("RefNotPermitted")
+        );
         assert!(stored.backend_refs.is_empty());
     }
 }

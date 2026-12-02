@@ -6,12 +6,12 @@ use tokio::time::Instant;
 use log;
 use tokio::sync::watch;
 
-use minkgw_types::*;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+use minkgw_types::*;
 
 use crate::store::{
-    ConfigStore, GatewayState, HTTPFilterState, HTTPRouteRuleState, HTTPRouteState,
-    NamespacedName, ParentRefState, ServiceKey, L4RouteState, TLSRouteState,
+    ConfigStore, GatewayState, HTTPFilterState, HTTPRouteRuleState, HTTPRouteState, L4RouteState,
+    NamespacedName, ParentRefState, ServiceKey, TLSRouteState,
 };
 
 /// The Gateway a parentRef ultimately belongs to: the Gateway itself, or the
@@ -29,7 +29,12 @@ fn owner_gateway(
                 namespace: parent_ns.to_string(),
                 name: parent_name.to_string(),
             })
-            .map(|ls| (ls.parent_gateway.namespace.clone(), ls.parent_gateway.name.clone()))
+            .map(|ls| {
+                (
+                    ls.parent_gateway.namespace.clone(),
+                    ls.parent_gateway.name.clone(),
+                )
+            })
             .unwrap_or_else(|| (parent_ns.to_string(), parent_name.to_string())),
     }
 }
@@ -72,8 +77,10 @@ pub fn scope_config(config: &CompiledConfig, namespace: &str, name: &str) -> Com
         .cloned()
         .collect();
 
-    let mut wanted_by_name: std::collections::HashSet<(&str, u32)> = std::collections::HashSet::new();
-    let mut wanted_by_ns: std::collections::HashSet<(&str, &str, u32)> = std::collections::HashSet::new();
+    let mut wanted_by_name: std::collections::HashSet<(&str, u32)> =
+        std::collections::HashSet::new();
+    let mut wanted_by_ns: std::collections::HashSet<(&str, &str, u32)> =
+        std::collections::HashSet::new();
     fn mark_backend<'a>(
         wanted_by_ns: &mut std::collections::HashSet<(&'a str, &'a str, u32)>,
         wanted_by_name: &mut std::collections::HashSet<(&'a str, u32)>,
@@ -91,24 +98,60 @@ pub fn scope_config(config: &CompiledConfig, namespace: &str, name: &str) -> Com
         }
     }
     for r in &routes {
-        mark_backend(&mut wanted_by_ns, &mut wanted_by_name, &r.service_namespace, &r.service_name, r.port);
+        mark_backend(
+            &mut wanted_by_ns,
+            &mut wanted_by_name,
+            &r.service_namespace,
+            &r.service_name,
+            r.port,
+        );
         for w in &r.weighted_backends {
-            mark_backend(&mut wanted_by_ns, &mut wanted_by_name, &w.service_namespace, &w.service_name, w.port);
+            mark_backend(
+                &mut wanted_by_ns,
+                &mut wanted_by_name,
+                &w.service_namespace,
+                &w.service_name,
+                w.port,
+            );
         }
         for m in &r.mirror_backends {
-            mark_backend(&mut wanted_by_ns, &mut wanted_by_name, &m.service_namespace, &m.service_name, m.port);
+            mark_backend(
+                &mut wanted_by_ns,
+                &mut wanted_by_name,
+                &m.service_namespace,
+                &m.service_name,
+                m.port,
+            );
         }
     }
     for t in &tls_passthrough_routes {
-        mark_backend(&mut wanted_by_ns, &mut wanted_by_name, &t.backend_namespace, &t.backend_service, t.backend_port);
+        mark_backend(
+            &mut wanted_by_ns,
+            &mut wanted_by_name,
+            &t.backend_namespace,
+            &t.backend_service,
+            t.backend_port,
+        );
     }
     for t in tcp_proxy_routes.iter().chain(&udp_proxy_routes) {
         if !t.backends.is_empty() {
             for w in &t.backends {
-                mark_backend(&mut wanted_by_ns, &mut wanted_by_name, &w.service_namespace, &w.service_name, w.port);
+                mark_backend(
+                    &mut wanted_by_ns,
+                    &mut wanted_by_name,
+                    &w.service_namespace,
+                    &w.service_name,
+                    w.port,
+                );
             }
         } else {
-            mark_backend(&mut wanted_by_ns, &mut wanted_by_name, "", &t.backend_service, t.backend_port);
+            mark_backend(
+                &mut wanted_by_ns,
+                &mut wanted_by_name,
+                "",
+                &t.backend_service,
+                t.backend_port,
+            );
         }
     }
     let backends: Vec<BackendGroup> = config
@@ -165,7 +208,10 @@ fn client_validation_for_listener(
     gw_name: &str,
     port: u16,
 ) -> Option<ClientValidation> {
-    let key = NamespacedName { namespace: gw_ns.to_string(), name: gw_name.to_string() };
+    let key = NamespacedName {
+        namespace: gw_ns.to_string(),
+        name: gw_name.to_string(),
+    };
     let tls = store.gateway_tls.get(&key)?;
     let refs = match tls.frontend_validation_for_port(port)? {
         crate::store::ClientValidationOutcome::Valid(v) => v,
@@ -185,7 +231,10 @@ fn client_validation_for_listener(
     if ca_cert_pems.is_empty() {
         return None;
     }
-    Some(ClientValidation { ca_cert_pems, mode: refs.mode.clone() })
+    Some(ClientValidation {
+        ca_cert_pems,
+        mode: refs.mode.clone(),
+    })
 }
 
 /// Backend client certificates (`spec.tls.backend.clientCertificateRef`), one
@@ -223,10 +272,13 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     // Snapshot DashMaps into owned collections at the start of compilation.
     // This bounds shard lock hold time to O(n) copies instead of holding
     // read locks across the entire compilation duration.
-    let gateways: Vec<(NamespacedName, GatewayState)> = store.gateways.iter()
+    let gateways: Vec<(NamespacedName, GatewayState)> = store
+        .gateways
+        .iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
-    let gw_map: HashMap<NamespacedName, GatewayState> = gateways.iter()
+    let gw_map: HashMap<NamespacedName, GatewayState> = gateways
+        .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     // Snapshot ListenerSets so the HTTP/gRPC compile paths can resolve
@@ -236,23 +288,31 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         .iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
-    let ls_map: HashMap<NamespacedName, crate::store::ListenerSetState> = listener_sets
+    let ls_map: HashMap<NamespacedName, crate::store::ListenerSetState> =
+        listener_sets.iter().cloned().collect();
+    let http_routes: Vec<(NamespacedName, HTTPRouteState)> = store
+        .http_routes
         .iter()
-        .cloned()
-        .collect();
-    let http_routes: Vec<(NamespacedName, HTTPRouteState)> = store.http_routes.iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
-    let grpc_routes: Vec<(NamespacedName, _)> = store.grpc_routes.iter()
+    let grpc_routes: Vec<(NamespacedName, _)> = store
+        .grpc_routes
+        .iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
-    let tls_routes: Vec<(NamespacedName, TLSRouteState)> = store.tls_routes.iter()
+    let tls_routes: Vec<(NamespacedName, TLSRouteState)> = store
+        .tls_routes
+        .iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
-    let tcp_routes: Vec<(NamespacedName, L4RouteState)> = store.tcp_routes.iter()
+    let tcp_routes: Vec<(NamespacedName, L4RouteState)> = store
+        .tcp_routes
+        .iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
-    let udp_routes: Vec<(NamespacedName, L4RouteState)> = store.udp_routes.iter()
+    let udp_routes: Vec<(NamespacedName, L4RouteState)> = store
+        .udp_routes
+        .iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
 
@@ -266,16 +326,20 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         let owner = (k.namespace.clone(), k.name.clone());
         gw.listeners.iter().map(move |l| (owner.clone(), l.clone()))
     });
-    let listener_set_listener_iter = listener_sets.iter().filter_map(|(_k, ls)| {
-        if ls.accepted {
-            let owner = (ls.parent_gateway.namespace.clone(), ls.parent_gateway.name.clone());
-            Some((owner, ls.listeners.clone()))
-        } else {
-            None
-        }
-    }).flat_map(|(owner, listeners)| {
-        listeners.into_iter().map(move |l| (owner.clone(), l))
-    });
+    let listener_set_listener_iter = listener_sets
+        .iter()
+        .filter_map(|(_k, ls)| {
+            if ls.accepted {
+                let owner = (
+                    ls.parent_gateway.namespace.clone(),
+                    ls.parent_gateway.name.clone(),
+                );
+                Some((owner, ls.listeners.clone()))
+            } else {
+                None
+            }
+        })
+        .flat_map(|(owner, listeners)| listeners.into_iter().map(move |l| (owner.clone(), l)));
     for ((gw_ns, gw_name), listener) in gateway_listener_iter.chain(listener_set_listener_iter) {
         {
             let listener = &listener;
@@ -395,13 +459,15 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     continue;
                 }
                 if let Some(ref sn) = parent_ref.section_name
-                    && listener.name != *sn {
-                        continue;
-                    }
+                    && listener.name != *sn
+                {
+                    continue;
+                }
                 if let Some(p) = parent_ref.port
-                    && listener.port != p {
-                        continue;
-                    }
+                    && listener.port != p
+                {
+                    continue;
+                }
 
                 // Per-listener namespace filter. A route bound to the parent
                 // may only compile onto listeners whose allowedRoutes permit
@@ -432,8 +498,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     continue;
                 }
 
-                let listener_hostname_str =
-                    listener.hostname.clone().unwrap_or_default();
+                let listener_hostname_str = listener.hostname.clone().unwrap_or_default();
                 let listener_port = listener.port;
                 let listener_name = parent_ref
                     .section_name
@@ -450,20 +515,16 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                 // hostnames with listener hostname, or default to listener
                 // hostname when the route has no hostnames, or "*" when both
                 // are unrestricted).
-                let effective_hosts =
-                    compute_effective_hostnames_inner(
-                        std::slice::from_ref(&listener.hostname),
-                        &hr.hostnames,
-                    );
+                let effective_hosts = compute_effective_hostnames_inner(
+                    std::slice::from_ref(&listener.hostname),
+                    &hr.hostnames,
+                );
                 if effective_hosts.is_empty() {
                     continue;
                 }
 
                 for rule in &hr.rules {
-                    let placeholder = effective_hosts
-                        .first()
-                        .map(|s| s.as_str())
-                        .unwrap_or("*");
+                    let placeholder = effective_hosts.first().map(|s| s.as_str()).unwrap_or("*");
                     let mut base_configs = compile_http_rule(
                         rule,
                         placeholder,
@@ -517,7 +578,11 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                             route.host = host.clone();
                             log::debug!(
                                 "compiled route host={} service={} listener_port={} listener_name={} listener_hostname={}",
-                                host, route.service_name, listener_port, listener_name, listener_hostname_str
+                                host,
+                                route.service_name,
+                                listener_port,
+                                listener_name,
+                                listener_hostname_str
                             );
 
                             // Cross-namespace grant revocation check
@@ -607,13 +672,15 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     continue;
                 }
                 if let Some(ref sn) = parent_ref.section_name
-                    && listener.name != *sn {
-                        continue;
-                    }
+                    && listener.name != *sn
+                {
+                    continue;
+                }
                 if let Some(p) = parent_ref.port
-                    && listener.port != p {
-                        continue;
-                    }
+                    && listener.port != p
+                {
+                    continue;
+                }
 
                 // Per-listener namespace filter (same as HTTPRoute path).
                 // For a ListenerSet parent, `namespaces.from: Same` means the
@@ -640,8 +707,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     continue;
                 }
 
-                let listener_hostname: String =
-                    listener.hostname.clone().unwrap_or_default();
+                let listener_hostname: String = listener.hostname.clone().unwrap_or_default();
                 let listener_port: u16 = listener.port;
                 let listener_name = parent_ref
                     .section_name
@@ -726,84 +792,83 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                             .unwrap_or_default();
 
                         for host in &effective_hosts {
-                    if !weighted_backends.is_empty() {
-                        // Multiple weighted backends: single RouteConfig with weighted_backends
-                        let primary = &rule.backend_refs[0];
-                        routes.push(RouteConfig {
-                            host: host.clone(),
-                            paths: paths.clone(),
-                            service_namespace: primary.namespace.clone(),
-                            service_name: primary.name.clone(),
-                            port: primary.port as u32,
-                            protocol: "GRPC".to_string(),
-                            grpc_match: grpc_match.clone(),
-                            header_matches: header_matches.clone(),
-                            listener_name: listener_name.clone(),
-                            listener_port: listener_port as u32,
-                            listener_hostname: listener_hostname.clone(),
-                            gateway_namespace: owner_ns.clone(),
-                            gateway_name: owner_name.clone(),
-                            weighted_backends: weighted_backends.clone(),
-                            ..Default::default()
-                        });
-                    } else if rule.backend_refs.is_empty() {
-                        // No backends — emit route for matching only
-                        routes.push(RouteConfig {
-                            host: host.clone(),
-                            paths: paths.clone(),
-                            service_namespace: String::new(),
-                            service_name: String::new(),
-                            port: 0,
-                            protocol: "GRPC".to_string(),
-                            grpc_match: grpc_match.clone(),
-                            header_matches: header_matches.clone(),
-                            listener_name: listener_name.clone(),
-                            listener_port: listener_port as u32,
-                            listener_hostname: listener_hostname.clone(),
-                            gateway_namespace: owner_ns.clone(),
-                            gateway_name: owner_name.clone(),
-                            ..Default::default()
-                        });
-                    } else {
-                        // Single backend
-                        let backend_ref = &rule.backend_refs[0];
-                        // Check if cross-namespace grant was revoked
-                        let (svc_ns, svc_name, svc_port) =
-                            if backend_ref.namespace != gr.namespace
-                                && !crate::reconcilers::is_reference_allowed(
-                                    &store.reference_grants,
-                                    &gr.namespace,
-                                    "GRPCRoute",
-                                    &backend_ref.namespace,
-                                    "Service",
-                                    Some(&backend_ref.name),
-                                )
-                            {
-                                (String::new(), String::new(), 0u32)
+                            if !weighted_backends.is_empty() {
+                                // Multiple weighted backends: single RouteConfig with weighted_backends
+                                let primary = &rule.backend_refs[0];
+                                routes.push(RouteConfig {
+                                    host: host.clone(),
+                                    paths: paths.clone(),
+                                    service_namespace: primary.namespace.clone(),
+                                    service_name: primary.name.clone(),
+                                    port: primary.port as u32,
+                                    protocol: "GRPC".to_string(),
+                                    grpc_match: grpc_match.clone(),
+                                    header_matches: header_matches.clone(),
+                                    listener_name: listener_name.clone(),
+                                    listener_port: listener_port as u32,
+                                    listener_hostname: listener_hostname.clone(),
+                                    gateway_namespace: owner_ns.clone(),
+                                    gateway_name: owner_name.clone(),
+                                    weighted_backends: weighted_backends.clone(),
+                                    ..Default::default()
+                                });
+                            } else if rule.backend_refs.is_empty() {
+                                // No backends — emit route for matching only
+                                routes.push(RouteConfig {
+                                    host: host.clone(),
+                                    paths: paths.clone(),
+                                    service_namespace: String::new(),
+                                    service_name: String::new(),
+                                    port: 0,
+                                    protocol: "GRPC".to_string(),
+                                    grpc_match: grpc_match.clone(),
+                                    header_matches: header_matches.clone(),
+                                    listener_name: listener_name.clone(),
+                                    listener_port: listener_port as u32,
+                                    listener_hostname: listener_hostname.clone(),
+                                    gateway_namespace: owner_ns.clone(),
+                                    gateway_name: owner_name.clone(),
+                                    ..Default::default()
+                                });
                             } else {
-                                (
-                                    backend_ref.namespace.clone(),
-                                    backend_ref.name.clone(),
-                                    backend_ref.port as u32,
-                                )
-                            };
-                        routes.push(RouteConfig {
-                            host: host.clone(),
-                            paths: paths.clone(),
-                            service_namespace: svc_ns,
-                            service_name: svc_name,
-                            port: svc_port,
-                            protocol: "GRPC".to_string(),
-                            grpc_match: grpc_match.clone(),
-                            header_matches: header_matches.clone(),
-                            listener_name: listener_name.clone(),
-                            listener_port: listener_port as u32,
-                            listener_hostname: listener_hostname.clone(),
-                            gateway_namespace: owner_ns.clone(),
-                            gateway_name: owner_name.clone(),
-                            ..Default::default()
-                        });
-                    }
+                                // Single backend
+                                let backend_ref = &rule.backend_refs[0];
+                                // Check if cross-namespace grant was revoked
+                                let (svc_ns, svc_name, svc_port) = if backend_ref.namespace
+                                    != gr.namespace
+                                    && !crate::reconcilers::is_reference_allowed(
+                                        &store.reference_grants,
+                                        &gr.namespace,
+                                        "GRPCRoute",
+                                        &backend_ref.namespace,
+                                        "Service",
+                                        Some(&backend_ref.name),
+                                    ) {
+                                    (String::new(), String::new(), 0u32)
+                                } else {
+                                    (
+                                        backend_ref.namespace.clone(),
+                                        backend_ref.name.clone(),
+                                        backend_ref.port as u32,
+                                    )
+                                };
+                                routes.push(RouteConfig {
+                                    host: host.clone(),
+                                    paths: paths.clone(),
+                                    service_namespace: svc_ns,
+                                    service_name: svc_name,
+                                    port: svc_port,
+                                    protocol: "GRPC".to_string(),
+                                    grpc_match: grpc_match.clone(),
+                                    header_matches: header_matches.clone(),
+                                    listener_name: listener_name.clone(),
+                                    listener_port: listener_port as u32,
+                                    listener_hostname: listener_hostname.clone(),
+                                    gateway_namespace: owner_ns.clone(),
+                                    gateway_name: owner_name.clone(),
+                                    ..Default::default()
+                                });
+                            }
                         }
                     }
                 }
@@ -821,7 +886,10 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             Some(route.service_namespace.clone())
         } else {
             backend_ns_index
-                .get(&(route.service_name.clone(), u16::try_from(route.port).unwrap_or(0)))
+                .get(&(
+                    route.service_name.clone(),
+                    u16::try_from(route.port).unwrap_or(0),
+                ))
                 .cloned()
         };
         if let Some(ns) = backend_ns {
@@ -858,7 +926,6 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     // where the TLSRoute reconciler runs before its Gateway is in the store.
     let mut tls_passthrough_routes = Vec::new();
     for (_key, tr) in &tls_routes {
-
         // Try each parent ref — find the first one whose gateway+listener exists in the store
         let resolved = tr.parent_refs.iter().find_map(|pr| {
             let gw_key = NamespacedName {
@@ -868,10 +935,14 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             let gw = gw_map.get(&gw_key)?;
 
             let listener = if let Some(ref sn) = pr.section_name {
-                gw.listeners.iter().find(|l| l.name == *sn && l.protocol == "TLS" && l.accepted)
+                gw.listeners
+                    .iter()
+                    .find(|l| l.name == *sn && l.protocol == "TLS" && l.accepted)
             } else {
                 // No sectionName: find the TLS listener whose hostname best matches
-                let tls_listeners: Vec<_> = gw.listeners.iter()
+                let tls_listeners: Vec<_> = gw
+                    .listeners
+                    .iter()
                     .filter(|l| l.protocol == "TLS" && l.accepted)
                     .collect();
                 if tls_listeners.len() <= 1 {
@@ -900,12 +971,16 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         let listener_name = parent_ref.section_name.clone().unwrap_or_default();
         let listener_hostname = listener.hostname.clone().unwrap_or_default();
         let listener_port = listener.port as u32;
-        let tls_mode = listener.tls_mode.clone()
+        let tls_mode = listener
+            .tls_mode
+            .clone()
             .unwrap_or_else(|| "Passthrough".to_string());
 
         // For Terminate mode, resolve cert data from the listener's certificateRef Secret
         let (cert_pem, key_pem) = if tls_mode == "Terminate" {
-            listener.tls_cert_refs.first()
+            listener
+                .tls_cert_refs
+                .first()
                 .and_then(|(ns, name)| {
                     let secret_key = NamespacedName {
                         namespace: ns.clone(),
@@ -1006,17 +1081,16 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         // When the winning policy for a scope is NOT accepted (e.g. missing/unparseable CA),
         // emit BackendTlsConfig { invalid: true, .. } so the dataplane fails closed rather
         // than downgrading to plaintext.
-        let port_name = store
-            .service_port_names
-            .get(key)
-            .map(|v| v.value().clone());
+        let port_name = store.service_port_names.get(key).map(|v| v.value().clone());
         let backend_tls = {
             let mut section_accepted: Option<&crate::store::BackendTLSPolicyState> = None;
             let mut section_invalid: Option<&crate::store::BackendTLSPolicyState> = None;
             let mut service_accepted: Option<&crate::store::BackendTLSPolicyState> = None;
             let mut service_invalid: Option<&crate::store::BackendTLSPolicyState> = None;
             // We need to hold refs across iteration, so snapshot first
-            let btls_snapshot: Vec<_> = store.backend_tls_policies.iter()
+            let btls_snapshot: Vec<_> = store
+                .backend_tls_policies
+                .iter()
                 .map(|e| e.value().clone())
                 .collect();
             for policy in &btls_snapshot {
@@ -1030,15 +1104,18 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     // sectionName must match this port's name
                     if port_name.as_deref() == Some(section.as_str()) {
                         if policy.accepted {
-                            section_accepted = Some(pick_oldest(section_accepted, Some(policy)).unwrap());
+                            section_accepted =
+                                Some(pick_oldest(section_accepted, Some(policy)).unwrap());
                         } else {
-                            section_invalid = Some(pick_oldest(section_invalid, Some(policy)).unwrap());
+                            section_invalid =
+                                Some(pick_oldest(section_invalid, Some(policy)).unwrap());
                         }
                     }
                 } else {
                     // Service-wide policy (no sectionName)
                     if policy.accepted {
-                        service_accepted = Some(pick_oldest(service_accepted, Some(policy)).unwrap());
+                        service_accepted =
+                            Some(pick_oldest(service_accepted, Some(policy)).unwrap());
                     } else {
                         service_invalid = Some(pick_oldest(service_invalid, Some(policy)).unwrap());
                     }
@@ -1050,12 +1127,20 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             let service_winner = service_accepted.or(service_invalid);
             let winner = section_winner.or(service_winner);
             winner.map(|p| BackendTlsConfig {
-                ca_cert_pem: if p.accepted { p.ca_cert_pem.clone() } else { String::new() },
+                ca_cert_pem: if p.accepted {
+                    p.ca_cert_pem.clone()
+                } else {
+                    String::new()
+                },
                 hostname: p.hostname.clone(),
-                subject_alt_names: p.subject_alt_names.iter().map(|san| SubjectAltName {
-                    r#type: san.san_type.clone(),
-                    value: san.value.clone(),
-                }).collect(),
+                subject_alt_names: p
+                    .subject_alt_names
+                    .iter()
+                    .map(|san| SubjectAltName {
+                        r#type: san.san_type.clone(),
+                        value: san.value.clone(),
+                    })
+                    .collect(),
                 invalid: !p.accepted,
             })
         };
@@ -1075,10 +1160,12 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     let mut tls_passthrough_listener_hostnames = Vec::new();
     for (_key, gw) in &gateways {
         for listener in &gw.listeners {
-            if listener.accepted && listener.protocol == "TLS"
-                && let Some(ref hostname) = listener.hostname {
-                    tls_passthrough_listener_hostnames.push(hostname.clone());
-                }
+            if listener.accepted
+                && listener.protocol == "TLS"
+                && let Some(ref hostname) = listener.hostname
+            {
+                tls_passthrough_listener_hostnames.push(hostname.clone());
+            }
         }
     }
 
@@ -1131,7 +1218,9 @@ fn compile_l4_routes(
                 namespace: pr.gateway_namespace.clone(),
                 name: pr.gateway_name.clone(),
             };
-            let Some(gw) = gw_map.get(&gw_key) else { continue };
+            let Some(gw) = gw_map.get(&gw_key) else {
+                continue;
+            };
             for l in gw.listeners.iter().filter(|l| {
                 l.protocol == protocol
                     && l.accepted
@@ -1223,13 +1312,15 @@ fn collect_listener_hostnames(
                     continue;
                 }
                 if let Some(ref sn) = pref.section_name
-                    && listener.name != *sn {
-                        continue;
-                    }
+                    && listener.name != *sn
+                {
+                    continue;
+                }
                 if let Some(requested_port) = pref.port
-                    && listener.port != requested_port {
-                        continue;
-                    }
+                    && listener.port != requested_port
+                {
+                    continue;
+                }
                 if !protocol_filter.iter().any(|p| listener.protocol == *p) {
                     continue;
                 }
@@ -1291,17 +1382,20 @@ fn compute_effective_hostnames_inner(
 /// parents. The compile path now works per (parent, listener) pair; this
 /// aggregate form remains for the hostname-intersection unit tests.
 #[cfg(test)]
-fn compute_effective_hostnames(hr: &HTTPRouteState, gw_map: &HashMap<NamespacedName, GatewayState>) -> Vec<String> {
-    let listener_hostnames = collect_listener_hostnames(
-        &hr.parent_refs, gw_map, &["HTTP", "HTTPS"],
-    );
+fn compute_effective_hostnames(
+    hr: &HTTPRouteState,
+    gw_map: &HashMap<NamespacedName, GatewayState>,
+) -> Vec<String> {
+    let listener_hostnames =
+        collect_listener_hostnames(&hr.parent_refs, gw_map, &["HTTP", "HTTPS"]);
     compute_effective_hostnames_inner(&listener_hostnames, &hr.hostnames)
 }
 
-fn compute_effective_hostnames_tls(tr: &TLSRouteState, gw_map: &HashMap<NamespacedName, GatewayState>) -> Vec<String> {
-    let listener_hostnames = collect_listener_hostnames(
-        &tr.parent_refs, gw_map, &["TLS"],
-    );
+fn compute_effective_hostnames_tls(
+    tr: &TLSRouteState,
+    gw_map: &HashMap<NamespacedName, GatewayState>,
+) -> Vec<String> {
+    let listener_hostnames = collect_listener_hostnames(&tr.parent_refs, gw_map, &["TLS"]);
     compute_effective_hostnames_inner(&listener_hostnames, &tr.hostnames)
 }
 
@@ -1640,8 +1734,8 @@ fn compile_http_rule(
 /// zero clones, O(n) hashing during compilation.
 pub(crate) fn config_fingerprint(config: &CompiledConfig) -> u64 {
     use prost::Message;
-    use std::hash::{Hash, Hasher};
     use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
 
     fn hash_bytes(bytes: &[u8]) -> u64 {
         let mut h = DefaultHasher::new();
@@ -1656,16 +1750,30 @@ pub(crate) fn config_fingerprint(config: &CompiledConfig) -> u64 {
     // Order-independent: wrapping add of individual hashes.
     // Same set of elements in any order → same fingerprint.
     let mut fp: u64 = 0;
-    for r in &config.routes { fp = fp.wrapping_add(hash_msg(r)); }
-    for b in &config.backends { fp = fp.wrapping_add(hash_msg(b)); }
-    for l in &config.listeners { fp = fp.wrapping_add(hash_msg(l)); }
-    for t in &config.tls_passthrough_routes { fp = fp.wrapping_add(hash_msg(t)); }
-    for t in &config.tcp_proxy_routes { fp = fp.wrapping_add(hash_msg(t)); }
-    for t in &config.udp_proxy_routes { fp = fp.wrapping_add(hash_msg(t)); }
+    for r in &config.routes {
+        fp = fp.wrapping_add(hash_msg(r));
+    }
+    for b in &config.backends {
+        fp = fp.wrapping_add(hash_msg(b));
+    }
+    for l in &config.listeners {
+        fp = fp.wrapping_add(hash_msg(l));
+    }
+    for t in &config.tls_passthrough_routes {
+        fp = fp.wrapping_add(hash_msg(t));
+    }
+    for t in &config.tcp_proxy_routes {
+        fp = fp.wrapping_add(hash_msg(t));
+    }
+    for t in &config.udp_proxy_routes {
+        fp = fp.wrapping_add(hash_msg(t));
+    }
     for h in &config.tls_passthrough_listener_hostnames {
         fp = fp.wrapping_add(hash_bytes(h.as_bytes()));
     }
-    for g in &config.gateway_backend_tls { fp = fp.wrapping_add(hash_msg(g)); }
+    for g in &config.gateway_backend_tls {
+        fp = fp.wrapping_add(hash_msg(g));
+    }
     fp
 }
 
@@ -1690,7 +1798,8 @@ pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<Compile
     loop {
         store.change_notify.notified().await;
         let deadline = Instant::now() + COMPILE_DEBOUNCE;
-        while let Ok(()) = tokio::time::timeout(COMPILE_QUIET, store.change_notify.notified()).await {
+        while let Ok(()) = tokio::time::timeout(COMPILE_QUIET, store.change_notify.notified()).await
+        {
             if Instant::now() >= deadline {
                 break;
             }
@@ -1719,7 +1828,8 @@ pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<Compile
                     };
                     log::error!(
                         "PANIC in compile_config (iteration {}): {} — loop continues with last good config",
-                        iterations, msg
+                        iterations,
+                        msg
                     );
                     continue;
                 }
@@ -1740,7 +1850,8 @@ pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<Compile
         // for `PROGRAMMED_GRACE`, after which the scheduled check reports a
         // data plane that never caught up.
         {
-            let live: Vec<NamespacedName> = store.gateways.iter().map(|e| e.key().clone()).collect();
+            let live: Vec<NamespacedName> =
+                store.gateways.iter().map(|e| e.key().clone()).collect();
             let departed: Vec<NamespacedName> = store
                 .compiled_gateway_fingerprints
                 .iter()
@@ -1774,7 +1885,11 @@ pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<Compile
         let listener_count = config.listeners.len();
         log::info!(
             "compiled config v{}: {} routes, {} backends, {} listeners, {} tls_passthrough",
-            version, route_count, backend_count, listener_count, tls_passthrough_count,
+            version,
+            route_count,
+            backend_count,
+            listener_count,
+            tls_passthrough_count,
         );
         // Publish version and fingerprint BEFORE sending so that when a data
         // plane applies this config and reports back, is_programmed() already
@@ -1804,7 +1919,11 @@ mod tests {
 
     /// Build a gateway map from the store (for compute_effective_hostnames tests)
     fn gw_map_from_store(store: &ConfigStore) -> HashMap<NamespacedName, GatewayState> {
-        store.gateways.iter().map(|e| (e.key().clone(), e.value().clone())).collect()
+        store
+            .gateways
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect()
     }
 
     /// Add a default gateway with an accepted HTTP listener (no hostname restriction)
@@ -1926,7 +2045,11 @@ mod tests {
                 rules: vec![HTTPRouteRuleState {
                     matches: vec![HTTPRouteMatchState {
                         path: Some(("/".to_string(), "Prefix".to_string())),
-                        headers: vec![("X-Version".to_string(), "v2".to_string(), "Exact".to_string())],
+                        headers: vec![(
+                            "X-Version".to_string(),
+                            "v2".to_string(),
+                            "Exact".to_string(),
+                        )],
                         method: None,
                         query_params: vec![],
                     }],
@@ -2341,9 +2464,21 @@ mod tests {
         let route = &config.routes[0];
         assert_eq!(route.mirror_backends.len(), 2);
         assert_eq!(route.mirror_backends[0].service_name, "mirror-svc-v2");
-        assert_eq!((route.mirror_backends[0].numerator, route.mirror_backends[0].denominator), (100, 100));
+        assert_eq!(
+            (
+                route.mirror_backends[0].numerator,
+                route.mirror_backends[0].denominator
+            ),
+            (100, 100)
+        );
         assert_eq!(route.mirror_backends[1].service_name, "mirror-svc-v3");
-        assert_eq!((route.mirror_backends[1].numerator, route.mirror_backends[1].denominator), (0, 100));
+        assert_eq!(
+            (
+                route.mirror_backends[1].numerator,
+                route.mirror_backends[1].denominator
+            ),
+            (0, 100)
+        );
     }
 
     #[test]
@@ -2410,9 +2545,21 @@ mod tests {
         let route = &config.routes[0];
         assert_eq!(route.mirror_backends.len(), 2);
         assert_eq!(route.mirror_backends[0].service_name, "mirror-svc");
-        assert_eq!((route.mirror_backends[0].numerator, route.mirror_backends[0].denominator), (20, 100));
+        assert_eq!(
+            (
+                route.mirror_backends[0].numerator,
+                route.mirror_backends[0].denominator
+            ),
+            (20, 100)
+        );
         assert_eq!(route.mirror_backends[1].service_name, "mirror-subpct");
-        assert_eq!((route.mirror_backends[1].numerator, route.mirror_backends[1].denominator), (1, 1000));
+        assert_eq!(
+            (
+                route.mirror_backends[1].numerator,
+                route.mirror_backends[1].denominator
+            ),
+            (1, 1000)
+        );
     }
 
     // --- Phase 8: Weighted backends tests ---
@@ -2573,22 +2720,33 @@ mod tests {
     // --- Phase 8: TLS passthrough route tests ---
 
     /// Helper: add a TLS Passthrough gateway with a single listener
-    fn setup_tls_gateway(store: &ConfigStore, ns: &str, name: &str, listener_name: &str, hostname: Option<&str>) {
-        setup_gateway_with_listeners(store, ns, name, vec![ListenerState {
-            name: listener_name.to_string(),
-            port: 443,
-            protocol: "TLS".to_string(),
-            hostname: hostname.map(|s| s.to_string()),
-            accepted: true,
-            conflicted: false,
-            resolved_refs: true,
-            allowed_routes: AllowedRoutesState {
-                namespaces_from: "Same".to_string(),
-                namespace_selector: None,
-            },
-            tls_cert_refs: vec![],
-            tls_mode: Some("Passthrough".to_string()),
-        }]);
+    fn setup_tls_gateway(
+        store: &ConfigStore,
+        ns: &str,
+        name: &str,
+        listener_name: &str,
+        hostname: Option<&str>,
+    ) {
+        setup_gateway_with_listeners(
+            store,
+            ns,
+            name,
+            vec![ListenerState {
+                name: listener_name.to_string(),
+                port: 443,
+                protocol: "TLS".to_string(),
+                hostname: hostname.map(|s| s.to_string()),
+                accepted: true,
+                conflicted: false,
+                resolved_refs: true,
+                allowed_routes: AllowedRoutesState {
+                    namespaces_from: "Same".to_string(),
+                    namespace_selector: None,
+                },
+                tls_cert_refs: vec![],
+                tls_mode: Some("Passthrough".to_string()),
+            }],
+        );
     }
 
     #[test]
@@ -2603,7 +2761,10 @@ mod tests {
             key,
             TLSRouteState {
                 namespace: "default".to_string(),
-                hostnames: vec!["secure.example.com".to_string(), "api.example.com".to_string()],
+                hostnames: vec![
+                    "secure.example.com".to_string(),
+                    "api.example.com".to_string(),
+                ],
                 parent_refs: vec![ParentRefState {
                     parent_kind: ParentKind::Gateway,
                     gateway_namespace: "default".to_string(),
@@ -2636,7 +2797,12 @@ mod tests {
         assert_eq!(tls.backend_port, 8443);
         assert_eq!(tls.listener_name, "tls-listener");
         // Backend should be in backend groups
-        assert!(config.backends.iter().any(|b| b.service_name == "tls-backend" && b.port == 8443));
+        assert!(
+            config
+                .backends
+                .iter()
+                .any(|b| b.service_name == "tls-backend" && b.port == 8443)
+        );
     }
 
     #[test]
@@ -2680,7 +2846,10 @@ mod tests {
         );
         let tls = &config.tls_passthrough_routes[0];
         assert_eq!(tls.sni_hostnames, vec!["example.com"]);
-        assert!(tls.backend_service.is_empty(), "backend_service should be empty");
+        assert!(
+            tls.backend_service.is_empty(),
+            "backend_service should be empty"
+        );
         assert_eq!(tls.backend_port, 0);
     }
 
@@ -2797,7 +2966,12 @@ mod tests {
         assert_eq!(tcp.backends.len(), 1);
         assert_eq!(tcp.backends[0].weight, 1);
         // Backend should be in backend groups
-        assert!(config.backends.iter().any(|b| b.service_name == "postgres-svc" && b.port == 5432));
+        assert!(
+            config
+                .backends
+                .iter()
+                .any(|b| b.service_name == "postgres-svc" && b.port == 5432)
+        );
     }
 
     /// Helper for the TCP conformance-shaped tests below.
@@ -2808,7 +2982,10 @@ mod tests {
     /// A Gateway whose listeners all speak `protocol` ("TCP" or "UDP").
     fn l4_gateway(store: &ConfigStore, name: &str, protocol: &str, listeners: &[(&str, u16)]) {
         store.gateways.insert(
-            NamespacedName { namespace: "default".into(), name: name.into() },
+            NamespacedName {
+                namespace: "default".into(),
+                name: name.into(),
+            },
             GatewayState {
                 name: name.into(),
                 namespace: "default".into(),
@@ -2822,7 +2999,10 @@ mod tests {
                         accepted: true,
                         conflicted: false,
                         resolved_refs: true,
-                        allowed_routes: AllowedRoutesState { namespaces_from: "Same".into(), namespace_selector: None },
+                        allowed_routes: AllowedRoutesState {
+                            namespaces_from: "Same".into(),
+                            namespace_selector: None,
+                        },
                         tls_cert_refs: vec![],
                         tls_mode: None,
                     })
@@ -2843,7 +3023,15 @@ mod tests {
         backends: &[(&str, u16, u32)],
         created_secs: Option<i64>,
     ) {
-        l4_route(&store.tcp_routes, name, gw, section, port, backends, created_secs);
+        l4_route(
+            &store.tcp_routes,
+            name,
+            gw,
+            section,
+            port,
+            backends,
+            created_secs,
+        );
     }
 
     fn l4_route(
@@ -2856,7 +3044,10 @@ mod tests {
         created_secs: Option<i64>,
     ) {
         routes.insert(
-            NamespacedName { namespace: "default".into(), name: name.into() },
+            NamespacedName {
+                namespace: "default".into(),
+                name: name.into(),
+            },
             L4RouteState {
                 namespace: "default".into(),
                 parent_refs: vec![ParentRefState {
@@ -2893,16 +3084,44 @@ mod tests {
         // tcproute-weighted-routing: 70 / 30 / 0
         let store = empty_store();
         tcp_gateway(&store, "tcp-weighted-gateway", &[("tcp", 9300)]);
-        tcp_route(&store, "tcp-weighted-route", "tcp-weighted-gateway", Some("tcp"), None,
-            &[("tcp-backend-v1", 3000, 70), ("tcp-backend-v2", 3000, 30), ("tcp-backend-v3", 3000, 0)], Some(1));
+        tcp_route(
+            &store,
+            "tcp-weighted-route",
+            "tcp-weighted-gateway",
+            Some("tcp"),
+            None,
+            &[
+                ("tcp-backend-v1", 3000, 70),
+                ("tcp-backend-v2", 3000, 30),
+                ("tcp-backend-v3", 3000, 0),
+            ],
+            Some(1),
+        );
         let config = compile_config(&store);
         assert_eq!(config.tcp_proxy_routes.len(), 1);
         let r = &config.tcp_proxy_routes[0];
         assert_eq!(r.listener_port, 9300);
-        let weights: Vec<(String, u32)> = r.backends.iter().map(|b| (b.service_name.clone(), b.weight)).collect();
-        assert_eq!(weights, vec![("tcp-backend-v1".into(), 70), ("tcp-backend-v2".into(), 30), ("tcp-backend-v3".into(), 0)]);
+        let weights: Vec<(String, u32)> = r
+            .backends
+            .iter()
+            .map(|b| (b.service_name.clone(), b.weight))
+            .collect();
+        assert_eq!(
+            weights,
+            vec![
+                ("tcp-backend-v1".into(), 70),
+                ("tcp-backend-v2".into(), 30),
+                ("tcp-backend-v3".into(), 0)
+            ]
+        );
         for svc in ["tcp-backend-v1", "tcp-backend-v2", "tcp-backend-v3"] {
-            assert!(config.backends.iter().any(|b| b.service_name == svc && b.port == 3000), "{svc} backend group missing");
+            assert!(
+                config
+                    .backends
+                    .iter()
+                    .any(|b| b.service_name == svc && b.port == 3000),
+                "{svc} backend group missing"
+            );
         }
     }
 
@@ -2910,32 +3129,98 @@ mod tests {
     fn test_compile_tcp_parentref_by_port_section_and_both() {
         // tcproute-parentref-port-and-section-name
         let store = empty_store();
-        tcp_gateway(&store, "gw", &[("one", 9300), ("two", 9301), ("three", 9302)]);
-        tcp_route(&store, "by-port", "gw", None, Some(9300), &[("tcp-echo-one", 3000, 1)], Some(1));
-        tcp_route(&store, "by-section", "gw", Some("two"), None, &[("tcp-echo-two", 3000, 1)], Some(2));
-        tcp_route(&store, "by-both", "gw", Some("three"), Some(9302), &[("tcp-echo-three", 3000, 1)], Some(3));
+        tcp_gateway(
+            &store,
+            "gw",
+            &[("one", 9300), ("two", 9301), ("three", 9302)],
+        );
+        tcp_route(
+            &store,
+            "by-port",
+            "gw",
+            None,
+            Some(9300),
+            &[("tcp-echo-one", 3000, 1)],
+            Some(1),
+        );
+        tcp_route(
+            &store,
+            "by-section",
+            "gw",
+            Some("two"),
+            None,
+            &[("tcp-echo-two", 3000, 1)],
+            Some(2),
+        );
+        tcp_route(
+            &store,
+            "by-both",
+            "gw",
+            Some("three"),
+            Some(9302),
+            &[("tcp-echo-three", 3000, 1)],
+            Some(3),
+        );
         let config = compile_config(&store);
-        let mut got: Vec<(u32, String, String)> = config.tcp_proxy_routes.iter()
-            .map(|r| (r.listener_port, r.listener_name.clone(), r.backend_service.clone())).collect();
+        let mut got: Vec<(u32, String, String)> = config
+            .tcp_proxy_routes
+            .iter()
+            .map(|r| {
+                (
+                    r.listener_port,
+                    r.listener_name.clone(),
+                    r.backend_service.clone(),
+                )
+            })
+            .collect();
         got.sort();
-        assert_eq!(got, vec![
-            (9300, "one".into(), "tcp-echo-one".into()),
-            (9301, "two".into(), "tcp-echo-two".into()),
-            (9302, "three".into(), "tcp-echo-three".into()),
-        ]);
+        assert_eq!(
+            got,
+            vec![
+                (9300, "one".into(), "tcp-echo-one".into()),
+                (9301, "two".into(), "tcp-echo-two".into()),
+                (9302, "three".into(), "tcp-echo-three".into()),
+            ]
+        );
     }
 
     #[test]
     fn test_compile_tcp_bare_parentref_attaches_to_every_tcp_listener() {
         // tcproute-parentref-attach-all: four TCP listeners, one route, no section/port
         let store = empty_store();
-        tcp_gateway(&store, "gw", &[("one", 9310), ("two", 9311), ("three", 9312), ("four", 9313)]);
-        tcp_route(&store, "attach-all", "gw", None, None, &[("tcp-echo-attach-all", 3000, 1)], Some(1));
+        tcp_gateway(
+            &store,
+            "gw",
+            &[
+                ("one", 9310),
+                ("two", 9311),
+                ("three", 9312),
+                ("four", 9313),
+            ],
+        );
+        tcp_route(
+            &store,
+            "attach-all",
+            "gw",
+            None,
+            None,
+            &[("tcp-echo-attach-all", 3000, 1)],
+            Some(1),
+        );
         let config = compile_config(&store);
-        let mut ports: Vec<u32> = config.tcp_proxy_routes.iter().map(|r| r.listener_port).collect();
+        let mut ports: Vec<u32> = config
+            .tcp_proxy_routes
+            .iter()
+            .map(|r| r.listener_port)
+            .collect();
         ports.sort();
         assert_eq!(ports, vec![9310, 9311, 9312, 9313]);
-        assert!(config.tcp_proxy_routes.iter().all(|r| r.backend_service == "tcp-echo-attach-all"));
+        assert!(
+            config
+                .tcp_proxy_routes
+                .iter()
+                .all(|r| r.backend_service == "tcp-echo-attach-all")
+        );
     }
 
     #[test]
@@ -2943,22 +3228,74 @@ mod tests {
         // tcproute-multiple-routes-attachment: both Accepted, only the oldest programmed
         let store = empty_store();
         tcp_gateway(&store, "gw", &[("tcp", 9310)]);
-        tcp_route(&store, "tcproute-attach-newer", "gw", Some("tcp"), None, &[("tcp-attach-backend-2", 3000, 1)], Some(200));
-        tcp_route(&store, "tcproute-attach-older", "gw", Some("tcp"), None, &[("tcp-attach-backend-1", 3000, 1)], Some(100));
+        tcp_route(
+            &store,
+            "tcproute-attach-newer",
+            "gw",
+            Some("tcp"),
+            None,
+            &[("tcp-attach-backend-2", 3000, 1)],
+            Some(200),
+        );
+        tcp_route(
+            &store,
+            "tcproute-attach-older",
+            "gw",
+            Some("tcp"),
+            None,
+            &[("tcp-attach-backend-1", 3000, 1)],
+            Some(100),
+        );
         let config = compile_config(&store);
-        assert_eq!(config.tcp_proxy_routes.len(), 1, "one programmed route per listener");
-        assert_eq!(config.tcp_proxy_routes[0].backend_service, "tcp-attach-backend-1");
+        assert_eq!(
+            config.tcp_proxy_routes.len(),
+            1,
+            "one programmed route per listener"
+        );
+        assert_eq!(
+            config.tcp_proxy_routes[0].backend_service,
+            "tcp-attach-backend-1"
+        );
         // Both backends are still resolved into backend groups.
-        assert!(config.backends.iter().any(|b| b.service_name == "tcp-attach-backend-2"));
+        assert!(
+            config
+                .backends
+                .iter()
+                .any(|b| b.service_name == "tcp-attach-backend-2")
+        );
     }
 
     #[test]
     fn test_compile_tcp_conflict_tie_breaks_by_name_and_missing_timestamp_loses() {
         let store = empty_store();
         tcp_gateway(&store, "gw", &[("tcp", 9310)]);
-        tcp_route(&store, "b-route", "gw", Some("tcp"), None, &[("svc-b", 3000, 1)], Some(100));
-        tcp_route(&store, "a-route", "gw", Some("tcp"), None, &[("svc-a", 3000, 1)], Some(100));
-        tcp_route(&store, "no-ts", "gw", Some("tcp"), None, &[("svc-none", 3000, 1)], None);
+        tcp_route(
+            &store,
+            "b-route",
+            "gw",
+            Some("tcp"),
+            None,
+            &[("svc-b", 3000, 1)],
+            Some(100),
+        );
+        tcp_route(
+            &store,
+            "a-route",
+            "gw",
+            Some("tcp"),
+            None,
+            &[("svc-a", 3000, 1)],
+            Some(100),
+        );
+        tcp_route(
+            &store,
+            "no-ts",
+            "gw",
+            Some("tcp"),
+            None,
+            &[("svc-none", 3000, 1)],
+            None,
+        );
         let config = compile_config(&store);
         assert_eq!(config.tcp_proxy_routes.len(), 1);
         assert_eq!(config.tcp_proxy_routes[0].backend_service, "svc-a");
@@ -2982,22 +3319,43 @@ mod tests {
         // TCPRoute never binds a UDP listener.
         let store = empty_store();
         store.gateways.insert(
-            NamespacedName { namespace: "default".into(), name: "udp-gateway".into() },
+            NamespacedName {
+                namespace: "default".into(),
+                name: "udp-gateway".into(),
+            },
             GatewayState {
                 name: "udp-gateway".into(),
                 namespace: "default".into(),
                 listeners: vec![
                     ListenerState {
-                        name: "coredns".into(), port: 5300, protocol: "UDP".into(), hostname: None,
-                        accepted: true, conflicted: false, resolved_refs: true,
-                        allowed_routes: AllowedRoutesState { namespaces_from: "Same".into(), namespace_selector: None },
-                        tls_cert_refs: vec![], tls_mode: None,
+                        name: "coredns".into(),
+                        port: 5300,
+                        protocol: "UDP".into(),
+                        hostname: None,
+                        accepted: true,
+                        conflicted: false,
+                        resolved_refs: true,
+                        allowed_routes: AllowedRoutesState {
+                            namespaces_from: "Same".into(),
+                            namespace_selector: None,
+                        },
+                        tls_cert_refs: vec![],
+                        tls_mode: None,
                     },
                     ListenerState {
-                        name: "tcp".into(), port: 5300, protocol: "TCP".into(), hostname: None,
-                        accepted: true, conflicted: false, resolved_refs: true,
-                        allowed_routes: AllowedRoutesState { namespaces_from: "Same".into(), namespace_selector: None },
-                        tls_cert_refs: vec![], tls_mode: None,
+                        name: "tcp".into(),
+                        port: 5300,
+                        protocol: "TCP".into(),
+                        hostname: None,
+                        accepted: true,
+                        conflicted: false,
+                        resolved_refs: true,
+                        allowed_routes: AllowedRoutesState {
+                            namespaces_from: "Same".into(),
+                            namespace_selector: None,
+                        },
+                        tls_cert_refs: vec![],
+                        tls_mode: None,
                     },
                 ],
                 generation: 1,
@@ -3005,18 +3363,49 @@ mod tests {
                 allowed_listener_match_labels: Vec::new(),
             },
         );
-        l4_route(&store.udp_routes, "udp-coredns", "udp-gateway", None, None, &[("coredns", 53, 1)], Some(1));
-        l4_route(&store.tcp_routes, "tcp-echo", "udp-gateway", None, None, &[("tcp-echo", 3000, 1)], Some(1));
+        l4_route(
+            &store.udp_routes,
+            "udp-coredns",
+            "udp-gateway",
+            None,
+            None,
+            &[("coredns", 53, 1)],
+            Some(1),
+        );
+        l4_route(
+            &store.tcp_routes,
+            "tcp-echo",
+            "udp-gateway",
+            None,
+            None,
+            &[("tcp-echo", 3000, 1)],
+            Some(1),
+        );
         let config = compile_config(&store);
 
         assert_eq!(config.udp_proxy_routes.len(), 1);
         let udp = &config.udp_proxy_routes[0];
-        assert_eq!((udp.listener_name.as_str(), udp.listener_port), ("coredns", 5300));
-        assert_eq!((udp.backend_service.as_str(), udp.backend_port), ("coredns", 53));
-        assert_eq!((udp.gateway_namespace.as_str(), udp.gateway_name.as_str()), ("default", "udp-gateway"));
+        assert_eq!(
+            (udp.listener_name.as_str(), udp.listener_port),
+            ("coredns", 5300)
+        );
+        assert_eq!(
+            (udp.backend_service.as_str(), udp.backend_port),
+            ("coredns", 53)
+        );
+        assert_eq!(
+            (udp.gateway_namespace.as_str(), udp.gateway_name.as_str()),
+            ("default", "udp-gateway")
+        );
         assert_eq!(config.tcp_proxy_routes.len(), 1);
         assert_eq!(config.tcp_proxy_routes[0].listener_name, "tcp");
-        assert!(config.backends.iter().any(|b| b.service_name == "coredns" && b.port == 53), "UDP backends get backend groups");
+        assert!(
+            config
+                .backends
+                .iter()
+                .any(|b| b.service_name == "coredns" && b.port == 53),
+            "UDP backends get backend groups"
+        );
     }
 
     #[test]
@@ -3024,36 +3413,137 @@ mod tests {
         // udproute-weighted-routing (70/30/0) and udproute-multiple-routes-attachment (oldest wins).
         let store = empty_store();
         l4_gateway(&store, "udp-weighted-gateway", "UDP", &[("udp", 5300)]);
-        l4_route(&store.udp_routes, "newer", "udp-weighted-gateway", Some("udp"), None, &[("udp-attach-backend-2", 8080, 1)], Some(200));
-        l4_route(&store.udp_routes, "older", "udp-weighted-gateway", Some("udp"), None,
-            &[("udp-backend-v1", 8080, 70), ("udp-backend-v2", 8080, 30), ("udp-backend-v3", 8080, 0)], Some(100));
+        l4_route(
+            &store.udp_routes,
+            "newer",
+            "udp-weighted-gateway",
+            Some("udp"),
+            None,
+            &[("udp-attach-backend-2", 8080, 1)],
+            Some(200),
+        );
+        l4_route(
+            &store.udp_routes,
+            "older",
+            "udp-weighted-gateway",
+            Some("udp"),
+            None,
+            &[
+                ("udp-backend-v1", 8080, 70),
+                ("udp-backend-v2", 8080, 30),
+                ("udp-backend-v3", 8080, 0),
+            ],
+            Some(100),
+        );
         let config = compile_config(&store);
-        assert_eq!(config.udp_proxy_routes.len(), 1, "one programmed route per UDP listener");
-        let weights: Vec<(String, u32)> = config.udp_proxy_routes[0].backends.iter().map(|b| (b.service_name.clone(), b.weight)).collect();
-        assert_eq!(weights, vec![("udp-backend-v1".into(), 70), ("udp-backend-v2".into(), 30), ("udp-backend-v3".into(), 0)]);
-        assert!(config.backends.iter().any(|b| b.service_name == "udp-attach-backend-2"), "the loser's backend stays resolved");
+        assert_eq!(
+            config.udp_proxy_routes.len(),
+            1,
+            "one programmed route per UDP listener"
+        );
+        let weights: Vec<(String, u32)> = config.udp_proxy_routes[0]
+            .backends
+            .iter()
+            .map(|b| (b.service_name.clone(), b.weight))
+            .collect();
+        assert_eq!(
+            weights,
+            vec![
+                ("udp-backend-v1".into(), 70),
+                ("udp-backend-v2".into(), 30),
+                ("udp-backend-v3".into(), 0)
+            ]
+        );
+        assert!(
+            config
+                .backends
+                .iter()
+                .any(|b| b.service_name == "udp-attach-backend-2"),
+            "the loser's backend stays resolved"
+        );
     }
 
     #[test]
     fn test_compile_udp_bare_parentref_and_port_section_binding() {
         // udproute-parentref-attach-all-listeners + udproute-parentref-port-and-section-name
         let store = empty_store();
-        l4_gateway(&store, "gw", "UDP", &[("udp-1", 5310), ("udp-2", 5311), ("udp-3", 5312)]);
-        l4_route(&store.udp_routes, "attach-all", "gw", None, None, &[("udp-echo-attach-all", 8080, 1)], Some(1));
+        l4_gateway(
+            &store,
+            "gw",
+            "UDP",
+            &[("udp-1", 5310), ("udp-2", 5311), ("udp-3", 5312)],
+        );
+        l4_route(
+            &store.udp_routes,
+            "attach-all",
+            "gw",
+            None,
+            None,
+            &[("udp-echo-attach-all", 8080, 1)],
+            Some(1),
+        );
         let config = compile_config(&store);
-        let mut ports: Vec<u32> = config.udp_proxy_routes.iter().map(|r| r.listener_port).collect();
+        let mut ports: Vec<u32> = config
+            .udp_proxy_routes
+            .iter()
+            .map(|r| r.listener_port)
+            .collect();
         ports.sort();
         assert_eq!(ports, vec![5310, 5311, 5312]);
 
         let store = empty_store();
-        l4_gateway(&store, "gw", "UDP", &[("by-port", 5300), ("by-section", 5301), ("by-section-and-port", 5302)]);
-        l4_route(&store.udp_routes, "by-port", "gw", None, Some(5300), &[("udp-echo-by-port", 8080, 1)], Some(1));
-        l4_route(&store.udp_routes, "by-section", "gw", Some("by-section"), None, &[("udp-echo-by-section", 8080, 1)], Some(1));
-        l4_route(&store.udp_routes, "both", "gw", Some("by-section-and-port"), Some(5302), &[("udp-echo-both", 8080, 1)], Some(1));
+        l4_gateway(
+            &store,
+            "gw",
+            "UDP",
+            &[
+                ("by-port", 5300),
+                ("by-section", 5301),
+                ("by-section-and-port", 5302),
+            ],
+        );
+        l4_route(
+            &store.udp_routes,
+            "by-port",
+            "gw",
+            None,
+            Some(5300),
+            &[("udp-echo-by-port", 8080, 1)],
+            Some(1),
+        );
+        l4_route(
+            &store.udp_routes,
+            "by-section",
+            "gw",
+            Some("by-section"),
+            None,
+            &[("udp-echo-by-section", 8080, 1)],
+            Some(1),
+        );
+        l4_route(
+            &store.udp_routes,
+            "both",
+            "gw",
+            Some("by-section-and-port"),
+            Some(5302),
+            &[("udp-echo-both", 8080, 1)],
+            Some(1),
+        );
         let config = compile_config(&store);
-        let mut got: Vec<(u32, String)> = config.udp_proxy_routes.iter().map(|r| (r.listener_port, r.backend_service.clone())).collect();
+        let mut got: Vec<(u32, String)> = config
+            .udp_proxy_routes
+            .iter()
+            .map(|r| (r.listener_port, r.backend_service.clone()))
+            .collect();
         got.sort();
-        assert_eq!(got, vec![(5300, "udp-echo-by-port".into()), (5301, "udp-echo-by-section".into()), (5302, "udp-echo-both".into())]);
+        assert_eq!(
+            got,
+            vec![
+                (5300, "udp-echo-by-port".into()),
+                (5301, "udp-echo-by-section".into()),
+                (5302, "udp-echo-both".into())
+            ]
+        );
     }
 
     #[test]
@@ -3061,20 +3551,43 @@ mod tests {
         let store = empty_store();
         l4_gateway(&store, "a", "UDP", &[("udp", 5300)]);
         l4_gateway(&store, "b", "UDP", &[("udp", 5301)]);
-        l4_route(&store.udp_routes, "ra", "a", None, None, &[("svc-a", 53, 1)], Some(1));
-        l4_route(&store.udp_routes, "rb", "b", None, None, &[("svc-b", 53, 1)], Some(1));
+        l4_route(
+            &store.udp_routes,
+            "ra",
+            "a",
+            None,
+            None,
+            &[("svc-a", 53, 1)],
+            Some(1),
+        );
+        l4_route(
+            &store.udp_routes,
+            "rb",
+            "b",
+            None,
+            None,
+            &[("svc-b", 53, 1)],
+            Some(1),
+        );
         let config = compile_config(&store);
         let a = scope_config(&config, "default", "a");
         assert_eq!(a.udp_proxy_routes.len(), 1);
         assert_eq!(a.udp_proxy_routes[0].backend_service, "svc-a");
         assert!(a.backends.iter().any(|b| b.service_name == "svc-a"));
-        assert!(!a.backends.iter().any(|b| b.service_name == "svc-b"), "only the scoped Gateway's UDP backends");
+        assert!(
+            !a.backends.iter().any(|b| b.service_name == "svc-b"),
+            "only the scoped Gateway's UDP backends"
+        );
         let b = scope_config(&config, "default", "b");
         assert_ne!(a.fingerprint, b.fingerprint);
 
         let mut without = config.clone();
         without.udp_proxy_routes.clear();
-        assert_ne!(config_fingerprint(&config), config_fingerprint(&without), "UDP routes are part of the fingerprint");
+        assert_ne!(
+            config_fingerprint(&config),
+            config_fingerprint(&without),
+            "UDP routes are part of the fingerprint"
+        );
     }
 
     #[test]
@@ -3131,7 +3644,11 @@ mod tests {
         let config = compile_config(&store);
         assert_eq!(config.tls_passthrough_routes.len(), 1);
         // Backend should have endpoints compiled
-        let backend = config.backends.iter().find(|b| b.service_name == "tls-svc").unwrap();
+        let backend = config
+            .backends
+            .iter()
+            .find(|b| b.service_name == "tls-svc")
+            .unwrap();
         assert_eq!(backend.endpoints.len(), 1);
         assert_eq!(backend.endpoints[0].address, "10.0.0.1");
     }
@@ -3182,7 +3699,10 @@ mod tests {
                     accepted: true,
                     conflicted: false,
                     resolved_refs: true,
-                    allowed_routes: AllowedRoutesState { namespaces_from: "Same".into(), namespace_selector: None },
+                    allowed_routes: AllowedRoutesState {
+                        namespaces_from: "Same".into(),
+                        namespace_selector: None,
+                    },
                     tls_cert_refs: vec![],
                     tls_mode: None,
                 })
@@ -3200,21 +3720,36 @@ mod tests {
         let (tx, mut rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
         let handle = tokio::spawn(compilation_loop(Arc::clone(&store), tx));
         tokio::time::sleep(COMPILE_QUIET * 2).await;
-        let gw_key = NamespacedName { namespace: "default".into(), name: "gw".into() };
+        let gw_key = NamespacedName {
+            namespace: "default".into(),
+            name: "gw".into(),
+        };
 
         let started = std::time::Instant::now();
         store.insert_and_notify(&store.gateways, gw_key.clone(), bench_gateway(&[80]));
-        tokio::time::timeout(Duration::from_secs(2), rx.changed()).await.expect("first compile").unwrap();
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("first compile")
+            .unwrap();
         let first = started.elapsed();
-        assert!(first < COMPILE_DEBOUNCE / 2, "a lone write must not wait out the debounce cap: took {first:?}");
+        assert!(
+            first < COMPILE_DEBOUNCE / 2,
+            "a lone write must not wait out the debounce cap: took {first:?}"
+        );
         assert_eq!(rx.borrow_and_update().listeners.len(), 1);
 
         // Sequential changes, each after the previous one landed: each is quick.
         let started = std::time::Instant::now();
         store.insert_and_notify(&store.gateways, gw_key.clone(), bench_gateway(&[80, 81]));
-        tokio::time::timeout(Duration::from_secs(2), rx.changed()).await.expect("second compile").unwrap();
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("second compile")
+            .unwrap();
         let second = started.elapsed();
-        assert!(second < COMPILE_DEBOUNCE / 2, "a write right after a compile must not be rate limited: took {second:?}");
+        assert!(
+            second < COMPILE_DEBOUNCE / 2,
+            "a write right after a compile must not be rate limited: took {second:?}"
+        );
         assert_eq!(rx.borrow_and_update().version, 2);
 
         // A burst inside the quiet period: exactly one more compile.
@@ -3222,10 +3757,22 @@ mod tests {
             store.insert_and_notify(&store.gateways, gw_key.clone(), bench_gateway(ports));
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        tokio::time::timeout(Duration::from_secs(2), rx.changed()).await.expect("burst compile").unwrap();
-        assert_eq!(rx.borrow_and_update().listeners.len(), 5, "the burst compiled as one");
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("burst compile")
+            .unwrap();
+        assert_eq!(
+            rx.borrow_and_update().listeners.len(),
+            5,
+            "the burst compiled as one"
+        );
         assert_eq!(rx.borrow().version, 3);
-        assert!(tokio::time::timeout(COMPILE_DEBOUNCE * 2, rx.changed()).await.is_err(), "no fourth compile");
+        assert!(
+            tokio::time::timeout(COMPILE_DEBOUNCE * 2, rx.changed())
+                .await
+                .is_err(),
+            "no fourth compile"
+        );
         handle.abort();
     }
 
@@ -3234,7 +3781,10 @@ mod tests {
         let store = Arc::new(ConfigStore::new());
         let (tx, rx) = watch::channel(CompiledConfig::default());
         let mut worker = std::pin::pin!(compilation_loop(Arc::clone(&store), tx));
-        let key = NamespacedName { namespace: "default".into(), name: "gw".into() };
+        let key = NamespacedName {
+            namespace: "default".into(),
+            name: "gw".into(),
+        };
         let mut port: u16 = 8000;
         let tick = COMPILE_QUIET / 2;
 
@@ -3253,7 +3803,10 @@ mod tests {
                 tokio::time::advance(tick.min(deadline - Instant::now())).await;
             }
             let published = rx.borrow();
-            assert_eq!(published.version, window, "continuous writes must not starve publication");
+            assert_eq!(
+                published.version, window,
+                "continuous writes must not starve publication"
+            );
             assert_eq!(published.listeners[0].port, u32::from(port));
         }
     }
@@ -3364,7 +3917,11 @@ mod tests {
             .expect("timeout waiting for config after delete")
             .expect("watch closed");
         let config2 = rx.borrow_and_update().clone();
-        assert_eq!(config2.routes.len(), 0, "should have 0 routes after deletion");
+        assert_eq!(
+            config2.routes.len(),
+            0,
+            "should have 0 routes after deletion"
+        );
         assert!(config2.version > 1, "version should increment");
 
         handle.abort();
@@ -3394,7 +3951,10 @@ mod tests {
         // Second notify: store hasn't changed → should NOT send
         store.notify_change();
         let result = tokio::time::timeout(Duration::from_millis(300), rx.changed()).await;
-        assert!(result.is_err(), "should NOT receive update when config unchanged");
+        assert!(
+            result.is_err(),
+            "should NOT receive update when config unchanged"
+        );
 
         handle.abort();
     }
@@ -3421,13 +3981,21 @@ mod tests {
                     matches: vec![
                         HTTPRouteMatchState {
                             path: None,
-                            headers: vec![("color".to_string(), "blue".to_string(), "Exact".to_string())],
+                            headers: vec![(
+                                "color".to_string(),
+                                "blue".to_string(),
+                                "Exact".to_string(),
+                            )],
                             method: None,
                             query_params: vec![],
                         },
                         HTTPRouteMatchState {
                             path: None,
-                            headers: vec![("color".to_string(), "green".to_string(), "Exact".to_string())],
+                            headers: vec![(
+                                "color".to_string(),
+                                "green".to_string(),
+                                "Exact".to_string(),
+                            )],
                             method: None,
                             query_params: vec![],
                         },
@@ -3450,7 +4018,11 @@ mod tests {
 
         let config = compile_config(&store);
         // Should produce 2 routes (one per match entry), not 1 flattened route
-        assert_eq!(config.routes.len(), 2, "expected 2 routes for OR match semantics");
+        assert_eq!(
+            config.routes.len(),
+            2,
+            "expected 2 routes for OR match semantics"
+        );
         // First route: color=blue
         let r0 = &config.routes[0];
         assert_eq!(r0.header_matches.len(), 1);
@@ -3510,8 +4082,16 @@ mod tests {
         let config = compile_config(&store);
         assert_eq!(config.routes.len(), 1, "single match entry -> 1 route");
         let route = &config.routes[0];
-        assert_eq!(route.header_matches.len(), 2, "both headers should be in the same route");
-        let names: Vec<&str> = route.header_matches.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(
+            route.header_matches.len(),
+            2,
+            "both headers should be in the same route"
+        );
+        let names: Vec<&str> = route
+            .header_matches
+            .iter()
+            .map(|h| h.name.as_str())
+            .collect();
         assert!(names.contains(&"color"));
         assert!(names.contains(&"animal"));
     }
@@ -3533,7 +4113,11 @@ mod tests {
                 rules: vec![HTTPRouteRuleState {
                     matches: vec![HTTPRouteMatchState {
                         path: Some(("/api".to_string(), "Prefix".to_string())),
-                        headers: vec![("version".to_string(), "v2".to_string(), "Exact".to_string())],
+                        headers: vec![(
+                            "version".to_string(),
+                            "v2".to_string(),
+                            "Exact".to_string(),
+                        )],
                         method: None,
                         query_params: vec![],
                     }],
@@ -3609,7 +4193,11 @@ mod tests {
 
         let config = compile_config(&store);
         assert_eq!(config.routes.len(), 2, "2 match entries -> 2 routes");
-        let paths: Vec<&str> = config.routes.iter().flat_map(|r| r.paths.iter().map(|p| p.path.as_str())).collect();
+        let paths: Vec<&str> = config
+            .routes
+            .iter()
+            .flat_map(|r| r.paths.iter().map(|p| p.path.as_str()))
+            .collect();
         assert!(paths.contains(&"/foo"));
         assert!(paths.contains(&"/bar"));
         // Each route should have exactly 1 path
@@ -3663,8 +4251,16 @@ mod tests {
         );
 
         let config = compile_config(&store);
-        assert_eq!(config.routes.len(), 2, "2 match entries with different methods -> 2 routes");
-        let methods: Vec<&str> = config.routes.iter().map(|r| r.method_match.as_str()).collect();
+        assert_eq!(
+            config.routes.len(),
+            2,
+            "2 match entries with different methods -> 2 routes"
+        );
+        let methods: Vec<&str> = config
+            .routes
+            .iter()
+            .map(|r| r.method_match.as_str())
+            .collect();
         assert!(methods.contains(&"GET"));
         assert!(methods.contains(&"POST"));
     }
@@ -3810,12 +4406,22 @@ mod tests {
         );
 
         let config = compile_config(&store);
-        assert_eq!(config.routes.len(), 1, "redirect-only rule must produce a RouteConfig");
+        assert_eq!(
+            config.routes.len(),
+            1,
+            "redirect-only rule must produce a RouteConfig"
+        );
         let route = &config.routes[0];
-        let redir = route.redirect.as_ref().expect("route must have redirect filter");
+        let redir = route
+            .redirect
+            .as_ref()
+            .expect("route must have redirect filter");
         assert_eq!(redir.hostname, "example.org");
         assert_eq!(redir.status_code, 302);
-        assert!(route.service_name.is_empty(), "redirect route should have empty service_name");
+        assert!(
+            route.service_name.is_empty(),
+            "redirect route should have empty service_name"
+        );
     }
 
     #[test]
@@ -3857,9 +4463,16 @@ mod tests {
         );
 
         let config = compile_config(&store);
-        assert_eq!(config.routes.len(), 1, "redirect-only rule with path must produce a RouteConfig");
+        assert_eq!(
+            config.routes.len(),
+            1,
+            "redirect-only rule with path must produce a RouteConfig"
+        );
         let route = &config.routes[0];
-        let redir = route.redirect.as_ref().expect("route must have redirect filter");
+        let redir = route
+            .redirect
+            .as_ref()
+            .expect("route must have redirect filter");
         assert_eq!(redir.path, "/replacement-prefix");
         assert_eq!(redir.path_type, "ReplacePrefixMatch");
         assert_eq!(redir.status_code, 302);
@@ -3912,7 +4525,11 @@ mod tests {
         );
 
         let config = compile_config(&store);
-        assert_eq!(config.routes.len(), 2, "each match entry must produce its own RouteConfig");
+        assert_eq!(
+            config.routes.len(),
+            2,
+            "each match entry must produce its own RouteConfig"
+        );
         for route in &config.routes {
             let redir = route.redirect.as_ref().expect("must have redirect");
             assert_eq!(redir.scheme, "https");
@@ -3944,8 +4561,8 @@ mod tests {
                 listeners,
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-            allowed_listener_match_labels: Vec::new(),
-        },
+                allowed_listener_match_labels: Vec::new(),
+            },
         );
     }
 
@@ -4044,10 +4661,18 @@ mod tests {
         let parent = setup_default_gateway(&store);
         for i in 0..4 {
             store.http_routes.insert(
-                NamespacedName { namespace: "default".into(), name: format!("r{i}") },
+                NamespacedName {
+                    namespace: "default".into(),
+                    name: format!("r{i}"),
+                },
                 make_http_route(
                     "default",
-                    vec!["a.example.com", "b.example.com", "c.example.com", "d.example.com"],
+                    vec![
+                        "a.example.com",
+                        "b.example.com",
+                        "c.example.com",
+                        "d.example.com",
+                    ],
                     vec![parent.clone()],
                     &format!("/p{i}"),
                     "svc",
@@ -4055,15 +4680,29 @@ mod tests {
             );
         }
         store.endpoints.insert(
-            ServiceKey { namespace: "default".into(), name: "svc".into(), port: 8080 },
+            ServiceKey {
+                namespace: "default".into(),
+                name: "svc".into(),
+                port: 8080,
+            },
             vec![
-                BackendEndpoint { address: "10.0.0.1".into(), port: 8080 },
-                BackendEndpoint { address: "10.0.0.2".into(), port: 8080 },
+                BackendEndpoint {
+                    address: "10.0.0.1".into(),
+                    port: 8080,
+                },
+                BackendEndpoint {
+                    address: "10.0.0.2".into(),
+                    port: 8080,
+                },
             ],
         );
         let first = config_fingerprint(&compile_config(&store));
         for _ in 0..50 {
-            assert_eq!(config_fingerprint(&compile_config(&store)), first, "same store, same fingerprint");
+            assert_eq!(
+                config_fingerprint(&compile_config(&store)),
+                first,
+                "same store, same fingerprint"
+            );
         }
     }
 
@@ -4084,7 +4723,11 @@ mod tests {
 
         let hr = make_http_route(
             "default",
-            vec!["non.matching.com", "*.nonmatchingwildcard.io", "very.specific.com"],
+            vec![
+                "non.matching.com",
+                "*.nonmatchingwildcard.io",
+                "very.specific.com",
+            ],
             vec![make_parent_ref("default", "gw", None)],
             "/s1",
             "backend-v1",
@@ -4111,14 +4754,25 @@ mod tests {
 
         let hr = make_http_route(
             "default",
-            vec!["non.matching.com", "wildcard.io", "foo.wildcard.io", "bar.wildcard.io", "foo.bar.wildcard.io"],
+            vec![
+                "non.matching.com",
+                "wildcard.io",
+                "foo.wildcard.io",
+                "bar.wildcard.io",
+                "foo.bar.wildcard.io",
+            ],
             vec![make_parent_ref("default", "gw", None)],
             "/s2",
             "backend-v2",
         );
 
         let effective = compute_effective_hostnames(&hr, &gw_map_from_store(&store));
-        assert_eq!(effective.len(), 3, "expected 3 matching hosts (multi-level allowed in intersection), got: {:?}", effective);
+        assert_eq!(
+            effective.len(),
+            3,
+            "expected 3 matching hosts (multi-level allowed in intersection), got: {:?}",
+            effective
+        );
         assert!(effective.contains(&"foo.wildcard.io".to_string()));
         assert!(effective.contains(&"bar.wildcard.io".to_string()));
         assert!(effective.contains(&"foo.bar.wildcard.io".to_string()));
@@ -4149,7 +4803,12 @@ mod tests {
         );
 
         let effective = compute_effective_hostnames(&hr, &gw_map_from_store(&store));
-        assert_eq!(effective.len(), 1, "expected 1 matching host, got: {:?}", effective);
+        assert_eq!(
+            effective.len(),
+            1,
+            "expected 1 matching host, got: {:?}",
+            effective
+        );
         assert!(effective.contains(&"very.specific.com".to_string()));
         // *.specific.com ∩ very.specific.com = very.specific.com ONLY
         // foo.specific.com must NOT be in the output
@@ -4177,7 +4836,12 @@ mod tests {
         );
 
         let effective = compute_effective_hostnames(&hr, &gw_map_from_store(&store));
-        assert_eq!(effective.len(), 1, "expected 1 matching host, got: {:?}", effective);
+        assert_eq!(
+            effective.len(),
+            1,
+            "expected 1 matching host, got: {:?}",
+            effective
+        );
         assert!(effective.contains(&"*.anotherwildcard.io".to_string()));
     }
 
@@ -4209,7 +4873,11 @@ mod tests {
         );
 
         let effective = compute_effective_hostnames(&hr, &gw_map_from_store(&store));
-        assert!(effective.is_empty(), "expected no intersection, got: {:?}", effective);
+        assert!(
+            effective.is_empty(),
+            "expected no intersection, got: {:?}",
+            effective
+        );
     }
 
     #[test]
@@ -4234,7 +4902,12 @@ mod tests {
         );
 
         let effective = compute_effective_hostnames(&hr, &gw_map_from_store(&store));
-        assert_eq!(effective.len(), 4, "expected all 4 route hostnames, got: {:?}", effective);
+        assert_eq!(
+            effective.len(),
+            4,
+            "expected all 4 route hostnames, got: {:?}",
+            effective
+        );
         assert!(effective.contains(&"first.com".to_string()));
         assert!(effective.contains(&"sub.first.com".to_string()));
         assert!(effective.contains(&"second.com".to_string()));
@@ -4273,10 +4946,17 @@ mod tests {
 
         // Route 1: specific-host-matches-listener-specific-host
         store.http_routes.insert(
-            NamespacedName { namespace: ns.to_string(), name: "specific-host-matches-listener-specific-host".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "specific-host-matches-listener-specific-host".to_string(),
+            },
             make_http_route(
                 ns,
-                vec!["non.matching.com", "*.nonmatchingwildcard.io", "very.specific.com"],
+                vec![
+                    "non.matching.com",
+                    "*.nonmatchingwildcard.io",
+                    "very.specific.com",
+                ],
                 vec![make_parent_ref(ns, "httproute-hostname-intersection", None)],
                 "/s1",
                 "infra-backend-v1",
@@ -4285,10 +4965,19 @@ mod tests {
 
         // Route 2: specific-host-matches-listener-wildcard-host
         store.http_routes.insert(
-            NamespacedName { namespace: ns.to_string(), name: "specific-host-matches-listener-wildcard-host".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "specific-host-matches-listener-wildcard-host".to_string(),
+            },
             make_http_route(
                 ns,
-                vec!["non.matching.com", "wildcard.io", "foo.wildcard.io", "bar.wildcard.io", "foo.bar.wildcard.io"],
+                vec![
+                    "non.matching.com",
+                    "wildcard.io",
+                    "foo.wildcard.io",
+                    "bar.wildcard.io",
+                    "foo.bar.wildcard.io",
+                ],
                 vec![make_parent_ref(ns, "httproute-hostname-intersection", None)],
                 "/s2",
                 "infra-backend-v2",
@@ -4297,7 +4986,10 @@ mod tests {
 
         // Route 3: wildcard-host-matches-listener-specific-host
         store.http_routes.insert(
-            NamespacedName { namespace: ns.to_string(), name: "wildcard-host-matches-listener-specific-host".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "wildcard-host-matches-listener-specific-host".to_string(),
+            },
             make_http_route(
                 ns,
                 vec!["non.matching.com", "*.specific.com"],
@@ -4309,7 +5001,10 @@ mod tests {
 
         // Route 4: wildcard-host-matches-listener-wildcard-host
         store.http_routes.insert(
-            NamespacedName { namespace: ns.to_string(), name: "wildcard-host-matches-listener-wildcard-host".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "wildcard-host-matches-listener-wildcard-host".to_string(),
+            },
             make_http_route(
                 ns,
                 vec!["*.anotherwildcard.io"],
@@ -4321,7 +5016,10 @@ mod tests {
 
         // Route 5: no-intersecting-hosts (should produce NO routes)
         store.http_routes.insert(
-            NamespacedName { namespace: ns.to_string(), name: "no-intersecting-hosts".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "no-intersecting-hosts".to_string(),
+            },
             make_http_route(
                 ns,
                 vec!["specific.but.wrong.com", "wildcard.io"],
@@ -4333,11 +5031,18 @@ mod tests {
 
         // Route 6: httproute-hostname-intersection-all (no-hostname listener)
         store.http_routes.insert(
-            NamespacedName { namespace: ns.to_string(), name: "httproute-hostname-intersection-all".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "httproute-hostname-intersection-all".to_string(),
+            },
             make_http_route(
                 ns,
                 vec!["first.com", "sub.first.com", "second.com", "sub.second.com"],
-                vec![make_parent_ref(ns, "httproute-hostname-intersection-all", None)],
+                vec![make_parent_ref(
+                    ns,
+                    "httproute-hostname-intersection-all",
+                    None,
+                )],
                 "/",
                 "infra-backend-v2",
             ),
@@ -4349,7 +5054,12 @@ mod tests {
         let route_map: std::collections::HashMap<(String, String), String> = config
             .routes
             .iter()
-            .map(|r| ((r.host.clone(), r.paths[0].path.clone()), r.service_name.clone()))
+            .map(|r| {
+                (
+                    (r.host.clone(), r.paths[0].path.clone()),
+                    r.service_name.clone(),
+                )
+            })
             .collect();
 
         // Route 1: very.specific.com/s1 → infra-backend-v1
@@ -4488,10 +5198,7 @@ mod tests {
     #[test]
     fn test_intersect_hostnames_listener_wildcard_route_apex_no_match() {
         // Apex domain "wildcard.io" does NOT match "*.wildcard.io"
-        assert_eq!(
-            intersect_hostnames("*.wildcard.io", "wildcard.io"),
-            None,
-        );
+        assert_eq!(intersect_hostnames("*.wildcard.io", "wildcard.io"), None,);
     }
 
     #[test]
@@ -4556,7 +5263,10 @@ mod tests {
         unresolved_parent.resolved_refs = false;
 
         store.http_routes.insert(
-            NamespacedName { namespace: "default".to_string(), name: "ref-not-permitted".to_string() },
+            NamespacedName {
+                namespace: "default".to_string(),
+                name: "ref-not-permitted".to_string(),
+            },
             HTTPRouteState {
                 namespace: "default".to_string(),
                 hostnames: vec![],
@@ -4601,13 +5311,23 @@ mod tests {
         let parent = setup_default_gateway(&store);
 
         store.http_routes.insert(
-            NamespacedName { namespace: "default".to_string(), name: "good-route".to_string() },
+            NamespacedName {
+                namespace: "default".to_string(),
+                name: "good-route".to_string(),
+            },
             make_http_route("default", vec![], vec![parent], "/", "my-svc"),
         );
         // Populate endpoint so backend lookup succeeds
         store.endpoints.insert(
-            ServiceKey { namespace: "default".to_string(), name: "my-svc".to_string(), port: 8080 },
-            vec![minkgw_types::BackendEndpoint { address: "10.0.0.1".to_string(), port: 8080 }],
+            ServiceKey {
+                namespace: "default".to_string(),
+                name: "my-svc".to_string(),
+                port: 8080,
+            },
+            vec![minkgw_types::BackendEndpoint {
+                address: "10.0.0.1".to_string(),
+                port: 8080,
+            }],
         );
 
         let config = compile_config(&store);
@@ -4629,7 +5349,10 @@ mod tests {
 
         // Add a ReferenceGrant in the backend's namespace
         store.reference_grants.insert(
-            NamespacedName { namespace: "backend-ns".to_string(), name: "allow-it".to_string() },
+            NamespacedName {
+                namespace: "backend-ns".to_string(),
+                name: "allow-it".to_string(),
+            },
             ReferenceGrantState {
                 namespace: "backend-ns".to_string(),
                 from: vec![ReferenceGrantFrom {
@@ -4647,12 +5370,22 @@ mod tests {
 
         // Add endpoints in the backend namespace
         store.endpoints.insert(
-            ServiceKey { namespace: "backend-ns".to_string(), name: "cross-svc".to_string(), port: 8080 },
-            vec![minkgw_types::BackendEndpoint { address: "10.0.0.1".to_string(), port: 8080 }],
+            ServiceKey {
+                namespace: "backend-ns".to_string(),
+                name: "cross-svc".to_string(),
+                port: 8080,
+            },
+            vec![minkgw_types::BackendEndpoint {
+                address: "10.0.0.1".to_string(),
+                port: 8080,
+            }],
         );
 
         store.http_routes.insert(
-            NamespacedName { namespace: "default".to_string(), name: "cross-ns-route".to_string() },
+            NamespacedName {
+                namespace: "default".to_string(),
+                name: "cross-ns-route".to_string(),
+            },
             HTTPRouteState {
                 namespace: "default".to_string(),
                 hostnames: vec![],
@@ -4660,7 +5393,9 @@ mod tests {
                 rules: vec![HTTPRouteRuleState {
                     matches: vec![HTTPRouteMatchState {
                         path: Some(("/".to_string(), "Prefix".to_string())),
-                        headers: vec![], method: None, query_params: vec![],
+                        headers: vec![],
+                        method: None,
+                        query_params: vec![],
                     }],
                     filters: vec![],
                     backend_refs: vec![BackendRefState {
@@ -4680,9 +5415,15 @@ mod tests {
 
         let config = compile_config(&store);
         assert_eq!(config.routes.len(), 1);
-        assert_eq!(config.routes[0].service_name, "cross-svc", "grant exists → service_name intact");
+        assert_eq!(
+            config.routes[0].service_name, "cross-svc",
+            "grant exists → service_name intact"
+        );
         assert_eq!(config.backends.len(), 1, "backend should be compiled");
-        assert!(!config.backends[0].endpoints.is_empty(), "backend should have endpoints");
+        assert!(
+            !config.backends[0].endpoints.is_empty(),
+            "backend should have endpoints"
+        );
     }
 
     #[test]
@@ -4695,7 +5436,10 @@ mod tests {
         // NO ReferenceGrant — cross-namespace ref is not permitted
 
         store.http_routes.insert(
-            NamespacedName { namespace: "default".to_string(), name: "no-grant-route".to_string() },
+            NamespacedName {
+                namespace: "default".to_string(),
+                name: "no-grant-route".to_string(),
+            },
             HTTPRouteState {
                 namespace: "default".to_string(),
                 hostnames: vec![],
@@ -4703,7 +5447,9 @@ mod tests {
                 rules: vec![HTTPRouteRuleState {
                     matches: vec![HTTPRouteMatchState {
                         path: Some(("/".to_string(), "Prefix".to_string())),
-                        headers: vec![], method: None, query_params: vec![],
+                        headers: vec![],
+                        method: None,
+                        query_params: vec![],
                     }],
                     filters: vec![],
                     backend_refs: vec![BackendRefState {
@@ -4723,8 +5469,14 @@ mod tests {
 
         let config = compile_config(&store);
         assert_eq!(config.routes.len(), 1, "route should still compile");
-        assert!(config.routes[0].service_name.is_empty(), "service_name must be cleared when grant missing");
-        assert_eq!(config.routes[0].port, 0, "port must be cleared when grant missing");
+        assert!(
+            config.routes[0].service_name.is_empty(),
+            "service_name must be cleared when grant missing"
+        );
+        assert_eq!(
+            config.routes[0].port, 0,
+            "port must be cleared when grant missing"
+        );
     }
 
     #[test]
@@ -4756,12 +5508,22 @@ mod tests {
             },
         );
         store.endpoints.insert(
-            ServiceKey { namespace: "backend-ns".to_string(), name: "web-backend".to_string(), port: 8080 },
-            vec![minkgw_types::BackendEndpoint { address: "10.0.0.1".to_string(), port: 8080 }],
+            ServiceKey {
+                namespace: "backend-ns".to_string(),
+                name: "web-backend".to_string(),
+                port: 8080,
+            },
+            vec![minkgw_types::BackendEndpoint {
+                address: "10.0.0.1".to_string(),
+                port: 8080,
+            }],
         );
 
         store.http_routes.insert(
-            NamespacedName { namespace: "default".to_string(), name: "ref-grant-route".to_string() },
+            NamespacedName {
+                namespace: "default".to_string(),
+                name: "ref-grant-route".to_string(),
+            },
             HTTPRouteState {
                 namespace: "default".to_string(),
                 hostnames: vec![],
@@ -4769,7 +5531,9 @@ mod tests {
                 rules: vec![HTTPRouteRuleState {
                     matches: vec![HTTPRouteMatchState {
                         path: Some(("/".to_string(), "Prefix".to_string())),
-                        headers: vec![], method: None, query_params: vec![],
+                        headers: vec![],
+                        method: None,
+                        query_params: vec![],
                     }],
                     filters: vec![],
                     backend_refs: vec![BackendRefState {
@@ -4789,13 +5553,19 @@ mod tests {
 
         // Step 1: compile with grant → backend present
         let config1 = compile_config(&store);
-        assert_eq!(config1.routes[0].service_name, "web-backend", "with grant: backend intact");
+        assert_eq!(
+            config1.routes[0].service_name, "web-backend",
+            "with grant: backend intact"
+        );
         assert!(!config1.backends.is_empty(), "with grant: backend compiled");
 
         // Step 2: revoke grant → recompile → backend cleared
         store.reference_grants.remove(&grant_key);
         let config2 = compile_config(&store);
-        assert!(config2.routes[0].service_name.is_empty(), "after revocation: service_name cleared");
+        assert!(
+            config2.routes[0].service_name.is_empty(),
+            "after revocation: service_name cleared"
+        );
         assert_eq!(config2.routes[0].port, 0, "after revocation: port cleared");
     }
 
@@ -4817,8 +5587,16 @@ mod tests {
             SecretState {
                 data: {
                     let mut m = std::collections::HashMap::new();
-                    m.insert("tls.crt".to_string(), "-----BEGIN CERTIFICATE-----\nFAKECERT\n-----END CERTIFICATE-----\n".to_string());
-                    m.insert("tls.key".to_string(), "-----BEGIN PRIVATE KEY-----\nFAKEKEY\n-----END PRIVATE KEY-----\n".to_string());
+                    m.insert(
+                        "tls.crt".to_string(),
+                        "-----BEGIN CERTIFICATE-----\nFAKECERT\n-----END CERTIFICATE-----\n"
+                            .to_string(),
+                    );
+                    m.insert(
+                        "tls.key".to_string(),
+                        "-----BEGIN PRIVATE KEY-----\nFAKEKEY\n-----END PRIVATE KEY-----\n"
+                            .to_string(),
+                    );
                     m
                 },
             },
@@ -4862,9 +5640,18 @@ mod tests {
         assert_eq!(listener.name, "https");
         assert_eq!(listener.protocol, "HTTPS");
 
-        let tls_ref = listener.tls_cert_ref.as_ref().expect("tls_cert_ref should be populated");
-        assert!(tls_ref.cert_pem.contains("FAKECERT"), "cert_pem should contain the certificate");
-        assert!(tls_ref.key_pem.contains("FAKEKEY"), "key_pem should contain the private key");
+        let tls_ref = listener
+            .tls_cert_ref
+            .as_ref()
+            .expect("tls_cert_ref should be populated");
+        assert!(
+            tls_ref.cert_pem.contains("FAKECERT"),
+            "cert_pem should contain the certificate"
+        );
+        assert!(
+            tls_ref.key_pem.contains("FAKEKEY"),
+            "key_pem should contain the private key"
+        );
     }
 
     #[test]
@@ -5091,7 +5878,12 @@ mod tests {
         let effective = compute_effective_hostnames(&hr, &gw_map_from_store(&store));
 
         // Should only include foo.com and bar.com (from port 8080 listeners)
-        assert_eq!(effective.len(), 2, "expected 2 hostnames, got {:?}", effective);
+        assert_eq!(
+            effective.len(),
+            2,
+            "expected 2 hostnames, got {:?}",
+            effective
+        );
         assert!(effective.contains(&"foo.com".to_string()));
         assert!(effective.contains(&"bar.com".to_string()));
         // Should NOT include baz.com (port 8090)
@@ -5105,18 +5897,49 @@ mod tests {
         // and conflict; per-Gateway slices must each carry exactly their own
         // route and only the backends it references.
         let store = empty_store();
-        setup_gateway_with_listeners(&store, "infra", "same-namespace", vec![make_listener("http", None)]);
-        setup_gateway_with_listeners(&store, "infra", "all-namespaces", vec![make_listener("http", None)]);
-        store.http_routes.insert(
-            NamespacedName { namespace: "infra".into(), name: "same-dedicated".into() },
-            make_http_route("infra", vec![], vec![make_parent_ref("infra", "same-namespace", None)], "/", "infra-backend-v2"),
+        setup_gateway_with_listeners(
+            &store,
+            "infra",
+            "same-namespace",
+            vec![make_listener("http", None)],
+        );
+        setup_gateway_with_listeners(
+            &store,
+            "infra",
+            "all-namespaces",
+            vec![make_listener("http", None)],
         );
         store.http_routes.insert(
-            NamespacedName { namespace: "infra".into(), name: "all-dedicated".into() },
-            make_http_route("infra", vec![], vec![make_parent_ref("infra", "all-namespaces", None)], "/", "infra-backend-v3"),
+            NamespacedName {
+                namespace: "infra".into(),
+                name: "same-dedicated".into(),
+            },
+            make_http_route(
+                "infra",
+                vec![],
+                vec![make_parent_ref("infra", "same-namespace", None)],
+                "/",
+                "infra-backend-v2",
+            ),
         );
         store.http_routes.insert(
-            NamespacedName { namespace: "infra".into(), name: "shared".into() },
+            NamespacedName {
+                namespace: "infra".into(),
+                name: "all-dedicated".into(),
+            },
+            make_http_route(
+                "infra",
+                vec![],
+                vec![make_parent_ref("infra", "all-namespaces", None)],
+                "/",
+                "infra-backend-v3",
+            ),
+        );
+        store.http_routes.insert(
+            NamespacedName {
+                namespace: "infra".into(),
+                name: "shared".into(),
+            },
             make_http_route(
                 "infra",
                 vec![],
@@ -5149,8 +5972,17 @@ mod tests {
         assert_eq!(root(&all), vec!["infra-backend-v3".to_string()]);
         assert_eq!(same.listeners.len(), 1);
         assert_eq!(all.listeners.len(), 1);
-        assert!(same.routes.iter().any(|r| r.service_name == "infra-backend-v1"), "shared route present");
-        assert!(all.routes.iter().any(|r| r.service_name == "infra-backend-v1"));
+        assert!(
+            same.routes
+                .iter()
+                .any(|r| r.service_name == "infra-backend-v1"),
+            "shared route present"
+        );
+        assert!(
+            all.routes
+                .iter()
+                .any(|r| r.service_name == "infra-backend-v1")
+        );
 
         // Backends are pruned to what each slice references.
         let backend_names = |c: &CompiledConfig| -> std::collections::BTreeSet<String> {
@@ -5169,7 +6001,10 @@ mod tests {
 
         // Recompiling identical content yields identical slice fingerprints.
         let again = compile_config(&store);
-        assert_eq!(scope_config(&again, "infra", "same-namespace").fingerprint, same.fingerprint);
+        assert_eq!(
+            scope_config(&again, "infra", "same-namespace").fingerprint,
+            same.fingerprint
+        );
     }
 
     #[test]
@@ -5308,9 +6143,11 @@ mod tests {
                         service: Some("pkg.Svc".to_string()),
                         method: None,
                         match_type: "Exact".to_string(),
-                        headers: vec![
-                            ("version".to_string(), "one".to_string(), "Exact".to_string()),
-                        ],
+                        headers: vec![(
+                            "version".to_string(),
+                            "one".to_string(),
+                            "Exact".to_string(),
+                        )],
                     }],
                     backend_refs: vec![BackendRefState {
                         namespace: "default".to_string(),
@@ -5375,11 +6212,24 @@ mod tests {
         );
 
         let config = compile_config(&store);
-        assert_eq!(config.routes.len(), 2, "2 match entries should produce 2 routes");
+        assert_eq!(
+            config.routes.len(),
+            2,
+            "2 match entries should produce 2 routes"
+        );
         // Both routes should point to the same backend
-        assert!(config.routes.iter().all(|r| r.service_name == "grpc-backend"));
+        assert!(
+            config
+                .routes
+                .iter()
+                .all(|r| r.service_name == "grpc-backend")
+        );
         // Paths should be different
-        let paths: Vec<String> = config.routes.iter().map(|r| r.paths[0].path.clone()).collect();
+        let paths: Vec<String> = config
+            .routes
+            .iter()
+            .map(|r| r.paths[0].path.clone())
+            .collect();
         assert!(paths.contains(&"/pkg.Svc/Echo".to_string()));
         assert!(paths.contains(&"/pkg.Svc/EchoTwo".to_string()));
     }
@@ -5436,7 +6286,11 @@ mod tests {
 
         let config = compile_config(&store);
         // Should produce 1 route with weighted_backends (not 3 separate routes)
-        assert_eq!(config.routes.len(), 1, "weighted backends should produce 1 route");
+        assert_eq!(
+            config.routes.len(),
+            1,
+            "weighted backends should produce 1 route"
+        );
         let route = &config.routes[0];
         assert_eq!(route.service_name, "grpc-v1"); // primary backend
         assert_eq!(route.weighted_backends.len(), 3);
@@ -5818,7 +6672,10 @@ mod tests {
                             namespaces_from: "Same".to_string(),
                             namespace_selector: None,
                         },
-                        tls_cert_refs: vec![("default".to_string(), "tls-terminate-checks-certificate".to_string())],
+                        tls_cert_refs: vec![(
+                            "default".to_string(),
+                            "tls-terminate-checks-certificate".to_string(),
+                        )],
                         tls_mode: Some("Terminate".to_string()),
                     },
                     ListenerState {
@@ -5995,29 +6852,49 @@ mod tests {
 
         // Gateway 1: exact hostname "abc.example.com"
         setup_gateway_with_listeners(
-            &store, ns, "gw-tlsroute-exact-hostname-x-1",
-            vec![make_tls_listener("listener-exact-hostname", Some("abc.example.com"))],
+            &store,
+            ns,
+            "gw-tlsroute-exact-hostname-x-1",
+            vec![make_tls_listener(
+                "listener-exact-hostname",
+                Some("abc.example.com"),
+            )],
         );
         // Gateway 2: wildcard "*.example.com"
         setup_gateway_with_listeners(
-            &store, ns, "gw-tlsroute-more-specific-wc-hostname-x-2",
-            vec![make_tls_listener("listener-more-specific-wc-hostname", Some("*.example.com"))],
+            &store,
+            ns,
+            "gw-tlsroute-more-specific-wc-hostname-x-2",
+            vec![make_tls_listener(
+                "listener-more-specific-wc-hostname",
+                Some("*.example.com"),
+            )],
         );
         // Gateway 3: wildcard "*.com"
         setup_gateway_with_listeners(
-            &store, ns, "gw-tlsroute-less-specific-wc-hostname-x-3",
-            vec![make_tls_listener("listener-less-specific-wc-hostname", Some("*.com"))],
+            &store,
+            ns,
+            "gw-tlsroute-less-specific-wc-hostname-x-3",
+            vec![make_tls_listener(
+                "listener-less-specific-wc-hostname",
+                Some("*.com"),
+            )],
         );
         // Gateway 4: no hostname (matches all)
         setup_gateway_with_listeners(
-            &store, ns, "gw-tlsroute-empty-hostname-x-4",
+            &store,
+            ns,
+            "gw-tlsroute-empty-hostname-x-4",
             vec![make_tls_listener("listener-empty-hostname", None)],
         );
 
         // TLS Route 1: *.example.com → gw1 (exact "abc.example.com")
         // Intersection: abc.example.com (exact wins over wildcard)
         store.tls_routes.insert(
-            NamespacedName { namespace: ns.to_string(), name: "tlsroute-more-specific-wc-hostname-x-1".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "tlsroute-more-specific-wc-hostname-x-1".to_string(),
+            },
             TLSRouteState {
                 namespace: ns.to_string(),
                 hostnames: vec!["*.example.com".to_string()],
@@ -6046,7 +6923,10 @@ mod tests {
         // TLS Route 2: abc.example.com → gw2 (wildcard "*.example.com")
         // Intersection: abc.example.com
         store.tls_routes.insert(
-            NamespacedName { namespace: ns.to_string(), name: "tlsroute-exact-hostname-x-2".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "tlsroute-exact-hostname-x-2".to_string(),
+            },
             TLSRouteState {
                 namespace: ns.to_string(),
                 hostnames: vec!["abc.example.com".to_string()],
@@ -6075,7 +6955,10 @@ mod tests {
         // TLS Route 3: *.com → gw2 (wildcard "*.example.com")
         // Intersection: *.example.com (more specific wildcard)
         store.tls_routes.insert(
-            NamespacedName { namespace: ns.to_string(), name: "tlsroute-less-specific-wc-hostname-x-2".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "tlsroute-less-specific-wc-hostname-x-2".to_string(),
+            },
             TLSRouteState {
                 namespace: ns.to_string(),
                 hostnames: vec!["*.com".to_string()],
@@ -6104,7 +6987,10 @@ mod tests {
         // TLS Route 4: abc.example.com → gw3 (wildcard "*.com")
         // Intersection: abc.example.com
         store.tls_routes.insert(
-            NamespacedName { namespace: ns.to_string(), name: "tlsroute-exact-hostname-x-3".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "tlsroute-exact-hostname-x-3".to_string(),
+            },
             TLSRouteState {
                 namespace: ns.to_string(),
                 hostnames: vec!["abc.example.com".to_string()],
@@ -6133,7 +7019,10 @@ mod tests {
         // TLS Route 5: *.example.com → gw3 (wildcard "*.com")
         // Intersection: *.example.com
         store.tls_routes.insert(
-            NamespacedName { namespace: ns.to_string(), name: "tlsroute-more-specific-wc-hostname-x-3".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "tlsroute-more-specific-wc-hostname-x-3".to_string(),
+            },
             TLSRouteState {
                 namespace: ns.to_string(),
                 hostnames: vec!["*.example.com".to_string()],
@@ -6162,7 +7051,10 @@ mod tests {
         // TLS Route 6: abc.example.com → gw4 (no hostname)
         // Intersection: abc.example.com
         store.tls_routes.insert(
-            NamespacedName { namespace: ns.to_string(), name: "tlsroute-exact-hostname-x-4".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "tlsroute-exact-hostname-x-4".to_string(),
+            },
             TLSRouteState {
                 namespace: ns.to_string(),
                 hostnames: vec!["abc.example.com".to_string()],
@@ -6191,7 +7083,10 @@ mod tests {
         // TLS Route 7: *.com → gw4 (no hostname)
         // Intersection: *.com (route hostname preserved)
         store.tls_routes.insert(
-            NamespacedName { namespace: ns.to_string(), name: "tlsroute-less-specific-wc-hostname-x-4".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "tlsroute-less-specific-wc-hostname-x-4".to_string(),
+            },
             TLSRouteState {
                 namespace: ns.to_string(),
                 hostnames: vec!["*.com".to_string()],
@@ -6219,37 +7114,64 @@ mod tests {
 
         // Add endpoints for both backends
         store.endpoints.insert(
-            ServiceKey { namespace: ns.to_string(), name: "tls-backend".to_string(), port: 443 },
-            vec![BackendEndpoint { address: "10.0.0.1".to_string(), port: 443 }],
+            ServiceKey {
+                namespace: ns.to_string(),
+                name: "tls-backend".to_string(),
+                port: 443,
+            },
+            vec![BackendEndpoint {
+                address: "10.0.0.1".to_string(),
+                port: 443,
+            }],
         );
         store.endpoints.insert(
-            ServiceKey { namespace: ns.to_string(), name: "tls-backend-2".to_string(), port: 443 },
-            vec![BackendEndpoint { address: "10.0.0.2".to_string(), port: 443 }],
+            ServiceKey {
+                namespace: ns.to_string(),
+                name: "tls-backend-2".to_string(),
+                port: 443,
+            },
+            vec![BackendEndpoint {
+                address: "10.0.0.2".to_string(),
+                port: 443,
+            }],
         );
 
         let config = compile_config(&store);
 
         // Should produce 7 TLS passthrough routes
         assert_eq!(
-            config.tls_passthrough_routes.len(), 7,
+            config.tls_passthrough_routes.len(),
+            7,
             "expected 7 TLS passthrough routes, got {}. Routes: {:?}",
             config.tls_passthrough_routes.len(),
-            config.tls_passthrough_routes.iter().map(|r| (&r.sni_hostnames, &r.listener_name)).collect::<Vec<_>>()
+            config
+                .tls_passthrough_routes
+                .iter()
+                .map(|r| (&r.sni_hostnames, &r.listener_name))
+                .collect::<Vec<_>>()
         );
 
         // Verify key intersection results by checking effective hostnames
         // Route 1: *.example.com on exact "abc.example.com" → intersection = abc.example.com
-        let r1 = config.tls_passthrough_routes.iter()
-            .find(|r| r.listener_name == "listener-exact-hostname" && r.backend_service == "tls-backend")
+        let r1 = config
+            .tls_passthrough_routes
+            .iter()
+            .find(|r| {
+                r.listener_name == "listener-exact-hostname" && r.backend_service == "tls-backend"
+            })
             .expect("route 1 should exist");
         assert!(
             r1.sni_hostnames.contains(&"abc.example.com".to_string()),
-            "route 1 should intersect to abc.example.com, got {:?}", r1.sni_hostnames
+            "route 1 should intersect to abc.example.com, got {:?}",
+            r1.sni_hostnames
         );
 
         // All routes should be Passthrough mode on port 443
         for r in &config.tls_passthrough_routes {
-            assert_eq!(r.tls_mode, "Passthrough", "all routes should be Passthrough");
+            assert_eq!(
+                r.tls_mode, "Passthrough",
+                "all routes should be Passthrough"
+            );
             assert_eq!(r.listener_port, 443, "all routes should be on port 443");
         }
     }
@@ -6272,7 +7194,10 @@ mod tests {
         // Simulate what reconcilers do: add gateway + TLS route + endpoints
         let ns = "default";
         store.gateways.insert(
-            NamespacedName { namespace: ns.to_string(), name: "tls-gw".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "tls-gw".to_string(),
+            },
             GatewayState {
                 name: "tls-gw".to_string(),
                 namespace: ns.to_string(),
@@ -6297,7 +7222,10 @@ mod tests {
             },
         );
         store.tls_routes.insert(
-            NamespacedName { namespace: ns.to_string(), name: "tls-route".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "tls-route".to_string(),
+            },
             TLSRouteState {
                 namespace: ns.to_string(),
                 hostnames: vec!["secure.example.com".to_string()],
@@ -6323,8 +7251,15 @@ mod tests {
             },
         );
         store.endpoints.insert(
-            ServiceKey { namespace: ns.to_string(), name: "tls-backend".to_string(), port: 443 },
-            vec![BackendEndpoint { address: "10.0.0.1".to_string(), port: 443 }],
+            ServiceKey {
+                namespace: ns.to_string(),
+                name: "tls-backend".to_string(),
+                port: 443,
+            },
+            vec![BackendEndpoint {
+                address: "10.0.0.1".to_string(),
+                port: 443,
+            }],
         );
 
         // Trigger compilation
@@ -6339,8 +7274,10 @@ mod tests {
 
         assert_eq!(config.version, 1);
         assert_eq!(
-            config.tls_passthrough_routes.len(), 1,
-            "should have 1 TLS passthrough route, got {}", config.tls_passthrough_routes.len()
+            config.tls_passthrough_routes.len(),
+            1,
+            "should have 1 TLS passthrough route, got {}",
+            config.tls_passthrough_routes.len()
         );
         let tls = &config.tls_passthrough_routes[0];
         assert_eq!(tls.sni_hostnames, vec!["secure.example.com"]);
@@ -6352,7 +7289,10 @@ mod tests {
         // by subscribing a new receiver from it
         let mut rx2 = tx.subscribe();
         let latest = rx2.borrow_and_update().clone();
-        assert_eq!(latest.version, 1, "original tx should also have the latest config");
+        assert_eq!(
+            latest.version, 1,
+            "original tx should also have the latest config"
+        );
         assert_eq!(latest.tls_passthrough_routes.len(), 1);
 
         handle.abort();
@@ -6369,42 +7309,50 @@ mod tests {
 
         // Gateway: same-namespace-with-https-listener
         // 2 HTTPS listeners on port 443
-        setup_gateway_with_listeners(&store, ns, "same-namespace-with-https-listener", vec![
-            ListenerState {
-                name: "https".to_string(),
-                port: 443,
-                protocol: "HTTPS".to_string(),
-                hostname: None, // matches all
-                accepted: true,
-                conflicted: false,
-                resolved_refs: true,
-                allowed_routes: AllowedRoutesState {
-                    namespaces_from: "Same".to_string(),
-                    namespace_selector: None,
+        setup_gateway_with_listeners(
+            &store,
+            ns,
+            "same-namespace-with-https-listener",
+            vec![
+                ListenerState {
+                    name: "https".to_string(),
+                    port: 443,
+                    protocol: "HTTPS".to_string(),
+                    hostname: None, // matches all
+                    accepted: true,
+                    conflicted: false,
+                    resolved_refs: true,
+                    allowed_routes: AllowedRoutesState {
+                        namespaces_from: "Same".to_string(),
+                        namespace_selector: None,
+                    },
+                    tls_cert_refs: vec![],
+                    tls_mode: Some("Terminate".to_string()),
                 },
-                tls_cert_refs: vec![],
-                tls_mode: Some("Terminate".to_string()),
-            },
-            ListenerState {
-                name: "https-with-hostname".to_string(),
-                port: 443,
-                protocol: "HTTPS".to_string(),
-                hostname: Some("second-example.org".to_string()),
-                accepted: true,
-                conflicted: false,
-                resolved_refs: true,
-                allowed_routes: AllowedRoutesState {
-                    namespaces_from: "Same".to_string(),
-                    namespace_selector: None,
+                ListenerState {
+                    name: "https-with-hostname".to_string(),
+                    port: 443,
+                    protocol: "HTTPS".to_string(),
+                    hostname: Some("second-example.org".to_string()),
+                    accepted: true,
+                    conflicted: false,
+                    resolved_refs: true,
+                    allowed_routes: AllowedRoutesState {
+                        namespaces_from: "Same".to_string(),
+                        namespace_selector: None,
+                    },
+                    tls_cert_refs: vec![],
+                    tls_mode: Some("Terminate".to_string()),
                 },
-                tls_cert_refs: vec![],
-                tls_mode: Some("Terminate".to_string()),
-            },
-        ]);
+            ],
+        );
 
         // HTTPRoute 1: hostname "example.org" on "https" listener
         store.http_routes.insert(
-            NamespacedName { namespace: ns.to_string(), name: "httproute-https-test".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "httproute-https-test".to_string(),
+            },
             HTTPRouteState {
                 namespace: ns.to_string(),
                 hostnames: vec!["example.org".to_string()],
@@ -6439,7 +7387,10 @@ mod tests {
         // HTTPRoute 2: NO hostname, attaches to "https-with-hostname" listener
         // Should inherit listener's hostname "second-example.org"
         store.http_routes.insert(
-            NamespacedName { namespace: ns.to_string(), name: "httproute-https-test-no-hostname".to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "httproute-https-test-no-hostname".to_string(),
+            },
             HTTPRouteState {
                 namespace: ns.to_string(),
                 hostnames: vec![], // no hostname — inherits from listener
@@ -6474,20 +7425,42 @@ mod tests {
         let config = compile_config(&store);
 
         // Should have routes for both hostnames
-        let v1_route = config.routes.iter().find(|r| r.service_name == "infra-backend-v1");
-        let v2_route = config.routes.iter().find(|r| r.service_name == "infra-backend-v2");
+        let v1_route = config
+            .routes
+            .iter()
+            .find(|r| r.service_name == "infra-backend-v1");
+        let v2_route = config
+            .routes
+            .iter()
+            .find(|r| r.service_name == "infra-backend-v2");
 
         assert!(v1_route.is_some(), "should have route for infra-backend-v1");
-        assert!(v2_route.is_some(), "should have route for infra-backend-v2, routes: {:?}",
-            config.routes.iter().map(|r| (&r.host, &r.service_name, r.listener_port)).collect::<Vec<_>>());
+        assert!(
+            v2_route.is_some(),
+            "should have route for infra-backend-v2, routes: {:?}",
+            config
+                .routes
+                .iter()
+                .map(|r| (&r.host, &r.service_name, r.listener_port))
+                .collect::<Vec<_>>()
+        );
 
         let v1 = v1_route.unwrap();
         assert_eq!(v1.host, "example.org");
-        assert_eq!(v1.listener_port, 443, "HTTPS listener route should have listener_port=443");
+        assert_eq!(
+            v1.listener_port, 443,
+            "HTTPS listener route should have listener_port=443"
+        );
 
         let v2 = v2_route.unwrap();
-        assert_eq!(v2.host, "second-example.org", "route with no hostname should inherit listener hostname");
-        assert_eq!(v2.listener_port, 443, "HTTPS listener route should have listener_port=443");
+        assert_eq!(
+            v2.host, "second-example.org",
+            "route with no hostname should inherit listener hostname"
+        );
+        assert_eq!(
+            v2.listener_port, 443,
+            "HTTPS listener route should have listener_port=443"
+        );
     }
 
     // ========================================================================
@@ -6496,15 +7469,13 @@ mod tests {
 
     /// Helper: insert an HTTPRoute named `route_name` in namespace `ns` with a
     /// single backend named `backend`, attached to the default gateway.
-    fn setup_route_with_backend(
-        store: &ConfigStore,
-        ns: &str,
-        route_name: &str,
-        backend: &str,
-    ) {
+    fn setup_route_with_backend(store: &ConfigStore, ns: &str, route_name: &str, backend: &str) {
         let parent = setup_default_gateway(store);
         store.http_routes.insert(
-            NamespacedName { namespace: ns.to_string(), name: route_name.to_string() },
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: route_name.to_string(),
+            },
             make_http_route(ns, vec!["example.com"], vec![parent], "/", backend),
         );
     }
@@ -6515,13 +7486,23 @@ mod tests {
         let store = empty_store();
         setup_route_with_backend(&store, "default", "retries", "infra-backend-v3");
         {
-            let key = NamespacedName { namespace: "default".into(), name: "retries".into() };
+            let key = NamespacedName {
+                namespace: "default".into(),
+                name: "retries".into(),
+            };
             let mut route = store.http_routes.get(&key).unwrap().clone();
-            route.rules[0].retry = Some(crate::store::RouteRetryState { codes: vec![500, 502, 503, 504], attempts: 2 });
+            route.rules[0].retry = Some(crate::store::RouteRetryState {
+                codes: vec![500, 502, 503, 504],
+                attempts: 2,
+            });
             store.http_routes.insert(key, route);
         }
         let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "infra-backend-v3").unwrap();
+        let route = config
+            .routes
+            .iter()
+            .find(|r| r.service_name == "infra-backend-v3")
+            .unwrap();
         assert_eq!(route.max_retries, 2);
         assert_eq!(route.retry_codes, vec![500, 502, 503, 504]);
 
@@ -6529,11 +7510,14 @@ mod tests {
         let store = empty_store();
         setup_route_with_backend(&store, "default", "plain", "backend-v1");
         let config = compile_config(&store);
-        let route = config.routes.iter().find(|r| r.service_name == "backend-v1").unwrap();
+        let route = config
+            .routes
+            .iter()
+            .find(|r| r.service_name == "backend-v1")
+            .unwrap();
         assert_eq!(route.max_retries, 0);
         assert!(route.retry_codes.is_empty());
     }
-
 
     // --- Gateway spec.tls: frontend client validation / backend client cert ---
 
@@ -6544,7 +7528,10 @@ mod tests {
             "default",
             "mtls-gw",
             vec![
-                ListenerState { protocol: "HTTPS".to_string(), ..make_listener_on_port("https", None, 443) },
+                ListenerState {
+                    protocol: "HTTPS".to_string(),
+                    ..make_listener_on_port("https", None, 443)
+                },
                 ListenerState {
                     protocol: "HTTPS".to_string(),
                     ..make_listener_on_port("https-with-hostname", Some("second-example.org"), 8443)
@@ -6553,13 +7540,19 @@ mod tests {
             ],
         );
         store.config_maps.insert(
-            NamespacedName { namespace: "default".to_string(), name: "default-ca".to_string() },
+            NamespacedName {
+                namespace: "default".to_string(),
+                name: "default-ca".to_string(),
+            },
             crate::store::SecretState {
                 data: HashMap::from([("ca.crt".to_string(), "DEFAULT-CA-PEM".to_string())]),
             },
         );
         store.config_maps.insert(
-            NamespacedName { namespace: "default".to_string(), name: "per-port-ca".to_string() },
+            NamespacedName {
+                namespace: "default".to_string(),
+                name: "per-port-ca".to_string(),
+            },
             crate::store::SecretState {
                 data: HashMap::from([("ca.crt".to_string(), "PER-PORT-CA-PEM".to_string())]),
             },
@@ -6569,7 +7562,10 @@ mod tests {
 
     fn valid_refs(cm: &str, mode: &str) -> crate::store::ClientValidationOutcome {
         crate::store::ClientValidationOutcome::Valid(crate::store::ClientValidationRefs {
-            ca_config_maps: vec![NamespacedName { namespace: "default".to_string(), name: cm.to_string() }],
+            ca_config_maps: vec![NamespacedName {
+                namespace: "default".to_string(),
+                name: cm.to_string(),
+            }],
             mode: mode.to_string(),
             ref_error: None,
         })
@@ -6579,10 +7575,16 @@ mod tests {
     fn test_compile_listener_client_validation_default_and_per_port() {
         let store = tls_gateway_store();
         store.gateway_tls.insert(
-            NamespacedName { namespace: "default".to_string(), name: "mtls-gw".to_string() },
+            NamespacedName {
+                namespace: "default".to_string(),
+                name: "mtls-gw".to_string(),
+            },
             crate::store::GatewayTlsState {
                 frontend_default: Some(valid_refs("default-ca", "AllowValidOnly")),
-                frontend_per_port: HashMap::from([(8443u16, valid_refs("per-port-ca", "AllowInsecureFallback"))]),
+                frontend_per_port: HashMap::from([(
+                    8443u16,
+                    valid_refs("per-port-ca", "AllowInsecureFallback"),
+                )]),
                 backend_client_cert_ref: None,
             },
         );
@@ -6590,22 +7592,36 @@ mod tests {
         let config = compile_config(&store);
         let by_name = |n: &str| config.listeners.iter().find(|l| l.name == n).unwrap();
 
-        let https = by_name("https").client_validation.as_ref().expect("443 gets the default validation");
+        let https = by_name("https")
+            .client_validation
+            .as_ref()
+            .expect("443 gets the default validation");
         assert_eq!(https.ca_cert_pems, vec!["DEFAULT-CA-PEM".to_string()]);
         assert_eq!(https.mode, "AllowValidOnly");
 
-        let per_port = by_name("https-with-hostname").client_validation.as_ref().expect("8443 gets the override");
+        let per_port = by_name("https-with-hostname")
+            .client_validation
+            .as_ref()
+            .expect("8443 gets the override");
         assert_eq!(per_port.ca_cert_pems, vec!["PER-PORT-CA-PEM".to_string()]);
         assert_eq!(per_port.mode, "AllowInsecureFallback");
 
-        assert!(by_name("http").client_validation.is_none(), "HTTP listeners never ask for client certs");
+        assert!(
+            by_name("http").client_validation.is_none(),
+            "HTTP listeners never ask for client certs"
+        );
     }
 
     #[test]
     fn test_compile_listener_client_validation_absent_without_gateway_tls() {
         let store = tls_gateway_store();
         let config = compile_config(&store);
-        assert!(config.listeners.iter().all(|l| l.client_validation.is_none()));
+        assert!(
+            config
+                .listeners
+                .iter()
+                .all(|l| l.client_validation.is_none())
+        );
         assert!(config.gateway_backend_tls.is_empty());
     }
 
@@ -6613,16 +7629,27 @@ mod tests {
     fn test_compile_listener_client_validation_skips_missing_config_map_and_invalid_outcome() {
         let store = tls_gateway_store();
         store.gateway_tls.insert(
-            NamespacedName { namespace: "default".to_string(), name: "mtls-gw".to_string() },
+            NamespacedName {
+                namespace: "default".to_string(),
+                name: "mtls-gw".to_string(),
+            },
             crate::store::GatewayTlsState {
-                frontend_default: Some(crate::store::ClientValidationOutcome::Valid(crate::store::ClientValidationRefs {
-                    ca_config_maps: vec![
-                        NamespacedName { namespace: "default".to_string(), name: "default-ca".to_string() },
-                        NamespacedName { namespace: "default".to_string(), name: "gone".to_string() },
-                    ],
-                    mode: "AllowValidOnly".to_string(),
-                    ref_error: None,
-                })),
+                frontend_default: Some(crate::store::ClientValidationOutcome::Valid(
+                    crate::store::ClientValidationRefs {
+                        ca_config_maps: vec![
+                            NamespacedName {
+                                namespace: "default".to_string(),
+                                name: "default-ca".to_string(),
+                            },
+                            NamespacedName {
+                                namespace: "default".to_string(),
+                                name: "gone".to_string(),
+                            },
+                        ],
+                        mode: "AllowValidOnly".to_string(),
+                        ref_error: None,
+                    },
+                )),
                 frontend_per_port: HashMap::from([(
                     8443u16,
                     crate::store::ClientValidationOutcome::Invalid {
@@ -6635,17 +7662,35 @@ mod tests {
         );
         let config = compile_config(&store);
         let https = config.listeners.iter().find(|l| l.name == "https").unwrap();
-        assert_eq!(https.client_validation.as_ref().unwrap().ca_cert_pems, vec!["DEFAULT-CA-PEM".to_string()]);
-        let per_port = config.listeners.iter().find(|l| l.name == "https-with-hostname").unwrap();
-        assert!(per_port.client_validation.is_none(), "an invalid block compiles to no validation");
+        assert_eq!(
+            https.client_validation.as_ref().unwrap().ca_cert_pems,
+            vec!["DEFAULT-CA-PEM".to_string()]
+        );
+        let per_port = config
+            .listeners
+            .iter()
+            .find(|l| l.name == "https-with-hostname")
+            .unwrap();
+        assert!(
+            per_port.client_validation.is_none(),
+            "an invalid block compiles to no validation"
+        );
     }
 
     #[test]
     fn test_compile_gateway_backend_tls_and_scope() {
         let store = tls_gateway_store();
-        setup_gateway_with_listeners(&store, "other", "plain-gw", vec![make_listener_on_port("http", None, 80)]);
+        setup_gateway_with_listeners(
+            &store,
+            "other",
+            "plain-gw",
+            vec![make_listener_on_port("http", None, 80)],
+        );
         store.secrets.insert(
-            NamespacedName { namespace: "default".to_string(), name: "client-cert".to_string() },
+            NamespacedName {
+                namespace: "default".to_string(),
+                name: "client-cert".to_string(),
+            },
             crate::store::SecretState {
                 data: HashMap::from([
                     ("tls.crt".to_string(), "CLIENT-CERT".to_string()),
@@ -6654,17 +7699,29 @@ mod tests {
             },
         );
         store.gateway_tls.insert(
-            NamespacedName { namespace: "default".to_string(), name: "mtls-gw".to_string() },
+            NamespacedName {
+                namespace: "default".to_string(),
+                name: "mtls-gw".to_string(),
+            },
             crate::store::GatewayTlsState {
-                backend_client_cert_ref: Some(NamespacedName { namespace: "default".to_string(), name: "client-cert".to_string() }),
+                backend_client_cert_ref: Some(NamespacedName {
+                    namespace: "default".to_string(),
+                    name: "client-cert".to_string(),
+                }),
                 ..Default::default()
             },
         );
         // A Gateway whose Secret is gone contributes nothing.
         store.gateway_tls.insert(
-            NamespacedName { namespace: "other".to_string(), name: "plain-gw".to_string() },
+            NamespacedName {
+                namespace: "other".to_string(),
+                name: "plain-gw".to_string(),
+            },
             crate::store::GatewayTlsState {
-                backend_client_cert_ref: Some(NamespacedName { namespace: "other".to_string(), name: "missing".to_string() }),
+                backend_client_cert_ref: Some(NamespacedName {
+                    namespace: "other".to_string(),
+                    name: "missing".to_string(),
+                }),
                 ..Default::default()
             },
         );
@@ -6672,7 +7729,13 @@ mod tests {
         let config = compile_config(&store);
         assert_eq!(config.gateway_backend_tls.len(), 1);
         let entry = &config.gateway_backend_tls[0];
-        assert_eq!((entry.gateway_namespace.as_str(), entry.gateway_name.as_str()), ("default", "mtls-gw"));
+        assert_eq!(
+            (
+                entry.gateway_namespace.as_str(),
+                entry.gateway_name.as_str()
+            ),
+            ("default", "mtls-gw")
+        );
         assert_eq!(entry.cert_pem, "CLIENT-CERT");
         assert_eq!(entry.key_pem, "CLIENT-KEY");
 
@@ -6684,7 +7747,10 @@ mod tests {
 
         // The fingerprint follows the client certificate content.
         store.secrets.insert(
-            NamespacedName { namespace: "default".to_string(), name: "client-cert".to_string() },
+            NamespacedName {
+                namespace: "default".to_string(),
+                name: "client-cert".to_string(),
+            },
             crate::store::SecretState {
                 data: HashMap::from([
                     ("tls.crt".to_string(), "CLIENT-CERT-ROTATED".to_string()),
@@ -6694,7 +7760,10 @@ mod tests {
         );
         let rotated = compile_config(&store);
         assert_ne!(config_fingerprint(&config), config_fingerprint(&rotated));
-        assert_ne!(own.fingerprint, scope_config(&rotated, "default", "mtls-gw").fingerprint);
+        assert_ne!(
+            own.fingerprint,
+            scope_config(&rotated, "default", "mtls-gw").fingerprint
+        );
     }
 
     #[test]
@@ -6702,7 +7771,10 @@ mod tests {
         let store = empty_store();
         let parent = setup_default_gateway(&store);
         store.http_routes.insert(
-            NamespacedName { namespace: "default".into(), name: "r".into() },
+            NamespacedName {
+                namespace: "default".into(),
+                name: "r".into(),
+            },
             HTTPRouteState {
                 namespace: "default".into(),
                 hostnames: vec!["app.example.com".into()],
@@ -6734,7 +7806,10 @@ mod tests {
         };
 
         // 1. Valid policy initially accepted.
-        let policy_key = NamespacedName { namespace: "default".into(), name: "btls".into() };
+        let policy_key = NamespacedName {
+            namespace: "default".into(),
+            name: "btls".into(),
+        };
         store.backend_tls_policies.insert(
             policy_key.clone(),
             crate::store::BackendTLSPolicyState {
@@ -6759,7 +7834,10 @@ mod tests {
 
         // 2. A newer invalid/conflicted policy on the same scope must NOT override
         //    the accepted policy.
-        let conflict_key = NamespacedName { namespace: "default".into(), name: "btls-bad".into() };
+        let conflict_key = NamespacedName {
+            namespace: "default".into(),
+            name: "btls-bad".into(),
+        };
         store.backend_tls_policies.insert(
             conflict_key.clone(),
             crate::store::BackendTLSPolicyState {
@@ -6820,7 +7898,10 @@ mod tests {
 
         let mk_tls_gw = |ns: &str, name: &str| {
             store.gateways.insert(
-                NamespacedName { namespace: ns.into(), name: name.into() },
+                NamespacedName {
+                    namespace: ns.into(),
+                    name: name.into(),
+                },
                 GatewayState {
                     name: name.into(),
                     namespace: ns.into(),
@@ -6845,7 +7926,10 @@ mod tests {
                 },
             );
             store.secrets.insert(
-                NamespacedName { namespace: ns.into(), name: "gw-cert".into() },
+                NamespacedName {
+                    namespace: ns.into(),
+                    name: "gw-cert".into(),
+                },
                 crate::store::SecretState {
                     data: HashMap::from([
                         ("tls.crt".into(), "GW-CERT".into()),
@@ -6859,17 +7943,34 @@ mod tests {
 
         // Endpoints for same-named Service `backend:8443` in two namespaces.
         store.endpoints.insert(
-            ServiceKey { namespace: "ns-a".into(), name: "backend".into(), port: 8443 },
-            vec![BackendEndpoint { address: "10.0.1.1".into(), port: 8443 }],
+            ServiceKey {
+                namespace: "ns-a".into(),
+                name: "backend".into(),
+                port: 8443,
+            },
+            vec![BackendEndpoint {
+                address: "10.0.1.1".into(),
+                port: 8443,
+            }],
         );
         store.endpoints.insert(
-            ServiceKey { namespace: "ns-b".into(), name: "backend".into(), port: 8443 },
-            vec![BackendEndpoint { address: "10.0.2.1".into(), port: 8443 }],
+            ServiceKey {
+                namespace: "ns-b".into(),
+                name: "backend".into(),
+                port: 8443,
+            },
+            vec![BackendEndpoint {
+                address: "10.0.2.1".into(),
+                port: 8443,
+            }],
         );
 
         // Distinct BackendTLSPolicy per namespace.
         store.backend_tls_policies.insert(
-            NamespacedName { namespace: "ns-a".into(), name: "btls-a".into() },
+            NamespacedName {
+                namespace: "ns-a".into(),
+                name: "btls-a".into(),
+            },
             crate::store::BackendTLSPolicyState {
                 target: crate::store::PolicyTargetKey {
                     group: String::new(),
@@ -6887,7 +7988,10 @@ mod tests {
             },
         );
         store.backend_tls_policies.insert(
-            NamespacedName { namespace: "ns-b".into(), name: "btls-b".into() },
+            NamespacedName {
+                namespace: "ns-b".into(),
+                name: "btls-b".into(),
+            },
             crate::store::BackendTLSPolicyState {
                 target: crate::store::PolicyTargetKey {
                     group: String::new(),
@@ -6919,7 +8023,10 @@ mod tests {
         // Route A and Route B both attach to gw-shared (same Service name in two namespaces);
         // route-a-only attaches to gw-only-a to verify per-Gateway namespace scoping.
         store.tls_routes.insert(
-            NamespacedName { namespace: "ns-a".into(), name: "route-a".into() },
+            NamespacedName {
+                namespace: "ns-a".into(),
+                name: "route-a".into(),
+            },
             TLSRouteState {
                 namespace: "ns-a".into(),
                 hostnames: vec!["a.example.com".into()],
@@ -6936,7 +8043,10 @@ mod tests {
             },
         );
         store.tls_routes.insert(
-            NamespacedName { namespace: "ns-a".into(), name: "route-a-only".into() },
+            NamespacedName {
+                namespace: "ns-a".into(),
+                name: "route-a-only".into(),
+            },
             TLSRouteState {
                 namespace: "ns-a".into(),
                 hostnames: vec!["a-only.example.com".into()],
@@ -6953,7 +8063,10 @@ mod tests {
             },
         );
         store.tls_routes.insert(
-            NamespacedName { namespace: "ns-b".into(), name: "route-b".into() },
+            NamespacedName {
+                namespace: "ns-b".into(),
+                name: "route-b".into(),
+            },
             TLSRouteState {
                 namespace: "ns-b".into(),
                 hostnames: vec!["b.example.com".into()],
@@ -6976,8 +8089,16 @@ mod tests {
         let shared = scope_config(&config, "default", "gw-shared");
         assert_eq!(shared.tls_passthrough_routes.len(), 2);
         assert_eq!(shared.backends.len(), 2);
-        let bg_a = shared.backends.iter().find(|b| b.service_namespace == "ns-a").expect("ns-a backend");
-        let bg_b = shared.backends.iter().find(|b| b.service_namespace == "ns-b").expect("ns-b backend");
+        let bg_a = shared
+            .backends
+            .iter()
+            .find(|b| b.service_namespace == "ns-a")
+            .expect("ns-a backend");
+        let bg_b = shared
+            .backends
+            .iter()
+            .find(|b| b.service_namespace == "ns-b")
+            .expect("ns-b backend");
         assert_eq!(bg_a.endpoints[0].address, "10.0.1.1");
         assert_eq!(bg_a.backend_tls.as_ref().unwrap().ca_cert_pem, "CA-A");
         assert_eq!(bg_a.backend_tls.as_ref().unwrap().hostname, "a.internal");
@@ -6991,7 +8112,10 @@ mod tests {
         assert_eq!(only_a.tls_passthrough_routes[0].backend_namespace, "ns-a");
         assert_eq!(only_a.backends.len(), 1);
         assert_eq!(only_a.backends[0].service_namespace, "ns-a");
-        assert_eq!(only_a.backends[0].backend_tls.as_ref().unwrap().ca_cert_pem, "CA-A");
+        assert_eq!(
+            only_a.backends[0].backend_tls.as_ref().unwrap().ca_cert_pem,
+            "CA-A"
+        );
     }
 
     #[test]
@@ -7000,7 +8124,10 @@ mod tests {
 
         let mk_http_gw = |ns: &str, name: &str| {
             store.gateways.insert(
-                NamespacedName { namespace: ns.into(), name: name.into() },
+                NamespacedName {
+                    namespace: ns.into(),
+                    name: name.into(),
+                },
                 GatewayState {
                     name: name.into(),
                     namespace: ns.into(),
@@ -7028,16 +8155,30 @@ mod tests {
         mk_http_gw("default", "gw-shared");
         mk_http_gw("ns-c", "gw-only-c");
 
-        for (ns, ip) in [("ns-a", "10.1.0.1"), ("ns-b", "10.2.0.1"), ("ns-c", "10.3.0.1")] {
+        for (ns, ip) in [
+            ("ns-a", "10.1.0.1"),
+            ("ns-b", "10.2.0.1"),
+            ("ns-c", "10.3.0.1"),
+        ] {
             store.endpoints.insert(
-                ServiceKey { namespace: ns.into(), name: "api".into(), port: 443 },
-                vec![BackendEndpoint { address: ip.into(), port: 8443 }],
+                ServiceKey {
+                    namespace: ns.into(),
+                    name: "api".into(),
+                    port: 443,
+                },
+                vec![BackendEndpoint {
+                    address: ip.into(),
+                    port: 8443,
+                }],
             );
         }
 
         // ns-a/api:443 valid policy; ns-b/api:443 invalid policy; ns-c/api:443 no policy.
         store.backend_tls_policies.insert(
-            NamespacedName { namespace: "ns-a".into(), name: "btls-a".into() },
+            NamespacedName {
+                namespace: "ns-a".into(),
+                name: "btls-a".into(),
+            },
             crate::store::BackendTLSPolicyState {
                 target: crate::store::PolicyTargetKey {
                     group: String::new(),
@@ -7055,7 +8196,10 @@ mod tests {
             },
         );
         store.backend_tls_policies.insert(
-            NamespacedName { namespace: "ns-b".into(), name: "btls-b".into() },
+            NamespacedName {
+                namespace: "ns-b".into(),
+                name: "btls-b".into(),
+            },
             crate::store::BackendTLSPolicyState {
                 target: crate::store::PolicyTargetKey {
                     group: String::new(),
@@ -7086,7 +8230,10 @@ mod tests {
 
         // Allow cross-namespace reference from ns-a HTTPRoute to ns-c/api for weighted split test.
         store.reference_grants.insert(
-            NamespacedName { namespace: "ns-c".into(), name: "allow-ns-a".into() },
+            NamespacedName {
+                namespace: "ns-c".into(),
+                name: "allow-ns-a".into(),
+            },
             crate::store::ReferenceGrantState {
                 namespace: "ns-c".into(),
                 from: vec![crate::store::ReferenceGrantFrom {
@@ -7104,7 +8251,10 @@ mod tests {
 
         // Weighted HTTP route in ns-a splitting between ns-a/api:443 and ns-c/api:443 on gw-shared.
         store.http_routes.insert(
-            NamespacedName { namespace: "ns-a".into(), name: "route-a".into() },
+            NamespacedName {
+                namespace: "ns-a".into(),
+                name: "route-a".into(),
+            },
             HTTPRouteState {
                 namespace: "ns-a".into(),
                 hostnames: vec!["a.example.com".into()],
@@ -7138,7 +8288,10 @@ mod tests {
 
         // gRPC route in ns-b targeting ns-b/api:443 on gw-shared.
         store.grpc_routes.insert(
-            NamespacedName { namespace: "ns-b".into(), name: "grpc-b".into() },
+            NamespacedName {
+                namespace: "ns-b".into(),
+                name: "grpc-b".into(),
+            },
             crate::store::GRPCRouteState {
                 namespace: "ns-b".into(),
                 hostnames: vec!["b.example.com".into()],
@@ -7159,7 +8312,10 @@ mod tests {
 
         // HTTP route in ns-c targeting ns-c/api:443 on gw-only-c (no policy on ns-c).
         store.http_routes.insert(
-            NamespacedName { namespace: "ns-c".into(), name: "route-c".into() },
+            NamespacedName {
+                namespace: "ns-c".into(),
+                name: "route-c".into(),
+            },
             HTTPRouteState {
                 namespace: "ns-c".into(),
                 hostnames: vec!["c.example.com".into()],
@@ -7219,7 +8375,10 @@ mod tests {
         let store = empty_store();
 
         store.gateways.insert(
-            NamespacedName { namespace: "ns-app".into(), name: "gw".into() },
+            NamespacedName {
+                namespace: "ns-app".into(),
+                name: "gw".into(),
+            },
             GatewayState {
                 name: "gw".into(),
                 namespace: "ns-app".into(),
@@ -7244,16 +8403,33 @@ mod tests {
             },
         );
         store.endpoints.insert(
-            ServiceKey { namespace: "ns-app".into(), name: "primary".into(), port: 8080 },
-            vec![BackendEndpoint { address: "10.0.0.1".into(), port: 8080 }],
+            ServiceKey {
+                namespace: "ns-app".into(),
+                name: "primary".into(),
+                port: 8080,
+            },
+            vec![BackendEndpoint {
+                address: "10.0.0.1".into(),
+                port: 8080,
+            }],
         );
         store.endpoints.insert(
-            ServiceKey { namespace: "ns-mirror".into(), name: "shadow".into(), port: 8443 },
-            vec![BackendEndpoint { address: "10.0.9.1".into(), port: 8443 }],
+            ServiceKey {
+                namespace: "ns-mirror".into(),
+                name: "shadow".into(),
+                port: 8443,
+            },
+            vec![BackendEndpoint {
+                address: "10.0.9.1".into(),
+                port: 8443,
+            }],
         );
 
         store.http_routes.insert(
-            NamespacedName { namespace: "ns-app".into(), name: "rt".into() },
+            NamespacedName {
+                namespace: "ns-app".into(),
+                name: "rt".into(),
+            },
             HTTPRouteState {
                 namespace: "ns-app".into(),
                 hostnames: vec!["app.example.com".into()],
@@ -7303,7 +8479,10 @@ mod tests {
             "ungranted cross-ns mirror must be omitted from compiled route"
         );
         assert!(
-            !ungranted.backends.iter().any(|b| b.service_namespace == "ns-mirror"),
+            !ungranted
+                .backends
+                .iter()
+                .any(|b| b.service_namespace == "ns-mirror"),
             "ungranted cross-ns mirror must not be added to compiled backends"
         );
 
@@ -7330,7 +8509,10 @@ mod tests {
         );
         let granted = compile_config(&store);
         assert_eq!(granted.routes[0].mirror_backends.len(), 1);
-        assert_eq!(granted.routes[0].mirror_backends[0].service_namespace, "ns-mirror");
+        assert_eq!(
+            granted.routes[0].mirror_backends[0].service_namespace,
+            "ns-mirror"
+        );
         assert_eq!(granted.routes[0].mirror_backends[0].service_name, "shadow");
         assert!(
             granted
@@ -7344,6 +8526,11 @@ mod tests {
         store.reference_grants.remove(&grant_key);
         let revoked = compile_config(&store);
         assert!(revoked.routes[0].mirror_backends.is_empty());
-        assert!(!revoked.backends.iter().any(|b| b.service_namespace == "ns-mirror"));
+        assert!(
+            !revoked
+                .backends
+                .iter()
+                .any(|b| b.service_namespace == "ns-mirror")
+        );
     }
 }

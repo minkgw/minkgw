@@ -19,20 +19,24 @@
 //! | `OTEL_TRACES_EXPORTER=none`, `OTEL_SDK_DISABLED=true` | tracing off |
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_queue::ArrayQueue;
 use http::HeaderValue;
 use log::{info, warn};
-use minkgw_types::proto::opentelemetry::proto::collector::trace::v1::trace_service_client::TraceServiceClient;
 use minkgw_types::proto::opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest;
-use minkgw_types::proto::opentelemetry::proto::common::v1::{any_value, AnyValue, InstrumentationScope, KeyValue};
+use minkgw_types::proto::opentelemetry::proto::collector::trace::v1::trace_service_client::TraceServiceClient;
+use minkgw_types::proto::opentelemetry::proto::common::v1::{
+    AnyValue, InstrumentationScope, KeyValue, any_value,
+};
 use minkgw_types::proto::opentelemetry::proto::resource::v1::Resource;
-use minkgw_types::proto::opentelemetry::proto::trace::v1::{span, status, ResourceSpans, ScopeSpans, Span as SpanProto, Status};
+use minkgw_types::proto::opentelemetry::proto::trace::v1::{
+    ResourceSpans, ScopeSpans, Span as SpanProto, Status, span, status,
+};
 
-use crate::router::{header_str, RequestHeaders};
+use crate::router::{RequestHeaders, header_str};
 
 /// Finished spans waiting for the exporter; beyond this they are dropped.
 const QUEUE_CAPACITY: usize = 8192;
@@ -81,7 +85,11 @@ pub fn parse_traceparent(value: &[u8]) -> Option<TraceParent> {
     if trace_id == [0; 16] || span_id == [0; 8] {
         return None;
     }
-    Some(TraceParent { trace_id, span_id, sampled: flags & 1 == 1 })
+    Some(TraceParent {
+        trace_id,
+        span_id,
+        sampled: flags & 1 == 1,
+    })
 }
 
 fn hex_byte(pair: &[u8]) -> Option<u8> {
@@ -127,7 +135,10 @@ impl Sampler {
     /// fall back to the spec default, `parentbased_always_on`.
     pub fn from_env_values(name: Option<&str>, arg: Option<&str>) -> Self {
         let ratio = || {
-            let r = arg.and_then(|a| a.trim().parse::<f64>().ok()).filter(|r| (0.0..=1.0).contains(r)).unwrap_or(1.0);
+            let r = arg
+                .and_then(|a| a.trim().parse::<f64>().ok())
+                .filter(|r| (0.0..=1.0).contains(r))
+                .unwrap_or(1.0);
             RootSampler::Ratio((r * RATIO_SPACE as f64) as u64)
         };
         let (parent_based, root) = match name.map(str::trim).unwrap_or("parentbased_always_on") {
@@ -227,23 +238,44 @@ fn finished(record: &SpanProto, status: u16, elapsed: Duration) -> SpanProto {
     let mut span = record.clone();
     span.end_time_unix_nano = span.start_time_unix_nano + elapsed.as_nanos() as u64;
     if status > 0 {
-        span.attributes.push(int_attr("http.response.status_code", i64::from(status)));
+        span.attributes
+            .push(int_attr("http.response.status_code", i64::from(status)));
     }
     // A server span is an error on a 5xx or when no response went out; 4xx
     // is the client's error, not this span's.
     if status == 0 || status >= 500 {
-        span.attributes.push(str_attr("error.type", if status == 0 { "no_response".to_string() } else { status.to_string() }));
-        span.status = Some(Status { code: status::StatusCode::Error as i32, message: String::new() });
+        span.attributes.push(str_attr(
+            "error.type",
+            if status == 0 {
+                "no_response".to_string()
+            } else {
+                status.to_string()
+            },
+        ));
+        span.status = Some(Status {
+            code: status::StatusCode::Error as i32,
+            message: String::new(),
+        });
     }
     span
 }
 
 fn str_attr(key: &str, value: String) -> KeyValue {
-    KeyValue { key: key.to_string(), value: Some(AnyValue { value: Some(any_value::Value::StringValue(value)) }) }
+    KeyValue {
+        key: key.to_string(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::StringValue(value)),
+        }),
+    }
 }
 
 fn int_attr(key: &str, value: i64) -> KeyValue {
-    KeyValue { key: key.to_string(), value: Some(AnyValue { value: Some(any_value::Value::IntValue(value)) }) }
+    KeyValue {
+        key: key.to_string(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::IntValue(value)),
+        }),
+    }
 }
 
 fn random_nonzero<const N: usize>() -> [u8; N] {
@@ -256,7 +288,9 @@ fn random_nonzero<const N: usize>() -> [u8; N] {
 }
 
 fn unix_nanos() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
 }
 
 /// Where spans go: the sampler, the queue and its drop counter.
@@ -270,13 +304,21 @@ pub struct Tracer {
 static TRACER: OnceLock<Tracer> = OnceLock::new();
 
 /// Start a span for a forwarded request, or `None` when tracing is off.
-pub fn start_span(headers: &(impl RequestHeaders + ?Sized), info: &RequestInfo<'_>) -> Option<Span> {
+pub fn start_span(
+    headers: &(impl RequestHeaders + ?Sized),
+    info: &RequestInfo<'_>,
+) -> Option<Span> {
     TRACER.get().map(|t| t.start(headers, info))
 }
 
 impl Tracer {
     fn new(sampler: Sampler) -> Self {
-        Self { sampler, queue: ArrayQueue::new(QUEUE_CAPACITY), dropped: AtomicU64::new(0), wake: tokio::sync::Notify::new() }
+        Self {
+            sampler,
+            queue: ArrayQueue::new(QUEUE_CAPACITY),
+            dropped: AtomicU64::new(0),
+            wake: tokio::sync::Notify::new(),
+        }
     }
 
     pub fn start(&self, headers: &(impl RequestHeaders + ?Sized), info: &RequestInfo<'_>) -> Span {
@@ -309,7 +351,13 @@ impl Tracer {
                 ..Default::default()
             })
         });
-        Span { trace_id, span_id, continued: parent.is_some(), record, start: Instant::now() }
+        Span {
+            trace_id,
+            span_id,
+            continued: parent.is_some(),
+            record,
+            start: Instant::now(),
+        }
     }
 
     fn enqueue(&self, span: SpanProto) {
@@ -330,7 +378,15 @@ impl Tracer {
 /// process-wide tracer is never installed in tests).
 #[cfg(test)]
 pub(crate) fn test_span(headers: &(impl RequestHeaders + ?Sized)) -> Span {
-    let info = RequestInfo { method: "GET", path: "/", host: "test", scheme: "http", peer_ip: None, service: "svc", port: 80 };
+    let info = RequestInfo {
+        method: "GET",
+        path: "/",
+        host: "test",
+        scheme: "http",
+        peer_ip: None,
+        service: "svc",
+        port: 80,
+    };
     Tracer::new(Sampler::from_env_values(None, None)).start(headers, &info)
 }
 
@@ -360,24 +416,44 @@ impl ExportConfig {
             }
             return None;
         }
-        let endpoint = var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").or_else(|| var("OTEL_EXPORTER_OTLP_ENDPOINT"))?;
-        let headers = [var("OTEL_EXPORTER_OTLP_HEADERS"), var("OTEL_EXPORTER_OTLP_TRACES_HEADERS")]
-            .into_iter()
-            .flatten()
-            .flat_map(|v| parse_pairs(&v))
-            .collect();
+        let endpoint = var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+            .or_else(|| var("OTEL_EXPORTER_OTLP_ENDPOINT"))?;
+        let headers = [
+            var("OTEL_EXPORTER_OTLP_HEADERS"),
+            var("OTEL_EXPORTER_OTLP_TRACES_HEADERS"),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(|v| parse_pairs(&v))
+        .collect();
         let timeout = var("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT")
             .or_else(|| var("OTEL_EXPORTER_OTLP_TIMEOUT"))
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map_or(DEFAULT_TIMEOUT, Duration::from_millis);
-        let mut resource = var("OTEL_RESOURCE_ATTRIBUTES").map(|v| parse_pairs(&v)).unwrap_or_default();
+        let mut resource = var("OTEL_RESOURCE_ATTRIBUTES")
+            .map(|v| parse_pairs(&v))
+            .unwrap_or_default();
         let service = var("OTEL_SERVICE_NAME")
-            .or_else(|| resource.iter().find(|(k, _)| k == "service.name").map(|(_, v)| v.clone()))
+            .or_else(|| {
+                resource
+                    .iter()
+                    .find(|(k, _)| k == "service.name")
+                    .map(|(_, v)| v.clone())
+            })
             .unwrap_or_else(|| DEFAULT_SERVICE_NAME.to_string());
         resource.retain(|(k, _)| k != "service.name");
         resource.insert(0, ("service.name".to_string(), service));
-        let sampler = Sampler::from_env_values(var("OTEL_TRACES_SAMPLER").as_deref(), var("OTEL_TRACES_SAMPLER_ARG").as_deref());
-        Some(Self { endpoint: endpoint.trim().to_string(), headers, timeout, resource, sampler })
+        let sampler = Sampler::from_env_values(
+            var("OTEL_TRACES_SAMPLER").as_deref(),
+            var("OTEL_TRACES_SAMPLER_ARG").as_deref(),
+        );
+        Some(Self {
+            endpoint: endpoint.trim().to_string(),
+            headers,
+            timeout,
+            resource,
+            sampler,
+        })
     }
 }
 
@@ -435,8 +511,13 @@ pub fn init_from_env() -> Result<(), String> {
     if TRACER.set(Tracer::new(config.sampler)).is_err() {
         return Err("tracing initialised twice".to_string());
     }
-    info!("tracing on: OTLP/gRPC to {} ({:?})", config.endpoint, config.sampler);
-    let Some(tracer) = TRACER.get() else { return Ok(()) };
+    info!(
+        "tracing on: OTLP/gRPC to {} ({:?})",
+        config.endpoint, config.sampler
+    );
+    let Some(tracer) = TRACER.get() else {
+        return Ok(());
+    };
     spawn_exporter(tracer, channel, metadata, resource(&config.resource)).map(|_| ())
 }
 
@@ -451,9 +532,16 @@ fn spawn_exporter(
 ) -> Result<std::thread::JoinHandle<()>, String> {
     std::thread::Builder::new()
         .name("otlp-export".into())
-        .spawn(move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(rt) => rt.block_on(async move { export_loop(tracer, endpoint.connect_lazy(), metadata, resource).await }),
-            Err(e) => warn!("OTLP exporter runtime: {e}; spans will not be exported"),
+        .spawn(move || {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt.block_on(async move {
+                    export_loop(tracer, endpoint.connect_lazy(), metadata, resource).await
+                }),
+                Err(e) => warn!("OTLP exporter runtime: {e}; spans will not be exported"),
+            }
         })
         .map_err(|e| format!("OTLP exporter thread: {e}"))
 }
@@ -463,14 +551,19 @@ fn metadata(headers: &[(String, String)]) -> Result<tonic::metadata::MetadataMap
     for (k, v) in headers {
         let key = tonic::metadata::MetadataKey::from_bytes(k.to_ascii_lowercase().as_bytes())
             .map_err(|_| format!("invalid OTLP header name {k:?}"))?;
-        let value = v.parse().map_err(|_| format!("invalid value for OTLP header {k:?}"))?;
+        let value = v
+            .parse()
+            .map_err(|_| format!("invalid value for OTLP header {k:?}"))?;
         map.insert(key, value);
     }
     Ok(map)
 }
 
 fn resource(attrs: &[(String, String)]) -> Resource {
-    Resource { attributes: attrs.iter().map(|(k, v)| str_attr(k, v.clone())).collect(), ..Default::default() }
+    Resource {
+        attributes: attrs.iter().map(|(k, v)| str_attr(k, v.clone())).collect(),
+        ..Default::default()
+    }
 }
 
 fn export_request(resource: &Resource, spans: Vec<SpanProto>) -> ExportTraceServiceRequest {
@@ -506,7 +599,10 @@ async fn export_loop(
         }
         let dropped = tracer.dropped.load(Ordering::Relaxed);
         if dropped > reported_drops {
-            warn!("tracing: {} spans dropped, the export queue was full", dropped - reported_drops);
+            warn!(
+                "tracing: {} spans dropped, the export queue was full",
+                dropped - reported_drops
+            );
             reported_drops = dropped;
         }
         loop {
@@ -525,7 +621,9 @@ async fn export_loop(
                 Ok(_) => {}
                 Err(e) => {
                     if !failing {
-                        warn!("tracing: OTLP export of {n} spans failed: {e}; dropping spans until it recovers");
+                        warn!(
+                            "tracing: OTLP export of {n} spans failed: {e}; dropping spans until it recovers"
+                        );
                         failing = true;
                     }
                     break;
@@ -577,7 +675,8 @@ mod tests {
         assert_eq!(tp.trace_id[15], 0x36);
         assert_eq!(tp.span_id, [0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7]);
         assert!(tp.sampled);
-        let unsampled = parse_traceparent(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00").unwrap();
+        let unsampled =
+            parse_traceparent(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00").unwrap();
         assert!(!unsampled.sampled);
     }
 
@@ -600,7 +699,9 @@ mod tests {
 
     #[test]
     fn traceparent_accepts_a_later_version_with_extra_fields() {
-        let tp = parse_traceparent(b"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-future").unwrap();
+        let tp =
+            parse_traceparent(b"01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-future")
+                .unwrap();
         assert!(tp.sampled);
     }
 
@@ -608,10 +709,16 @@ mod tests {
     fn parent_based_sampler_follows_the_parent() {
         let s = sampler("parentbased_always_off", None);
         let sampled = parse_traceparent(PARENT.as_bytes()).unwrap();
-        let unsampled = TraceParent { sampled: false, ..sampled };
+        let unsampled = TraceParent {
+            sampled: false,
+            ..sampled
+        };
         assert!(s.sample(&sampled.trace_id, Some(&sampled)));
         assert!(!s.sample(&sampled.trace_id, Some(&unsampled)));
-        assert!(!s.sample(&sampled.trace_id, None), "root falls to always_off");
+        assert!(
+            !s.sample(&sampled.trace_id, None),
+            "root falls to always_off"
+        );
         assert!(sampler("parentbased_always_on", None).sample(&sampled.trace_id, None));
     }
 
@@ -619,7 +726,10 @@ mod tests {
     fn non_parent_based_samplers_ignore_the_parent() {
         let sampled = parse_traceparent(PARENT.as_bytes()).unwrap();
         assert!(!sampler("always_off", None).sample(&sampled.trace_id, Some(&sampled)));
-        let unsampled = TraceParent { sampled: false, ..sampled };
+        let unsampled = TraceParent {
+            sampled: false,
+            ..sampled
+        };
         assert!(sampler("always_on", None).sample(&sampled.trace_id, Some(&unsampled)));
     }
 
@@ -635,14 +745,29 @@ mod tests {
         assert!(!sampler("traceidratio", Some("0")).sample(&low, None));
         assert!(sampler("traceidratio", Some("1")).sample(&high, None));
         // Out-of-range or unparsable ratios fall back to 1.0.
-        assert_eq!(sampler("traceidratio", Some("2")), sampler("traceidratio", Some("1")));
-        assert_eq!(sampler("traceidratio", Some("x")), sampler("traceidratio", None));
+        assert_eq!(
+            sampler("traceidratio", Some("2")),
+            sampler("traceidratio", Some("1"))
+        );
+        assert_eq!(
+            sampler("traceidratio", Some("x")),
+            sampler("traceidratio", None)
+        );
     }
 
     #[test]
     fn unknown_sampler_falls_back_to_the_spec_default() {
-        assert_eq!(sampler("jaeger_remote", None), Sampler::from_env_values(None, None));
-        assert_eq!(Sampler::from_env_values(None, None), Sampler { parent_based: true, root: RootSampler::AlwaysOn });
+        assert_eq!(
+            sampler("jaeger_remote", None),
+            Sampler::from_env_values(None, None)
+        );
+        assert_eq!(
+            Sampler::from_env_values(None, None),
+            Sampler {
+                parent_based: true,
+                root: RootSampler::AlwaysOn
+            }
+        );
     }
 
     #[test]
@@ -651,17 +776,28 @@ mod tests {
         let span = tracer.start(&headers(Some(PARENT)), &info());
         let parent = parse_traceparent(PARENT.as_bytes()).unwrap();
         assert_eq!(span.trace_id(), parent.trace_id);
-        assert_eq!(span.record.as_ref().unwrap().parent_span_id, parent.span_id.to_vec());
+        assert_eq!(
+            span.record.as_ref().unwrap().parent_span_id,
+            parent.span_id.to_vec()
+        );
         let upstream = parse_traceparent(span.traceparent().as_bytes()).unwrap();
         assert_eq!(upstream.trace_id, parent.trace_id);
-        assert_ne!(upstream.span_id, parent.span_id, "the backend's parent is this span");
+        assert_ne!(
+            upstream.span_id, parent.span_id,
+            "the backend's parent is this span"
+        );
         assert!(upstream.sampled);
     }
 
     #[test]
     fn unsampled_span_still_propagates_with_the_flag_cleared() {
         let tracer = Tracer::new(sampler("parentbased_always_on", None));
-        let span = tracer.start(&headers(Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00")), &info());
+        let span = tracer.start(
+            &headers(Some(
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00",
+            )),
+            &info(),
+        );
         assert!(!span.sampled());
         let upstream = parse_traceparent(span.traceparent().as_bytes()).unwrap();
         assert!(!upstream.sampled);
@@ -679,7 +815,10 @@ mod tests {
     }
 
     fn attr<'a>(span: &'a SpanProto, key: &str) -> Option<&'a any_value::Value> {
-        span.attributes.iter().find(|kv| kv.key == key).and_then(|kv| kv.value.as_ref()?.value.as_ref())
+        span.attributes
+            .iter()
+            .find(|kv| kv.key == key)
+            .and_then(|kv| kv.value.as_ref()?.value.as_ref())
     }
 
     #[test]
@@ -689,15 +828,42 @@ mod tests {
         let done = finished(span.record.as_ref().unwrap(), 200, Duration::from_millis(3));
         assert_eq!(done.name, "GET");
         assert_eq!(done.kind, span::SpanKind::Server as i32);
-        assert_eq!(done.end_time_unix_nano - done.start_time_unix_nano, 3_000_000);
-        assert_eq!(attr(&done, "http.request.method"), Some(&any_value::Value::StringValue("GET".into())));
-        assert_eq!(attr(&done, "url.path"), Some(&any_value::Value::StringValue("/orders".into())));
-        assert_eq!(attr(&done, "server.address"), Some(&any_value::Value::StringValue("shop.example.com".into())));
-        assert_eq!(attr(&done, "client.address"), Some(&any_value::Value::StringValue("10.0.0.9".into())));
-        assert_eq!(attr(&done, "user_agent.original"), Some(&any_value::Value::StringValue("curl/8".into())));
-        assert_eq!(attr(&done, "minkgw.backend.service"), Some(&any_value::Value::StringValue("orders".into())));
-        assert_eq!(attr(&done, "minkgw.backend.port"), Some(&any_value::Value::IntValue(8080)));
-        assert_eq!(attr(&done, "http.response.status_code"), Some(&any_value::Value::IntValue(200)));
+        assert_eq!(
+            done.end_time_unix_nano - done.start_time_unix_nano,
+            3_000_000
+        );
+        assert_eq!(
+            attr(&done, "http.request.method"),
+            Some(&any_value::Value::StringValue("GET".into()))
+        );
+        assert_eq!(
+            attr(&done, "url.path"),
+            Some(&any_value::Value::StringValue("/orders".into()))
+        );
+        assert_eq!(
+            attr(&done, "server.address"),
+            Some(&any_value::Value::StringValue("shop.example.com".into()))
+        );
+        assert_eq!(
+            attr(&done, "client.address"),
+            Some(&any_value::Value::StringValue("10.0.0.9".into()))
+        );
+        assert_eq!(
+            attr(&done, "user_agent.original"),
+            Some(&any_value::Value::StringValue("curl/8".into()))
+        );
+        assert_eq!(
+            attr(&done, "minkgw.backend.service"),
+            Some(&any_value::Value::StringValue("orders".into()))
+        );
+        assert_eq!(
+            attr(&done, "minkgw.backend.port"),
+            Some(&any_value::Value::IntValue(8080))
+        );
+        assert_eq!(
+            attr(&done, "http.response.status_code"),
+            Some(&any_value::Value::IntValue(200))
+        );
         assert_eq!(done.status, None);
     }
 
@@ -707,11 +873,17 @@ mod tests {
         let span = tracer.start(&headers(None), &info());
         let record = span.record.as_ref().unwrap();
         let err = status::StatusCode::Error as i32;
-        assert_eq!(finished(record, 503, Duration::ZERO).status.map(|s| s.code), Some(err));
+        assert_eq!(
+            finished(record, 503, Duration::ZERO).status.map(|s| s.code),
+            Some(err)
+        );
         let none = finished(record, 0, Duration::ZERO);
         assert_eq!(none.status.as_ref().map(|s| s.code), Some(err));
         assert_eq!(attr(&none, "http.response.status_code"), None);
-        assert_eq!(attr(&none, "error.type"), Some(&any_value::Value::StringValue("no_response".into())));
+        assert_eq!(
+            attr(&none, "error.type"),
+            Some(&any_value::Value::StringValue("no_response".into()))
+        );
         assert_eq!(finished(record, 404, Duration::ZERO).status, None);
     }
 
@@ -727,16 +899,28 @@ mod tests {
     }
 
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
-        move |k| pairs.iter().find(|(name, _)| *name == k).map(|(_, v)| v.to_string())
+        move |k| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == k)
+                .map(|(_, v)| v.to_string())
+        }
     }
 
     #[test]
     fn tracing_is_off_without_an_endpoint_or_when_disabled() {
         assert_eq!(ExportConfig::from_env(env(&[])), None);
-        assert_eq!(ExportConfig::from_env(env(&[("OTEL_EXPORTER_OTLP_ENDPOINT", "  ")])), None);
+        assert_eq!(
+            ExportConfig::from_env(env(&[("OTEL_EXPORTER_OTLP_ENDPOINT", "  ")])),
+            None
+        );
         let on = [("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4317")];
         assert!(ExportConfig::from_env(env(&on)).is_some());
-        for off in [("OTEL_SDK_DISABLED", "TRUE"), ("OTEL_TRACES_EXPORTER", "none"), ("OTEL_TRACES_EXPORTER", "zipkin")] {
+        for off in [
+            ("OTEL_SDK_DISABLED", "TRUE"),
+            ("OTEL_TRACES_EXPORTER", "none"),
+            ("OTEL_TRACES_EXPORTER", "zipkin"),
+        ] {
             assert_eq!(ExportConfig::from_env(env(&[on[0], off])), None, "{off:?}");
         }
     }
@@ -745,23 +929,47 @@ mod tests {
     fn export_config_reads_the_standard_variables() {
         let c = ExportConfig::from_env(env(&[
             ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://generic:4317"),
-            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "https://traces.example.com"),
-            ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=Bearer%20abc, x-team = ops"),
+            (
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                "https://traces.example.com",
+            ),
+            (
+                "OTEL_EXPORTER_OTLP_HEADERS",
+                "authorization=Bearer%20abc, x-team = ops",
+            ),
             ("OTEL_EXPORTER_OTLP_TIMEOUT", "2500"),
-            ("OTEL_RESOURCE_ATTRIBUTES", "service.name=ignored,deployment.environment=prod,broken"),
+            (
+                "OTEL_RESOURCE_ATTRIBUTES",
+                "service.name=ignored,deployment.environment=prod,broken",
+            ),
             ("OTEL_SERVICE_NAME", "edge"),
             ("OTEL_TRACES_SAMPLER", "parentbased_traceidratio"),
             ("OTEL_TRACES_SAMPLER_ARG", "0.25"),
         ]))
         .unwrap();
         assert_eq!(c.endpoint, "https://traces.example.com");
-        assert_eq!(c.headers, vec![("authorization".into(), "Bearer abc".into()), ("x-team".into(), "ops".into())]);
+        assert_eq!(
+            c.headers,
+            vec![
+                ("authorization".into(), "Bearer abc".into()),
+                ("x-team".into(), "ops".into())
+            ]
+        );
         assert_eq!(c.timeout, Duration::from_millis(2500));
         assert_eq!(
             c.resource,
-            vec![("service.name".into(), "edge".into()), ("deployment.environment".into(), "prod".into())]
+            vec![
+                ("service.name".into(), "edge".into()),
+                ("deployment.environment".into(), "prod".into())
+            ]
         );
-        assert_eq!(c.sampler, Sampler { parent_based: true, root: RootSampler::Ratio(RATIO_SPACE / 4) });
+        assert_eq!(
+            c.sampler,
+            Sampler {
+                parent_based: true,
+                root: RootSampler::Ratio(RATIO_SPACE / 4)
+            }
+        );
     }
 
     #[test]
@@ -771,9 +979,17 @@ mod tests {
             ("OTEL_RESOURCE_ATTRIBUTES", "service.name=gw"),
         ]))
         .unwrap();
-        assert_eq!(from_attrs.resource, vec![("service.name".into(), "gw".into())]);
-        let default = ExportConfig::from_env(env(&[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c:4317")])).unwrap();
-        assert_eq!(default.resource, vec![("service.name".into(), DEFAULT_SERVICE_NAME.into())]);
+        assert_eq!(
+            from_attrs.resource,
+            vec![("service.name".into(), "gw".into())]
+        );
+        let default =
+            ExportConfig::from_env(env(&[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c:4317")]))
+                .unwrap();
+        assert_eq!(
+            default.resource,
+            vec![("service.name".into(), DEFAULT_SERVICE_NAME.into())]
+        );
     }
 
     #[test]
@@ -805,7 +1021,11 @@ mod tests {
                 &self,
                 request: tonic::Request<ExportTraceServiceRequest>,
             ) -> Result<tonic::Response<ExportTraceServiceResponse>, tonic::Status> {
-                let auth = request.metadata().get("authorization").and_then(|v| v.to_str().ok()).map(str::to_string);
+                let auth = request
+                    .metadata()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
                 let _ = self.0.send((auth, request.into_inner()));
                 Ok(tonic::Response::new(ExportTraceServiceResponse::default()))
             }
@@ -819,25 +1039,37 @@ mod tests {
             let (tx, mut rx) = mpsc::unbounded_channel();
             let (addr_tx, addr_rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                tokio::runtime::Runtime::new().unwrap().block_on(async move {
-                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                    addr_tx.send(listener.local_addr().unwrap()).unwrap();
-                    tonic::transport::Server::builder()
-                        .add_service(TraceServiceServer::new(Fake(tx)))
-                        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-                        .await
-                        .unwrap();
-                })
+                tokio::runtime::Runtime::new()
+                    .unwrap()
+                    .block_on(async move {
+                        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                        tonic::transport::Server::builder()
+                            .add_service(TraceServiceServer::new(Fake(tx)))
+                            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
+                                listener,
+                            ))
+                            .await
+                            .unwrap();
+                    })
             });
             let addr = addr_rx.recv().unwrap();
 
-            let tracer: &'static Tracer = Box::leak(Box::new(Tracer::new(sampler("always_on", None))));
+            let tracer: &'static Tracer =
+                Box::leak(Box::new(Tracer::new(sampler("always_on", None))));
             for _ in 0..BATCH_SIZE {
                 let span = tracer.start(&headers(None), &info());
                 tracer.enqueue(finished(span.record.as_ref().unwrap(), 200, Duration::ZERO));
             }
-            let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap();
-            let exporter = spawn_exporter(tracer, endpoint, tonic::metadata::MetadataMap::new(), resource(&[])).unwrap();
+            let endpoint =
+                tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap();
+            let exporter = spawn_exporter(
+                tracer,
+                endpoint,
+                tonic::metadata::MetadataMap::new(),
+                resource(&[]),
+            )
+            .unwrap();
 
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             let received = loop {
@@ -848,7 +1080,10 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline, "nothing exported");
                 std::thread::sleep(Duration::from_millis(20));
             };
-            assert_eq!(received.resource_spans[0].scope_spans[0].spans.len(), BATCH_SIZE);
+            assert_eq!(
+                received.resource_spans[0].scope_spans[0].spans.len(),
+                BATCH_SIZE
+            );
         }
 
         #[tokio::test]
@@ -863,26 +1098,41 @@ mod tests {
             );
 
             // A leaked tracer stands in for the process-wide one.
-            let tracer: &'static Tracer = Box::leak(Box::new(Tracer::new(sampler("always_on", None))));
+            let tracer: &'static Tracer =
+                Box::leak(Box::new(Tracer::new(sampler("always_on", None))));
             for _ in 0..BATCH_SIZE + 1 {
                 let span = tracer.start(&headers(Some(PARENT)), &info());
-                tracer.enqueue(finished(span.record.as_ref().unwrap(), 200, Duration::from_millis(1)));
+                tracer.enqueue(finished(
+                    span.record.as_ref().unwrap(),
+                    200,
+                    Duration::from_millis(1),
+                ));
             }
-            let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap().connect_lazy();
+            let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+                .unwrap()
+                .connect_lazy();
             let meta = metadata(&[("authorization".into(), "Bearer t".into())]).unwrap();
             let res = resource(&[("service.name".into(), "edge".into())]);
             tokio::spawn(export_loop(tracer, channel, meta, res));
 
             let mut spans = 0;
             while spans < BATCH_SIZE + 1 {
-                let (auth, req) = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+                let (auth, req) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(auth.as_deref(), Some("Bearer t"));
                 let rs = &req.resource_spans[0];
                 let service = &rs.resource.as_ref().unwrap().attributes[0];
                 assert_eq!(service.key, "service.name");
                 let batch = &rs.scope_spans[0].spans;
                 assert!(batch.len() <= BATCH_SIZE);
-                assert!(batch.iter().all(|s| s.trace_id == parse_traceparent(PARENT.as_bytes()).unwrap().trace_id));
+                assert!(
+                    batch
+                        .iter()
+                        .all(|s| s.trace_id
+                            == parse_traceparent(PARENT.as_bytes()).unwrap().trace_id)
+                );
                 spans += batch.len();
             }
             assert_eq!(spans, BATCH_SIZE + 1);

@@ -3,46 +3,51 @@ pub mod compiler;
 mod conformance_tests;
 pub mod gateway_types;
 mod grpc_server;
-mod triggers;
 pub mod leader_election;
 pub mod reconcilers;
-pub mod status;
 pub mod registry;
 pub mod rollout;
+pub mod status;
 pub mod store;
+mod triggers;
 
 use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::{Secret, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::api::Api;
-use kube::runtime::reflector::ObjectRef;
 use kube::runtime::Controller;
+use kube::runtime::reflector::ObjectRef;
 use minkgw_types::proto::minkgw::config::v1::config_distribution_server::ConfigDistributionServer;
 use minkgw_types::*;
 use tokio::sync::watch;
 
-use crate::gateway_types::{GRPCRoute, Gateway, GatewayClass, HTTPRoute, ListenerSet, ReferenceGrant, TCPRoute, TLSRoute, UDPRoute};
 use crate::gateway_types::BackendTLSPolicy;
+use crate::gateway_types::{
+    GRPCRoute, Gateway, GatewayClass, HTTPRoute, ListenerSet, ReferenceGrant, TCPRoute, TLSRoute,
+    UDPRoute,
+};
+use crate::reconcilers::ReconcileContext;
 use crate::reconcilers::backend_tls_policy::reconcile_backend_tls_policy;
 use crate::reconcilers::configmap::{reconcile_configmap, reconcile_configmap_inner};
 use crate::reconcilers::endpointslice::reconcile_endpointslice;
+use crate::reconcilers::endpointslice::reconcile_endpointslice_inner;
 use crate::reconcilers::gateway::reconcile_gateway;
 use crate::reconcilers::gateway_class::reconcile_gateway_class;
 use crate::reconcilers::grpc_route::reconcile_grpc_route;
 use crate::reconcilers::http_route::reconcile_http_route;
+use crate::reconcilers::l4_route::reconcile_l4_route;
 use crate::reconcilers::listener_set::reconcile_listener_set;
 use crate::reconcilers::namespace::reconcile_namespace;
 use crate::reconcilers::reference_grant::reconcile_reference_grant;
 use crate::reconcilers::secret::{reconcile_inner as reconcile_secret_inner, reconcile_secret};
 use crate::reconcilers::service::reconcile_service;
-use crate::reconcilers::l4_route::reconcile_l4_route;
 use crate::reconcilers::tls_route::reconcile_tls_route;
-use crate::reconcilers::ReconcileContext;
-use crate::reconcilers::endpointslice::reconcile_endpointslice_inner;
 use crate::registry::{cache_then, controller, gone_map, spawn, spec_controller};
 use crate::store::{ConfigStore, Event, RouteKind};
-use crate::triggers::{backend_tls_policies_for, gateways_for, listener_sets_for, on_events, routes_for, RouteRefs};
+use crate::triggers::{
+    RouteRefs, backend_tls_policies_for, gateways_for, listener_sets_for, on_events, routes_for,
+};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -91,7 +96,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .expect("failed to build compilation runtime");
             rt.block_on(async move {
                 compiler::compilation_loop(comp_store, comp_tx).await;
-                log::error!("BUG: compilation_loop exited — no more configs will be sent to data planes");
+                log::error!(
+                    "BUG: compilation_loop exited — no more configs will be sent to data planes"
+                );
             });
         })
         .expect("failed to spawn compilation thread");
@@ -111,7 +118,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         spec_controller::<GatewayClass>(&client),
         reconcile_gateway_class,
         ctx.clone(),
-        Some(Arc::new(|store: &ConfigStore, _ns: Option<&str>, name: &str| reconcilers::gateway_class::forget(store, name))),
+        Some(Arc::new(
+            |store: &ConfigStore, _ns: Option<&str>, name: &str| {
+                reconcilers::gateway_class::forget(store, name)
+            },
+        )),
     );
 
     // Gateway: owns its provisioned Service/Deployment; re-run on the
@@ -121,85 +132,156 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // as store events.
     let gw_ctrl = spec_controller::<Gateway>(&client)
         .owns(Api::<Service>::all(client.clone()), Default::default())
-        .owns(Api::<k8s_openapi::api::apps::v1::Deployment>::all(client.clone()), Default::default());
+        .owns(
+            Api::<k8s_openapi::api::apps::v1::Deployment>::all(client.clone()),
+            Default::default(),
+        );
     let gw_reader_for_cm = gw_ctrl.store();
     let gw_reader_for_secret = gw_ctrl.store();
     let gw_reader_for_eps = gw_ctrl.store();
     let gw_reader_for_events = gw_ctrl.store();
     let gw_event_store = ctx.store.clone();
     let gw_ctrl = gw_ctrl
-        .watches(Api::<k8s_openapi::api::core::v1::ConfigMap>::all(client.clone()), Default::default(), cache_then(ctx.store.clone(), reconcile_configmap_inner, move |cm| {
-            let (Some(ns), Some(name)) = (cm.metadata.namespace.as_deref(), cm.metadata.name.as_deref()) else {
-                return Vec::new();
-            };
-            gw_reader_for_cm
-                .state()
-                .iter()
-                .filter(|gw| gateway_references_ca_config_map(gw, ns, name))
-                .map(|gw| ObjectRef::from_obj(gw.as_ref()))
-                .collect::<Vec<_>>()
-        }))
-        .watches(Api::<Secret>::all(client.clone()), Default::default(), cache_then(ctx.store.clone(), reconcile_secret_inner, move |secret| {
-            let (Some(ns), Some(name)) = (secret.metadata.namespace.as_deref(), secret.metadata.name.as_deref()) else {
-                return Vec::new();
-            };
-            // The gRPC TLS material is copied into every Gateway's namespace, so
-            // rotating it re-provisions them all.
-            let tls_source = reconcilers::gateway::dataplane_template().is_grpc_tls_source(ns, name);
-            gw_reader_for_secret
-                .state()
-                .iter()
-                .filter(|gw| tls_source || gateway_references_client_cert_secret(gw, ns, name))
-                .map(|gw| ObjectRef::from_obj(gw.as_ref()))
-                .collect::<Vec<_>>()
-        }))
-        .watches(Api::<EndpointSlice>::all(client.clone()), Default::default(), cache_then(ctx.store.clone(), reconcile_endpointslice_inner, move |eps| {
-            gateways_for_endpointslice(eps, || gw_reader_for_eps.state())
-        }))
-        .reconcile_on(on_events(&ctx.store, gw_reader_for_events, move |event, reader| {
-            gateways_for(event, &reader.state(), &gw_event_store)
-        }));
+        .watches(
+            Api::<k8s_openapi::api::core::v1::ConfigMap>::all(client.clone()),
+            Default::default(),
+            cache_then(ctx.store.clone(), reconcile_configmap_inner, move |cm| {
+                let (Some(ns), Some(name)) = (
+                    cm.metadata.namespace.as_deref(),
+                    cm.metadata.name.as_deref(),
+                ) else {
+                    return Vec::new();
+                };
+                gw_reader_for_cm
+                    .state()
+                    .iter()
+                    .filter(|gw| gateway_references_ca_config_map(gw, ns, name))
+                    .map(|gw| ObjectRef::from_obj(gw.as_ref()))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .watches(
+            Api::<Secret>::all(client.clone()),
+            Default::default(),
+            cache_then(ctx.store.clone(), reconcile_secret_inner, move |secret| {
+                let (Some(ns), Some(name)) = (
+                    secret.metadata.namespace.as_deref(),
+                    secret.metadata.name.as_deref(),
+                ) else {
+                    return Vec::new();
+                };
+                // The gRPC TLS material is copied into every Gateway's namespace, so
+                // rotating it re-provisions them all.
+                let tls_source =
+                    reconcilers::gateway::dataplane_template().is_grpc_tls_source(ns, name);
+                gw_reader_for_secret
+                    .state()
+                    .iter()
+                    .filter(|gw| tls_source || gateway_references_client_cert_secret(gw, ns, name))
+                    .map(|gw| ObjectRef::from_obj(gw.as_ref()))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .watches(
+            Api::<EndpointSlice>::all(client.clone()),
+            Default::default(),
+            cache_then(
+                ctx.store.clone(),
+                reconcile_endpointslice_inner,
+                move |eps| gateways_for_endpointslice(eps, || gw_reader_for_eps.state()),
+            ),
+        )
+        .reconcile_on(on_events(
+            &ctx.store,
+            gw_reader_for_events,
+            move |event, reader| gateways_for(event, &reader.state(), &gw_event_store),
+        ));
     let gw_reader = spawn(
         "Gateway",
         gw_ctrl,
         reconcile_gateway,
         ctx.clone(),
-        Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| {
-            let key = crate::store::NamespacedName { namespace: ns.unwrap_or_default().to_string(), name: name.to_string() };
-            store.gateway_tls.remove(&key);
-            let removed = store.remove_and_notify(&store.gateways, &key).is_some();
-            if removed {
-                store.publish(Event::Gateway(key));
-            }
-            removed
-        })),
+        Some(Arc::new(
+            |store: &ConfigStore, ns: Option<&str>, name: &str| {
+                let key = crate::store::NamespacedName {
+                    namespace: ns.unwrap_or_default().to_string(),
+                    name: name.to_string(),
+                };
+                store.gateway_tls.remove(&key);
+                let removed = store.remove_and_notify(&store.gateways, &key).is_some();
+                if removed {
+                    store.publish(Event::Gateway(key));
+                }
+                removed
+            },
+        )),
     );
 
     let ls_ctrl = spec_controller::<ListenerSet>(&client);
     let ls_event_reader = ls_ctrl.store();
-    let ls_ctrl = ls_ctrl.reconcile_on(on_events(&ctx.store, ls_event_reader, |event, reader| listener_sets_for(event, &reader.state())));
+    let ls_ctrl = ls_ctrl.reconcile_on(on_events(&ctx.store, ls_event_reader, |event, reader| {
+        listener_sets_for(event, &reader.state())
+    }));
     let ls_reader = spawn(
         "ListenerSet",
         ls_ctrl,
         reconcile_listener_set,
         ctx.clone(),
-        Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| {
-            let key = crate::store::NamespacedName { namespace: ns.unwrap_or_default().to_string(), name: name.to_string() };
-            match store.remove_and_notify(&store.listener_sets, &key) {
-                Some((_, gone)) => {
-                    store.publish(Event::ListenerSet { key, parent: gone.parent_gateway });
-                    true
+        Some(Arc::new(
+            |store: &ConfigStore, ns: Option<&str>, name: &str| {
+                let key = crate::store::NamespacedName {
+                    namespace: ns.unwrap_or_default().to_string(),
+                    name: name.to_string(),
+                };
+                match store.remove_and_notify(&store.listener_sets, &key) {
+                    Some((_, gone)) => {
+                        store.publish(Event::ListenerSet {
+                            key,
+                            parent: gone.parent_gateway,
+                        });
+                        true
+                    }
+                    None => false,
                 }
-                None => false,
-            }
-        })),
+            },
+        )),
     );
 
-    let hr_reader = spawn("HTTPRoute", route_controller::<HTTPRoute>(&client, &ctx.store), reconcile_http_route, ctx.clone(), Some(gone_route(|s| &s.http_routes, RouteKind::Http)));
-    let grpc_reader = spawn("GRPCRoute", route_controller::<GRPCRoute>(&client, &ctx.store), reconcile_grpc_route, ctx.clone(), Some(gone_route(|s| &s.grpc_routes, RouteKind::Grpc)));
-    let tls_reader = spawn("TLSRoute", route_controller::<TLSRoute>(&client, &ctx.store), reconcile_tls_route, ctx.clone(), Some(gone_route(|s| &s.tls_routes, RouteKind::Tls)));
-    let tcp_reader = spawn("TCPRoute", route_controller::<TCPRoute>(&client, &ctx.store), reconcile_l4_route::<TCPRoute>, ctx.clone(), Some(gone_route(|s| &s.tcp_routes, RouteKind::Tcp)));
-    let udp_reader = spawn("UDPRoute", route_controller::<UDPRoute>(&client, &ctx.store), reconcile_l4_route::<UDPRoute>, ctx.clone(), Some(gone_route(|s| &s.udp_routes, RouteKind::Udp)));
+    let hr_reader = spawn(
+        "HTTPRoute",
+        route_controller::<HTTPRoute>(&client, &ctx.store),
+        reconcile_http_route,
+        ctx.clone(),
+        Some(gone_route(|s| &s.http_routes, RouteKind::Http)),
+    );
+    let grpc_reader = spawn(
+        "GRPCRoute",
+        route_controller::<GRPCRoute>(&client, &ctx.store),
+        reconcile_grpc_route,
+        ctx.clone(),
+        Some(gone_route(|s| &s.grpc_routes, RouteKind::Grpc)),
+    );
+    let tls_reader = spawn(
+        "TLSRoute",
+        route_controller::<TLSRoute>(&client, &ctx.store),
+        reconcile_tls_route,
+        ctx.clone(),
+        Some(gone_route(|s| &s.tls_routes, RouteKind::Tls)),
+    );
+    let tcp_reader = spawn(
+        "TCPRoute",
+        route_controller::<TCPRoute>(&client, &ctx.store),
+        reconcile_l4_route::<TCPRoute>,
+        ctx.clone(),
+        Some(gone_route(|s| &s.tcp_routes, RouteKind::Tcp)),
+    );
+    let udp_reader = spawn(
+        "UDPRoute",
+        route_controller::<UDPRoute>(&client, &ctx.store),
+        reconcile_l4_route::<UDPRoute>,
+        ctx.clone(),
+        Some(gone_route(|s| &s.udp_routes, RouteKind::Udp)),
+    );
 
     // Caches the routes, Gateways and ListenerSets read from: each publishes
     // its own event on change.
@@ -208,22 +290,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         controller::<k8s_openapi::api::core::v1::Namespace>(&client),
         reconcile_namespace,
         ctx.clone(),
-        Some(Arc::new(|store: &ConfigStore, _ns: Option<&str>, name: &str| reconcilers::namespace::forget(store, name))),
+        Some(Arc::new(
+            |store: &ConfigStore, _ns: Option<&str>, name: &str| {
+                reconcilers::namespace::forget(store, name)
+            },
+        )),
     );
     let rg_reader = spawn(
         "ReferenceGrant",
         spec_controller::<ReferenceGrant>(&client),
         reconcile_reference_grant,
         ctx.clone(),
-        Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| {
-            let namespace = ns.unwrap_or_default().to_string();
-            let key = crate::store::NamespacedName { namespace: namespace.clone(), name: name.to_string() };
-            let removed = store.remove_and_notify(&store.reference_grants, &key).is_some();
-            if removed {
-                store.publish(Event::ReferenceGrant { namespace });
-            }
-            removed
-        })),
+        Some(Arc::new(
+            |store: &ConfigStore, ns: Option<&str>, name: &str| {
+                let namespace = ns.unwrap_or_default().to_string();
+                let key = crate::store::NamespacedName {
+                    namespace: namespace.clone(),
+                    name: name.to_string(),
+                };
+                let removed = store
+                    .remove_and_notify(&store.reference_grants, &key)
+                    .is_some();
+                if removed {
+                    store.publish(Event::ReferenceGrant { namespace });
+                }
+                removed
+            },
+        )),
     );
     // EndpointSlices are keyed by their Service; the eviction hook only knows the
     // slice name, so deleted slices are reconciled away by the periodic prune of
@@ -241,7 +334,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         controller::<Service>(&client),
         reconcile_service,
         ctx.clone(),
-        Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| reconcilers::service::forget(store, ns.unwrap_or_default(), name))),
+        Some(Arc::new(
+            |store: &ConfigStore, ns: Option<&str>, name: &str| {
+                reconcilers::service::forget(store, ns.unwrap_or_default(), name)
+            },
+        )),
     );
 
     // BackendTLSPolicy: re-run when the ConfigMap holding its CA changes, and
@@ -251,40 +348,68 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let btls_cm_reader = btls_ctrl.store();
     let btls_event_reader = btls_ctrl.store();
     let btls_ctrl = btls_ctrl
-        .watches(Api::<k8s_openapi::api::core::v1::ConfigMap>::all(client.clone()), Default::default(), cache_then(ctx.store.clone(), reconcile_configmap_inner, move |cm| {
-            let (Some(ns), Some(name)) = (cm.metadata.namespace.as_deref(), cm.metadata.name.as_deref()) else {
-                return Vec::new();
-            };
-            btls_cm_reader
-                .state()
-                .iter()
-                .filter(|p| {
-                    p.metadata.namespace.as_deref() == Some(ns)
-                        && p.spec.validation.ca_certificate_refs.iter().any(|r| {
-                            r.name == name && (r.kind.is_empty() || r.kind == "ConfigMap") && r.group.is_empty()
-                        })
-                })
-                .map(|p| ObjectRef::from_obj(p.as_ref()))
-                .collect::<Vec<_>>()
-        }))
-        .reconcile_on(on_events(&ctx.store, btls_event_reader, |event, reader| backend_tls_policies_for(event, &reader.state())));
-    let btls_reader = spawn("BackendTLSPolicy", btls_ctrl, reconcile_backend_tls_policy, ctx.clone(), Some(gone_policy("BackendTLSPolicy", |s| &s.backend_tls_policies)));
+        .watches(
+            Api::<k8s_openapi::api::core::v1::ConfigMap>::all(client.clone()),
+            Default::default(),
+            cache_then(ctx.store.clone(), reconcile_configmap_inner, move |cm| {
+                let (Some(ns), Some(name)) = (
+                    cm.metadata.namespace.as_deref(),
+                    cm.metadata.name.as_deref(),
+                ) else {
+                    return Vec::new();
+                };
+                btls_cm_reader
+                    .state()
+                    .iter()
+                    .filter(|p| {
+                        p.metadata.namespace.as_deref() == Some(ns)
+                            && p.spec.validation.ca_certificate_refs.iter().any(|r| {
+                                r.name == name
+                                    && (r.kind.is_empty() || r.kind == "ConfigMap")
+                                    && r.group.is_empty()
+                            })
+                    })
+                    .map(|p| ObjectRef::from_obj(p.as_ref()))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .reconcile_on(on_events(&ctx.store, btls_event_reader, |event, reader| {
+            backend_tls_policies_for(event, &reader.state())
+        }));
+    let btls_reader = spawn(
+        "BackendTLSPolicy",
+        btls_ctrl,
+        reconcile_backend_tls_policy,
+        ctx.clone(),
+        Some(gone_policy("BackendTLSPolicy", |s| &s.backend_tls_policies)),
+    );
 
     let cm_reader = spawn(
         "ConfigMap",
         controller::<k8s_openapi::api::core::v1::ConfigMap>(&client),
         reconcile_configmap,
         ctx.clone(),
-        Some(Arc::new(|store: &ConfigStore, ns: Option<&str>, name: &str| {
-            let key = crate::store::NamespacedName { namespace: ns.unwrap_or_default().to_string(), name: name.to_string() };
-            let removed = store.config_maps.remove(&key).is_some();
-            if removed {
-                store.notify_change();
-            }
-            removed
-        })),
+        Some(Arc::new(
+            |store: &ConfigStore, ns: Option<&str>, name: &str| {
+                let key = crate::store::NamespacedName {
+                    namespace: ns.unwrap_or_default().to_string(),
+                    name: name.to_string(),
+                };
+                let removed = store.config_maps.remove(&key).is_some();
+                if removed {
+                    store.notify_change();
+                }
+                removed
+            },
+        )),
     );
-    let secret_reader = spawn("Secret", controller::<Secret>(&client), reconcile_secret, ctx.clone(), Some(gone_map(|s| &s.secrets)));
+    let secret_reader = spawn(
+        "Secret",
+        controller::<Secret>(&client),
+        reconcile_secret,
+        ctx.clone(),
+        Some(gone_map(|s| &s.secrets)),
+    );
 
     // Periodic store pruning. kube-rs doesn't always emit ObjectNotFound for
     // deleted objects (e.g. deleted with no requeue pending), so every two
@@ -411,7 +536,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let mut buf = [0u8; 512];
                     let n = stream.read(&mut buf).await.unwrap_or(0);
                     let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
-                    let response = if req.starts_with("GET /healthz") || req.starts_with("GET /readyz") {
+                    let response = if req.starts_with("GET /healthz")
+                        || req.starts_with("GET /readyz")
+                    {
                         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_string()
                     } else if req.starts_with("GET /metrics") {
                         let body = crate::registry::STATS.render();
@@ -479,7 +606,9 @@ struct PruneReaders {
 }
 
 /// Live (namespace, name) pairs from a reflector store.
-fn live_names<K>(reader: &kube::runtime::reflector::Store<K>) -> std::collections::HashSet<(String, String)>
+fn live_names<K>(
+    reader: &kube::runtime::reflector::Store<K>,
+) -> std::collections::HashSet<(String, String)>
 where
     K: kube::Resource<DynamicType = ()> + Clone + 'static,
 {
@@ -532,23 +661,51 @@ impl PruneReaders {
     /// One prune cycle. Returns how many entries were removed.
     fn prune(&self, store: &ConfigStore) -> usize {
         let mut pruned = 0;
-        pruned += prune_map(&store.http_routes, &live_names(&self.http_routes), "HTTPRoute");
+        pruned += prune_map(
+            &store.http_routes,
+            &live_names(&self.http_routes),
+            "HTTPRoute",
+        );
         pruned += prune_map(&store.gateways, &live_names(&self.gateways), "Gateway");
-        pruned += prune_map(&store.listener_sets, &live_names(&self.listener_sets), "ListenerSet");
-        pruned += prune_map(&store.reference_grants, &live_names(&self.reference_grants), "ReferenceGrant");
-        pruned += prune_map(&store.grpc_routes, &live_names(&self.grpc_routes), "GRPCRoute");
+        pruned += prune_map(
+            &store.listener_sets,
+            &live_names(&self.listener_sets),
+            "ListenerSet",
+        );
+        pruned += prune_map(
+            &store.reference_grants,
+            &live_names(&self.reference_grants),
+            "ReferenceGrant",
+        );
+        pruned += prune_map(
+            &store.grpc_routes,
+            &live_names(&self.grpc_routes),
+            "GRPCRoute",
+        );
         pruned += prune_map(&store.tls_routes, &live_names(&self.tls_routes), "TLSRoute");
         pruned += prune_map(&store.tcp_routes, &live_names(&self.tcp_routes), "TCPRoute");
         pruned += prune_map(&store.udp_routes, &live_names(&self.udp_routes), "UDPRoute");
-        pruned += prune_map(&store.backend_tls_policies, &live_names(&self.backend_tls_policies), "BackendTLSPolicy");
+        pruned += prune_map(
+            &store.backend_tls_policies,
+            &live_names(&self.backend_tls_policies),
+            "BackendTLSPolicy",
+        );
         // Secrets/ConfigMaps deleted from Kubernetes must not linger in memory.
         pruned += prune_map(&store.secrets, &live_names(&self.secrets), "Secret");
-        pruned += prune_map(&store.config_maps, &live_names(&self.config_maps), "ConfigMap");
+        pruned += prune_map(
+            &store.config_maps,
+            &live_names(&self.config_maps),
+            "ConfigMap",
+        );
 
         // GatewayClass is cluster-scoped and keyed by name.
         let live_gc: std::collections::HashSet<String> = {
             use kube::ResourceExt;
-            self.gateway_classes.state().iter().map(|gc| gc.name_any()).collect()
+            self.gateway_classes
+                .state()
+                .iter()
+                .map(|gc| gc.name_any())
+                .collect()
         };
         let stale: Vec<String> = store
             .gateway_classes
@@ -610,30 +767,48 @@ where
 {
     let ctrl = spec_controller::<K>(client);
     let reader = ctrl.store();
-    ctrl.reconcile_on(on_events(store, reader, |event, reader| routes_for(event, &reader.state())))
+    ctrl.reconcile_on(on_events(store, reader, |event, reader| {
+        routes_for(event, &reader.state())
+    }))
 }
 
 /// Eviction hook for a route kind: drop the state and tell its parents.
-fn gone_route<S>(map: fn(&ConfigStore) -> &dashmap::DashMap<crate::store::NamespacedName, S>, kind: RouteKind) -> registry::Gone
+fn gone_route<S>(
+    map: fn(&ConfigStore) -> &dashmap::DashMap<crate::store::NamespacedName, S>,
+    kind: RouteKind,
+) -> registry::Gone
 where
     S: crate::store::RouteState + Send + Sync + 'static,
 {
     Arc::new(move |store, ns, name| {
-        let key = crate::store::NamespacedName { namespace: ns.unwrap_or_default().to_string(), name: name.to_string() };
+        let key = crate::store::NamespacedName {
+            namespace: ns.unwrap_or_default().to_string(),
+            name: name.to_string(),
+        };
         reconcilers::remove_route(store, map(store), kind, &key)
     })
 }
 
 /// Eviction hook for a policy kind: drop the state and tell its siblings.
-fn gone_policy<S>(kind: &'static str, map: fn(&ConfigStore) -> &dashmap::DashMap<crate::store::NamespacedName, S>) -> registry::Gone
+fn gone_policy<S>(
+    kind: &'static str,
+    map: fn(&ConfigStore) -> &dashmap::DashMap<crate::store::NamespacedName, S>,
+) -> registry::Gone
 where
     S: reconcilers::policy_common::PolicyState + Send + Sync + 'static,
 {
     Arc::new(move |store, ns, name| {
-        let key = crate::store::NamespacedName { namespace: ns.unwrap_or_default().to_string(), name: name.to_string() };
+        let key = crate::store::NamespacedName {
+            namespace: ns.unwrap_or_default().to_string(),
+            name: name.to_string(),
+        };
         match store.remove_and_notify(map(store), &key) {
             Some((_, gone)) => {
-                store.publish(Event::Policy { kind, key, target: gone.target().clone() });
+                store.publish(Event::Policy {
+                    kind,
+                    key,
+                    target: gone.target().clone(),
+                });
                 true
             }
             None => false,
@@ -647,10 +822,7 @@ where
 /// without snapshotting the Gateway reflector cache. Only consults
 /// `load_gateways` when `LABEL_GATEWAY_NAME` carries an encoded long-name label
 /// (`is_encoded_gateway_label`, using `_` which is forbidden in Gateway names).
-fn gateways_for_endpointslice<F>(
-    eps: &EndpointSlice,
-    load_gateways: F,
-) -> Vec<ObjectRef<Gateway>>
+fn gateways_for_endpointslice<F>(eps: &EndpointSlice, load_gateways: F) -> Vec<ObjectRef<Gateway>>
 where
     F: FnOnce() -> Vec<Arc<Gateway>>,
 {
@@ -668,11 +840,9 @@ where
         .into_iter()
         .filter(|gw| {
             gw.metadata.namespace.as_deref() == Some(ns.as_str())
-                && gw
-                    .metadata
-                    .name
-                    .as_deref()
-                    .is_some_and(|gw_name| reconcilers::provisioner::label_gateway_name(gw_name) == *label_name)
+                && gw.metadata.name.as_deref().is_some_and(|gw_name| {
+                    reconcilers::provisioner::label_gateway_name(gw_name) == *label_name
+                })
         })
         .map(|gw| ObjectRef::from_obj(gw.as_ref()))
         .collect()

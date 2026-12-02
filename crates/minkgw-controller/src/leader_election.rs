@@ -23,12 +23,15 @@ impl LeaderElectionConfig {
     /// - `LEASE_NAMESPACE` overrides the namespace (default: read from service account token)
     /// - `HOSTNAME` provides the holder identity (default: `unknown`)
     pub fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
-        let lease_name = std::env::var("LEASE_NAME").unwrap_or_else(|_| DEFAULT_LEASE_NAME.to_string());
+        let lease_name =
+            std::env::var("LEASE_NAME").unwrap_or_else(|_| DEFAULT_LEASE_NAME.to_string());
 
-        let namespace = std::env::var("LEASE_NAMESPACE").or_else(|_| {
-            std::fs::read_to_string("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
-                .map(|s| s.trim().to_string())
-        }).unwrap_or_else(|_| "default".to_string());
+        let namespace = std::env::var("LEASE_NAMESPACE")
+            .or_else(|_| {
+                std::fs::read_to_string("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+                    .map(|s| s.trim().to_string())
+            })
+            .unwrap_or_else(|_| "default".to_string());
 
         let identity = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string());
 
@@ -58,7 +61,9 @@ async fn try_acquire_or_renew(
     match with_write_timeout("lease get", leases.get(lease_name)).await {
         Ok(existing) => {
             let spec = existing.spec.as_ref();
-            let holder = spec.and_then(|s| s.holder_identity.as_deref()).unwrap_or("");
+            let holder = spec
+                .and_then(|s| s.holder_identity.as_deref())
+                .unwrap_or("");
 
             if holder == identity {
                 // We already hold it -- renew.
@@ -82,7 +87,9 @@ async fn try_acquire_or_renew(
 
             // Someone else holds it (or it was released). Check whether it is free.
             let renew_time = spec.and_then(|s| s.renew_time.as_ref()).map(|t| t.0);
-            let duration = spec.and_then(|s| s.lease_duration_seconds).unwrap_or(LEASE_DURATION_SECONDS);
+            let duration = spec
+                .and_then(|s| s.lease_duration_seconds)
+                .unwrap_or(LEASE_DURATION_SECONDS);
             let now = k8s_openapi::jiff::Timestamp::now();
             if !lease_is_free(holder, renew_time, duration, now) {
                 return Ok(false);
@@ -126,7 +133,11 @@ async fn try_acquire_or_renew(
                     ..Default::default()
                 }),
             };
-            with_write_timeout("lease create", leases.create(&PostParams::default(), &lease)).await?;
+            with_write_timeout(
+                "lease create",
+                leases.create(&PostParams::default(), &lease),
+            )
+            .await?;
             Ok(true)
         }
         Err(e) => Err(Box::new(e)),
@@ -240,7 +251,10 @@ pub async fn acquire_lease(
                 tokio::time::sleep(std::time::Duration::from_secs(RENEWAL_INTERVAL_SECS)).await;
             }
             Err(e) => {
-                log::warn!("leader election: lease acquisition error: {}, retrying...", e);
+                log::warn!(
+                    "leader election: lease acquisition error: {}, retrying...",
+                    e
+                );
                 tokio::time::sleep(std::time::Duration::from_secs(RENEWAL_INTERVAL_SECS)).await;
             }
         }
@@ -295,7 +309,11 @@ pub fn spawn_renewal_task(
             match outcome {
                 0 => {
                     consecutive_failures = 0;
-                    log::debug!("leader election: renewed lease {}/{}", namespace, lease_name);
+                    log::debug!(
+                        "leader election: renewed lease {}/{}",
+                        namespace,
+                        lease_name
+                    );
                 }
                 1 => {
                     // Someone else holds the lease. During upgrades, the old pod
@@ -405,13 +423,33 @@ mod tests {
         // Released by the previous holder (client-go style): free at once.
         assert!(lease_is_free("", fresh, LEASE_DURATION_SECONDS, now));
         // Held and recently renewed: not free.
-        assert!(!lease_is_free("other-pod", fresh, LEASE_DURATION_SECONDS, now));
+        assert!(!lease_is_free(
+            "other-pod",
+            fresh,
+            LEASE_DURATION_SECONDS,
+            now
+        ));
         // Held but renewal older than the duration: free.
-        assert!(lease_is_free("other-pod", stale, LEASE_DURATION_SECONDS, now));
+        assert!(lease_is_free(
+            "other-pod",
+            stale,
+            LEASE_DURATION_SECONDS,
+            now
+        ));
         // Never renewed: free.
-        assert!(lease_is_free("other-pod", None, LEASE_DURATION_SECONDS, now));
+        assert!(lease_is_free(
+            "other-pod",
+            None,
+            LEASE_DURATION_SECONDS,
+            now
+        ));
         // A released lease with duration shortened to 1s expires immediately too.
-        assert!(lease_is_free("other-pod", Some(now - std::time::Duration::from_secs(1)), 1, now));
+        assert!(lease_is_free(
+            "other-pod",
+            Some(now - std::time::Duration::from_secs(1)),
+            1,
+            now
+        ));
     }
 
     #[test]

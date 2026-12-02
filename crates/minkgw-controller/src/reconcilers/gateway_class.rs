@@ -1,5 +1,5 @@
 use crate::gateway_types::GatewayClass;
-use crate::reconcilers::{ReconcileContext, ReconcileError, CONTROLLER_NAME};
+use crate::reconcilers::{CONTROLLER_NAME, ReconcileContext, ReconcileError};
 use crate::status;
 use crate::store::{Event, GatewayClassState};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
@@ -108,7 +108,10 @@ pub async fn reconcile_gateway_class(
         }
         Some((state, desired_conditions)) => {
             // Accept this GatewayClass; its Gateways re-run on the event.
-            if ctx.store.insert_and_notify(&ctx.store.gateway_classes, name.to_string(), state) {
+            if ctx
+                .store
+                .insert_and_notify(&ctx.store.gateway_classes, name.to_string(), state)
+            {
                 ctx.store.publish(Event::GatewayClass(name.to_string()));
             }
 

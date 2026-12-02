@@ -6,7 +6,9 @@
 
 use super::{ReconcileContext, ReconcileError};
 use crate::gateway_types::ReferenceGrant;
-use crate::store::{Event, NamespacedName, ReferenceGrantFrom, ReferenceGrantState, ReferenceGrantTo};
+use crate::store::{
+    Event, NamespacedName, ReferenceGrantFrom, ReferenceGrantState, ReferenceGrantTo,
+};
 use kube::runtime::controller::Action;
 use std::sync::Arc;
 
@@ -34,8 +36,13 @@ pub fn reconcile_reference_grant_inner(
 
     // Check for deletion -- if deletion_timestamp is set, remove from store
     if grant.metadata.deletion_timestamp.is_some() {
-        if store.remove_and_notify(&store.reference_grants, &key).is_some() {
-            store.publish(Event::ReferenceGrant { namespace: namespace.to_string() });
+        if store
+            .remove_and_notify(&store.reference_grants, &key)
+            .is_some()
+        {
+            store.publish(Event::ReferenceGrant {
+                namespace: namespace.to_string(),
+            });
         }
         return Ok(());
     }
@@ -70,7 +77,9 @@ pub fn reconcile_reference_grant_inner(
     };
 
     if store.insert_and_notify(&store.reference_grants, key, state) {
-        store.publish(Event::ReferenceGrant { namespace: namespace.to_string() });
+        store.publish(Event::ReferenceGrant {
+            namespace: namespace.to_string(),
+        });
     }
 
     Ok(())
@@ -138,7 +147,10 @@ mod tests {
             namespace: "backend-ns".to_string(),
             name: "allow-app".to_string(),
         };
-        let entry = store.reference_grants.get(&key).expect("grant should be stored");
+        let entry = store
+            .reference_grants
+            .get(&key)
+            .expect("grant should be stored");
         assert_eq!(entry.namespace, "backend-ns");
         assert_eq!(entry.from.len(), 1);
         assert_eq!(entry.from[0].group, "gateway.networking.k8s.io");
@@ -225,7 +237,10 @@ mod tests {
 
         let result = reconcile_reference_grant_inner(&deleted_grant, &store);
         assert!(result.is_ok());
-        assert!(store.reference_grants.get(&key).is_none(), "grant should be removed after deletion");
+        assert!(
+            store.reference_grants.get(&key).is_none(),
+            "grant should be removed after deletion"
+        );
     }
 
     #[test]

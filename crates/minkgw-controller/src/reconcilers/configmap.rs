@@ -49,7 +49,9 @@ pub fn reconcile_configmap_inner(
         .map(|d| d.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
         .unwrap_or_default();
 
-    let is_new_or_changed = store.config_maps.get(&key)
+    let is_new_or_changed = store
+        .config_maps
+        .get(&key)
         .map(|existing| existing.data != data)
         .unwrap_or(true);
     store.config_maps.insert(key, SecretState { data });
@@ -94,12 +96,18 @@ mod tests {
     fn test_configmap_stored() {
         let store = ConfigStore::new();
         let mut data = HashMap::new();
-        data.insert("ca.crt".to_string(), "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----".to_string());
+        data.insert(
+            "ca.crt".to_string(),
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----".to_string(),
+        );
 
         let cm = make_configmap("tls-ca", "default", data);
         reconcile_configmap_inner(&cm, &store).unwrap();
 
-        let key = NamespacedName { namespace: "default".to_string(), name: "tls-ca".to_string() };
+        let key = NamespacedName {
+            namespace: "default".to_string(),
+            name: "tls-ca".to_string(),
+        };
         let stored = store.config_maps.get(&key).unwrap();
         assert!(stored.data.contains_key("ca.crt"));
         assert!(stored.data["ca.crt"].contains("BEGIN CERTIFICATE"));
@@ -111,7 +119,10 @@ mod tests {
         let cm = make_configmap("empty-cm", "default", HashMap::new());
         reconcile_configmap_inner(&cm, &store).unwrap();
 
-        let key = NamespacedName { namespace: "default".to_string(), name: "empty-cm".to_string() };
+        let key = NamespacedName {
+            namespace: "default".to_string(),
+            name: "empty-cm".to_string(),
+        };
         let stored = store.config_maps.get(&key).unwrap();
         assert!(stored.data.is_empty());
     }

@@ -57,7 +57,12 @@ struct EndpointRecord {
 
 impl Default for EndpointRecord {
     fn default() -> Self {
-        Self { consecutive_5xx: 0, ejections: 0, ejected_until: None, last_seen: Instant::now() }
+        Self {
+            consecutive_5xx: 0,
+            ejections: 0,
+            ejected_until: None,
+            last_seen: Instant::now(),
+        }
     }
 }
 
@@ -73,7 +78,10 @@ pub struct Outliers {
 
 impl Outliers {
     pub fn new(config: OutlierConfig) -> Self {
-        Self { config, endpoints: DashMap::new() }
+        Self {
+            config,
+            endpoints: DashMap::new(),
+        }
     }
 
     /// A connect to `addr` failed. Ejects it unless it is the pool's last
@@ -95,7 +103,9 @@ impl Outliers {
             } else {
                 rec.consecutive_5xx = 0;
                 if rec.ejections > 0
-                    && rec.ejected_until.is_some_and(|until| now.saturating_duration_since(until) >= self.config.max_ejection)
+                    && rec.ejected_until.is_some_and(|until| {
+                        now.saturating_duration_since(until) >= self.config.max_ejection
+                    })
                 {
                     rec.ejections = 0;
                     rec.ejected_until = None;
@@ -110,7 +120,9 @@ impl Outliers {
     #[cfg(test)]
     pub fn ejected_for(&self, addr: &SocketAddr) -> Option<Duration> {
         let until = self.endpoints.get(addr)?.ejected_until?;
-        until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+        until
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
     }
 
     fn eject(&self, lb: &Arc<Pool>, addr: &SocketAddr) -> Option<Duration> {
@@ -131,7 +143,11 @@ impl Outliers {
             }
             rec.ejections += 1;
             rec.consecutive_5xx = 0;
-            let duration = self.config.base_ejection.saturating_mul(rec.ejections).min(self.config.max_ejection);
+            let duration = self
+                .config
+                .base_ejection
+                .saturating_mul(rec.ejections)
+                .min(self.config.max_ejection);
             rec.ejected_until = Some(now + duration);
             duration
         };
@@ -150,7 +166,8 @@ impl Outliers {
 
     fn prune(&self, now: Instant) {
         if self.endpoints.len() > PRUNE_ABOVE {
-            self.endpoints.retain(|_, rec| now.saturating_duration_since(rec.last_seen) < STALE_AFTER);
+            self.endpoints
+                .retain(|_, rec| now.saturating_duration_since(rec.last_seen) < STALE_AFTER);
         }
     }
 }
@@ -195,7 +212,10 @@ mod tests {
         // Already out: a second failure does not stack another ejection.
         assert!(outliers.connect_failed(&lb, &bad).is_none());
         tokio::time::sleep(Duration::from_millis(90)).await;
-        assert!(ready(&lb, "10.0.0.1:80"), "re-enabled when the ejection ends");
+        assert!(
+            ready(&lb, "10.0.0.1:80"),
+            "re-enabled when the ejection ends"
+        );
         assert!(outliers.ejected_for(&bad).is_none());
     }
 
@@ -204,15 +224,28 @@ mod tests {
         let lb = pool(&["10.0.0.1:80", "10.0.0.2:80"]);
         let outliers = quick();
         let bad = addr("10.0.0.1:80");
-        assert_eq!(outliers.connect_failed(&lb, &bad), Some(Duration::from_millis(50)));
+        assert_eq!(
+            outliers.connect_failed(&lb, &bad),
+            Some(Duration::from_millis(50))
+        );
         tokio::time::sleep(Duration::from_millis(70)).await;
-        assert_eq!(outliers.connect_failed(&lb, &bad), Some(Duration::from_millis(100)));
+        assert_eq!(
+            outliers.connect_failed(&lb, &bad),
+            Some(Duration::from_millis(100))
+        );
         tokio::time::sleep(Duration::from_millis(120)).await;
-        assert_eq!(outliers.connect_failed(&lb, &bad), Some(Duration::from_millis(120)), "capped");
+        assert_eq!(
+            outliers.connect_failed(&lb, &bad),
+            Some(Duration::from_millis(120)),
+            "capped"
+        );
         // Quiet for longer than the cap after the ejection ended: the count resets.
         tokio::time::sleep(Duration::from_millis(260)).await;
         assert!(outliers.responded(&lb, &bad, 200).is_none());
-        assert_eq!(outliers.connect_failed(&lb, &bad), Some(Duration::from_millis(50)));
+        assert_eq!(
+            outliers.connect_failed(&lb, &bad),
+            Some(Duration::from_millis(50))
+        );
     }
 
     #[tokio::test]
@@ -225,7 +258,11 @@ mod tests {
         assert!(lb.select().is_some());
         // A pool of one is never touched at all.
         let single = pool(&["10.0.0.9:80"]);
-        assert!(outliers.connect_failed(&single, &addr("10.0.0.9:80")).is_none());
+        assert!(
+            outliers
+                .connect_failed(&single, &addr("10.0.0.9:80"))
+                .is_none()
+        );
         assert!(ready(&single, "10.0.0.9:80"));
     }
 
@@ -236,11 +273,17 @@ mod tests {
         let flaky = addr("10.0.0.1:80");
         assert!(outliers.responded(&lb, &flaky, 503).is_none());
         assert!(outliers.responded(&lb, &flaky, 500).is_none());
-        assert!(outliers.responded(&lb, &flaky, 204).is_none(), "a success ends the run");
+        assert!(
+            outliers.responded(&lb, &flaky, 204).is_none(),
+            "a success ends the run"
+        );
         assert!(outliers.responded(&lb, &flaky, 502).is_none());
         assert!(outliers.responded(&lb, &flaky, 502).is_none());
         assert!(ready(&lb, "10.0.0.1:80"));
-        assert!(outliers.responded(&lb, &flaky, 502).is_some(), "third in a row");
+        assert!(
+            outliers.responded(&lb, &flaky, 502).is_some(),
+            "third in a row"
+        );
         assert!(!ready(&lb, "10.0.0.1:80"));
         // 4xx are the client's problem, not the endpoint's.
         let other = addr("10.0.0.2:80");

@@ -19,9 +19,7 @@ impl PartialEq for PathMatchType {
         match (self, other) {
             (Self::Exact, Self::Exact) => true,
             (Self::Prefix, Self::Prefix) => true,
-            (Self::RegularExpression(a), Self::RegularExpression(b)) => {
-                a.as_str() == b.as_str()
-            }
+            (Self::RegularExpression(a), Self::RegularExpression(b)) => a.as_str() == b.as_str(),
             _ => false,
         }
     }
@@ -43,7 +41,9 @@ impl serde::Serialize for PathMatchType {
         match self {
             Self::Exact => serializer.serialize_str("Exact"),
             Self::Prefix => serializer.serialize_str("Prefix"),
-            Self::RegularExpression(re) => serializer.serialize_str(&format!("RegularExpression({})", re.as_str())),
+            Self::RegularExpression(re) => {
+                serializer.serialize_str(&format!("RegularExpression({})", re.as_str()))
+            }
         }
     }
 }
@@ -58,7 +58,6 @@ impl<'de> serde::Deserialize<'de> for PathMatchType {
         }
     }
 }
-
 
 #[cfg(test)]
 /// Equivalent of crd::PathRule for the data plane.
@@ -86,7 +85,6 @@ pub enum BackendProtocol {
     /// WebSocket — used when Service has appProtocol: kubernetes.io/ws
     WebSocket,
 }
-
 
 #[cfg(test)]
 pub fn default_true() -> bool {

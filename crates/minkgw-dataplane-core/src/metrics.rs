@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use prometheus::{
+    Gauge, Histogram, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec,
     register_gauge, register_histogram_vec, register_int_counter_vec, register_int_gauge,
-    register_int_gauge_vec, Gauge, Histogram, HistogramVec, IntCounter, IntCounterVec, IntGauge,
-    IntGaugeVec,
+    register_int_gauge_vec,
 };
 
 pub struct ProxyMetrics {
@@ -104,8 +104,12 @@ pub struct RouteMetrics {
 impl RouteMetrics {
     pub fn new(metrics: &ProxyMetrics, service: &Arc<str>, protocol: &'static str) -> Self {
         Self {
-            duration: metrics.request_duration.with_label_values(&[service.as_ref(), protocol]),
-            ok: metrics.request_total.with_label_values(&[service.as_ref(), "200", protocol]),
+            duration: metrics
+                .request_duration
+                .with_label_values(&[service.as_ref(), protocol]),
+            ok: metrics
+                .request_total
+                .with_label_values(&[service.as_ref(), "200", protocol]),
             total: metrics.request_total.clone(),
             service: Arc::clone(service),
             protocol,
@@ -117,14 +121,23 @@ impl RouteMetrics {
         if status == 200 {
             self.ok.inc();
         } else {
-            self.total.with_label_values(&[self.service.as_ref(), status_label(status).as_str(), self.protocol]).inc();
+            self.total
+                .with_label_values(&[
+                    self.service.as_ref(),
+                    status_label(status).as_str(),
+                    self.protocol,
+                ])
+                .inc();
         }
     }
 }
 
 impl std::fmt::Debug for RouteMetrics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RouteMetrics").field("service", &self.service).field("protocol", &self.protocol).finish()
+        f.debug_struct("RouteMetrics")
+            .field("service", &self.service)
+            .field("protocol", &self.protocol)
+            .finish()
     }
 }
 
@@ -152,16 +165,33 @@ mod tests {
         let m = shared_metrics();
         let svc: Arc<str> = Arc::from("route-metrics-svc");
         let rm = RouteMetrics::new(m, &svc, "h2c");
-        let get = |status: &str| m.request_total.with_label_values(&["route-metrics-svc", status, "h2c"]).get();
+        let get = |status: &str| {
+            m.request_total
+                .with_label_values(&["route-metrics-svc", status, "h2c"])
+                .get()
+        };
         let (ok, err) = (get("200"), get("503"));
         rm.count(200);
         rm.count(200);
         rm.count(503);
-        assert_eq!(get("200"), ok + 2, "the cached 200 handle is the 200 series");
-        assert_eq!(get("503"), err + 1, "other statuses still land under their own label");
+        assert_eq!(
+            get("200"),
+            ok + 2,
+            "the cached 200 handle is the 200 series"
+        );
+        assert_eq!(
+            get("503"),
+            err + 1,
+            "other statuses still land under their own label"
+        );
         assert_eq!(get("404"), 0, "and nowhere else");
         rm.duration.observe(0.002);
-        assert_eq!(m.request_duration.with_label_values(&["route-metrics-svc", "h2c"]).get_sample_count(), 1);
+        assert_eq!(
+            m.request_duration
+                .with_label_values(&["route-metrics-svc", "h2c"])
+                .get_sample_count(),
+            1
+        );
     }
 
     #[test]
@@ -184,9 +214,7 @@ mod tests {
     #[test]
     fn test_endpoints_loaded_per_service() {
         let m = shared_metrics();
-        m.endpoints_loaded
-            .with_label_values(&["test-svc"])
-            .set(3);
+        m.endpoints_loaded.with_label_values(&["test-svc"]).set(3);
         let val = m.endpoints_loaded.with_label_values(&["test-svc"]).get();
         assert_eq!(val, 3);
     }
