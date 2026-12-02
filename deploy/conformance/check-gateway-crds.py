@@ -2,12 +2,13 @@
 """Verify installed Gateway API CRDs match the expected bundle version and channel.
 
 Reads `kubectl get crd -o json` from stdin and exits:
-  - 0: every expected Gateway API CRD for the experimental bundle is present AND
-       every installed CRD carrying `gateway.networking.k8s.io/bundle-version` or
+  - 0: every expected Gateway API CRD for the bundle is present AND every
+       installed CRD carrying `gateway.networking.k8s.io/bundle-version` or
        `gateway.networking.k8s.io/channel` (as well as every expected CRD) has
        the exact expected version and channel.
   - 1: one or more expected CRDs are missing or have a mismatched version/channel.
-  - 2: invalid JSON or malformed CRD list payload (missing `items` array).
+  - 2: invalid JSON, malformed CRD list payload, or unsupported `(version, channel)`
+       bundle pair.
 
 Mirrors the cluster-wide check performed by the upstream Gateway API conformance
 suite (`getAPIVersionAndChannel`), catching mixed versions (e.g. a leftover v1.6.3
@@ -40,30 +41,65 @@ EXPECTED_CRDS: tuple[str, ...] = (
     "xtelemetrypolicies.gateway.networking.x-k8s.io",
 )
 
+EXPECTED_CRDS_BY_BUNDLE: dict[tuple[str, str], tuple[str, ...]] = {
+    ("v1.7.0", "experimental"): EXPECTED_CRDS,
+}
+
+
+def expected_crds_for(expected_version: str, expected_channel: str) -> tuple[str, ...]:
+    """Return the pinned CRD inventory for `(expected_version, expected_channel)` or raise ValueError."""
+    key = (expected_version, expected_channel)
+    if key not in EXPECTED_CRDS_BY_BUNDLE:
+        supported = ", ".join(f"{v} ({c})" for v, c in sorted(EXPECTED_CRDS_BY_BUNDLE))
+        raise ValueError(
+            f"unsupported Gateway API bundle {expected_version} ({expected_channel}); "
+            f"supported: {supported}"
+        )
+    return EXPECTED_CRDS_BY_BUNDLE[key]
+
 
 def check_crds(
-    crd_list: dict,
+    crd_list: object,
     expected_version: str,
     expected_channel: str,
 ) -> list[str]:
-    """Return human-readable mismatch diagnostics (empty list means clean match)."""
+    """Return human-readable mismatch diagnostics (empty list means clean match).
+
+    Raises ValueError on unsupported `(expected_version, expected_channel)` pairs
+    or malformed `kubectl get crd -o json` payloads.
+    """
+    expected = expected_crds_for(expected_version, expected_channel)
+
+    if not isinstance(crd_list, dict):
+        raise ValueError("invalid CRD list JSON: top-level value must be an object")
     items = crd_list.get("items")
     if not isinstance(items, list):
-        return ["invalid CRD list JSON: missing 'items' array"]
+        raise ValueError("invalid CRD list JSON: missing 'items' array")
 
     by_name: dict[str, dict] = {}
-    for item in items:
-        if isinstance(item, dict):
-            name = (item.get("metadata") or {}).get("name")
-            if isinstance(name, str) and name:
-                by_name[name] = item
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"invalid CRD list JSON: items[{idx}] must be an object")
+        metadata = item.get("metadata")
+        if metadata is None:
+            metadata = {}
+        elif not isinstance(metadata, dict):
+            raise ValueError(f"invalid CRD list JSON: items[{idx}].metadata must be an object")
+        annotations = metadata.get("annotations")
+        if annotations is not None and not isinstance(annotations, dict):
+            raise ValueError(
+                f"invalid CRD list JSON: items[{idx}].metadata.annotations must be an object"
+            )
+        name = metadata.get("name")
+        if isinstance(name, str) and name:
+            by_name[name] = annotations or {}
 
-    missing = [name for name in EXPECTED_CRDS if name not in by_name]
+    missing = [name for name in expected if name not in by_name]
     mismatched: list[str] = []
 
-    expected_set = set(EXPECTED_CRDS)
+    expected_set = set(expected)
     for name in sorted(by_name):
-        annotations = (by_name[name].get("metadata") or {}).get("annotations") or {}
+        annotations = by_name[name]
         ver = annotations.get(VERSION_ANNOTATION)
         ch = annotations.get(CHANNEL_ANNOTATION)
         is_gateway_crd = name in expected_set or ver is not None or ch is not None
@@ -93,6 +129,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expected-channel", default="experimental")
     args = parser.parse_args(argv)
 
+    try:
+        expected_crds_for(args.expected_version, args.expected_channel)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
     raw = sys.stdin.read()
     try:
         data = json.loads(raw)
@@ -100,11 +142,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: failed to parse kubectl CRD JSON: {exc}", file=sys.stderr)
         return 2
 
-    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
-        print("error: invalid CRD list JSON: missing 'items' array", file=sys.stderr)
+    try:
+        errors = check_crds(data, args.expected_version, args.expected_channel)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    errors = check_crds(data, args.expected_version, args.expected_channel)
     if errors:
         for err in errors:
             print(err, file=sys.stderr)

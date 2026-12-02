@@ -349,11 +349,6 @@ class ExtractReportV17Tests(unittest.TestCase):
 
 
 class CheckGatewayCrdsTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.script_path = os.path.join(REPO_ROOT, "deploy", "conformance", "check-gateway-crds.py")
-        cls.mod = _load_module("check_gateway_crds", cls.script_path)
-
     # Independently specified inventory of all 14 CustomResourceDefinitions in
     # Gateway API v1.7.0 experimental-install.yaml (never derived from mod.EXPECTED_CRDS).
     OFFICIAL_V17_EXPERIMENTAL_CRDS: tuple[str, ...] = (
@@ -372,6 +367,11 @@ class CheckGatewayCrdsTests(unittest.TestCase):
         "xmeshes.gateway.networking.x-k8s.io",
         "xtelemetrypolicies.gateway.networking.x-k8s.io",
     )
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.script_path = os.path.join(REPO_ROOT, "deploy", "conformance", "check-gateway-crds.py")
+        cls.mod = _load_module("check_gateway_crds", cls.script_path)
 
     def _crd(
         self,
@@ -455,26 +455,29 @@ class CheckGatewayCrdsTests(unittest.TestCase):
             timeout=60,
         )
 
-    def test_accepts_consistent_v170_experimental_crds_and_ignores_unrelated_crds(self) -> None:
+    def test_expected_crds_match_official_v170_experimental_inventory(self) -> None:
         self.assertEqual(len(self.mod.EXPECTED_CRDS), 14)
         self.assertEqual(set(self.mod.EXPECTED_CRDS), set(self.OFFICIAL_V17_EXPERIMENTAL_CRDS))
+        self.assertEqual(
+            self.mod.expected_crds_for(GATEWAY_API_VERSION, "experimental"),
+            self.mod.EXPECTED_CRDS,
+        )
+
+    def test_accepts_consistent_v170_experimental_crds_and_ignores_unrelated_crds(self) -> None:
         errors = self.mod.check_crds({"items": self._full_v17_crds()}, GATEWAY_API_VERSION, "experimental")
         self.assertEqual(errors, [])
 
     def test_rejects_omission_of_any_official_experimental_crd(self) -> None:
-        for omitted in (
-            "xbackends.gateway.networking.x-k8s.io",
-            "xbackendtrafficpolicies.gateway.networking.x-k8s.io",
-            "xmeshes.gateway.networking.x-k8s.io",
-            "xtelemetrypolicies.gateway.networking.x-k8s.io",
-        ):
+        for omitted in self.OFFICIAL_V17_EXPERIMENTAL_CRDS:
             with self.subTest(omitted=omitted):
                 items = [
                     i for i in self._full_v17_crds() if i["metadata"]["name"] != omitted
                 ]
                 errors = self.mod.check_crds({"items": items}, GATEWAY_API_VERSION, "experimental")
-                joined = "\n".join(errors)
-                self.assertIn(omitted, joined, f"omitting {omitted} must fail validation")
+                self.assertEqual(
+                    errors,
+                    [f"missing 1 expected Gateway API CRD(s): {omitted}"],
+                )
 
     def test_detects_mixed_version_standard_channel_missing_and_stale_extra_crds(self) -> None:
         # Gateways is v1.7.0 experimental, but httproutes is v1.6.3 and tcproutes is standard,
@@ -499,22 +502,40 @@ class CheckGatewayCrdsTests(unittest.TestCase):
         self.assertIn("xlistenersets.gateway.networking.x-k8s.io (bundle-version=v1.4.0", joined)
 
     def test_cli_exit_codes_distinguish_match_mismatch_and_bad_input(self) -> None:
+        valid_json = json.dumps({"items": self._full_v17_crds()})
         cases = [
-            ("consistent bundle", json.dumps({"items": self._full_v17_crds()}), 0),
-            ("missing CRDs", json.dumps({"items": []}), 1),
-            ("invalid JSON", "{not-json", 2),
-            ("missing items array", json.dumps({"kind": "CustomResourceDefinitionList"}), 2),
+            ("consistent bundle", GATEWAY_API_VERSION, "experimental", valid_json, 0),
+            ("missing CRDs", GATEWAY_API_VERSION, "experimental", json.dumps({"items": []}), 1),
+            ("invalid JSON", GATEWAY_API_VERSION, "experimental", "{not-json", 2),
+            ("top-level array", GATEWAY_API_VERSION, "experimental", "[]", 2),
+            ("top-level null", GATEWAY_API_VERSION, "experimental", "null", 2),
+            (
+                "missing items array",
+                GATEWAY_API_VERSION,
+                "experimental",
+                json.dumps({"kind": "CustomResourceDefinitionList"}),
+                2,
+            ),
+            (
+                "non-dict annotations",
+                GATEWAY_API_VERSION,
+                "experimental",
+                json.dumps({"items": [{"metadata": {"name": "foo", "annotations": "bad"}}]}),
+                2,
+            ),
+            ("unsupported version", "v1.6.2", "experimental", valid_json, 2),
+            ("unsupported channel", GATEWAY_API_VERSION, "standard", valid_json, 2),
         ]
-        for label, stdin_data, expected_rc in cases:
+        for label, version, channel, stdin_data, expected_rc in cases:
             with self.subTest(case=label):
                 res = subprocess.run(
                     [
                         "python3",
                         self.script_path,
                         "--expected-version",
-                        GATEWAY_API_VERSION,
+                        version,
                         "--expected-channel",
-                        "experimental",
+                        channel,
                     ],
                     input=stdin_data,
                     capture_output=True,
