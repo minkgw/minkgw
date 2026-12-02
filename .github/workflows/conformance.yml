@@ -78,6 +78,7 @@ jobs:
         with:
           sparse-checkout: |
             .github/scripts
+            .github/workflows
             deploy/conformance
 
       - name: Test workflow helper scripts
@@ -245,6 +246,7 @@ jobs:
             sh -s - \
               --disable=traefik \
               --disable=servicelb \
+              --disable=gateway-api-crd \
               --write-kubeconfig-mode=644
           echo "KUBECONFIG=/etc/rancher/k3s/k3s.yaml" >> "$GITHUB_ENV"
           export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
@@ -290,8 +292,7 @@ jobs:
           IMPL_VERSION: ${{ needs.check.outputs.impl_version }}
         run: |
           set -euo pipefail
-          kubectl apply --server-side --force-conflicts \
-            -f "https://github.com/kubernetes-sigs/gateway-api/releases/download/${GATEWAY_API_VERSION}/experimental-install.yaml"
+          make MISE= gateway-api-crds
 
           rm -rf /tmp/chart
           mkdir -p /tmp/chart

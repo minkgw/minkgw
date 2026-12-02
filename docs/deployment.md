@@ -111,7 +111,7 @@ The Makefile handles cluster creation with the correct port mappings:
 make k3d-up
 ```
 
-This creates a k3d cluster named `minkgw-local` with ports 80, 443, 8080, 8090, 8443, and 8883 forwarded from the host to the k3d load balancer. It also disables Traefik (k3s's default ingress controller) since minkgw replaces it.
+This creates a k3d cluster named `minkgw-local` with ports 80, 443, 8080, 8090, 8443, and 8883 forwarded from the host to the k3d load balancer. It also disables Traefik (k3s's default ingress controller) since minkgw replaces it, and disables k3s's bundled `gateway-api-crd` addon (shipped by default in k3s >= v1.37) so minkgw installs and validates the pinned Gateway API experimental CRDs cleanly.
 
 To create the cluster manually:
 
@@ -124,8 +124,11 @@ k3d cluster create minkgw-local \
   -p "8443:8443@loadbalancer" \
   -p "8883:8883@loadbalancer" \
   --k3s-arg "--disable=traefik@server:0" \
+  --k3s-arg "--disable=gateway-api-crd@server:0" \
   --wait
 ```
+
+> **Upgrading an existing k3d cluster to k3s >= v1.37:** Recreate the cluster (`make k3d-down k3d-up`) so k3s boots without its bundled `gateway-api-crd` HelmChart; `make deploy` refuses to proceed if `kube-system/gateway-api-crd` is active.
 
 ### Dev Loop
 
