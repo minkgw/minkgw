@@ -379,9 +379,54 @@ pub struct GRPCRouteRule {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matches: Vec<GRPCRouteMatch>,
 
+    /// Filters for this rule.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<GRPCRouteFilterCRD>,
+
     /// Backend references for matched traffic.
     #[serde(rename = "backendRefs", default, skip_serializing_if = "Vec::is_empty")]
     pub backend_refs: Vec<GRPCBackendRef>,
+}
+
+/// `GRPCRouteFilter` from Gateway API v1.
+///
+/// Represented as a flat struct (mirroring upstream Go `GRPCRouteFilter`) so
+/// unsupported or future filter types deserialize safely without failing the
+/// kube watch stream.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct GRPCRouteFilterCRD {
+    /// Filter type: `RequestHeaderModifier`, `ResponseHeaderModifier`,
+    /// `RequestMirror`, or `ExtensionRef`.
+    #[serde(rename = "type")]
+    pub filter_type: String,
+
+    #[serde(
+        rename = "requestHeaderModifier",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub request_header_modifier: Option<HTTPHeaderFilterCRD>,
+
+    #[serde(
+        rename = "responseHeaderModifier",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub response_header_modifier: Option<HTTPHeaderFilterCRD>,
+
+    #[serde(
+        rename = "requestMirror",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub request_mirror: Option<HTTPRequestMirrorFilterCRD>,
+
+    #[serde(
+        rename = "extensionRef",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub extension_ref: Option<LocalObjectReference>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -441,6 +486,10 @@ pub struct GRPCBackendRef {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight: Option<u32>,
+
+    /// Per-backend filters (e.g., RequestHeaderModifier at the backendRef level).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<GRPCRouteFilterCRD>,
 }
 
 // ---- Shared route types ----
@@ -1090,5 +1139,97 @@ mod address_tests {
         .expect("an address with no value must not break deserialisation");
         assert_eq!(gw.spec.addresses.len(), 1);
         assert!(gw.spec.addresses[0].value.is_empty());
+    }
+
+    #[test]
+    fn grpc_route_filters_deserialize_including_unknown_and_backend_filters() {
+        let route: GRPCRoute = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GRPCRoute",
+            "metadata": {"name": "grpc-request-header-modifier", "namespace": "gateway-conformance-infra"},
+            "spec": {
+                "parentRefs": [{"name": "same-namespace"}],
+                "rules": [
+                    {
+                        "matches": [{
+                            "method": {
+                                "service": "gateway_api_conformance.echo_basic.grpcecho.GrpcEcho",
+                                "method": "EchoTwo"
+                            }
+                        }],
+                        "filters": [
+                            {
+                                "type": "RequestHeaderModifier",
+                                "requestHeaderModifier": {
+                                    "set": [{"name": "X-Header-Set-1", "value": "header-set-1"}],
+                                    "add": [{"name": "X-Header-Add-1", "value": "header-add-1"}],
+                                    "remove": ["X-Header-Remove-1"]
+                                }
+                            },
+                            {
+                                "type": "ResponseHeaderModifier",
+                                "responseHeaderModifier": {
+                                    "set": [{"name": "X-Resp-Set", "value": "resp-val"}]
+                                }
+                            },
+                            {
+                                "type": "ExtensionRef",
+                                "extensionRef": {
+                                    "group": "example.com",
+                                    "kind": "CustomFilter",
+                                    "name": "my-filter"
+                                }
+                            },
+                            {
+                                "type": "FutureUnknownFilter",
+                                "futureUnknownFilter": {"enabled": true}
+                            }
+                        ],
+                        "backendRefs": [{
+                            "name": "grpc-infra-backend-v2",
+                            "port": 8080,
+                            "filters": [{
+                                "type": "RequestHeaderModifier",
+                                "requestHeaderModifier": {
+                                    "add": [{"name": "X-Backend-Header", "value": "v2"}]
+                                }
+                            }]
+                        }]
+                    }
+                ]
+            }
+        }))
+        .expect("GRPCRoute with standard, extension, unknown, and backendRef filters must deserialize");
+
+        assert_eq!(route.spec.rules.len(), 1);
+        let rule = &route.spec.rules[0];
+        assert_eq!(rule.filters.len(), 4);
+        assert_eq!(rule.filters[0].filter_type, "RequestHeaderModifier");
+        let req_mod = rule.filters[0]
+            .request_header_modifier
+            .as_ref()
+            .expect("requestHeaderModifier must be populated");
+        assert_eq!(req_mod.set[0].name, "X-Header-Set-1");
+        assert_eq!(req_mod.add[0].name, "X-Header-Add-1");
+        assert_eq!(req_mod.remove, vec!["X-Header-Remove-1"]);
+        assert_eq!(rule.filters[1].filter_type, "ResponseHeaderModifier");
+        assert!(rule.filters[1].response_header_modifier.is_some());
+        assert_eq!(rule.filters[2].filter_type, "ExtensionRef");
+        assert_eq!(
+            rule.filters[2]
+                .extension_ref
+                .as_ref()
+                .expect("extensionRef")
+                .name,
+            "my-filter"
+        );
+        assert_eq!(rule.filters[3].filter_type, "FutureUnknownFilter");
+
+        assert_eq!(rule.backend_refs.len(), 1);
+        assert_eq!(rule.backend_refs[0].filters.len(), 1);
+        assert_eq!(
+            rule.backend_refs[0].filters[0].filter_type,
+            "RequestHeaderModifier"
+        );
     }
 }

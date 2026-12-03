@@ -2772,6 +2772,7 @@ mod tests {
                             match_type: "Exact".to_string(),
                             headers: vec![],
                         }],
+                        filters: vec![],
                         backend_refs: vec![BackendRefState {
                             namespace: "default".to_string(),
                             name: "grpc-infra-backend-v1".to_string(),
@@ -2788,6 +2789,7 @@ mod tests {
                             match_type: "Exact".to_string(),
                             headers: vec![],
                         }],
+                        filters: vec![],
                         backend_refs: vec![BackendRefState {
                             namespace: "default".to_string(),
                             name: "grpc-infra-backend-v2".to_string(),
@@ -2886,6 +2888,7 @@ mod tests {
                                 "Exact".to_string(),
                             )],
                         }],
+                        filters: vec![],
                         backend_refs: vec![BackendRefState {
                             namespace: "default".to_string(),
                             name: "grpc-infra-backend-v1".to_string(),
@@ -2906,6 +2909,7 @@ mod tests {
                                 "Exact".to_string(),
                             )],
                         }],
+                        filters: vec![],
                         backend_refs: vec![BackendRefState {
                             namespace: "default".to_string(),
                             name: "grpc-infra-backend-v2".to_string(),
@@ -2933,6 +2937,7 @@ mod tests {
                                 ),
                             ],
                         }],
+                        filters: vec![],
                         backend_refs: vec![BackendRefState {
                             namespace: "default".to_string(),
                             name: "grpc-infra-backend-v1".to_string(),
@@ -2965,6 +2970,7 @@ mod tests {
                                 )],
                             },
                         ],
+                        filters: vec![],
                         backend_refs: vec![BackendRefState {
                             namespace: "default".to_string(),
                             name: "grpc-infra-backend-v1".to_string(),
@@ -2997,6 +3003,7 @@ mod tests {
                                 )],
                             },
                         ],
+                        filters: vec![],
                         backend_refs: vec![BackendRefState {
                             namespace: "default".to_string(),
                             name: "grpc-infra-backend-v2".to_string(),
@@ -3225,6 +3232,7 @@ mod tests {
                         match_type: "Exact".to_string(),
                         headers: vec![],
                     }],
+                    filters: vec![],
                     backend_refs: vec![BackendRefState {
                         namespace: "default".to_string(),
                         name: "grpc-infra-backend-v1".to_string(),
@@ -3264,6 +3272,7 @@ mod tests {
                         match_type: "Exact".to_string(),
                         headers: vec![],
                     }],
+                    filters: vec![],
                     backend_refs: vec![BackendRefState {
                         namespace: "default".to_string(),
                         name: "grpc-infra-backend-v2".to_string(),
@@ -3315,6 +3324,7 @@ mod tests {
                         match_type: "Exact".to_string(),
                         headers: vec![],
                     }],
+                    filters: vec![],
                     backend_refs: vec![BackendRefState {
                         namespace: "default".to_string(),
                         name: "grpc-infra-backend-v3".to_string(),
@@ -6627,6 +6637,7 @@ mod tests {
                         match_type: "Exact".into(),
                         headers: vec![],
                     }],
+                    filters: vec![],
                     backend_refs: vec![BackendRefState {
                         namespace: ns.into(),
                         name: "grpc-infra-backend-v1".into(),
@@ -6655,6 +6666,7 @@ mod tests {
                         match_type: "Exact".into(),
                         headers: vec![],
                     }],
+                    filters: vec![],
                     backend_refs: vec![BackendRefState {
                         namespace: ns.into(),
                         name: "grpc-infra-backend-v2".into(),
@@ -6683,6 +6695,7 @@ mod tests {
                         match_type: "Exact".into(),
                         headers: vec![],
                     }],
+                    filters: vec![],
                     backend_refs: vec![BackendRefState {
                         namespace: ns.into(),
                         name: "grpc-infra-backend-v3".into(),
@@ -6723,5 +6736,135 @@ mod tests {
         let all_echo_two = match_request(&all_ns_gw, authority, &echo_two_path, "POST", &[])
             .expect("all-namespaces should match its dedicated EchoTwo route");
         assert_eq!(all_echo_two.service_name(), "grpc-infra-backend-v3");
+    }
+
+    // -----------------------------------------------------------------------
+    // TEST: GRPCRouteRequestHeaderModifier (Gateway API v1.7.0 Extended)
+    // -----------------------------------------------------------------------
+    // Reproduces upstream `grpcroute-request-header-modifier.yaml` (set, add,
+    // remove, and multi-operation rules) through the reconciler + compiler +
+    // dataplane-matching pipeline.
+    #[test]
+    fn test_grpc_request_header_modifier_e2e() {
+        let store = empty_store();
+        let ns = "gateway-conformance-infra";
+        let parent = setup_grpc_gateway_no_hostname(&store, ns, "same-namespace");
+        let svc = "gateway_api_conformance.echo_basic.grpcecho.GrpcEcho";
+
+        store.grpc_routes.insert(
+            NamespacedName {
+                namespace: ns.into(),
+                name: "grpc-request-header-modifier".into(),
+            },
+            GRPCRouteState {
+                namespace: ns.into(),
+                hostnames: vec![],
+                parent_refs: vec![parent],
+                rules: vec![
+                    GRPCRouteRuleState {
+                        matches: vec![GRPCRouteMatchState {
+                            service: Some(svc.into()),
+                            method: Some("Echo".into()),
+                            match_type: "Exact".into(),
+                            headers: vec![],
+                        }],
+                        filters: vec![HTTPFilterState::RequestHeaderModifier {
+                            set: vec![("X-Header-Set".into(), "set-overwrites-values".into())],
+                            add: vec![],
+                            remove: vec![],
+                        }],
+                        backend_refs: vec![BackendRefState {
+                            namespace: ns.into(),
+                            name: "grpc-infra-backend-v1".into(),
+                            port: 8080,
+                            weight: 1,
+                            filters: vec![],
+                        }],
+                    },
+                    GRPCRouteRuleState {
+                        matches: vec![GRPCRouteMatchState {
+                            service: Some(svc.into()),
+                            method: Some("EchoTwo".into()),
+                            match_type: "Exact".into(),
+                            headers: vec![],
+                        }],
+                        filters: vec![HTTPFilterState::RequestHeaderModifier {
+                            set: vec![
+                                ("X-Header-Set-1".into(), "header-set-1".into()),
+                                ("X-Header-Set-2".into(), "header-set-2".into()),
+                            ],
+                            add: vec![
+                                ("X-Header-Add-1".into(), "header-add-1".into()),
+                                ("X-Header-Add-2".into(), "header-add-2".into()),
+                            ],
+                            remove: vec!["X-Header-Remove-1".into(), "X-Header-Remove-2".into()],
+                        }],
+                        backend_refs: vec![BackendRefState {
+                            namespace: ns.into(),
+                            name: "grpc-infra-backend-v2".into(),
+                            port: 8080,
+                            weight: 1,
+                            filters: vec![],
+                        }],
+                    },
+                ],
+                generation: 1,
+            },
+        );
+
+        let config = compile_config(&store);
+        assert_eq!(config.routes.len(), 2);
+
+        let echo_path = format!("/{svc}/Echo");
+        let echo_two_path = format!("/{svc}/EchoTwo");
+
+        let echo_match =
+            match_request(&config, svc, &echo_path, "POST", &[]).expect("Echo route must match");
+        assert_eq!(echo_match.service_name(), "grpc-infra-backend-v1");
+        let echo_route = config
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == echo_path)
+            .expect("Echo RouteConfig");
+        assert_eq!(
+            echo_route
+                .request_headers
+                .as_ref()
+                .expect("Echo request_headers")
+                .set
+                .get("X-Header-Set")
+                .map(String::as_str),
+            Some("set-overwrites-values")
+        );
+
+        let echo_two_match = match_request(&config, svc, &echo_two_path, "POST", &[])
+            .expect("EchoTwo route must match");
+        assert_eq!(echo_two_match.service_name(), "grpc-infra-backend-v2");
+        let echo_two_route = config
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == echo_two_path)
+            .expect("EchoTwo RouteConfig");
+        let req_h = echo_two_route
+            .request_headers
+            .as_ref()
+            .expect("EchoTwo request_headers");
+        assert_eq!(
+            req_h.set.get("X-Header-Set-1").map(String::as_str),
+            Some("header-set-1")
+        );
+        assert_eq!(
+            req_h.set.get("X-Header-Set-2").map(String::as_str),
+            Some("header-set-2")
+        );
+        assert_eq!(
+            req_h.add.get("X-Header-Add-1").map(String::as_str),
+            Some("header-add-1")
+        );
+        assert_eq!(
+            req_h.add.get("X-Header-Add-2").map(String::as_str),
+            Some("header-add-2")
+        );
+        assert_eq!(req_h.remove, vec!["X-Header-Remove-1", "X-Header-Remove-2"]);
     }
 }

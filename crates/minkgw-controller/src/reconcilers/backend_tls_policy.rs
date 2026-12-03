@@ -1605,6 +1605,7 @@ mod tests {
                 ],
                 rules: vec![GRPCRouteRuleState {
                     matches: vec![],
+                    filters: vec![],
                     backend_refs: vec![BackendRefState {
                         namespace: "backend-ns".to_string(),
                         name: "grpc-svc".to_string(),
@@ -1929,6 +1930,7 @@ mod tests {
                 hostnames: vec!["grpc.example.com".to_string()],
                 rules: vec![GRPCRouteRule {
                     matches: vec![],
+                    filters: vec![],
                     backend_refs: vec![GRPCBackendRef {
                         name: "grpc-backend".to_string(),
                         port: Some(8443),
@@ -2050,6 +2052,7 @@ mod tests {
                 }],
                 rules: vec![GRPCRouteRuleState {
                     matches: vec![],
+                    filters: vec![],
                     backend_refs: vec![BackendRefState {
                         namespace: "backend-ns".to_string(),
                         name: "dual-svc".to_string(),

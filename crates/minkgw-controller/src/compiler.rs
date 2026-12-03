@@ -729,18 +729,41 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                 }
 
                 for rule in &gr.rules {
-                    // Build weighted backends list (same logic as HTTP)
+                    let request_headers = filters_to_request_header_mutation(&rule.filters);
+                    let response_headers = filters_to_response_header_mutation(&rule.filters);
+
+                    // Build weighted backends list (triggered by multiple backends, non-default
+                    // weights, or any per-backend filters — same logic as HTTP).
+                    let has_backend_filters =
+                        rule.backend_refs.iter().any(|b| !b.filters.is_empty());
                     let weighted_backends: Vec<WeightedBackend> = if rule.backend_refs.len() > 1
                         || rule.backend_refs.iter().any(|b| b.weight != 1)
+                        || has_backend_filters
                     {
                         rule.backend_refs
                             .iter()
-                            .map(|b| WeightedBackend {
-                                service_name: b.name.clone(),
-                                service_namespace: b.namespace.clone(),
-                                port: b.port as u32,
-                                weight: b.weight,
-                                request_headers: None,
+                            .map(|b| {
+                                let grant_revoked = b.namespace != gr.namespace
+                                    && !crate::reconcilers::is_reference_allowed(
+                                        &store.reference_grants,
+                                        &gr.namespace,
+                                        "GRPCRoute",
+                                        &b.namespace,
+                                        "Service",
+                                        Some(&b.name),
+                                    );
+                                let (service_namespace, service_name, port) = if grant_revoked {
+                                    (String::new(), String::new(), 0u32)
+                                } else {
+                                    (b.namespace.clone(), b.name.clone(), b.port as u32)
+                                };
+                                WeightedBackend {
+                                    service_name,
+                                    service_namespace,
+                                    port,
+                                    weight: b.weight,
+                                    request_headers: filters_to_request_header_mutation(&b.filters),
+                                }
                             })
                             .collect()
                     } else {
@@ -793,17 +816,20 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
 
                         for host in &effective_hosts {
                             if !weighted_backends.is_empty() {
-                                // Multiple weighted backends: single RouteConfig with weighted_backends
-                                let primary = &rule.backend_refs[0];
+                                // Multiple weighted backends (or single backend with per-backend
+                                // filters): single RouteConfig with weighted_backends
+                                let primary = &weighted_backends[0];
                                 routes.push(RouteConfig {
                                     host: host.clone(),
                                     paths: paths.clone(),
-                                    service_namespace: primary.namespace.clone(),
-                                    service_name: primary.name.clone(),
-                                    port: primary.port as u32,
+                                    service_namespace: primary.service_namespace.clone(),
+                                    service_name: primary.service_name.clone(),
+                                    port: primary.port,
                                     protocol: "GRPC".to_string(),
                                     grpc_match: grpc_match.clone(),
                                     header_matches: header_matches.clone(),
+                                    request_headers: request_headers.clone(),
+                                    response_headers: response_headers.clone(),
                                     listener_name: listener_name.clone(),
                                     listener_port: listener_port as u32,
                                     listener_hostname: listener_hostname.clone(),
@@ -823,6 +849,8 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                                     protocol: "GRPC".to_string(),
                                     grpc_match: grpc_match.clone(),
                                     header_matches: header_matches.clone(),
+                                    request_headers: request_headers.clone(),
+                                    response_headers: response_headers.clone(),
                                     listener_name: listener_name.clone(),
                                     listener_port: listener_port as u32,
                                     listener_hostname: listener_hostname.clone(),
@@ -861,6 +889,8 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                                     protocol: "GRPC".to_string(),
                                     grpc_match: grpc_match.clone(),
                                     header_matches: header_matches.clone(),
+                                    request_headers: request_headers.clone(),
+                                    response_headers: response_headers.clone(),
                                     listener_name: listener_name.clone(),
                                     listener_port: listener_port as u32,
                                     listener_hostname: listener_hostname.clone(),
@@ -1425,6 +1455,20 @@ fn pick_oldest<'a>(
 fn filters_to_request_header_mutation(filters: &[HTTPFilterState]) -> Option<HeaderMutation> {
     for filter in filters {
         if let HTTPFilterState::RequestHeaderModifier { add, set, remove } = filter {
+            return Some(HeaderMutation {
+                add: add.iter().cloned().collect(),
+                set: set.iter().cloned().collect(),
+                remove: remove.clone(),
+            });
+        }
+    }
+    None
+}
+
+/// Convert a ResponseHeaderModifier filter state into a HeaderMutation proto.
+fn filters_to_response_header_mutation(filters: &[HTTPFilterState]) -> Option<HeaderMutation> {
+    for filter in filters {
+        if let HTTPFilterState::ResponseHeaderModifier { add, set, remove } = filter {
             return Some(HeaderMutation {
                 add: add.iter().cloned().collect(),
                 set: set.iter().cloned().collect(),
@@ -2250,6 +2294,7 @@ mod tests {
                         match_type: "Exact".to_string(),
                         headers: vec![],
                     }],
+                    filters: vec![],
                     backend_refs: vec![BackendRefState {
                         namespace: "default".to_string(),
                         name: "grpc-backend".to_string(),
@@ -6105,6 +6150,7 @@ mod tests {
                         match_type: "Exact".to_string(),
                         headers: vec![],
                     }],
+                    filters: vec![],
                     backend_refs: vec![BackendRefState {
                         namespace: "default".to_string(),
                         name: "grpc-backend".to_string(),
@@ -6149,6 +6195,7 @@ mod tests {
                             "Exact".to_string(),
                         )],
                     }],
+                    filters: vec![],
                     backend_refs: vec![BackendRefState {
                         namespace: "default".to_string(),
                         name: "grpc-backend-v1".to_string(),
@@ -6199,6 +6246,7 @@ mod tests {
                             headers: vec![],
                         },
                     ],
+                    filters: vec![],
                     backend_refs: vec![BackendRefState {
                         namespace: "default".to_string(),
                         name: "grpc-backend".to_string(),
@@ -6256,6 +6304,7 @@ mod tests {
                         match_type: "Exact".to_string(),
                         headers: vec![],
                     }],
+                    filters: vec![],
                     backend_refs: vec![
                         BackendRefState {
                             namespace: "default".to_string(),
@@ -8298,6 +8347,7 @@ mod tests {
                 parent_refs: vec![mk_parent("default", "gw-shared")],
                 rules: vec![crate::store::GRPCRouteRuleState {
                     matches: vec![],
+                    filters: vec![],
                     backend_refs: vec![BackendRefState {
                         namespace: "ns-b".into(),
                         name: "api".into(),
@@ -8531,6 +8581,241 @@ mod tests {
                 .backends
                 .iter()
                 .any(|b| b.service_namespace == "ns-mirror")
+        );
+    }
+
+    #[test]
+    fn test_compile_grpc_route_header_modifiers_all_backend_shapes() {
+        let store = empty_store();
+        let parent = setup_default_gateway(&store);
+
+        let key = NamespacedName {
+            namespace: "default".to_string(),
+            name: "grpc-hdr-mod".to_string(),
+        };
+        store.grpc_routes.insert(
+            key.clone(),
+            GRPCRouteState {
+                namespace: "default".to_string(),
+                hostnames: vec!["grpc.example.com".to_string()],
+                parent_refs: vec![parent.clone()],
+                rules: vec![
+                    // Rule 1: single backend + rule request & response header modifiers
+                    GRPCRouteRuleState {
+                        matches: vec![GRPCRouteMatchState {
+                            service: Some("pkg.Echo".to_string()),
+                            method: Some("One".to_string()),
+                            match_type: "Exact".to_string(),
+                            headers: vec![],
+                        }],
+                        filters: vec![
+                            HTTPFilterState::RequestHeaderModifier {
+                                add: vec![("X-Add".into(), "a1".into())],
+                                set: vec![("X-Set".into(), "s1".into())],
+                                remove: vec!["X-Drop".into()],
+                            },
+                            HTTPFilterState::ResponseHeaderModifier {
+                                add: vec![],
+                                set: vec![("X-Resp".into(), "r1".into())],
+                                remove: vec!["X-Resp-Drop".into()],
+                            },
+                        ],
+                        backend_refs: vec![BackendRefState {
+                            namespace: "default".to_string(),
+                            name: "svc-single".to_string(),
+                            port: 8080,
+                            weight: 1,
+                            filters: vec![],
+                        }],
+                    },
+                    // Rule 2: weighted backends + rule & per-backend header modifiers
+                    GRPCRouteRuleState {
+                        matches: vec![GRPCRouteMatchState {
+                            service: Some("pkg.Echo".to_string()),
+                            method: Some("Two".to_string()),
+                            match_type: "Exact".to_string(),
+                            headers: vec![],
+                        }],
+                        filters: vec![HTTPFilterState::RequestHeaderModifier {
+                            add: vec![],
+                            set: vec![("X-Rule".into(), "rule-val".into())],
+                            remove: vec![],
+                        }],
+                        backend_refs: vec![
+                            BackendRefState {
+                                namespace: "default".to_string(),
+                                name: "svc-w1".to_string(),
+                                port: 8080,
+                                weight: 80,
+                                filters: vec![HTTPFilterState::RequestHeaderModifier {
+                                    add: vec![("X-Backend".into(), "w1".into())],
+                                    set: vec![],
+                                    remove: vec![],
+                                }],
+                            },
+                            BackendRefState {
+                                namespace: "default".to_string(),
+                                name: "svc-w2".to_string(),
+                                port: 8080,
+                                weight: 20,
+                                filters: vec![],
+                            },
+                        ],
+                    },
+                    // Rule 3: no backends + rule header modifier
+                    GRPCRouteRuleState {
+                        matches: vec![GRPCRouteMatchState {
+                            service: Some("pkg.Echo".to_string()),
+                            method: Some("None".to_string()),
+                            match_type: "Exact".to_string(),
+                            headers: vec![],
+                        }],
+                        filters: vec![HTTPFilterState::RequestHeaderModifier {
+                            add: vec![],
+                            set: vec![("X-No-Backend".into(), "1".into())],
+                            remove: vec![],
+                        }],
+                        backend_refs: vec![],
+                    },
+                ],
+                generation: 1,
+            },
+        );
+
+        let config = compile_config(&store);
+        assert_eq!(config.routes.len(), 3);
+
+        let r_single = config
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == "/pkg.Echo/One")
+            .expect("single-backend gRPC route");
+        let req_h = r_single.request_headers.as_ref().expect("request_headers");
+        assert_eq!(req_h.add.get("X-Add").map(String::as_str), Some("a1"));
+        assert_eq!(req_h.set.get("X-Set").map(String::as_str), Some("s1"));
+        assert_eq!(req_h.remove, vec!["X-Drop"]);
+        let resp_h = r_single
+            .response_headers
+            .as_ref()
+            .expect("response_headers");
+        assert_eq!(resp_h.set.get("X-Resp").map(String::as_str), Some("r1"));
+        assert_eq!(resp_h.remove, vec!["X-Resp-Drop"]);
+        assert!(r_single.weighted_backends.is_empty());
+
+        let r_weighted = config
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == "/pkg.Echo/Two")
+            .expect("weighted gRPC route");
+        assert_eq!(
+            r_weighted
+                .request_headers
+                .as_ref()
+                .expect("rule request_headers")
+                .set
+                .get("X-Rule")
+                .map(String::as_str),
+            Some("rule-val")
+        );
+        assert_eq!(r_weighted.weighted_backends.len(), 2);
+        assert_eq!(
+            r_weighted.weighted_backends[0]
+                .request_headers
+                .as_ref()
+                .expect("per-backend request_headers")
+                .add
+                .get("X-Backend")
+                .map(String::as_str),
+            Some("w1")
+        );
+        assert!(r_weighted.weighted_backends[1].request_headers.is_none());
+
+        let r_empty = config
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == "/pkg.Echo/None")
+            .expect("no-backend gRPC route");
+        assert!(r_empty.service_name.is_empty());
+        assert_eq!(
+            r_empty
+                .request_headers
+                .as_ref()
+                .expect("request_headers")
+                .set
+                .get("X-No-Backend")
+                .map(String::as_str),
+            Some("1")
+        );
+
+        // Changing a GRPCRoute filter must change config_fingerprint so dataplanes update.
+        let fp_before = config_fingerprint(&config);
+        store.grpc_routes.get_mut(&key).unwrap().rules[0].filters[0] =
+            HTTPFilterState::RequestHeaderModifier {
+                add: vec![("X-Add".into(), "a2".into())],
+                set: vec![("X-Set".into(), "s1".into())],
+                remove: vec!["X-Drop".into()],
+            };
+        let fp_after = config_fingerprint(&compile_config(&store));
+        assert_ne!(
+            fp_before, fp_after,
+            "modifying GRPCRoute header filter must change compiled config fingerprint"
+        );
+    }
+
+    #[test]
+    fn test_compile_grpc_single_backend_filter_respects_revoked_reference_grant() {
+        let store = empty_store();
+        let parent = setup_default_gateway(&store);
+
+        // Single cross-namespace backend WITH a per-backend filter (which triggers
+        // weighted_backends compilation) but WITHOUT a ReferenceGrant must still
+        // compile to an empty service name/namespace/port (500 at dataplane).
+        store.grpc_routes.insert(
+            NamespacedName {
+                namespace: "default".to_string(),
+                name: "grpc-xns-filter".to_string(),
+            },
+            GRPCRouteState {
+                namespace: "default".to_string(),
+                hostnames: vec!["grpc.example.com".to_string()],
+                parent_refs: vec![parent],
+                rules: vec![GRPCRouteRuleState {
+                    matches: vec![GRPCRouteMatchState {
+                        service: Some("pkg.Echo".to_string()),
+                        method: Some("Call".to_string()),
+                        match_type: "Exact".to_string(),
+                        headers: vec![],
+                    }],
+                    filters: vec![],
+                    backend_refs: vec![BackendRefState {
+                        namespace: "other-ns".to_string(),
+                        name: "secret-svc".to_string(),
+                        port: 8080,
+                        weight: 1,
+                        filters: vec![HTTPFilterState::RequestHeaderModifier {
+                            add: vec![("X-Tag".into(), "backend".into())],
+                            set: vec![],
+                            remove: vec![],
+                        }],
+                    }],
+                }],
+                generation: 1,
+            },
+        );
+
+        let config = compile_config(&store);
+        assert_eq!(config.routes.len(), 1);
+        let r = &config.routes[0];
+        assert!(
+            r.service_name.is_empty() && r.service_namespace.is_empty() && r.port == 0,
+            "revoked cross-ns single backend must not retain primary target"
+        );
+        assert_eq!(r.weighted_backends.len(), 1);
+        assert!(
+            r.weighted_backends[0].service_name.is_empty()
+                && r.weighted_backends[0].service_namespace.is_empty()
+                && r.weighted_backends[0].port == 0,
+            "revoked cross-ns weighted backend must not bypass ReferenceGrant"
         );
     }
 }

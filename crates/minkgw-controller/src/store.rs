@@ -804,6 +804,7 @@ pub struct GRPCRouteState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GRPCRouteRuleState {
     pub matches: Vec<GRPCRouteMatchState>,
+    pub filters: Vec<HTTPFilterState>,
     pub backend_refs: Vec<BackendRefState>,
 }
 

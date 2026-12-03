@@ -4,11 +4,11 @@
 //! Uses shared `is_reference_allowed` from mod.rs for cross-namespace checks.
 
 use super::{CONTROLLER_NAME, ReconcileContext, ReconcileError, is_reference_allowed};
-use crate::gateway_types::{GRPCRoute, GRPCRouteMatch, GRPCRouteRule};
+use crate::gateway_types::{GRPCRoute, GRPCRouteFilterCRD, GRPCRouteMatch, GRPCRouteRule};
 use crate::status;
 use crate::store::{
     BackendRefState, ConfigStore, GRPCRouteMatchState, GRPCRouteRuleState, GRPCRouteState,
-    NamespacedName, ParentKind, ParentRefState, RouteKind,
+    HTTPFilterState, NamespacedName, ParentKind, ParentRefState, RouteKind,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::api::Api;
@@ -17,6 +17,53 @@ use serde_json::json;
 use std::sync::Arc;
 
 // -- Core logic functions --
+
+/// Convert GRPCRouteFilterCRD entries to internal HTTPFilterState.
+fn convert_grpc_filters(spec_filters: &[GRPCRouteFilterCRD]) -> Vec<HTTPFilterState> {
+    let mut results = Vec::new();
+    for f in spec_filters {
+        match f.filter_type.as_str() {
+            "RequestHeaderModifier" => {
+                if let Some(ref m) = f.request_header_modifier {
+                    results.push(HTTPFilterState::RequestHeaderModifier {
+                        add: m
+                            .add
+                            .iter()
+                            .map(|h| (h.name.clone(), h.value.clone()))
+                            .collect(),
+                        set: m
+                            .set
+                            .iter()
+                            .map(|h| (h.name.clone(), h.value.clone()))
+                            .collect(),
+                        remove: m.remove.clone(),
+                    });
+                }
+            }
+            "ResponseHeaderModifier" => {
+                if let Some(ref m) = f.response_header_modifier {
+                    results.push(HTTPFilterState::ResponseHeaderModifier {
+                        add: m
+                            .add
+                            .iter()
+                            .map(|h| (h.name.clone(), h.value.clone()))
+                            .collect(),
+                        set: m
+                            .set
+                            .iter()
+                            .map(|h| (h.name.clone(), h.value.clone()))
+                            .collect(),
+                        remove: m.remove.clone(),
+                    });
+                }
+            }
+            other => {
+                log::debug!("ignoring unsupported GRPCRoute filter type '{}'", other);
+            }
+        }
+    }
+    results
+}
 
 /// Convert GRPCRouteMatch specs into GRPCRouteMatchState for ConfigStore.
 fn convert_grpc_matches(spec_matches: &[GRPCRouteMatch]) -> Vec<GRPCRouteMatchState> {
@@ -152,7 +199,7 @@ fn resolve_grpc_backend_refs(
             name: bref.name.clone(),
             port,
             weight,
-            filters: vec![],
+            filters: convert_grpc_filters(&bref.filters),
         });
     }
 
@@ -185,12 +232,14 @@ pub fn reconcile_grpc_route_inner(
     let mut all_refs_resolved = true;
     for rule in &route.spec.rules {
         let matches = convert_grpc_matches(&rule.matches);
+        let filters = convert_grpc_filters(&rule.filters);
         let (backend_refs, resolved) = resolve_grpc_backend_refs(rule, namespace, store);
         if !resolved {
             all_refs_resolved = false;
         }
         rules.push(GRPCRouteRuleState {
             matches,
+            filters,
             backend_refs,
         });
     }
@@ -680,6 +729,7 @@ mod tests {
         let store = ConfigStore::new();
         let rule = GRPCRouteRuleInput {
             matches: vec![],
+            filters: vec![],
             backend_refs: vec![GRPCBackendRef {
                 name: "backend-svc".to_string(),
                 port: Some(8080),
@@ -701,6 +751,7 @@ mod tests {
         let store = ConfigStore::new();
         let rule = GRPCRouteRuleInput {
             matches: vec![],
+            filters: vec![],
             backend_refs: vec![GRPCBackendRef {
                 name: "backend-svc".to_string(),
                 namespace: Some("other-ns".to_string()),
@@ -741,6 +792,7 @@ mod tests {
 
         let rule = GRPCRouteRuleInput {
             matches: vec![],
+            filters: vec![],
             backend_refs: vec![GRPCBackendRef {
                 name: "backend-svc".to_string(),
                 namespace: Some("other-ns".to_string()),
@@ -796,6 +848,7 @@ mod tests {
                         }),
                         ..Default::default()
                     }],
+                    filters: vec![],
                     backend_refs: vec![GRPCBackendRef {
                         name: "backend".to_string(),
                         port: Some(9090),
@@ -863,6 +916,7 @@ mod tests {
                 }],
                 rules: vec![GRPCRouteRuleInput {
                     matches: vec![],
+                    filters: vec![],
                     backend_refs: vec![GRPCBackendRef {
                         name: "backend".to_string(),
                         namespace: Some("other-ns".to_string()),
@@ -987,6 +1041,7 @@ mod tests {
                             value: "v1".to_string(),
                         }],
                     }],
+                    filters: vec![],
                     backend_refs: vec![GRPCBackendRef {
                         name: "backend".to_string(),
                         port: Some(9090),
@@ -1014,6 +1069,128 @@ mod tests {
                 "v1".to_string(),
                 "Exact".to_string()
             )
+        );
+    }
+
+    #[test]
+    fn test_reconcile_grpc_route_stores_rule_and_backend_header_filters() {
+        use crate::gateway_types::{GRPCRouteFilterCRD, HTTPHeaderCRD, HTTPHeaderFilterCRD};
+
+        let store = make_store();
+        let gw_key = NamespacedName {
+            namespace: "default".to_string(),
+            name: "my-gw".to_string(),
+        };
+        store.gateways.insert(
+            gw_key,
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("http", "HTTP", true)],
+            ),
+        );
+
+        let route = GRPCRoute {
+            metadata: ObjectMeta {
+                name: Some("grpc-filters-route".to_string()),
+                namespace: Some("default".to_string()),
+                generation: Some(1),
+                ..Default::default()
+            },
+            spec: GRPCRouteSpec {
+                hostnames: vec![],
+                parent_refs: vec![ParentReference {
+                    name: "my-gw".to_string(),
+                    ..Default::default()
+                }],
+                rules: vec![GRPCRouteRuleInput {
+                    matches: vec![],
+                    filters: vec![
+                        GRPCRouteFilterCRD {
+                            filter_type: "RequestHeaderModifier".to_string(),
+                            request_header_modifier: Some(HTTPHeaderFilterCRD {
+                                set: vec![HTTPHeaderCRD {
+                                    name: "X-Header-Set".to_string(),
+                                    value: "set-val".to_string(),
+                                }],
+                                add: vec![HTTPHeaderCRD {
+                                    name: "X-Header-Add".to_string(),
+                                    value: "add-val".to_string(),
+                                }],
+                                remove: vec!["X-Header-Remove".to_string()],
+                            }),
+                            ..Default::default()
+                        },
+                        GRPCRouteFilterCRD {
+                            filter_type: "ResponseHeaderModifier".to_string(),
+                            response_header_modifier: Some(HTTPHeaderFilterCRD {
+                                set: vec![HTTPHeaderCRD {
+                                    name: "X-Resp-Set".to_string(),
+                                    value: "resp-val".to_string(),
+                                }],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                        GRPCRouteFilterCRD {
+                            filter_type: "ExtensionRef".to_string(),
+                            ..Default::default()
+                        },
+                    ],
+                    backend_refs: vec![GRPCBackendRef {
+                        name: "backend".to_string(),
+                        port: Some(8080),
+                        weight: Some(1),
+                        filters: vec![GRPCRouteFilterCRD {
+                            filter_type: "RequestHeaderModifier".to_string(),
+                            request_header_modifier: Some(HTTPHeaderFilterCRD {
+                                add: vec![HTTPHeaderCRD {
+                                    name: "X-Backend".to_string(),
+                                    value: "v1".to_string(),
+                                }],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                }],
+            },
+            status: None,
+        };
+
+        reconcile_grpc_route_inner(&route, &store).expect("reconcile should succeed");
+
+        let key = NamespacedName {
+            namespace: "default".to_string(),
+            name: "grpc-filters-route".to_string(),
+        };
+        let entry = store.grpc_routes.get(&key).expect("route should be stored");
+        assert_eq!(entry.rules[0].filters.len(), 2);
+        assert_eq!(
+            entry.rules[0].filters[0],
+            HTTPFilterState::RequestHeaderModifier {
+                add: vec![("X-Header-Add".to_string(), "add-val".to_string())],
+                set: vec![("X-Header-Set".to_string(), "set-val".to_string())],
+                remove: vec!["X-Header-Remove".to_string()],
+            }
+        );
+        assert_eq!(
+            entry.rules[0].filters[1],
+            HTTPFilterState::ResponseHeaderModifier {
+                add: vec![],
+                set: vec![("X-Resp-Set".to_string(), "resp-val".to_string())],
+                remove: vec![],
+            }
+        );
+        assert_eq!(entry.rules[0].backend_refs[0].filters.len(), 1);
+        assert_eq!(
+            entry.rules[0].backend_refs[0].filters[0],
+            HTTPFilterState::RequestHeaderModifier {
+                add: vec![("X-Backend".to_string(), "v1".to_string())],
+                set: vec![],
+                remove: vec![],
+            }
         );
     }
 }

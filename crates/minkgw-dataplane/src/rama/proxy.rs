@@ -1031,4 +1031,140 @@ mod tests {
         assert_eq!(body.as_ref(), b"ok");
         assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
+
+    #[tokio::test]
+    async fn grpc_h2_request_and_response_header_modifiers_end_to_end() {
+        use minkgw_dataplane_core::plan::HeaderMutations;
+        use rama::http::server::HttpServer;
+        use rama::rt::Executor;
+        use rama::service::service_fn;
+        use rama::tcp::TcpStream;
+        use tokio::net::TcpListener;
+
+        // Real HTTP/2 backend that records every received request header and
+        // returns a response header for response_headers modifier verification.
+        let received = Arc::new(tokio::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let received_bg = Arc::clone(&received);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let server =
+                HttpServer::auto(Executor::default()).service(service_fn(move |req: Request| {
+                    let received = Arc::clone(&received_bg);
+                    async move {
+                        let pairs: Vec<(String, String)> = req
+                            .headers()
+                            .iter()
+                            .map(|(k, v)| {
+                                (
+                                    k.as_str().to_string(),
+                                    v.to_str().unwrap_or_default().to_string(),
+                                )
+                            })
+                            .collect();
+                        *received.lock().await = pairs;
+                        let resp = Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/grpc")
+                            .header("x-resp-remove", "drop-me")
+                            .header("x-resp-add", "backend-val")
+                            .body(Body::empty())
+                            .unwrap();
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                }));
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let svc = server.clone();
+                tokio::spawn(async move {
+                    let _ = svc.serve(TcpStream::new(stream)).await;
+                });
+            }
+        });
+
+        let (proxy, mut plan) = test_proxy_and_plan(addr, None, None, 0, vec![]);
+        plan.protocol = BackendProtocol::Grpc;
+        plan.request_headers = HeaderMutations {
+            set: Arc::new(vec![
+                (
+                    http::HeaderName::from_static("x-header-set-1"),
+                    http::HeaderValue::from_static("header-set-1"),
+                ),
+                (
+                    http::HeaderName::from_static("x-header-set-2"),
+                    http::HeaderValue::from_static("header-set-2"),
+                ),
+            ]),
+            add: Arc::new(vec![
+                (
+                    http::HeaderName::from_static("x-header-add-1"),
+                    http::HeaderValue::from_static("header-add-1"),
+                ),
+                (
+                    http::HeaderName::from_static("x-header-add-2"),
+                    http::HeaderValue::from_static("header-add-2"),
+                ),
+            ]),
+            remove: Arc::new(vec![
+                http::HeaderName::from_static("x-header-remove-1"),
+                http::HeaderName::from_static("x-header-remove-2"),
+            ]),
+        };
+        plan.response_headers = HeaderMutations {
+            set: Arc::new(vec![(
+                http::HeaderName::from_static("x-resp-set"),
+                http::HeaderValue::from_static("proxy-set"),
+            )]),
+            add: Arc::new(vec![(
+                http::HeaderName::from_static("x-resp-add"),
+                http::HeaderValue::from_static("proxy-add"),
+            )]),
+            remove: Arc::new(vec![http::HeaderName::from_static("x-resp-remove")]),
+        };
+
+        let req = Request::builder()
+            .method("POST")
+            .version(Version::HTTP_2)
+            .uri("http://grpc.example.com/gateway_api_conformance.echo_basic.grpcecho.GrpcEcho/EchoTwo")
+            .header("content-type", "application/grpc")
+            .header("x-header-set-1", "original-set-1")
+            .header("x-header-add-1", "existing-add-1")
+            .header("x-header-remove-1", "should-be-removed-1")
+            .header("some-other-header", "keep-me")
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = proxy.forward(req, &plan, None, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-resp-set")
+                .and_then(|v| v.to_str().ok()),
+            Some("proxy-set")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-resp-add")
+                .and_then(|v| v.to_str().ok()),
+            Some("backend-val,proxy-add")
+        );
+        assert!(resp.headers().get("x-resp-remove").is_none());
+
+        let got = received.lock().await;
+        let find = |k: &str| {
+            got.iter()
+                .find(|(name, _)| name == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(find("x-header-set-1"), Some("header-set-1"));
+        assert_eq!(find("x-header-set-2"), Some("header-set-2"));
+        assert_eq!(find("x-header-add-1"), Some("existing-add-1,header-add-1"));
+        assert_eq!(find("x-header-add-2"), Some("header-add-2"));
+        assert_eq!(find("x-header-remove-1"), None);
+        assert_eq!(find("x-header-remove-2"), None);
+        assert_eq!(find("some-other-header"), Some("keep-me"));
+    }
 }

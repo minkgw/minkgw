@@ -1694,4 +1694,185 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[tokio::test]
+    async fn grpc_route_plan_carries_rule_and_per_backend_header_mutations() {
+        use crate::config_receiver::{ProxyState, apply_config};
+        use minkgw_types::{
+            BackendEndpoint, BackendGroup, CompiledConfig, HeaderMutation, PathRule, RouteConfig,
+            WeightedBackend,
+        };
+        use std::collections::HashMap as StdHashMap;
+
+        let config = CompiledConfig {
+            routes: vec![
+                RouteConfig {
+                    host: "grpc.example.com".into(),
+                    paths: vec![PathRule {
+                        path: "/pkg.Echo/RuleMod".into(),
+                        match_type: "Prefix".into(),
+                    }],
+                    service_namespace: "ns".into(),
+                    service_name: "grpc-v1".into(),
+                    port: 8080,
+                    protocol: "GRPC".into(),
+                    listener_port: 80,
+                    request_headers: Some(HeaderMutation {
+                        set: StdHashMap::from([("X-Header-Set".into(), "set-val".into())]),
+                        add: StdHashMap::from([("X-Header-Add".into(), "add-val".into())]),
+                        remove: vec!["X-Header-Remove".into()],
+                    }),
+                    response_headers: Some(HeaderMutation {
+                        set: StdHashMap::from([("X-Resp-Set".into(), "resp-val".into())]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                RouteConfig {
+                    host: "grpc.example.com".into(),
+                    paths: vec![PathRule {
+                        path: "/pkg.Echo/BackendMod".into(),
+                        match_type: "Prefix".into(),
+                    }],
+                    service_namespace: "ns".into(),
+                    service_name: "grpc-v2".into(),
+                    port: 8080,
+                    protocol: "GRPC".into(),
+                    listener_port: 80,
+                    weighted_backends: vec![WeightedBackend {
+                        service_namespace: "ns".into(),
+                        service_name: "grpc-v2".into(),
+                        port: 8080,
+                        weight: 1,
+                        request_headers: Some(HeaderMutation {
+                            add: StdHashMap::from([("X-Backend-Only".into(), "v2".into())]),
+                            ..Default::default()
+                        }),
+                    }],
+                    ..Default::default()
+                },
+            ],
+            backends: vec![
+                BackendGroup {
+                    service_namespace: "ns".into(),
+                    service_name: "grpc-v1".into(),
+                    port: 8080,
+                    endpoints: vec![BackendEndpoint {
+                        address: "10.0.0.1".into(),
+                        port: 8080,
+                    }],
+                    ..Default::default()
+                },
+                BackendGroup {
+                    service_namespace: "ns".into(),
+                    service_name: "grpc-v2".into(),
+                    port: 8080,
+                    endpoints: vec![BackendEndpoint {
+                        address: "10.0.0.2".into(),
+                        port: 8080,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let state = ProxyState {
+            snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
+            lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
+            tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
+            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
+            l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::l4_proxy::L4Config::default(),
+            )),
+        };
+        apply_config(config, &state);
+        let snap = state.snapshot.load();
+        let metrics = metrics();
+
+        // Rule-level request + response header modifiers on a GRPC route.
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert("x-header-set", HeaderValue::from_static("original"));
+        req_headers.insert("x-header-add", HeaderValue::from_static("existing"));
+        req_headers.insert("x-header-remove", HeaderValue::from_static("bye"));
+        req_headers.insert("some-other-header", HeaderValue::from_static("keep"));
+
+        let plan = plan_request(
+            &snap,
+            RequestFacts {
+                host: "grpc.example.com",
+                path: "/pkg.Echo/RuleMod",
+                path_and_query: "/pkg.Echo/RuleMod",
+                query: None,
+                method: "POST",
+                headers: &req_headers,
+                local_port: 80,
+                socket_is_tls: false,
+                sni: None,
+                peer_ip: None,
+            },
+            metrics,
+        )
+        .await;
+        let Plan::Forward(fwd) = plan else {
+            panic!("expected Forward plan for gRPC route");
+        };
+        assert_eq!(fwd.protocol, BackendProtocol::Grpc);
+        assert_eq!(fwd.service_name.as_ref(), "grpc-v1");
+
+        fwd.request_headers.apply(&mut req_headers);
+        assert_eq!(
+            req_headers.get("x-header-set").unwrap().as_bytes(),
+            b"set-val"
+        );
+        assert_eq!(
+            req_headers.get("x-header-add").unwrap().as_bytes(),
+            b"existing,add-val"
+        );
+        assert!(req_headers.get("x-header-remove").is_none());
+        assert_eq!(
+            req_headers.get("some-other-header").unwrap().as_bytes(),
+            b"keep"
+        );
+
+        let mut resp_headers = HeaderMap::new();
+        fwd.response_headers.apply(&mut resp_headers);
+        assert_eq!(
+            resp_headers.get("x-resp-set").unwrap().as_bytes(),
+            b"resp-val"
+        );
+
+        // Per-backend request header modifier on a GRPC route.
+        let mut backend_req_headers = HeaderMap::new();
+        let plan2 = plan_request(
+            &snap,
+            RequestFacts {
+                host: "grpc.example.com",
+                path: "/pkg.Echo/BackendMod",
+                path_and_query: "/pkg.Echo/BackendMod",
+                query: None,
+                method: "POST",
+                headers: &backend_req_headers,
+                local_port: 80,
+                socket_is_tls: false,
+                sni: None,
+                peer_ip: None,
+            },
+            metrics,
+        )
+        .await;
+        let Plan::Forward(fwd2) = plan2 else {
+            panic!("expected Forward plan for per-backend gRPC route");
+        };
+        assert_eq!(fwd2.protocol, BackendProtocol::Grpc);
+        assert_eq!(fwd2.service_name.as_ref(), "grpc-v2");
+        fwd2.request_headers.apply(&mut backend_req_headers);
+        assert_eq!(
+            backend_req_headers
+                .get("x-backend-only")
+                .unwrap()
+                .as_bytes(),
+            b"v2"
+        );
+    }
 }
