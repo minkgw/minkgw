@@ -13,8 +13,8 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -27,14 +27,14 @@ use rama::http::core::client::conn::{http1, http2};
 use rama::http::io::upgrade::OnUpgrade;
 use rama::http::layer::version_adapter::adapt_request_version;
 use rama::http::{Body, Request, Response, Version};
+use rama::net::Protocol;
 use rama::net::address::HostWithPort;
 use rama::net::client::{ConnectRequest, ConnectorService, EstablishedClientConnection};
 use rama::net::http::TargetHttpVersion;
-use rama::net::Protocol;
 use rama::rt::Executor;
-use rama::tcp::client::service::TcpConnector;
-use rama::tcp::client::TcpStreamConnector;
 use rama::tcp::TcpStream;
+use rama::tcp::client::TcpStreamConnector;
+use rama::tcp::client::service::TcpConnector;
 use rama::tls::client::TlsClientConfig;
 use rama::tls::rustls::client::TlsConnector;
 
@@ -143,7 +143,10 @@ struct Pool {
 impl Pool {
     fn new() -> Self {
         let events = IntCounterVec::new(
-            Opts::new("proxy_upstream_pool_events_total", "Upstream connection pool decisions by event"),
+            Opts::new(
+                "proxy_upstream_pool_events_total",
+                "Upstream connection pool decisions by event",
+            ),
             &["event"],
         )
         .expect("static metric definition");
@@ -199,7 +202,9 @@ impl Pool {
         });
         if evicted > 0 {
             self.idle_total.fetch_sub(evicted, Ordering::Relaxed);
-            self.events.with_label_values(&["idle_expired"]).inc_by(evicted as u64);
+            self.events
+                .with_label_values(&["idle_expired"])
+                .inc_by(evicted as u64);
         }
         evicted
     }
@@ -215,7 +220,9 @@ impl Pool {
             .min_by_key(|(since, _)| *since)
             .map(|(_, key)| key);
         let Some(key) = oldest else { return false };
-        let Some(mut shard) = self.shards.get_mut(&key) else { return false };
+        let Some(mut shard) = self.shards.get_mut(&key) else {
+            return false;
+        };
         if shard.pop_front().is_none() {
             return false;
         }
@@ -239,7 +246,10 @@ impl Pool {
             self.event("return_dropped_target_full");
             return;
         }
-        shard.push_back(Idle { conn, since: Instant::now() });
+        shard.push_back(Idle {
+            conn,
+            since: Instant::now(),
+        });
         self.idle_total.fetch_add(1, Ordering::Relaxed);
         self.returned.inc();
     }
@@ -291,7 +301,13 @@ impl Upstream {
                 sweeper.evict_idle_older_than(IDLE_TIMEOUT);
             }
         });
-        Self { dialer, exec, pool, h2: DashMap::new(), h2_next: AtomicUsize::new(0) }
+        Self {
+            dialer,
+            exec,
+            pool,
+            h2: DashMap::new(),
+            h2_next: AtomicUsize::new(0),
+        }
     }
 
     /// Dial `target` and complete the handshake for the target's protocol.
@@ -302,9 +318,18 @@ impl Upstream {
         // TargetHttpVersion pins the ALPN offer to the one protocol the
         // handshake below speaks.
         let extensions = req.extensions().fork();
-        extensions.insert(TargetHttpVersion(if target.h2 { Version::HTTP_2 } else { Version::HTTP_11 }));
-        let connect_req = ConnectRequest::new_with_extensions(HostWithPort::from(target.addr), extensions)
-            .with_application_protocol(if target.tls { Protocol::HTTPS } else { Protocol::HTTP });
+        extensions.insert(TargetHttpVersion(if target.h2 {
+            Version::HTTP_2
+        } else {
+            Version::HTTP_11
+        }));
+        let connect_req =
+            ConnectRequest::new_with_extensions(HostWithPort::from(target.addr), extensions)
+                .with_application_protocol(if target.tls {
+                    Protocol::HTTPS
+                } else {
+                    Protocol::HTTP
+                });
         self.pool.event("dial");
         let EstablishedClientConnection { conn: io, .. } = self.dialer.connect(connect_req).await?;
         let broken = Arc::new(AtomicBool::new(false));
@@ -328,7 +353,11 @@ impl Upstream {
                 }
                 flag.store(true, Ordering::Relaxed);
             });
-            Ok(Arc::new(Conn { sender: Sender::H2(sender), version: Version::HTTP_2, broken }))
+            Ok(Arc::new(Conn {
+                sender: Sender::H2(sender),
+                version: Version::HTTP_2,
+                broken,
+            }))
         } else {
             let mut builder = http1::Builder::new();
             builder.try_set_max_buf_size(H1_CLIENT_MAX_BUF)?;
@@ -397,20 +426,34 @@ impl Upstream {
                 }
             };
             // Shared, never returned to the HTTP/1 idle list.
-            return Ok(Lease { conn, target, pool, reusable: AtomicBool::new(false) });
+            return Ok(Lease {
+                conn,
+                target,
+                pool,
+                reusable: AtomicBool::new(false),
+            });
         }
         let conn = match self.pool.take(&target) {
             Some(c) => c,
             None => self.connect(req, target).await?,
         };
-        Ok(Lease { conn, target, pool, reusable: AtomicBool::new(true) })
+        Ok(Lease {
+            conn,
+            target,
+            pool,
+            reusable: AtomicBool::new(true),
+        })
     }
 }
 
 impl Upstream {
     /// Send `req` to `target` and return its response; the connection goes
     /// back to the pool once the response body has been consumed.
-    pub async fn send(&self, mut req: Request, target: UpstreamTarget) -> Result<Response, BoxError> {
+    pub async fn send(
+        &self,
+        mut req: Request,
+        target: UpstreamTarget,
+    ) -> Result<Response, BoxError> {
         let lease = self.lease(&req, target).await?;
         let conn = &lease.conn;
         adapt_request_version(&mut req, conn.version)?;
@@ -464,24 +507,40 @@ mod tests {
         }
     }
     impl AsyncRead for TestIo {
-        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
             Pin::new(&mut self.0).poll_read(cx, buf)
         }
     }
     impl AsyncWrite for TestIo {
-        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
             Pin::new(&mut self.0).poll_write(cx, buf)
         }
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Pin::new(&mut self.0).poll_flush(cx)
         }
-        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
             Pin::new(&mut self.0).poll_shutdown(cx)
         }
     }
 
     fn target(port: u16, tls_key: u64, h2: bool) -> UpstreamTarget {
-        UpstreamTarget { addr: format!("10.0.0.1:{port}").parse().unwrap(), tls: tls_key != 0, tls_key, h2 }
+        UpstreamTarget {
+            addr: format!("10.0.0.1:{port}").parse().unwrap(),
+            tls: tls_key != 0,
+            tls_key,
+            h2,
+        }
     }
 
     /// An HTTP/1 connection whose peer never answers: enough for the pool.
@@ -492,7 +551,10 @@ mod tests {
             let _peer = b;
             std::future::pending::<()>().await
         });
-        let (sender, conn) = http1::Builder::new().handshake::<_, Body>(TestIo(a, Extensions::new())).await.unwrap();
+        let (sender, conn) = http1::Builder::new()
+            .handshake::<_, Body>(TestIo(a, Extensions::new()))
+            .await
+            .unwrap();
         tokio::spawn(conn);
         Arc::new(Conn {
             sender: Sender::H1(tokio::sync::Mutex::new(sender)),
@@ -508,8 +570,14 @@ mod tests {
         let b = target(8080, 7, false);
         let c = target(8080, 0, true);
         pool.put(a, conn().await);
-        assert!(pool.take(&b).is_none(), "another TLS policy never gets this connection");
-        assert!(pool.take(&c).is_none(), "another protocol never gets this connection");
+        assert!(
+            pool.take(&b).is_none(),
+            "another TLS policy never gets this connection"
+        );
+        assert!(
+            pool.take(&c).is_none(),
+            "another protocol never gets this connection"
+        );
         assert!(pool.take(&a).is_some());
         assert!(pool.take(&a).is_none(), "taken");
         assert_eq!(pool.idle_total.load(Ordering::Relaxed), 0);
@@ -522,7 +590,10 @@ mod tests {
         let broken = conn().await;
         broken.mark_broken();
         pool.put(a, broken);
-        assert!(pool.take(&a).is_none(), "a broken connection is discarded on take");
+        assert!(
+            pool.take(&a).is_none(),
+            "a broken connection is discarded on take"
+        );
         for _ in 0..(MAX_IDLE_PER_TARGET + 5) {
             pool.put(a, conn().await);
         }
@@ -538,28 +609,53 @@ mod tests {
         for _ in 0..3 {
             pool.put(quiet, conn().await);
         }
-        assert_eq!(pool.evict_idle_older_than(IDLE_TIMEOUT), 0, "fresh connections stay");
-        assert_eq!(pool.evict_idle_older_than(Duration::ZERO), 3, "expired ones go, whoever asks");
+        assert_eq!(
+            pool.evict_idle_older_than(IDLE_TIMEOUT),
+            0,
+            "fresh connections stay"
+        );
+        assert_eq!(
+            pool.evict_idle_older_than(Duration::ZERO),
+            3,
+            "expired ones go, whoever asks"
+        );
         assert_eq!(pool.idle_total.load(Ordering::Relaxed), 0);
-        assert!(!pool.shards.contains_key(&quiet), "empty shards are forgotten");
+        assert!(
+            !pool.shards.contains_key(&quiet),
+            "empty shards are forgotten"
+        );
         // A pod-full return evicts expired idle connections before giving up.
-        let quiet_targets: Vec<_> = (0..MAX_IDLE_TOTAL / MAX_IDLE_PER_TARGET).map(|i| target(9000 + i as u16, 0, false)).collect();
+        let quiet_targets: Vec<_> = (0..MAX_IDLE_TOTAL / MAX_IDLE_PER_TARGET)
+            .map(|i| target(9000 + i as u16, 0, false))
+            .collect();
         for t in &quiet_targets {
             for _ in 0..MAX_IDLE_PER_TARGET {
                 pool.put(*t, conn().await);
             }
         }
-        assert_eq!(pool.idle_total.load(Ordering::Relaxed), MAX_IDLE_TOTAL, "pod budget is full");
-        pool.shards.iter_mut().for_each(|mut shard| shard.iter_mut().for_each(|i| i.since -= IDLE_TIMEOUT * 2));
+        assert_eq!(
+            pool.idle_total.load(Ordering::Relaxed),
+            MAX_IDLE_TOTAL,
+            "pod budget is full"
+        );
+        pool.shards
+            .iter_mut()
+            .for_each(|mut shard| shard.iter_mut().for_each(|i| i.since -= IDLE_TIMEOUT * 2));
         pool.put(busy, conn().await);
-        assert_eq!(pool.shards.get(&busy).unwrap().len(), 1, "the live connection is kept");
+        assert_eq!(
+            pool.shards.get(&busy).unwrap().len(),
+            1,
+            "the live connection is kept"
+        );
         assert_eq!(pool.idle_total.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
     async fn a_full_pod_budget_evicts_the_oldest_idle_connection_not_the_returning_one() {
         let pool = Pool::new();
-        let targets: Vec<_> = (0..MAX_IDLE_TOTAL / MAX_IDLE_PER_TARGET).map(|i| target(9000 + i as u16, 0, false)).collect();
+        let targets: Vec<_> = (0..MAX_IDLE_TOTAL / MAX_IDLE_PER_TARGET)
+            .map(|i| target(9000 + i as u16, 0, false))
+            .collect();
         for t in &targets {
             for _ in 0..MAX_IDLE_PER_TARGET {
                 pool.put(*t, conn().await);
@@ -567,26 +663,66 @@ mod tests {
         }
         assert_eq!(pool.idle_total.load(Ordering::Relaxed), MAX_IDLE_TOTAL);
         // Make one specific connection the oldest without expiring anything.
-        pool.shards.get_mut(&targets[1]).unwrap().front_mut().unwrap().since -= Duration::from_secs(1);
+        pool.shards
+            .get_mut(&targets[1])
+            .unwrap()
+            .front_mut()
+            .unwrap()
+            .since -= Duration::from_secs(1);
         let newcomer = target(8081, 0, false);
         pool.put(newcomer, conn().await);
-        assert_eq!(pool.idle_total.load(Ordering::Relaxed), MAX_IDLE_TOTAL, "budget holds");
-        assert_eq!(pool.shards.get(&newcomer).unwrap().len(), 1, "the returning connection is kept");
-        assert_eq!(pool.shards.get(&targets[1]).unwrap().len(), MAX_IDLE_PER_TARGET - 1, "the oldest one left");
+        assert_eq!(
+            pool.idle_total.load(Ordering::Relaxed),
+            MAX_IDLE_TOTAL,
+            "budget holds"
+        );
+        assert_eq!(
+            pool.shards.get(&newcomer).unwrap().len(),
+            1,
+            "the returning connection is kept"
+        );
+        assert_eq!(
+            pool.shards.get(&targets[1]).unwrap().len(),
+            MAX_IDLE_PER_TARGET - 1,
+            "the oldest one left"
+        );
     }
 
     #[tokio::test]
     async fn a_lease_returns_its_connection_only_when_reusable_and_healthy() {
         let pool = Arc::new(Pool::new());
         let a = target(8080, 0, false);
-        drop(Lease { conn: conn().await, target: a, pool: Arc::clone(&pool), reusable: AtomicBool::new(true) });
+        drop(Lease {
+            conn: conn().await,
+            target: a,
+            pool: Arc::clone(&pool),
+            reusable: AtomicBool::new(true),
+        });
         assert_eq!(pool.idle_total.load(Ordering::Relaxed), 1);
-        drop(Lease { conn: conn().await, target: a, pool: Arc::clone(&pool), reusable: AtomicBool::new(false) });
-        assert_eq!(pool.idle_total.load(Ordering::Relaxed), 1, "an upgraded connection is not pooled");
+        drop(Lease {
+            conn: conn().await,
+            target: a,
+            pool: Arc::clone(&pool),
+            reusable: AtomicBool::new(false),
+        });
+        assert_eq!(
+            pool.idle_total.load(Ordering::Relaxed),
+            1,
+            "an upgraded connection is not pooled"
+        );
         let broken = conn().await;
         broken.mark_broken();
-        drop(Lease { conn: broken, target: a, pool: Arc::clone(&pool), reusable: AtomicBool::new(true) });
-        assert_eq!(pool.idle_total.load(Ordering::Relaxed), 1, "a broken connection is not pooled");
+        drop(Lease {
+            conn: broken,
+            target: a,
+            pool: Arc::clone(&pool),
+            reusable: AtomicBool::new(true),
+        });
+        assert_eq!(
+            pool.idle_total.load(Ordering::Relaxed),
+            1,
+            "a broken connection is not pooled"
+        );
     }
 
     /// A plaintext HTTP/1 server that answers every request with a 1 KiB
@@ -612,7 +748,8 @@ mod tests {
                         buf.extend_from_slice(&chunk[..n]);
                         while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                             buf.drain(..end + 4);
-                            let mut resp = b"HTTP/1.1 200 OK\r\ncontent-length: 1024\r\n\r\n".to_vec();
+                            let mut resp =
+                                b"HTTP/1.1 200 OK\r\ncontent-length: 1024\r\n\r\n".to_vec();
                             resp.extend(std::iter::repeat_n(b'x', 1024));
                             if sock.write_all(&resp).await.is_err() {
                                 return;
@@ -626,11 +763,19 @@ mod tests {
     }
 
     fn get(addr: SocketAddr) -> Request {
-        Request::builder().uri(format!("http://{addr}/")).body(Body::empty()).unwrap()
+        Request::builder()
+            .uri(format!("http://{addr}/"))
+            .body(Body::empty())
+            .unwrap()
     }
 
     fn plain(addr: SocketAddr) -> UpstreamTarget {
-        UpstreamTarget { addr, tls: false, tls_key: 0, h2: false }
+        UpstreamTarget {
+            addr,
+            tls: false,
+            tls_key: 0,
+            h2: false,
+        }
     }
 
     #[tokio::test]
@@ -644,7 +789,11 @@ mod tests {
             let body = resp.into_body().collect().await.unwrap().to_bytes();
             assert_eq!(body.len(), 1024);
         }
-        assert_eq!(accepted.load(Ordering::SeqCst), 1, "five sequential requests must ride one connection");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "five sequential requests must ride one connection"
+        );
         assert_eq!(upstream.pool.idle_total.load(Ordering::Relaxed), 1);
     }
 
@@ -653,10 +802,10 @@ mod tests {
     /// connection must be back in the pool before the next request lands.
     #[tokio::test]
     async fn back_to_back_proxied_requests_reuse_the_upstream_connection() {
+        use rama::Service;
         use rama::http::server::HttpServer;
         use rama::rt::Executor;
         use rama::service::service_fn;
-        use rama::Service;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (addr, accepted) = echo_server().await;
@@ -668,7 +817,10 @@ mod tests {
                 async move {
                     Ok::<_, std::convert::Infallible>(match upstream.send(req, plain(addr)).await {
                         Ok(resp) => resp,
-                        Err(e) => Response::builder().status(502).body(Body::from(e.to_string())).unwrap(),
+                        Err(e) => Response::builder()
+                            .status(502)
+                            .body(Body::from(e.to_string()))
+                            .unwrap(),
                     })
                 }
             })
@@ -689,7 +841,10 @@ mod tests {
         let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
         let mut buf = vec![0u8; 8192];
         for _ in 0..8 {
-            client.write_all(b"GET /echo HTTP/1.1\r\nhost: bench\r\n\r\n").await.unwrap();
+            client
+                .write_all(b"GET /echo HTTP/1.1\r\nhost: bench\r\n\r\n")
+                .await
+                .unwrap();
             let mut got = Vec::new();
             while !got.windows(4).any(|w| w == b"\r\n\r\n") || got.len() < head_len(&got) + 1024 {
                 let n = client.read(&mut buf).await.unwrap();
@@ -697,11 +852,19 @@ mod tests {
                 got.extend_from_slice(&buf[..n]);
             }
         }
-        assert_eq!(accepted.load(Ordering::SeqCst), 1, "eight back-to-back requests must ride one upstream connection");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "eight back-to-back requests must ride one upstream connection"
+        );
     }
 
     fn head_len(bytes: &[u8]) -> usize {
-        bytes.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4).unwrap_or(usize::MAX / 2)
+        bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| p + 4)
+            .unwrap_or(usize::MAX / 2)
     }
 
     #[tokio::test]
@@ -710,25 +873,41 @@ mod tests {
         let t = target(8443, 0, true);
         let mut conns = Vec::new();
         for _ in 0..H2_CONNS_PER_TARGET {
-            assert!(upstream.h2_pick(&t).is_none(), "a filling set asks for a dial");
+            assert!(
+                upstream.h2_pick(&t).is_none(),
+                "a filling set asks for a dial"
+            );
             let c = conn().await;
             upstream.h2_add(t, &c);
             conns.push(c);
         }
         let first = upstream.h2_pick(&t).expect("a full set serves");
         let second = upstream.h2_pick(&t).expect("a full set serves");
-        assert!(!Arc::ptr_eq(&first, &second), "round-robin, not one hot connection");
+        assert!(
+            !Arc::ptr_eq(&first, &second),
+            "round-robin, not one hot connection"
+        );
         conns[3].mark_broken();
         // Within one rotation the broken connection comes up, is not handed
         // out, and leaves the set.
         for _ in 0..H2_CONNS_PER_TARGET {
             match upstream.h2_pick(&t) {
-                Some(c) => assert!(!Arc::ptr_eq(&c, &conns[3]), "the broken connection is never handed out"),
+                Some(c) => assert!(
+                    !Arc::ptr_eq(&c, &conns[3]),
+                    "the broken connection is never handed out"
+                ),
                 None => break,
             }
         }
-        assert_eq!(upstream.h2.get(&t).unwrap().len(), H2_CONNS_PER_TARGET - 1, "the broken connection left the set");
-        assert!(upstream.h2_pick(&t).is_none(), "a short set dials until it is full again");
+        assert_eq!(
+            upstream.h2.get(&t).unwrap().len(),
+            H2_CONNS_PER_TARGET - 1,
+            "the broken connection left the set"
+        );
+        assert!(
+            upstream.h2_pick(&t).is_none(),
+            "a short set dials until it is full again"
+        );
         upstream.h2_add(t, &conn().await);
         assert!(upstream.h2_pick(&t).is_some());
         assert_eq!(upstream.h2.get(&t).unwrap().len(), H2_CONNS_PER_TARGET);
@@ -738,25 +917,37 @@ mod tests {
     async fn the_cached_pool_counters_are_the_labelled_series() {
         let pool = Pool::new();
         let a = target(8080, 0, false);
-        let (reuse, returned) = (pool.events.with_label_values(&["reuse"]).get(), pool.events.with_label_values(&["returned"]).get());
+        let (reuse, returned) = (
+            pool.events.with_label_values(&["reuse"]).get(),
+            pool.events.with_label_values(&["returned"]).get(),
+        );
         pool.put(a, conn().await);
         assert!(pool.take(&a).is_some());
-        assert_eq!(pool.events.with_label_values(&["returned"]).get(), returned + 1);
+        assert_eq!(
+            pool.events.with_label_values(&["returned"]).get(),
+            returned + 1
+        );
         assert_eq!(pool.events.with_label_values(&["reuse"]).get(), reuse + 1);
     }
 
     fn ca_signed_server_cert(dns_name: &str) -> (Vec<u8>, String, String) {
-        use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair,
+        };
         let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        ca_params.distinguished_name.push(DnType::CommonName, format!("{dns_name} CA"));
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, format!("{dns_name} CA"));
         let ca_key = KeyPair::generate().unwrap();
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
         let ca_der = ca_cert.der().to_vec();
         let issuer = Issuer::new(ca_params, ca_key);
 
         let mut leaf = CertificateParams::new(vec![dns_name.to_string()]).unwrap();
-        leaf.distinguished_name.push(DnType::CommonName, dns_name.to_string());
+        leaf.distinguished_name
+            .push(DnType::CommonName, dns_name.to_string());
         leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         let leaf_key = KeyPair::generate().unwrap();
         let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
@@ -769,16 +960,20 @@ mod tests {
     async fn h2_backend_tls_policy_validates_ca_hostname_and_san() {
         use minkgw_dataplane_core::router::BackendTlsInfo;
         use minkgw_dataplane_core::stack::StackCache;
-        use minkgw_dataplane_core::tls::{build_reloadable_tls_config, load_certified_key_from_pem, ReloadableCertResolver};
+        use minkgw_dataplane_core::tls::{
+            ReloadableCertResolver, build_reloadable_tls_config, load_certified_key_from_pem,
+        };
+        use rama::Service;
         use rama::http::server::HttpServer;
         use rama::net::address::Host;
         use rama::service::service_fn;
+        use rama::tls::ApplicationProtocol;
         use rama::tls::client::{NegotiatedTlsParameters, TlsServerName};
         use rama::tls::rustls::client::RustlsServerCertVerifier;
-        use rama::tls::rustls::server::{DynamicConfigProvider, RustlsServerConfigExt, TlsAcceptorService};
+        use rama::tls::rustls::server::{
+            DynamicConfigProvider, RustlsServerConfigExt, TlsAcceptorService,
+        };
         use rama::tls::server::TlsServerConfig;
-        use rama::tls::ApplicationProtocol;
-        use rama::Service;
 
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
@@ -796,7 +991,8 @@ mod tests {
         let (untrusted_ca_der, _, _) = ca_signed_server_cert("other.example.com");
 
         let certified_key = load_certified_key_from_pem(&cert_pem, &key_pem).unwrap();
-        let mut server_tls = build_reloadable_tls_config(Arc::new(ReloadableCertResolver::new(certified_key)));
+        let mut server_tls =
+            build_reloadable_tls_config(Arc::new(ReloadableCertResolver::new(certified_key)));
         server_tls.alpn_protocols = vec![b"h2".to_vec()];
         let server_tls = Arc::new(server_tls);
 
@@ -807,25 +1003,30 @@ mod tests {
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let negotiated_alpns_srv = Arc::clone(&negotiated_alpns);
 
-        let grpc_backend = HttpServer::auto(Executor::default()).service(service_fn(move |req: Request| {
-            let negotiated_alpns_srv = Arc::clone(&negotiated_alpns_srv);
-            async move {
-                assert_eq!(req.version(), Version::HTTP_2, "gRPC backend must receive HTTP/2");
-                let alpn = req
-                    .extensions()
-                    .get_ref::<NegotiatedTlsParameters>()
-                    .and_then(|p| p.application_layer_protocol.clone());
-                negotiated_alpns_srv.lock().unwrap().push(alpn);
-                Ok::<_, std::convert::Infallible>(
-                    Response::builder()
-                        .status(200)
-                        .header("content-type", "application/grpc")
-                        .header("grpc-status", "0")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-            }
-        }));
+        let grpc_backend =
+            HttpServer::auto(Executor::default()).service(service_fn(move |req: Request| {
+                let negotiated_alpns_srv = Arc::clone(&negotiated_alpns_srv);
+                async move {
+                    assert_eq!(
+                        req.version(),
+                        Version::HTTP_2,
+                        "gRPC backend must receive HTTP/2"
+                    );
+                    let alpn = req
+                        .extensions()
+                        .get_ref::<NegotiatedTlsParameters>()
+                        .and_then(|p| p.application_layer_protocol.clone());
+                    negotiated_alpns_srv.lock().unwrap().push(alpn);
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .header("grpc-status", "0")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                }
+            }));
         let tls_service = TlsAcceptorService::new(
             TlsServerConfig::new().with_dynamic_config(Arc::new(FixedServerConfig(server_tls))),
             grpc_backend,
@@ -895,13 +1096,17 @@ mod tests {
 
         // 2. Mismatched hostname fails TLS verification.
         assert!(
-            send_grpc(trusted_ca_der.clone(), "wrong.example.com", vec![]).await.is_err(),
+            send_grpc(trusted_ca_der.clone(), "wrong.example.com", vec![])
+                .await
+                .is_err(),
             "mismatched hostname must fail TLS handshake"
         );
 
         // 3. Untrusted CA fails TLS verification.
         assert!(
-            send_grpc(untrusted_ca_der, "grpc.example.com", vec![]).await.is_err(),
+            send_grpc(untrusted_ca_der, "grpc.example.com", vec![])
+                .await
+                .is_err(),
             "untrusted CA must fail TLS handshake"
         );
 
@@ -918,7 +1123,10 @@ mod tests {
             let seen = negotiated_alpns.lock().unwrap();
             assert_eq!(
                 seen.as_slice(),
-                &[Some(ApplicationProtocol::HTTP_2), Some(ApplicationProtocol::HTTP_2)],
+                &[
+                    Some(ApplicationProtocol::HTTP_2),
+                    Some(ApplicationProtocol::HTTP_2)
+                ],
                 "both successful handshakes must negotiate ALPN h2 on the server"
             );
         }

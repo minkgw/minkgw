@@ -11,7 +11,9 @@
 /// cgroup v2 CPU quota (a CPU limit), then the node's CPU count. Pods have no
 /// CPU limit by default, so they size like any uncapped proxy on the node.
 pub fn worker_threads() -> usize {
-    let host = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let host = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
     if let Ok(v) = std::env::var("DATAPLANE_THREADS")
         && let Ok(n) = v.trim().parse::<usize>()
         && n > 0
@@ -53,7 +55,11 @@ mod tests {
     fn cpu_max_rounds_the_quota_up_and_treats_max_as_unlimited() {
         assert_eq!(parse_cpu_max("max 100000\n"), None);
         assert_eq!(parse_cpu_max("200000 100000\n"), Some(2));
-        assert_eq!(parse_cpu_max("250000 100000\n"), Some(3), "2.5 CPUs round up");
+        assert_eq!(
+            parse_cpu_max("250000 100000\n"),
+            Some(3),
+            "2.5 CPUs round up"
+        );
         assert_eq!(parse_cpu_max("50000 100000\n"), Some(1), "never below one");
         assert_eq!(parse_cpu_max("100000 0\n"), None);
         assert_eq!(parse_cpu_max("garbage"), None);

@@ -5,12 +5,15 @@
 //! Uses shared `is_reference_allowed` from mod.rs for cross-namespace backend
 //! ref checking.
 
-use super::{hostname_matches, is_reference_allowed, ReconcileContext, ReconcileError, CONTROLLER_NAME};
-use crate::gateway_types::{TLSRoute, ParentReference};
+use super::{
+    CONTROLLER_NAME, ReconcileContext, ReconcileError, hostname_matches, is_reference_allowed,
+};
+use crate::gateway_types::{ParentReference, TLSRoute};
 use crate::reconcilers::http_route::namespace_allowed;
 use crate::status;
-use crate::store::{RouteKind, ParentKind, 
-    BackendRefState, ConfigStore, NamespacedName, ParentRefState, TLSRouteState,
+use crate::store::{
+    BackendRefState, ConfigStore, NamespacedName, ParentKind, ParentRefState, RouteKind,
+    TLSRouteState,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::api::Api;
@@ -38,10 +41,7 @@ fn bind_to_parents_tls(
     let mut results = Vec::new();
 
     for pref in parent_refs {
-        let group = pref
-            .group
-            .as_deref()
-            .unwrap_or("gateway.networking.k8s.io");
+        let group = pref.group.as_deref().unwrap_or("gateway.networking.k8s.io");
         let kind = pref.kind.as_deref().unwrap_or("Gateway");
         if group != "gateway.networking.k8s.io" || kind != "Gateway" {
             continue;
@@ -73,19 +73,20 @@ fn bind_to_parents_tls(
 
         // If sectionName is specified, check it matches a listener
         if let Some(ref section) = pref.section_name
-            && !gw.listeners.iter().any(|l| l.name == *section) {
-                results.push(ParentRefState {
-                    parent_kind: ParentKind::Gateway,
-                    gateway_namespace: gw_namespace.to_string(),
-                    gateway_name: gw_name.to_string(),
-                    section_name: pref.section_name.clone(),
-                    port: pref.port,
-                    accepted: false,
-                    resolved_refs: true,
-                    reject_reason: Some("NoMatchingParent".to_string()),
-                });
-                continue;
-            }
+            && !gw.listeners.iter().any(|l| l.name == *section)
+        {
+            results.push(ParentRefState {
+                parent_kind: ParentKind::Gateway,
+                gateway_namespace: gw_namespace.to_string(),
+                gateway_name: gw_name.to_string(),
+                section_name: pref.section_name.clone(),
+                port: pref.port,
+                accepted: false,
+                resolved_refs: true,
+                reject_reason: Some("NoMatchingParent".to_string()),
+            });
+            continue;
+        }
 
         let section_name = pref.section_name.as_deref();
 
@@ -96,9 +97,10 @@ fn bind_to_parents_tls(
         for l in &gw.listeners {
             // If sectionName specified, must match
             if let Some(sn) = section_name
-                && sn != l.name {
-                    continue;
-                }
+                && sn != l.name
+            {
+                continue;
+            }
 
             // TLSRoute only binds to TLS protocol listeners
             if l.protocol != "TLS" {
@@ -109,10 +111,10 @@ fn bind_to_parents_tls(
             // Hostname compatibility
             if let Some(ref lh) = l.hostname
                 && !route_hostnames.is_empty()
-                    && !route_hostnames.iter().any(|rh| hostname_matches(lh, rh))
-                {
-                    continue;
-                }
+                && !route_hostnames.iter().any(|rh| hostname_matches(lh, rh))
+            {
+                continue;
+            }
             has_hostname_match = true;
 
             // AllowedRoutes namespace check. TLSRoute does not currently
@@ -188,8 +190,12 @@ pub fn reconcile_tls_route_inner(
     let generation = route.metadata.generation.unwrap_or(0);
 
     // Bind to parent Gateways (TLS protocol only)
-    let mut parent_refs =
-        bind_to_parents_tls(&route.spec.parent_refs, namespace, &route.spec.hostnames, store);
+    let mut parent_refs = bind_to_parents_tls(
+        &route.spec.parent_refs,
+        namespace,
+        &route.spec.hostnames,
+        store,
+    );
 
     // Resolve backend refs from the first rule
     let mut backend_refs = Vec::new();
@@ -294,7 +300,11 @@ pub async fn reconcile_tls_route(
 
     // Skip reconciliation for objects being deleted
     if route.metadata.deletion_timestamp.is_some() {
-        log::info!("TLSRoute {}/{} is being deleted, cleaning up", namespace, name);
+        log::info!(
+            "TLSRoute {}/{} is being deleted, cleaning up",
+            namespace,
+            name
+        );
         let key = NamespacedName {
             namespace: namespace.to_string(),
             name: name.to_string(),
@@ -316,12 +326,23 @@ pub async fn reconcile_tls_route(
         let mut parent_statuses = Vec::new();
         let mut desired_conditions: Vec<Condition> = Vec::new();
 
-        for pref in stored.parent_refs.iter().filter(|p| super::parent_known(&ctx.store, p)) {
-            let reject_reason = pref.reject_reason.as_deref().unwrap_or("NotAllowedByListeners");
+        for pref in stored
+            .parent_refs
+            .iter()
+            .filter(|p| super::parent_known(&ctx.store, p))
+        {
+            let reject_reason = pref
+                .reject_reason
+                .as_deref()
+                .unwrap_or("NotAllowedByListeners");
             let accepted_cond = status::build_condition(
                 "Accepted",
                 pref.accepted,
-                if pref.accepted { "Accepted" } else { reject_reason },
+                if pref.accepted {
+                    "Accepted"
+                } else {
+                    reject_reason
+                },
                 if pref.accepted {
                     "Route accepted by parent Gateway"
                 } else if reject_reason == "NoMatchingListenerHostname" {
@@ -334,13 +355,19 @@ pub async fn reconcile_tls_route(
             let resolved_cond = status::build_condition(
                 "ResolvedRefs",
                 pref.resolved_refs,
-                if pref.resolved_refs { "ResolvedRefs" } else { resolved_reason },
+                if pref.resolved_refs {
+                    "ResolvedRefs"
+                } else {
+                    resolved_reason
+                },
                 if pref.resolved_refs {
                     "All backend references resolved"
                 } else {
                     match resolved_reason {
                         "InvalidKind" => "Backend ref has unsupported group or kind",
-                        "RefNotPermitted" => "Cross-namespace backend ref not permitted by ReferenceGrant",
+                        "RefNotPermitted" => {
+                            "Cross-namespace backend ref not permitted by ReferenceGrant"
+                        }
                         _ => "One or more backend references could not be resolved",
                     }
                 },
@@ -358,14 +385,16 @@ pub async fn reconcile_tls_route(
 
             let conditions_json: Vec<serde_json::Value> = [&accepted_cond, &resolved_cond]
                 .iter()
-                .map(|c| json!({
-                    "type": c.type_,
-                    "status": c.status,
-                    "reason": c.reason,
-                    "message": c.message,
-                    "observedGeneration": c.observed_generation,
-                    "lastTransitionTime": c.last_transition_time.0.to_string(),
-                }))
+                .map(|c| {
+                    json!({
+                        "type": c.type_,
+                        "status": c.status,
+                        "reason": c.reason,
+                        "message": c.message,
+                        "observedGeneration": c.observed_generation,
+                        "lastTransitionTime": c.last_transition_time.0.to_string(),
+                    })
+                })
                 .collect();
 
             parent_statuses.push(json!({
@@ -381,7 +410,12 @@ pub async fn reconcile_tls_route(
         let accepted_count = stored.parent_refs.iter().filter(|pr| pr.accepted).count();
         log::info!(
             "TLSRoute {}/{}: gen={}, parents={}/{} accepted, hostnames={:?}",
-            namespace, name, generation, accepted_count, stored.parent_refs.len(), stored.hostnames
+            namespace,
+            name,
+            generation,
+            accepted_count,
+            stored.parent_refs.len(),
+            stored.hostnames
         );
 
         let api: Api<TLSRoute> = Api::namespaced(ctx.client.clone(), namespace);
@@ -419,17 +453,21 @@ pub async fn reconcile_tls_route(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gateway_types::{
-        TLSBackendRef, TLSRouteRule, TLSRouteSpec, ParentReference,
-    };
+    use crate::gateway_types::{ParentReference, TLSBackendRef, TLSRouteRule, TLSRouteSpec};
     use crate::store::{
-        AllowedRoutesState, ConfigStore, GatewayState, ListenerState,
-        ReferenceGrantFrom, ReferenceGrantState, ReferenceGrantTo, ServiceKey,
+        AllowedRoutesState, ConfigStore, GatewayState, ListenerState, ReferenceGrantFrom,
+        ReferenceGrantState, ReferenceGrantTo, ServiceKey,
     };
-    use minkgw_types::BackendEndpoint;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+    use minkgw_types::BackendEndpoint;
 
-    fn make_listener(name: &str, protocol: &str, port: u16, hostname: Option<&str>, accepted: bool) -> ListenerState {
+    fn make_listener(
+        name: &str,
+        protocol: &str,
+        port: u16,
+        hostname: Option<&str>,
+        accepted: bool,
+    ) -> ListenerState {
         ListenerState {
             name: name.to_string(),
             port,
@@ -492,7 +530,11 @@ mod tests {
         };
         store.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tls", "TLS", 443, None, true)]),
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("tls", "TLS", 443, None, true)],
+            ),
         );
 
         let route = make_tls_route(
@@ -525,7 +567,11 @@ mod tests {
         };
         store.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("http", "HTTP", 80, None, true)]),
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("http", "HTTP", 80, None, true)],
+            ),
         );
 
         let route = make_tls_route(
@@ -558,7 +604,11 @@ mod tests {
         };
         store.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tls", "TLS", 443, None, true)]),
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("tls", "TLS", 443, None, true)],
+            ),
         );
 
         let route = make_tls_route(
@@ -595,7 +645,11 @@ mod tests {
         };
         store.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tls", "TLS", 443, None, true)]),
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("tls", "TLS", 443, None, true)],
+            ),
         );
 
         // Add grant for cross-namespace
@@ -706,7 +760,11 @@ mod tests {
         };
         store.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tls", "TLS", 443, None, true)]),
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("tls", "TLS", 443, None, true)],
+            ),
         );
 
         let route = make_tls_route(
@@ -746,7 +804,11 @@ mod tests {
         };
         store.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("http", "HTTP", 80, None, true)]),
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("http", "HTTP", 80, None, true)],
+            ),
         );
 
         let route = make_tls_route(
@@ -788,7 +850,13 @@ mod tests {
             make_gateway(
                 "my-gw",
                 "default",
-                vec![make_listener("tls", "TLS", 443, Some("other.example.com"), true)],
+                vec![make_listener(
+                    "tls",
+                    "TLS",
+                    443,
+                    Some("other.example.com"),
+                    true,
+                )],
             ),
         );
 
@@ -918,7 +986,11 @@ mod tests {
         };
         store.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tls", "TLS", 443, None, true)]),
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("tls", "TLS", 443, None, true)],
+            ),
         );
 
         let route = make_tls_route(
@@ -945,7 +1017,10 @@ mod tests {
             name: "tls-route".to_string(),
         };
         let stored = store.tls_routes.get(&key).unwrap();
-        assert!(!stored.parent_refs[0].resolved_refs, "should have unresolved refs");
+        assert!(
+            !stored.parent_refs[0].resolved_refs,
+            "should have unresolved refs"
+        );
     }
 
     #[test]
@@ -958,7 +1033,11 @@ mod tests {
         };
         store.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tls", "TLS", 443, None, true)]),
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("tls", "TLS", 443, None, true)],
+            ),
         );
 
         let route = make_tls_route(
@@ -983,7 +1062,10 @@ mod tests {
             name: "tls-route".to_string(),
         };
         let stored = store.tls_routes.get(&key).unwrap();
-        assert!(!stored.parent_refs[0].resolved_refs, "nonexistent service should be unresolved");
+        assert!(
+            !stored.parent_refs[0].resolved_refs,
+            "nonexistent service should be unresolved"
+        );
     }
 
     #[test]
@@ -996,7 +1078,11 @@ mod tests {
         };
         store.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tls", "TLS", 443, None, true)]),
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("tls", "TLS", 443, None, true)],
+            ),
         );
 
         let route = make_tls_route(
@@ -1022,7 +1108,10 @@ mod tests {
             name: "tls-route".to_string(),
         };
         let stored = store.tls_routes.get(&key).unwrap();
-        assert!(!stored.parent_refs[0].resolved_refs, "cross-ns without grant should be unresolved");
+        assert!(
+            !stored.parent_refs[0].resolved_refs,
+            "cross-ns without grant should be unresolved"
+        );
     }
 
     #[test]
@@ -1034,7 +1123,11 @@ mod tests {
         };
         store.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("tls", "TLS", 443, None, true)]),
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("tls", "TLS", 443, None, true)],
+            ),
         );
 
         let route = make_tls_route(
@@ -1076,11 +1169,21 @@ mod tests {
             name: "gateway-tlsroute-mixed-termination".to_string(),
         };
 
-        let mut terminate_listener = make_listener("tls-terminate", "TLS", 8883, Some("tls.example.com"), true);
+        let mut terminate_listener =
+            make_listener("tls-terminate", "TLS", 8883, Some("tls.example.com"), true);
         terminate_listener.tls_mode = Some("Terminate".to_string());
-        terminate_listener.tls_cert_refs = vec![("default".to_string(), "tls-terminate-checks-certificate".to_string())];
+        terminate_listener.tls_cert_refs = vec![(
+            "default".to_string(),
+            "tls-terminate-checks-certificate".to_string(),
+        )];
 
-        let mut passthrough_listener = make_listener("tls-passthrough", "TLS", 8883, Some("abc.example.com"), true);
+        let mut passthrough_listener = make_listener(
+            "tls-passthrough",
+            "TLS",
+            8883,
+            Some("abc.example.com"),
+            true,
+        );
         passthrough_listener.tls_mode = Some("Passthrough".to_string());
 
         store.gateways.insert(
@@ -1153,11 +1256,21 @@ mod tests {
             name: "gateway-tlsroute-mixed-termination".to_string(),
         };
 
-        let mut terminate_listener = make_listener("tls-terminate", "TLS", 8883, Some("tls.example.com"), true);
+        let mut terminate_listener =
+            make_listener("tls-terminate", "TLS", 8883, Some("tls.example.com"), true);
         terminate_listener.tls_mode = Some("Terminate".to_string());
-        terminate_listener.tls_cert_refs = vec![("default".to_string(), "tls-terminate-checks-certificate".to_string())];
+        terminate_listener.tls_cert_refs = vec![(
+            "default".to_string(),
+            "tls-terminate-checks-certificate".to_string(),
+        )];
 
-        let mut passthrough_listener = make_listener("tls-passthrough", "TLS", 8883, Some("abc.example.com"), true);
+        let mut passthrough_listener = make_listener(
+            "tls-passthrough",
+            "TLS",
+            8883,
+            Some("abc.example.com"),
+            true,
+        );
         passthrough_listener.tls_mode = Some("Passthrough".to_string());
 
         store.gateways.insert(

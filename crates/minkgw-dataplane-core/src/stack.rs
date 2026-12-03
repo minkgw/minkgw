@@ -21,16 +21,26 @@ impl StackCache {
         T: Send + Sync + 'static,
         F: FnOnce() -> T,
     {
-        let any = self.0.get_or_init(|| Arc::new(init()) as Arc<dyn Any + Send + Sync>);
-        Arc::clone(any)
-            .downcast::<T>()
-            .unwrap_or_else(|_| panic!("stack cache holds a {:?}, not a {}", any.type_id(), std::any::type_name::<T>()))
+        let any = self
+            .0
+            .get_or_init(|| Arc::new(init()) as Arc<dyn Any + Send + Sync>);
+        Arc::clone(any).downcast::<T>().unwrap_or_else(|_| {
+            panic!(
+                "stack cache holds a {:?}, not a {}",
+                any.type_id(),
+                std::any::type_name::<T>()
+            )
+        })
     }
 }
 
 impl std::fmt::Debug for StackCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0.get().is_some() { "StackCache(filled)" } else { "StackCache(empty)" })
+        f.write_str(if self.0.get().is_some() {
+            "StackCache(filled)"
+        } else {
+            "StackCache(empty)"
+        })
     }
 }
 

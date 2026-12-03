@@ -16,11 +16,13 @@
 
 use std::collections::BTreeMap;
 
-use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec, DeploymentStrategy, RollingUpdateDeployment};
+use k8s_openapi::api::apps::v1::{
+    Deployment, DeploymentSpec, DeploymentStrategy, RollingUpdateDeployment,
+};
 use k8s_openapi::api::core::v1::{
     Capabilities, Container, ContainerPort, EnvVar, HTTPGetAction, PodSecurityContext, PodSpec,
-    PodTemplateSpec, Probe, ResourceRequirements, Secret, SecretVolumeSource, SecurityContext, Service,
-    ServicePort, ServiceSpec, Volume, VolumeMount,
+    PodTemplateSpec, Probe, ResourceRequirements, Secret, SecretVolumeSource, SecurityContext,
+    Service, ServicePort, ServiceSpec, Volume, VolumeMount,
 };
 use k8s_openapi::api::policy::v1::{PodDisruptionBudget, PodDisruptionBudgetSpec};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
@@ -111,20 +113,26 @@ impl DataplaneTemplate {
                 .unwrap_or_default()
         };
         Self {
-            image: var("MINKGW_DATAPLANE_IMAGE").unwrap_or_else(|| "minkgw-dataplane:latest".into()),
-            image_pull_policy: var("MINKGW_DATAPLANE_PULL_POLICY").unwrap_or_else(|| "IfNotPresent".into()),
+            image: var("MINKGW_DATAPLANE_IMAGE")
+                .unwrap_or_else(|| "minkgw-dataplane:latest".into()),
+            image_pull_policy: var("MINKGW_DATAPLANE_PULL_POLICY")
+                .unwrap_or_else(|| "IfNotPresent".into()),
             replicas: var("MINKGW_DATAPLANE_REPLICAS")
                 .and_then(|v| v.parse().ok())
                 .filter(|r: &i32| *r >= 1)
                 .unwrap_or(2),
-            service_type: var("MINKGW_DATAPLANE_SERVICE_TYPE").unwrap_or_else(|| "LoadBalancer".into()),
+            service_type: var("MINKGW_DATAPLANE_SERVICE_TYPE")
+                .unwrap_or_else(|| "LoadBalancer".into()),
             service_annotations: kv_list("MINKGW_DATAPLANE_SERVICE_ANNOTATIONS"),
-            controller_addr: var("MINKGW_CONTROLLER_ADDR").unwrap_or_else(|| "minkgw-controller:50051".into()),
+            controller_addr: var("MINKGW_CONTROLLER_ADDR")
+                .unwrap_or_else(|| "minkgw-controller:50051".into()),
             controller_namespace: var("MINKGW_NAMESPACE").unwrap_or_else(|| "minkgw".into()),
             grpc_tls_secret: var("MINKGW_GRPC_TLS_SECRET"),
             log_level: var("MINKGW_DATAPLANE_LOG_LEVEL").unwrap_or_else(|| "info".into()),
             access_log: var("MINKGW_DATAPLANE_ACCESS_LOG").is_some_and(|v| parse_bool(&v)),
-            threads: var("MINKGW_DATAPLANE_THREADS").and_then(|v| v.trim().parse().ok()).filter(|n: &usize| *n > 0),
+            threads: var("MINKGW_DATAPLANE_THREADS")
+                .and_then(|v| v.trim().parse().ok())
+                .filter(|n: &usize| *n > 0),
             tracing: var("MINKGW_DATAPLANE_OTLP_ENDPOINT").map(|endpoint| TracingTemplate {
                 endpoint,
                 sampler: var("MINKGW_DATAPLANE_TRACES_SAMPLER"),
@@ -132,7 +140,8 @@ impl DataplaneTemplate {
             }),
             service_account: var("MINKGW_DATAPLANE_SERVICE_ACCOUNT"),
             cpu_request: var("MINKGW_DATAPLANE_CPU_REQUEST").unwrap_or_else(|| "250m".into()),
-            memory_request: var("MINKGW_DATAPLANE_MEMORY_REQUEST").unwrap_or_else(|| "256Mi".into()),
+            memory_request: var("MINKGW_DATAPLANE_MEMORY_REQUEST")
+                .unwrap_or_else(|| "256Mi".into()),
             memory_limit: var("MINKGW_DATAPLANE_MEMORY_LIMIT").unwrap_or_else(|| "512Mi".into()),
         }
     }
@@ -153,7 +162,11 @@ pub enum ProvisionError {
     #[error("{0}")]
     Kube(#[from] kube::Error),
     #[error("gRPC TLS Secret {namespace}/{name} has no `{key}` key")]
-    TlsSecretKeyMissing { namespace: String, name: String, key: &'static str },
+    TlsSecretKeyMissing {
+        namespace: String,
+        name: String,
+        key: &'static str,
+    },
 }
 
 /// The Gateway-owned copy of the controller's gRPC TLS Secret: only the three
@@ -162,11 +175,13 @@ pub fn desired_tls_secret(gw: &GatewayRef, source: &Secret) -> Result<Secret, Pr
     let data = source.data.as_ref();
     let mut copied = BTreeMap::new();
     for key in GRPC_TLS_KEYS {
-        let value = data.and_then(|d| d.get(key)).ok_or_else(|| ProvisionError::TlsSecretKeyMissing {
-            namespace: source.metadata.namespace.clone().unwrap_or_default(),
-            name: source.metadata.name.clone().unwrap_or_default(),
-            key,
-        })?;
+        let value =
+            data.and_then(|d| d.get(key))
+                .ok_or_else(|| ProvisionError::TlsSecretKeyMissing {
+                    namespace: source.metadata.namespace.clone().unwrap_or_default(),
+                    name: source.metadata.name.clone().unwrap_or_default(),
+                    key,
+                })?;
         copied.insert(key.to_string(), value.clone());
     }
     Ok(Secret {
@@ -196,7 +211,11 @@ impl L4Protocol {
     /// From a Gateway listener protocol: UDP listeners are UDP, everything
     /// else (HTTP, HTTPS, TLS, TCP) is a TCP port.
     pub fn of_listener(protocol: &str) -> Self {
-        if protocol == "UDP" { L4Protocol::Udp } else { L4Protocol::Tcp }
+        if protocol == "UDP" {
+            L4Protocol::Udp
+        } else {
+            L4Protocol::Tcp
+        }
     }
 }
 
@@ -292,8 +311,16 @@ pub fn is_encoded_gateway_label(label: &str) -> bool {
 /// duplicates. Services require RFC 1035 DNS labels (no dots) and use
 /// [`service_object_name`].
 pub fn object_name(gateway_name: &str, uid: &str) -> String {
-    let suffix: String = uid.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
-    let suffix = if suffix.is_empty() { "nouid".to_string() } else { suffix.to_ascii_lowercase() };
+    let suffix: String = uid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    let suffix = if suffix.is_empty() {
+        "nouid".to_string()
+    } else {
+        suffix.to_ascii_lowercase()
+    };
     let max_base = 63 - suffix.len() - 1;
     let mut base = format!("minkgw-{}", gateway_name.to_ascii_lowercase());
     if base.len() > max_base {
@@ -307,8 +334,16 @@ pub fn object_name(gateway_name: &str, uid: &str) -> String {
 /// Gateway names produce valid Kubernetes Service names). Identical to
 /// [`object_name`] for non-dotted Gateway names.
 pub fn service_object_name(gateway_name: &str, uid: &str) -> String {
-    let suffix: String = uid.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
-    let suffix = if suffix.is_empty() { "nouid".to_string() } else { suffix.to_ascii_lowercase() };
+    let suffix: String = uid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    let suffix = if suffix.is_empty() {
+        "nouid".to_string()
+    } else {
+        suffix.to_ascii_lowercase()
+    };
     let max_base = 63 - suffix.len() - 1;
     let sanitized: String = gateway_name
         .chars()
@@ -361,12 +396,20 @@ pub fn pod_selector(gw: &GatewayRef) -> BTreeMap<String, String> {
     ])
 }
 
-fn metadata_with_name(gw: &GatewayRef, name: String, annotations: BTreeMap<String, String>) -> ObjectMeta {
+fn metadata_with_name(
+    gw: &GatewayRef,
+    name: String,
+    annotations: BTreeMap<String, String>,
+) -> ObjectMeta {
     ObjectMeta {
         name: Some(name),
         namespace: Some(gw.namespace.clone()),
         labels: Some(common_labels(gw)),
-        annotations: if annotations.is_empty() { None } else { Some(annotations) },
+        annotations: if annotations.is_empty() {
+            None
+        } else {
+            Some(annotations)
+        },
         owner_references: Some(vec![owner_reference(gw)]),
         ..Default::default()
     }
@@ -382,7 +425,9 @@ fn service_ports(gw: &GatewayRef) -> Vec<ListenerPort> {
         .ports
         .iter()
         .copied()
-        .filter(|p| p.port != 0 && i32::from(p.port) != HEALTH_PORT && i32::from(p.port) != METRICS_PORT)
+        .filter(|p| {
+            p.port != 0 && i32::from(p.port) != HEALTH_PORT && i32::from(p.port) != METRICS_PORT
+        })
         .collect();
     ports.sort_unstable();
     ports.dedup();
@@ -436,7 +481,10 @@ pub fn desired_service(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Service {
 
 /// Kubernetes-style boolean from the chart (`"true"`, `"1"`, `"yes"`, `"on"`).
 pub fn parse_bool(v: &str) -> bool {
-    matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on")
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes" | "on"
+    )
 }
 
 fn env(name: &str, value: &str) -> EnvVar {
@@ -469,7 +517,10 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
 
     let mut envs = vec![
         env("RUST_LOG", &tpl.log_level),
-        env("MINKGW_ACCESS_LOG", if tpl.access_log { "true" } else { "false" }),
+        env(
+            "MINKGW_ACCESS_LOG",
+            if tpl.access_log { "true" } else { "false" },
+        ),
         env("CONTROLLER_ADDR", &tpl.controller_addr),
         env("GATEWAY_NAMESPACE", &gw.namespace),
         env("GATEWAY_NAME", &gw.name),
@@ -482,7 +533,10 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
         envs.push(env("OTEL_SERVICE_NAME", "minkgw-dataplane"));
         envs.push(env(
             "OTEL_RESOURCE_ATTRIBUTES",
-            &format!("k8s.namespace.name={},gateway.name={}", gw.namespace, gw.name),
+            &format!(
+                "k8s.namespace.name={},gateway.name={}",
+                gw.namespace, gw.name
+            ),
         ));
         if let Some(sampler) = &tracing.sampler {
             envs.push(env("OTEL_TRACES_SAMPLER", sampler));
@@ -544,7 +598,11 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
         image_pull_policy: Some(tpl.image_pull_policy.clone()),
         ports: Some(container_ports),
         env: Some(envs),
-        volume_mounts: if mounts.is_empty() { None } else { Some(mounts) },
+        volume_mounts: if mounts.is_empty() {
+            None
+        } else {
+            Some(mounts)
+        },
         // Poll readiness once a second from one second in. A dataplane serves
         // traffic within ~1 s of its first config, and the conformance suite
         // gates every test on *all* pods in the Gateway's namespace being
@@ -557,7 +615,10 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
                 ("cpu".to_string(), Quantity(tpl.cpu_request.clone())),
                 ("memory".to_string(), Quantity(tpl.memory_request.clone())),
             ])),
-            limits: Some(BTreeMap::from([("memory".to_string(), Quantity(tpl.memory_limit.clone()))])),
+            limits: Some(BTreeMap::from([(
+                "memory".to_string(),
+                Quantity(tpl.memory_limit.clone()),
+            )])),
             ..Default::default()
         }),
         security_context: Some(SecurityContext {
@@ -613,7 +674,11 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
                         ..Default::default()
                     }),
                     containers: vec![container],
-                    volumes: if volumes.is_empty() { None } else { Some(volumes) },
+                    volumes: if volumes.is_empty() {
+                        None
+                    } else {
+                        Some(volumes)
+                    },
                     ..Default::default()
                 }),
             },
@@ -651,9 +716,15 @@ pub fn addresses_from_service(svc: &Service) -> Vec<GatewayAddress> {
     {
         for entry in ingress {
             if let Some(ip) = entry.ip.as_deref().filter(|s| !s.is_empty()) {
-                out.push(GatewayAddress { type_: Some("IPAddress".into()), value: ip.to_string() });
+                out.push(GatewayAddress {
+                    type_: Some("IPAddress".into()),
+                    value: ip.to_string(),
+                });
             } else if let Some(host) = entry.hostname.as_deref().filter(|s| !s.is_empty()) {
-                out.push(GatewayAddress { type_: Some("Hostname".into()), value: host.to_string() });
+                out.push(GatewayAddress {
+                    type_: Some("Hostname".into()),
+                    value: host.to_string(),
+                });
             }
         }
     }
@@ -664,7 +735,10 @@ pub fn addresses_from_service(svc: &Service) -> Vec<GatewayAddress> {
             .and_then(|s| s.cluster_ip.as_deref())
             .filter(|ip| !ip.is_empty() && *ip != "None")
     {
-        out.push(GatewayAddress { type_: Some("IPAddress".into()), value: ip.to_string() });
+        out.push(GatewayAddress {
+            type_: Some("IPAddress".into()),
+            value: ip.to_string(),
+        });
     }
     out
 }
@@ -678,7 +752,10 @@ pub fn addresses_from_service(svc: &Service) -> Vec<GatewayAddress> {
 /// suite dials the instant `status.addresses` appears, which is how this
 /// showed up as 30 s TCP/TLS connect hangs on freshly created Gateways.
 pub fn service_has_ready_endpoints(store: &crate::store::ConfigStore, svc: &Service) -> bool {
-    let (Some(ns), Some(name)) = (svc.metadata.namespace.as_deref(), svc.metadata.name.as_deref()) else {
+    let (Some(ns), Some(name)) = (
+        svc.metadata.namespace.as_deref(),
+        svc.metadata.name.as_deref(),
+    ) else {
         return false;
     };
     store
@@ -692,7 +769,10 @@ pub fn service_has_ready_endpoints(store: &crate::store::ConfigStore, svc: &Serv
 /// not yet allocated) or only UDP ports, which cannot be probed by connecting.
 pub fn probe_target(svc: &Service) -> Option<std::net::SocketAddr> {
     let spec = svc.spec.as_ref()?;
-    let ip = spec.cluster_ip.as_deref().filter(|ip| !ip.is_empty() && *ip != "None")?;
+    let ip = spec
+        .cluster_ip
+        .as_deref()
+        .filter(|ip| !ip.is_empty() && *ip != "None")?;
     let ip: std::net::IpAddr = ip.parse().ok()?;
     let port = spec
         .ports
@@ -728,7 +808,12 @@ pub fn addresses_changed(current: &[GatewayAddress], desired: &[(String, String)
     }
     let mut cur: Vec<(String, String)> = current
         .iter()
-        .map(|a| (a.type_.clone().unwrap_or_else(|| "IPAddress".into()), a.value.clone()))
+        .map(|a| {
+            (
+                a.type_.clone().unwrap_or_else(|| "IPAddress".into()),
+                a.value.clone(),
+            )
+        })
         .collect();
     let mut want: Vec<(String, String)> = desired.to_vec();
     cur.sort();
@@ -755,7 +840,11 @@ pub fn load_balancer_pending(svc: &Service) -> bool {
 /// Service as the API server now has it (for address reporting). The TLS
 /// Secret copy is written before the Deployment so the pods never start
 /// against a missing volume.
-pub async fn apply(client: &kube::Client, gw: &GatewayRef, tpl: &DataplaneTemplate) -> Result<Service, ProvisionError> {
+pub async fn apply(
+    client: &kube::Client,
+    gw: &GatewayRef,
+    tpl: &DataplaneTemplate,
+) -> Result<Service, ProvisionError> {
     let pp = PatchParams::apply(FIELD_MANAGER).force();
     let ns = gw.namespace.as_str();
     let name = object_name(&gw.name, &gw.uid);
@@ -765,7 +854,11 @@ pub async fn apply(client: &kube::Client, gw: &GatewayRef, tpl: &DataplaneTempla
         let source = with_write_timeout("gRPC TLS Secret get", source.get(source_name)).await?;
         let copy = desired_tls_secret(gw, &source)?;
         let secrets: Api<Secret> = Api::namespaced(client.clone(), ns);
-        with_write_timeout("gRPC TLS Secret apply", secrets.patch(&name, &pp, &Patch::Apply(copy))).await?;
+        with_write_timeout(
+            "gRPC TLS Secret apply",
+            secrets.patch(&name, &pp, &Patch::Apply(copy)),
+        )
+        .await?;
     }
 
     let deployments: Api<Deployment> = Api::namespaced(client.clone(), ns);
@@ -775,7 +868,11 @@ pub async fn apply(client: &kube::Client, gw: &GatewayRef, tpl: &DataplaneTempla
     )
     .await?;
     let pdbs: Api<PodDisruptionBudget> = Api::namespaced(client.clone(), ns);
-    with_write_timeout("dataplane PDB apply", pdbs.patch(&name, &pp, &Patch::Apply(desired_pdb(gw, tpl)))).await?;
+    with_write_timeout(
+        "dataplane PDB apply",
+        pdbs.patch(&name, &pp, &Patch::Apply(desired_pdb(gw, tpl))),
+    )
+    .await?;
 
     let svc_name = service_object_name(&gw.name, &gw.uid);
     let services: Api<Service> = Api::namespaced(client.clone(), ns);
@@ -796,7 +893,9 @@ pub fn gateway_ref(gw: &Gateway, ports: Vec<ListenerPort>) -> Option<GatewayRef>
         uid: gw.metadata.uid.clone()?,
         ports,
         infra_labels: infra.and_then(|i| i.labels.clone()).unwrap_or_default(),
-        infra_annotations: infra.and_then(|i| i.annotations.clone()).unwrap_or_default(),
+        infra_annotations: infra
+            .and_then(|i| i.annotations.clone())
+            .unwrap_or_default(),
     })
 }
 
@@ -826,11 +925,17 @@ mod tests {
     }
 
     fn tcp(port: u16) -> ListenerPort {
-        ListenerPort { port, protocol: L4Protocol::Tcp }
+        ListenerPort {
+            port,
+            protocol: L4Protocol::Tcp,
+        }
     }
 
     fn udp(port: u16) -> ListenerPort {
-        ListenerPort { port, protocol: L4Protocol::Udp }
+        ListenerPort {
+            port,
+            protocol: L4Protocol::Udp,
+        }
     }
 
     fn gw() -> GatewayRef {
@@ -849,11 +954,21 @@ mod tests {
         let svc = desired_service(&gw(), &tpl());
         let spec = svc.spec.unwrap();
         let ports: Vec<i32> = spec.ports.unwrap().iter().map(|p| p.port).collect();
-        assert_eq!(ports, vec![80, 443, 8080], "sorted, deduplicated, no port 0, metrics port excluded");
+        assert_eq!(
+            ports,
+            vec![80, 443, 8080],
+            "sorted, deduplicated, no port 0, metrics port excluded"
+        );
         assert_eq!(spec.type_.as_deref(), Some("LoadBalancer"));
         let sel = spec.selector.unwrap();
-        assert_eq!(sel.get(LABEL_GATEWAY_NAME).map(String::as_str), Some("same-namespace"));
-        assert_eq!(sel.get(LABEL_GATEWAY_NAMESPACE).map(String::as_str), Some("infra"));
+        assert_eq!(
+            sel.get(LABEL_GATEWAY_NAME).map(String::as_str),
+            Some("same-namespace")
+        );
+        assert_eq!(
+            sel.get(LABEL_GATEWAY_NAMESPACE).map(String::as_str),
+            Some("infra")
+        );
         let meta = svc.metadata;
         assert_eq!(meta.name.as_deref(), Some("minkgw-same-namespace-uid123"));
         let owner = &meta.owner_references.unwrap()[0];
@@ -862,7 +977,11 @@ mod tests {
         assert_eq!(owner.controller, Some(true));
         let ann = meta.annotations.unwrap();
         assert_eq!(ann.get("lb/type").map(String::as_str), Some("nlb"));
-        assert_eq!(ann.get("note").map(String::as_str), Some("x"), "infrastructure annotations propagate");
+        assert_eq!(
+            ann.get("note").map(String::as_str),
+            Some("x"),
+            "infrastructure annotations propagate"
+        );
         let labels = meta.labels.unwrap();
         assert_eq!(labels.get("team").map(String::as_str), Some("edge"));
         assert_eq!(
@@ -897,7 +1016,13 @@ mod tests {
         );
         let dep = desired_deployment(&g, &tpl());
         let c = &dep.spec.unwrap().template.spec.unwrap().containers[0];
-        let cports: Vec<(String, String)> = c.ports.clone().unwrap().into_iter().map(|p| (p.name.unwrap(), p.protocol.unwrap())).collect();
+        let cports: Vec<(String, String)> = c
+            .ports
+            .clone()
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.name.unwrap(), p.protocol.unwrap()))
+            .collect();
         assert!(cports.contains(&("udp-5300".to_string(), "UDP".to_string())));
         assert!(cports.contains(&("tcp-5300".to_string(), "TCP".to_string())));
         assert_eq!(L4Protocol::of_listener("UDP"), L4Protocol::Udp);
@@ -912,11 +1037,19 @@ mod tests {
         g.ports = vec![udp(5300), tcp(8080)];
         let mut svc = desired_service(&g, &tpl());
         svc.spec.as_mut().unwrap().cluster_ip = Some("10.43.0.9".into());
-        assert_eq!(probe_target(&svc), Some("10.43.0.9:8080".parse().unwrap()), "a UDP port cannot be connected to");
+        assert_eq!(
+            probe_target(&svc),
+            Some("10.43.0.9:8080".parse().unwrap()),
+            "a UDP port cannot be connected to"
+        );
         g.ports = vec![udp(5300)];
         let mut svc = desired_service(&g, &tpl());
         svc.spec.as_mut().unwrap().cluster_ip = Some("10.43.0.9".into());
-        assert_eq!(probe_target(&svc), None, "UDP-only Gateways publish on ready endpoints alone");
+        assert_eq!(
+            probe_target(&svc),
+            None,
+            "UDP-only Gateways publish on ready endpoints alone"
+        );
     }
 
     #[test]
@@ -939,11 +1072,18 @@ mod tests {
         let pod = spec.template.spec.unwrap();
         assert_eq!(pod.automount_service_account_token, Some(false));
         assert_eq!(pod.termination_grace_period_seconds, Some(30));
-        assert_eq!(pod.service_account_name.as_deref(), Some("minkgw-dataplane"));
+        assert_eq!(
+            pod.service_account_name.as_deref(),
+            Some("minkgw-dataplane")
+        );
         let c = &pod.containers[0];
         let readiness = c.readiness_probe.as_ref().unwrap();
         assert_eq!(readiness.initial_delay_seconds, Some(1));
-        assert_eq!(readiness.period_seconds, Some(1), "the suite gates on all pods in the namespace being Ready");
+        assert_eq!(
+            readiness.period_seconds,
+            Some(1),
+            "the suite gates on all pods in the namespace being Ready"
+        );
         let envs: BTreeMap<String, String> = c
             .env
             .clone()
@@ -954,21 +1094,47 @@ mod tests {
         assert_eq!(envs["GATEWAY_NAMESPACE"], "infra");
         assert_eq!(envs["GATEWAY_NAME"], "same-namespace");
         assert_eq!(envs["CONTROLLER_ADDR"], "minkgw-controller.minkgw:50051");
-        assert!(!envs.contains_key("BOUND_PORTS"), "listener ports come from the config stream, not env");
-        assert!(!envs.contains_key("DATAPLANE_THREADS"), "threads are sized by the dataplane unless the chart sets them");
-        assert_eq!(envs["MINKGW_ACCESS_LOG"], "false", "access log off by default");
+        assert!(
+            !envs.contains_key("BOUND_PORTS"),
+            "listener ports come from the config stream, not env"
+        );
+        assert!(
+            !envs.contains_key("DATAPLANE_THREADS"),
+            "threads are sized by the dataplane unless the chart sets them"
+        );
+        assert_eq!(
+            envs["MINKGW_ACCESS_LOG"], "false",
+            "access log off by default"
+        );
         assert_eq!(envs["GRPC_TLS_CA"], "/etc/grpc-tls/ca.crt");
         assert!(!envs.contains_key("GRPC_TLS_INSECURE"));
         assert_eq!(
-            pod.volumes.unwrap()[0].secret.as_ref().unwrap().secret_name.as_deref(),
+            pod.volumes.unwrap()[0]
+                .secret
+                .as_ref()
+                .unwrap()
+                .secret_name
+                .as_deref(),
             Some("minkgw-same-namespace-uid123"),
             "mounts the Gateway-owned copy in its own namespace, not the controller's Secret"
         );
-        let names: Vec<String> = c.ports.clone().unwrap().into_iter().filter_map(|p| p.name).collect();
-        assert_eq!(names, vec!["tcp-80", "tcp-443", "tcp-8080", "health", "metrics"]);
+        let names: Vec<String> = c
+            .ports
+            .clone()
+            .unwrap()
+            .into_iter()
+            .filter_map(|p| p.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["tcp-80", "tcp-443", "tcp-8080", "health", "metrics"]
+        );
         let sc = c.security_context.as_ref().unwrap();
         assert_eq!(sc.read_only_root_filesystem, Some(true));
-        assert_eq!(sc.capabilities.as_ref().unwrap().add.as_ref().unwrap(), &vec!["NET_BIND_SERVICE".to_string()]);
+        assert_eq!(
+            sc.capabilities.as_ref().unwrap().add.as_ref().unwrap(),
+            &vec!["NET_BIND_SERVICE".to_string()]
+        );
         // Selector labels are a subset of pod labels.
         let pod_labels = spec.template.metadata.unwrap().labels.unwrap();
         for (k, v) in spec.selector.match_labels.unwrap() {
@@ -982,7 +1148,13 @@ mod tests {
         t.grpc_tls_secret = None;
         let dep = desired_deployment(&gw(), &t);
         let pod = dep.spec.unwrap().template.spec.unwrap();
-        let envs: Vec<String> = pod.containers[0].env.clone().unwrap().into_iter().map(|e| e.name).collect();
+        let envs: Vec<String> = pod.containers[0]
+            .env
+            .clone()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
         assert!(envs.contains(&"GRPC_TLS_INSECURE".to_string()));
         assert!(!envs.contains(&"GRPC_TLS_CA".to_string()));
         assert!(pod.volumes.is_none());
@@ -998,7 +1170,12 @@ mod tests {
             type_: Some("Opaque".into()),
             data: Some(
                 data.iter()
-                    .map(|(k, v)| (k.to_string(), k8s_openapi::ByteString(v.as_bytes().to_vec())))
+                    .map(|(k, v)| {
+                        (
+                            k.to_string(),
+                            k8s_openapi::ByteString(v.as_bytes().to_vec()),
+                        )
+                    })
                     .collect(),
             ),
             ..Default::default()
@@ -1007,14 +1184,31 @@ mod tests {
 
     #[test]
     fn tls_secret_copy_carries_only_the_stream_material_and_is_owned_by_the_gateway() {
-        let src = source_secret(&[("ca.crt", "CA"), ("tls.crt", "CERT"), ("tls.key", "KEY"), ("unrelated", "x")]);
+        let src = source_secret(&[
+            ("ca.crt", "CA"),
+            ("tls.crt", "CERT"),
+            ("tls.key", "KEY"),
+            ("unrelated", "x"),
+        ]);
         let copy = desired_tls_secret(&gw(), &src).unwrap();
-        assert_eq!(copy.metadata.name.as_deref(), Some("minkgw-same-namespace-uid123"), "same name as the Deployment it feeds");
-        assert_eq!(copy.metadata.namespace.as_deref(), Some("infra"), "lives where the dataplane pods run");
+        assert_eq!(
+            copy.metadata.name.as_deref(),
+            Some("minkgw-same-namespace-uid123"),
+            "same name as the Deployment it feeds"
+        );
+        assert_eq!(
+            copy.metadata.namespace.as_deref(),
+            Some("infra"),
+            "lives where the dataplane pods run"
+        );
         assert_eq!(copy.metadata.owner_references.unwrap()[0].uid, "uid-123");
         assert_eq!(copy.type_.as_deref(), Some("kubernetes.io/tls"));
         let data = copy.data.unwrap();
-        assert_eq!(data.len(), 3, "unrelated keys are not spread into other namespaces");
+        assert_eq!(
+            data.len(),
+            3,
+            "unrelated keys are not spread into other namespaces"
+        );
         assert_eq!(data["tls.key"].0, b"KEY");
         assert_eq!(copy.metadata.labels.unwrap()[LABEL_COMPONENT], "dataplane");
     }
@@ -1023,14 +1217,20 @@ mod tests {
     fn tls_secret_copy_refuses_a_source_missing_a_key() {
         let src = source_secret(&[("ca.crt", "CA"), ("tls.crt", "CERT")]);
         let err = desired_tls_secret(&gw(), &src).unwrap_err().to_string();
-        assert_eq!(err, "gRPC TLS Secret minkgw/minkgw-grpc-tls has no `tls.key` key");
+        assert_eq!(
+            err,
+            "gRPC TLS Secret minkgw/minkgw-grpc-tls has no `tls.key` key"
+        );
     }
 
     #[test]
     fn only_the_configured_secret_in_the_controller_namespace_is_the_tls_source() {
         let t = tpl();
         assert!(t.is_grpc_tls_source("minkgw", "minkgw-grpc-tls"));
-        assert!(!t.is_grpc_tls_source("infra", "minkgw-grpc-tls"), "a same-named Secret elsewhere is not ours");
+        assert!(
+            !t.is_grpc_tls_source("infra", "minkgw-grpc-tls"),
+            "a same-named Secret elsewhere is not ours"
+        );
         assert!(!t.is_grpc_tls_source("minkgw", "other"));
         let mut plain = tpl();
         plain.grpc_tls_secret = None;
@@ -1077,7 +1277,10 @@ mod tests {
     #[test]
     fn tracing_reaches_the_pod_env_only_when_an_endpoint_is_set() {
         let off = pod_env(desired_deployment(&gw(), &tpl()));
-        assert!(off.keys().all(|k| !k.starts_with("OTEL_")), "no OTEL_* without an endpoint: {off:?}");
+        assert!(
+            off.keys().all(|k| !k.starts_with("OTEL_")),
+            "no OTEL_* without an endpoint: {off:?}"
+        );
 
         let mut t = tpl();
         t.tracing = Some(TracingTemplate {
@@ -1086,16 +1289,25 @@ mod tests {
             sampler_arg: Some("0.1".into()),
         });
         let on = pod_env(desired_deployment(&gw(), &t));
-        assert_eq!(on["OTEL_EXPORTER_OTLP_ENDPOINT"], "http://otel-collector.observability:4317");
+        assert_eq!(
+            on["OTEL_EXPORTER_OTLP_ENDPOINT"],
+            "http://otel-collector.observability:4317"
+        );
         assert_eq!(on["OTEL_SERVICE_NAME"], "minkgw-dataplane");
-        assert_eq!(on["OTEL_RESOURCE_ATTRIBUTES"], "k8s.namespace.name=infra,gateway.name=same-namespace");
+        assert_eq!(
+            on["OTEL_RESOURCE_ATTRIBUTES"],
+            "k8s.namespace.name=infra,gateway.name=same-namespace"
+        );
         assert_eq!(on["OTEL_TRACES_SAMPLER"], "parentbased_traceidratio");
         assert_eq!(on["OTEL_TRACES_SAMPLER_ARG"], "0.1");
 
         t.tracing.as_mut().unwrap().sampler = None;
         t.tracing.as_mut().unwrap().sampler_arg = None;
         let defaults = pod_env(desired_deployment(&gw(), &t));
-        assert!(!defaults.contains_key("OTEL_TRACES_SAMPLER"), "the dataplane's default sampler applies");
+        assert!(
+            !defaults.contains_key("OTEL_TRACES_SAMPLER"),
+            "the dataplane's default sampler applies"
+        );
         assert!(!defaults.contains_key("OTEL_TRACES_SAMPLER_ARG"));
     }
 
@@ -1121,21 +1333,39 @@ mod tests {
             },
             ..Default::default()
         };
-        assert!(!service_has_ready_endpoints(&store, &svc), "no EndpointSlice seen yet");
+        assert!(
+            !service_has_ready_endpoints(&store, &svc),
+            "no EndpointSlice seen yet"
+        );
         // A slice with zero ready addresses (pod still starting) is not enough.
         store.endpoints.insert(
-            ServiceKey { namespace: "infra".into(), name: "minkgw-gw-abcdef12".into(), port: 443 },
+            ServiceKey {
+                namespace: "infra".into(),
+                name: "minkgw-gw-abcdef12".into(),
+                port: 443,
+            },
             vec![],
         );
         assert!(!service_has_ready_endpoints(&store, &svc));
         store.endpoints.insert(
-            ServiceKey { namespace: "infra".into(), name: "minkgw-gw-abcdef12".into(), port: 443 },
-            vec![minkgw_types::BackendEndpoint { address: "10.42.0.9".into(), port: 443 }],
+            ServiceKey {
+                namespace: "infra".into(),
+                name: "minkgw-gw-abcdef12".into(),
+                port: 443,
+            },
+            vec![minkgw_types::BackendEndpoint {
+                address: "10.42.0.9".into(),
+                port: 443,
+            }],
         );
         assert!(service_has_ready_endpoints(&store, &svc));
         // Another Service's endpoints do not count.
         let other = Service {
-            metadata: ObjectMeta { name: Some("minkgw-other-00000000".into()), namespace: Some("infra".into()), ..Default::default() },
+            metadata: ObjectMeta {
+                name: Some("minkgw-other-00000000".into()),
+                namespace: Some("infra".into()),
+                ..Default::default()
+            },
             ..Default::default()
         };
         assert!(!service_has_ready_endpoints(&store, &other));
@@ -1148,8 +1378,14 @@ mod tests {
             spec: Some(ServiceSpec {
                 cluster_ip: Some("10.43.0.5".into()),
                 ports: Some(vec![
-                    ServicePort { port: 8883, ..Default::default() },
-                    ServicePort { port: 443, ..Default::default() },
+                    ServicePort {
+                        port: 8883,
+                        ..Default::default()
+                    },
+                    ServicePort {
+                        port: 443,
+                        ..Default::default()
+                    },
                 ]),
                 ..Default::default()
             }),
@@ -1185,19 +1421,40 @@ mod tests {
     fn addresses_changed_detects_appearance_and_value_changes() {
         let none: Vec<GatewayAddress> = vec![];
         assert!(!addresses_changed(&none, &[]));
-        assert!(addresses_changed(&none, &[("IPAddress".into(), "10.43.0.5".into())]));
-        let current = vec![GatewayAddress { type_: Some("IPAddress".into()), value: "10.43.0.5".into() }];
-        assert!(!addresses_changed(&current, &[("IPAddress".into(), "10.43.0.5".into())]));
-        assert!(addresses_changed(&current, &[("IPAddress".into(), "10.43.0.6".into())]));
+        assert!(addresses_changed(
+            &none,
+            &[("IPAddress".into(), "10.43.0.5".into())]
+        ));
+        let current = vec![GatewayAddress {
+            type_: Some("IPAddress".into()),
+            value: "10.43.0.5".into(),
+        }];
+        assert!(!addresses_changed(
+            &current,
+            &[("IPAddress".into(), "10.43.0.5".into())]
+        ));
+        assert!(addresses_changed(
+            &current,
+            &[("IPAddress".into(), "10.43.0.6".into())]
+        ));
         assert!(addresses_changed(&current, &[]));
         // Untyped current addresses default to IPAddress.
-        let untyped = vec![GatewayAddress { type_: None, value: "10.43.0.5".into() }];
-        assert!(!addresses_changed(&untyped, &[("IPAddress".into(), "10.43.0.5".into())]));
+        let untyped = vec![GatewayAddress {
+            type_: None,
+            value: "10.43.0.5".into(),
+        }];
+        assert!(!addresses_changed(
+            &untyped,
+            &[("IPAddress".into(), "10.43.0.5".into())]
+        ));
     }
 
     #[test]
     fn object_names_stay_dns_labels_and_change_with_the_gateway_uid() {
-        assert_eq!(object_name("gw", "3f9c2d1e-aaaa-bbbb-cccc-000000000000"), "minkgw-gw-3f9c2d1e");
+        assert_eq!(
+            object_name("gw", "3f9c2d1e-aaaa-bbbb-cccc-000000000000"),
+            "minkgw-gw-3f9c2d1e"
+        );
         // A recreated Gateway (new UID) gets new object names: no clash with
         // stale Endpoints of the previous incarnation.
         assert_ne!(object_name("gw", "uid-one"), object_name("gw", "uid-two"));
@@ -1224,8 +1481,14 @@ mod tests {
         svc.status = Some(ServiceStatus {
             load_balancer: Some(LoadBalancerStatus {
                 ingress: Some(vec![
-                    LoadBalancerIngress { ip: Some("203.0.113.9".into()), ..Default::default() },
-                    LoadBalancerIngress { hostname: Some("lb.example.net".into()), ..Default::default() },
+                    LoadBalancerIngress {
+                        ip: Some("203.0.113.9".into()),
+                        ..Default::default()
+                    },
+                    LoadBalancerIngress {
+                        hostname: Some("lb.example.net".into()),
+                        ..Default::default()
+                    },
                 ]),
             }),
             ..Default::default()
@@ -1277,8 +1540,14 @@ mod tests {
         v.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63
-                && label.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                && label.as_bytes().last().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                && label
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                && label
+                    .as_bytes()
+                    .last()
+                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
                 && label
                     .as_bytes()
                     .iter()
@@ -1296,12 +1565,31 @@ mod tests {
         let name_64_b = format!("{}b", "x".repeat(63));
         let label_a = label_gateway_name(&name_64_a);
         let label_b = label_gateway_name(&name_64_b);
-        assert!(is_valid_k8s_label_value(&label_a), "invalid label: {label_a}");
-        assert!(is_valid_k8s_label_value(&label_b), "invalid label: {label_b}");
-        assert!(is_encoded_gateway_label(&label_a), "encoded label must contain '_': {label_a}");
-        assert!(is_encoded_gateway_label(&label_b), "encoded label must contain '_': {label_b}");
-        assert_ne!(label_a, label_b, "names differing after char 63 must not collide");
-        assert_eq!(label_a, label_gateway_name(&name_64_a), "deterministic across calls");
+        assert!(
+            is_valid_k8s_label_value(&label_a),
+            "invalid label: {label_a}"
+        );
+        assert!(
+            is_valid_k8s_label_value(&label_b),
+            "invalid label: {label_b}"
+        );
+        assert!(
+            is_encoded_gateway_label(&label_a),
+            "encoded label must contain '_': {label_a}"
+        );
+        assert!(
+            is_encoded_gateway_label(&label_b),
+            "encoded label must contain '_': {label_b}"
+        );
+        assert_ne!(
+            label_a, label_b,
+            "names differing after char 63 must not collide"
+        );
+        assert_eq!(
+            label_a,
+            label_gateway_name(&name_64_a),
+            "deterministic across calls"
+        );
 
         // Encoded format uses `_` which is forbidden in Gateway names, so a literal
         // short Gateway using `-` in the same position has a distinct selector.
@@ -1316,9 +1604,15 @@ mod tests {
         // Prefix ending in punctuation right at the truncation boundary still yields a valid label.
         let punctuated = format!("{}-.{}", "a".repeat(45), "b".repeat(30));
         let label_p = label_gateway_name(&punctuated);
-        assert!(is_valid_k8s_label_value(&label_p), "invalid label: {label_p}");
+        assert!(
+            is_valid_k8s_label_value(&label_p),
+            "invalid label: {label_p}"
+        );
         assert!(is_encoded_gateway_label(&label_p));
-        assert!(!label_p.contains("-_") && !label_p.contains("._"), "trailing punctuation trimmed before '_': {label_p}");
+        assert!(
+            !label_p.contains("-_") && !label_p.contains("._"),
+            "trailing punctuation trimmed before '_': {label_p}"
+        );
     }
 
     #[test]
@@ -1388,9 +1682,19 @@ mod tests {
 
         // Selectors match pod template labels and stay valid.
         let dep_spec = dep.spec.as_ref().unwrap();
-        let pod_labels = dep_spec.template.metadata.as_ref().unwrap().labels.as_ref().unwrap();
+        let pod_labels = dep_spec
+            .template
+            .metadata
+            .as_ref()
+            .unwrap()
+            .labels
+            .as_ref()
+            .unwrap();
         for (k, v) in pod_labels {
-            assert!(is_valid_k8s_label_value(v), "pod label {k}={v} must be valid");
+            assert!(
+                is_valid_k8s_label_value(v),
+                "pod label {k}={v} must be valid"
+            );
         }
         for (k, v) in dep_spec.selector.match_labels.as_ref().unwrap() {
             assert_eq!(pod_labels.get(k), Some(v));
@@ -1398,7 +1702,17 @@ mod tests {
         for (k, v) in svc.spec.as_ref().unwrap().selector.as_ref().unwrap() {
             assert_eq!(pod_labels.get(k), Some(v));
         }
-        for (k, v) in pdb.spec.as_ref().unwrap().selector.as_ref().unwrap().match_labels.as_ref().unwrap() {
+        for (k, v) in pdb
+            .spec
+            .as_ref()
+            .unwrap()
+            .selector
+            .as_ref()
+            .unwrap()
+            .match_labels
+            .as_ref()
+            .unwrap()
+        {
             assert_eq!(pod_labels.get(k), Some(v));
         }
 
@@ -1413,7 +1727,8 @@ mod tests {
     }
 
     #[test]
-    fn dotted_gateway_upgrade_preserves_existing_secret_deployment_pdb_names_and_sanitizes_service() {
+    fn dotted_gateway_upgrade_preserves_existing_secret_deployment_pdb_names_and_sanitizes_service()
+    {
         // Earlier versions could already have created the Secret, Deployment, and PDB
         // for a dotted Gateway (e.g. `api.prod.example`) before the Service failed
         // RFC 1035 validation. Upgrading must reuse the existing Secret/Deployment/PDB
@@ -1429,13 +1744,26 @@ mod tests {
         let svc = desired_service(&g, &t);
 
         let expected_existing_name = "minkgw-api.prod.example-uid123";
-        assert_eq!(secret.metadata.name.as_deref(), Some(expected_existing_name));
+        assert_eq!(
+            secret.metadata.name.as_deref(),
+            Some(expected_existing_name)
+        );
         assert_eq!(dep.metadata.name.as_deref(), Some(expected_existing_name));
         assert_eq!(pdb.metadata.name.as_deref(), Some(expected_existing_name));
         assert!(is_valid_rfc1123_subdomain(expected_existing_name));
 
         // Deployment mounts the same preserved TLS Secret name.
-        let volumes = dep.spec.as_ref().unwrap().template.spec.as_ref().unwrap().volumes.as_ref().unwrap();
+        let volumes = dep
+            .spec
+            .as_ref()
+            .unwrap()
+            .template
+            .spec
+            .as_ref()
+            .unwrap()
+            .volumes
+            .as_ref()
+            .unwrap();
         assert_eq!(
             volumes[0].secret.as_ref().unwrap().secret_name.as_deref(),
             Some(expected_existing_name)
@@ -1450,5 +1778,4 @@ mod tests {
             dep.spec.as_ref().unwrap().selector.match_labels
         );
     }
-
 }

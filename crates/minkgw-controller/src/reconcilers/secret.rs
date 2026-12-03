@@ -49,9 +49,7 @@ pub fn reconcile_inner(secret: &Secret, store: &ConfigStore) -> Result<(), Recon
         .as_ref()
         .map(|d| {
             d.iter()
-                .filter_map(|(k, v)| {
-                    String::from_utf8(v.0.clone()).ok().map(|s| (k.clone(), s))
-                })
+                .filter_map(|(k, v)| String::from_utf8(v.0.clone()).ok().map(|s| (k.clone(), s)))
                 .collect()
         })
         .unwrap_or_default();
@@ -79,9 +77,7 @@ pub async fn reconcile_secret(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{
-        AllowedRoutesState, GatewayState, ListenerState,
-    };
+    use crate::store::{AllowedRoutesState, GatewayState, ListenerState};
     use k8s_openapi::api::core::v1::Secret;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
@@ -93,9 +89,12 @@ mod tests {
                 ..Default::default()
             },
             data: Some(
-                [("key1".to_string(), k8s_openapi::ByteString(b"value1".to_vec()))]
-                    .into_iter()
-                    .collect(),
+                [(
+                    "key1".to_string(),
+                    k8s_openapi::ByteString(b"value1".to_vec()),
+                )]
+                .into_iter()
+                .collect(),
             ),
             ..Default::default()
         }
@@ -144,7 +143,11 @@ mod tests {
         let secret = make_secret("db-password", "default");
 
         reconcile_inner(&secret, &store).unwrap();
-        assert_eq!(store.secrets.len(), 1, "all secrets should be stored regardless of references");
+        assert_eq!(
+            store.secrets.len(),
+            1,
+            "all secrets should be stored regardless of references"
+        );
     }
 
     #[test]
@@ -157,7 +160,11 @@ mod tests {
         let secret = make_secret("tls-cert", "default");
         reconcile_inner(&secret, &store).unwrap();
 
-        assert_eq!(store.secrets.len(), 1, "TLS-referenced secret should be stored");
+        assert_eq!(
+            store.secrets.len(),
+            1,
+            "TLS-referenced secret should be stored"
+        );
         let stored = store
             .secrets
             .get(&NamespacedName {
@@ -172,14 +179,17 @@ mod tests {
     fn test_cross_namespace_secret_reference() {
         let store = ConfigStore::new();
         // Gateway in "infra" ns references secret in "certs" ns
-        let (gw_key, gw_state) =
-            make_gateway_with_tls_ref("my-gw", "infra", "certs", "tls-cert");
+        let (gw_key, gw_state) = make_gateway_with_tls_ref("my-gw", "infra", "certs", "tls-cert");
         store.gateways.insert(gw_key, gw_state);
 
         let secret = make_secret("tls-cert", "certs");
         reconcile_inner(&secret, &store).unwrap();
 
-        assert_eq!(store.secrets.len(), 1, "cross-ns referenced secret should be stored");
+        assert_eq!(
+            store.secrets.len(),
+            1,
+            "cross-ns referenced secret should be stored"
+        );
     }
 
     #[test]
@@ -201,7 +211,10 @@ mod tests {
                 k8s_openapi::jiff::Timestamp::from_second(1000).unwrap(),
             ));
         reconcile_inner(&deleted_secret, &store).unwrap();
-        assert!(store.secrets.is_empty(), "deleted secret should be removed from store");
+        assert!(
+            store.secrets.is_empty(),
+            "deleted secret should be removed from store"
+        );
     }
 
     #[test]
@@ -216,5 +229,4 @@ mod tests {
         reconcile_inner(&secret, &store).unwrap();
         assert_eq!(store.secrets.len(), 1, "all secrets should be stored");
     }
-
 }

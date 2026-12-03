@@ -18,7 +18,7 @@ use dashmap::DashMap;
 use futures::StreamExt;
 use kube::runtime::controller::{Action, Controller};
 use kube::runtime::reflector::{self, ObjectRef, Store};
-use kube::runtime::{watcher, WatchStreamExt};
+use kube::runtime::{WatchStreamExt, watcher};
 use kube::{Api, Resource, ResourceExt};
 use serde::de::DeserializeOwned;
 
@@ -129,11 +129,15 @@ impl ReconcileStats {
         let mut out = String::new();
         out.push_str("# TYPE minkgw_controller_reconciles_total counter\n");
         for (k, n, ..) in &kinds {
-            out.push_str(&format!("minkgw_controller_reconciles_total{{kind=\"{k}\"}} {n}\n"));
+            out.push_str(&format!(
+                "minkgw_controller_reconciles_total{{kind=\"{k}\"}} {n}\n"
+            ));
         }
         out.push_str("# TYPE minkgw_controller_reconcile_errors_total counter\n");
         for (k, _, e, ..) in &kinds {
-            out.push_str(&format!("minkgw_controller_reconcile_errors_total{{kind=\"{k}\"}} {e}\n"));
+            out.push_str(&format!(
+                "minkgw_controller_reconcile_errors_total{{kind=\"{k}\"}} {e}\n"
+            ));
         }
         out.push_str("# TYPE minkgw_controller_reconcile_duration_seconds_sum counter\n");
         for (k, _, _, d, _) in &kinds {
@@ -172,9 +176,12 @@ where
     K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
 {
     let (reader, writer) = reflector::store::<K>();
-    let stream = reflector::reflector(writer, watcher(Api::<K>::all(client.clone()), watcher::Config::default()))
-        .default_backoff()
-        .touched_objects();
+    let stream = reflector::reflector(
+        writer,
+        watcher(Api::<K>::all(client.clone()), watcher::Config::default()),
+    )
+    .default_backoff()
+    .touched_objects();
     Controller::for_stream(stream, reader)
 }
 
@@ -199,8 +206,11 @@ where
 {
     let (reader, writer) = reflector::store::<K>();
     let stream = spec_changes(
-        reflector::reflector(writer, watcher(Api::<K>::all(client.clone()), watcher::Config::default()))
-            .default_backoff(),
+        reflector::reflector(
+            writer,
+            watcher(Api::<K>::all(client.clone()), watcher::Config::default()),
+        )
+        .default_backoff(),
     )
     .touched_objects();
     Controller::for_stream(stream, reader)
@@ -230,7 +240,9 @@ fn spec_change_key<K: Resource>(obj: &K) -> u64 {
 /// Drop `Apply`/`InitApply` events whose [`spec_change_key`] matches the last
 /// one seen for the object; pass everything else (deletes, init markers,
 /// errors) through. Deletes forget the object so a recreate is a change.
-pub fn spec_changes<K, S>(stream: S) -> impl futures::Stream<Item = Result<watcher::Event<K>, watcher::Error>>
+pub fn spec_changes<K, S>(
+    stream: S,
+) -> impl futures::Stream<Item = Result<watcher::Event<K>, watcher::Error>>
 where
     K: Resource<DynamicType = ()> + 'static,
     S: futures::Stream<Item = Result<watcher::Event<K>, watcher::Error>>,
@@ -286,26 +298,27 @@ where
     };
 
     let gone_for_errors = gone.clone();
-    let error_policy = move |obj: Arc<K>, err: &ReconcileError, ctx: Arc<ReconcileContext>| -> Action {
-        if is_not_found(err) {
-            if let Some(evict) = gone_for_errors.as_ref()
-                && evict(&ctx.store, obj.namespace().as_deref(), &obj.name_any())
-            {
-                log::info!(
-                    "{kind} {}/{}: removed from store (object deleted)",
-                    obj.namespace().unwrap_or_default(),
-                    obj.name_any()
-                );
+    let error_policy =
+        move |obj: Arc<K>, err: &ReconcileError, ctx: Arc<ReconcileContext>| -> Action {
+            if is_not_found(err) {
+                if let Some(evict) = gone_for_errors.as_ref()
+                    && evict(&ctx.store, obj.namespace().as_deref(), &obj.name_any())
+                {
+                    log::info!(
+                        "{kind} {}/{}: removed from store (object deleted)",
+                        obj.namespace().unwrap_or_default(),
+                        obj.name_any()
+                    );
+                }
+                return Action::await_change();
             }
-            return Action::await_change();
-        }
-        log::warn!(
-            "{kind} {}/{}: reconcile failed: {err}; requeue in {ERROR_REQUEUE:?}",
-            obj.namespace().unwrap_or_default(),
-            obj.name_any()
-        );
-        Action::requeue(ERROR_REQUEUE)
-    };
+            log::warn!(
+                "{kind} {}/{}: reconcile failed: {err}; requeue in {ERROR_REQUEUE:?}",
+                obj.namespace().unwrap_or_default(),
+                obj.name_any()
+            );
+            Action::requeue(ERROR_REQUEUE)
+        };
 
     let store = Arc::clone(&ctx.store);
     tokio::spawn(ctrl.run(timed, error_policy, ctx).for_each(move |res| {
@@ -340,7 +353,10 @@ mod tests {
     #[test]
     fn gone_map_removes_the_key_and_reports_it() {
         let store = ConfigStore::new();
-        let key = NamespacedName { namespace: "ns".into(), name: "r".into() };
+        let key = NamespacedName {
+            namespace: "ns".into(),
+            name: "r".into(),
+        };
         store.http_routes.insert(
             key.clone(),
             crate::store::HTTPRouteState {
@@ -354,7 +370,10 @@ mod tests {
         let evict = gone_map(|s| &s.http_routes);
         assert!(evict(&store, Some("ns"), "r"));
         assert!(store.http_routes.is_empty());
-        assert!(!evict(&store, Some("ns"), "r"), "second eviction is a no-op");
+        assert!(
+            !evict(&store, Some("ns"), "r"),
+            "second eviction is a no-op"
+        );
     }
 
     fn gateway(generation: i64, programmed: &str) -> crate::gateway_types::Gateway {
@@ -377,8 +396,12 @@ mod tests {
         futures::executor::block_on(async {
             spec_changes(futures::stream::iter(events.into_iter().map(Ok)))
                 .map(|e| match e.expect("no errors") {
-                    watcher::Event::Apply(o) => format!("apply gen={}", o.metadata.generation.unwrap_or(0)),
-                    watcher::Event::InitApply(o) => format!("init-apply gen={}", o.metadata.generation.unwrap_or(0)),
+                    watcher::Event::Apply(o) => {
+                        format!("apply gen={}", o.metadata.generation.unwrap_or(0))
+                    }
+                    watcher::Event::InitApply(o) => {
+                        format!("init-apply gen={}", o.metadata.generation.unwrap_or(0))
+                    }
                     watcher::Event::Delete(_) => "delete".to_string(),
                     watcher::Event::Init => "init".to_string(),
                     watcher::Event::InitDone => "init-done".to_string(),
@@ -403,7 +426,10 @@ mod tests {
             Apply(gateway(2, "True")),  // user edited the spec
             Apply(gateway(2, "False")), // status only again
         ]);
-        assert_eq!(got, vec!["init", "init-apply gen=1", "init-done", "apply gen=2"]);
+        assert_eq!(
+            got,
+            vec!["init", "init-apply gen=1", "init-done", "apply gen=2"]
+        );
     }
 
     /// Labels and annotations are read by reconcilers, so a change to either
@@ -413,13 +439,22 @@ mod tests {
     fn spec_changes_keeps_metadata_changes_and_deletes() {
         use watcher::Event::*;
         let mut relabelled = gateway(1, "True");
-        relabelled.metadata.labels = Some([("team".to_string(), "a".to_string())].into_iter().collect());
+        relabelled.metadata.labels = Some(
+            [("team".to_string(), "a".to_string())]
+                .into_iter()
+                .collect(),
+        );
         let mut annotated = gateway(1, "True");
-        annotated.metadata.annotations = Some([("note".to_string(), "b".to_string())].into_iter().collect());
+        annotated.metadata.annotations = Some(
+            [("note".to_string(), "b".to_string())]
+                .into_iter()
+                .collect(),
+        );
         let mut deleting = gateway(1, "True");
-        deleting.metadata.deletion_timestamp = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
-            k8s_openapi::jiff::Timestamp::now(),
-        ));
+        deleting.metadata.deletion_timestamp =
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                k8s_openapi::jiff::Timestamp::now(),
+            ));
         let got = passed(vec![
             Apply(gateway(1, "True")),
             Apply(relabelled),
@@ -430,7 +465,14 @@ mod tests {
         ]);
         assert_eq!(
             got,
-            vec!["apply gen=1", "apply gen=1", "apply gen=1", "apply gen=1", "delete", "apply gen=1"]
+            vec![
+                "apply gen=1",
+                "apply gen=1",
+                "apply gen=1",
+                "apply gen=1",
+                "delete",
+                "apply gen=1"
+            ]
         );
     }
 
@@ -444,8 +486,12 @@ mod tests {
         assert!(text.contains("minkgw_controller_reconciles_total{kind=\"HTTPRoute\"} 2"));
         assert!(text.contains("minkgw_controller_reconcile_errors_total{kind=\"HTTPRoute\"} 1"));
         assert!(text.contains("minkgw_controller_reconcile_errors_total{kind=\"Gateway\"} 0"));
-        assert!(text.contains("minkgw_controller_reconcile_duration_seconds_sum{kind=\"HTTPRoute\"} 0.040000"));
-        assert!(text.contains("minkgw_controller_reconcile_duration_seconds_max{kind=\"HTTPRoute\"} 0.030000"));
+        assert!(text.contains(
+            "minkgw_controller_reconcile_duration_seconds_sum{kind=\"HTTPRoute\"} 0.040000"
+        ));
+        assert!(text.contains(
+            "minkgw_controller_reconcile_duration_seconds_max{kind=\"HTTPRoute\"} 0.030000"
+        ));
         // Kinds are sorted for stable scrapes.
         assert!(text.find("kind=\"Gateway\"").unwrap() < text.find("kind=\"HTTPRoute\"").unwrap());
     }
@@ -462,16 +508,30 @@ mod tests {
             Arc::clone(&store),
             crate::reconcilers::configmap::reconcile_configmap_inner,
             move |cm: &ConfigMap| {
-                let key = NamespacedName { namespace: "ns".into(), name: "ca".into() };
-                let cached = seen_by_dependents.config_maps.get(&key).expect("cached before fan-out");
+                let key = NamespacedName {
+                    namespace: "ns".into(),
+                    name: "ca".into(),
+                };
+                let cached = seen_by_dependents
+                    .config_maps
+                    .get(&key)
+                    .expect("cached before fan-out");
                 assert_eq!(cached.data.get("ca.crt").map(String::as_str), Some("NEW"));
                 assert_eq!(cm.metadata.name.as_deref(), Some("ca"));
                 vec![ObjectRef::new("policy").within("ns")]
             },
         );
         let refs = mapper(ConfigMap {
-            metadata: ObjectMeta { name: Some("ca".into()), namespace: Some("ns".into()), ..Default::default() },
-            data: Some([("ca.crt".to_string(), "NEW".to_string())].into_iter().collect()),
+            metadata: ObjectMeta {
+                name: Some("ca".into()),
+                namespace: Some("ns".into()),
+                ..Default::default()
+            },
+            data: Some(
+                [("ca.crt".to_string(), "NEW".to_string())]
+                    .into_iter()
+                    .collect(),
+            ),
             ..Default::default()
         });
         assert_eq!(refs.len(), 1);

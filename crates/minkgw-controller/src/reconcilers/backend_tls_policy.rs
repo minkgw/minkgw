@@ -6,7 +6,7 @@
 //! detection via GEP-713 rules, and sets Accepted + ResolvedRefs conditions.
 
 use super::policy_common::{find_winner_key, resolve_conflicts};
-use super::{ReconcileContext, ReconcileError, CONTROLLER_NAME};
+use super::{CONTROLLER_NAME, ReconcileContext, ReconcileError};
 use crate::gateway_types::{BackendTLSPolicy, PolicyAncestorStatus};
 use crate::status;
 use crate::store::{
@@ -56,7 +56,10 @@ fn resolve_ca_cert(
                 if ca_pem.is_empty() {
                     CaCertResult::Invalid(
                         "InvalidCACertificateRef".to_string(),
-                        format!("ConfigMap {}/{} has empty ca.crt data", namespace, ca_ref.name),
+                        format!(
+                            "ConfigMap {}/{} has empty ca.crt data",
+                            namespace, ca_ref.name
+                        ),
                     )
                 } else {
                     CaCertResult::Valid(ca_pem.clone())
@@ -73,10 +76,7 @@ fn resolve_ca_cert(
         }
         None => CaCertResult::Invalid(
             "InvalidCACertificateRef".to_string(),
-            format!(
-                "ConfigMap {}/{} not found",
-                namespace, ca_ref.name
-            ),
+            format!("ConfigMap {}/{} not found", namespace, ca_ref.name),
         ),
     }
 }
@@ -147,7 +147,11 @@ pub fn reconcile_inner(
         .iter()
         .map(|san| SubjectAltNameState {
             san_type: san.san_type.clone(),
-            value: san.hostname.clone().or_else(|| san.uri.clone()).unwrap_or_default(),
+            value: san
+                .hostname
+                .clone()
+                .or_else(|| san.uri.clone())
+                .unwrap_or_default(),
         })
         .collect();
 
@@ -290,9 +294,10 @@ fn collect_route_ancestors<R: crate::store::RouteState>(
             continue;
         }
         let gw = match parent.parent_kind {
-            crate::store::ParentKind::Gateway => {
-                (parent.gateway_namespace.clone(), parent.gateway_name.clone())
-            }
+            crate::store::ParentKind::Gateway => (
+                parent.gateway_namespace.clone(),
+                parent.gateway_name.clone(),
+            ),
             crate::store::ParentKind::ListenerSet => {
                 let ls_key = NamespacedName {
                     namespace: parent.gateway_namespace.clone(),
@@ -324,7 +329,13 @@ fn collect_ancestor_gateways(
         .spec
         .target_refs
         .iter()
-        .map(|t| (namespace.to_string(), t.name.clone(), t.section_name.clone()))
+        .map(|t| {
+            (
+                namespace.to_string(),
+                t.name.clone(),
+                t.section_name.clone(),
+            )
+        })
         .collect();
 
     let mut ancestors: Vec<(String, String)> = Vec::new();
@@ -455,7 +466,10 @@ fn own_ancestor_conditions(
         .iter()
         .map(|a| {
             (
-                a.ancestor_ref.namespace.as_deref().unwrap_or(policy_namespace),
+                a.ancestor_ref
+                    .namespace
+                    .as_deref()
+                    .unwrap_or(policy_namespace),
                 a.ancestor_ref.name.as_str(),
             )
         })
@@ -578,7 +592,12 @@ pub async fn reconcile_backend_tls_policy(
         if status::conditions_equal(&current_conditions, &desired_conditions) {
             return None;
         }
-        Some(build_status_payload(name, namespace, &plan, &desired_conditions))
+        Some(build_status_payload(
+            name,
+            namespace,
+            &plan,
+            &desired_conditions,
+        ))
     })
     .await
     {
@@ -697,9 +716,21 @@ mod tests {
     #[test]
     fn test_valid_policy_accepted_and_resolved() {
         let store = ConfigStore::new();
-        make_ca_configmap(&store, "default", "tls-ca", "-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----");
+        make_ca_configmap(
+            &store,
+            "default",
+            "tls-ca",
+            "-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----",
+        );
 
-        let policy = make_policy("normative-test", "default", "my-svc", Some("btls"), "tls-ca", "abc.example.com");
+        let policy = make_policy(
+            "normative-test",
+            "default",
+            "my-svc",
+            Some("btls"),
+            "tls-ca",
+            "abc.example.com",
+        );
         let conditions = reconcile_inner(&policy, &store).unwrap();
 
         assert_eq!(conditions.len(), 2);
@@ -721,7 +752,14 @@ mod tests {
         let store = ConfigStore::new();
         // Do NOT add the configmap — it's nonexistent
 
-        let policy = make_policy("nonexistent-ca", "default", "my-svc", None, "nonexistent-ca-certificate", "abc.example.com");
+        let policy = make_policy(
+            "nonexistent-ca",
+            "default",
+            "my-svc",
+            None,
+            "nonexistent-ca-certificate",
+            "abc.example.com",
+        );
         let conditions = reconcile_inner(&policy, &store).unwrap();
 
         assert_eq!(conditions[0].type_, "Accepted");
@@ -743,11 +781,23 @@ mod tests {
         let store = ConfigStore::new();
         // Add configmap with empty data (no ca.crt key)
         store.config_maps.insert(
-            NamespacedName { namespace: "default".to_string(), name: "malformed-ca".to_string() },
-            SecretState { data: HashMap::new() },
+            NamespacedName {
+                namespace: "default".to_string(),
+                name: "malformed-ca".to_string(),
+            },
+            SecretState {
+                data: HashMap::new(),
+            },
         );
 
-        let policy = make_policy("malformed-ca-ref", "default", "my-svc", None, "malformed-ca", "abc.example.com");
+        let policy = make_policy(
+            "malformed-ca-ref",
+            "default",
+            "my-svc",
+            None,
+            "malformed-ca",
+            "abc.example.com",
+        );
         let conditions = reconcile_inner(&policy, &store).unwrap();
 
         assert_eq!(conditions[0].type_, "Accepted");
@@ -768,7 +818,14 @@ mod tests {
     fn test_invalid_kind_ca_cert_ref_rejected() {
         let store = ConfigStore::new();
 
-        let mut policy = make_policy("invalid-kind", "default", "my-svc", None, "whatever", "abc.example.com");
+        let mut policy = make_policy(
+            "invalid-kind",
+            "default",
+            "my-svc",
+            None,
+            "whatever",
+            "abc.example.com",
+        );
         // Override the CA cert ref to have an invalid kind
         policy.spec.validation.ca_certificate_refs = vec![LocalObjectReference {
             group: "invalid.io".to_string(),
@@ -797,12 +854,26 @@ mod tests {
         let store = ConfigStore::new();
         make_ca_configmap(&store, "default", "tls-ca", "CA-PEM");
 
-        let mut older = make_policy("policy-old", "default", "my-svc", None, "tls-ca", "old.example.com");
+        let mut older = make_policy(
+            "policy-old",
+            "default",
+            "my-svc",
+            None,
+            "tls-ca",
+            "old.example.com",
+        );
         older.metadata.creation_timestamp = Some(Time(
             k8s_openapi::jiff::Timestamp::from_second(1000).unwrap(),
         ));
 
-        let mut newer = make_policy("policy-new", "default", "my-svc", None, "tls-ca", "new.example.com");
+        let mut newer = make_policy(
+            "policy-new",
+            "default",
+            "my-svc",
+            None,
+            "tls-ca",
+            "new.example.com",
+        );
         newer.metadata.creation_timestamp = Some(Time(
             k8s_openapi::jiff::Timestamp::from_second(2000).unwrap(),
         ));
@@ -816,8 +887,14 @@ mod tests {
         assert_eq!(conds_new[0].reason, "Conflicted");
 
         // Verify store state
-        let old_key = NamespacedName { namespace: "default".to_string(), name: "policy-old".to_string() };
-        let new_key = NamespacedName { namespace: "default".to_string(), name: "policy-new".to_string() };
+        let old_key = NamespacedName {
+            namespace: "default".to_string(),
+            name: "policy-old".to_string(),
+        };
+        let new_key = NamespacedName {
+            namespace: "default".to_string(),
+            name: "policy-new".to_string(),
+        };
         assert!(store.backend_tls_policies.get(&old_key).unwrap().accepted);
         assert!(!store.backend_tls_policies.get(&new_key).unwrap().accepted);
     }
@@ -832,14 +909,31 @@ mod tests {
         let store = ConfigStore::new();
         make_ca_configmap(&store, "default", "tls-ca", "CA-PEM");
 
-        let with_section = make_policy("with-section", "default", "my-svc", Some("https-1"), "tls-ca", "other.example.com");
-        let without_section = make_policy("without-section", "default", "my-svc", None, "tls-ca", "abc.example.com");
+        let with_section = make_policy(
+            "with-section",
+            "default",
+            "my-svc",
+            Some("https-1"),
+            "tls-ca",
+            "other.example.com",
+        );
+        let without_section = make_policy(
+            "without-section",
+            "default",
+            "my-svc",
+            None,
+            "tls-ca",
+            "abc.example.com",
+        );
 
         let conds1 = reconcile_inner(&with_section, &store).unwrap();
         let conds2 = reconcile_inner(&without_section, &store).unwrap();
 
         assert_eq!(conds1[0].status, "True", "with-section should be accepted");
-        assert_eq!(conds2[0].status, "True", "without-section should be accepted (different scope)");
+        assert_eq!(
+            conds2[0].status, "True",
+            "without-section should be accepted (different scope)"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -852,7 +946,14 @@ mod tests {
         let store = ConfigStore::new();
         make_ca_configmap(&store, "default", "tls-ca", "CA-PEM");
 
-        let mut policy = make_policy("san-dns", "default", "my-svc", Some("btls"), "tls-ca", "abc.example.com");
+        let mut policy = make_policy(
+            "san-dns",
+            "default",
+            "my-svc",
+            Some("btls"),
+            "tls-ca",
+            "abc.example.com",
+        );
         policy.spec.validation.subject_alt_names = vec![BackendTLSPolicySubjectAltName {
             san_type: "Hostname".to_string(),
             hostname: Some("abc.example.com".to_string()),
@@ -862,7 +963,10 @@ mod tests {
         let conditions = reconcile_inner(&policy, &store).unwrap();
         assert_eq!(conditions[0].status, "True");
 
-        let key = NamespacedName { namespace: "default".to_string(), name: "san-dns".to_string() };
+        let key = NamespacedName {
+            namespace: "default".to_string(),
+            name: "san-dns".to_string(),
+        };
         let state = store.backend_tls_policies.get(&key).unwrap();
         assert_eq!(state.subject_alt_names.len(), 1);
         assert_eq!(state.subject_alt_names[0].san_type, "Hostname");
@@ -878,7 +982,14 @@ mod tests {
         let store = ConfigStore::new();
         make_ca_configmap(&store, "default", "tls-ca", "CA-PEM");
 
-        let mut policy = make_policy("san-uri", "default", "my-svc", Some("btls"), "tls-ca", "abc.example.com");
+        let mut policy = make_policy(
+            "san-uri",
+            "default",
+            "my-svc",
+            Some("btls"),
+            "tls-ca",
+            "abc.example.com",
+        );
         policy.spec.validation.subject_alt_names = vec![BackendTLSPolicySubjectAltName {
             san_type: "URI".to_string(),
             hostname: None,
@@ -888,10 +999,16 @@ mod tests {
         let conditions = reconcile_inner(&policy, &store).unwrap();
         assert_eq!(conditions[0].status, "True");
 
-        let key = NamespacedName { namespace: "default".to_string(), name: "san-uri".to_string() };
+        let key = NamespacedName {
+            namespace: "default".to_string(),
+            name: "san-uri".to_string(),
+        };
         let state = store.backend_tls_policies.get(&key).unwrap();
         assert_eq!(state.subject_alt_names[0].san_type, "URI");
-        assert_eq!(state.subject_alt_names[0].value, "spiffe://abc.example.com/test-identity");
+        assert_eq!(
+            state.subject_alt_names[0].value,
+            "spiffe://abc.example.com/test-identity"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -903,7 +1020,14 @@ mod tests {
         let store = ConfigStore::new();
         make_ca_configmap(&store, "default", "tls-ca", "CA-PEM");
 
-        let mut policy = make_policy("multi-san", "default", "my-svc", Some("btls"), "tls-ca", "abc.example.com");
+        let mut policy = make_policy(
+            "multi-san",
+            "default",
+            "my-svc",
+            Some("btls"),
+            "tls-ca",
+            "abc.example.com",
+        );
         policy.spec.validation.subject_alt_names = vec![
             BackendTLSPolicySubjectAltName {
                 san_type: "URI".to_string(),
@@ -920,7 +1044,10 @@ mod tests {
         let conditions = reconcile_inner(&policy, &store).unwrap();
         assert_eq!(conditions[0].status, "True");
 
-        let key = NamespacedName { namespace: "default".to_string(), name: "multi-san".to_string() };
+        let key = NamespacedName {
+            namespace: "default".to_string(),
+            name: "multi-san".to_string(),
+        };
         let state = store.backend_tls_policies.get(&key).unwrap();
         assert_eq!(state.subject_alt_names.len(), 2);
     }
@@ -957,27 +1084,40 @@ mod tests {
 
         // Two gateways
         store.gateways.insert(
-            NamespacedName { namespace: "ns".to_string(), name: "gw-a".to_string() },
+            NamespacedName {
+                namespace: "ns".to_string(),
+                name: "gw-a".to_string(),
+            },
             GatewayState {
-                name: "gw-a".to_string(), namespace: "ns".to_string(),
-                listeners: vec![], generation: 1,
+                name: "gw-a".to_string(),
+                namespace: "ns".to_string(),
+                listeners: vec![],
+                generation: 1,
                 allowed_listener_namespaces_from: None,
-            allowed_listener_match_labels: Vec::new(),
-        },
+                allowed_listener_match_labels: Vec::new(),
+            },
         );
         store.gateways.insert(
-            NamespacedName { namespace: "ns".to_string(), name: "gw-b".to_string() },
+            NamespacedName {
+                namespace: "ns".to_string(),
+                name: "gw-b".to_string(),
+            },
             GatewayState {
-                name: "gw-b".to_string(), namespace: "ns".to_string(),
-                listeners: vec![], generation: 1,
+                name: "gw-b".to_string(),
+                namespace: "ns".to_string(),
+                listeners: vec![],
+                generation: 1,
                 allowed_listener_namespaces_from: None,
-            allowed_listener_match_labels: Vec::new(),
-        },
+                allowed_listener_match_labels: Vec::new(),
+            },
         );
 
         // HTTPRoute attached to gw-a, referencing "target-svc"
         store.http_routes.insert(
-            NamespacedName { namespace: "ns".to_string(), name: "route-1".to_string() },
+            NamespacedName {
+                namespace: "ns".to_string(),
+                name: "route-1".to_string(),
+            },
             HTTPRouteState {
                 namespace: "ns".to_string(),
                 hostnames: vec![],
@@ -985,8 +1125,11 @@ mod tests {
                     parent_kind: ParentKind::Gateway,
                     gateway_namespace: "ns".to_string(),
                     gateway_name: "gw-a".to_string(),
-                    section_name: None, port: None,
-                    accepted: true, resolved_refs: true, reject_reason: None,
+                    section_name: None,
+                    port: None,
+                    accepted: true,
+                    resolved_refs: true,
+                    reject_reason: None,
                 }],
                 rules: vec![HTTPRouteRuleState {
                     matches: vec![],
@@ -994,7 +1137,9 @@ mod tests {
                     backend_refs: vec![BackendRefState {
                         namespace: "ns".to_string(),
                         name: "target-svc".to_string(),
-                        port: 443, weight: 1, filters: vec![],
+                        port: 443,
+                        weight: 1,
+                        filters: vec![],
                     }],
                     request_timeout_ms: None,
                     backend_request_timeout_ms: None,
@@ -1007,9 +1152,16 @@ mod tests {
         let policy = make_policy("test-pol", "ns", "target-svc", None, "ca", "example.com");
         let ancestors = find_ancestor_gateways(&policy, &store);
 
-        assert_eq!(ancestors.len(), 1, "should find exactly one ancestor gateway");
-        assert_eq!(ancestors[0], ("ns".to_string(), "gw-a".to_string()),
-            "ancestor should be gw-a (the gateway with the route referencing target-svc)");
+        assert_eq!(
+            ancestors.len(),
+            1,
+            "should find exactly one ancestor gateway"
+        );
+        assert_eq!(
+            ancestors[0],
+            ("ns".to_string(), "gw-a".to_string()),
+            "ancestor should be gw-a (the gateway with the route referencing target-svc)"
+        );
     }
 
     #[test]
@@ -1021,19 +1173,29 @@ mod tests {
         // Unrelated Gateways in the same or other namespaces must never be
         // reported as ancestors when no route references the target Service.
         store.gateways.insert(
-            NamespacedName { namespace: "ns".to_string(), name: "gw-x".to_string() },
+            NamespacedName {
+                namespace: "ns".to_string(),
+                name: "gw-x".to_string(),
+            },
             GatewayState {
-                name: "gw-x".to_string(), namespace: "ns".to_string(),
-                listeners: vec![], generation: 1,
+                name: "gw-x".to_string(),
+                namespace: "ns".to_string(),
+                listeners: vec![],
+                generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
             },
         );
         store.gateways.insert(
-            NamespacedName { namespace: "elsewhere".to_string(), name: "gw-far".to_string() },
+            NamespacedName {
+                namespace: "elsewhere".to_string(),
+                name: "gw-far".to_string(),
+            },
             GatewayState {
-                name: "gw-far".to_string(), namespace: "elsewhere".to_string(),
-                listeners: vec![], generation: 1,
+                name: "gw-far".to_string(),
+                namespace: "elsewhere".to_string(),
+                listeners: vec![],
+                generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
             },
@@ -1060,10 +1222,15 @@ mod tests {
         for i in 0..27 {
             let name = format!("gw-{i:02}");
             store.gateways.insert(
-                NamespacedName { namespace: "ns".to_string(), name: name.clone() },
+                NamespacedName {
+                    namespace: "ns".to_string(),
+                    name: name.clone(),
+                },
                 GatewayState {
-                    name: name.clone(), namespace: "ns".to_string(),
-                    listeners: vec![], generation: 1,
+                    name: name.clone(),
+                    namespace: "ns".to_string(),
+                    listeners: vec![],
+                    generation: 1,
                     allowed_listener_namespaces_from: None,
                     allowed_listener_match_labels: Vec::new(),
                 },
@@ -1072,12 +1239,18 @@ mod tests {
                 parent_kind: ParentKind::Gateway,
                 gateway_namespace: "ns".to_string(),
                 gateway_name: name,
-                section_name: None, port: None,
-                accepted: true, resolved_refs: true, reject_reason: None,
+                section_name: None,
+                port: None,
+                accepted: true,
+                resolved_refs: true,
+                reject_reason: None,
             });
         }
         store.http_routes.insert(
-            NamespacedName { namespace: "ns".to_string(), name: "wide-route".to_string() },
+            NamespacedName {
+                namespace: "ns".to_string(),
+                name: "wide-route".to_string(),
+            },
             HTTPRouteState {
                 namespace: "ns".to_string(),
                 hostnames: vec![],
@@ -1088,7 +1261,9 @@ mod tests {
                     backend_refs: vec![BackendRefState {
                         namespace: "ns".to_string(),
                         name: "target-svc".to_string(),
-                        port: 443, weight: 1, filters: vec![],
+                        port: 443,
+                        weight: 1,
+                        filters: vec![],
                     }],
                     request_timeout_ms: None,
                     backend_request_timeout_ms: None,
@@ -1114,7 +1289,10 @@ mod tests {
             name: "wide-route".to_string(),
         });
         store.http_routes.insert(
-            NamespacedName { namespace: "ns".to_string(), name: "route".to_string() },
+            NamespacedName {
+                namespace: "ns".to_string(),
+                name: "route".to_string(),
+            },
             HTTPRouteState {
                 namespace: "ns".to_string(),
                 hostnames: vec![],
@@ -1122,8 +1300,11 @@ mod tests {
                     parent_kind: ParentKind::Gateway,
                     gateway_namespace: "ns".to_string(),
                     gateway_name: "gw-26".to_string(),
-                    section_name: None, port: None,
-                    accepted: true, resolved_refs: true, reject_reason: None,
+                    section_name: None,
+                    port: None,
+                    accepted: true,
+                    resolved_refs: true,
+                    reject_reason: None,
                 }],
                 rules: vec![HTTPRouteRuleState {
                     matches: vec![],
@@ -1131,7 +1312,9 @@ mod tests {
                     backend_refs: vec![BackendRefState {
                         namespace: "ns".to_string(),
                         name: "target-svc".to_string(),
-                        port: 443, weight: 1, filters: vec![],
+                        port: 443,
+                        weight: 1,
+                        filters: vec![],
                     }],
                     request_timeout_ms: None,
                     backend_request_timeout_ms: None,
@@ -1140,7 +1323,10 @@ mod tests {
                 generation: 1,
             },
         );
-        assert_eq!(find_ancestor_gateways(&policy, &store), vec![("ns".to_string(), "gw-26".to_string())]);
+        assert_eq!(
+            find_ancestor_gateways(&policy, &store),
+            vec![("ns".to_string(), "gw-26".to_string())]
+        );
     }
 
     #[test]
@@ -1163,7 +1349,9 @@ mod tests {
                 ..Default::default()
             },
             controller_name: "example.com/other-controller".to_string(),
-            conditions: vec![status::build_condition("Accepted", true, "Accepted", "theirs", 1)],
+            conditions: vec![status::build_condition(
+                "Accepted", true, "Accepted", "theirs", 1,
+            )],
         };
         let stale_ours = PolicyAncestorStatus {
             ancestor_ref: ParentReference {
@@ -1174,7 +1362,9 @@ mod tests {
                 ..Default::default()
             },
             controller_name: CONTROLLER_NAME.to_string(),
-            conditions: vec![status::build_condition("Accepted", false, "Pending", "old", 1)],
+            conditions: vec![status::build_condition(
+                "Accepted", false, "Pending", "old", 1,
+            )],
         };
 
         let existing = vec![foreign, stale_ours];
@@ -1183,7 +1373,10 @@ mod tests {
 
         let ancestors = payload["status"]["ancestors"].as_array().unwrap();
         assert_eq!(ancestors.len(), 2);
-        assert_eq!(ancestors[0]["controllerName"], "example.com/other-controller");
+        assert_eq!(
+            ancestors[0]["controllerName"],
+            "example.com/other-controller"
+        );
         assert_eq!(ancestors[0]["ancestorRef"]["name"], "other-gw");
         assert_eq!(ancestors[1]["controllerName"], CONTROLLER_NAME);
         assert_eq!(ancestors[1]["ancestorRef"]["name"], "my-gw");
@@ -1212,7 +1405,9 @@ mod tests {
                 ..Default::default()
             },
             controller_name: "example.com/other-controller".to_string(),
-            conditions: vec![status::build_condition("Accepted", true, "Accepted", "theirs", 1)],
+            conditions: vec![status::build_condition(
+                "Accepted", true, "Accepted", "theirs", 1,
+            )],
         };
         let desired_16: Vec<(String, String)> = (0..16)
             .map(|i| ("ns".to_string(), format!("gw-{i:02}")))
@@ -1223,7 +1418,10 @@ mod tests {
         let plan1 = plan_ancestor_status(&existing_foreign, &desired_16);
         assert_eq!(plan1.foreign.len(), 1);
         assert_eq!(plan1.publishable.len(), 15);
-        assert_eq!(plan1.unrepresentable, vec![("ns".to_string(), "gw-15".to_string())]);
+        assert_eq!(
+            plan1.unrepresentable,
+            vec![("ns".to_string(), "gw-15".to_string())]
+        );
 
         let payload = build_status_payload("tls-pol", "ns", &plan1, &desired_conditions);
         let serialized_ancestors: Vec<PolicyAncestorStatus> =
@@ -1263,7 +1461,9 @@ mod tests {
     fn test_own_ancestor_conditions_matches_controller_name_and_ancestors() {
         use crate::gateway_types::ParentReference;
 
-        let desired = vec![status::build_condition("Accepted", true, "Accepted", "ok", 1)];
+        let desired = vec![status::build_condition(
+            "Accepted", true, "Accepted", "ok", 1,
+        )];
         let desired_ancestors = vec![("ns".to_string(), "gw-1".to_string())];
 
         let foreign_only = vec![PolicyAncestorStatus {
@@ -1329,7 +1529,8 @@ mod tests {
         assert!(initial_plan.unrepresentable.is_empty());
         assert!(overflow_events_for_plan("ns", "tls-pol", &initial_plan).is_empty());
 
-        let initial_payload = build_status_payload("tls-pol", "ns", &initial_plan, &desired_conditions);
+        let initial_payload =
+            build_status_payload("tls-pol", "ns", &initial_plan, &desired_conditions);
         let published_16: Vec<PolicyAncestorStatus> =
             serde_json::from_value(initial_payload["status"]["ancestors"].clone()).unwrap();
 
@@ -1338,7 +1539,10 @@ mod tests {
         desired_17.push(("ns".to_string(), "gw-16".to_string()));
         let next_plan = plan_ancestor_status(&published_16, &desired_17);
         assert_eq!(next_plan.publishable.len(), MAX_POLICY_ANCESTORS);
-        assert_eq!(next_plan.unrepresentable, vec![("ns".to_string(), "gw-16".to_string())]);
+        assert_eq!(
+            next_plan.unrepresentable,
+            vec![("ns".to_string(), "gw-16".to_string())]
+        );
 
         // Published ancestor status is unchanged (no policy status patch needed)...
         let current = own_ancestor_conditions(
@@ -1370,7 +1574,10 @@ mod tests {
         // Without scanning grpc_routes, fallback only checks Gateways in "backend-ns"
         // (and when an HTTPRoute also targets the Service, fallback doesn't even run).
         store.grpc_routes.insert(
-            NamespacedName { namespace: "backend-ns".to_string(), name: "grpc-route".to_string() },
+            NamespacedName {
+                namespace: "backend-ns".to_string(),
+                name: "grpc-route".to_string(),
+            },
             GRPCRouteState {
                 namespace: "backend-ns".to_string(),
                 hostnames: vec!["grpc.example.com".to_string()],
@@ -1410,7 +1617,14 @@ mod tests {
             },
         );
 
-        let policy = make_policy("grpc-btls", "backend-ns", "grpc-svc", None, "ca", "grpc.example.com");
+        let policy = make_policy(
+            "grpc-btls",
+            "backend-ns",
+            "grpc-svc",
+            None,
+            "ca",
+            "grpc.example.com",
+        );
         assert_eq!(
             find_ancestor_gateways(&policy, &store),
             vec![("gw-ns".to_string(), "gw-grpc".to_string())],
@@ -1420,7 +1634,10 @@ mod tests {
         // Adding an HTTPRoute targeting the same Service on another Gateway must
         // keep BOTH Gateways in deterministic sorted order.
         store.http_routes.insert(
-            NamespacedName { namespace: "backend-ns".to_string(), name: "http-route".to_string() },
+            NamespacedName {
+                namespace: "backend-ns".to_string(),
+                name: "http-route".to_string(),
+            },
             HTTPRouteState {
                 namespace: "backend-ns".to_string(),
                 hostnames: vec![],
@@ -1467,7 +1684,10 @@ mod tests {
 
         let store = ConfigStore::new();
         store.tls_routes.insert(
-            NamespacedName { namespace: "backend-ns".to_string(), name: "tls-route".to_string() },
+            NamespacedName {
+                namespace: "backend-ns".to_string(),
+                name: "tls-route".to_string(),
+            },
             TLSRouteState {
                 namespace: "backend-ns".to_string(),
                 hostnames: vec!["tls.example.com".to_string()],
@@ -1505,7 +1725,14 @@ mod tests {
             },
         );
 
-        let policy = make_policy("tls-btls", "backend-ns", "tls-svc", None, "ca", "tls.example.com");
+        let policy = make_policy(
+            "tls-btls",
+            "backend-ns",
+            "tls-svc",
+            None,
+            "ca",
+            "tls.example.com",
+        );
         assert_eq!(
             find_ancestor_gateways(&policy, &store),
             vec![("gw-ns".to_string(), "gw-tls".to_string())],
@@ -1519,7 +1746,10 @@ mod tests {
 
         let store = ConfigStore::new();
         store.listener_sets.insert(
-            NamespacedName { namespace: "ls-ns".to_string(), name: "ls-accepted".to_string() },
+            NamespacedName {
+                namespace: "ls-ns".to_string(),
+                name: "ls-accepted".to_string(),
+            },
             ListenerSetState {
                 name: "ls-accepted".to_string(),
                 namespace: "ls-ns".to_string(),
@@ -1535,7 +1765,10 @@ mod tests {
             },
         );
         store.listener_sets.insert(
-            NamespacedName { namespace: "ls-ns".to_string(), name: "ls-rejected".to_string() },
+            NamespacedName {
+                namespace: "ls-ns".to_string(),
+                name: "ls-rejected".to_string(),
+            },
             ListenerSetState {
                 name: "ls-rejected".to_string(),
                 namespace: "ls-ns".to_string(),
@@ -1552,7 +1785,10 @@ mod tests {
         );
 
         store.http_routes.insert(
-            NamespacedName { namespace: "app".to_string(), name: "via-ls".to_string() },
+            NamespacedName {
+                namespace: "app".to_string(),
+                name: "via-ls".to_string(),
+            },
             HTTPRouteState {
                 namespace: "app".to_string(),
                 hostnames: vec![],
@@ -1618,7 +1854,10 @@ mod tests {
             namespace_selector: None,
         };
         store.gateways.insert(
-            NamespacedName { namespace: "ns".to_string(), name: "gw".to_string() },
+            NamespacedName {
+                namespace: "ns".to_string(),
+                name: "gw".to_string(),
+            },
             GatewayState {
                 name: "gw".to_string(),
                 namespace: "ns".to_string(),
@@ -1654,8 +1893,22 @@ mod tests {
             },
         );
 
-        let grpc_policy = Arc::new(make_policy("grpc-pol", "ns", "grpc-backend", None, "ca", "grpc.example.com"));
-        let tls_policy = Arc::new(make_policy("tls-pol", "ns", "tls-backend", None, "ca", "tls.example.com"));
+        let grpc_policy = Arc::new(make_policy(
+            "grpc-pol",
+            "ns",
+            "grpc-backend",
+            None,
+            "ca",
+            "grpc.example.com",
+        ));
+        let tls_policy = Arc::new(make_policy(
+            "tls-pol",
+            "ns",
+            "tls-backend",
+            None,
+            "ca",
+            "tls.example.com",
+        ));
         let policies = vec![grpc_policy, tls_policy];
 
         let mut rx = store.events.subscribe();
@@ -1686,7 +1939,9 @@ mod tests {
             status: None,
         };
         crate::reconcilers::grpc_route::reconcile_grpc_route_inner(&grpc_route, &store).unwrap();
-        let ev = rx.try_recv().expect("GRPCRoute reconcile must publish Event::Route");
+        let ev = rx
+            .try_recv()
+            .expect("GRPCRoute reconcile must publish Event::Route");
         let triggered = crate::triggers::backend_tls_policies_for(&ev, &policies);
         assert_eq!(triggered.len(), 1);
         assert_eq!(triggered[0].name, "grpc-pol");
@@ -1716,7 +1971,9 @@ mod tests {
             status: None,
         };
         crate::reconcilers::tls_route::reconcile_tls_route_inner(&tls_route, &store).unwrap();
-        let ev = rx.try_recv().expect("TLSRoute reconcile must publish Event::Route");
+        let ev = rx
+            .try_recv()
+            .expect("TLSRoute reconcile must publish Event::Route");
         let triggered = crate::triggers::backend_tls_policies_for(&ev, &policies);
         assert_eq!(triggered.len(), 1);
         assert_eq!(triggered[0].name, "tls-pol");
@@ -1843,8 +2100,14 @@ mod tests {
         );
 
         // Policy scoped to sectionName: "grpc" must report ONLY gw-grpc.
-        let scoped_policy =
-            make_policy("grpc-only-btls", "backend-ns", "dual-svc", Some("grpc"), "ca", "grpc.example.com");
+        let scoped_policy = make_policy(
+            "grpc-only-btls",
+            "backend-ns",
+            "dual-svc",
+            Some("grpc"),
+            "ca",
+            "grpc.example.com",
+        );
         assert_eq!(
             find_ancestor_gateways(&scoped_policy, &store),
             vec![("gw-ns".to_string(), "gw-grpc".to_string())],
@@ -1852,8 +2115,14 @@ mod tests {
         );
 
         // Service-wide policy (no sectionName) must still report BOTH route Gateways (never gw-local).
-        let service_wide_policy =
-            make_policy("svc-wide-btls", "backend-ns", "dual-svc", None, "ca", "grpc.example.com");
+        let service_wide_policy = make_policy(
+            "svc-wide-btls",
+            "backend-ns",
+            "dual-svc",
+            None,
+            "ca",
+            "grpc.example.com",
+        );
         assert_eq!(
             find_ancestor_gateways(&service_wide_policy, &store),
             vec![
@@ -1880,7 +2149,9 @@ mod tests {
         );
 
         // Removing minkgw's previously published gw-grpc ancestor triggers a status cleanup write.
-        let desired_conds = vec![status::build_condition("Accepted", true, "Accepted", "ok", 1)];
+        let desired_conds = vec![status::build_condition(
+            "Accepted", true, "Accepted", "ok", 1,
+        )];
         let prev_status = vec![PolicyAncestorStatus {
             ancestor_ref: ParentReference {
                 group: Some("gateway.networking.k8s.io".to_string()),

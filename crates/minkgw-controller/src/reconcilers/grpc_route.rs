@@ -3,12 +3,12 @@
 //! Converts GRPCRoute resources into GRPCRouteState in ConfigStore.
 //! Uses shared `is_reference_allowed` from mod.rs for cross-namespace checks.
 
-use super::{is_reference_allowed, ReconcileContext, ReconcileError, CONTROLLER_NAME};
+use super::{CONTROLLER_NAME, ReconcileContext, ReconcileError, is_reference_allowed};
 use crate::gateway_types::{GRPCRoute, GRPCRouteMatch, GRPCRouteRule};
 use crate::status;
-use crate::store::{RouteKind, ParentKind, 
+use crate::store::{
     BackendRefState, ConfigStore, GRPCRouteMatchState, GRPCRouteRuleState, GRPCRouteState,
-    NamespacedName, ParentRefState,
+    NamespacedName, ParentKind, ParentRefState, RouteKind,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::api::Api;
@@ -41,11 +41,7 @@ fn convert_grpc_matches(spec_matches: &[GRPCRouteMatch]) -> Vec<GRPCRouteMatchSt
                 .headers
                 .iter()
                 .map(|h| {
-                    let mt = h
-                        .match_type
-                        .as_deref()
-                        .unwrap_or("Exact")
-                        .to_string();
+                    let mt = h.match_type.as_deref().unwrap_or("Exact").to_string();
                     (h.name.clone(), h.value.clone(), mt)
                 })
                 .collect();
@@ -236,7 +232,11 @@ pub async fn reconcile_grpc_route(
 
     // Skip reconciliation for objects being deleted
     if route.metadata.deletion_timestamp.is_some() {
-        log::info!("GRPCRoute {}/{} is being deleted, cleaning up", namespace, name);
+        log::info!(
+            "GRPCRoute {}/{} is being deleted, cleaning up",
+            namespace,
+            name
+        );
         let key = NamespacedName {
             namespace: namespace.to_string(),
             name: name.to_string(),
@@ -257,11 +257,19 @@ pub async fn reconcile_grpc_route(
         let mut parent_statuses = Vec::new();
         let mut desired_conditions: Vec<Condition> = Vec::new();
 
-        for pref in stored.parent_refs.iter().filter(|p| super::parent_known(&ctx.store, p)) {
+        for pref in stored
+            .parent_refs
+            .iter()
+            .filter(|p| super::parent_known(&ctx.store, p))
+        {
             let accepted_cond = status::build_condition(
                 "Accepted",
                 pref.accepted,
-                if pref.accepted { "Accepted" } else { "NotAllowedByListeners" },
+                if pref.accepted {
+                    "Accepted"
+                } else {
+                    "NotAllowedByListeners"
+                },
                 if pref.accepted {
                     "Route accepted by parent Gateway"
                 } else {
@@ -272,7 +280,11 @@ pub async fn reconcile_grpc_route(
             let resolved_cond = status::build_condition(
                 "ResolvedRefs",
                 pref.resolved_refs,
-                if pref.resolved_refs { "ResolvedRefs" } else { "BackendNotFound" },
+                if pref.resolved_refs {
+                    "ResolvedRefs"
+                } else {
+                    "BackendNotFound"
+                },
                 if pref.resolved_refs {
                     "All backend references resolved"
                 } else {
@@ -292,14 +304,16 @@ pub async fn reconcile_grpc_route(
 
             let conditions_json: Vec<serde_json::Value> = [&accepted_cond, &resolved_cond]
                 .iter()
-                .map(|c| json!({
-                    "type": c.type_,
-                    "status": c.status,
-                    "reason": c.reason,
-                    "message": c.message,
-                    "observedGeneration": c.observed_generation,
-                    "lastTransitionTime": c.last_transition_time.0.to_string(),
-                }))
+                .map(|c| {
+                    json!({
+                        "type": c.type_,
+                        "status": c.status,
+                        "reason": c.reason,
+                        "message": c.message,
+                        "observedGeneration": c.observed_generation,
+                        "lastTransitionTime": c.last_transition_time.0.to_string(),
+                    })
+                })
                 .collect();
 
             parent_statuses.push(json!({
@@ -315,7 +329,12 @@ pub async fn reconcile_grpc_route(
         let accepted_count = stored.parent_refs.iter().filter(|pr| pr.accepted).count();
         log::info!(
             "GRPCRoute {}/{}: gen={}, parents={}/{} accepted, rules={}",
-            namespace, name, generation, accepted_count, stored.parent_refs.len(), stored.rules.len()
+            namespace,
+            name,
+            generation,
+            accepted_count,
+            stored.parent_refs.len(),
+            stored.rules.len()
         );
 
         let api: Api<GRPCRoute> = Api::namespaced(ctx.client.clone(), namespace);
@@ -353,7 +372,6 @@ pub async fn reconcile_grpc_route(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{Event, ParentKind, RouteKind};
     use crate::gateway_types::{
         GRPCBackendRef, GRPCMethodMatch, GRPCRouteMatch as GRPCRouteMatchInput,
         GRPCRouteRule as GRPCRouteRuleInput, GRPCRouteSpec, ParentReference,
@@ -362,6 +380,7 @@ mod tests {
         AllowedRoutesState, ConfigStore, GatewayState, ListenerState, ReferenceGrantFrom,
         ReferenceGrantState, ReferenceGrantTo,
     };
+    use crate::store::{Event, ParentKind, RouteKind};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
     fn make_store() -> Arc<ConfigStore> {
@@ -475,7 +494,10 @@ mod tests {
 
     #[test]
     fn test_no_method_field_at_all_matches_all() {
-        let matches = vec![GRPCRouteMatchInput { method: None, ..Default::default() }];
+        let matches = vec![GRPCRouteMatchInput {
+            method: None,
+            ..Default::default()
+        }];
         let result = convert_grpc_matches(&matches);
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].service, None);
@@ -493,7 +515,10 @@ mod tests {
         let route = make_grpc_route(
             "orphan",
             "default",
-            vec![ParentReference { name: "someone-elses".to_string(), ..Default::default() }],
+            vec![ParentReference {
+                name: "someone-elses".to_string(),
+                ..Default::default()
+            }],
             vec![],
             vec![],
         );
@@ -505,16 +530,37 @@ mod tests {
         // The Gateway appears (its own event re-runs the route): now it is stored
         // and its parents are told.
         store.gateways.insert(
-            NamespacedName { namespace: "default".into(), name: "someone-elses".into() },
-            make_gateway("someone-elses", "default", vec![make_listener("http", "HTTP", true)]),
+            NamespacedName {
+                namespace: "default".into(),
+                name: "someone-elses".into(),
+            },
+            make_gateway(
+                "someone-elses",
+                "default",
+                vec![make_listener("http", "HTTP", true)],
+            ),
         );
         reconcile_grpc_route_inner(&route, &store).unwrap();
         assert_eq!(store.grpc_routes.len(), 1);
         assert!(store.take_dirty());
         match events.try_recv().unwrap() {
-            Event::Route { kind: RouteKind::Grpc, key, parents, .. } => {
+            Event::Route {
+                kind: RouteKind::Grpc,
+                key,
+                parents,
+                ..
+            } => {
                 assert_eq!(key.name, "orphan");
-                assert_eq!(parents, vec![(ParentKind::Gateway, NamespacedName { namespace: "default".into(), name: "someone-elses".into() })]);
+                assert_eq!(
+                    parents,
+                    vec![(
+                        ParentKind::Gateway,
+                        NamespacedName {
+                            namespace: "default".into(),
+                            name: "someone-elses".into()
+                        }
+                    )]
+                );
             }
             other => panic!("unexpected event {other:?}"),
         }
@@ -530,7 +576,9 @@ mod tests {
         store.gateways.clear();
         reconcile_grpc_route_inner(&route, &store).unwrap();
         assert!(store.grpc_routes.is_empty());
-        assert!(matches!(events.try_recv().unwrap(), Event::Route { parents, .. } if parents.len() == 1));
+        assert!(
+            matches!(events.try_recv().unwrap(), Event::Route { parents, .. } if parents.len() == 1)
+        );
     }
 
     #[test]
@@ -542,7 +590,11 @@ mod tests {
         };
         store.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("http", "HTTP", true)]),
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("http", "HTTP", true)],
+            ),
         );
 
         let route = make_grpc_route(
@@ -715,7 +767,11 @@ mod tests {
         };
         store.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("http", "HTTP", true)]),
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("http", "HTTP", true)],
+            ),
         );
 
         let route = GRPCRoute {
@@ -785,7 +841,11 @@ mod tests {
         };
         store.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("http", "HTTP", true)]),
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("http", "HTTP", true)],
+            ),
         );
 
         let route = GRPCRoute {
@@ -854,8 +914,18 @@ mod tests {
         let result = convert_grpc_matches(&matches);
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].headers.len(), 2);
-        assert_eq!(result[0].headers[0], ("version".to_string(), "one".to_string(), "Exact".to_string()));
-        assert_eq!(result[0].headers[1], ("color".to_string(), "blue".to_string(), "Exact".to_string()));
+        assert_eq!(
+            result[0].headers[0],
+            (
+                "version".to_string(),
+                "one".to_string(),
+                "Exact".to_string()
+            )
+        );
+        assert_eq!(
+            result[0].headers[1],
+            ("color".to_string(), "blue".to_string(), "Exact".to_string())
+        );
     }
 
     #[test]
@@ -884,7 +954,11 @@ mod tests {
         };
         store.gateways.insert(
             gw_key,
-            make_gateway("my-gw", "default", vec![make_listener("http", "HTTP", true)]),
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("http", "HTTP", true)],
+            ),
         );
 
         let route = GRPCRoute {
@@ -907,13 +981,11 @@ mod tests {
                             service: Some("pkg.Svc".to_string()),
                             method: Some("Do".to_string()),
                         }),
-                        headers: vec![
-                            GRPCHeaderMatch {
-                                match_type: Some("Exact".to_string()),
-                                name: "x-version".to_string(),
-                                value: "v1".to_string(),
-                            },
-                        ],
+                        headers: vec![GRPCHeaderMatch {
+                            match_type: Some("Exact".to_string()),
+                            name: "x-version".to_string(),
+                            value: "v1".to_string(),
+                        }],
                     }],
                     backend_refs: vec![GRPCBackendRef {
                         name: "backend".to_string(),
@@ -937,7 +1009,11 @@ mod tests {
         assert_eq!(entry.rules[0].matches[0].headers.len(), 1);
         assert_eq!(
             entry.rules[0].matches[0].headers[0],
-            ("x-version".to_string(), "v1".to_string(), "Exact".to_string())
+            (
+                "x-version".to_string(),
+                "v1".to_string(),
+                "Exact".to_string()
+            )
         );
     }
 }

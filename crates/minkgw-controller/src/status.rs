@@ -1,10 +1,10 @@
 use crate::gateway_types::RouteParentStatus;
 use crate::reconcilers::CONTROLLER_NAME;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
-use kube::api::{Api, Patch, PatchParams};
 use kube::Resource;
-use serde::de::DeserializeOwned;
+use kube::api::{Api, Patch, PatchParams};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::fmt::Debug;
 use std::future::Future;
 use std::time::Duration;
@@ -27,13 +27,20 @@ pub struct ApiWriteTimeout {
 
 /// Run an API write with an explicit deadline, mapping expiry to
 /// `kube::Error::Service` so callers keep their existing error handling.
-pub async fn with_timeout<T, F>(what: &'static str, timeout: Duration, fut: F) -> Result<T, kube::Error>
+pub async fn with_timeout<T, F>(
+    what: &'static str,
+    timeout: Duration,
+    fut: F,
+) -> Result<T, kube::Error>
 where
     F: Future<Output = Result<T, kube::Error>>,
 {
     match tokio::time::timeout(timeout, fut).await {
         Ok(result) => result,
-        Err(_) => Err(kube::Error::Service(Box::new(ApiWriteTimeout { what, timeout }))),
+        Err(_) => Err(kube::Error::Service(Box::new(ApiWriteTimeout {
+            what,
+            timeout,
+        }))),
     }
 }
 
@@ -107,7 +114,10 @@ pub fn merge_route_parents(
 /// Used before [`conditions_equal`] on resources that use Server-Side Apply on
 /// `x-kubernetes-list-type: map` condition lists (`Gateway`, `ListenerSet`), so
 /// foreign conditions or SSA reordering never trigger spurious status patches.
-pub fn filter_and_sort_conditions(conditions: &[Condition], owned_types: &[&str]) -> Vec<Condition> {
+pub fn filter_and_sort_conditions(
+    conditions: &[Condition],
+    owned_types: &[&str],
+) -> Vec<Condition> {
     let mut out: Vec<Condition> = conditions
         .iter()
         .filter(|c| owned_types.contains(&c.type_.as_str()))
@@ -287,12 +297,18 @@ mod tests {
     fn merge_route_parents_keeps_other_controllers_entries_and_replaces_ours() {
         use crate::gateway_types::ParentReference;
         let theirs = RouteParentStatus {
-            parent_ref: ParentReference { name: "agentgateway".into(), ..Default::default() },
+            parent_ref: ParentReference {
+                name: "agentgateway".into(),
+                ..Default::default()
+            },
             controller_name: "agentgateway.dev/agentgateway".into(),
             conditions: vec![build_condition("Accepted", true, "Accepted", "theirs", 1)],
         };
         let ours_old = RouteParentStatus {
-            parent_ref: ParentReference { name: "minkgw".into(), ..Default::default() },
+            parent_ref: ParentReference {
+                name: "minkgw".into(),
+                ..Default::default()
+            },
             controller_name: CONTROLLER_NAME.into(),
             conditions: vec![build_condition("Accepted", false, "Pending", "old", 1)],
         };
@@ -300,7 +316,10 @@ mod tests {
         let ours_new = serde_json::json!({"parentRef": {"name": "minkgw"}, "controllerName": CONTROLLER_NAME, "conditions": []});
         let merged = merge_route_parents(&existing, vec![ours_new.clone()]);
         assert_eq!(merged.len(), 2);
-        assert_eq!(merged[0]["controllerName"], "agentgateway.dev/agentgateway", "foreign entry kept first");
+        assert_eq!(
+            merged[0]["controllerName"], "agentgateway.dev/agentgateway",
+            "foreign entry kept first"
+        );
         assert_eq!(merged[0]["conditions"][0]["message"], "theirs");
         assert_eq!(merged[1], ours_new, "our old entry replaced by the new one");
 
@@ -374,18 +393,27 @@ mod tests {
             .await
             .expect_err("a request that never completes must time out");
         assert!(matches!(err, kube::Error::Service(_)), "got {err:?}");
-        assert!(err.to_string().contains("test write timed out after 10ms"), "got {err}");
+        assert!(
+            err.to_string().contains("test write timed out after 10ms"),
+            "got {err}"
+        );
     }
 
     #[tokio::test]
     async fn with_timeout_passes_through_completed_result() {
-        let ok = with_timeout("ok", Duration::from_millis(10), async { Ok::<u8, kube::Error>(7) }).await;
+        let ok = with_timeout("ok", Duration::from_millis(10), async {
+            Ok::<u8, kube::Error>(7)
+        })
+        .await;
         assert_eq!(ok.expect("completed future is returned as-is"), 7);
         let err = with_timeout("err", Duration::from_millis(10), async {
             Err::<u8, kube::Error>(kube::Error::LinesCodecMaxLineLengthExceeded)
         })
         .await;
-        assert!(matches!(err, Err(kube::Error::LinesCodecMaxLineLengthExceeded)));
+        assert!(matches!(
+            err,
+            Err(kube::Error::LinesCodecMaxLineLengthExceeded)
+        ));
     }
 
     #[test]
@@ -464,7 +492,12 @@ mod tests {
             },
         ];
         assert!(
-            listeners_need_patch(&before_cleanup, &desired_listeners, &listener_statuses, owned),
+            listeners_need_patch(
+                &before_cleanup,
+                &desired_listeners,
+                &listener_statuses,
+                owned
+            ),
             "obsolete listener still carrying minkgw-owned conditions must trigger cleanup patch"
         );
 
@@ -486,7 +519,12 @@ mod tests {
             },
         ];
         assert!(
-            !listeners_need_patch(&after_cleanup, &desired_listeners, &listener_statuses, owned),
+            !listeners_need_patch(
+                &after_cleanup,
+                &desired_listeners,
+                &listener_statuses,
+                owned
+            ),
             "obsolete listener retained only for a foreign condition must not loop"
         );
     }
@@ -641,10 +679,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn patch_atomic_status_with_rv_preserves_concurrent_foreign_write_on_httproute_and_policy() {
+    async fn patch_atomic_status_with_rv_preserves_concurrent_foreign_write_on_httproute_and_policy()
+     {
         use crate::gateway_types::{
-            BackendTLSPolicy, BackendTLSPolicyStatus, HTTPRoute, HTTPRouteStatus,
-            ParentReference, PolicyAncestorStatus,
+            BackendTLSPolicy, BackendTLSPolicyStatus, HTTPRoute, HTTPRouteStatus, ParentReference,
+            PolicyAncestorStatus,
         };
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
@@ -704,7 +743,10 @@ mod tests {
                 .as_ref()
                 .map(|s| s.parents.as_slice())
                 .unwrap_or_default();
-            if conditions_equal(&own_parent_conditions(existing), std::slice::from_ref(&our_cond)) {
+            if conditions_equal(
+                &own_parent_conditions(existing),
+                std::slice::from_ref(&our_cond),
+            ) {
                 return None;
             }
             Some(serde_json::json!({
@@ -719,7 +761,11 @@ mod tests {
         .await
         .expect("conflict retry must succeed");
 
-        assert_eq!(route_conflicts.load(Ordering::SeqCst), 1, "stale RV 10 must trigger 409");
+        assert_eq!(
+            route_conflicts.load(Ordering::SeqCst),
+            1,
+            "stale RV 10 must trigger 409"
+        );
         let final_route: HTTPRoute =
             serde_json::from_value(route_state.lock().unwrap().clone()).unwrap();
         let HTTPRouteStatus { parents } = final_route.status.unwrap();
@@ -781,7 +827,13 @@ mod tests {
                 ..Default::default()
             },
             controller_name: CONTROLLER_NAME.into(),
-            conditions: vec![build_condition("Accepted", true, "Accepted", "policy-minkgw-gen2", 2)],
+            conditions: vec![build_condition(
+                "Accepted",
+                true,
+                "Accepted",
+                "policy-minkgw-gen2",
+                2,
+            )],
         };
 
         patch_atomic_status_with_rv(&api, "pol", &stale_policy, |current| {
@@ -794,7 +846,9 @@ mod tests {
                 .iter()
                 .filter(|a| a.controller_name != CONTROLLER_NAME)
                 .filter_map(|a| serde_json::to_value(a).ok())
-                .chain(std::iter::once(serde_json::to_value(&our_ancestor).unwrap()))
+                .chain(std::iter::once(
+                    serde_json::to_value(&our_ancestor).unwrap(),
+                ))
                 .collect();
             Some(serde_json::json!({
                 "apiVersion": "gateway.networking.k8s.io/v1",
@@ -806,7 +860,11 @@ mod tests {
         .await
         .expect("policy conflict retry must succeed");
 
-        assert_eq!(policy_conflicts.load(Ordering::SeqCst), 1, "stale RV 20 must trigger 409");
+        assert_eq!(
+            policy_conflicts.load(Ordering::SeqCst),
+            1,
+            "stale RV 20 must trigger 409"
+        );
         let final_policy: BackendTLSPolicy =
             serde_json::from_value(policy_state.lock().unwrap().clone()).unwrap();
         let BackendTLSPolicyStatus { ancestors } = final_policy.status.unwrap();
@@ -935,7 +993,8 @@ mod tests {
         let edited_state = Arc::new(Mutex::new(edited_json));
         let edited_conflicts = Arc::new(AtomicUsize::new(0));
         let edited_builds = Arc::new(AtomicUsize::new(0));
-        let edited_client = mock_rv_client(Arc::clone(&edited_state), Arc::clone(&edited_conflicts));
+        let edited_client =
+            mock_rv_client(Arc::clone(&edited_state), Arc::clone(&edited_conflicts));
         let edited_api: Api<HTTPRoute> = Api::namespaced(edited_client, "ns");
 
         let edited_builds_ref = Arc::clone(&edited_builds);

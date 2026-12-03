@@ -3,8 +3,8 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use rama::http::{Body, Request, Response, StatusCode};
 use rama::Service;
+use rama::http::{Body, Request, Response, StatusCode};
 
 use minkgw_dataplane_core::readiness::Readiness;
 
@@ -16,7 +16,11 @@ impl Service<Request> for HealthService {
     type Error = Infallible;
 
     async fn serve(&self, req: Request) -> Result<Self::Output, Self::Error> {
-        let path = req.uri().path().map(|p| p.as_encoded_str().into_owned()).unwrap_or_default();
+        let path = req
+            .uri()
+            .path()
+            .map(|p| p.as_encoded_str().into_owned())
+            .unwrap_or_default();
         let (status, body) = match path.as_str() {
             "/healthz" => (StatusCode::OK, "ok"),
             "/readyz" => {
@@ -50,7 +54,10 @@ impl Service<Request> for MetricsService {
                 );
                 resp
             }
-            Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, format!("metrics encoding failed: {e}")),
+            Err(e) => text(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("metrics encoding failed: {e}"),
+            ),
         })
     }
 }

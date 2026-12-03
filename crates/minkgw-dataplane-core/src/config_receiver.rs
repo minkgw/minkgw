@@ -1,19 +1,19 @@
 use arc_swap::ArcSwap;
+use hashbrown::HashMap;
 use http::{HeaderName, HeaderValue};
 use log::{info, warn};
-use hashbrown::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::pool::Pool;
 use crate::readiness::Readiness;
 use crate::router::ClientIdentity;
-use crate::stack::StackCache;
 use crate::router::{
-    listener_specificity, CorsConfig, HeaderMatchEntry, HeaderMatchType, HostRoutes,
-    ListenerBucket, PathRoute, ProxySnapshot, QueryParamMatchEntry, QueryParamMatchType,
-    RedirectConfig, ServiceLbMap, SnapshotSlot, UrlRewriteConfig,
+    CorsConfig, HeaderMatchEntry, HeaderMatchType, HostRoutes, ListenerBucket, PathRoute,
+    ProxySnapshot, QueryParamMatchEntry, QueryParamMatchType, RedirectConfig, ServiceLbMap,
+    SnapshotSlot, UrlRewriteConfig, listener_specificity,
 };
+use crate::stack::StackCache;
 use crate::types::{BackendProtocol, PathMatchType};
 
 use crate::l4_proxy::{L4Config, L4ConfigSlot};
@@ -62,7 +62,10 @@ impl ClientValidationMode {
             "AllowInsecureFallback" => Self::AllowInsecureFallback,
             "" | "AllowValidOnly" => Self::AllowValidOnly,
             other => {
-                warn!("unknown frontend client validation mode '{}'; enforcing AllowValidOnly", other);
+                warn!(
+                    "unknown frontend client validation mode '{}'; enforcing AllowValidOnly",
+                    other
+                );
                 Self::AllowValidOnly
             }
         }
@@ -113,10 +116,7 @@ pub struct ProxyState {
 fn parse_match_type(match_type: &str, path: &str) -> Option<PathMatchType> {
     match match_type {
         "Exact" => Some(PathMatchType::Exact),
-        "RegularExpression" => match regex::RegexBuilder::new(path)
-            .size_limit(64 * 1024)
-            .build()
-        {
+        "RegularExpression" => match regex::RegexBuilder::new(path).size_limit(64 * 1024).build() {
             Ok(re) => Some(PathMatchType::RegularExpression(re)),
             Err(e) => {
                 warn!("invalid regex path '{}': {}, skipping route", path, e);
@@ -140,7 +140,11 @@ fn parse_header_mutations_from_proto(
     mutation: &Option<minkgw_types::HeaderMutation>,
 ) -> SharedHeaderMutations {
     let Some(m) = mutation else {
-        return (Arc::new(Vec::new()), Arc::new(Vec::new()), Arc::new(Vec::new()));
+        return (
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+        );
     };
     let mut add = Vec::new();
     for (name_str, value_str) in &m.add {
@@ -216,12 +220,8 @@ pub fn build_listener_buckets_from_proto(
         let mut prefix_rules: Vec<PathRoute> = Vec::new();
         let catch_all: Option<PathRoute> = None;
 
-
         for spec in specs {
-            let upstream_tls = spec
-                .upstream_tls
-                .as_ref()
-                .is_some_and(|t| t.enabled);
+            let upstream_tls = spec.upstream_tls.as_ref().is_some_and(|t| t.enabled);
             let upstream_sni: Arc<str> = spec
                 .upstream_tls
                 .as_ref()
@@ -234,10 +234,7 @@ pub fn build_listener_buckets_from_proto(
                 })
                 .unwrap_or(&spec.service_name)
                 .into();
-            let upstream_verify = spec
-                .upstream_tls
-                .as_ref()
-                .is_none_or(|t| t.verify_cert);
+            let upstream_verify = spec.upstream_tls.as_ref().is_none_or(|t| t.verify_cert);
 
             let (req_add, req_set, req_remove) =
                 parse_header_mutations_from_proto(&spec.request_headers);
@@ -287,7 +284,10 @@ pub fn build_listener_buckets_from_proto(
                 match http::Method::from_bytes(spec.method_match.as_bytes()) {
                     Ok(m) => Some(m),
                     Err(e) => {
-                        warn!("invalid method_match '{}': {}, ignoring", spec.method_match, e);
+                        warn!(
+                            "invalid method_match '{}': {}, ignoring",
+                            spec.method_match, e
+                        );
                         None
                     }
                 }
@@ -326,36 +326,66 @@ pub fn build_listener_buckets_from_proto(
 
             // Parse redirect from proto
             let redirect = spec.redirect.as_ref().map(|r| RedirectConfig {
-                scheme: if r.scheme.is_empty() { None } else { Some(r.scheme.clone()) },
-                hostname: if r.hostname.is_empty() { None } else { Some(r.hostname.clone()) },
-                port: if r.port == 0 { None } else { Some(r.port as u16) },
-                path: if r.path.is_empty() { None } else { Some(r.path.clone()) },
+                scheme: if r.scheme.is_empty() {
+                    None
+                } else {
+                    Some(r.scheme.clone())
+                },
+                hostname: if r.hostname.is_empty() {
+                    None
+                } else {
+                    Some(r.hostname.clone())
+                },
+                port: if r.port == 0 {
+                    None
+                } else {
+                    Some(r.port as u16)
+                },
+                path: if r.path.is_empty() {
+                    None
+                } else {
+                    Some(r.path.clone())
+                },
                 path_type: r.path_type.clone(),
-                status_code: if r.status_code == 0 { 302 } else { r.status_code as u16 },
+                status_code: if r.status_code == 0 {
+                    302
+                } else {
+                    r.status_code as u16
+                },
             });
 
             // Parse url_rewrite from proto
             let url_rewrite = spec.url_rewrite.as_ref().map(|rw| UrlRewriteConfig {
-                hostname: if rw.hostname.is_empty() { None } else { Some(Arc::from(rw.hostname.as_str())) },
-                path: if rw.path.is_empty() { None } else { Some(rw.path.clone()) },
+                hostname: if rw.hostname.is_empty() {
+                    None
+                } else {
+                    Some(Arc::from(rw.hostname.as_str()))
+                },
+                path: if rw.path.is_empty() {
+                    None
+                } else {
+                    Some(rw.path.clone())
+                },
                 path_type: rw.path_type.clone(),
             });
 
             let listener_name: Arc<str> = Arc::from(spec.listener_name.as_str());
 
             // Parse CORS config from proto
-            let cors_config = spec.cors.as_ref().map(|c| Arc::new(CorsConfig {
-                allow_methods_joined: Arc::from(c.allow_methods.join(", ")),
-                allow_headers_joined: Arc::from(c.allow_headers.join(", ")),
-                expose_headers_joined: Arc::from(c.expose_headers.join(", ")),
-                allow_origins: c.allow_origins.clone(),
-                allow_methods: c.allow_methods.clone(),
-                allow_headers: c.allow_headers.clone(),
-                expose_headers: c.expose_headers.clone(),
-                allow_credentials: c.allow_credentials,
-                max_age: c.max_age,
-                max_age_str: Arc::from(c.max_age.to_string().as_str()),
-            }));
+            let cors_config = spec.cors.as_ref().map(|c| {
+                Arc::new(CorsConfig {
+                    allow_methods_joined: Arc::from(c.allow_methods.join(", ")),
+                    allow_headers_joined: Arc::from(c.allow_headers.join(", ")),
+                    expose_headers_joined: Arc::from(c.expose_headers.join(", ")),
+                    allow_origins: c.allow_origins.clone(),
+                    allow_methods: c.allow_methods.clone(),
+                    allow_headers: c.allow_headers.clone(),
+                    expose_headers: c.expose_headers.clone(),
+                    allow_credentials: c.allow_credentials,
+                    max_age: c.max_age,
+                    max_age_str: Arc::from(c.max_age.to_string().as_str()),
+                })
+            });
 
             let make_route = |path: Arc<str>, match_type: PathMatchType| {
                 PathRoute {
@@ -434,7 +464,12 @@ pub fn build_listener_buckets_from_proto(
                         None
                     },
                     cors: cors_config.clone(),
-                    retry_codes: Arc::new(spec.retry_codes.iter().filter_map(|c| u16::try_from(*c).ok()).collect()),
+                    retry_codes: Arc::new(
+                        spec.retry_codes
+                            .iter()
+                            .filter_map(|c| u16::try_from(*c).ok())
+                            .collect(),
+                    ),
                     // PERF-10: Pre-compute total weight to avoid per-request summation
                     total_weight: spec.weighted_backends.iter().map(|wb| wb.weight).sum(),
                 }
@@ -474,12 +509,18 @@ pub fn build_listener_buckets_from_proto(
         let specificity_cmp = |a: &PathRoute, b: &PathRoute| -> std::cmp::Ordering {
             let a_method = if a.method_match.is_some() { 1usize } else { 0 };
             let b_method = if b.method_match.is_some() { 1usize } else { 0 };
-            b_method.cmp(&a_method)
+            b_method
+                .cmp(&a_method)
                 .then_with(|| b.header_matches.len().cmp(&a.header_matches.len()))
-                .then_with(|| b.query_param_matches.len().cmp(&a.query_param_matches.len()))
+                .then_with(|| {
+                    b.query_param_matches
+                        .len()
+                        .cmp(&a.query_param_matches.len())
+                })
         };
         prefix_rules.sort_by(|a, b| {
-            b.path.len()
+            b.path
+                .len()
                 .cmp(&a.path.len())
                 .then_with(|| specificity_cmp(a, b))
         });
@@ -489,7 +530,10 @@ pub fn build_listener_buckets_from_proto(
         exact_rules.sort_by(|a, b| specificity_cmp(a, b));
         let mut exact_map: HashMap<Arc<str>, Vec<PathRoute>> = HashMap::new();
         for rule in exact_rules {
-            exact_map.entry(Arc::clone(&rule.path)).or_default().push(rule);
+            exact_map
+                .entry(Arc::clone(&rule.path))
+                .or_default()
+                .push(rule);
         }
 
         let host_routes = HostRoutes {
@@ -535,8 +579,7 @@ pub fn build_listener_buckets_from_proto(
         }
     }
     let sort_by_specificity = |a: &ListenerBucket, b: &ListenerBucket| -> std::cmp::Ordering {
-        listener_specificity(&b.listener_hostname)
-            .cmp(&listener_specificity(&a.listener_hostname))
+        listener_specificity(&b.listener_hostname).cmp(&listener_specificity(&a.listener_hostname))
     };
     for buckets in listeners_by_port.values_mut() {
         buckets.sort_by(sort_by_specificity);
@@ -601,11 +644,12 @@ pub fn build_lb_map_from_proto(
         );
         let sig = lb_signature(group);
         if existing_signatures.get(&key) == Some(&sig)
-            && let Some(lb) = existing.get(&key) {
-                lb_map.insert(key.clone(), Arc::clone(lb));
-                signatures.insert(key, sig);
-                continue;
-            }
+            && let Some(lb) = existing.get(&key)
+        {
+            lb_map.insert(key.clone(), Arc::clone(lb));
+            signatures.insert(key, sig);
+            continue;
+        }
 
         let addrs: Vec<std::net::SocketAddr> = group
             .endpoints
@@ -723,7 +767,9 @@ pub fn build_backend_tls_map_from_proto(
             );
             tls_map.insert(
                 key,
-                BackendTlsEntry::Invalid(Arc::from("BackendTLSPolicy failed controller validation")),
+                BackendTlsEntry::Invalid(Arc::from(
+                    "BackendTLSPolicy failed controller validation",
+                )),
             );
             continue;
         }
@@ -734,7 +780,9 @@ pub fn build_backend_tls_map_from_proto(
             );
             tls_map.insert(
                 key,
-                BackendTlsEntry::Invalid(Arc::from("BackendTLSPolicy has empty CA certificate PEM")),
+                BackendTlsEntry::Invalid(Arc::from(
+                    "BackendTLSPolicy has empty CA certificate PEM",
+                )),
             );
             continue;
         }
@@ -753,7 +801,9 @@ pub fn build_backend_tls_map_from_proto(
             );
             tls_map.insert(
                 key,
-                BackendTlsEntry::Invalid(Arc::from("BackendTLSPolicy CA PEM contains no valid certificates")),
+                BackendTlsEntry::Invalid(Arc::from(
+                    "BackendTLSPolicy CA PEM contains no valid certificates",
+                )),
             );
             continue;
         }
@@ -790,7 +840,9 @@ pub fn build_mirror_tls_configs_from_proto(
     let mut configs = HashMap::new();
     for route in routes {
         for mb in &route.mirror_backends {
-            let Ok(port) = u16::try_from(mb.port) else { continue };
+            let Ok(port) = u16::try_from(mb.port) else {
+                continue;
+            };
             let key: crate::router::NamespacedBackendKey = (
                 Arc::from(mb.service_namespace.as_str()),
                 Arc::from(mb.service_name.as_str()),
@@ -839,8 +891,12 @@ pub fn client_validation_from_listeners(
         if listener.protocol != "HTTPS" {
             continue;
         }
-        let Some(cv) = listener.client_validation.as_ref() else { continue };
-        let Ok(port) = u16::try_from(listener.port) else { continue };
+        let Some(cv) = listener.client_validation.as_ref() else {
+            continue;
+        };
+        let Ok(port) = u16::try_from(listener.port) else {
+            continue;
+        };
         let ca_cert_pems: Vec<String> = cv
             .ca_cert_pems
             .iter()
@@ -886,9 +942,11 @@ pub fn build_backend_client_cert_from_proto(
         .iter()
         .filter(|g| (g.gateway_namespace.as_str(), g.gateway_name.as_str()) == gateway)
         .collect();
-    for other in config.gateway_backend_tls.iter().filter(|g| {
-        (g.gateway_namespace.as_str(), g.gateway_name.as_str()) != gateway
-    }) {
+    for other in config
+        .gateway_backend_tls
+        .iter()
+        .filter(|g| (g.gateway_namespace.as_str(), g.gateway_name.as_str()) != gateway)
+    {
         warn!(
             "config carries a backend client certificate for Gateway {}/{} but this data plane serves {}/{}; ignoring",
             other.gateway_namespace, other.gateway_name, gateway.0, gateway.1
@@ -896,7 +954,12 @@ pub fn build_backend_client_cert_from_proto(
     }
     let entry = mine.first()?;
     if mine.len() > 1 {
-        warn!("config carries {} backend client certificates for Gateway {}/{}; using the first", mine.len(), gateway.0, gateway.1);
+        warn!(
+            "config carries {} backend client certificates for Gateway {}/{}; using the first",
+            mine.len(),
+            gateway.0,
+            gateway.1
+        );
     }
     match parse_client_cert_key(&entry.cert_pem, &entry.key_pem) {
         Ok(ck) => Some(Arc::new(ck)),
@@ -912,10 +975,7 @@ pub fn build_backend_client_cert_from_proto(
 
 /// Parse a PEM certificate chain and private key into a [`ClientIdentity`]
 /// (DER chain + DER key).
-pub fn parse_client_cert_key(
-    cert_pem: &str,
-    key_pem: &str,
-) -> Result<ClientIdentity, String> {
+pub fn parse_client_cert_key(cert_pem: &str, key_pem: &str) -> Result<ClientIdentity, String> {
     let certs: Vec<Vec<u8>> = rustls_pemfile::certs(&mut cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("invalid certificate PEM: {e}"))?
@@ -992,12 +1052,14 @@ pub fn build_l4_config_from_proto_with_lbs(
             None
         };
 
-        let entry = listeners_map.entry(listener_key).or_insert_with(|| ListenerBuild {
-            routes: HashMap::new(),
-            tls_mode: tls_mode.clone(),
-            cert: cert.clone(),
-            listener_port: tls_route.listener_port as u16,
-        });
+        let entry = listeners_map
+            .entry(listener_key)
+            .or_insert_with(|| ListenerBuild {
+                routes: HashMap::new(),
+                tls_mode: tls_mode.clone(),
+                cert: cert.clone(),
+                listener_port: tls_route.listener_port as u16,
+            });
         // Update cert/mode if this route has better data
         if cert.is_some() && entry.cert.is_none() {
             entry.cert = cert;
@@ -1012,12 +1074,14 @@ pub fn build_l4_config_from_proto_with_lbs(
 
     // Also add listener hostnames that have no routes (for rejection)
     for lh in &config.tls_passthrough_listener_hostnames {
-        listeners_map.entry(lh.clone()).or_insert_with(|| ListenerBuild {
-            routes: HashMap::new(),
-            tls_mode: TlsMode::Passthrough,
-            cert: None,
-            listener_port: 0,
-        });
+        listeners_map
+            .entry(lh.clone())
+            .or_insert_with(|| ListenerBuild {
+                routes: HashMap::new(),
+                tls_mode: TlsMode::Passthrough,
+                cert: None,
+                listener_port: 0,
+            });
     }
 
     // Build per-listener config
@@ -1039,7 +1103,9 @@ pub fn build_l4_config_from_proto_with_lbs(
     // Every HTTP/HTTPS Gateway listener port is bound by the listener manager
     // and handed to the matching stack service.
     for listener in &config.listeners {
-        let Ok(port) = u16::try_from(listener.port) else { continue };
+        let Ok(port) = u16::try_from(listener.port) else {
+            continue;
+        };
         if port == 0 {
             continue;
         }
@@ -1067,7 +1133,9 @@ pub fn build_l4_config_from_proto_with_lbs(
 }
 
 /// Listener port -> weighted backends for the TCPRoute or UDPRoute list.
-fn l4_targets(routes: &[minkgw_types::L4ProxyRoute]) -> HashMap<u16, Arc<crate::l4_proxy::L4RouteTarget>> {
+fn l4_targets(
+    routes: &[minkgw_types::L4ProxyRoute],
+) -> HashMap<u16, Arc<crate::l4_proxy::L4RouteTarget>> {
     use crate::l4_proxy::{L4Backend, L4RouteTarget};
     routes
         .iter()
@@ -1081,7 +1149,10 @@ fn l4_targets(routes: &[minkgw_types::L4ProxyRoute]) -> HashMap<u16, Arc<crate::
                     weight: b.weight,
                 })
                 .collect();
-            (route.listener_port as u16, Arc::new(L4RouteTarget::new(backends)))
+            (
+                route.listener_port as u16,
+                Arc::new(L4RouteTarget::new(backends)),
+            )
         })
         .collect()
 }
@@ -1107,7 +1178,10 @@ pub fn validate_config(config: &minkgw_types::CompiledConfig) -> Result<Vec<Stri
             && route.weighted_backends.is_empty()
             && route.redirect.is_none()
         {
-            return Err(format!("route[{}]: empty service_name with no weighted_backends and no redirect", i));
+            return Err(format!(
+                "route[{}]: empty service_name with no weighted_backends and no redirect",
+                i
+            ));
         }
 
         // Port 0 is never valid for a backend.
@@ -1115,7 +1189,11 @@ pub fn validate_config(config: &minkgw_types::CompiledConfig) -> Result<Vec<Stri
             return Err(format!(
                 "route[{}] ({}): port is 0",
                 i,
-                if route.service_name.is_empty() { "<empty>" } else { &route.service_name }
+                if route.service_name.is_empty() {
+                    "<empty>"
+                } else {
+                    &route.service_name
+                }
             ));
         }
 
@@ -1126,7 +1204,11 @@ pub fn validate_config(config: &minkgw_types::CompiledConfig) -> Result<Vec<Stri
             return Err(format!(
                 "route[{}] ({}): empty hostname with {} path rule(s) -- unreachable",
                 i,
-                if route.service_name.is_empty() { "<empty>" } else { &route.service_name },
+                if route.service_name.is_empty() {
+                    "<empty>"
+                } else {
+                    &route.service_name
+                },
                 route.paths.len(),
             ));
         }
@@ -1148,7 +1230,11 @@ pub fn validate_config(config: &minkgw_types::CompiledConfig) -> Result<Vec<Stri
                     route.service_name,
                     route.host,
                     path_rule.path,
-                    if route.method_match.is_empty() { "*" } else { &route.method_match },
+                    if route.method_match.is_empty() {
+                        "*"
+                    } else {
+                        &route.method_match
+                    },
                     route.listener_port,
                 ));
             }
@@ -1174,10 +1260,7 @@ pub fn validate_config(config: &minkgw_types::CompiledConfig) -> Result<Vec<Stri
     // --- Hard rejections (listener-level) ---
     for (i, listener) in config.listeners.iter().enumerate() {
         if listener.port == 0 {
-            return Err(format!(
-                "listener[{}] ({}): port is 0",
-                i, listener.name
-            ));
+            return Err(format!("listener[{}] ({}): port is 0", i, listener.name));
         }
     }
 
@@ -1209,9 +1292,10 @@ pub fn validate_config(config: &minkgw_types::CompiledConfig) -> Result<Vec<Stri
     for (i, listener) in config.listeners.iter().enumerate() {
         let proto_upper = listener.protocol.to_uppercase();
         if (proto_upper == "HTTPS" || proto_upper == "TLS")
-            && listener.tls_cert_ref.as_ref().is_none_or(|c| {
-                c.cert_pem.is_empty() || c.key_pem.is_empty()
-            })
+            && listener
+                .tls_cert_ref
+                .as_ref()
+                .is_none_or(|c| c.cert_pem.is_empty() || c.key_pem.is_empty())
         {
             warnings.push(format!(
                 "listener[{}] ({}): protocol {} but missing TLS cert/key",
@@ -1228,12 +1312,12 @@ pub fn validate_config(config: &minkgw_types::CompiledConfig) -> Result<Vec<Stri
                 && let Err(e) = regex::RegexBuilder::new(&path_rule.path)
                     .size_limit(64 * 1024)
                     .build()
-                {
-                    warnings.push(format!(
-                        "route[{}] ({}): regex path '{}' fails to compile: {}",
-                        i, route.service_name, path_rule.path, e
-                    ));
-                }
+            {
+                warnings.push(format!(
+                    "route[{}] ({}): regex path '{}' fails to compile: {}",
+                    i, route.service_name, path_rule.path, e
+                ));
+            }
         }
     }
 
@@ -1266,17 +1350,19 @@ pub fn apply_config(mut config: minkgw_types::CompiledConfig, state: &ProxyState
     let mut tls_entries = Vec::new();
     for listener in &config.listeners {
         if let Some(ref cert_ref) = listener.tls_cert_ref
-            && !cert_ref.cert_pem.is_empty() && !cert_ref.key_pem.is_empty() {
-                info!(
-                    "collected TLS certificate from listener '{}' hostname='{}' ({}:{})",
-                    listener.name, listener.hostname, listener.protocol, listener.port
-                );
-                tls_entries.push(TlsCertEntry {
-                    hostname: listener.hostname.clone(),
-                    cert_pem: cert_ref.cert_pem.clone(),
-                    key_pem: cert_ref.key_pem.clone(),
-                });
-            }
+            && !cert_ref.cert_pem.is_empty()
+            && !cert_ref.key_pem.is_empty()
+        {
+            info!(
+                "collected TLS certificate from listener '{}' hostname='{}' ({}:{})",
+                listener.name, listener.hostname, listener.protocol, listener.port
+            );
+            tls_entries.push(TlsCertEntry {
+                hostname: listener.hostname.clone(),
+                cert_pem: cert_ref.cert_pem.clone(),
+                key_pem: cert_ref.key_pem.clone(),
+            });
+        }
     }
     let client_validation = client_validation_from_listeners(&config.listeners);
     let tls_updated = !tls_entries.is_empty();
@@ -1444,14 +1530,7 @@ pub async fn config_stream_loop(
         readiness.grpc_connected.store(false, Ordering::Release);
         metrics.grpc_stream_connected.set(0.0);
 
-        match connect_and_stream(
-            &controller_addr,
-            &state,
-            &readiness,
-            &metrics,
-            &mut applied,
-        )
-        .await
+        match connect_and_stream(&controller_addr, &state, &readiness, &metrics, &mut applied).await
         {
             Ok(()) => {
                 log::info!("config stream ended cleanly, reconnecting");
@@ -1481,7 +1560,9 @@ pub struct AppliedConfig {
 /// `GRPC_TLS_*` variables define: CA set → TLS (client cert when
 /// `GRPC_TLS_CERT`/`GRPC_TLS_KEY` are set), else plaintext only with
 /// `GRPC_TLS_INSECURE=true`.
-pub fn grpc_client_endpoint(addr: &str) -> Result<tonic::transport::Endpoint, Box<dyn std::error::Error + Send + Sync>> {
+pub fn grpc_client_endpoint(
+    addr: &str,
+) -> Result<tonic::transport::Endpoint, Box<dyn std::error::Error + Send + Sync>> {
     use std::time::Duration;
     // SEC-2: TLS on gRPC config stream (carries TLS private keys).
     // Set GRPC_TLS_CA to enable server certificate verification (TLS).
@@ -1515,8 +1596,7 @@ pub fn grpc_client_endpoint(addr: &str) -> Result<tonic::transport::Endpoint, Bo
             .map_err(|e| format!("failed to read GRPC_TLS_CA at {}: {}", ca_path, e))?;
         let ca = tonic::transport::Certificate::from_pem(ca_cert);
 
-        let mut tls_config = tonic::transport::ClientTlsConfig::new()
-            .ca_certificate(ca);
+        let mut tls_config = tonic::transport::ClientTlsConfig::new().ca_certificate(ca);
 
         // Optional client cert for mTLS
         if let (Ok(cert_path), Ok(key_path)) = (
@@ -1537,7 +1617,8 @@ pub fn grpc_client_endpoint(addr: &str) -> Result<tonic::transport::Endpoint, Bo
         let domain = addr.split(':').next().unwrap_or(addr);
         tls_config = tls_config.domain_name(domain);
 
-        endpoint = endpoint.tls_config(tls_config)
+        endpoint = endpoint
+            .tls_config(tls_config)
             .map_err(|e| format!("failed to configure gRPC client TLS: {}", e))?;
         log::info!("gRPC client TLS enabled (verifying server cert)");
     }
@@ -1604,12 +1685,18 @@ async fn connect_and_stream(
             continue;
         }
 
-        match apply_decision(config.fingerprint, config.version, applied.fingerprint, applied.version) {
+        match apply_decision(
+            config.fingerprint,
+            config.version,
+            applied.fingerprint,
+            applied.version,
+        ) {
             ApplyDecision::Apply => {}
             ApplyDecision::Heartbeat => {
                 log::debug!(
                     "heartbeat received (v{} fingerprint {:#x} already applied), skipping apply",
-                    config.version, config.fingerprint
+                    config.version,
+                    config.fingerprint
                 );
                 // Still update timestamp for staleness tracking
                 let now = SystemTime::now()
@@ -1623,7 +1710,8 @@ async fn connect_and_stream(
             ApplyDecision::Stale => {
                 log::warn!(
                     "rejecting config version {} (current: {}) from a controller without fingerprints",
-                    config.version, applied.version
+                    config.version,
+                    applied.version
                 );
                 continue;
             }
@@ -1643,7 +1731,8 @@ async fn connect_and_stream(
                     .inc();
                 log::warn!(
                     "config v{} validation warning (applying anyway): {}",
-                    config.version, e
+                    config.version,
+                    e
                 );
                 // Apply despite validation failure -- strict rejection caused
                 // false positives with legitimate conformance test configs.
@@ -1666,7 +1755,10 @@ async fn connect_and_stream(
                 .set(group.endpoints.len() as i64);
         }
         apply_config(config, state);
-        *applied = AppliedConfig { fingerprint, version };
+        *applied = AppliedConfig {
+            fingerprint,
+            version,
+        };
 
         // Programmed ACK. Best effort: the controller also learns what we run
         // from the next (re)connect request, so a failed report only delays
@@ -1679,7 +1771,8 @@ async fn connect_and_stream(
                 gateway_namespace: gateway_namespace.clone(),
                 gateway_name: gateway_name.clone(),
             };
-            match tokio::time::timeout(Duration::from_secs(5), client.report_applied(report)).await {
+            match tokio::time::timeout(Duration::from_secs(5), client.report_applied(report)).await
+            {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => log::warn!("failed to report applied config v{}: {}", version, e),
                 Err(_) => log::warn!("timed out reporting applied config v{}", version),
@@ -1850,7 +1943,10 @@ mod tests {
         let second = vec![backend_group(&["10.0.0.2", "10.0.0.1"])];
         let (lbs2, sigs2) = build_lb_map_from_proto(&second, &lbs1, &sigs1);
         let key = (Arc::from("svc") as Arc<str>, 80u16);
-        assert!(Arc::ptr_eq(lbs1.get(&key).unwrap(), lbs2.get(&key).unwrap()));
+        assert!(Arc::ptr_eq(
+            lbs1.get(&key).unwrap(),
+            lbs2.get(&key).unwrap()
+        ));
         assert_eq!(sigs1.get(&key), sigs2.get(&key));
     }
 
@@ -1861,7 +1957,10 @@ mod tests {
         let second = vec![backend_group(&["10.0.0.1", "10.0.0.3"])];
         let (lbs2, _) = build_lb_map_from_proto(&second, &lbs1, &sigs1);
         let key = (Arc::from("svc") as Arc<str>, 80u16);
-        assert!(!Arc::ptr_eq(lbs1.get(&key).unwrap(), lbs2.get(&key).unwrap()));
+        assert!(!Arc::ptr_eq(
+            lbs1.get(&key).unwrap(),
+            lbs2.get(&key).unwrap()
+        ));
         assert_eq!(lbs2.get(&key).unwrap().endpoints().len(), 2);
     }
 
@@ -2000,7 +2099,10 @@ mod tests {
     fn apply_decision_uses_fingerprints_not_generation_order() {
         // Same content => heartbeat even if the generation counter moved
         // (controller restarted and recompiled identical content).
-        assert_eq!(apply_decision(0xabc, 1, 0xabc, 40), ApplyDecision::Heartbeat);
+        assert_eq!(
+            apply_decision(0xabc, 1, 0xabc, 40),
+            ApplyDecision::Heartbeat
+        );
         // Different content => apply regardless of generation direction.
         assert_eq!(apply_decision(0xdef, 1, 0xabc, 40), ApplyDecision::Apply);
         assert_eq!(apply_decision(0xdef, 41, 0xabc, 40), ApplyDecision::Apply);
@@ -2149,7 +2251,10 @@ mod tests {
         let redir = route.redirect.as_ref().unwrap();
         assert_eq!(redir.hostname.as_deref(), Some("example.org"));
         assert_eq!(redir.status_code, 302);
-        assert!(redir.scheme.is_none(), "empty scheme from proto should map to None");
+        assert!(
+            redir.scheme.is_none(),
+            "empty scheme from proto should map to None"
+        );
     }
 
     #[test]
@@ -2177,7 +2282,9 @@ mod tests {
         let (result, _, _) = build_route_map_from_proto(&routes);
         let host_routes = result.get("example.com").unwrap();
         let empty = http::HeaderMap::new();
-        let route = host_routes.match_request("/host-and-status", "GET", &empty, None).unwrap();
+        let route = host_routes
+            .match_request("/host-and-status", "GET", &empty, None)
+            .unwrap();
         let redir = route.redirect.as_ref().unwrap();
         assert_eq!(redir.status_code, 301);
         assert_eq!(redir.hostname.as_deref(), Some("example.org"));
@@ -2310,10 +2417,16 @@ mod tests {
         let (route_map, _wildcard, domain_wildcards) = build_route_map_from_proto(&routes);
 
         // Should NOT be in the main route map
-        assert!(!route_map.contains_key("*.bar.com"), "wildcard host should be extracted from route_map");
+        assert!(
+            !route_map.contains_key("*.bar.com"),
+            "wildcard host should be extracted from route_map"
+        );
 
         // Should be in domain_wildcards keyed by ".bar.com"
-        assert!(domain_wildcards.contains_key(".bar.com"), "domain_wildcards should have .bar.com key");
+        assert!(
+            domain_wildcards.contains_key(".bar.com"),
+            "domain_wildcards should have .bar.com key"
+        );
         let host_routes = domain_wildcards.get(".bar.com").unwrap();
         let matched = host_routes.match_path("/").unwrap();
         assert_eq!(matched.service_name.as_ref(), "wildcard-svc");
@@ -2355,7 +2468,11 @@ mod tests {
 
         // Wildcard in domain_wildcards
         assert!(domain_wildcards.contains_key(".bar.com"));
-        let wc_matched = domain_wildcards.get(".bar.com").unwrap().match_path("/").unwrap();
+        let wc_matched = domain_wildcards
+            .get(".bar.com")
+            .unwrap()
+            .match_path("/")
+            .unwrap();
         assert_eq!(wc_matched.service_name.as_ref(), "wildcard-svc");
     }
 
@@ -2370,7 +2487,11 @@ mod tests {
     /// Helper: build routes and return (route_map, wildcard, domain_wildcards).
     fn build_routes(
         routes: Vec<RouteConfig>,
-    ) -> (HashMap<String, HostRoutes>, Option<HostRoutes>, HashMap<String, HostRoutes>) {
+    ) -> (
+        HashMap<String, HostRoutes>,
+        Option<HostRoutes>,
+        HashMap<String, HostRoutes>,
+    ) {
         build_route_map_from_proto(&routes)
     }
 
@@ -3242,10 +3363,7 @@ mod tests {
         );
 
         // GET /other → no match
-        assert_eq!(
-            match_service(hr, "/other", "GET", &empty),
-            None,
-        );
+        assert_eq!(match_service(hr, "/other", "GET", &empty), None,);
     }
 
     // -------------------------------------------------------------------
@@ -3331,11 +3449,7 @@ mod tests {
                 host_routes
             } else {
                 let dw = lookup_domain_wildcard(host, &domain_wildcards);
-                if dw.is_some() {
-                    dw
-                } else {
-                    wildcard.as_ref()
-                }
+                if dw.is_some() { dw } else { wildcard.as_ref() }
             };
             resolved.and_then(|hr: &HostRoutes| {
                 hr.match_request(path, "GET", &empty_headers, None)
@@ -3344,36 +3458,60 @@ mod tests {
         };
 
         // bar.com → v1 (exact match on listener-1)
-        assert_eq!(resolve("bar.com", "/"), Some("infra-backend-v1".to_string()),
-            "bar.com should match exact host → v1");
+        assert_eq!(
+            resolve("bar.com", "/"),
+            Some("infra-backend-v1".to_string()),
+            "bar.com should match exact host → v1"
+        );
 
         // foo.bar.com → v2 (exact match on listener-2, NOT wildcard *.bar.com)
-        assert_eq!(resolve("foo.bar.com", "/"), Some("infra-backend-v2".to_string()),
-            "foo.bar.com should match exact host → v2, not wildcard *.bar.com");
+        assert_eq!(
+            resolve("foo.bar.com", "/"),
+            Some("infra-backend-v2".to_string()),
+            "foo.bar.com should match exact host → v2, not wildcard *.bar.com"
+        );
 
         // baz.bar.com → v3 (wildcard *.bar.com)
-        assert_eq!(resolve("baz.bar.com", "/"), Some("infra-backend-v3".to_string()),
-            "baz.bar.com should match *.bar.com → v3");
+        assert_eq!(
+            resolve("baz.bar.com", "/"),
+            Some("infra-backend-v3".to_string()),
+            "baz.bar.com should match *.bar.com → v3"
+        );
 
         // boo.bar.com → v3 (wildcard *.bar.com)
-        assert_eq!(resolve("boo.bar.com", "/"), Some("infra-backend-v3".to_string()),
-            "boo.bar.com should match *.bar.com → v3");
+        assert_eq!(
+            resolve("boo.bar.com", "/"),
+            Some("infra-backend-v3".to_string()),
+            "boo.bar.com should match *.bar.com → v3"
+        );
 
         // multiple.prefixes.bar.com → v3 (multi-level subdomain matches *.bar.com)
-        assert_eq!(resolve("multiple.prefixes.bar.com", "/"), Some("infra-backend-v3".to_string()),
-            "multiple.prefixes.bar.com should match *.bar.com → v3");
+        assert_eq!(
+            resolve("multiple.prefixes.bar.com", "/"),
+            Some("infra-backend-v3".to_string()),
+            "multiple.prefixes.bar.com should match *.bar.com → v3"
+        );
 
         // multiple.prefixes.foo.com → v3 (*.foo.com wildcard)
-        assert_eq!(resolve("multiple.prefixes.foo.com", "/"), Some("infra-backend-v3".to_string()),
-            "multiple.prefixes.foo.com should match *.foo.com → v3");
+        assert_eq!(
+            resolve("multiple.prefixes.foo.com", "/"),
+            Some("infra-backend-v3".to_string()),
+            "multiple.prefixes.foo.com should match *.foo.com → v3"
+        );
 
         // foo.com → 404 (no exact match, no wildcard match — apex doesn't match *.foo.com)
-        assert_eq!(resolve("foo.com", "/"), None,
-            "foo.com must not match — apex doesn't match *.foo.com");
+        assert_eq!(
+            resolve("foo.com", "/"),
+            None,
+            "foo.com must not match — apex doesn't match *.foo.com"
+        );
 
         // no.matching.host → 404
-        assert_eq!(resolve("no.matching.host", "/"), None,
-            "no.matching.host must not match anything");
+        assert_eq!(
+            resolve("no.matching.host", "/"),
+            None,
+            "no.matching.host must not match anything"
+        );
     }
 
     // -------------------------------------------------------------------
@@ -3411,7 +3549,10 @@ mod tests {
             // s1: very.specific.com/s1
             RouteConfig {
                 host: "very.specific.com".to_string(),
-                paths: vec![PathRule { path: "/s1".to_string(), match_type: "Prefix".to_string() }],
+                paths: vec![PathRule {
+                    path: "/s1".to_string(),
+                    match_type: "Prefix".to_string(),
+                }],
                 service_name: "infra-backend-v1".to_string(),
                 port: 8080,
                 ..Default::default()
@@ -3419,7 +3560,10 @@ mod tests {
             // s2: foo.wildcard.io/s2
             RouteConfig {
                 host: "foo.wildcard.io".to_string(),
-                paths: vec![PathRule { path: "/s2".to_string(), match_type: "Prefix".to_string() }],
+                paths: vec![PathRule {
+                    path: "/s2".to_string(),
+                    match_type: "Prefix".to_string(),
+                }],
                 service_name: "infra-backend-v2".to_string(),
                 port: 8080,
                 ..Default::default()
@@ -3427,7 +3571,10 @@ mod tests {
             // s2: bar.wildcard.io/s2
             RouteConfig {
                 host: "bar.wildcard.io".to_string(),
-                paths: vec![PathRule { path: "/s2".to_string(), match_type: "Prefix".to_string() }],
+                paths: vec![PathRule {
+                    path: "/s2".to_string(),
+                    match_type: "Prefix".to_string(),
+                }],
                 service_name: "infra-backend-v2".to_string(),
                 port: 8080,
                 ..Default::default()
@@ -3435,7 +3582,10 @@ mod tests {
             // s2: foo.bar.wildcard.io/s2
             RouteConfig {
                 host: "foo.bar.wildcard.io".to_string(),
-                paths: vec![PathRule { path: "/s2".to_string(), match_type: "Prefix".to_string() }],
+                paths: vec![PathRule {
+                    path: "/s2".to_string(),
+                    match_type: "Prefix".to_string(),
+                }],
                 service_name: "infra-backend-v2".to_string(),
                 port: 8080,
                 ..Default::default()
@@ -3443,7 +3593,10 @@ mod tests {
             // s3: very.specific.com/s3
             RouteConfig {
                 host: "very.specific.com".to_string(),
-                paths: vec![PathRule { path: "/s3".to_string(), match_type: "Prefix".to_string() }],
+                paths: vec![PathRule {
+                    path: "/s3".to_string(),
+                    match_type: "Prefix".to_string(),
+                }],
                 service_name: "infra-backend-v3".to_string(),
                 port: 8080,
                 ..Default::default()
@@ -3451,7 +3604,10 @@ mod tests {
             // s4: *.anotherwildcard.io/s4
             RouteConfig {
                 host: "*.anotherwildcard.io".to_string(),
-                paths: vec![PathRule { path: "/s4".to_string(), match_type: "Prefix".to_string() }],
+                paths: vec![PathRule {
+                    path: "/s4".to_string(),
+                    match_type: "Prefix".to_string(),
+                }],
                 service_name: "infra-backend-v1".to_string(),
                 port: 8080,
                 ..Default::default()
@@ -3459,7 +3615,10 @@ mod tests {
             // all: first.com/
             RouteConfig {
                 host: "first.com".to_string(),
-                paths: vec![PathRule { path: "/".to_string(), match_type: "Prefix".to_string() }],
+                paths: vec![PathRule {
+                    path: "/".to_string(),
+                    match_type: "Prefix".to_string(),
+                }],
                 service_name: "infra-backend-v2".to_string(),
                 port: 8080,
                 ..Default::default()
@@ -3467,7 +3626,10 @@ mod tests {
             // all: sub.first.com/
             RouteConfig {
                 host: "sub.first.com".to_string(),
-                paths: vec![PathRule { path: "/".to_string(), match_type: "Prefix".to_string() }],
+                paths: vec![PathRule {
+                    path: "/".to_string(),
+                    match_type: "Prefix".to_string(),
+                }],
                 service_name: "infra-backend-v2".to_string(),
                 port: 8080,
                 ..Default::default()
@@ -3475,7 +3637,10 @@ mod tests {
             // all: second.com/
             RouteConfig {
                 host: "second.com".to_string(),
-                paths: vec![PathRule { path: "/".to_string(), match_type: "Prefix".to_string() }],
+                paths: vec![PathRule {
+                    path: "/".to_string(),
+                    match_type: "Prefix".to_string(),
+                }],
                 service_name: "infra-backend-v2".to_string(),
                 port: 8080,
                 ..Default::default()
@@ -3483,7 +3648,10 @@ mod tests {
             // all: sub.second.com/
             RouteConfig {
                 host: "sub.second.com".to_string(),
-                paths: vec![PathRule { path: "/".to_string(), match_type: "Prefix".to_string() }],
+                paths: vec![PathRule {
+                    path: "/".to_string(),
+                    match_type: "Prefix".to_string(),
+                }],
                 service_name: "infra-backend-v2".to_string(),
                 port: 8080,
                 ..Default::default()
@@ -3499,11 +3667,7 @@ mod tests {
                 host_routes
             } else {
                 let dw = lookup_domain_wildcard(host, &domain_wildcards);
-                if dw.is_some() {
-                    dw
-                } else {
-                    wildcard.as_ref()
-                }
+                if dw.is_some() { dw } else { wildcard.as_ref() }
             };
             resolved.and_then(|hr: &HostRoutes| {
                 hr.match_request(path, "GET", &empty_headers, None)
@@ -3514,81 +3678,153 @@ mod tests {
         // --- Positive cases: routes that should match ---
 
         // s1: very.specific.com/s1 → infra-backend-v1
-        assert_eq!(resolve("very.specific.com", "/s1"), Some("infra-backend-v1".to_string()));
+        assert_eq!(
+            resolve("very.specific.com", "/s1"),
+            Some("infra-backend-v1".to_string())
+        );
 
         // s2: foo.wildcard.io/s2 → infra-backend-v2
-        assert_eq!(resolve("foo.wildcard.io", "/s2"), Some("infra-backend-v2".to_string()));
+        assert_eq!(
+            resolve("foo.wildcard.io", "/s2"),
+            Some("infra-backend-v2".to_string())
+        );
 
         // s2: bar.wildcard.io/s2 → infra-backend-v2
-        assert_eq!(resolve("bar.wildcard.io", "/s2"), Some("infra-backend-v2".to_string()));
+        assert_eq!(
+            resolve("bar.wildcard.io", "/s2"),
+            Some("infra-backend-v2".to_string())
+        );
 
         // s2: foo.bar.wildcard.io/s2 → infra-backend-v2
-        assert_eq!(resolve("foo.bar.wildcard.io", "/s2"), Some("infra-backend-v2".to_string()));
+        assert_eq!(
+            resolve("foo.bar.wildcard.io", "/s2"),
+            Some("infra-backend-v2".to_string())
+        );
 
         // s3: very.specific.com/s3 → infra-backend-v3
-        assert_eq!(resolve("very.specific.com", "/s3"), Some("infra-backend-v3".to_string()));
+        assert_eq!(
+            resolve("very.specific.com", "/s3"),
+            Some("infra-backend-v3".to_string())
+        );
 
         // s4: foo.anotherwildcard.io/s4 → infra-backend-v1 (via domain wildcard)
-        assert_eq!(resolve("foo.anotherwildcard.io", "/s4"), Some("infra-backend-v1".to_string()));
+        assert_eq!(
+            resolve("foo.anotherwildcard.io", "/s4"),
+            Some("infra-backend-v1".to_string())
+        );
 
         // s4: bar.anotherwildcard.io/s4 → infra-backend-v1
-        assert_eq!(resolve("bar.anotherwildcard.io", "/s4"), Some("infra-backend-v1".to_string()));
+        assert_eq!(
+            resolve("bar.anotherwildcard.io", "/s4"),
+            Some("infra-backend-v1".to_string())
+        );
 
         // s4: foo.bar.anotherwildcard.io/s4 → infra-backend-v1 (multi-level)
-        assert_eq!(resolve("foo.bar.anotherwildcard.io", "/s4"), Some("infra-backend-v1".to_string()));
+        assert_eq!(
+            resolve("foo.bar.anotherwildcard.io", "/s4"),
+            Some("infra-backend-v1".to_string())
+        );
 
         // all: first.com/ → infra-backend-v2
-        assert_eq!(resolve("first.com", "/"), Some("infra-backend-v2".to_string()));
+        assert_eq!(
+            resolve("first.com", "/"),
+            Some("infra-backend-v2".to_string())
+        );
 
         // all: sub.first.com/ → infra-backend-v2
-        assert_eq!(resolve("sub.first.com", "/"), Some("infra-backend-v2".to_string()));
+        assert_eq!(
+            resolve("sub.first.com", "/"),
+            Some("infra-backend-v2".to_string())
+        );
 
         // all: second.com/ → infra-backend-v2
-        assert_eq!(resolve("second.com", "/"), Some("infra-backend-v2".to_string()));
+        assert_eq!(
+            resolve("second.com", "/"),
+            Some("infra-backend-v2".to_string())
+        );
 
         // all: sub.second.com/ → infra-backend-v2
-        assert_eq!(resolve("sub.second.com", "/"), Some("infra-backend-v2".to_string()));
+        assert_eq!(
+            resolve("sub.second.com", "/"),
+            Some("infra-backend-v2".to_string())
+        );
 
         // --- Negative cases: requests that MUST return 404 ---
 
         // non.matching.com/s1 → 404 (not in intersection)
-        assert_eq!(resolve("non.matching.com", "/s1"), None,
-            "non.matching.com/s1 must be 404 — hostname not in intersection");
+        assert_eq!(
+            resolve("non.matching.com", "/s1"),
+            None,
+            "non.matching.com/s1 must be 404 — hostname not in intersection"
+        );
 
         // wildcard.io/s2 → 404 (apex doesn't match *.wildcard.io)
-        assert_eq!(resolve("wildcard.io", "/s2"), None,
-            "wildcard.io/s2 must be 404 — apex doesn't match *.wildcard.io");
+        assert_eq!(
+            resolve("wildcard.io", "/s2"),
+            None,
+            "wildcard.io/s2 must be 404 — apex doesn't match *.wildcard.io"
+        );
 
         // foo.nonmatchingwildcard.io/s1 → 404
-        assert_eq!(resolve("foo.nonmatchingwildcard.io", "/s1"), None,
-            "foo.nonmatchingwildcard.io/s1 must be 404 — not in intersection");
+        assert_eq!(
+            resolve("foo.nonmatchingwildcard.io", "/s1"),
+            None,
+            "foo.nonmatchingwildcard.io/s1 must be 404 — not in intersection"
+        );
 
         // anotherwildcard.io/s4 → 404 (apex doesn't match *.anotherwildcard.io)
-        assert_eq!(resolve("anotherwildcard.io", "/s4"), None,
-            "anotherwildcard.io/s4 must be 404 — apex doesn't match wildcard");
+        assert_eq!(
+            resolve("anotherwildcard.io", "/s4"),
+            None,
+            "anotherwildcard.io/s4 must be 404 — apex doesn't match wildcard"
+        );
 
         // foo.specific.com/s3 → 404
         // (*.specific.com ∩ very.specific.com = very.specific.com only)
-        assert_eq!(resolve("foo.specific.com", "/s3"), None,
-            "foo.specific.com/s3 must be 404 — wildcard route *.specific.com intersected with exact listener very.specific.com produces only very.specific.com");
+        assert_eq!(
+            resolve("foo.specific.com", "/s3"),
+            None,
+            "foo.specific.com/s3 must be 404 — wildcard route *.specific.com intersected with exact listener very.specific.com produces only very.specific.com"
+        );
 
         // third.com/ → 404 (not in route hostnames even with no-hostname listener)
-        assert_eq!(resolve("third.com", "/"), None,
-            "third.com must be 404 — not in route hostnames");
+        assert_eq!(
+            resolve("third.com", "/"),
+            None,
+            "third.com must be 404 — not in route hostnames"
+        );
 
         // Cross-host/path mismatches → 404
-        assert_eq!(resolve("very.specific.com", "/non-matching-prefix"), None,
-            "very.specific.com with non-matching path must be 404");
-        assert_eq!(resolve("foo.wildcard.io", "/s1"), None,
-            "foo.wildcard.io/s1 must be 404 — wrong path for this host");
-        assert_eq!(resolve("very.specific.com", "/s2"), None,
-            "very.specific.com/s2 must be 404 — s2 not on this host");
-        assert_eq!(resolve("foo.wildcard.io", "/s3"), None,
-            "foo.wildcard.io/s3 must be 404");
-        assert_eq!(resolve("very.specific.com", "/s4"), None,
-            "very.specific.com/s4 must be 404");
-        assert_eq!(resolve("foo.anotherwildcard.io", "/s1"), None,
-            "foo.anotherwildcard.io/s1 must be 404");
+        assert_eq!(
+            resolve("very.specific.com", "/non-matching-prefix"),
+            None,
+            "very.specific.com with non-matching path must be 404"
+        );
+        assert_eq!(
+            resolve("foo.wildcard.io", "/s1"),
+            None,
+            "foo.wildcard.io/s1 must be 404 — wrong path for this host"
+        );
+        assert_eq!(
+            resolve("very.specific.com", "/s2"),
+            None,
+            "very.specific.com/s2 must be 404 — s2 not on this host"
+        );
+        assert_eq!(
+            resolve("foo.wildcard.io", "/s3"),
+            None,
+            "foo.wildcard.io/s3 must be 404"
+        );
+        assert_eq!(
+            resolve("very.specific.com", "/s4"),
+            None,
+            "very.specific.com/s4 must be 404"
+        );
+        assert_eq!(
+            resolve("foo.anotherwildcard.io", "/s1"),
+            None,
+            "foo.anotherwildcard.io/s1 must be 404"
+        );
     }
 
     // ===================================================================
@@ -4060,11 +4296,20 @@ mod tests {
         );
 
         // Check weights: v1=70, v2=30, v3=0
-        assert_eq!(route.weighted_backends[0].service_name.as_ref(), "infra-backend-v1");
+        assert_eq!(
+            route.weighted_backends[0].service_name.as_ref(),
+            "infra-backend-v1"
+        );
         assert_eq!(route.weighted_backends[0].weight, 70);
-        assert_eq!(route.weighted_backends[1].service_name.as_ref(), "infra-backend-v2");
+        assert_eq!(
+            route.weighted_backends[1].service_name.as_ref(),
+            "infra-backend-v2"
+        );
         assert_eq!(route.weighted_backends[1].weight, 30);
-        assert_eq!(route.weighted_backends[2].service_name.as_ref(), "infra-backend-v3");
+        assert_eq!(
+            route.weighted_backends[2].service_name.as_ref(),
+            "infra-backend-v3"
+        );
         assert_eq!(route.weighted_backends[2].weight, 0);
     }
 
@@ -4307,7 +4552,13 @@ mod tests {
 
         // /?animal=dolphin&color=blue -> v3 (more specific: 2 query params)
         assert_eq!(
-            match_service_with_query(hr, "/", get, &empty_headers, Some("animal=dolphin&color=blue")),
+            match_service_with_query(
+                hr,
+                "/",
+                get,
+                &empty_headers,
+                Some("animal=dolphin&color=blue")
+            ),
             Some("infra-backend-v3".to_string()),
             "animal=dolphin&color=blue should match v3 (2 query params more specific)"
         );
@@ -4321,14 +4572,26 @@ mod tests {
 
         // /?animal=whale&otherparam=irrelevant -> v1 (extra params don't matter)
         assert_eq!(
-            match_service_with_query(hr, "/", get, &empty_headers, Some("animal=whale&otherparam=irrelevant")),
+            match_service_with_query(
+                hr,
+                "/",
+                get,
+                &empty_headers,
+                Some("animal=whale&otherparam=irrelevant")
+            ),
             Some("infra-backend-v1".to_string()),
             "animal=whale with extra params should still match v1"
         );
 
         // /?animal=dolphin&color=yellow -> v2 (color=yellow doesn't match v3's color=blue)
         assert_eq!(
-            match_service_with_query(hr, "/", get, &empty_headers, Some("animal=dolphin&color=yellow")),
+            match_service_with_query(
+                hr,
+                "/",
+                get,
+                &empty_headers,
+                Some("animal=dolphin&color=yellow")
+            ),
             Some("infra-backend-v2".to_string()),
             "animal=dolphin&color=yellow should match v2 (not v3)"
         );
@@ -4546,11 +4809,23 @@ mod tests {
         let hr = route_map.get("example.com").unwrap();
         let route = &hr.rules[0];
 
-        assert_eq!(route.request_headers_add.len(), 1, "should have 1 add header");
+        assert_eq!(
+            route.request_headers_add.len(),
+            1,
+            "should have 1 add header"
+        );
         assert_eq!(route.request_headers_add[0].0.as_str(), "x-added");
-        assert_eq!(route.request_headers_set.len(), 1, "should have 1 set header");
+        assert_eq!(
+            route.request_headers_set.len(),
+            1,
+            "should have 1 set header"
+        );
         assert_eq!(route.request_headers_set[0].0.as_str(), "x-set");
-        assert_eq!(route.request_headers_remove.len(), 1, "should have 1 remove header");
+        assert_eq!(
+            route.request_headers_remove.len(),
+            1,
+            "should have 1 remove header"
+        );
     }
 
     // -------------------------------------------------------------------
@@ -4600,7 +4875,9 @@ mod tests {
         let empty_headers = http::HeaderMap::new();
 
         // /request-timeout should route to infra-backend-v1 with request_timeout set
-        let matched = hr.match_request("/request-timeout", get, &empty_headers, None).unwrap();
+        let matched = hr
+            .match_request("/request-timeout", get, &empty_headers, None)
+            .unwrap();
         assert_eq!(matched.service_name.as_ref(), "infra-backend-v1");
         assert_eq!(
             matched.request_timeout,
@@ -4609,7 +4886,9 @@ mod tests {
         );
 
         // /disable-request-timeout should have no timeout (0 = disabled)
-        let disabled = hr.match_request("/disable-request-timeout", get, &empty_headers, None).unwrap();
+        let disabled = hr
+            .match_request("/disable-request-timeout", get, &empty_headers, None)
+            .unwrap();
         assert_eq!(disabled.service_name.as_ref(), "infra-backend-v1");
         assert!(
             disabled.request_timeout.is_none(),
@@ -4664,7 +4943,9 @@ mod tests {
         let empty_headers = http::HeaderMap::new();
 
         // /backend-timeout should route to infra-backend-v1 with backend_request_timeout set
-        let matched = hr.match_request("/backend-timeout", get, &empty_headers, None).unwrap();
+        let matched = hr
+            .match_request("/backend-timeout", get, &empty_headers, None)
+            .unwrap();
         assert_eq!(matched.service_name.as_ref(), "infra-backend-v1");
         assert_eq!(
             matched.backend_request_timeout,
@@ -4673,7 +4954,9 @@ mod tests {
         );
 
         // /disable-backend-timeout should have no timeout (0 = disabled)
-        let disabled = hr.match_request("/disable-backend-timeout", get, &empty_headers, None).unwrap();
+        let disabled = hr
+            .match_request("/disable-backend-timeout", get, &empty_headers, None)
+            .unwrap();
         assert_eq!(disabled.service_name.as_ref(), "infra-backend-v1");
         assert!(
             disabled.backend_request_timeout.is_none(),
@@ -4688,7 +4971,10 @@ mod tests {
         let state = empty_proxy_state();
 
         // Verify no TLS cert initially
-        assert!(state.tls_cert.load().is_none(), "should have no TLS cert initially");
+        assert!(
+            state.tls_cert.load().is_none(),
+            "should have no TLS cert initially"
+        );
 
         // Apply config with TLS cert in a listener
         let config = CompiledConfig {
@@ -4714,7 +5000,10 @@ mod tests {
 
         // The TLS cert data should be stored
         let tls_data = state.tls_cert.load();
-        let tls_data = tls_data.as_ref().as_ref().expect("should have TLS cert after apply");
+        let tls_data = tls_data
+            .as_ref()
+            .as_ref()
+            .expect("should have TLS cert after apply");
         assert_eq!(tls_data.entries.len(), 1);
         assert_eq!(tls_data.entries[0].hostname, "example.com");
         assert_eq!(tls_data.entries[0].cert_pem, "CERT_DATA");
@@ -4743,7 +5032,10 @@ mod tests {
 
         apply_config(config, &state);
 
-        assert!(state.tls_cert.load().is_none(), "should have no TLS cert for HTTP-only config");
+        assert!(
+            state.tls_cert.load().is_none(),
+            "should have no TLS cert for HTTP-only config"
+        );
     }
 
     #[test]
@@ -4940,11 +5232,12 @@ mod tests {
             "wildcard .bar.com missing, keys: {:?}",
             bucket.domain_wildcards.keys().collect::<Vec<_>>()
         );
-        let matched = crate::router::lookup_domain_wildcard_bucket(
-            "baz.bar.com",
-            &bucket.domain_wildcards,
+        let matched =
+            crate::router::lookup_domain_wildcard_bucket("baz.bar.com", &bucket.domain_wildcards);
+        assert!(
+            matched.is_some(),
+            "baz.bar.com should match .bar.com wildcard"
         );
-        assert!(matched.is_some(), "baz.bar.com should match .bar.com wildcard");
         assert_eq!(
             matched
                 .unwrap()
@@ -4962,7 +5255,7 @@ mod tests {
         // proto → route map with weighted_backends populated on PathRoute.
         let routes = vec![RouteConfig {
             host: "*".to_string(),
-            paths: vec![],  // catch-all (no method match = all gRPC traffic)
+            paths: vec![], // catch-all (no method match = all gRPC traffic)
             service_name: "grpc-infra-backend-v1".to_string(),
             port: 8080,
             protocol: "GRPC".to_string(),
@@ -4996,15 +5289,30 @@ mod tests {
 
         // Should be in the wildcard slot since host is "*"
         let wc = wildcard.expect("wildcard route should exist");
-        let matched = wc.match_path("/some.Service/Method").expect("should match catch-all");
+        let matched = wc
+            .match_path("/some.Service/Method")
+            .expect("should match catch-all");
 
         // Verify weighted backends are populated
-        assert_eq!(matched.weighted_backends.len(), 3, "should have 3 weighted backends");
-        assert_eq!(matched.weighted_backends[0].service_name.as_ref(), "grpc-infra-backend-v1");
+        assert_eq!(
+            matched.weighted_backends.len(),
+            3,
+            "should have 3 weighted backends"
+        );
+        assert_eq!(
+            matched.weighted_backends[0].service_name.as_ref(),
+            "grpc-infra-backend-v1"
+        );
         assert_eq!(matched.weighted_backends[0].weight, 70);
-        assert_eq!(matched.weighted_backends[1].service_name.as_ref(), "grpc-infra-backend-v2");
+        assert_eq!(
+            matched.weighted_backends[1].service_name.as_ref(),
+            "grpc-infra-backend-v2"
+        );
         assert_eq!(matched.weighted_backends[1].weight, 30);
-        assert_eq!(matched.weighted_backends[2].service_name.as_ref(), "grpc-infra-backend-v3");
+        assert_eq!(
+            matched.weighted_backends[2].service_name.as_ref(),
+            "grpc-infra-backend-v3"
+        );
         assert_eq!(matched.weighted_backends[2].weight, 0);
     }
 
@@ -5017,7 +5325,10 @@ mod tests {
             // Rule 1: version=one → v1
             RouteConfig {
                 host: "*".to_string(),
-                paths: vec![PathRule { path: "/".to_string(), match_type: "Prefix".to_string() }],
+                paths: vec![PathRule {
+                    path: "/".to_string(),
+                    match_type: "Prefix".to_string(),
+                }],
                 service_name: "grpc-infra-backend-v1".to_string(),
                 port: 8080,
                 protocol: "GRPC".to_string(),
@@ -5031,7 +5342,10 @@ mod tests {
             // Rule 2: version=two → v2
             RouteConfig {
                 host: "*".to_string(),
-                paths: vec![PathRule { path: "/".to_string(), match_type: "Prefix".to_string() }],
+                paths: vec![PathRule {
+                    path: "/".to_string(),
+                    match_type: "Prefix".to_string(),
+                }],
                 service_name: "grpc-infra-backend-v2".to_string(),
                 port: 8080,
                 protocol: "GRPC".to_string(),
@@ -5045,7 +5359,10 @@ mod tests {
             // Rule 3: color=red → v2
             RouteConfig {
                 host: "*".to_string(),
-                paths: vec![PathRule { path: "/".to_string(), match_type: "Prefix".to_string() }],
+                paths: vec![PathRule {
+                    path: "/".to_string(),
+                    match_type: "Prefix".to_string(),
+                }],
                 service_name: "grpc-infra-backend-v2".to_string(),
                 port: 8080,
                 protocol: "GRPC".to_string(),
@@ -5086,12 +5403,20 @@ mod tests {
         let mut headers = http::HeaderMap::new();
         headers.insert("color", http::HeaderValue::from_static("purple"));
         let m = wc.match_request("/svc/Method", "POST", &headers, None);
-        assert!(m.is_none(), "color=purple should NOT match, got: {:?}", m.map(|r| r.service_name.as_ref().to_string()));
+        assert!(
+            m.is_none(),
+            "color=purple should NOT match, got: {:?}",
+            m.map(|r| r.service_name.as_ref().to_string())
+        );
 
         // no headers → NO MATCH
         let headers = http::HeaderMap::new();
         let m = wc.match_request("/svc/Method", "POST", &headers, None);
-        assert!(m.is_none(), "no headers should NOT match, got: {:?}", m.map(|r| r.service_name.as_ref().to_string()));
+        assert!(
+            m.is_none(),
+            "no headers should NOT match, got: {:?}",
+            m.map(|r| r.service_name.as_ref().to_string())
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -5209,7 +5534,10 @@ mod tests {
         // httproute-retry: codes [500,502,503,504] attempts 2 -> max_retries 2, retry_codes u16.
         let routes = vec![RouteConfig {
             host: "retry.example.com".to_string(),
-            paths: vec![PathRule { path: "/retry/code-all-attempts-2".to_string(), match_type: "Prefix".to_string() }],
+            paths: vec![PathRule {
+                path: "/retry/code-all-attempts-2".to_string(),
+                match_type: "Prefix".to_string(),
+            }],
             service_name: "infra-backend-v3".to_string(),
             port: 8080,
             max_retries: 2,
@@ -5219,7 +5547,11 @@ mod tests {
         let (result, _, _) = build_route_map_from_proto(&routes);
         let route = &result.get("retry.example.com").unwrap().rules[0];
         assert_eq!(route.max_retries, 2);
-        assert_eq!(*route.retry_codes, vec![500u16, 502, 503, 504], "out-of-range codes are dropped");
+        assert_eq!(
+            *route.retry_codes,
+            vec![500u16, 502, 503, 504],
+            "out-of-range codes are dropped"
+        );
     }
 
     #[test]
@@ -5284,7 +5616,10 @@ mod tests {
         let config = valid_config();
         let result = validate_config(&config);
         assert!(result.is_ok(), "valid config should pass");
-        assert!(result.unwrap().is_empty(), "valid config should have no warnings");
+        assert!(
+            result.unwrap().is_empty(),
+            "valid config should have no warnings"
+        );
     }
 
     #[test]
@@ -5352,7 +5687,10 @@ mod tests {
             ..Default::default()
         };
         let result = validate_config(&config);
-        assert!(result.is_err(), "empty hostname with paths should be rejected");
+        assert!(
+            result.is_err(),
+            "empty hostname with paths should be rejected"
+        );
         assert!(result.unwrap_err().contains("empty hostname"));
     }
 
@@ -5422,7 +5760,10 @@ mod tests {
             ..Default::default()
         };
         let result = validate_config(&config);
-        assert!(result.is_ok(), "same path with different methods should be allowed");
+        assert!(
+            result.is_ok(),
+            "same path with different methods should be allowed"
+        );
     }
 
     #[test]
@@ -5457,7 +5798,10 @@ mod tests {
             ..Default::default()
         };
         let result = validate_config(&config);
-        assert!(result.is_ok(), "same path on different listener ports should be allowed");
+        assert!(
+            result.is_ok(),
+            "same path on different listener ports should be allowed"
+        );
     }
 
     #[test]
@@ -5595,7 +5939,9 @@ mod tests {
         assert!(result.is_ok(), "invalid regex should warn, not reject");
         let warnings = result.unwrap();
         assert!(
-            warnings.iter().any(|w| w.contains("regex") && w.contains("fails to compile")),
+            warnings
+                .iter()
+                .any(|w| w.contains("regex") && w.contains("fails to compile")),
             "should warn about invalid regex: {:?}",
             warnings
         );
@@ -5625,7 +5971,10 @@ mod tests {
             ..Default::default()
         };
         let result = validate_config(&config);
-        assert!(result.is_err(), "weighted backend with empty service should be rejected");
+        assert!(
+            result.is_err(),
+            "weighted backend with empty service should be rejected"
+        );
         assert!(result.unwrap_err().contains("weighted_backends"));
     }
 
@@ -5653,7 +6002,10 @@ mod tests {
             ..Default::default()
         };
         let result = validate_config(&config);
-        assert!(result.is_err(), "weighted backend with port 0 should be rejected");
+        assert!(
+            result.is_err(),
+            "weighted backend with port 0 should be rejected"
+        );
         assert!(result.unwrap_err().contains("port is 0"));
     }
 
@@ -5697,7 +6049,11 @@ mod tests {
     // mTLS: frontend client validation + backend client certificates
     // -----------------------------------------------------------------------
 
-    fn https_listener(name: &str, port: u32, cv: Option<minkgw_types::ClientValidation>) -> minkgw_types::Listener {
+    fn https_listener(
+        name: &str,
+        port: u32,
+        cv: Option<minkgw_types::ClientValidation>,
+    ) -> minkgw_types::Listener {
         minkgw_types::Listener {
             name: name.to_string(),
             port,
@@ -5724,7 +6080,11 @@ mod tests {
     fn test_client_validation_from_listeners_by_port() {
         let listeners = vec![
             https_listener("https", 443, Some(cv(&["DEFAULT-CA"], "AllowValidOnly"))),
-            https_listener("https-hostname", 8443, Some(cv(&["PER-PORT-CA"], "AllowInsecureFallback"))),
+            https_listener(
+                "https-hostname",
+                8443,
+                Some(cv(&["PER-PORT-CA"], "AllowInsecureFallback")),
+            ),
             https_listener("plain", 9443, None),
             minkgw_types::Listener {
                 protocol: "HTTP".to_string(),
@@ -5752,8 +6112,14 @@ mod tests {
         let specs = client_validation_from_listeners(&listeners);
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].ca_cert_pems, vec!["CA-A".to_string()]);
-        assert_eq!(ClientValidationMode::parse("Bogus"), ClientValidationMode::AllowValidOnly);
-        assert_eq!(ClientValidationMode::parse(""), ClientValidationMode::AllowValidOnly);
+        assert_eq!(
+            ClientValidationMode::parse("Bogus"),
+            ClientValidationMode::AllowValidOnly
+        );
+        assert_eq!(
+            ClientValidationMode::parse(""),
+            ClientValidationMode::AllowValidOnly
+        );
     }
 
     #[test]
@@ -5762,7 +6128,11 @@ mod tests {
         let config = CompiledConfig {
             schema_version: "1.0.0".to_string(),
             version: 1,
-            listeners: vec![https_listener("https", 443, Some(cv(&["CA"], "AllowValidOnly")))],
+            listeners: vec![https_listener(
+                "https",
+                443,
+                Some(cv(&["CA"], "AllowValidOnly")),
+            )],
             ..Default::default()
         };
         apply_config(config, &state);
@@ -5795,7 +6165,11 @@ mod tests {
         }
     }
 
-    fn client_cert_entry(gw: &str, cert_pem: &str, key_pem: &str) -> minkgw_types::GatewayBackendTls {
+    fn client_cert_entry(
+        gw: &str,
+        cert_pem: &str,
+        key_pem: &str,
+    ) -> minkgw_types::GatewayBackendTls {
         minkgw_types::GatewayBackendTls {
             gateway_namespace: "ns".to_string(),
             gateway_name: gw.to_string(),
@@ -5816,12 +6190,16 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mine = build_backend_client_cert_from_proto(&config, ("ns", "gw")).expect("gw's certificate");
+        let mine =
+            build_backend_client_cert_from_proto(&config, ("ns", "gw")).expect("gw's certificate");
         let expected = parse_client_cert_key(&cert_pem, &key_pem).unwrap();
         assert_eq!(mine.cert_chain_der, expected.cert_chain_der);
         assert!(!mine.key_der.is_empty());
         assert!(build_backend_client_cert_from_proto(&config, ("ns", "none")).is_none());
-        assert!(build_backend_client_cert_from_proto(&CompiledConfig::default(), ("ns", "gw")).is_none());
+        assert!(
+            build_backend_client_cert_from_proto(&CompiledConfig::default(), ("ns", "gw"))
+                .is_none()
+        );
     }
 
     #[test]
@@ -5850,7 +6228,10 @@ mod tests {
             schema_version: "1.0.0".to_string(),
             version: 1,
             routes: vec![RouteConfig {
-                paths: vec![PathRule { path: "/".to_string(), match_type: "Prefix".to_string() }],
+                paths: vec![PathRule {
+                    path: "/".to_string(),
+                    match_type: "Prefix".to_string(),
+                }],
                 ..backend_route("gw", "tls-backend", 443)
             }],
             gateway_backend_tls: vec![client_cert_entry("gw", &cert_pem, &key_pem)],
@@ -5869,7 +6250,10 @@ mod tests {
         let route = RouteConfig {
             host: "app.example.com".to_string(),
             listener_port: 80,
-            paths: vec![PathRule { path: "/".to_string(), match_type: "Prefix".to_string() }],
+            paths: vec![PathRule {
+                path: "/".to_string(),
+                match_type: "Prefix".to_string(),
+            }],
             service_name: "primary".to_string(),
             port: 8080,
             mirror_backends: vec![
@@ -5902,18 +6286,27 @@ mod tests {
         let pr = &by_port[&80][0].exact["app.example.com"].rules[0];
         assert_eq!(pr.mirror_backends.len(), 3);
         assert_eq!(
-            (pr.mirror_backends[0].numerator, pr.mirror_backends[0].denominator),
+            (
+                pr.mirror_backends[0].numerator,
+                pr.mirror_backends[0].denominator
+            ),
             (0, 100),
             "explicit 0% must stay 0/100"
         );
         assert!(!pr.mirror_backends[0].should_mirror());
         assert_eq!(
-            (pr.mirror_backends[1].numerator, pr.mirror_backends[1].denominator),
+            (
+                pr.mirror_backends[1].numerator,
+                pr.mirror_backends[1].denominator
+            ),
             (1, 1000),
             "sub-percent fraction must stay 1/1000"
         );
         assert_eq!(
-            (pr.mirror_backends[2].numerator, pr.mirror_backends[2].denominator),
+            (
+                pr.mirror_backends[2].numerator,
+                pr.mirror_backends[2].denominator
+            ),
             (100, 100),
             "proto default denominator 0 must fall back to 100/100"
         );
@@ -5922,7 +6315,7 @@ mod tests {
 
     #[test]
     fn backend_tls_map_distinguishes_absent_valid_and_invalid_and_isolates_namespaces() {
-        use crate::router::{lookup_backend_tls_entry, BackendTlsEntry};
+        use crate::router::{BackendTlsEntry, lookup_backend_tls_entry};
         let (cert_pem, _) = crate::tls::generate_self_signed_cert().unwrap();
 
         let backends = vec![
@@ -5931,7 +6324,10 @@ mod tests {
                 service_namespace: "ns-plain".into(),
                 service_name: "backend".into(),
                 port: 8443,
-                endpoints: vec![BackendEndpoint { address: "10.0.0.1".into(), port: 8443 }],
+                endpoints: vec![BackendEndpoint {
+                    address: "10.0.0.1".into(),
+                    port: 8443,
+                }],
                 backend_tls: None,
             },
             // Valid policy in ns-a
@@ -5939,7 +6335,10 @@ mod tests {
                 service_namespace: "ns-a".into(),
                 service_name: "backend".into(),
                 port: 8443,
-                endpoints: vec![BackendEndpoint { address: "10.0.0.2".into(), port: 8443 }],
+                endpoints: vec![BackendEndpoint {
+                    address: "10.0.0.2".into(),
+                    port: 8443,
+                }],
                 backend_tls: Some(minkgw_types::BackendTlsConfig {
                     ca_cert_pem: cert_pem.clone(),
                     hostname: "a.example.com".into(),
@@ -5952,7 +6351,10 @@ mod tests {
                 service_namespace: "ns-b".into(),
                 service_name: "backend".into(),
                 port: 8443,
-                endpoints: vec![BackendEndpoint { address: "10.0.0.3".into(), port: 8443 }],
+                endpoints: vec![BackendEndpoint {
+                    address: "10.0.0.3".into(),
+                    port: 8443,
+                }],
                 backend_tls: Some(minkgw_types::BackendTlsConfig {
                     ca_cert_pem: cert_pem,
                     hostname: "b.example.com".into(),
@@ -6005,11 +6407,15 @@ mod tests {
         assert!(lookup_backend_tls_entry(&map, "ns-plain", "backend", 8443).is_none());
 
         match lookup_backend_tls_entry(&map, "ns-a", "backend", 8443) {
-            Some(BackendTlsEntry::Valid(info)) => assert_eq!(info.hostname.as_ref(), "a.example.com"),
+            Some(BackendTlsEntry::Valid(info)) => {
+                assert_eq!(info.hostname.as_ref(), "a.example.com")
+            }
             other => panic!("expected Valid for ns-a/backend:8443, got {other:?}"),
         }
         match lookup_backend_tls_entry(&map, "ns-b", "backend", 8443) {
-            Some(BackendTlsEntry::Valid(info)) => assert_eq!(info.hostname.as_ref(), "b.example.com"),
+            Some(BackendTlsEntry::Valid(info)) => {
+                assert_eq!(info.hostname.as_ref(), "b.example.com")
+            }
             other => panic!("expected Valid for ns-b/backend:8443, got {other:?}"),
         }
         for ns in ["ns-invalid-flag", "ns-empty-pem", "ns-bad-pem"] {
@@ -6025,11 +6431,19 @@ mod tests {
         // Namespaced LB pools stay isolated across ns-a and ns-b.
         let lbs = build_namespaced_lb_map_from_proto(&backends);
         assert_eq!(
-            lbs.get(&(Arc::from("ns-a"), Arc::from("backend"), 8443)).unwrap().select().unwrap().to_string(),
+            lbs.get(&(Arc::from("ns-a"), Arc::from("backend"), 8443))
+                .unwrap()
+                .select()
+                .unwrap()
+                .to_string(),
             "10.0.0.2:8443"
         );
         assert_eq!(
-            lbs.get(&(Arc::from("ns-b"), Arc::from("backend"), 8443)).unwrap().select().unwrap().to_string(),
+            lbs.get(&(Arc::from("ns-b"), Arc::from("backend"), 8443))
+                .unwrap()
+                .select()
+                .unwrap()
+                .to_string(),
             "10.0.0.3:8443"
         );
     }
@@ -6042,11 +6456,23 @@ mod tests {
             port: 443,
             endpoints: vec![
                 // Kubernetes EndpointSlice supplies bare IPv6 without brackets.
-                BackendEndpoint { address: "2001:db8::1".into(), port: 8443 },
+                BackendEndpoint {
+                    address: "2001:db8::1".into(),
+                    port: 8443,
+                },
                 // Invalid ports and non-IP hostnames must be skipped cleanly.
-                BackendEndpoint { address: "2001:db8::2".into(), port: 0 },
-                BackendEndpoint { address: "2001:db8::3".into(), port: 70_000 },
-                BackendEndpoint { address: "not-an-ip".into(), port: 8443 },
+                BackendEndpoint {
+                    address: "2001:db8::2".into(),
+                    port: 0,
+                },
+                BackendEndpoint {
+                    address: "2001:db8::3".into(),
+                    port: 70_000,
+                },
+                BackendEndpoint {
+                    address: "not-an-ip".into(),
+                    port: 8443,
+                },
             ],
             backend_tls: None,
         }];
@@ -6088,5 +6514,4 @@ mod tests {
             "IPv6-only TLSRoute backend must be selectable from L4Config::namespaced_lbs"
         );
     }
-
 }

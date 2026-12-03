@@ -1,4 +1,4 @@
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use std::collections::HashMap;
 
 use minkgw_controller::compiler::compile_config;
@@ -168,7 +168,10 @@ impl<'a> BuiltRouteMap<'a> {
                 } else {
                     let first = &route.paths[0];
                     match first.match_type.as_str() {
-                        "Exact" => exact_map.entry(first.path.as_str()).or_default().push(route),
+                        "Exact" => exact_map
+                            .entry(first.path.as_str())
+                            .or_default()
+                            .push(route),
                         _ => prefix_rules.push(route),
                     }
                 }
@@ -178,11 +181,19 @@ impl<'a> BuiltRouteMap<'a> {
             prefix_rules.sort_by(|a, b| {
                 let a_len = a.paths.first().map(|p| p.path.len()).unwrap_or(0);
                 let b_len = b.paths.first().map(|p| p.path.len()).unwrap_or(0);
-                b_len.cmp(&a_len)
+                b_len
+                    .cmp(&a_len)
                     .then_with(|| b.header_matches.len().cmp(&a.header_matches.len()))
             });
 
-            by_host.insert(host, BuiltHostRoutes { exact_map, prefix_rules, catch_all });
+            by_host.insert(
+                host,
+                BuiltHostRoutes {
+                    exact_map,
+                    prefix_rules,
+                    catch_all,
+                },
+            );
         }
 
         BuiltRouteMap { by_host }
@@ -223,7 +234,10 @@ impl<'a> BuiltRouteMap<'a> {
         }
 
         // Catch-all
-        hr.catch_all.iter().find(|&route| extra_matches(route, method, headers)).map(|v| v as _)
+        hr.catch_all
+            .iter()
+            .find(|&route| extra_matches(route, method, headers))
+            .map(|v| v as _)
     }
 }
 
@@ -278,11 +292,15 @@ fn match_request_linear<'a>(
         if type_ord != std::cmp::Ordering::Equal {
             return type_ord;
         }
-        b_len.cmp(&a_len)
+        b_len
+            .cmp(&a_len)
             .then_with(|| b.header_matches.len().cmp(&a.header_matches.len()))
     });
 
-    sorted.iter().find(|&route| route_matches_inline(route, path, method, headers)).map(|v| v as _)
+    sorted
+        .iter()
+        .find(|&route| route_matches_inline(route, path, method, headers))
+        .map(|v| v as _)
 }
 
 fn route_matches_inline(
@@ -294,13 +312,12 @@ fn route_matches_inline(
     if !route.paths.is_empty() {
         let path_matched = route.paths.iter().any(|pr| match pr.match_type.as_str() {
             "Exact" => request_path == pr.path,
-            "Prefix"
-                if request_path.starts_with(&pr.path) => {
-                    let plen = pr.path.len();
-                    request_path.len() == plen
-                        || request_path.as_bytes().get(plen) == Some(&b'/')
-                        || pr.path.ends_with('/')
-                }
+            "Prefix" if request_path.starts_with(&pr.path) => {
+                let plen = pr.path.len();
+                request_path.len() == plen
+                    || request_path.as_bytes().get(plen) == Some(&b'/')
+                    || pr.path.ends_with('/')
+            }
             _ => false,
         });
         if !path_matched {
@@ -336,7 +353,8 @@ fn populate_store(num_hosts: usize, routes_per_host: usize) -> (ConfigStore, Vec
 
     for h in 0..num_hosts {
         let hostname = format!("host-{}.example.com", h);
-        let parent = setup_gateway_with_hostname(&store, "default", &format!("gw-{}", h), &hostname);
+        let parent =
+            setup_gateway_with_hostname(&store, "default", &format!("gw-{}", h), &hostname);
 
         for r in 0..routes_per_host {
             let path = format!("/api/v1/resource-{}/items", r);
@@ -366,15 +384,11 @@ fn bench_compile_config(c: &mut Criterion) {
     for &(hosts, routes) in &[(1, 10), (10, 10), (10, 100), (50, 100)] {
         let (store, _) = populate_store(hosts, routes);
         let total = hosts * routes;
-        group.bench_with_input(
-            BenchmarkId::new("routes", total),
-            &store,
-            |b, store| {
-                b.iter(|| {
-                    black_box(compile_config(store));
-                });
-            },
-        );
+        group.bench_with_input(BenchmarkId::new("routes", total), &store, |b, store| {
+            b.iter(|| {
+                black_box(compile_config(store));
+            });
+        });
     }
     group.finish();
 }
@@ -438,15 +452,11 @@ fn bench_build_route_map(c: &mut Criterion) {
         let config = compile_config(&store);
         let total = hosts * routes;
 
-        group.bench_with_input(
-            BenchmarkId::new("routes", total),
-            &config,
-            |b, config| {
-                b.iter(|| {
-                    black_box(BuiltRouteMap::build(config));
-                });
-            },
-        );
+        group.bench_with_input(BenchmarkId::new("routes", total), &config, |b, config| {
+            b.iter(|| {
+                black_box(BuiltRouteMap::build(config));
+            });
+        });
     }
     group.finish();
 }

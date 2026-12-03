@@ -12,15 +12,15 @@
 //! or when the upstream socket errors (ICMP port unreachable).
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use hashbrown::HashMap;
 use log::{debug, info, warn};
 use tokio::net::UdpSocket;
 
-use crate::l4_proxy::{resolve_backend, L4ConfigSlot, L4RouteTarget};
+use crate::l4_proxy::{L4ConfigSlot, L4RouteTarget, resolve_backend};
 use crate::router::ServiceLbMap;
 
 /// Default idle timeout for a UDP session. Far shorter than the TCP default:
@@ -140,8 +140,12 @@ impl Sessions {
         let backend = target
             .select()
             .ok_or_else(|| format!("UDP route on port {port} has no backend with weight > 0"))?;
-        let addr = resolve_backend(lbs, &backend.service, backend.port)
-            .ok_or_else(|| format!("no endpoints for UDP backend {}:{}", backend.service, backend.port))?;
+        let addr = resolve_backend(lbs, &backend.service, backend.port).ok_or_else(|| {
+            format!(
+                "no endpoints for UDP backend {}:{}",
+                backend.service, backend.port
+            )
+        })?;
         let addr: SocketAddr = addr
             .parse()
             .map_err(|e| format!("bad backend address {addr} for {}: {e}", backend.service))?;
@@ -177,7 +181,14 @@ impl Sessions {
             "UDP proxy: session {peer} on port {port} -> {addr} ({})",
             backend.service
         );
-        self.table.insert(peer, Session { upstream, activity, reply_pump });
+        self.table.insert(
+            peer,
+            Session {
+                upstream,
+                activity,
+                reply_pump,
+            },
+        );
         Ok(())
     }
 
@@ -270,8 +281,8 @@ pub async fn udp_listener_loop(
 mod tests {
     use super::*;
     use crate::l4_proxy::{L4Backend, L4Config};
-    use arc_swap::ArcSwap;
     use crate::pool::Pool;
+    use arc_swap::ArcSwap;
 
     /// A UDP echo server that prefixes replies with its name so tests can tell
     /// backends apart.
@@ -281,7 +292,9 @@ mod tests {
         tokio::spawn(async move {
             let mut buf = [0u8; 2048];
             loop {
-                let Ok((n, peer)) = socket.recv_from(&mut buf).await else { break };
+                let Ok((n, peer)) = socket.recv_from(&mut buf).await else {
+                    break;
+                };
                 let mut reply = name.as_bytes().to_vec();
                 reply.push(b':');
                 reply.extend_from_slice(&buf[..n]);
@@ -303,7 +316,11 @@ mod tests {
         Arc::new(L4RouteTarget::new(
             backends
                 .iter()
-                .map(|(s, p, w)| L4Backend { service: (*s).to_string(), port: *p, weight: *w })
+                .map(|(s, p, w)| L4Backend {
+                    service: (*s).to_string(),
+                    port: *p,
+                    weight: *w,
+                })
                 .collect(),
         ))
     }
@@ -316,7 +333,10 @@ mod tests {
             .await
             .expect("reply within 2s")
             .unwrap();
-        assert_eq!(from, listener, "the reply must come from the listener address, not the backend");
+        assert_eq!(
+            from, listener,
+            "the reply must come from the listener address, not the backend"
+        );
         buf[..n].to_vec()
     }
 
@@ -355,10 +375,20 @@ mod tests {
         for i in 0..30u8 {
             let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let peer = client.local_addr().unwrap();
-            sessions.forward(&socket, 9999, peer, &[i], &target, &lbs).await.unwrap();
+            sessions
+                .forward(&socket, 9999, peer, &[i], &target, &lbs)
+                .await
+                .unwrap();
             let mut buf = [0u8; 64];
-            let (n, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf)).await.unwrap().unwrap();
-            let name = String::from_utf8_lossy(&buf[..n]).split(':').next().unwrap().to_string();
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let name = String::from_utf8_lossy(&buf[..n])
+                .split(':')
+                .next()
+                .unwrap()
+                .to_string();
             *counts.entry(name).or_insert(0u32) += 1;
             clients.push((client, peer));
         }
@@ -370,9 +400,15 @@ mod tests {
         // An existing client's second datagram reuses its session: same backend,
         // no new session.
         let (client, peer) = &clients[0];
-        sessions.forward(&socket, 9999, *peer, b"x", &target, &lbs).await.unwrap();
+        sessions
+            .forward(&socket, 9999, *peer, b"x", &target, &lbs)
+            .await
+            .unwrap();
         let mut buf = [0u8; 64];
-        let (n, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf)).await.unwrap().unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(&buf[..n], b"v1:x");
         assert_eq!(sessions.len(), 30);
     }
@@ -387,15 +423,24 @@ mod tests {
 
         let first: SocketAddr = "127.0.0.1:40001".parse().unwrap();
         let second: SocketAddr = "127.0.0.1:40002".parse().unwrap();
-        sessions.forward(&socket, 1, first, b"a", &target, &lbs).await.unwrap();
-        let err = sessions.forward(&socket, 1, second, b"b", &target, &lbs).await.unwrap_err();
+        sessions
+            .forward(&socket, 1, first, b"a", &target, &lbs)
+            .await
+            .unwrap();
+        let err = sessions
+            .forward(&socket, 1, second, b"b", &target, &lbs)
+            .await
+            .unwrap_err();
         assert!(err.contains("session limit"), "{err}");
         assert_eq!(sessions.reap(), 0, "fresh session is not idle");
 
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(sessions.reap(), 1);
         assert_eq!(sessions.len(), 0);
-        sessions.forward(&socket, 1, second, b"b", &target, &lbs).await.unwrap();
+        sessions
+            .forward(&socket, 1, second, b"b", &target, &lbs)
+            .await
+            .unwrap();
         assert_eq!(sessions.len(), 1);
     }
 
@@ -406,9 +451,15 @@ mod tests {
         let peer: SocketAddr = "127.0.0.1:40003".parse().unwrap();
         let mut sessions = Sessions::new(Duration::from_secs(1), 10);
 
-        let err = sessions.forward(&socket, 5300, peer, b"x", &target(&[("z", 1, 0)]), &lbs).await.unwrap_err();
+        let err = sessions
+            .forward(&socket, 5300, peer, b"x", &target(&[("z", 1, 0)]), &lbs)
+            .await
+            .unwrap_err();
         assert!(err.contains("weight > 0"), "{err}");
-        let err = sessions.forward(&socket, 5300, peer, b"x", &target(&[("z", 1, 1)]), &lbs).await.unwrap_err();
+        let err = sessions
+            .forward(&socket, 5300, peer, b"x", &target(&[("z", 1, 1)]), &lbs)
+            .await
+            .unwrap_err();
         assert!(err.contains("no endpoints"), "{err}");
         assert_eq!(sessions.len(), 0);
     }

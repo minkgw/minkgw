@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::{Notify, broadcast};
 
 use minkgw_types::BackendEndpoint;
 
@@ -96,10 +96,18 @@ pub enum Event {
     /// A Gateway's store state (listeners, TLS) changed or the Gateway was removed.
     Gateway(NamespacedName),
     /// A ListenerSet's state changed or it was removed; `parent` is its Gateway.
-    ListenerSet { key: NamespacedName, parent: NamespacedName },
+    ListenerSet {
+        key: NamespacedName,
+        parent: NamespacedName,
+    },
     /// A route's state changed or it was removed. `parents` are the Gateway and
     /// ListenerSet keys it names; `backends` the Services its rules reference.
-    Route { kind: RouteKind, key: NamespacedName, parents: Vec<(ParentKind, NamespacedName)>, backends: Vec<NamespacedName> },
+    Route {
+        kind: RouteKind,
+        key: NamespacedName,
+        parents: Vec<(ParentKind, NamespacedName)>,
+        backends: Vec<NamespacedName>,
+    },
     /// A ReferenceGrant in `namespace` changed or was removed.
     ReferenceGrant { namespace: String },
     /// A Service's ports changed or the Service was removed.
@@ -108,7 +116,11 @@ pub enum Event {
     Namespace(String),
     /// A policy's state changed or it was removed; siblings on the same target
     /// re-evaluate their conflict status. `kind` is the policy kind name.
-    Policy { kind: &'static str, key: NamespacedName, target: PolicyTargetKey },
+    Policy {
+        kind: &'static str,
+        key: NamespacedName,
+        target: PolicyTargetKey,
+    },
     /// Whether `gateway` runs its current config slice may have changed: a
     /// data plane acked or disconnected, or the slice was recompiled.
     Programmed(NamespacedName),
@@ -243,11 +255,17 @@ impl ConfigStore {
     /// the last [`PROGRAMMED_GRACE`]: a data plane on the previous slice while
     /// a new one streams to it is not a Gateway that stopped working.
     fn slice_is_current_or_in_grace(&self, gateway: &NamespacedName, fingerprint: u64) -> bool {
-        if self.compiled_gateway_fingerprints.get(gateway).is_some_and(|fp| *fp == fingerprint) {
+        if self
+            .compiled_gateway_fingerprints
+            .get(gateway)
+            .is_some_and(|fp| *fp == fingerprint)
+        {
             return true;
         }
         self.superseded_slices.get(gateway).is_some_and(|old| {
-            old.iter().any(|(fp, superseded_at)| *fp == fingerprint && superseded_at.elapsed() < PROGRAMMED_GRACE)
+            old.iter().any(|(fp, superseded_at)| {
+                *fp == fingerprint && superseded_at.elapsed() < PROGRAMMED_GRACE
+            })
         })
     }
 
@@ -261,7 +279,8 @@ impl ConfigStore {
         }
         self.data_plane_applied.iter().any(|entry| {
             let applied = entry.value();
-            self.compiled_gateway_fingerprints.contains_key(&applied.gateway)
+            self.compiled_gateway_fingerprints
+                .contains_key(&applied.gateway)
                 && self.slice_is_current_or_in_grace(&applied.gateway, applied.fingerprint)
         })
     }
@@ -276,7 +295,8 @@ impl ConfigStore {
             return false;
         }
         self.data_plane_applied.iter().any(|entry| {
-            entry.value().gateway == *gateway && self.slice_is_current_or_in_grace(gateway, entry.value().fingerprint)
+            entry.value().gateway == *gateway
+                && self.slice_is_current_or_in_grace(gateway, entry.value().fingerprint)
         })
     }
 
@@ -296,7 +316,9 @@ impl ConfigStore {
     /// replaces is kept for [`PROGRAMMED_GRACE`]. Returns whether it changed.
     pub fn set_compiled_slice(&self, gateway: &NamespacedName, fingerprint: u64) -> bool {
         self.with_programmed_change(gateway, || {
-            let previous = self.compiled_gateway_fingerprints.insert(gateway.clone(), fingerprint);
+            let previous = self
+                .compiled_gateway_fingerprints
+                .insert(gateway.clone(), fingerprint);
             match previous {
                 Some(prev) if prev == fingerprint => false,
                 Some(prev) => {
@@ -344,7 +366,11 @@ impl ConfigStore {
     /// entries and new pods' ACKs are rejected, leaving Gateways
     /// `Programmed=False/Pending`.
     pub fn forget_data_plane(&self, node_id: &str) {
-        let Some(gateway) = self.data_plane_applied.get(node_id).map(|s| s.gateway.clone()) else {
+        let Some(gateway) = self
+            .data_plane_applied
+            .get(node_id)
+            .map(|s| s.gateway.clone())
+        else {
             return;
         };
         self.with_programmed_change(&gateway, || {
@@ -366,7 +392,10 @@ impl ConfigStore {
         if fingerprint == 0 || !self.accepts_data_plane(node_id) {
             return false;
         }
-        let state = AppliedState { gateway, fingerprint };
+        let state = AppliedState {
+            gateway,
+            fingerprint,
+        };
         let left = self
             .data_plane_applied
             .get(node_id)
@@ -429,7 +458,13 @@ pub trait RouteState {
         self.parent_refs()
             .iter()
             .map(|p| {
-                (p.parent_kind, NamespacedName { namespace: p.gateway_namespace.clone(), name: p.gateway_name.clone() })
+                (
+                    p.parent_kind,
+                    NamespacedName {
+                        namespace: p.gateway_namespace.clone(),
+                        name: p.gateway_name.clone(),
+                    },
+                )
             })
             .collect()
     }
@@ -437,7 +472,10 @@ pub trait RouteState {
         let mut v: Vec<NamespacedName> = self
             .backend_refs()
             .into_iter()
-            .map(|b| NamespacedName { namespace: b.namespace.clone(), name: b.name.clone() })
+            .map(|b| NamespacedName {
+                namespace: b.namespace.clone(),
+                name: b.name.clone(),
+            })
             .collect();
         v.sort();
         v.dedup();
@@ -469,7 +507,10 @@ impl RouteState for GRPCRouteState {
         &self.parent_refs
     }
     fn backend_refs(&self) -> Vec<&BackendRefState> {
-        self.rules.iter().flat_map(|r| r.backend_refs.iter()).collect()
+        self.rules
+            .iter()
+            .flat_map(|r| r.backend_refs.iter())
+            .collect()
     }
 }
 
@@ -586,7 +627,10 @@ pub enum ClientValidationOutcome {
     Valid(ClientValidationRefs),
     /// Listener `ResolvedRefs=False` with this reason/message and
     /// `Accepted=False/NoValidCACertificate`.
-    Invalid { reason: String, message: String },
+    Invalid {
+        reason: String,
+        message: String,
+    },
 }
 
 /// A valid frontend validation block: CA ConfigMap references (inlined by the
@@ -890,16 +934,32 @@ mod tests {
     #[test]
     fn insert_and_notify_only_marks_dirty_on_a_change() {
         let store = ConfigStore::new();
-        assert!(store.take_dirty(), "starts dirty so the first compile happens");
-        let key = NamespacedName { namespace: "ns".into(), name: "gc".into() };
-        let state = GatewayClassState { accepted: true, generation: 1 };
+        assert!(
+            store.take_dirty(),
+            "starts dirty so the first compile happens"
+        );
+        let key = NamespacedName {
+            namespace: "ns".into(),
+            name: "gc".into(),
+        };
+        let state = GatewayClassState {
+            accepted: true,
+            generation: 1,
+        };
         assert!(store.insert_and_notify(&store.gateway_classes, key.name.clone(), state.clone()));
         assert!(store.take_dirty());
         // Same value again: nothing written, compiler left alone.
         assert!(!store.insert_and_notify(&store.gateway_classes, key.name.clone(), state.clone()));
         assert!(!store.take_dirty());
         // A different value is a change.
-        assert!(store.insert_and_notify(&store.gateway_classes, key.name, GatewayClassState { accepted: true, generation: 2 }));
+        assert!(store.insert_and_notify(
+            &store.gateway_classes,
+            key.name,
+            GatewayClassState {
+                accepted: true,
+                generation: 2
+            }
+        ));
         assert!(store.take_dirty());
     }
 
@@ -910,7 +970,10 @@ mod tests {
         store.publish(Event::Namespace("a".into()));
         let mut one = store.events.subscribe();
         let mut two = store.events.subscribe();
-        let gw = NamespacedName { namespace: "ns".into(), name: "gw".into() };
+        let gw = NamespacedName {
+            namespace: "ns".into(),
+            name: "gw".into(),
+        };
         store.notify_programmed(&gw);
         assert_eq!(one.try_recv().unwrap(), Event::Programmed(gw.clone()));
         assert_eq!(two.try_recv().unwrap(), Event::Programmed(gw));
@@ -920,8 +983,14 @@ mod tests {
     fn record_applied_names_the_gateway_a_node_left_and_the_one_it_joined() {
         let store = ConfigStore::new();
         store.compiled_fingerprint.store(1, Ordering::Release);
-        let a = NamespacedName { namespace: "ns".into(), name: "a".into() };
-        let b = NamespacedName { namespace: "ns".into(), name: "b".into() };
+        let a = NamespacedName {
+            namespace: "ns".into(),
+            name: "a".into(),
+        };
+        let b = NamespacedName {
+            namespace: "ns".into(),
+            name: "b".into(),
+        };
         store.set_compiled_slice(&a, 1);
         store.set_compiled_slice(&b, 1);
         let mut rx = store.events.subscribe();
@@ -975,13 +1044,10 @@ mod tests {
         tokio::task::yield_now().await;
         store.notify_change();
 
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            handle,
-        )
-        .await
-        .expect("timeout")
-        .expect("join");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+            .await
+            .expect("timeout")
+            .expect("join");
         assert!(result);
     }
 
@@ -1017,18 +1083,19 @@ mod tests {
             namespace: "default".to_string(),
             name: "test-secret".to_string(),
         };
-        store.insert_and_notify(&store.secrets, key, SecretState {
-            data: std::collections::HashMap::new(),
-        });
+        store.insert_and_notify(
+            &store.secrets,
+            key,
+            SecretState {
+                data: std::collections::HashMap::new(),
+            },
+        );
         assert_eq!(store.secrets.len(), 1);
 
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            handle,
-        )
-        .await
-        .expect("timeout")
-        .expect("join");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+            .await
+            .expect("timeout")
+            .expect("join");
         assert!(result, "insert_and_notify should wake the change listener");
     }
 
@@ -1039,9 +1106,12 @@ mod tests {
             namespace: "default".to_string(),
             name: "test-secret".to_string(),
         };
-        store.secrets.insert(key.clone(), SecretState {
-            data: std::collections::HashMap::new(),
-        });
+        store.secrets.insert(
+            key.clone(),
+            SecretState {
+                data: std::collections::HashMap::new(),
+            },
+        );
 
         let store2 = store.clone();
         let handle = tokio::spawn(async move {
@@ -1054,13 +1124,10 @@ mod tests {
         assert!(removed.is_some());
         assert!(store.secrets.is_empty());
 
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            handle,
-        )
-        .await
-        .expect("timeout")
-        .expect("join");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+            .await
+            .expect("timeout")
+            .expect("join");
         assert!(result, "remove_and_notify should wake the change listener");
     }
 
@@ -1085,18 +1152,26 @@ mod tests {
 
     fn dedicated(ns: &str, name: &str, fp: u64) -> AppliedState {
         AppliedState {
-            gateway: NamespacedName { namespace: ns.into(), name: name.into() },
+            gateway: NamespacedName {
+                namespace: ns.into(),
+                name: name.into(),
+            },
             fingerprint: fp,
         }
     }
     fn gw(ns: &str, name: &str) -> NamespacedName {
-        NamespacedName { namespace: ns.into(), name: name.into() }
+        NamespacedName {
+            namespace: ns.into(),
+            name: name.into(),
+        }
     }
 
     #[test]
     fn test_is_programmed_false_before_first_compile() {
         let store = ConfigStore::new();
-        store.data_plane_applied.insert("node-1".to_string(), dedicated("ns", "gw", 0xabc));
+        store
+            .data_plane_applied
+            .insert("node-1".to_string(), dedicated("ns", "gw", 0xabc));
         assert!(!store.is_programmed());
         assert!(!store.is_programmed_for(&gw("ns", "gw")));
     }
@@ -1105,11 +1180,18 @@ mod tests {
     fn test_is_programmed_true_when_a_data_plane_runs_its_current_slice() {
         let store = ConfigStore::new();
         store.compiled_fingerprint.store(0xabc, Ordering::Release);
-        store.compiled_gateway_fingerprints.insert(gw("ns", "gw"), 0x111);
-        store.data_plane_applied.insert("node-1".to_string(), dedicated("ns", "gw", 0x111));
+        store
+            .compiled_gateway_fingerprints
+            .insert(gw("ns", "gw"), 0x111);
+        store
+            .data_plane_applied
+            .insert("node-1".to_string(), dedicated("ns", "gw", 0x111));
         assert!(store.is_programmed());
         assert!(store.is_programmed_for(&gw("ns", "gw")));
-        assert!(!store.is_programmed_for(&gw("ns", "other")), "a Gateway with no data plane");
+        assert!(
+            !store.is_programmed_for(&gw("ns", "other")),
+            "a Gateway with no data plane"
+        );
     }
 
     #[test]
@@ -1118,9 +1200,15 @@ mod tests {
         // only equality with the compiled slice counts.
         let store = ConfigStore::new();
         store.compiled_fingerprint.store(0xabc, Ordering::Release);
-        store.compiled_gateway_fingerprints.insert(gw("ns", "gw"), 0x111);
-        store.data_plane_applied.insert("node-1".to_string(), dedicated("ns", "gw", 0xdef));
-        store.data_plane_applied.insert("node-2".to_string(), dedicated("ns", "gw", 0x123));
+        store
+            .compiled_gateway_fingerprints
+            .insert(gw("ns", "gw"), 0x111);
+        store
+            .data_plane_applied
+            .insert("node-1".to_string(), dedicated("ns", "gw", 0xdef));
+        store
+            .data_plane_applied
+            .insert("node-2".to_string(), dedicated("ns", "gw", 0x123));
         assert!(!store.is_programmed());
     }
 
@@ -1128,20 +1216,30 @@ mod tests {
     fn test_is_programmed_for_uses_the_gateway_slice_fingerprint() {
         let store = ConfigStore::new();
         store.compiled_fingerprint.store(0xabc, Ordering::Release);
-        store.compiled_gateway_fingerprints.insert(gw("ns", "a"), 0xa);
-        store.compiled_gateway_fingerprints.insert(gw("ns", "b"), 0xb);
+        store
+            .compiled_gateway_fingerprints
+            .insert(gw("ns", "a"), 0xa);
+        store
+            .compiled_gateway_fingerprints
+            .insert(gw("ns", "b"), 0xb);
         // Dedicated data plane for `a` on the current slice.
-        store.data_plane_applied.insert("dp-a".to_string(), dedicated("ns", "a", 0xa));
+        store
+            .data_plane_applied
+            .insert("dp-a".to_string(), dedicated("ns", "a", 0xa));
         assert!(store.is_programmed_for(&gw("ns", "a")));
         // `b` has no data plane yet.
         assert!(!store.is_programmed_for(&gw("ns", "b")));
         // A dedicated data plane on a stale slice does not count.
-        store.data_plane_applied.insert("dp-b".to_string(), dedicated("ns", "b", 0xbad));
+        store
+            .data_plane_applied
+            .insert("dp-b".to_string(), dedicated("ns", "b", 0xbad));
         assert!(!store.is_programmed_for(&gw("ns", "b")));
         // The aggregate is true because at least one node is current.
         assert!(store.is_programmed());
         // A data plane dedicated to `a` never programs `b`.
-        store.data_plane_applied.insert("dp-a2".to_string(), dedicated("ns", "a", 0xb));
+        store
+            .data_plane_applied
+            .insert("dp-a2".to_string(), dedicated("ns", "a", 0xb));
         assert!(!store.is_programmed_for(&gw("ns", "b")));
     }
 
@@ -1157,7 +1255,10 @@ mod tests {
         assert!(store.is_programmed_for(&gw("ns", "gw")));
 
         assert!(store.set_compiled_slice(&gw("ns", "gw"), 0xb), "changed");
-        assert!(store.is_programmed_for(&gw("ns", "gw")), "previous slice within the grace window");
+        assert!(
+            store.is_programmed_for(&gw("ns", "gw")),
+            "previous slice within the grace window"
+        );
         assert!(store.is_programmed(), "the aggregate follows the same rule");
         assert!(!store.set_compiled_slice(&gw("ns", "gw"), 0xb), "unchanged");
 
@@ -1167,8 +1268,13 @@ mod tests {
         // A slice the data plane never ran does not count, grace or not.
         assert!(store.set_compiled_slice(&gw("ns", "gw"), 0xc));
         assert!(store.set_compiled_slice(&gw("ns", "gw"), 0xd));
-        assert!(store.is_programmed_for(&gw("ns", "gw")), "0xb superseded twice but still inside the window");
-        store.data_plane_applied.insert("dp".into(), dedicated("ns", "gw", 0x999));
+        assert!(
+            store.is_programmed_for(&gw("ns", "gw")),
+            "0xb superseded twice but still inside the window"
+        );
+        store
+            .data_plane_applied
+            .insert("dp".into(), dedicated("ns", "gw", 0x999));
         assert!(!store.is_programmed_for(&gw("ns", "gw")));
     }
 
@@ -1180,16 +1286,33 @@ mod tests {
         store.record_applied("dp", gw("ns", "gw"), 0xa);
         store.set_compiled_slice(&gw("ns", "gw"), 0xb);
         // Age the superseded slice past the window.
-        let long_ago = std::time::Instant::now().checked_sub(PROGRAMMED_GRACE * 2).expect("clock");
-        for entry in store.superseded_slices.get_mut(&gw("ns", "gw")).expect("recorded").iter_mut() {
+        let long_ago = std::time::Instant::now()
+            .checked_sub(PROGRAMMED_GRACE * 2)
+            .expect("clock");
+        for entry in store
+            .superseded_slices
+            .get_mut(&gw("ns", "gw"))
+            .expect("recorded")
+            .iter_mut()
+        {
             entry.1 = long_ago;
         }
         assert!(!store.is_programmed_for(&gw("ns", "gw")));
         assert!(!store.is_programmed());
         let mut rx = store.events.subscribe();
         store.expire_programmed_grace(&gw("ns", "gw"));
-        assert_eq!(rx.try_recv().unwrap(), Event::Programmed(gw("ns", "gw")), "the lapse is announced");
-        assert!(store.superseded_slices.get(&gw("ns", "gw")).is_none_or(|v| v.is_empty()), "pruned");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Event::Programmed(gw("ns", "gw")),
+            "the lapse is announced"
+        );
+        assert!(
+            store
+                .superseded_slices
+                .get(&gw("ns", "gw"))
+                .is_none_or(|v| v.is_empty()),
+            "pruned"
+        );
         store.expire_programmed_grace(&gw("ns", "gw"));
         assert!(rx.try_recv().is_err(), "nothing left to announce");
     }
@@ -1223,12 +1346,17 @@ mod tests {
     fn test_forget_data_plane_frees_the_cap_and_may_unprogram() {
         let store = ConfigStore::new();
         store.compiled_fingerprint.store(9, Ordering::Release);
-        store.compiled_gateway_fingerprints.insert(gw("ns", "gw"), 9);
+        store
+            .compiled_gateway_fingerprints
+            .insert(gw("ns", "gw"), 9);
         assert!(store.record_applied("dp-1", gw("ns", "gw"), 9));
         assert!(store.is_programmed());
 
         store.forget_data_plane("dp-1");
-        assert!(!store.is_programmed(), "the only current data plane is gone");
+        assert!(
+            !store.is_programmed(),
+            "the only current data plane is gone"
+        );
         assert!(store.data_plane_applied.get("dp-1").is_none());
         assert!(store.accepts_data_plane("dp-replacement"));
         // Forgetting an unknown node is a no-op.
@@ -1255,7 +1383,9 @@ mod tests {
         let waiter = tokio::spawn(async move {
             matches!(events.recv().await, Ok(Event::Programmed(g)) if g == gw("ns", "gw"))
         });
-        store.compiled_gateway_fingerprints.insert(gw("ns", "gw"), 7);
+        store
+            .compiled_gateway_fingerprints
+            .insert(gw("ns", "gw"), 7);
         tokio::task::yield_now().await;
         // Stale fingerprint: recorded, not programmed, nothing to announce.
         assert!(store.record_applied("node-1", gw("ns", "gw"), 6));

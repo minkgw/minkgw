@@ -1,15 +1,15 @@
+use hashbrown::HashMap;
 use http::{HeaderName, HeaderValue};
 use log::warn;
-use hashbrown::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 
-use crate::types::*;
 use crate::pool::Pool;
 use crate::stack::StackCache;
+use crate::types::*;
 
 // ---------------------------------------------------------------------------
 // SNI mux port mapping
@@ -37,7 +37,12 @@ pub fn access_log_enabled() -> bool {
 
 /// `MINKGW_ACCESS_LOG` value → flag (`true`, `1`, `yes`, `on`; anything else off).
 pub fn access_log_from_env_value(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on"))
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        )
+    })
 }
 
 /// Scheme and listener port for a request from the socket it arrived on.
@@ -80,8 +85,8 @@ pub struct RedirectConfig {
     pub hostname: Option<String>,
     pub port: Option<u16>,
     pub path: Option<String>,
-    pub path_type: String,   // ReplaceFullPath or ReplacePrefixMatch
-    pub status_code: u16,    // 301, 302, etc.
+    pub path_type: String, // ReplaceFullPath or ReplacePrefixMatch
+    pub status_code: u16,  // 301, 302, etc.
 }
 
 /// Configuration for URL rewriting before proxying.
@@ -120,9 +125,7 @@ impl PartialEq for HeaderMatchType {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Exact, Self::Exact) => true,
-            (Self::RegularExpression(a), Self::RegularExpression(b)) => {
-                a.as_str() == b.as_str()
-            }
+            (Self::RegularExpression(a), Self::RegularExpression(b)) => a.as_str() == b.as_str(),
             _ => false,
         }
     }
@@ -157,9 +160,7 @@ impl PartialEq for QueryParamMatchType {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Exact, Self::Exact) => true,
-            (Self::RegularExpression(a), Self::RegularExpression(b)) => {
-                a.as_str() == b.as_str()
-            }
+            (Self::RegularExpression(a), Self::RegularExpression(b)) => a.as_str() == b.as_str(),
             _ => false,
         }
     }
@@ -383,9 +384,10 @@ impl HostRoutes {
         }
         // Check catch-all with extra dimensions too
         if let Some(ref ca) = self.catch_all
-            && self.extra_dimensions_match(ca, method, headers, query) {
-                return Some(ca);
-            }
+            && self.extra_dimensions_match(ca, method, headers, query)
+        {
+            return Some(ca);
+        }
         None
     }
 
@@ -418,9 +420,10 @@ impl HostRoutes {
     ) -> bool {
         // Method match: if rule specifies a method, it must match
         if let Some(ref required_method) = rule.method_match
-            && method != required_method.as_str() {
-                return false;
-            }
+            && method != required_method.as_str()
+        {
+            return false;
+        }
 
         // Header matches: ALL must match (AND logic per Gateway API spec).
         for hm in &rule.header_matches {
@@ -491,11 +494,16 @@ pub fn reset_weight_counter() {
 /// Select a backend from weighted list using deterministic round-robin.
 /// Distributes proportionally: weights [3, 2, 1] over 6 calls = 3 to A, 2 to B, 1 to C.
 /// Returns a reference to the selected WeightedBackendEntry.
-pub fn select_weighted_backend(backends: &[WeightedBackendEntry], precomputed_total: u32) -> Option<&WeightedBackendEntry> {
+pub fn select_weighted_backend(
+    backends: &[WeightedBackendEntry],
+    precomputed_total: u32,
+) -> Option<&WeightedBackendEntry> {
     if backends.is_empty() {
         return None;
     }
-    let total = if precomputed_total > 0 { precomputed_total } else {
+    let total = if precomputed_total > 0 {
+        precomputed_total
+    } else {
         backends.iter().map(|b| b.weight).sum()
     };
     if total == 0 {
@@ -593,7 +601,10 @@ pub fn spawn_mirror_request_with_timeout(
     let permit = match sem.try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
-            warn!("mirror semaphore full, skipping mirror to {}/{}:{}", mirror_namespace, mirror_service, mirror_port);
+            warn!(
+                "mirror semaphore full, skipping mirror to {}/{}:{}",
+                mirror_namespace, mirror_service, mirror_port
+            );
             return None;
         }
     };
@@ -601,13 +612,19 @@ pub fn spawn_mirror_request_with_timeout(
     let lb = match snap.lookup_pool(mirror_namespace, mirror_service, mirror_port) {
         Some(lb) => lb,
         None => {
-            warn!("no endpoints for mirror backend {}/{}:{}", mirror_namespace, mirror_service, mirror_port);
+            warn!(
+                "no endpoints for mirror backend {}/{}:{}",
+                mirror_namespace, mirror_service, mirror_port
+            );
             return None;
         }
     };
 
     let Some(backend) = lb.select() else {
-        warn!("no ready endpoints for mirror backend {}/{}:{}", mirror_namespace, mirror_service, mirror_port);
+        warn!(
+            "no ready endpoints for mirror backend {}/{}:{}",
+            mirror_namespace, mirror_service, mirror_port
+        );
         return None;
     };
 
@@ -753,7 +770,11 @@ pub struct ClientIdentity {
 
 impl ClientIdentity {
     pub fn new(cert_chain_der: Vec<Vec<u8>>, key_der: Vec<u8>) -> Self {
-        Self { cert_chain_der, key_der, stack: StackCache::default() }
+        Self {
+            cert_chain_der,
+            key_der,
+            stack: StackCache::default(),
+        }
     }
 }
 
@@ -766,7 +787,9 @@ impl Drop for ClientIdentity {
 
 impl std::fmt::Debug for ClientIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ClientIdentity").field("certs", &self.cert_chain_der.len()).finish_non_exhaustive()
+        f.debug_struct("ClientIdentity")
+            .field("certs", &self.cert_chain_der.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -836,12 +859,7 @@ impl ProxySnapshot {
     /// When `namespace` is non-empty, performs an exact namespaced lookup so
     /// same-name Services in different namespaces never collide. Falls back to
     /// the legacy `(service, port)` map only when `namespace` is empty.
-    pub fn lookup_pool(
-        &self,
-        namespace: &str,
-        service: &str,
-        port: u16,
-    ) -> Option<Arc<Pool>> {
+    pub fn lookup_pool(&self, namespace: &str, service: &str, port: u16) -> Option<Arc<Pool>> {
         if !namespace.is_empty() {
             return self
                 .namespaced_lbs
@@ -892,11 +910,7 @@ impl ProxySnapshot {
     /// any namespaced entry for `(service, port)`, failing closed if any
     /// matching entry is `Invalid`. Production routes always carry a non-empty
     /// `service_namespace` and use [`Self::lookup_backend_tls`].
-    pub fn lookup_backend_tls_by_name(
-        &self,
-        service: &str,
-        port: u16,
-    ) -> Option<&BackendTlsEntry> {
+    pub fn lookup_backend_tls_by_name(&self, service: &str, port: u16) -> Option<&BackendTlsEntry> {
         if let Some(entry) = self
             .backend_tls
             .get(&(Arc::from(""), Arc::from(service), port))
@@ -1067,7 +1081,11 @@ pub fn lookup_domain_wildcard_with_port<'a>(
 ) -> Option<&'a HostRoutes> {
     // Stack buffer for port-suffixed keys, avoiding heap allocation per dot position.
     // Max DNS hostname is 253 chars + ":" + 5-digit port = 259 bytes. 270 is safe.
-    debug_assert!(host.len() <= 253, "hostname exceeds DNS max length: {}", host.len());
+    debug_assert!(
+        host.len() <= 253,
+        "hostname exceeds DNS max length: {}",
+        host.len()
+    );
     let mut buf = [0u8; 270];
     let mut search = host;
     while let Some(dot) = search.find('.') {
@@ -1081,9 +1099,10 @@ pub fn lookup_domain_wildcard_with_port<'a>(
                 cursor.position() as usize
             };
             if let Ok(key) = std::str::from_utf8(&buf[..key_len])
-                && let Some(routes) = map.get(key) {
-                    return Some(routes);
-                }
+                && let Some(routes) = map.get(key)
+            {
+                return Some(routes);
+            }
         }
         if let Some(routes) = map.get(suffix) {
             return Some(routes);
@@ -1128,7 +1147,7 @@ pub fn cors_origin_matches(allow_origins: &[String], origin: &str) -> bool {
         // Wildcard matching: e.g. "https://*.bar.com" matches "https://www.bar.com"
         // Find the * in the pattern and split into prefix + suffix
         if let Some(star_pos) = allowed.find('*') {
-            let prefix = &allowed[..star_pos];    // e.g. "https://"
+            let prefix = &allowed[..star_pos]; // e.g. "https://"
             let suffix = &allowed[star_pos + 1..]; // e.g. ".bar.com"
             if origin.starts_with(prefix) && origin[prefix.len()..].ends_with(suffix) {
                 // Ensure the wildcard matched at least something
@@ -1146,7 +1165,11 @@ pub fn cors_origin_matches(allow_origins: &[String], origin: &str) -> bool {
 /// When allowCredentials is true and wildcard origins are used, echo the specific origin
 /// (per W3C spec: credentialed requests cannot use "*" as Allow-Origin).
 /// When allowCredentials is false and "*" is in allow_origins, may return "*" or the origin.
-pub fn cors_allow_origin_value<'a>(cors: &CorsConfig, origin: &'a str, has_credentials: bool) -> std::borrow::Cow<'a, str> {
+pub fn cors_allow_origin_value<'a>(
+    cors: &CorsConfig,
+    origin: &'a str,
+    has_credentials: bool,
+) -> std::borrow::Cow<'a, str> {
     if cors.allow_credentials || has_credentials {
         // When credentials are present (Cookie, Authorization) or allowCredentials
         // is true, MUST echo the specific origin — never "*" (W3C CORS spec).
@@ -1160,7 +1183,11 @@ pub fn cors_allow_origin_value<'a>(cors: &CorsConfig, origin: &'a str, has_crede
 
 /// Build the Allow-Methods header value for preflight responses.
 /// Uses the pre-joined string to avoid per-request allocation.
-pub fn cors_methods_value<'a>(allow_methods: &[String], pre_joined: &'a str, requested_method: &'a str) -> &'a str {
+pub fn cors_methods_value<'a>(
+    allow_methods: &[String],
+    pre_joined: &'a str,
+    requested_method: &'a str,
+) -> &'a str {
     if allow_methods.is_empty() {
         return "";
     }
@@ -1173,7 +1200,11 @@ pub fn cors_methods_value<'a>(allow_methods: &[String], pre_joined: &'a str, req
 
 /// Build the Allow-Headers header value for preflight responses.
 /// Uses the pre-joined string to avoid per-request allocation.
-pub fn cors_headers_value<'a>(allow_headers: &[String], pre_joined: &'a str, requested_headers: &'a str) -> &'a str {
+pub fn cors_headers_value<'a>(
+    allow_headers: &[String],
+    pre_joined: &'a str,
+    requested_headers: &'a str,
+) -> &'a str {
     if allow_headers.is_empty() {
         return "";
     }
@@ -1278,13 +1309,11 @@ pub fn build_route_map(
                 .and_then(|t| t.sni.as_deref())
                 .unwrap_or(&spec.service_name)
                 .into();
-            let upstream_verify = spec
-                .tls
-                .as_ref()
-                .is_none_or(|t| t.verify_cert);
+            let upstream_verify = spec.tls.as_ref().is_none_or(|t| t.verify_cert);
 
             let (req_add, req_set, req_remove) = parse_header_mutations_full(&spec.request_headers);
-            let (resp_add, resp_set, resp_remove) = parse_header_mutations_full(&spec.response_headers);
+            let (resp_add, resp_set, resp_remove) =
+                parse_header_mutations_full(&spec.response_headers);
             let req_add = Arc::new(req_add);
             let req_set = Arc::new(req_set);
             let req_remove = Arc::new(req_remove);
@@ -1292,38 +1321,36 @@ pub fn build_route_map(
             let resp_set = Arc::new(resp_set);
             let resp_remove = Arc::new(resp_remove);
 
-            let make_route = |path: Arc<str>, match_type: PathMatchType| {
-                PathRoute {
-                    path,
-                    match_type,
-                    service_namespace: Arc::from(""),
-                    service_name: Arc::from(spec.service_name.as_str()),
-                    port: spec.port,
-                    max_retries: spec.retries.unwrap_or(0),
-                    upstream_tls,
-                    upstream_sni: Arc::clone(&upstream_sni),
-                    upstream_verify,
-                    protocol: spec.protocol,
-                    request_headers_add: Arc::clone(&req_add),
-                    request_headers_set: Arc::clone(&req_set),
-                    request_headers_remove: Arc::clone(&req_remove),
-                    response_headers_add: Arc::clone(&resp_add),
-                    response_headers_set: Arc::clone(&resp_set),
-                    response_headers_remove: Arc::clone(&resp_remove),
-                    header_matches: Vec::new(),
-                    method_match: None,
-                    query_param_matches: Vec::new(),
-                    redirect: None,
-                    url_rewrite: None,
-                    listener_name: Arc::from(""),
-                    mirror_backends: Vec::new(),
-                    weighted_backends: Vec::new(),
-                    request_timeout: None,
-                    backend_request_timeout: None,
-                    cors: None,
-                    retry_codes: Arc::new(Vec::new()),
-                    total_weight: 0,
-                }
+            let make_route = |path: Arc<str>, match_type: PathMatchType| PathRoute {
+                path,
+                match_type,
+                service_namespace: Arc::from(""),
+                service_name: Arc::from(spec.service_name.as_str()),
+                port: spec.port,
+                max_retries: spec.retries.unwrap_or(0),
+                upstream_tls,
+                upstream_sni: Arc::clone(&upstream_sni),
+                upstream_verify,
+                protocol: spec.protocol,
+                request_headers_add: Arc::clone(&req_add),
+                request_headers_set: Arc::clone(&req_set),
+                request_headers_remove: Arc::clone(&req_remove),
+                response_headers_add: Arc::clone(&resp_add),
+                response_headers_set: Arc::clone(&resp_set),
+                response_headers_remove: Arc::clone(&resp_remove),
+                header_matches: Vec::new(),
+                method_match: None,
+                query_param_matches: Vec::new(),
+                redirect: None,
+                url_rewrite: None,
+                listener_name: Arc::from(""),
+                mirror_backends: Vec::new(),
+                weighted_backends: Vec::new(),
+                request_timeout: None,
+                backend_request_timeout: None,
+                cors: None,
+                retry_codes: Arc::new(Vec::new()),
+                total_weight: 0,
             };
 
             let has_paths = spec.paths.as_ref().is_some_and(|v| !v.is_empty());
@@ -1348,7 +1375,9 @@ pub fn build_route_map(
         // Per Gateway API spec, routes with more header matches are more
         // specific and should be checked before less-specific routes.
         prefix_rules.sort_by(|a, b| {
-            b.path.len().cmp(&a.path.len())
+            b.path
+                .len()
+                .cmp(&a.path.len())
                 .then_with(|| b.header_matches.len().cmp(&a.header_matches.len()))
         });
 
@@ -1357,7 +1386,10 @@ pub fn build_route_map(
         let mut exact_map: HashMap<Arc<str>, Vec<PathRoute>> = HashMap::new();
         exact_rules.sort_by_key(|r| std::cmp::Reverse(r.header_matches.len()));
         for rule in exact_rules {
-            exact_map.entry(Arc::clone(&rule.path)).or_default().push(rule);
+            exact_map
+                .entry(Arc::clone(&rule.path))
+                .or_default()
+                .push(rule);
         }
 
         route_map.insert(
@@ -1433,8 +1465,12 @@ mod tests {
             N: TryInto<HeaderName>,
             V: TryInto<HeaderValue>,
         {
-            let name = name.try_into().map_err(|_| "invalid header name".to_string())?;
-            let value = value.try_into().map_err(|_| "invalid header value".to_string())?;
+            let name = name
+                .try_into()
+                .map_err(|_| "invalid header name".to_string())?;
+            let value = value
+                .try_into()
+                .map_err(|_| "invalid header value".to_string())?;
             self.headers.insert(name, value);
             Ok(())
         }
@@ -1468,12 +1504,19 @@ mod tests {
         for rule in rules {
             match rule.match_type {
                 PathMatchType::Exact => {
-                    exact_map.entry(Arc::clone(&rule.path)).or_default().push(rule);
+                    exact_map
+                        .entry(Arc::clone(&rule.path))
+                        .or_default()
+                        .push(rule);
                 }
                 _ => prefix_rules.push(rule),
             }
         }
-        HostRoutes { exact_map, rules: prefix_rules, catch_all }
+        HostRoutes {
+            exact_map,
+            rules: prefix_rules,
+            catch_all,
+        }
     }
 
     #[test]
@@ -1505,10 +1548,7 @@ mod tests {
 
     #[test]
     fn trailing_slash_prefix_matches() {
-        let routes = make_host_routes(
-            vec![make_path_route("/api/", PathMatchType::Prefix)],
-            None,
-        );
+        let routes = make_host_routes(vec![make_path_route("/api/", PathMatchType::Prefix)], None);
         assert!(routes.match_path("/api/foo").is_some());
     }
 
@@ -1524,19 +1564,13 @@ mod tests {
 
     #[test]
     fn no_match_and_no_catch_all_returns_none() {
-        let routes = make_host_routes(
-            vec![make_path_route("/api", PathMatchType::Exact)],
-            None,
-        );
+        let routes = make_host_routes(vec![make_path_route("/api", PathMatchType::Exact)], None);
         assert!(routes.match_path("/other").is_none());
     }
 
     #[test]
     fn prefix_boundary_no_partial_match() {
-        let routes = make_host_routes(
-            vec![make_path_route("/api", PathMatchType::Prefix)],
-            None,
-        );
+        let routes = make_host_routes(vec![make_path_route("/api", PathMatchType::Prefix)], None);
         assert!(routes.match_path("/apiary").is_none());
     }
 
@@ -1577,12 +1611,18 @@ mod tests {
     fn test_wildcard_routes_stored_separately() {
         let mut crd_map = HashMap::new();
         crd_map.insert("wildcard".to_string(), make_spec("*", "fallback-svc", 8080));
-        crd_map.insert("explicit".to_string(), make_spec("api.example.com", "api-svc", 8080));
+        crd_map.insert(
+            "explicit".to_string(),
+            make_spec("api.example.com", "api-svc", 8080),
+        );
 
         let (routes, wildcard) = build_route_map(&crd_map);
 
         // Wildcard should NOT be in the HashMap
-        assert!(!routes.contains_key("*"), "wildcard must not be in explicit routes");
+        assert!(
+            !routes.contains_key("*"),
+            "wildcard must not be in explicit routes"
+        );
         assert!(routes.contains_key("api.example.com"));
         // Wildcard should be in the separate Option
         assert!(wildcard.is_some(), "wildcard must be returned separately");
@@ -1606,7 +1646,10 @@ mod tests {
     fn test_explicit_host_takes_priority_over_wildcard() {
         let mut crd_map = HashMap::new();
         crd_map.insert("wildcard".to_string(), make_spec("*", "fallback-svc", 8080));
-        crd_map.insert("explicit".to_string(), make_spec("api.example.com", "api-svc", 9090));
+        crd_map.insert(
+            "explicit".to_string(),
+            make_spec("api.example.com", "api-svc", 9090),
+        );
 
         let (routes, wildcard) = build_route_map(&crd_map);
 
@@ -1832,7 +1875,11 @@ mod tests {
     // Multi-dimensional matching tests (Gateway API Core)
     // -----------------------------------------------------------------------
 
-    fn make_path_route_with_method(path: &str, match_type: PathMatchType, method: http::Method) -> PathRoute {
+    fn make_path_route_with_method(
+        path: &str,
+        match_type: PathMatchType,
+        method: http::Method,
+    ) -> PathRoute {
         let mut route = make_path_route(path, match_type);
         route.method_match = Some(method);
         route
@@ -1875,7 +1922,10 @@ mod tests {
         headers.insert("x-custom", HeaderValue::from_static("expected-value"));
 
         let matched = routes.match_request("/api/test", "GET", &headers, None);
-        assert!(matched.is_some(), "should match when header is present with correct value");
+        assert!(
+            matched.is_some(),
+            "should match when header is present with correct value"
+        );
     }
 
     #[test]
@@ -1893,7 +1943,10 @@ mod tests {
 
         let headers = http::HeaderMap::new();
         let matched = routes.match_request("/api/test", "GET", &headers, None);
-        assert!(matched.is_none(), "should NOT match when required header is missing");
+        assert!(
+            matched.is_none(),
+            "should NOT match when required header is missing"
+        );
     }
 
     #[test]
@@ -1913,7 +1966,10 @@ mod tests {
         headers.insert("x-custom", HeaderValue::from_static("wrong-value"));
 
         let matched = routes.match_request("/api/test", "GET", &headers, None);
-        assert!(matched.is_none(), "should NOT match when header has wrong value");
+        assert!(
+            matched.is_none(),
+            "should NOT match when header has wrong value"
+        );
     }
 
     #[test]
@@ -1931,7 +1987,10 @@ mod tests {
         let routes = make_host_routes(vec![route], None);
 
         let matched = routes.match_request("/api/test", "POST", &http::HeaderMap::new(), None);
-        assert!(matched.is_none(), "should NOT match POST when route requires GET");
+        assert!(
+            matched.is_none(),
+            "should NOT match POST when route requires GET"
+        );
     }
 
     #[test]
@@ -1953,7 +2012,10 @@ mod tests {
             &http::HeaderMap::new(),
             Some("version=v2&other=foo"),
         );
-        assert!(matched.is_some(), "should match when query param is present");
+        assert!(
+            matched.is_some(),
+            "should match when query param is present"
+        );
     }
 
     #[test]
@@ -1975,7 +2037,10 @@ mod tests {
             &http::HeaderMap::new(),
             Some("other=foo"),
         );
-        assert!(matched.is_none(), "should NOT match when required query param is missing");
+        assert!(
+            matched.is_none(),
+            "should NOT match when required query param is missing"
+        );
     }
 
     #[test]
@@ -1989,7 +2054,10 @@ mod tests {
 
         assert!(matched_old.is_some());
         assert!(matched_new.is_some());
-        assert_eq!(matched_old.unwrap().path.as_ref(), matched_new.unwrap().path.as_ref());
+        assert_eq!(
+            matched_old.unwrap().path.as_ref(),
+            matched_new.unwrap().path.as_ref()
+        );
     }
 
     #[test]
@@ -2016,7 +2084,10 @@ mod tests {
         let mut headers = http::HeaderMap::new();
         headers.insert("x-first", HeaderValue::from_static("a"));
         let matched = routes.match_request("/api", "GET", &headers, None);
-        assert!(matched.is_none(), "should NOT match with only one of two required headers");
+        assert!(
+            matched.is_none(),
+            "should NOT match with only one of two required headers"
+        );
 
         // Both headers present -- should match
         headers.insert("x-second", HeaderValue::from_static("b"));
@@ -2056,7 +2127,10 @@ mod tests {
             path: Some("/new/path".to_string()),
             path_type: "ReplaceFullPath".to_string(),
         });
-        assert_eq!(route.rewrite_path("/old/anything"), Some("/new/path".to_string()));
+        assert_eq!(
+            route.rewrite_path("/old/anything"),
+            Some("/new/path".to_string())
+        );
     }
 
     #[test]
@@ -2067,7 +2141,10 @@ mod tests {
             path: Some("/new".to_string()),
             path_type: "ReplacePrefixMatch".to_string(),
         });
-        assert_eq!(route.rewrite_path("/old/sub/path"), Some("/new/sub/path".to_string()));
+        assert_eq!(
+            route.rewrite_path("/old/sub/path"),
+            Some("/new/sub/path".to_string())
+        );
     }
 
     #[test]
@@ -2084,7 +2161,10 @@ mod tests {
             path: None,
             path_type: String::new(),
         });
-        assert_eq!(route.rewrite_hostname().map(|s| s.as_ref()), Some("new-host.example.com"));
+        assert_eq!(
+            route.rewrite_hostname().map(|s| s.as_ref()),
+            Some("new-host.example.com")
+        );
     }
 
     #[test]
@@ -2128,12 +2208,19 @@ mod tests {
         let routes = make_host_routes(vec![route], None);
 
         let mut headers = http::HeaderMap::new();
-        headers.insert(http::header::AUTHORIZATION, "Bearer mytoken123".parse().unwrap());
+        headers.insert(
+            http::header::AUTHORIZATION,
+            "Bearer mytoken123".parse().unwrap(),
+        );
         assert!(routes.match_request("/", "GET", &headers, None).is_some());
 
         let mut bad_headers = http::HeaderMap::new();
         bad_headers.insert(http::header::AUTHORIZATION, "Basic abc".parse().unwrap());
-        assert!(routes.match_request("/", "GET", &bad_headers, None).is_none());
+        assert!(
+            routes
+                .match_request("/", "GET", &bad_headers, None)
+                .is_none()
+        );
     }
 
     #[test]
@@ -2151,15 +2238,27 @@ mod tests {
         let mut headers = http::HeaderMap::new();
         headers.insert("x-api-version", "v1.0".parse().unwrap());
         // Both match
-        assert!(routes.match_request("/api/v1/users", "GET", &headers, None).is_some());
+        assert!(
+            routes
+                .match_request("/api/v1/users", "GET", &headers, None)
+                .is_some()
+        );
 
         // Path matches but header doesn't
         let mut bad_headers = http::HeaderMap::new();
         bad_headers.insert("x-api-version", "latest".parse().unwrap());
-        assert!(routes.match_request("/api/v1/users", "GET", &bad_headers, None).is_none());
+        assert!(
+            routes
+                .match_request("/api/v1/users", "GET", &bad_headers, None)
+                .is_none()
+        );
 
         // Header matches but path doesn't
-        assert!(routes.match_request("/web/page", "GET", &headers, None).is_none());
+        assert!(
+            routes
+                .match_request("/web/page", "GET", &headers, None)
+                .is_none()
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -2203,9 +2302,7 @@ mod tests {
     #[test]
     fn weighted_backend_single_backend() {
         reset_weight_counter();
-        let backends = vec![
-            make_weighted_backend("only-svc", 8080, 1),
-        ];
+        let backends = vec![make_weighted_backend("only-svc", 8080, 1)];
         let selected = select_weighted_backend(&backends, 0).unwrap();
         assert_eq!(selected.service_name.as_ref(), "only-svc");
         assert_eq!(selected.port, 8080);
@@ -2222,7 +2319,10 @@ mod tests {
             let selected = select_weighted_backend(&backends, 0).unwrap();
             *counts.entry(selected.service_name.as_ref()).or_default() += 1;
         }
-        assert_eq!(counts["svc-a"], counts["svc-b"], "equal weights should distribute evenly over full cycles");
+        assert_eq!(
+            counts["svc-a"], counts["svc-b"],
+            "equal weights should distribute evenly over full cycles"
+        );
     }
 
     #[test]
@@ -2307,9 +2407,21 @@ mod tests {
             },
         ];
         assert_eq!(route.mirror_backends.len(), 2);
-        assert_eq!(route.mirror_backends[0].service_name.as_ref(), "mirror-svc-1");
-        assert_eq!(route.mirror_backends[1].service_name.as_ref(), "mirror-svc-2");
-        assert_eq!((route.mirror_backends[1].numerator, route.mirror_backends[1].denominator), (50, 100));
+        assert_eq!(
+            route.mirror_backends[0].service_name.as_ref(),
+            "mirror-svc-1"
+        );
+        assert_eq!(
+            route.mirror_backends[1].service_name.as_ref(),
+            "mirror-svc-2"
+        );
+        assert_eq!(
+            (
+                route.mirror_backends[1].numerator,
+                route.mirror_backends[1].denominator
+            ),
+            (50, 100)
+        );
     }
 
     #[test]
@@ -2378,7 +2490,9 @@ mod tests {
         // Request without the header -> should NOT match
         let empty_headers = http::HeaderMap::new();
         assert!(
-            routes.match_request("/", "GET", &empty_headers, None).is_none(),
+            routes
+                .match_request("/", "GET", &empty_headers, None)
+                .is_none(),
             "route with header requirement should not match request without that header"
         );
 
@@ -2416,19 +2530,25 @@ mod tests {
         // Blue header -> blue-svc
         let mut blue_headers = http::HeaderMap::new();
         blue_headers.insert("color", http::HeaderValue::from_static("blue"));
-        let matched = routes.match_request("/", "GET", &blue_headers, None).unwrap();
+        let matched = routes
+            .match_request("/", "GET", &blue_headers, None)
+            .unwrap();
         assert_eq!(matched.service_name.as_ref(), "blue-svc");
 
         // Green header -> green-svc
         let mut green_headers = http::HeaderMap::new();
         green_headers.insert("color", http::HeaderValue::from_static("green"));
-        let matched = routes.match_request("/", "GET", &green_headers, None).unwrap();
+        let matched = routes
+            .match_request("/", "GET", &green_headers, None)
+            .unwrap();
         assert_eq!(matched.service_name.as_ref(), "green-svc");
 
         // No header -> no match
         let empty_headers = http::HeaderMap::new();
         assert!(
-            routes.match_request("/", "GET", &empty_headers, None).is_none(),
+            routes
+                .match_request("/", "GET", &empty_headers, None)
+                .is_none(),
             "no header should not match either route"
         );
     }
@@ -2446,7 +2566,10 @@ mod tests {
             make_host_routes(vec![make_path_route("/", PathMatchType::Prefix)], None),
         );
         let result = lookup_domain_wildcard("foo.bar.com", &map);
-        assert!(result.is_some(), "foo.bar.com should match wildcard .bar.com");
+        assert!(
+            result.is_some(),
+            "foo.bar.com should match wildcard .bar.com"
+        );
     }
 
     #[test]
@@ -2458,7 +2581,10 @@ mod tests {
             make_host_routes(vec![make_path_route("/", PathMatchType::Prefix)], None),
         );
         let result = lookup_domain_wildcard("a.b.bar.com", &map);
-        assert!(result.is_some(), "a.b.bar.com should match wildcard .bar.com");
+        assert!(
+            result.is_some(),
+            "a.b.bar.com should match wildcard .bar.com"
+        );
     }
 
     #[test]
@@ -2471,7 +2597,10 @@ mod tests {
             make_host_routes(vec![make_path_route("/", PathMatchType::Prefix)], None),
         );
         let result = lookup_domain_wildcard("bar.com", &map);
-        assert!(result.is_none(), "bar.com (apex) should NOT match wildcard .bar.com");
+        assert!(
+            result.is_none(),
+            "bar.com (apex) should NOT match wildcard .bar.com"
+        );
     }
 
     #[test]
@@ -2582,12 +2711,16 @@ mod tests {
 
         // Request to /one -> exact match (no headers needed)
         let empty_headers = http::HeaderMap::new();
-        let matched = routes.match_request("/one", "GET", &empty_headers, None).unwrap();
+        let matched = routes
+            .match_request("/one", "GET", &empty_headers, None)
+            .unwrap();
         assert_eq!(matched.path.as_ref(), "/one");
 
         // Request to / without headers -> no match (prefix "/" requires header)
         assert!(
-            routes.match_request("/", "GET", &empty_headers, None).is_none(),
+            routes
+                .match_request("/", "GET", &empty_headers, None)
+                .is_none(),
             "prefix / with header requirement should not match without the header"
         );
 
@@ -2607,9 +2740,9 @@ mod tests {
     /// `original_scheme` and `original_port` simulate the listener context.
     fn build_redirect_location(
         redirect: &RedirectConfig,
-        route_path: &str,        // the PathRoute.path (matched prefix)
-        request_path: &str,      // the original request path
-        request_host: &str,      // the Host header from the request
+        route_path: &str,   // the PathRoute.path (matched prefix)
+        request_path: &str, // the original request path
+        request_host: &str, // the Host header from the request
     ) -> String {
         build_redirect_location_full(redirect, route_path, request_path, request_host, "http", 80)
     }
@@ -2660,7 +2793,10 @@ mod tests {
                 "ReplacePrefixMatch" => {
                     if let Some(suffix) = request_path.strip_prefix(route_path) {
                         location.push_str(redir_path);
-                        if !redir_path.ends_with('/') && !suffix.starts_with('/') && !suffix.is_empty() {
+                        if !redir_path.ends_with('/')
+                            && !suffix.starts_with('/')
+                            && !suffix.is_empty()
+                        {
                             location.push('/');
                         }
                         location.push_str(suffix);
@@ -2727,8 +2863,14 @@ mod tests {
             "original.example.com",
         );
         // Should contain example.org as host, preserve original path
-        assert!(location.contains("example.org"), "Location should contain redirect host");
-        assert!(location.ends_with("/hostname-redirect"), "Location should preserve path");
+        assert!(
+            location.contains("example.org"),
+            "Location should contain redirect host"
+        );
+        assert!(
+            location.ends_with("/hostname-redirect"),
+            "Location should preserve path"
+        );
         assert_eq!(location, "http://example.org/hostname-redirect");
     }
 
@@ -2782,8 +2924,11 @@ mod tests {
             "/original-prefix/lemon",
             "gateway.example.com",
         );
-        assert!(location.contains("/replacement-prefix/lemon"),
-            "Expected /replacement-prefix/lemon in Location, got: {}", location);
+        assert!(
+            location.contains("/replacement-prefix/lemon"),
+            "Expected /replacement-prefix/lemon in Location, got: {}",
+            location
+        );
     }
 
     #[test]
@@ -2806,8 +2951,11 @@ mod tests {
             "/full/path/original",
             "gateway.example.com",
         );
-        assert!(location.ends_with("/full-path-replacement"),
-            "Expected Location to end with /full-path-replacement, got: {}", location);
+        assert!(
+            location.ends_with("/full-path-replacement"),
+            "Expected Location to end with /full-path-replacement, got: {}",
+            location
+        );
     }
 
     #[test]
@@ -2854,8 +3002,11 @@ mod tests {
             "/path-and-status",
             "gateway.example.com",
         );
-        assert!(location.ends_with("/replacement-prefix"),
-            "Expected path /replacement-prefix, got: {}", location);
+        assert!(
+            location.ends_with("/replacement-prefix"),
+            "Expected path /replacement-prefix, got: {}",
+            location
+        );
     }
 
     #[test]
@@ -2902,8 +3053,11 @@ mod tests {
             "/full-path-and-status",
             "gateway.example.com",
         );
-        assert!(location.ends_with("/replacement-full"),
-            "Expected path /replacement-full, got: {}", location);
+        assert!(
+            location.ends_with("/replacement-full"),
+            "Expected path /replacement-full, got: {}",
+            location
+        );
     }
 
     // =======================================================================
@@ -2978,7 +3132,11 @@ mod tests {
             "/port-and-status",
             "gateway.example.com",
         );
-        assert!(location.contains(":8083"), "Expected port 8083 in Location, got: {}", location);
+        assert!(
+            location.contains(":8083"),
+            "Expected port 8083 in Location, got: {}",
+            location
+        );
     }
 
     #[test]
@@ -2993,7 +3151,8 @@ mod tests {
             path_type: String::new(),
             status_code: 302,
         };
-        let route = make_redirect_route("/port-and-host-and-status", PathMatchType::Prefix, redirect);
+        let route =
+            make_redirect_route("/port-and-host-and-status", PathMatchType::Prefix, redirect);
         assert_eq!(route.redirect.as_ref().unwrap().status_code, 302);
 
         let location = build_redirect_location(
@@ -3030,8 +3189,11 @@ mod tests {
             "/scheme",
             "gateway.example.com",
         );
-        assert!(location.starts_with("https://"),
-            "Expected https scheme, got: {}", location);
+        assert!(
+            location.starts_with("https://"),
+            "Expected https scheme, got: {}",
+            location
+        );
         assert_eq!(location, "https://gateway.example.com/scheme");
     }
 
@@ -3079,7 +3241,11 @@ mod tests {
             "/scheme-and-status",
             "gateway.example.com",
         );
-        assert!(location.starts_with("https://"), "Expected https scheme, got: {}", location);
+        assert!(
+            location.starts_with("https://"),
+            "Expected https scheme, got: {}",
+            location
+        );
     }
 
     #[test]
@@ -3094,7 +3260,11 @@ mod tests {
             path_type: String::new(),
             status_code: 302,
         };
-        let route = make_redirect_route("/scheme-and-host-and-status", PathMatchType::Prefix, redirect);
+        let route = make_redirect_route(
+            "/scheme-and-host-and-status",
+            PathMatchType::Prefix,
+            redirect,
+        );
         assert_eq!(route.redirect.as_ref().unwrap().status_code, 302);
 
         let location = build_redirect_location(
@@ -3122,9 +3292,19 @@ mod tests {
         };
         let route = make_rewrite_route("/one", PathMatchType::Prefix, rewrite);
 
-        assert!(!route.has_redirect(), "rewrite route should not be a redirect");
-        assert_eq!(route.rewrite_hostname().map(|s| s.as_ref()), Some("one.example.org"));
-        assert_eq!(route.rewrite_path("/one"), None, "no path rewrite configured");
+        assert!(
+            !route.has_redirect(),
+            "rewrite route should not be a redirect"
+        );
+        assert_eq!(
+            route.rewrite_hostname().map(|s| s.as_ref()),
+            Some("one.example.org")
+        );
+        assert_eq!(
+            route.rewrite_path("/one"),
+            None,
+            "no path rewrite configured"
+        );
     }
 
     #[test]
@@ -3138,7 +3318,10 @@ mod tests {
         };
         let route = make_rewrite_route("/", PathMatchType::Prefix, rewrite);
 
-        assert_eq!(route.rewrite_hostname().map(|s| s.as_ref()), Some("example.org"));
+        assert_eq!(
+            route.rewrite_hostname().map(|s| s.as_ref()),
+            Some("example.org")
+        );
         assert_eq!(route.rewrite_path("/two"), None);
     }
 
@@ -3152,8 +3335,15 @@ mod tests {
             path: None,
             path_type: String::new(),
         };
-        let route = make_rewrite_route("/rewrite-host-and-modify-headers", PathMatchType::Prefix, rewrite);
-        assert_eq!(route.rewrite_hostname().map(|s| s.as_ref()), Some("test.example.org"));
+        let route = make_rewrite_route(
+            "/rewrite-host-and-modify-headers",
+            PathMatchType::Prefix,
+            rewrite,
+        );
+        assert_eq!(
+            route.rewrite_hostname().map(|s| s.as_ref()),
+            Some("test.example.org")
+        );
     }
 
     // =======================================================================
@@ -3230,7 +3420,11 @@ mod tests {
             path: Some("/test".to_string()),
             path_type: "ReplaceFullPath".to_string(),
         };
-        let route = make_rewrite_route("/full/rewrite-path-and-modify-headers", PathMatchType::Prefix, rewrite);
+        let route = make_rewrite_route(
+            "/full/rewrite-path-and-modify-headers",
+            PathMatchType::Prefix,
+            rewrite,
+        );
 
         let result = route.rewrite_path("/full/rewrite-path-and-modify-headers/test");
         assert_eq!(result, Some("/test".to_string()));
@@ -3245,7 +3439,11 @@ mod tests {
             path: Some("/prefix".to_string()),
             path_type: "ReplacePrefixMatch".to_string(),
         };
-        let route = make_rewrite_route("/prefix/rewrite-path-and-modify-headers", PathMatchType::Prefix, rewrite);
+        let route = make_rewrite_route(
+            "/prefix/rewrite-path-and-modify-headers",
+            PathMatchType::Prefix,
+            rewrite,
+        );
 
         let result = route.rewrite_path("/prefix/rewrite-path-and-modify-headers/one");
         assert_eq!(result, Some("/prefix/one".to_string()));
@@ -3439,7 +3637,8 @@ mod tests {
             path_type: String::new(),
             status_code: 302,
         };
-        let route = make_redirect_route("/scheme-nil-and-port-nil", PathMatchType::Prefix, redirect);
+        let route =
+            make_redirect_route("/scheme-nil-and-port-nil", PathMatchType::Prefix, redirect);
         let location = build_redirect_location_full(
             route.redirect.as_ref().unwrap(),
             "/scheme-nil-and-port-nil",
@@ -3462,7 +3661,8 @@ mod tests {
             path_type: String::new(),
             status_code: 302,
         };
-        let route = make_redirect_route("/scheme-nil-and-port-8080", PathMatchType::Prefix, redirect);
+        let route =
+            make_redirect_route("/scheme-nil-and-port-8080", PathMatchType::Prefix, redirect);
         let location = build_redirect_location_full(
             route.redirect.as_ref().unwrap(),
             "/scheme-nil-and-port-8080",
@@ -3485,7 +3685,11 @@ mod tests {
             path_type: String::new(),
             status_code: 302,
         };
-        let route = make_redirect_route("/scheme-https-and-port-nil", PathMatchType::Prefix, redirect);
+        let route = make_redirect_route(
+            "/scheme-https-and-port-nil",
+            PathMatchType::Prefix,
+            redirect,
+        );
         let location = build_redirect_location_full(
             route.redirect.as_ref().unwrap(),
             "/scheme-https-and-port-nil",
@@ -3508,7 +3712,8 @@ mod tests {
             path_type: String::new(),
             status_code: 302,
         };
-        let route = make_redirect_route("/scheme-nil-and-port-nil", PathMatchType::Prefix, redirect);
+        let route =
+            make_redirect_route("/scheme-nil-and-port-nil", PathMatchType::Prefix, redirect);
         let location = build_redirect_location_full(
             route.redirect.as_ref().unwrap(),
             "/scheme-nil-and-port-nil",
@@ -3554,7 +3759,11 @@ mod tests {
             path_type: String::new(),
             status_code: 302,
         };
-        let route = make_redirect_route("/scheme-https-and-port-nil", PathMatchType::Prefix, redirect);
+        let route = make_redirect_route(
+            "/scheme-https-and-port-nil",
+            PathMatchType::Prefix,
+            redirect,
+        );
         let location = build_redirect_location_full(
             route.redirect.as_ref().unwrap(),
             "/scheme-https-and-port-nil",
@@ -3577,7 +3786,8 @@ mod tests {
             path_type: String::new(),
             status_code: 302,
         };
-        let route = make_redirect_route("/scheme-nil-and-port-nil", PathMatchType::Prefix, redirect);
+        let route =
+            make_redirect_route("/scheme-nil-and-port-nil", PathMatchType::Prefix, redirect);
         let location = build_redirect_location_full(
             route.redirect.as_ref().unwrap(),
             "/scheme-nil-and-port-nil",
@@ -3600,7 +3810,8 @@ mod tests {
             path_type: String::new(),
             status_code: 302,
         };
-        let route = make_redirect_route("/scheme-nil-and-port-8443", PathMatchType::Prefix, redirect);
+        let route =
+            make_redirect_route("/scheme-nil-and-port-8443", PathMatchType::Prefix, redirect);
         let location = build_redirect_location_full(
             route.redirect.as_ref().unwrap(),
             "/scheme-nil-and-port-8443",
@@ -3609,7 +3820,10 @@ mod tests {
             "https",
             443,
         );
-        assert_eq!(location, "https://example.org:8443/scheme-nil-and-port-8443");
+        assert_eq!(
+            location,
+            "https://example.org:8443/scheme-nil-and-port-8443"
+        );
     }
 
     #[test]
@@ -3623,7 +3837,8 @@ mod tests {
             path_type: String::new(),
             status_code: 302,
         };
-        let route = make_redirect_route("/scheme-http-and-port-nil", PathMatchType::Prefix, redirect);
+        let route =
+            make_redirect_route("/scheme-http-and-port-nil", PathMatchType::Prefix, redirect);
         let location = build_redirect_location_full(
             route.redirect.as_ref().unwrap(),
             "/scheme-http-and-port-nil",
@@ -3646,7 +3861,11 @@ mod tests {
             path_type: String::new(),
             status_code: 302,
         };
-        let route = make_redirect_route("/scheme-http-and-port-8080", PathMatchType::Prefix, redirect);
+        let route = make_redirect_route(
+            "/scheme-http-and-port-8080",
+            PathMatchType::Prefix,
+            redirect,
+        );
         let location = build_redirect_location_full(
             route.redirect.as_ref().unwrap(),
             "/scheme-http-and-port-8080",
@@ -3655,7 +3874,10 @@ mod tests {
             "https",
             443,
         );
-        assert_eq!(location, "http://example.org:8080/scheme-http-and-port-8080");
+        assert_eq!(
+            location,
+            "http://example.org:8080/scheme-http-and-port-8080"
+        );
     }
 
     // =======================================================================
@@ -3678,7 +3900,8 @@ mod tests {
             path_type: String::new(),
             status_code: 302,
         };
-        let route = make_redirect_route("/scheme-nil-and-port-nil", PathMatchType::Prefix, redirect);
+        let route =
+            make_redirect_route("/scheme-nil-and-port-nil", PathMatchType::Prefix, redirect);
         let (effective_scheme, effective_port) = listener_scheme_and_port(443, true);
         let location = build_redirect_location_full(
             route.redirect.as_ref().unwrap(),
@@ -3724,7 +3947,10 @@ mod tests {
         let matched = routes.match_path("/redirect-me/something").unwrap();
         assert!(matched.has_redirect());
         assert_eq!(matched.redirect.as_ref().unwrap().status_code, 302);
-        assert_eq!(matched.redirect.as_ref().unwrap().hostname.as_deref(), Some("example.org"));
+        assert_eq!(
+            matched.redirect.as_ref().unwrap().hostname.as_deref(),
+            Some("example.org")
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -3834,7 +4060,11 @@ mod tests {
         // comma-append if header exists, insert if not
         for (name, value) in &adds {
             if let Some(existing) = req.headers.get(name) {
-                let new_val = format!("{},{}", existing.to_str().unwrap_or(""), value.to_str().unwrap_or(""));
+                let new_val = format!(
+                    "{},{}",
+                    existing.to_str().unwrap_or(""),
+                    value.to_str().unwrap_or("")
+                );
                 req.insert_header(name.clone(), &new_val).unwrap();
             } else {
                 req.insert_header(name.clone(), value).unwrap();
@@ -3860,7 +4090,11 @@ mod tests {
 
         for (name, value) in &adds {
             if let Some(existing) = req.headers.get(name) {
-                let new_val = format!("{},{}", existing.to_str().unwrap_or(""), value.to_str().unwrap_or(""));
+                let new_val = format!(
+                    "{},{}",
+                    existing.to_str().unwrap_or(""),
+                    value.to_str().unwrap_or("")
+                );
                 req.insert_header(name.clone(), &new_val).unwrap();
             } else {
                 req.insert_header(name.clone(), value).unwrap();
@@ -3949,8 +4183,17 @@ mod tests {
 
         // Route order: 2qp before 1qp (more specific first)
         let routes = make_host_routes(vec![route_2qp, route_1qp], None);
-        let matched = routes.match_request("/", "GET", &http::HeaderMap::new(), Some("animal=dolphin&color=blue"));
-        assert_eq!(matched.unwrap().service_name.as_ref(), "v3", "2-param route should match before 1-param route");
+        let matched = routes.match_request(
+            "/",
+            "GET",
+            &http::HeaderMap::new(),
+            Some("animal=dolphin&color=blue"),
+        );
+        assert_eq!(
+            matched.unwrap().service_name.as_ref(),
+            "v3",
+            "2-param route should match before 1-param route"
+        );
     }
 
     #[test]
@@ -3986,11 +4229,20 @@ mod tests {
         let mut headers = http::HeaderMap::new();
         headers.insert("version", HeaderValue::from_static("one"));
         let matched = routes.match_request("/", "GET", &headers, Some("animal=whale"));
-        assert_eq!(matched.unwrap().service_name.as_ref(), "v2", "header+query combo should match");
+        assert_eq!(
+            matched.unwrap().service_name.as_ref(),
+            "v2",
+            "header+query combo should match"
+        );
 
         // Without header, should fall through to plain route
-        let matched2 = routes.match_request("/", "GET", &http::HeaderMap::new(), Some("animal=whale"));
-        assert_eq!(matched2.unwrap().service_name.as_ref(), "v1", "without header, should match plain query route");
+        let matched2 =
+            routes.match_request("/", "GET", &http::HeaderMap::new(), Some("animal=whale"));
+        assert_eq!(
+            matched2.unwrap().service_name.as_ref(),
+            "v1",
+            "without header, should match plain query route"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -4006,7 +4258,10 @@ mod tests {
         let now = std::time::Instant::now();
         let overall = route.request_timeout.map(|d| now + d);
         let timeout = crate::plan::attempt_timeout(overall, route.backend_request_timeout, now);
-        assert_eq!(timeout, crate::plan::AttemptTimeout::Duration(Duration::from_millis(500)));
+        assert_eq!(
+            timeout,
+            crate::plan::AttemptTimeout::Duration(Duration::from_millis(500))
+        );
     }
 
     #[test]
@@ -4018,7 +4273,10 @@ mod tests {
         let now = std::time::Instant::now();
         let overall = route.request_timeout.map(|d| now + d);
         let timeout = crate::plan::attempt_timeout(overall, route.backend_request_timeout, now);
-        assert_eq!(timeout, crate::plan::AttemptTimeout::Duration(Duration::from_millis(500)));
+        assert_eq!(
+            timeout,
+            crate::plan::AttemptTimeout::Duration(Duration::from_millis(500))
+        );
     }
 
     #[test]
@@ -4030,7 +4288,10 @@ mod tests {
         let now = std::time::Instant::now();
         let overall = route.request_timeout.map(|d| now + d);
         let timeout = crate::plan::attempt_timeout(overall, route.backend_request_timeout, now);
-        assert_eq!(timeout, crate::plan::AttemptTimeout::Duration(Duration::from_millis(200)));
+        assert_eq!(
+            timeout,
+            crate::plan::AttemptTimeout::Duration(Duration::from_millis(200))
+        );
     }
 
     #[test]
@@ -4042,7 +4303,10 @@ mod tests {
         assert!(route.request_timeout.is_none());
         assert!(route.backend_request_timeout.is_none());
         let now = std::time::Instant::now();
-        assert_eq!(crate::plan::attempt_timeout(None, None, now), crate::plan::AttemptTimeout::None);
+        assert_eq!(
+            crate::plan::attempt_timeout(None, None, now),
+            crate::plan::AttemptTimeout::None
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -4095,7 +4359,10 @@ mod tests {
             allow_headers_joined: Arc::from(""),
             expose_headers_joined: Arc::from(""),
         };
-        assert_eq!(cors_allow_origin_value(&cors, "https://foo.com", false), "https://foo.com");
+        assert_eq!(
+            cors_allow_origin_value(&cors, "https://foo.com", false),
+            "https://foo.com"
+        );
     }
 
     #[test]
@@ -4112,9 +4379,15 @@ mod tests {
             allow_headers_joined: Arc::from(""),
             expose_headers_joined: Arc::from(""),
         };
-        assert_eq!(cors_allow_origin_value(&cors, "https://foo.com", false), "*");
+        assert_eq!(
+            cors_allow_origin_value(&cors, "https://foo.com", false),
+            "*"
+        );
         // But with credentials, must echo origin
-        assert_eq!(cors_allow_origin_value(&cors, "https://foo.com", true), "https://foo.com");
+        assert_eq!(
+            cors_allow_origin_value(&cors, "https://foo.com", true),
+            "https://foo.com"
+        );
     }
 
     #[test]
@@ -4126,19 +4399,28 @@ mod tests {
     #[test]
     fn cors_methods_specific_list() {
         let methods = vec!["GET".to_string(), "OPTIONS".to_string()];
-        assert_eq!(cors_methods_value(&methods, "GET, OPTIONS", "GET"), "GET, OPTIONS");
+        assert_eq!(
+            cors_methods_value(&methods, "GET, OPTIONS", "GET"),
+            "GET, OPTIONS"
+        );
     }
 
     #[test]
     fn cors_headers_wildcard_echoes_requested() {
         let headers = vec!["*".to_string()];
-        assert_eq!(cors_headers_value(&headers, "*", "x-header-1, x-header-2"), "x-header-1, x-header-2");
+        assert_eq!(
+            cors_headers_value(&headers, "*", "x-header-1, x-header-2"),
+            "x-header-1, x-header-2"
+        );
     }
 
     #[test]
     fn cors_headers_specific_list() {
         let headers = vec!["x-header-1".to_string(), "x-header-2".to_string()];
-        assert_eq!(cors_headers_value(&headers, "x-header-1, x-header-2", "x-header-1"), "x-header-1, x-header-2");
+        assert_eq!(
+            cors_headers_value(&headers, "x-header-1, x-header-2", "x-header-1"),
+            "x-header-1, x-header-2"
+        );
     }
 
     // --- CORS bug fix tests ---
@@ -4162,9 +4444,15 @@ mod tests {
             expose_headers_joined: Arc::from(""),
         };
         // Without credentials: wildcard is OK
-        assert_eq!(cors_allow_origin_value(&cors, "https://other.foo.com", false), "*");
+        assert_eq!(
+            cors_allow_origin_value(&cors, "https://other.foo.com", false),
+            "*"
+        );
         // With credentials (Cookie present): must echo origin
-        assert_eq!(cors_allow_origin_value(&cors, "https://other.foo.com", true), "https://other.foo.com");
+        assert_eq!(
+            cors_allow_origin_value(&cors, "https://other.foo.com", true),
+            "https://other.foo.com"
+        );
     }
 
     #[test]
@@ -4172,7 +4460,10 @@ mod tests {
         // Conformance: HTTPRouteCORS non-matching origin preflight
         // When origin doesn't match allow_origins, cors_origin_matches returns false.
         // The router intercepts the preflight and returns bare 200 (no CORS headers).
-        let origins = vec!["https://www.foo.com".to_string(), "https://*.bar.com".to_string()];
+        let origins = vec![
+            "https://www.foo.com".to_string(),
+            "https://*.bar.com".to_string(),
+        ];
         assert!(!cors_origin_matches(&origins, "https://foobar.com"));
         assert!(!cors_origin_matches(&origins, "https://evil.com"));
         assert!(!cors_origin_matches(&origins, "https://bar.com")); // apex doesn't match wildcard
@@ -4193,8 +4484,14 @@ mod tests {
             allow_headers_joined: Arc::from(""),
             expose_headers_joined: Arc::from(""),
         };
-        assert_eq!(cors_allow_origin_value(&cors, "https://www.foo.com", true), "https://www.foo.com");
-        assert_eq!(cors_allow_origin_value(&cors, "https://www.foo.com", false), "https://www.foo.com");
+        assert_eq!(
+            cors_allow_origin_value(&cors, "https://www.foo.com", true),
+            "https://www.foo.com"
+        );
+        assert_eq!(
+            cors_allow_origin_value(&cors, "https://www.foo.com", false),
+            "https://www.foo.com"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -4269,19 +4566,36 @@ mod tests {
         // baz.bar.com on port 80 → should match .bar.com:80
         let result = lookup_domain_wildcard_with_port("baz.bar.com", 80, &map);
         assert!(result.is_some(), "baz.bar.com:80 should match .bar.com:80");
-        assert_eq!(result.unwrap().match_path("/").unwrap().service_name.as_ref(), "wildcard-v3");
+        assert_eq!(
+            result
+                .unwrap()
+                .match_path("/")
+                .unwrap()
+                .service_name
+                .as_ref(),
+            "wildcard-v3"
+        );
 
         // multi.level.bar.com on port 80 → should also match
         let result = lookup_domain_wildcard_with_port("multi.level.bar.com", 80, &map);
-        assert!(result.is_some(), "multi.level.bar.com:80 should match .bar.com:80");
+        assert!(
+            result.is_some(),
+            "multi.level.bar.com:80 should match .bar.com:80"
+        );
 
         // baz.bar.com on port 8080 → should NOT match (wrong port)
         let result = lookup_domain_wildcard_with_port("baz.bar.com", 8080, &map);
-        assert!(result.is_none(), "baz.bar.com:8080 should not match .bar.com:80");
+        assert!(
+            result.is_none(),
+            "baz.bar.com:8080 should not match .bar.com:80"
+        );
 
         // baz.bar.com on port 0 → should NOT match (no plain .bar.com key)
         let result = lookup_domain_wildcard_with_port("baz.bar.com", 0, &map);
-        assert!(result.is_none(), "baz.bar.com:0 should not match port-qualified key");
+        assert!(
+            result.is_none(),
+            "baz.bar.com:0 should not match port-qualified key"
+        );
     }
 
     #[test]
@@ -4301,12 +4615,28 @@ mod tests {
         // sub.foo.com on any port → plain .foo.com
         let result = lookup_domain_wildcard_with_port("sub.foo.com", 80, &map);
         assert!(result.is_some());
-        assert_eq!(result.unwrap().match_path("/").unwrap().service_name.as_ref(), "plain-wildcard");
+        assert_eq!(
+            result
+                .unwrap()
+                .match_path("/")
+                .unwrap()
+                .service_name
+                .as_ref(),
+            "plain-wildcard"
+        );
 
         // sub.bar.com on port 80 → port-specific .bar.com:80
         let result = lookup_domain_wildcard_with_port("sub.bar.com", 80, &map);
         assert!(result.is_some());
-        assert_eq!(result.unwrap().match_path("/").unwrap().service_name.as_ref(), "port-wildcard");
+        assert_eq!(
+            result
+                .unwrap()
+                .match_path("/")
+                .unwrap()
+                .service_name
+                .as_ref(),
+            "port-wildcard"
+        );
     }
 
     #[test]
@@ -4316,11 +4646,20 @@ mod tests {
         let codes = [500u16];
         assert!(should_retry_status(500, &codes, 3));
         assert!(should_retry_status(500, &codes, 1));
-        assert!(!should_retry_status(500, &codes, 0), "attempts exhausted: the 500 is the answer");
-        assert!(!should_retry_status(503, &codes, 3), "503 is not configured");
+        assert!(
+            !should_retry_status(500, &codes, 0),
+            "attempts exhausted: the 500 is the answer"
+        );
+        assert!(
+            !should_retry_status(503, &codes, 3),
+            "503 is not configured"
+        );
         assert!(!should_retry_status(200, &[500, 502, 503, 504], 2));
         assert!(should_retry_status(504, &[500, 502, 503, 504], 2));
-        assert!(!should_retry_status(500, &[], 5), "no codes: status responses are never retried");
+        assert!(
+            !should_retry_status(500, &[], 5),
+            "no codes: status responses are never retried"
+        );
     }
 
     #[test]
@@ -4368,29 +4707,100 @@ mod tests {
         let buckets = misdirected_gateway_buckets();
         let cases: &[(&str, &str, bool, &str)] = &[
             // SNI=example.org → catch-all listener.
-            ("example.org", "example.org", false, "same catch-all listener"),
-            ("example.org", "second-example.org", true, "Host claimed by second-example.org listener"),
-            ("example.org", "unknown-example.org", false, "Host also catch-all → 404 by route miss, not 421"),
-
+            (
+                "example.org",
+                "example.org",
+                false,
+                "same catch-all listener",
+            ),
+            (
+                "example.org",
+                "second-example.org",
+                true,
+                "Host claimed by second-example.org listener",
+            ),
+            (
+                "example.org",
+                "unknown-example.org",
+                false,
+                "Host also catch-all → 404 by route miss, not 421",
+            ),
             // SNI=second-example.org → exact listener.
-            ("second-example.org", "second-example.org", false, "same exact listener"),
-            ("second-example.org", "example.org", true, "Host claimed by catch-all → different listener"),
-            ("second-example.org", "unknown-example.org", true, "Host catch-all ≠ SNI exact"),
-
+            (
+                "second-example.org",
+                "second-example.org",
+                false,
+                "same exact listener",
+            ),
+            (
+                "second-example.org",
+                "example.org",
+                true,
+                "Host claimed by catch-all → different listener",
+            ),
+            (
+                "second-example.org",
+                "unknown-example.org",
+                true,
+                "Host catch-all ≠ SNI exact",
+            ),
             // SNI=third-example.wildcard.org → wildcard listener.
-            ("third-example.wildcard.org", "third-example.wildcard.org", false, "same wildcard listener"),
-            ("third-example.wildcard.org", "fith-example.wildcard.org", false, "both claimed by *.wildcard.org"),
-            ("third-example.wildcard.org", "fourth-example.wildcard.org", true, "Host claimed by more-specific exact listener"),
-            ("third-example.wildcard.org", "second-example.org", true, "Host claimed by different exact listener"),
-            ("third-example.wildcard.org", "unknown-example.org", true, "Host catch-all ≠ SNI wildcard"),
-
+            (
+                "third-example.wildcard.org",
+                "third-example.wildcard.org",
+                false,
+                "same wildcard listener",
+            ),
+            (
+                "third-example.wildcard.org",
+                "fith-example.wildcard.org",
+                false,
+                "both claimed by *.wildcard.org",
+            ),
+            (
+                "third-example.wildcard.org",
+                "fourth-example.wildcard.org",
+                true,
+                "Host claimed by more-specific exact listener",
+            ),
+            (
+                "third-example.wildcard.org",
+                "second-example.org",
+                true,
+                "Host claimed by different exact listener",
+            ),
+            (
+                "third-example.wildcard.org",
+                "unknown-example.org",
+                true,
+                "Host catch-all ≠ SNI wildcard",
+            ),
             // SNI=fourth-example.wildcard.org → exact listener.
-            ("fourth-example.wildcard.org", "fourth-example.wildcard.org", false, "same exact listener"),
-            ("fourth-example.wildcard.org", "fith-example.wildcard.org", true, "Host claimed by wildcard listener, SNI claimed by exact"),
-
+            (
+                "fourth-example.wildcard.org",
+                "fourth-example.wildcard.org",
+                false,
+                "same exact listener",
+            ),
+            (
+                "fourth-example.wildcard.org",
+                "fith-example.wildcard.org",
+                true,
+                "Host claimed by wildcard listener, SNI claimed by exact",
+            ),
             // SNI=unknown-example.org → catch-all listener (SNI matches nothing more specific).
-            ("unknown-example.org", "example.org", false, "both catch-all"),
-            ("unknown-example.org", "unknown-example.org", false, "both catch-all"),
+            (
+                "unknown-example.org",
+                "example.org",
+                false,
+                "both catch-all",
+            ),
+            (
+                "unknown-example.org",
+                "unknown-example.org",
+                false,
+                "both catch-all",
+            ),
         ];
 
         for (sni, host, expect_421, reason) in cases {
@@ -4406,7 +4816,11 @@ mod tests {
     fn detect_misdirected_request_no_sni_never_misdirects() {
         let buckets = misdirected_gateway_buckets();
         // Plain HTTP or TLS without SNI → never misdirect.
-        assert!(!detect_misdirected_request(None, "second-example.org", &buckets));
+        assert!(!detect_misdirected_request(
+            None,
+            "second-example.org",
+            &buckets
+        ));
         assert!(!detect_misdirected_request(None, "example.org", &buckets));
         assert!(!detect_misdirected_request(None, "anything.foo", &buckets));
     }
@@ -4416,7 +4830,11 @@ mod tests {
         // Gateway without a catch-all listener: SNI that matches no bucket
         // should not emit 421 (fallback cert path, defer to Host routing).
         let buckets = vec![mk_misdirected_bucket("api.example.com")];
-        assert!(!detect_misdirected_request(Some("other.example.com"), "other.example.com", &buckets));
+        assert!(!detect_misdirected_request(
+            Some("other.example.com"),
+            "other.example.com",
+            &buckets
+        ));
     }
 
     #[test]
@@ -4425,6 +4843,10 @@ mod tests {
         // Treat as 421 so requests for unclaimed Hosts don't bleed into a listener
         // they don't belong to.
         let buckets = vec![mk_misdirected_bucket("api.example.com")];
-        assert!(detect_misdirected_request(Some("api.example.com"), "other.example.com", &buckets));
+        assert!(detect_misdirected_request(
+            Some("api.example.com"),
+            "other.example.com",
+            &buckets
+        ));
     }
 }

@@ -15,10 +15,7 @@ use std::sync::Arc;
 
 /// Core reconciliation logic for Service resources.
 /// Separated from the async function for unit testability.
-pub fn reconcile_service_inner(
-    svc: &Service,
-    store: &ConfigStore,
-) -> Result<(), ReconcileError> {
+pub fn reconcile_service_inner(svc: &Service, store: &ConfigStore) -> Result<(), ReconcileError> {
     let namespace = svc
         .metadata
         .namespace
@@ -75,16 +72,21 @@ pub fn reconcile_service_inner(
 
         // Store appProtocol if present (used for H2C, WebSocket backend detection)
         if let Some(ref app_protocol) = port.app_protocol {
-            store.service_app_protocols.insert(key.clone(), app_protocol.clone());
+            store
+                .service_app_protocols
+                .insert(key.clone(), app_protocol.clone());
         } else {
             store.service_app_protocols.remove(&key);
         }
 
         // Store port name if present (used for BackendTLSPolicy sectionName resolution)
         if let Some(ref port_name) = port.name
-            && !port_name.is_empty() {
-                store.service_port_names.insert(key.clone(), port_name.clone());
-            }
+            && !port_name.is_empty()
+        {
+            store
+                .service_port_names
+                .insert(key.clone(), port_name.clone());
+        }
 
         current_keys.push(key);
     }
@@ -114,13 +116,20 @@ pub fn reconcile_service_inner(
 
     if snapshot(store, namespace, name) != before {
         store.notify_change();
-        store.publish(Event::Service(NamespacedName { namespace: namespace.to_string(), name: name.to_string() }));
+        store.publish(Event::Service(NamespacedName {
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+        }));
     }
     Ok(())
 }
 
 /// Everything the store holds for one Service, for change detection.
-fn snapshot(store: &ConfigStore, namespace: &str, name: &str) -> Vec<(u16, u16, Option<String>, Option<String>)> {
+fn snapshot(
+    store: &ConfigStore,
+    namespace: &str,
+    name: &str,
+) -> Vec<(u16, u16, Option<String>, Option<String>)> {
     let mut v: Vec<_> = store
         .service_port_map
         .iter()
@@ -141,14 +150,22 @@ fn snapshot(store: &ConfigStore, namespace: &str, name: &str) -> Vec<(u16, u16, 
 /// Drop a Service's port mappings (deleted); routes naming it re-run.
 pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
     let mine = |key: &ServiceKey| key.namespace == namespace && key.name == name;
-    let before = store.service_port_map.len() + store.service_app_protocols.len() + store.service_port_names.len();
+    let before = store.service_port_map.len()
+        + store.service_app_protocols.len()
+        + store.service_port_names.len();
     store.service_port_map.retain(|k, _| !mine(k));
     store.service_app_protocols.retain(|k, _| !mine(k));
     store.service_port_names.retain(|k, _| !mine(k));
-    let removed = store.service_port_map.len() + store.service_app_protocols.len() + store.service_port_names.len() < before;
+    let removed = store.service_port_map.len()
+        + store.service_app_protocols.len()
+        + store.service_port_names.len()
+        < before;
     if removed {
         store.notify_change();
-        store.publish(Event::Service(NamespacedName { namespace: namespace.to_string(), name: name.to_string() }));
+        store.publish(Event::Service(NamespacedName {
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+        }));
     }
     removed
 }

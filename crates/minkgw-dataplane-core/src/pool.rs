@@ -64,14 +64,25 @@ impl Pool {
     }
 
     /// The request metrics for `service` over `protocol`, resolved once per pool.
-    pub fn route_metrics(&self, metrics: &ProxyMetrics, service: &Arc<str>, protocol: BackendProtocol) -> Arc<RouteMetrics> {
+    pub fn route_metrics(
+        &self,
+        metrics: &ProxyMetrics,
+        service: &Arc<str>,
+        protocol: BackendProtocol,
+    ) -> Arc<RouteMetrics> {
         let slot = match protocol {
             BackendProtocol::Http => 0,
             BackendProtocol::Grpc => 1,
             BackendProtocol::H2c => 2,
             BackendProtocol::WebSocket => 3,
         };
-        Arc::clone(self.metrics[slot].get_or_init(|| Arc::new(RouteMetrics::new(metrics, service, protocol_label(protocol)))))
+        Arc::clone(self.metrics[slot].get_or_init(|| {
+            Arc::new(RouteMetrics::new(
+                metrics,
+                service,
+                protocol_label(protocol),
+            ))
+        }))
     }
 
     pub fn endpoints(&self) -> &[Endpoint] {
@@ -145,7 +156,12 @@ mod tests {
         let picks: Vec<_> = (0..4).map(|_| p.select().unwrap()).collect();
         assert_eq!(
             picks,
-            vec![addr("10.0.0.1:80"), addr("10.0.0.2:80"), addr("10.0.0.1:80"), addr("10.0.0.2:80")]
+            vec![
+                addr("10.0.0.1:80"),
+                addr("10.0.0.2:80"),
+                addr("10.0.0.1:80"),
+                addr("10.0.0.2:80")
+            ]
         );
     }
 

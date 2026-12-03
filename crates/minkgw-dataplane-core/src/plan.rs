@@ -17,11 +17,11 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use crate::metrics::{ProxyMetrics, RouteMetrics};
 use crate::pool::Pool;
 use crate::router::{
-    cors_allow_origin_value, cors_headers_value, cors_methods_value, cors_origin_matches,
-    detect_misdirected_request, header_str, listener_scheme_and_port,
-    lookup_domain_wildcard_bucket, select_listener_bucket, select_weighted_backend,
-    spawn_mirror_request, BackendTlsEntry, BackendTlsInfo, ClientIdentity, CorsConfig,
-    ListenerBucket, PathRoute, ProxySnapshot, RequestHeaders, DEFAULT_MAX_REQUEST_BODY_BYTES,
+    BackendTlsEntry, BackendTlsInfo, ClientIdentity, CorsConfig, DEFAULT_MAX_REQUEST_BODY_BYTES,
+    ListenerBucket, PathRoute, ProxySnapshot, RequestHeaders, cors_allow_origin_value,
+    cors_headers_value, cors_methods_value, cors_origin_matches, detect_misdirected_request,
+    header_str, listener_scheme_and_port, lookup_domain_wildcard_bucket, select_listener_bucket,
+    select_weighted_backend, spawn_mirror_request,
 };
 use crate::types::BackendProtocol;
 
@@ -73,7 +73,10 @@ impl Reply {
             status,
             headers: vec![
                 (http::header::CONTENT_LENGTH, HeaderValue::from(body.len())),
-                (http::header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                (
+                    http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                ),
             ],
             body: Bytes::from(body),
             keepalive: true,
@@ -204,7 +207,10 @@ impl Forward {
     /// backend will see, so it is dropped.
     pub fn apply_trace<H: HeaderSink>(&self, headers: &mut H) {
         if let Some(span) = &self.trace {
-            headers.insert(HeaderName::from_static(crate::otel::TRACEPARENT), span.traceparent());
+            headers.insert(
+                HeaderName::from_static(crate::otel::TRACEPARENT),
+                span.traceparent(),
+            );
             if !span.continued() {
                 headers.remove(&HeaderName::from_static(crate::otel::TRACESTATE));
             }
@@ -241,7 +247,8 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
     facts: RequestFacts<'_, H>,
     metrics: &ProxyMetrics,
 ) -> Plan {
-    let (original_scheme, local_port) = listener_scheme_and_port(facts.local_port, facts.socket_is_tls);
+    let (original_scheme, local_port) =
+        listener_scheme_and_port(facts.local_port, facts.socket_is_tls);
     let host = facts.host;
 
     // HTTPRouteHTTPSListenerDetectMisdirectedRequests (GEP-1486): on HTTPS,
@@ -249,8 +256,11 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
     // listener that the HTTP Host header claims. If they differ, 421 before
     // any routing.
     if facts.socket_is_tls {
-        let port_buckets: &[ListenerBucket] =
-            snap.listeners_by_port.get(&local_port).map(|v| v.as_slice()).unwrap_or(&[]);
+        let port_buckets: &[ListenerBucket] = snap
+            .listeners_by_port
+            .get(&local_port)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
         let sni = facts.sni.map(|s| s.trim_end_matches('.'));
         if detect_misdirected_request(sni, host, port_buckets) {
             log::debug!("421 Misdirected: sni={sni:?} host={host} port={local_port}");
@@ -294,7 +304,8 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
     );
 
     if let Some(redirect) = &pr.redirect {
-        let location = redirect_location(pr, redirect, host, facts.path, original_scheme, local_port);
+        let location =
+            redirect_location(pr, redirect, host, facts.path, original_scheme, local_port);
         return Plan::Respond(
             Reply::empty(redirect.status_code)
                 .with_header(http::header::LOCATION, header_value(&location)),
@@ -307,15 +318,22 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
         && let Some(origin) = header_str(facts.headers, "origin")
     {
         let origin_matched = cors_origin_matches(&cors_cfg.allow_origins, origin);
-        let is_preflight = facts.method == "OPTIONS" && facts.headers.contains("access-control-request-method");
+        let is_preflight =
+            facts.method == "OPTIONS" && facts.headers.contains("access-control-request-method");
         // Non-matching origin preflight: 403 with no CORS headers.
         if !origin_matched && is_preflight {
             return Plan::Respond(Reply::empty(403));
         }
         if origin_matched {
-            let has_credentials = facts.headers.contains("cookie") || facts.headers.contains("authorization");
+            let has_credentials =
+                facts.headers.contains("cookie") || facts.headers.contains("authorization");
             if is_preflight {
-                return Plan::Respond(preflight_reply(cors_cfg, origin, has_credentials, facts.headers));
+                return Plan::Respond(preflight_reply(
+                    cors_cfg,
+                    origin,
+                    has_credentials,
+                    facts.headers,
+                ));
             }
             cors = Some((origin.to_string(), Arc::clone(cors_cfg), has_credentials));
         }
@@ -323,7 +341,8 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
 
     // Request body size limit.
     let max_request_body_bytes = DEFAULT_MAX_REQUEST_BODY_BYTES;
-    if let Some(len) = header_str(facts.headers, "content-length").and_then(|v| v.parse::<u64>().ok())
+    if let Some(len) =
+        header_str(facts.headers, "content-length").and_then(|v| v.parse::<u64>().ok())
         && len > max_request_body_bytes
     {
         return Plan::Respond(Reply::text(413, "Request Entity Too Large"));
@@ -390,7 +409,11 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
 
     let route_metrics = match &pool {
         Some(p) => p.route_metrics(metrics, &service_name, pr.protocol),
-        None => Arc::new(RouteMetrics::new(metrics, &service_name, protocol_label(pr.protocol))),
+        None => Arc::new(RouteMetrics::new(
+            metrics,
+            &service_name,
+            protocol_label(pr.protocol),
+        )),
     };
 
     let has_timeout = pr.request_timeout.is_some() || pr.backend_request_timeout.is_some();
@@ -402,8 +425,15 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
         }
         let mut mirror_headers: Vec<(String, String)> = Vec::new();
         facts.headers.for_each(&mut |name, value| {
-            if name.starts_with("content-") || name.starts_with("x-") || name == "accept" || name == "user-agent" {
-                mirror_headers.push((name.to_string(), std::str::from_utf8(value).unwrap_or("").to_string()));
+            if name.starts_with("content-")
+                || name.starts_with("x-")
+                || name == "accept"
+                || name == "user-agent"
+            {
+                mirror_headers.push((
+                    name.to_string(),
+                    std::str::from_utf8(value).unwrap_or("").to_string(),
+                ));
             }
         });
         spawn_mirror_request(
@@ -532,8 +562,8 @@ fn redirect_location(
         Some(original_port)
     };
     if let Some(port) = effective_port {
-        let is_default_port =
-            (effective_scheme == "http" && port == 80) || (effective_scheme == "https" && port == 443);
+        let is_default_port = (effective_scheme == "http" && port == 80)
+            || (effective_scheme == "https" && port == 443);
         if !is_default_port {
             location.push(':');
             location.push_str(&port.to_string());
@@ -547,7 +577,8 @@ fn redirect_location(
                 let prefix = pr.path.as_ref();
                 if let Some(suffix) = path.strip_prefix(prefix) {
                     location.push_str(redir_path);
-                    if !redir_path.ends_with('/') && !suffix.starts_with('/') && !suffix.is_empty() {
+                    if !redir_path.ends_with('/') && !suffix.starts_with('/') && !suffix.is_empty()
+                    {
                         location.push('/');
                     }
                     if redir_path.ends_with('/') && suffix.starts_with('/') {
@@ -575,19 +606,38 @@ fn preflight_reply(
 ) -> Reply {
     let mut reply = Reply::empty(200);
     let acao = cors_allow_origin_value(cors, origin, has_credentials);
-    reply.headers.push((HeaderName::from_static("access-control-allow-origin"), header_value(&acao)));
+    reply.headers.push((
+        HeaderName::from_static("access-control-allow-origin"),
+        header_value(&acao),
+    ));
     if acao != "*" {
-        reply.headers.push((http::header::VARY, HeaderValue::from_static("Origin")));
+        reply
+            .headers
+            .push((http::header::VARY, HeaderValue::from_static("Origin")));
     }
     let requested_method = header_str(request, "access-control-request-method").unwrap_or("");
-    let methods = cors_methods_value(&cors.allow_methods, &cors.allow_methods_joined, requested_method);
+    let methods = cors_methods_value(
+        &cors.allow_methods,
+        &cors.allow_methods_joined,
+        requested_method,
+    );
     if !methods.is_empty() {
-        reply.headers.push((HeaderName::from_static("access-control-allow-methods"), header_value(methods)));
+        reply.headers.push((
+            HeaderName::from_static("access-control-allow-methods"),
+            header_value(methods),
+        ));
     }
     let requested_headers = header_str(request, "access-control-request-headers").unwrap_or("");
-    let headers = cors_headers_value(&cors.allow_headers, &cors.allow_headers_joined, requested_headers);
+    let headers = cors_headers_value(
+        &cors.allow_headers,
+        &cors.allow_headers_joined,
+        requested_headers,
+    );
     if !headers.is_empty() {
-        reply.headers.push((HeaderName::from_static("access-control-allow-headers"), header_value(headers)));
+        reply.headers.push((
+            HeaderName::from_static("access-control-allow-headers"),
+            header_value(headers),
+        ));
     }
     if !cors.expose_headers.is_empty() {
         reply.headers.push((
@@ -596,7 +646,10 @@ fn preflight_reply(
         ));
     }
     if cors.max_age > 0 {
-        reply.headers.push((HeaderName::from_static("access-control-max-age"), header_value(&cors.max_age_str)));
+        reply.headers.push((
+            HeaderName::from_static("access-control-max-age"),
+            header_value(&cors.max_age_str),
+        ));
     }
     if cors.allow_credentials && acao != "*" {
         reply.headers.push((
@@ -615,7 +668,10 @@ pub fn apply_cors_response_headers<H: HeaderSink>(
     has_credentials: bool,
 ) {
     let acao = cors_allow_origin_value(cors, origin, has_credentials);
-    headers.insert(HeaderName::from_static("access-control-allow-origin"), header_value(&acao));
+    headers.insert(
+        HeaderName::from_static("access-control-allow-origin"),
+        header_value(&acao),
+    );
     if acao != "*" {
         headers.append(http::header::VARY, HeaderValue::from_static("Origin"));
     }
@@ -647,8 +703,14 @@ mod tests {
     #[test]
     fn header_add_appends_with_a_comma_and_set_overwrites() {
         let m = HeaderMutations {
-            add: Arc::new(vec![(HeaderName::from_static("x-a"), HeaderValue::from_static("2"))]),
-            set: Arc::new(vec![(HeaderName::from_static("x-s"), HeaderValue::from_static("new"))]),
+            add: Arc::new(vec![(
+                HeaderName::from_static("x-a"),
+                HeaderValue::from_static("2"),
+            )]),
+            set: Arc::new(vec![(
+                HeaderName::from_static("x-s"),
+                HeaderValue::from_static("new"),
+            )]),
             remove: Arc::new(vec![HeaderName::from_static("x-r")]),
         };
         let mut h = HeaderMap::new();
@@ -676,7 +738,11 @@ mod tests {
     fn catch_all_snapshot(host: &str, service: &str) -> ProxySnapshot {
         let mut route = crate::router::test_support::path_route("/", PathMatchType::Prefix);
         route.service_name = Arc::from(service);
-        let host_routes = HostRoutes { exact_map: HashMap::new(), rules: vec![route], catch_all: None };
+        let host_routes = HostRoutes {
+            exact_map: HashMap::new(),
+            rules: vec![route],
+            catch_all: None,
+        };
         let bucket = ListenerBucket {
             listener_hostname: Arc::from(""),
             exact: HashMap::from([(host.to_string(), host_routes)]),
@@ -688,7 +754,11 @@ mod tests {
         snap
     }
 
-    fn request_facts<'a>(headers: &'a HeaderMap, path: &'a str, tls: bool) -> RequestFacts<'a, HeaderMap> {
+    fn request_facts<'a>(
+        headers: &'a HeaderMap,
+        path: &'a str,
+        tls: bool,
+    ) -> RequestFacts<'a, HeaderMap> {
         RequestFacts {
             host: "app.example.com",
             path,
@@ -712,7 +782,11 @@ mod tests {
         let snap = catch_all_snapshot("app.example.com", "orders");
         let mut headers = HeaderMap::new();
         headers.insert(crate::otel::TRACEPARENT, HeaderValue::from_static(CLIENT));
-        let Plan::Forward(mut f) = plan_request(&snap, request_facts(&headers, "/", false), metrics()).await else { panic!("expected a forward") };
+        let Plan::Forward(mut f) =
+            plan_request(&snap, request_facts(&headers, "/", false), metrics()).await
+        else {
+            panic!("expected a forward")
+        };
         assert!(f.trace.is_none(), "tracing is off without an endpoint");
         let mut upstream = headers.clone();
         f.apply_trace(&mut upstream);
@@ -720,8 +794,13 @@ mod tests {
 
         f.trace = Some(crate::otel::test_span(&headers));
         f.apply_trace(&mut upstream);
-        assert_eq!(upstream.get_all(crate::otel::TRACEPARENT).iter().count(), 1, "replaced, not appended");
-        let sent = crate::otel::parse_traceparent(upstream[crate::otel::TRACEPARENT].as_bytes()).unwrap();
+        assert_eq!(
+            upstream.get_all(crate::otel::TRACEPARENT).iter().count(),
+            1,
+            "replaced, not appended"
+        );
+        let sent =
+            crate::otel::parse_traceparent(upstream[crate::otel::TRACEPARENT].as_bytes()).unwrap();
         let client = crate::otel::parse_traceparent(CLIENT.as_bytes()).unwrap();
         assert_eq!(sent.trace_id, client.trace_id);
         assert_ne!(sent.span_id, client.span_id);
@@ -729,12 +808,18 @@ mod tests {
 
         // A tracestate is kept with the trace it belongs to, dropped with a new one.
         let mut continued = headers.clone();
-        continued.insert(crate::otel::TRACESTATE, HeaderValue::from_static("vendor=1"));
+        continued.insert(
+            crate::otel::TRACESTATE,
+            HeaderValue::from_static("vendor=1"),
+        );
         let mut upstream = continued.clone();
         f.apply_trace(&mut upstream);
         assert_eq!(upstream.get(crate::otel::TRACESTATE).unwrap(), "vendor=1");
         let mut orphan = HeaderMap::new();
-        orphan.insert(crate::otel::TRACESTATE, HeaderValue::from_static("vendor=1"));
+        orphan.insert(
+            crate::otel::TRACESTATE,
+            HeaderValue::from_static("vendor=1"),
+        );
         f.trace = Some(crate::otel::test_span(&orphan));
         let mut upstream = orphan.clone();
         f.apply_trace(&mut upstream);
@@ -760,16 +845,28 @@ mod tests {
         );
         // Retry at t0 + 200ms with request: 300ms, backendRequest: 250ms => remaining 100ms wins
         assert_eq!(
-            attempt_timeout(dl_300ms, Some(Duration::from_millis(250)), t0 + Duration::from_millis(200)),
+            attempt_timeout(
+                dl_300ms,
+                Some(Duration::from_millis(250)),
+                t0 + Duration::from_millis(200)
+            ),
             AttemptTimeout::Duration(Duration::from_millis(100))
         );
         // Overall deadline reached or passed => Expired
         assert_eq!(
-            attempt_timeout(dl_300ms, Some(Duration::from_millis(250)), t0 + Duration::from_millis(300)),
+            attempt_timeout(
+                dl_300ms,
+                Some(Duration::from_millis(250)),
+                t0 + Duration::from_millis(300)
+            ),
             AttemptTimeout::Expired
         );
         assert_eq!(
-            attempt_timeout(dl_300ms, Some(Duration::from_millis(250)), t0 + Duration::from_millis(450)),
+            attempt_timeout(
+                dl_300ms,
+                Some(Duration::from_millis(250)),
+                t0 + Duration::from_millis(450)
+            ),
             AttemptTimeout::Expired
         );
         // Only backendRequest set
@@ -787,7 +884,11 @@ mod tests {
         route.service_name = Arc::from("orders");
         route.request_timeout = Some(Duration::from_secs(10));
         route.backend_request_timeout = Some(Duration::from_millis(500));
-        let host_routes = HostRoutes { exact_map: HashMap::new(), rules: vec![route], catch_all: None };
+        let host_routes = HostRoutes {
+            exact_map: HashMap::new(),
+            rules: vec![route],
+            catch_all: None,
+        };
         let bucket = ListenerBucket {
             listener_hostname: Arc::from(""),
             exact: HashMap::from([("app.example.com".to_string(), host_routes)]),
@@ -798,7 +899,9 @@ mod tests {
         snap.listeners_by_port.insert(80, vec![bucket]);
 
         let headers = HeaderMap::new();
-        let Plan::Forward(f) = plan_request(&snap, request_facts(&headers, "/", false), metrics()).await else {
+        let Plan::Forward(f) =
+            plan_request(&snap, request_facts(&headers, "/", false), metrics()).await
+        else {
             panic!("expected Forward");
         };
         assert_eq!(f.request_timeout, Some(Duration::from_secs(10)));
@@ -833,7 +936,11 @@ mod tests {
                 denominator: 100,
             },
         ];
-        let host_routes = HostRoutes { exact_map: HashMap::new(), rules: vec![route], catch_all: None };
+        let host_routes = HostRoutes {
+            exact_map: HashMap::new(),
+            rules: vec![route],
+            catch_all: None,
+        };
         let bucket = ListenerBucket {
             listener_hostname: Arc::from(""),
             exact: HashMap::from([("app.example.com".to_string(), host_routes)]),
@@ -842,11 +949,19 @@ mod tests {
         };
         let mut snap = ProxySnapshot::default();
         snap.listeners_by_port.insert(80, vec![bucket]);
-        snap.lbs.insert((Arc::from("mirror-zero"), zero_addr.port()), Arc::new(Pool::new([zero_addr])));
-        snap.lbs.insert((Arc::from("mirror-full"), full_addr.port()), Arc::new(Pool::new([full_addr])));
+        snap.lbs.insert(
+            (Arc::from("mirror-zero"), zero_addr.port()),
+            Arc::new(Pool::new([zero_addr])),
+        );
+        snap.lbs.insert(
+            (Arc::from("mirror-full"), full_addr.port()),
+            Arc::new(Pool::new([full_addr])),
+        );
 
         let headers = HeaderMap::new();
-        let Plan::Forward(_) = plan_request(&snap, request_facts(&headers, "/mirror", false), metrics()).await else {
+        let Plan::Forward(_) =
+            plan_request(&snap, request_facts(&headers, "/mirror", false), metrics()).await
+        else {
             panic!("expected Forward");
         };
 
@@ -858,7 +973,9 @@ mod tests {
 
         // 0/100 mirror must NOT connect.
         assert!(
-            tokio::time::timeout(Duration::from_millis(150), zero_listener.accept()).await.is_err(),
+            tokio::time::timeout(Duration::from_millis(150), zero_listener.accept())
+                .await
+                .is_err(),
             "0% mirror must not receive any traffic"
         );
     }
@@ -880,7 +997,7 @@ mod tests {
 
     #[tokio::test]
     async fn same_name_services_across_namespaces_use_exact_pool_and_tls_policy() {
-        use crate::config_receiver::{apply_config, ProxyState};
+        use crate::config_receiver::{ProxyState, apply_config};
         use crate::router::BackendTlsEntry;
         use minkgw_types::{
             BackendEndpoint, BackendGroup, BackendTlsConfig, CompiledConfig, PathRule, RouteConfig,
@@ -911,7 +1028,10 @@ mod tests {
             routes: vec![
                 RouteConfig {
                     host: "app.example.com".into(),
-                    paths: vec![PathRule { path: "/a".into(), match_type: "Prefix".into() }],
+                    paths: vec![PathRule {
+                        path: "/a".into(),
+                        match_type: "Prefix".into(),
+                    }],
                     service_namespace: "ns-a".into(),
                     service_name: "api".into(),
                     port: 443,
@@ -921,7 +1041,10 @@ mod tests {
                 },
                 RouteConfig {
                     host: "app.example.com".into(),
-                    paths: vec![PathRule { path: "/b".into(), match_type: "Prefix".into() }],
+                    paths: vec![PathRule {
+                        path: "/b".into(),
+                        match_type: "Prefix".into(),
+                    }],
                     service_namespace: "ns-b".into(),
                     service_name: "api".into(),
                     port: 443,
@@ -931,7 +1054,10 @@ mod tests {
                 },
                 RouteConfig {
                     host: "app.example.com".into(),
-                    paths: vec![PathRule { path: "/c".into(), match_type: "Prefix".into() }],
+                    paths: vec![PathRule {
+                        path: "/c".into(),
+                        match_type: "Prefix".into(),
+                    }],
                     service_namespace: "ns-c".into(),
                     service_name: "api".into(),
                     port: 443,
@@ -941,7 +1067,10 @@ mod tests {
                 },
                 RouteConfig {
                     host: "app.example.com".into(),
-                    paths: vec![PathRule { path: "/d".into(), match_type: "Prefix".into() }],
+                    paths: vec![PathRule {
+                        path: "/d".into(),
+                        match_type: "Prefix".into(),
+                    }],
                     service_namespace: "ns-d".into(),
                     service_name: "api".into(),
                     port: 443,
@@ -952,7 +1081,10 @@ mod tests {
                 // Weighted route splitting between ns-a/api:443 (valid TLS) and ns-c/api:443 (no TLS).
                 RouteConfig {
                     host: "app.example.com".into(),
-                    paths: vec![PathRule { path: "/weighted".into(), match_type: "Prefix".into() }],
+                    paths: vec![PathRule {
+                        path: "/weighted".into(),
+                        match_type: "Prefix".into(),
+                    }],
                     service_namespace: "ns-a".into(),
                     service_name: "api".into(),
                     port: 443,
@@ -982,7 +1114,10 @@ mod tests {
                     service_namespace: "ns-a".into(),
                     service_name: "api".into(),
                     port: 443,
-                    endpoints: vec![BackendEndpoint { address: "10.0.1.1".into(), port: 8443 }],
+                    endpoints: vec![BackendEndpoint {
+                        address: "10.0.1.1".into(),
+                        port: 8443,
+                    }],
                     backend_tls: Some(BackendTlsConfig {
                         ca_cert_pem: ca_a,
                         hostname: "a.internal".into(),
@@ -994,7 +1129,10 @@ mod tests {
                     service_namespace: "ns-b".into(),
                     service_name: "api".into(),
                     port: 443,
-                    endpoints: vec![BackendEndpoint { address: "10.0.2.1".into(), port: 8443 }],
+                    endpoints: vec![BackendEndpoint {
+                        address: "10.0.2.1".into(),
+                        port: 8443,
+                    }],
                     backend_tls: Some(BackendTlsConfig {
                         ca_cert_pem: String::new(),
                         hostname: "b.internal".into(),
@@ -1006,14 +1144,20 @@ mod tests {
                     service_namespace: "ns-c".into(),
                     service_name: "api".into(),
                     port: 443,
-                    endpoints: vec![BackendEndpoint { address: "10.0.3.1".into(), port: 8443 }],
+                    endpoints: vec![BackendEndpoint {
+                        address: "10.0.3.1".into(),
+                        port: 8443,
+                    }],
                     backend_tls: None,
                 },
                 BackendGroup {
                     service_namespace: "ns-d".into(),
                     service_name: "api".into(),
                     port: 443,
-                    endpoints: vec![BackendEndpoint { address: "10.0.4.1".into(), port: 8443 }],
+                    endpoints: vec![BackendEndpoint {
+                        address: "10.0.4.1".into(),
+                        port: 8443,
+                    }],
                     backend_tls: Some(BackendTlsConfig {
                         ca_cert_pem: ca_d,
                         hostname: "d.internal".into(),
@@ -1030,7 +1174,9 @@ mod tests {
             lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
             tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
             tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
-            l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(crate::l4_proxy::L4Config::default())),
+            l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::l4_proxy::L4Config::default(),
+            )),
         };
         apply_config(config, &state);
         let snap = state.snapshot.load();
@@ -1044,11 +1190,19 @@ mod tests {
         let headers = HeaderMap::new();
 
         // /a -> ns-a/api:443: exact endpoint 10.0.1.1:8443 and a.internal TLS policy.
-        let Plan::Forward(fa) = plan_request(&snap, request_facts(&headers, "/a", false), metrics()).await else {
+        let Plan::Forward(fa) =
+            plan_request(&snap, request_facts(&headers, "/a", false), metrics()).await
+        else {
             panic!("/a should forward to ns-a/api:443");
         };
-        assert_eq!(fa.pool.as_ref().unwrap().select().unwrap().to_string(), "10.0.1.1:8443");
-        assert_eq!(fa.backend_tls.as_ref().unwrap().hostname.as_ref(), "a.internal");
+        assert_eq!(
+            fa.pool.as_ref().unwrap().select().unwrap().to_string(),
+            "10.0.1.1:8443"
+        );
+        assert_eq!(
+            fa.backend_tls.as_ref().unwrap().hostname.as_ref(),
+            "a.internal"
+        );
 
         // /b -> ns-b/api:443 (gRPC): invalid policy fails closed with 502.
         match plan_request(&snap, request_facts(&headers, "/b", false), metrics()).await {
@@ -1057,32 +1211,57 @@ mod tests {
         }
 
         // /c -> ns-c/api:443: NO policy of its own -> must NOT fail closed from ns-b or inherit ns-a/ns-d TLS.
-        let Plan::Forward(fc) = plan_request(&snap, request_facts(&headers, "/c", false), metrics()).await else {
-            panic!("/c should forward to ns-c/api:443 without being affected by other namespaces' policies");
+        let Plan::Forward(fc) =
+            plan_request(&snap, request_facts(&headers, "/c", false), metrics()).await
+        else {
+            panic!(
+                "/c should forward to ns-c/api:443 without being affected by other namespaces' policies"
+            );
         };
-        assert_eq!(fc.pool.as_ref().unwrap().select().unwrap().to_string(), "10.0.3.1:8443");
-        assert!(fc.backend_tls.is_none(), "ns-c/api:443 has no BackendTLSPolicy");
+        assert_eq!(
+            fc.pool.as_ref().unwrap().select().unwrap().to_string(),
+            "10.0.3.1:8443"
+        );
+        assert!(
+            fc.backend_tls.is_none(),
+            "ns-c/api:443 has no BackendTLSPolicy"
+        );
 
         // /d -> ns-d/api:443: exact endpoint 10.0.4.1:8443 and d.internal TLS policy (deterministic, no hash-order collision).
-        let Plan::Forward(fd) = plan_request(&snap, request_facts(&headers, "/d", false), metrics()).await else {
+        let Plan::Forward(fd) =
+            plan_request(&snap, request_facts(&headers, "/d", false), metrics()).await
+        else {
             panic!("/d should forward to ns-d/api:443");
         };
-        assert_eq!(fd.pool.as_ref().unwrap().select().unwrap().to_string(), "10.0.4.1:8443");
-        assert_eq!(fd.backend_tls.as_ref().unwrap().hostname.as_ref(), "d.internal");
+        assert_eq!(
+            fd.pool.as_ref().unwrap().select().unwrap().to_string(),
+            "10.0.4.1:8443"
+        );
+        assert_eq!(
+            fd.backend_tls.as_ref().unwrap().hostname.as_ref(),
+            "d.internal"
+        );
 
         // /weighted -> alternates between ns-a (10.0.1.1:8443 + a.internal TLS) and ns-c (10.0.3.1:8443 + no TLS).
         let mut saw_a = false;
         let mut saw_c = false;
         for _ in 0..4 {
-            let Plan::Forward(fw) =
-                plan_request(&snap, request_facts(&headers, "/weighted", false), metrics()).await
+            let Plan::Forward(fw) = plan_request(
+                &snap,
+                request_facts(&headers, "/weighted", false),
+                metrics(),
+            )
+            .await
             else {
                 panic!("/weighted should forward");
             };
             let ep = fw.pool.as_ref().unwrap().select().unwrap().to_string();
             match ep.as_str() {
                 "10.0.1.1:8443" => {
-                    assert_eq!(fw.backend_tls.as_ref().unwrap().hostname.as_ref(), "a.internal");
+                    assert_eq!(
+                        fw.backend_tls.as_ref().unwrap().hostname.as_ref(),
+                        "a.internal"
+                    );
                     saw_a = true;
                 }
                 "10.0.3.1:8443" => {
@@ -1092,13 +1271,19 @@ mod tests {
                 other => panic!("unexpected weighted endpoint {other}"),
             }
         }
-        assert!(saw_a && saw_c, "weighted route must select both ns-a and ns-c with matching pool and TLS");
+        assert!(
+            saw_a && saw_c,
+            "weighted route must select both ns-a and ns-c with matching pool and TLS"
+        );
     }
 
     #[tokio::test]
-    async fn mirror_request_enforces_backend_tls_policy_and_suppresses_invalid_without_blocking_primary() {
+    async fn mirror_request_enforces_backend_tls_policy_and_suppresses_invalid_without_blocking_primary()
+     {
         use crate::router::{BackendTlsEntry, BackendTlsInfo};
-        use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
+        use rcgen::{
+            BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+        };
         use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
@@ -1187,21 +1372,37 @@ mod tests {
             Arc::new(Pool::new(["10.0.0.1:8080".parse().unwrap()])),
         );
         snap.namespaced_lbs.insert(
-            (Arc::from("ns-tls-ok"), Arc::from("mirror-svc"), valid_tls_addr.port()),
+            (
+                Arc::from("ns-tls-ok"),
+                Arc::from("mirror-svc"),
+                valid_tls_addr.port(),
+            ),
             Arc::new(Pool::new([valid_tls_addr])),
         );
         snap.namespaced_lbs.insert(
-            (Arc::from("ns-tls-invalid"), Arc::from("mirror-svc"), invalid_tls_addr.port()),
+            (
+                Arc::from("ns-tls-invalid"),
+                Arc::from("mirror-svc"),
+                invalid_tls_addr.port(),
+            ),
             Arc::new(Pool::new([invalid_tls_addr])),
         );
         snap.namespaced_lbs.insert(
-            (Arc::from("ns-tls-mismatch"), Arc::from("mirror-svc"), mismatch_tls_addr.port()),
+            (
+                Arc::from("ns-tls-mismatch"),
+                Arc::from("mirror-svc"),
+                mismatch_tls_addr.port(),
+            ),
             Arc::new(Pool::new([mismatch_tls_addr])),
         );
 
         let ca_der = ca_cert.der().to_vec();
         snap.backend_tls.insert(
-            (Arc::from("ns-tls-ok"), Arc::from("mirror-svc"), valid_tls_addr.port()),
+            (
+                Arc::from("ns-tls-ok"),
+                Arc::from("mirror-svc"),
+                valid_tls_addr.port(),
+            ),
             BackendTlsEntry::Valid(Arc::new(BackendTlsInfo {
                 ca_certs_der: Arc::new(vec![ca_der.clone()]),
                 hostname: Arc::from("mirror.internal"),
@@ -1210,11 +1411,19 @@ mod tests {
             })),
         );
         snap.backend_tls.insert(
-            (Arc::from("ns-tls-invalid"), Arc::from("mirror-svc"), invalid_tls_addr.port()),
+            (
+                Arc::from("ns-tls-invalid"),
+                Arc::from("mirror-svc"),
+                invalid_tls_addr.port(),
+            ),
             BackendTlsEntry::Invalid(Arc::from("missing ca.crt")),
         );
         snap.backend_tls.insert(
-            (Arc::from("ns-tls-mismatch"), Arc::from("mirror-svc"), mismatch_tls_addr.port()),
+            (
+                Arc::from("ns-tls-mismatch"),
+                Arc::from("mirror-svc"),
+                mismatch_tls_addr.port(),
+            ),
             BackendTlsEntry::Valid(Arc::new(BackendTlsInfo {
                 ca_certs_der: Arc::new(vec![ca_der]),
                 hostname: Arc::from("wrong.internal"),
@@ -1225,8 +1434,12 @@ mod tests {
 
         // Primary request must still plan cleanly to Forward even though one mirror is invalid.
         let headers = HeaderMap::new();
-        let Plan::Forward(fwd) =
-            plan_request(&snap, request_facts(&headers, "/tls-mirror", false), metrics()).await
+        let Plan::Forward(fwd) = plan_request(
+            &snap,
+            request_facts(&headers, "/tls-mirror", false),
+            metrics(),
+        )
+        .await
         else {
             panic!("primary request must proceed even when a mirror has invalid TLS policy");
         };
@@ -1242,7 +1455,8 @@ mod tests {
             .expect("TLS accept should complete")
             .expect("mirror client must speak verified TLS, not plaintext");
         let mut buf = Vec::new();
-        let _ = tokio::time::timeout(Duration::from_secs(2), tls_stream.read_to_end(&mut buf)).await;
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), tls_stream.read_to_end(&mut buf)).await;
         let req_text = String::from_utf8_lossy(&buf);
         assert!(
             req_text.starts_with("GET /tls-mirror HTTP/1.1\r\n"),
@@ -1287,9 +1501,7 @@ mod tests {
 
     #[tokio::test]
     async fn mirror_request_deadline_cancels_stalled_tls_handshake_and_releases_permit() {
-        use crate::router::{
-            spawn_mirror_request_with_timeout, BackendTlsEntry, BackendTlsInfo,
-        };
+        use crate::router::{BackendTlsEntry, BackendTlsInfo, spawn_mirror_request_with_timeout};
         use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
         use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
@@ -1305,11 +1517,19 @@ mod tests {
 
         let mut snap = ProxySnapshot::default();
         snap.namespaced_lbs.insert(
-            (Arc::from("ns-stall"), Arc::from("mirror-stall"), stalled_addr.port()),
+            (
+                Arc::from("ns-stall"),
+                Arc::from("mirror-stall"),
+                stalled_addr.port(),
+            ),
             Arc::new(Pool::new([stalled_addr])),
         );
         snap.backend_tls.insert(
-            (Arc::from("ns-stall"), Arc::from("mirror-stall"), stalled_addr.port()),
+            (
+                Arc::from("ns-stall"),
+                Arc::from("mirror-stall"),
+                stalled_addr.port(),
+            ),
             BackendTlsEntry::Valid(Arc::new(BackendTlsInfo {
                 ca_certs_der: Arc::new(vec![ca_cert.der().to_vec()]),
                 hostname: Arc::from("stall.internal"),
@@ -1344,7 +1564,8 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let mut closed = false;
         while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_millis(500), server_stream.read(&mut buf)).await
+            match tokio::time::timeout(Duration::from_millis(500), server_stream.read(&mut buf))
+                .await
             {
                 Ok(Ok(0)) => {
                     closed = true;
@@ -1358,7 +1579,10 @@ mod tests {
                 Err(_) => break,
             }
         }
-        assert!(closed, "stalled mirror TLS handshake must drop the TCP stream at its deadline");
+        assert!(
+            closed,
+            "stalled mirror TLS handshake must drop the TCP stream at its deadline"
+        );
 
         // Awaiting the spawned task deterministically proves the task exited cleanly
         // and dropped its OwnedSemaphorePermit back to MIRROR_SEMAPHORE.
@@ -1370,7 +1594,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_config_caches_mirror_tls_client_config_per_snapshot() {
-        use crate::config_receiver::{apply_config, ProxyState};
+        use crate::config_receiver::{ProxyState, apply_config};
         use minkgw_types::{
             BackendEndpoint, BackendGroup, BackendTlsConfig, CompiledConfig, MirrorBackend,
             PathRule, RouteConfig,
@@ -1387,7 +1611,10 @@ mod tests {
             version: 1,
             routes: vec![RouteConfig {
                 host: "app.example.com".into(),
-                paths: vec![PathRule { path: "/".into(), match_type: "Prefix".into() }],
+                paths: vec![PathRule {
+                    path: "/".into(),
+                    match_type: "Prefix".into(),
+                }],
                 service_namespace: "ns-app".into(),
                 service_name: "primary".into(),
                 port: 8080,
@@ -1407,7 +1634,10 @@ mod tests {
                     service_namespace: "ns-app".into(),
                     service_name: "primary".into(),
                     port: 8080,
-                    endpoints: vec![BackendEndpoint { address: "10.0.0.1".into(), port: 8080 }],
+                    endpoints: vec![BackendEndpoint {
+                        address: "10.0.0.1".into(),
+                        port: 8080,
+                    }],
                     backend_tls: Some(BackendTlsConfig {
                         ca_cert_pem: ca_pem.clone(),
                         hostname: "primary.internal".into(),
@@ -1419,7 +1649,10 @@ mod tests {
                     service_namespace: "ns-mirror".into(),
                     service_name: "shadow".into(),
                     port: 8443,
-                    endpoints: vec![BackendEndpoint { address: "10.0.0.2".into(), port: 8443 }],
+                    endpoints: vec![BackendEndpoint {
+                        address: "10.0.0.2".into(),
+                        port: 8443,
+                    }],
                     backend_tls: Some(BackendTlsConfig {
                         ca_cert_pem: ca_pem,
                         hostname: "shadow.internal".into(),
@@ -1436,7 +1669,9 @@ mod tests {
             lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
             tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
             tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
-            l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(crate::l4_proxy::L4Config::default())),
+            l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::l4_proxy::L4Config::default(),
+            )),
         };
         apply_config(config, &state);
         let snap = state.snapshot.load();
@@ -1448,9 +1683,15 @@ mod tests {
         let cfg2 = snap
             .lookup_mirror_tls_config("ns-mirror", "shadow", 8443)
             .expect("second lookup must hit snapshot cache");
-        assert!(Arc::ptr_eq(&cfg1, &cfg2), "mirror TLS ClientConfig must be reused per snapshot");
+        assert!(
+            Arc::ptr_eq(&cfg1, &cfg2),
+            "mirror TLS ClientConfig must be reused per snapshot"
+        );
         assert_eq!(cfg1.alpn_protocols, vec![b"http/1.1".to_vec()]);
         // Non-mirror backends do not populate mirror_tls_configs unnecessarily.
-        assert!(snap.lookup_mirror_tls_config("ns-app", "primary", 8080).is_none());
+        assert!(
+            snap.lookup_mirror_tls_config("ns-app", "primary", 8080)
+                .is_none()
+        );
     }
 }

@@ -82,7 +82,11 @@ pub fn reconcile_endpointslice_inner(
         endpoints.sort_by(|a, b| (&a.address, a.port).cmp(&(&b.address, b.port)));
         if endpoints.is_empty() {
             changed |= store.endpoints.remove(&service_key).is_some();
-        } else if store.endpoints.get(&service_key).is_none_or(|existing| *existing != endpoints) {
+        } else if store
+            .endpoints
+            .get(&service_key)
+            .is_none_or(|existing| *existing != endpoints)
+        {
             store.endpoints.insert(service_key, endpoints);
             changed = true;
         }
@@ -171,8 +175,14 @@ mod tests {
             "svc-abc",
             "default",
             "svc",
-            vec![EndpointPort { port: Some(8080), ..Default::default() }],
-            vec![make_ready_endpoint(vec!["10.0.0.2"]), make_ready_endpoint(vec!["10.0.0.1"])],
+            vec![EndpointPort {
+                port: Some(8080),
+                ..Default::default()
+            }],
+            vec![
+                make_ready_endpoint(vec!["10.0.0.2"]),
+                make_ready_endpoint(vec!["10.0.0.1"]),
+            ],
         );
         reconcile_endpointslice_inner(&slice, &store).unwrap();
         assert!(store.take_dirty(), "first sight of the endpoints compiles");
@@ -185,8 +195,14 @@ mod tests {
             "svc-abc",
             "default",
             "svc",
-            vec![EndpointPort { port: Some(8080), ..Default::default() }],
-            vec![make_ready_endpoint(vec!["10.0.0.1"]), make_ready_endpoint(vec!["10.0.0.2"])],
+            vec![EndpointPort {
+                port: Some(8080),
+                ..Default::default()
+            }],
+            vec![
+                make_ready_endpoint(vec!["10.0.0.1"]),
+                make_ready_endpoint(vec!["10.0.0.2"]),
+            ],
         );
         reconcile_endpointslice_inner(&reordered, &store).unwrap();
         assert!(!store.take_dirty());
@@ -195,8 +211,14 @@ mod tests {
             "svc-abc",
             "default",
             "svc",
-            vec![EndpointPort { port: Some(8080), ..Default::default() }],
-            vec![make_ready_endpoint(vec!["10.0.0.1"]), make_not_ready_endpoint(vec!["10.0.0.2"])],
+            vec![EndpointPort {
+                port: Some(8080),
+                ..Default::default()
+            }],
+            vec![
+                make_ready_endpoint(vec!["10.0.0.1"]),
+                make_not_ready_endpoint(vec!["10.0.0.2"]),
+            ],
         );
         reconcile_endpointslice_inner(&one_down, &store).unwrap();
         assert!(store.take_dirty());
@@ -236,7 +258,10 @@ mod tests {
             name: "backend-svc".to_string(),
             port: 8080,
         };
-        let entry = store.endpoints.get(&key).expect("endpoints should be stored");
+        let entry = store
+            .endpoints
+            .get(&key)
+            .expect("endpoints should be stored");
         assert_eq!(entry.len(), 2);
         assert_eq!(entry[0].address, "10.0.0.1");
         assert_eq!(entry[0].port, 8080);
@@ -414,7 +439,10 @@ mod tests {
             name: "no-cond-svc".to_string(),
             port: 8080,
         };
-        let entry = store.endpoints.get(&key).expect("absent conditions = ready");
+        let entry = store
+            .endpoints
+            .get(&key)
+            .expect("absent conditions = ready");
         assert_eq!(entry.len(), 1);
         assert_eq!(entry[0].address, "10.0.0.5");
     }

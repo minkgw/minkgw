@@ -26,7 +26,11 @@ pub struct GatewayClassSpec {
     pub controller_name: String,
 
     /// Parameters for this GatewayClass (optional).
-    #[serde(rename = "parametersRef", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "parametersRef",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub parameters_ref: Option<ParametersReference>,
 
     /// Description of the GatewayClass (optional).
@@ -77,7 +81,11 @@ pub struct GatewaySpec {
     /// AllowedListeners opts in ListenerSet attachment.
     /// When absent, ListenerSets attempting to attach are rejected with
     /// reason `NotAllowed`.
-    #[serde(rename = "allowedListeners", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "allowedListeners",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub allowed_listeners: Option<AllowedListeners>,
 
     /// Infrastructure settings (labels/annotations/parametersRef). Only
@@ -104,7 +112,11 @@ pub struct GatewayTLS {
 /// `Gateway.spec.tls.backend`: the client certificate presented to backends.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct GatewayBackendTLS {
-    #[serde(rename = "clientCertificateRef", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "clientCertificateRef",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub client_certificate_ref: Option<SecretObjectReference>,
 }
 
@@ -136,7 +148,11 @@ pub struct FrontendTLSListenerConfig {
 /// Client certificate validation: CA trust anchors plus the enforcement mode.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct FrontendTLSValidation {
-    #[serde(rename = "caCertificateRefs", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "caCertificateRefs",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub ca_certificate_refs: Vec<ObjectReference>,
     /// `AllowValidOnly` (default) or `AllowInsecureFallback`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -161,7 +177,11 @@ pub struct GatewayInfrastructure {
     pub labels: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotations: Option<std::collections::BTreeMap<String, String>>,
-    #[serde(rename = "parametersRef", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "parametersRef",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub parameters_ref: Option<LocalParametersReference>,
 }
 
@@ -210,7 +230,11 @@ pub struct Listener {
     pub tls: Option<GatewayTLSConfig>,
 
     /// Routes allowed to bind to this listener.
-    #[serde(rename = "allowedRoutes", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "allowedRoutes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub allowed_routes: Option<AllowedRoutes>,
 }
 
@@ -219,7 +243,11 @@ pub struct GatewayTLSConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
 
-    #[serde(rename = "certificateRefs", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "certificateRefs",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub certificate_refs: Vec<SecretObjectReference>,
 }
 
@@ -287,7 +315,11 @@ pub struct GatewayStatus {
 
     /// Count of ListenerSets successfully attached to this Gateway.
     /// Surfaced under `status.attachedListenerSets` per Gateway API v1.5 ListenerSet feature.
-    #[serde(rename = "attachedListenerSets", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "attachedListenerSets",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub attached_listener_sets: Option<i32>,
 }
 
@@ -301,7 +333,11 @@ pub struct ListenerStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<Condition>,
 
-    #[serde(rename = "supportedKinds", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "supportedKinds",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub supported_kinds: Vec<RouteGroupKind>,
 }
 
@@ -422,7 +458,11 @@ pub struct ParentReference {
 
     pub name: String,
 
-    #[serde(rename = "sectionName", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "sectionName",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub section_name: Option<String>,
 
     /// Port on the parent Gateway to bind to.  When set, only listeners
@@ -521,7 +561,11 @@ pub struct HTTPRouteTimeouts {
     pub request: Option<String>,
 
     /// Backend request timeout (e.g., "5s").
-    #[serde(rename = "backendRequest", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "backendRequest",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub backend_request: Option<String>,
 }
 
@@ -655,7 +699,11 @@ pub struct HTTPRequestRedirectFilterCRD {
     pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<HTTPPathModifierCRD>,
-    #[serde(rename = "statusCode", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "statusCode",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub status_code: Option<u16>,
 }
 
@@ -663,9 +711,17 @@ pub struct HTTPRequestRedirectFilterCRD {
 pub struct HTTPPathModifierCRD {
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub modifier_type: Option<String>,
-    #[serde(rename = "replaceFullPath", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "replaceFullPath",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub replace_full_path: Option<String>,
-    #[serde(rename = "replacePrefixMatch", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "replacePrefixMatch",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub replace_prefix_match: Option<String>,
 }
 
@@ -863,21 +919,33 @@ pub struct BackendTLSPolicyTargetRef {
     pub group: String,
     pub kind: String,
     pub name: String,
-    #[serde(rename = "sectionName", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "sectionName",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub section_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct BackendTLSPolicyValidation {
     /// References to CA certificate objects (ConfigMap or Secret).
-    #[serde(rename = "caCertificateRefs", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "caCertificateRefs",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub ca_certificate_refs: Vec<LocalObjectReference>,
 
     /// Hostname for TLS server certificate verification.
     pub hostname: String,
 
     /// Subject alternative names for additional validation.
-    #[serde(rename = "subjectAltNames", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "subjectAltNames",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub subject_alt_names: Vec<BackendTLSPolicySubjectAltName>,
 }
 
@@ -1024,4 +1092,3 @@ mod address_tests {
         assert!(gw.spec.addresses[0].value.is_empty());
     }
 }
-

@@ -118,7 +118,11 @@ impl ConfigDistribution for ConfigServer {
                 if cfg.version == 0 {
                     return Ok(cfg); // sentinel "no config yet"
                 }
-                Ok(crate::compiler::scope_config(&cfg, &gateway.namespace, &gateway.name))
+                Ok(crate::compiler::scope_config(
+                    &cfg,
+                    &gateway.namespace,
+                    &gateway.name,
+                ))
             })),
             session,
         ));
@@ -139,7 +143,10 @@ impl ConfigDistribution for ConfigServer {
                 "AppliedReport must name the Gateway this data plane serves (gateway_namespace/gateway_name)",
             ));
         };
-        if !self.store.record_applied(&report.node_id, gateway, report.fingerprint) {
+        if !self
+            .store
+            .record_applied(&report.node_id, gateway, report.fingerprint)
+        {
             return Err(Status::resource_exhausted(format!(
                 "max {} data plane nodes reached",
                 ConfigStore::MAX_DATA_PLANE_NODES
@@ -214,7 +221,10 @@ mod tests {
             .compiled_fingerprint
             .store(0x5150, std::sync::atomic::Ordering::Release);
         store.compiled_gateway_fingerprints.insert(
-            crate::store::NamespacedName { namespace: "ns".into(), name: "gw".into() },
+            crate::store::NamespacedName {
+                namespace: "ns".into(),
+                name: "gw".into(),
+            },
             0x5150,
         );
 
@@ -235,7 +245,15 @@ mod tests {
 
         let _response = server.stream_config(request).await.unwrap();
 
-        assert_eq!(store.data_plane_applied.get("test-node").unwrap().value().fingerprint, 0x5150);
+        assert_eq!(
+            store
+                .data_plane_applied
+                .get("test-node")
+                .unwrap()
+                .value()
+                .fingerprint,
+            0x5150
+        );
         assert!(store.is_programmed());
     }
 
@@ -258,7 +276,10 @@ mod tests {
             gateway_name: "a".to_string(),
         });
         let mut stream = server.stream_config(request).await.unwrap().into_inner();
-        let sentinel = futures::StreamExt::next(&mut stream).await.unwrap().unwrap();
+        let sentinel = futures::StreamExt::next(&mut stream)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(sentinel.version, 0);
 
         let mk_route = |gw: &str, svc: &str| RouteConfig {
@@ -286,12 +307,18 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let scoped = futures::StreamExt::next(&mut stream).await.unwrap().unwrap();
+        let scoped = futures::StreamExt::next(&mut stream)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(scoped.version, 7);
         assert_eq!(scoped.routes.len(), 1);
         assert_eq!(scoped.routes[0].service_name, "svc-a");
         assert_eq!(scoped.listeners.len(), 1);
-        assert_ne!(scoped.fingerprint, 0xffff, "slice carries its own fingerprint");
+        assert_ne!(
+            scoped.fingerprint, 0xffff,
+            "slice carries its own fingerprint"
+        );
         assert_ne!(scoped.fingerprint, 0);
     }
 
@@ -303,7 +330,10 @@ mod tests {
             .compiled_fingerprint
             .store(0x77, std::sync::atomic::Ordering::Release);
         store.compiled_gateway_fingerprints.insert(
-            crate::store::NamespacedName { namespace: "ns".into(), name: "gw".into() },
+            crate::store::NamespacedName {
+                namespace: "ns".into(),
+                name: "gw".into(),
+            },
             0x77,
         );
         let server = ConfigServer {
@@ -325,7 +355,10 @@ mod tests {
 
         drop(stream);
 
-        assert!(store.data_plane_applied.get("dp-gone").is_none(), "node forgotten on disconnect");
+        assert!(
+            store.data_plane_applied.get("dp-gone").is_none(),
+            "node forgotten on disconnect"
+        );
         assert!(!store.is_programmed());
         // The cap is free again for the replacement pod.
         assert!(store.accepts_data_plane("dp-replacement"));
@@ -339,7 +372,10 @@ mod tests {
             .compiled_fingerprint
             .store(0xbeef, std::sync::atomic::Ordering::Release);
         store.compiled_gateway_fingerprints.insert(
-            crate::store::NamespacedName { namespace: "ns".into(), name: "gw".into() },
+            crate::store::NamespacedName {
+                namespace: "ns".into(),
+                name: "gw".into(),
+            },
             0xbeef,
         );
         let server = ConfigServer {
@@ -404,7 +440,10 @@ mod tests {
     async fn test_stream_config_rejects_a_data_plane_without_a_gateway() {
         let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
         let store = Arc::new(ConfigStore::new());
-        let server = ConfigServer { tx, store: Arc::clone(&store) };
+        let server = ConfigServer {
+            tx,
+            store: Arc::clone(&store),
+        };
         let request = Request::new(ConfigRequest {
             node_id: "anon".to_string(),
             last_known_version: 0,
@@ -414,7 +453,11 @@ mod tests {
             gateway_namespace: String::new(),
             gateway_name: String::new(),
         });
-        let err = server.stream_config(request).await.err().expect("must be rejected");
+        let err = server
+            .stream_config(request)
+            .await
+            .err()
+            .expect("must be rejected");
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
         assert!(store.data_plane_applied.is_empty());
     }
@@ -423,7 +466,10 @@ mod tests {
     async fn test_stream_config_rejects_incompatible_schema_versions() {
         let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
         let store = Arc::new(ConfigStore::new());
-        let server = ConfigServer { tx, store: Arc::clone(&store) };
+        let server = ConfigServer {
+            tx,
+            store: Arc::clone(&store),
+        };
 
         for bad_version in ["1.0.0", "1.9.0", "", "3.0.0"] {
             let request = Request::new(ConfigRequest {

@@ -10,7 +10,7 @@ use minkgw_dataplane_core::config_receiver::{
     build_lb_map_from_proto, build_listener_buckets_from_proto,
 };
 use minkgw_dataplane_core::metrics::ProxyMetrics;
-use minkgw_dataplane_core::plan::{plan_request, Plan, RequestFacts};
+use minkgw_dataplane_core::plan::{Plan, RequestFacts, plan_request};
 use minkgw_dataplane_core::router::{ProxySnapshot, RequestHeaders};
 use minkgw_types::{BackendEndpoint, BackendGroup, HeaderMatch, PathRule, RouteConfig};
 
@@ -189,7 +189,10 @@ async fn httproute_rule_order_first_rule_wins_and_invalid_first_rule_does_not_fa
             assert_eq!(f.service_name.as_ref(), "infra-backend-v1");
             assert!(f.pool.is_some());
         }
-        Plan::Respond(r) => panic!("expected forward to infra-backend-v1, got status {}", r.status),
+        Plan::Respond(r) => panic!(
+            "expected forward to infra-backend-v1, got status {}",
+            r.status
+        ),
     }
 
     // 2. Nonexistent backend in first rule -> selects `nonexistent` with pool=None (-> HTTP 500),

@@ -4,7 +4,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let proto_files = [format!("{}/minkgw/v1/config.proto", proto_dir)];
     // OTLP trace export (vendored opentelemetry-proto). The server half is
     // only used by the exporter's tests, as a fake collector.
-    let otlp_files = [format!("{}/opentelemetry/proto/collector/trace/v1/trace_service.proto", proto_dir)];
+    let otlp_files = [format!(
+        "{}/opentelemetry/proto/collector/trace/v1/trace_service.proto",
+        proto_dir
+    )];
     for f in proto_files.iter().chain(&otlp_files) {
         println!("cargo:rerun-if-changed={}", f);
     }
