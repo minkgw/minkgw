@@ -455,6 +455,7 @@ pub fn build_listener_buckets_from_proto(
                                 response_headers_add: resp_add,
                                 response_headers_set: resp_set,
                                 response_headers_remove: resp_remove,
+                                unresolved_filter: wb.unresolved_filter,
                             }
                         })
                         .collect(),
@@ -477,6 +478,7 @@ pub fn build_listener_buckets_from_proto(
                     ),
                     // PERF-10: Pre-compute total weight to avoid per-request summation
                     total_weight: spec.weighted_backends.iter().map(|wb| wb.weight).sum(),
+                    unresolved_filter: spec.unresolved_filter,
                 }
             };
 
@@ -6549,6 +6551,7 @@ mod tests {
                         add: StdHashMap::from([("X-Resp-Add".into(), "a1".into())]),
                         remove: vec!["X-Resp-Drop".into()],
                     }),
+                    unresolved_filter: false,
                 },
                 WeightedBackend {
                     service_namespace: "ns".to_string(),
@@ -6557,6 +6560,7 @@ mod tests {
                     weight: 1,
                     request_headers: None,
                     response_headers: None,
+                    unresolved_filter: false,
                 },
             ],
             ..Default::default()

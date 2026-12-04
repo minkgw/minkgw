@@ -80,6 +80,7 @@ pub struct WeightedBackendEntry {
     pub response_headers_add: Arc<Vec<(HeaderName, HeaderValue)>>,
     pub response_headers_set: Arc<Vec<(HeaderName, HeaderValue)>>,
     pub response_headers_remove: Arc<Vec<HeaderName>>,
+    pub unresolved_filter: bool,
 }
 
 /// Configuration for HTTP redirect responses (3xx).
@@ -268,6 +269,7 @@ pub struct PathRoute {
     pub retry_codes: Arc<Vec<u16>>,
     // PERF-10: Pre-computed total weight for weighted backend selection
     pub total_weight: u32,
+    pub unresolved_filter: bool,
 }
 
 impl PathRoute {
@@ -1354,6 +1356,7 @@ pub fn build_route_map(
                 cors: None,
                 retry_codes: Arc::new(Vec::new()),
                 total_weight: 0,
+                unresolved_filter: false,
             };
 
             let has_paths = spec.paths.as_ref().is_some_and(|v| !v.is_empty());
@@ -1447,6 +1450,7 @@ pub mod test_support {
             cors: None,
             retry_codes: Arc::new(Vec::new()),
             total_weight: 0,
+            unresolved_filter: false,
         }
     }
 }
@@ -2280,6 +2284,7 @@ mod tests {
             response_headers_add: Arc::new(Vec::new()),
             response_headers_set: Arc::new(Vec::new()),
             response_headers_remove: Arc::new(Vec::new()),
+            unresolved_filter: false,
         }
     }
 

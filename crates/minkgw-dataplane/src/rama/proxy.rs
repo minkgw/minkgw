@@ -1336,6 +1336,7 @@ mod tests {
                           service_namespace: &str,
                           service_name: &str,
                           port: u16,
+                          unresolved_filter: bool,
                           weighted_backends: Vec<WeightedBackendEntry>| {
             let total_weight = weighted_backends.iter().map(|b| b.weight).sum();
             PathRoute {
@@ -1368,37 +1369,61 @@ mod tests {
                 cors: None,
                 retry_codes: Arc::new(Vec::new()),
                 total_weight,
+                unresolved_filter,
             }
         };
 
-        let weighted_entry = |ns: &str, name: &str, port: u16, weight: u32| WeightedBackendEntry {
-            service_namespace: Arc::from(ns),
-            service_name: Arc::from(name),
-            port,
-            weight,
-            request_headers_add: Arc::new(Vec::new()),
-            request_headers_set: Arc::new(Vec::new()),
-            request_headers_remove: Arc::new(Vec::new()),
-            response_headers_add: Arc::new(Vec::new()),
-            response_headers_set: Arc::new(Vec::new()),
-            response_headers_remove: Arc::new(Vec::new()),
-        };
+        let weighted_entry =
+            |ns: &str, name: &str, port: u16, weight: u32, unresolved_filter: bool| {
+                WeightedBackendEntry {
+                    service_namespace: Arc::from(ns),
+                    service_name: Arc::from(name),
+                    port,
+                    weight,
+                    request_headers_add: Arc::new(Vec::new()),
+                    request_headers_set: Arc::new(Vec::new()),
+                    request_headers_remove: Arc::new(Vec::new()),
+                    response_headers_add: Arc::new(Vec::new()),
+                    response_headers_set: Arc::new(Vec::new()),
+                    response_headers_remove: Arc::new(Vec::new()),
+                    unresolved_filter,
+                }
+            };
 
         let split_route = make_route(
             "/pkg.Echo/Split",
             "ns",
             "grpc-ok",
             addr.port(),
+            false,
             vec![
-                weighted_entry("ns", "grpc-ok", addr.port(), 1),
-                weighted_entry("", "", 0, 1),
+                weighted_entry("ns", "grpc-ok", addr.port(), 1, false),
+                weighted_entry("", "", 0, 1, false),
             ],
         );
-        let no_pool_route = make_route("/pkg.Echo/NoPool", "ns", "missing-svc", 8080, vec![]);
+        let no_pool_route =
+            make_route("/pkg.Echo/NoPool", "ns", "missing-svc", 8080, false, vec![]);
+        let ext_rule_route = make_route("/pkg.Echo/ExtRule", "", "", 0, true, vec![]);
+        let ext_backend_split_route = make_route(
+            "/pkg.Echo/ExtBackendSplit",
+            "ns",
+            "grpc-ok",
+            addr.port(),
+            false,
+            vec![
+                weighted_entry("ns", "grpc-ok", addr.port(), 1, false),
+                weighted_entry("", "", 0, 1, true),
+            ],
+        );
 
         let host_routes = HostRoutes {
             exact_map: std::iter::empty().collect(),
-            rules: vec![split_route, no_pool_route],
+            rules: vec![
+                split_route,
+                no_pool_route,
+                ext_rule_route,
+                ext_backend_split_route,
+            ],
             catch_all: None,
         };
         let bucket = ListenerBucket {
@@ -1486,5 +1511,49 @@ mod tests {
             Some("14")
         );
         assert!(missing_resp.body().is_end_stream());
+
+        let ext_rule_req = Request::builder()
+            .method("POST")
+            .version(Version::HTTP_2)
+            .uri("http://grpc.example.com/pkg.Echo/ExtRule")
+            .header("content-type", "application/grpc")
+            .body(Body::empty())
+            .unwrap();
+        let ext_rule_resp = proxy.handle(ext_rule_req).await;
+        assert_eq!(
+            ext_rule_resp.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "rule-level unresolved ExtensionRef must return HTTP 500"
+        );
+
+        let mut ext_split_ok = 0usize;
+        let mut ext_split_500 = 0usize;
+        for _ in 0..2 {
+            let req = Request::builder()
+                .method("POST")
+                .version(Version::HTTP_2)
+                .uri("http://grpc.example.com/pkg.Echo/ExtBackendSplit")
+                .header("content-type", "application/grpc")
+                .body(Body::empty())
+                .unwrap();
+
+            let resp = proxy.handle(req).await;
+            match resp.status() {
+                StatusCode::OK => {
+                    assert_eq!(
+                        resp.headers()
+                            .get("grpc-status")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("0")
+                    );
+                    ext_split_ok += 1;
+                }
+                StatusCode::INTERNAL_SERVER_ERROR => ext_split_500 += 1,
+                other => panic!("unexpected status for ExtBackendSplit: {other}"),
+            }
+        }
+        assert_eq!(ext_split_ok, 1);
+        assert_eq!(ext_split_500, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }

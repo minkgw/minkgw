@@ -385,6 +385,13 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
         pr.port
     );
 
+    // Gateway API v1.7.0: an unresolved ExtensionRef custom filter MUST NOT be
+    // skipped and MUST return an HTTP error response (even for GRPCRoute, where
+    // invalid backends instead return gRPC UNAVAILABLE).
+    if pr.unresolved_filter {
+        return Plan::Respond(Reply::empty(500));
+    }
+
     if let Some(redirect) = &pr.redirect {
         let location =
             redirect_location(pr, redirect, host, facts.path, original_scheme, local_port);
@@ -432,36 +439,47 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
 
     // Weighted backend selection; per-backend request and response headers apply
     // immediately after any rule-level header mutations.
-    let (service_namespace, service_name, port, request_headers, response_headers) =
-        match select_weighted_backend(&pr.weighted_backends, pr.total_weight) {
-            Some(selected) => (
-                Arc::clone(&selected.service_namespace),
-                Arc::clone(&selected.service_name),
-                selected.port,
-                route_request_headers(pr).with_then(HeaderMutationSet {
-                    add: Arc::clone(&selected.request_headers_add),
-                    set: Arc::clone(&selected.request_headers_set),
-                    remove: Arc::clone(&selected.request_headers_remove),
-                }),
-                route_response_headers(pr).with_then(HeaderMutationSet {
-                    add: Arc::clone(&selected.response_headers_add),
-                    set: Arc::clone(&selected.response_headers_set),
-                    remove: Arc::clone(&selected.response_headers_remove),
-                }),
-            ),
-            None => (
-                Arc::clone(&pr.service_namespace),
-                Arc::clone(&pr.service_name),
-                pr.port,
-                route_request_headers(pr),
-                route_response_headers(pr),
-            ),
-        };
+    let (
+        service_namespace,
+        service_name,
+        port,
+        request_headers,
+        response_headers,
+        backend_unresolved_filter,
+    ) = match select_weighted_backend(&pr.weighted_backends, pr.total_weight) {
+        Some(selected) => (
+            Arc::clone(&selected.service_namespace),
+            Arc::clone(&selected.service_name),
+            selected.port,
+            route_request_headers(pr).with_then(HeaderMutationSet {
+                add: Arc::clone(&selected.request_headers_add),
+                set: Arc::clone(&selected.request_headers_set),
+                remove: Arc::clone(&selected.request_headers_remove),
+            }),
+            route_response_headers(pr).with_then(HeaderMutationSet {
+                add: Arc::clone(&selected.response_headers_add),
+                set: Arc::clone(&selected.response_headers_set),
+                remove: Arc::clone(&selected.response_headers_remove),
+            }),
+            selected.unresolved_filter,
+        ),
+        None => (
+            Arc::clone(&pr.service_namespace),
+            Arc::clone(&pr.service_name),
+            pr.port,
+            route_request_headers(pr),
+            route_response_headers(pr),
+            false,
+        ),
+    };
 
-    // A route with no valid backends (e.g. invalid kind, cross-namespace ref
-    // without a ReferenceGrant, or unresolved ExtensionRef) compiles to an
-    // empty service name. gRPC routes return UNAVAILABLE per Gateway API; HTTP
-    // routes return 500.
+    if backend_unresolved_filter {
+        return Plan::Respond(Reply::empty(500));
+    }
+
+    // A route with no valid backends (e.g. invalid kind or cross-namespace ref
+    // without a ReferenceGrant) compiles to an empty service name. gRPC routes
+    // return UNAVAILABLE per Gateway API; HTTP routes return 500.
     if service_name.is_empty() {
         return Plan::Respond(match pr.protocol {
             BackendProtocol::Grpc => Reply::grpc_unavailable(),
@@ -1856,6 +1874,7 @@ mod tests {
                                 )]),
                                 ..Default::default()
                             }),
+                            unresolved_filter: false,
                         },
                         WeightedBackend {
                             service_namespace: "ns".into(),
@@ -1867,6 +1886,7 @@ mod tests {
                                 ..Default::default()
                             }),
                             response_headers: None,
+                            unresolved_filter: false,
                         },
                     ],
                     ..Default::default()
@@ -1893,6 +1913,7 @@ mod tests {
                             set: StdHashMap::from([("X-Only-Backend-Resp".into(), "ok".into())]),
                             ..Default::default()
                         }),
+                        unresolved_filter: false,
                     }],
                     ..Default::default()
                 },
@@ -2216,7 +2237,7 @@ mod tests {
                     listener_port: 80,
                     ..Default::default()
                 },
-                // Broken gRPC rule (unresolved ExtensionRef compiled to empty target)
+                // Broken gRPC rule (unresolved ExtensionRef compiled with unresolved_filter: true)
                 RouteConfig {
                     host: "grpc.example.com".into(),
                     paths: vec![PathRule {
@@ -2228,6 +2249,7 @@ mod tests {
                     port: 0,
                     protocol: "GRPC".into(),
                     listener_port: 80,
+                    unresolved_filter: true,
                     ..Default::default()
                 },
                 // Healthy sibling rule
@@ -2248,7 +2270,7 @@ mod tests {
                     }),
                     ..Default::default()
                 },
-                // Weighted split: one unresolved backend (empty name) + one valid backend
+                // Weighted split: one backend with unresolved ExtensionRef (HTTP 500) + one valid backend
                 RouteConfig {
                     host: "grpc.example.com".into(),
                     paths: vec![PathRule {
@@ -2268,6 +2290,7 @@ mod tests {
                             weight: 1,
                             request_headers: None,
                             response_headers: None,
+                            unresolved_filter: true,
                         },
                         WeightedBackend {
                             service_namespace: "ns".into(),
@@ -2276,6 +2299,7 @@ mod tests {
                             weight: 1,
                             request_headers: None,
                             response_headers: None,
+                            unresolved_filter: false,
                         },
                     ],
                     ..Default::default()
@@ -2348,8 +2372,15 @@ mod tests {
         )
         .await
         {
-            Plan::Respond(reply) => assert_grpc_unavailable(&reply),
-            Plan::Forward(_) => panic!("unresolved ExtensionRef gRPC rule must return UNAVAILABLE"),
+            Plan::Respond(reply) => {
+                assert!(
+                    (400..600).contains(&reply.status),
+                    "unresolved ExtensionRef must return HTTP 4xx/5xx error, got {}",
+                    reply.status
+                );
+                assert_eq!(reply.status, 500);
+            }
+            Plan::Forward(_) => panic!("unresolved ExtensionRef gRPC rule must return HTTP 500"),
         }
 
         match plan_request(
@@ -2379,7 +2410,7 @@ mod tests {
             Plan::Respond(r) => panic!("sibling healthy rule must forward, got {}", r.status),
         }
 
-        let mut unavailable_count = 0usize;
+        let mut error_500_count = 0usize;
         let mut forward_count = 0usize;
         for _ in 0..2 {
             match plan_request(
@@ -2401,8 +2432,13 @@ mod tests {
             .await
             {
                 Plan::Respond(reply) => {
-                    assert_grpc_unavailable(&reply);
-                    unavailable_count += 1;
+                    assert!(
+                        (400..600).contains(&reply.status),
+                        "backend unresolved ExtensionRef must return HTTP 4xx/5xx error, got {}",
+                        reply.status
+                    );
+                    assert_eq!(reply.status, 500);
+                    error_500_count += 1;
                 }
                 Plan::Forward(fwd) => {
                     assert_eq!(fwd.service_name.as_ref(), "grpc-ok");
@@ -2410,7 +2446,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(unavailable_count, 1);
+        assert_eq!(error_500_count, 1);
         assert_eq!(forward_count, 1);
     }
 
@@ -2442,6 +2478,7 @@ mod tests {
                         weight: 1,
                         request_headers: None,
                         response_headers: None,
+                        unresolved_filter: false,
                     },
                     WeightedBackend {
                         service_namespace: String::new(),
@@ -2450,6 +2487,7 @@ mod tests {
                         weight: 1,
                         request_headers: None,
                         response_headers: None,
+                        unresolved_filter: false,
                     },
                 ],
                 ..Default::default()
@@ -2515,5 +2553,124 @@ mod tests {
         }
         assert_eq!(unavailable_count, 1);
         assert_eq!(forward_count, 1);
+    }
+
+    #[tokio::test]
+    async fn grpc_weighted_backends_distinguish_invalid_backend_unresolved_filter_and_healthy_target()
+     {
+        use crate::config_receiver::{ProxyState, apply_config};
+        use minkgw_types::{
+            BackendEndpoint, BackendGroup, CompiledConfig, PathRule, RouteConfig, WeightedBackend,
+        };
+
+        let config = CompiledConfig {
+            routes: vec![RouteConfig {
+                host: "grpc.example.com".into(),
+                paths: vec![PathRule {
+                    path: "/pkg.Echo/TriSplit".into(),
+                    match_type: "Prefix".into(),
+                }],
+                service_namespace: "ns".into(),
+                service_name: "grpc-ok".into(),
+                port: 8080,
+                protocol: "GRPC".into(),
+                listener_port: 80,
+                weighted_backends: vec![
+                    WeightedBackend {
+                        service_namespace: "ns".into(),
+                        service_name: "grpc-ok".into(),
+                        port: 8080,
+                        weight: 1,
+                        request_headers: None,
+                        response_headers: None,
+                        unresolved_filter: false,
+                    },
+                    WeightedBackend {
+                        service_namespace: String::new(),
+                        service_name: String::new(),
+                        port: 0,
+                        weight: 1,
+                        request_headers: None,
+                        response_headers: None,
+                        unresolved_filter: false,
+                    },
+                    WeightedBackend {
+                        // Even if a backend carries an unresolved custom filter, HTTP 500 wins.
+                        service_namespace: "ns".into(),
+                        service_name: "grpc-ok".into(),
+                        port: 8080,
+                        weight: 1,
+                        request_headers: None,
+                        response_headers: None,
+                        unresolved_filter: true,
+                    },
+                ],
+                ..Default::default()
+            }],
+            backends: vec![BackendGroup {
+                service_namespace: "ns".into(),
+                service_name: "grpc-ok".into(),
+                port: 8080,
+                endpoints: vec![BackendEndpoint {
+                    address: "10.0.0.9".into(),
+                    port: 8080,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let state = ProxyState {
+            snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
+            lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
+            tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
+            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
+            l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::l4_proxy::L4Config::default(),
+            )),
+        };
+        apply_config(config, &state);
+        let snap = state.snapshot.load();
+        let metrics = metrics();
+        let hdrs = HeaderMap::new();
+
+        let mut forward_count = 0usize;
+        let mut unavailable_count = 0usize;
+        let mut http_500_count = 0usize;
+        for _ in 0..3 {
+            match plan_request(
+                &snap,
+                RequestFacts {
+                    host: "grpc.example.com",
+                    path: "/pkg.Echo/TriSplit",
+                    path_and_query: "/pkg.Echo/TriSplit",
+                    query: None,
+                    method: "POST",
+                    headers: &hdrs,
+                    local_port: 80,
+                    socket_is_tls: false,
+                    sni: None,
+                    peer_ip: None,
+                },
+                metrics,
+            )
+            .await
+            {
+                Plan::Forward(fwd) => {
+                    assert_eq!(fwd.service_name.as_ref(), "grpc-ok");
+                    forward_count += 1;
+                }
+                Plan::Respond(reply) if reply.status == 500 => {
+                    http_500_count += 1;
+                }
+                Plan::Respond(reply) => {
+                    assert_grpc_unavailable(&reply);
+                    unavailable_count += 1;
+                }
+            }
+        }
+        assert_eq!(forward_count, 1);
+        assert_eq!(unavailable_count, 1);
+        assert_eq!(http_500_count, 1);
     }
 }

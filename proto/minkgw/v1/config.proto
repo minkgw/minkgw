@@ -159,6 +159,11 @@ message RouteConfig {
   // resolve independent endpoint pools and BackendTLSPolicy entries.
   string service_namespace = 45;
 
+  // True when a rule-level custom filter (ExtensionRef) could not be resolved.
+  // Data planes MUST fail closed with an HTTP 5xx error (even for GRPCRoute,
+  // distinguishing unresolved filters from invalid backends which return gRPC UNAVAILABLE).
+  bool unresolved_filter = 46;
+
   // Removed: policy-CRD fields (connect timeouts, rate limit, circuit breaker,
   // connection cap, auth, IP allowlist, body limit, retry_on, ext auth), the
   // AI gateway fields and the deprecated single mirror_backend.
@@ -291,6 +296,9 @@ message WeightedBackend {
   HeaderMutation request_headers = 4;   // Per-backend request header modification
   string service_namespace = 5;         // Namespace of service_name for multi-ns isolation
   HeaderMutation response_headers = 6;  // Per-backend response header modification
+  // True when a per-backend custom filter (ExtensionRef) could not be resolved.
+  // Data planes MUST fail closed with an HTTP 5xx error when this backend is selected.
+  bool unresolved_filter = 7;
 }
 
 message GrpcRouteMatch {

@@ -796,6 +796,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                                     weight: b.weight,
                                     request_headers: wb_req_headers,
                                     response_headers: wb_resp_headers,
+                                    unresolved_filter: backend_unresolved,
                                 }
                             })
                             .collect()
@@ -869,6 +870,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                                     gateway_namespace: owner_ns.clone(),
                                     gateway_name: owner_name.clone(),
                                     weighted_backends: vec![],
+                                    unresolved_filter: true,
                                     ..Default::default()
                                 });
                             } else if !weighted_backends.is_empty() {
@@ -1359,6 +1361,7 @@ fn compile_l4_routes(
                         weight: b.weight,
                         request_headers: None,
                         response_headers: None,
+                        unresolved_filter: false,
                     })
                     .collect(),
                 gateway_namespace: c.listener_key.0.clone(),
@@ -1681,6 +1684,7 @@ fn compile_http_rule(
                         weight: b.weight,
                         request_headers: None,
                         response_headers: None,
+                        unresolved_filter: true,
                     }
                 } else {
                     WeightedBackend {
@@ -1690,6 +1694,7 @@ fn compile_http_rule(
                         weight: b.weight,
                         request_headers: filters_to_request_header_mutation(&b.filters),
                         response_headers: filters_to_response_header_mutation(&b.filters),
+                        unresolved_filter: false,
                     }
                 }
             })
@@ -1785,6 +1790,7 @@ fn compile_http_rule(
                 max_retries,
                 retry_codes: retry_codes.clone(),
                 cors: None,
+                unresolved_filter: true,
                 ..Default::default()
             });
             continue;
@@ -9256,6 +9262,7 @@ mod tests {
             .iter()
             .find(|r| r.paths[0].path == "/pkg.Echo/BrokenRule")
             .expect("broken rule must still emit a fail-closed RouteConfig");
+        assert!(broken.unresolved_filter);
         assert!(broken.service_name.is_empty());
         assert!(broken.service_namespace.is_empty());
         assert_eq!(broken.port, 0);
@@ -9267,6 +9274,7 @@ mod tests {
             .iter()
             .find(|r| r.paths[0].path == "/pkg.Echo/HealthySibling")
             .expect("healthy sibling rule");
+        assert!(!healthy.unresolved_filter);
         assert_eq!(healthy.service_name, "svc-healthy");
         assert_eq!(healthy.port, 8080);
         assert_eq!(
@@ -9285,13 +9293,16 @@ mod tests {
             .iter()
             .find(|r| r.paths[0].path == "/pkg.Echo/SplitBackendExtRef")
             .expect("split route");
+        assert!(!split.unresolved_filter);
         assert_eq!(split.weighted_backends.len(), 2);
         assert!(split.weighted_backends[0].service_name.is_empty());
         assert_eq!(split.weighted_backends[0].port, 0);
+        assert!(split.weighted_backends[0].unresolved_filter);
         assert!(split.weighted_backends[0].request_headers.is_none());
         assert!(split.weighted_backends[0].response_headers.is_none());
         assert_eq!(split.weighted_backends[1].service_name, "svc-split-good");
         assert_eq!(split.weighted_backends[1].port, 8080);
+        assert!(!split.weighted_backends[1].unresolved_filter);
         assert_eq!(
             split.weighted_backends[1]
                 .request_headers

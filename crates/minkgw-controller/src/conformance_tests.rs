@@ -6951,6 +6951,41 @@ mod tests {
                             ..Default::default()
                         }],
                     },
+                    // Rule 2: equal-weight backends where backend 0 has unresolved ExtensionRef and backend 1 is clean
+                    GRPCRouteRule {
+                        matches: vec![GRPCRouteMatch {
+                            method: Some(GRPCMethodMatch {
+                                match_type: Some("Exact".to_string()),
+                                service: Some(svc.to_string()),
+                                method: Some("EchoThree".to_string()),
+                            }),
+                            headers: vec![],
+                        }],
+                        filters: vec![],
+                        backend_refs: vec![
+                            GRPCBackendRef {
+                                name: "grpc-infra-backend-v1".to_string(),
+                                port: Some(8080),
+                                weight: Some(1),
+                                filters: vec![GRPCRouteFilterCRD {
+                                    filter_type: "ExtensionRef".to_string(),
+                                    extension_ref: Some(LocalObjectReference {
+                                        group: "example.com".to_string(),
+                                        kind: "CustomFilter".to_string(),
+                                        name: "missing-backend-filter".to_string(),
+                                    }),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            },
+                            GRPCBackendRef {
+                                name: "grpc-infra-backend-v2".to_string(),
+                                port: Some(8080),
+                                weight: Some(1),
+                                ..Default::default()
+                            },
+                        ],
+                    },
                 ],
             },
             status: None,
@@ -6969,10 +7004,11 @@ mod tests {
         assert!(!stored.parent_refs[0].resolved_refs);
 
         let config = compile_config(&store);
-        assert_eq!(config.routes.len(), 2);
+        assert_eq!(config.routes.len(), 3);
 
         let echo_path = format!("/{svc}/Echo");
         let echo_two_path = format!("/{svc}/EchoTwo");
+        let echo_three_path = format!("/{svc}/EchoThree");
 
         let broken_route = config
             .routes
@@ -6983,6 +7019,10 @@ mod tests {
             broken_route.service_name.is_empty() && broken_route.port == 0,
             "rule with unresolved ExtensionRef must have empty backend so dataplane returns error"
         );
+        assert!(
+            broken_route.unresolved_filter,
+            "rule with unresolved ExtensionRef must be flagged unresolved_filter"
+        );
 
         let healthy_match = match_request(&config, svc, &echo_two_path, "POST", &[])
             .expect("healthy sibling EchoTwo rule must still match");
@@ -6992,6 +7032,7 @@ mod tests {
             .iter()
             .find(|r| r.paths[0].path == echo_two_path)
             .expect("healthy RouteConfig");
+        assert!(!healthy_route.unresolved_filter);
         assert_eq!(
             healthy_route
                 .request_headers
@@ -7002,6 +7043,26 @@ mod tests {
                 .map(String::as_str),
             Some("true")
         );
+
+        let split_route = config
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == echo_three_path)
+            .expect("per-backend ExtensionRef split RouteConfig");
+        assert!(
+            !split_route.unresolved_filter,
+            "rule-level unresolved_filter must stay false when only one weighted backend has ExtensionRef"
+        );
+        assert_eq!(split_route.weighted_backends.len(), 2);
+        assert!(split_route.weighted_backends[0].service_name.is_empty());
+        assert_eq!(split_route.weighted_backends[0].weight, 1);
+        assert!(split_route.weighted_backends[0].unresolved_filter);
+        assert_eq!(
+            split_route.weighted_backends[1].service_name,
+            "grpc-infra-backend-v2"
+        );
+        assert_eq!(split_route.weighted_backends[1].weight, 1);
+        assert!(!split_route.weighted_backends[1].unresolved_filter);
     }
 
     #[test]
@@ -7081,6 +7142,7 @@ mod tests {
         assert_eq!(config.routes.len(), 1);
         let route_cfg = &config.routes[0];
         assert_eq!(route_cfg.protocol, "GRPC");
+        assert!(!route_cfg.unresolved_filter);
         assert_eq!(route_cfg.weighted_backends.len(), 2);
         assert_eq!(
             route_cfg
@@ -7097,10 +7159,12 @@ mod tests {
         assert_eq!(route_cfg.weighted_backends[0].service_namespace, ns);
         assert_eq!(route_cfg.weighted_backends[0].port, 8080);
         assert_eq!(route_cfg.weighted_backends[0].weight, 1);
+        assert!(!route_cfg.weighted_backends[0].unresolved_filter);
         assert!(route_cfg.weighted_backends[1].service_name.is_empty());
         assert!(route_cfg.weighted_backends[1].service_namespace.is_empty());
         assert_eq!(route_cfg.weighted_backends[1].port, 0);
         assert_eq!(route_cfg.weighted_backends[1].weight, 1);
+        assert!(!route_cfg.weighted_backends[1].unresolved_filter);
         assert!(route_cfg.weighted_backends[1].request_headers.is_none());
         assert!(route_cfg.weighted_backends[1].response_headers.is_none());
 
@@ -7159,6 +7223,7 @@ mod tests {
         assert!(!store.grpc_routes.get(&missing_key).unwrap().parent_refs[0].resolved_refs);
         let config2 = compile_config(&store);
         assert_eq!(config2.routes.len(), 1);
+        assert!(!config2.routes[0].unresolved_filter);
         assert_eq!(config2.routes[0].weighted_backends.len(), 2);
         assert_eq!(
             config2.routes[0]
@@ -7172,14 +7237,16 @@ mod tests {
             config2.routes[0].weighted_backends[0].service_name,
             "grpc-infra-backend-v1"
         );
+        assert!(!config2.routes[0].weighted_backends[0].unresolved_filter);
         assert!(
             config2.routes[0].weighted_backends[1]
                 .service_name
                 .is_empty()
         );
         assert_eq!(config2.routes[0].weighted_backends[1].weight, 1);
+        assert!(!config2.routes[0].weighted_backends[1].unresolved_filter);
 
-        // Case 3: single invalid backend compiles to empty target
+        // Case 3: single invalid backend compiles to empty target without unresolved_filter
         store.grpc_routes.remove(&missing_key);
         let single_invalid_route = GRPCRoute {
             metadata: ObjectMeta {
@@ -7223,5 +7290,6 @@ mod tests {
         assert!(config3.routes[0].service_name.is_empty());
         assert_eq!(config3.routes[0].port, 0);
         assert!(config3.routes[0].weighted_backends.is_empty());
+        assert!(!config3.routes[0].unresolved_filter);
     }
 }
