@@ -1180,10 +1180,11 @@ pub fn validate_config(config: &minkgw_types::CompiledConfig) -> Result<Vec<Stri
     let mut seen_keys = hashbrown::HashSet::new();
     for (i, route) in config.routes.iter().enumerate() {
         // A route with no service_name *and* no weighted_backends cannot be proxied
-        // (unless it is a redirect-only route).
+        // (unless it is a redirect-only or unresolved-filter error route).
         if route.service_name.is_empty()
             && route.weighted_backends.is_empty()
             && route.redirect.is_none()
+            && !route.unresolved_filter
         {
             return Err(format!(
                 "route[{}]: empty service_name with no weighted_backends and no redirect",
@@ -1192,7 +1193,11 @@ pub fn validate_config(config: &minkgw_types::CompiledConfig) -> Result<Vec<Stri
         }
 
         // Port 0 is never valid for a backend.
-        if route.port == 0 && route.weighted_backends.is_empty() && route.redirect.is_none() {
+        if route.port == 0
+            && route.weighted_backends.is_empty()
+            && route.redirect.is_none()
+            && !route.unresolved_filter
+        {
             return Err(format!(
                 "route[{}] ({}): port is 0",
                 i,
@@ -1249,6 +1254,9 @@ pub fn validate_config(config: &minkgw_types::CompiledConfig) -> Result<Vec<Stri
 
         // Validate weighted_backends entries.
         for (j, wb) in route.weighted_backends.iter().enumerate() {
+            if wb.unresolved_filter {
+                continue;
+            }
             if wb.service_name.is_empty() {
                 return Err(format!(
                     "route[{}].weighted_backends[{}]: empty service_name",
@@ -1287,9 +1295,9 @@ pub fn validate_config(config: &minkgw_types::CompiledConfig) -> Result<Vec<Stri
         // Routes with no backends will 502.
         if route.service_name.is_empty()
             && route.weighted_backends.is_empty()
-            && route.redirect.is_some()
+            && (route.redirect.is_some() || route.unresolved_filter)
         {
-            // Redirect-only routes are fine -- they never proxy.
+            // Redirect-only and unresolved-filter error routes are fine -- they never proxy.
         } else if route.weighted_backends.is_empty() && route.service_name.is_empty() {
             warnings.push(format!("route[{}]: no backends configured -- will 502", i));
         }
@@ -6050,6 +6058,125 @@ mod tests {
         let result = validate_config(&config);
         assert!(result.is_ok(), "valid weighted backends should pass");
         assert!(result.unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_validate_config_allows_unresolved_filter_empty_targets_and_checks_subsequent_entries() {
+        let base_routes = vec![
+            // Rule-level unresolved ExtensionRef compiles with empty target and unresolved_filter: true.
+            RouteConfig {
+                host: "grpc.example.com".into(),
+                paths: vec![PathRule {
+                    path: "/pkg.Echo/ExtRule".into(),
+                    match_type: "Prefix".into(),
+                }],
+                service_name: String::new(),
+                port: 0,
+                protocol: "GRPC".into(),
+                listener_port: 80,
+                unresolved_filter: true,
+                ..Default::default()
+            },
+            // Per-backend unresolved ExtensionRef in a weighted split compiles empty target with wb.unresolved_filter: true.
+            RouteConfig {
+                host: "grpc.example.com".into(),
+                paths: vec![PathRule {
+                    path: "/pkg.Echo/ExtSplit".into(),
+                    match_type: "Prefix".into(),
+                }],
+                service_name: String::new(),
+                port: 0,
+                protocol: "GRPC".into(),
+                listener_port: 80,
+                weighted_backends: vec![
+                    WeightedBackend {
+                        service_namespace: String::new(),
+                        service_name: String::new(),
+                        port: 0,
+                        weight: 1,
+                        unresolved_filter: true,
+                        ..Default::default()
+                    },
+                    WeightedBackend {
+                        service_namespace: "ns".into(),
+                        service_name: "svc-ok".into(),
+                        port: 8080,
+                        weight: 1,
+                        unresolved_filter: false,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        ];
+
+        // 1. Both flagged intentional-error routes pass with zero warnings.
+        let clean = CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.into(),
+            version: 1,
+            routes: base_routes.clone(),
+            listeners: vec![minkgw_types::Listener {
+                name: "http".into(),
+                port: 80,
+                protocol: "HTTP".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let warnings = validate_config(&clean)
+            .expect("unresolved_filter empty targets must pass validate_config");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        // 2a. An unrelated malformed route later in the same snapshot is still reported.
+        let mut with_bad_later_route = clean.clone();
+        with_bad_later_route.routes.push(RouteConfig {
+            host: "app.example.com".into(),
+            paths: vec![PathRule {
+                path: "/bad".into(),
+                match_type: "Prefix".into(),
+            }],
+            service_name: String::new(),
+            port: 0,
+            listener_port: 80,
+            unresolved_filter: false,
+            ..Default::default()
+        });
+        let err_route = validate_config(&with_bad_later_route)
+            .expect_err("later malformed route without unresolved_filter must fail validation");
+        assert!(err_route.contains("route[2]"), "got {err_route}");
+
+        // 2b. An unrelated malformed listener later in the same snapshot is still reported.
+        let mut with_bad_listener = clean;
+        with_bad_listener.listeners.push(minkgw_types::Listener {
+            name: "bad-listener".into(),
+            port: 0,
+            protocol: "HTTP".into(),
+            ..Default::default()
+        });
+        let err_listener = validate_config(&with_bad_listener)
+            .expect_err("malformed listener must still fail validation");
+        assert!(err_listener.contains("port is 0"), "got {err_listener}");
+
+        // 3. Only service-name and port checks are exempted: empty host with paths still fails.
+        let bad_host = CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.into(),
+            version: 1,
+            routes: vec![RouteConfig {
+                host: String::new(),
+                paths: vec![PathRule {
+                    path: "/pkg.Echo/NoHost".into(),
+                    match_type: "Prefix".into(),
+                }],
+                service_name: String::new(),
+                port: 0,
+                unresolved_filter: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err_host = validate_config(&bad_host)
+            .expect_err("unresolved_filter route with empty host and paths must fail validation");
+        assert!(err_host.contains("empty hostname"), "got {err_host}");
     }
 
     // -----------------------------------------------------------------------
