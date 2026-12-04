@@ -472,6 +472,7 @@ pub trait RouteState {
         let mut v: Vec<NamespacedName> = self
             .backend_refs()
             .into_iter()
+            .filter(|b| !b.name.is_empty())
             .map(|b| NamespacedName {
                 namespace: b.namespace.clone(),
                 name: b.name.clone(),

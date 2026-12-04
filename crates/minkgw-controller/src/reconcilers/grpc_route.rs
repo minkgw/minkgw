@@ -160,17 +160,24 @@ fn resolve_grpc_backend_refs(
     let mut reason = "ResolvedRefs";
 
     for bref in &rule.backend_refs {
+        let weight = bref.weight.unwrap_or(1);
         let group = bref.group.as_deref().unwrap_or("");
         let kind = bref.kind.as_deref().unwrap_or("Service");
         if !group.is_empty() || kind != "Service" {
             all_resolved = false;
             reason = "InvalidKind";
+            refs.push(BackendRefState {
+                namespace: String::new(),
+                name: String::new(),
+                port: 0,
+                weight,
+                filters: vec![],
+            });
             continue;
         }
 
         let ns = bref.namespace.as_deref().unwrap_or(route_namespace);
         let port = bref.port.unwrap_or(0);
-        let weight = bref.weight.unwrap_or(1);
 
         // Cross-namespace check
         if ns != route_namespace
@@ -187,6 +194,13 @@ fn resolve_grpc_backend_refs(
             if reason == "ResolvedRefs" {
                 reason = "RefNotPermitted";
             }
+            refs.push(BackendRefState {
+                namespace: String::new(),
+                name: String::new(),
+                port: 0,
+                weight,
+                filters: vec![],
+            });
             continue;
         }
 
@@ -788,7 +802,88 @@ mod tests {
         let (refs, resolved, reason) = resolve_grpc_backend_refs(&rule, "default", &store);
         assert!(!resolved);
         assert_eq!(reason, "RefNotPermitted");
-        assert!(refs.is_empty());
+        assert_eq!(refs.len(), 1);
+        assert!(refs[0].namespace.is_empty());
+        assert!(refs[0].name.is_empty());
+        assert_eq!(refs[0].port, 0);
+        assert_eq!(refs[0].weight, 1);
+        assert!(refs[0].filters.is_empty());
+    }
+
+    #[test]
+    fn test_backend_refs_invalid_kind_preserves_weight_with_invalid_target() {
+        let store = ConfigStore::new();
+        let rule = GRPCRouteRuleInput {
+            matches: vec![],
+            filters: vec![],
+            backend_refs: vec![
+                GRPCBackendRef {
+                    name: "valid-svc".to_string(),
+                    port: Some(8080),
+                    weight: Some(1),
+                    ..Default::default()
+                },
+                GRPCBackendRef {
+                    group: Some("example.com".to_string()),
+                    name: "invalid-group-svc".to_string(),
+                    port: Some(8080),
+                    weight: Some(1),
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let (refs, resolved, reason) = resolve_grpc_backend_refs(&rule, "default", &store);
+        assert!(!resolved);
+        assert_eq!(reason, "InvalidKind");
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs.iter().map(|r| r.weight).sum::<u32>(), 2);
+        assert_eq!(refs[0].namespace, "default");
+        assert_eq!(refs[0].name, "valid-svc");
+        assert_eq!(refs[0].port, 8080);
+        assert_eq!(refs[0].weight, 1);
+        assert!(refs[1].namespace.is_empty());
+        assert!(refs[1].name.is_empty());
+        assert_eq!(refs[1].port, 0);
+        assert_eq!(refs[1].weight, 1);
+    }
+
+    #[test]
+    fn test_backend_refs_missing_grant_preserves_weight_with_invalid_target() {
+        let store = ConfigStore::new();
+        let rule = GRPCRouteRuleInput {
+            matches: vec![],
+            filters: vec![],
+            backend_refs: vec![
+                GRPCBackendRef {
+                    name: "same-ns-svc".to_string(),
+                    port: Some(8080),
+                    weight: Some(1),
+                    ..Default::default()
+                },
+                GRPCBackendRef {
+                    name: "other-ns-svc".to_string(),
+                    namespace: Some("other-ns".to_string()),
+                    port: Some(8080),
+                    weight: Some(1),
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let (refs, resolved, reason) = resolve_grpc_backend_refs(&rule, "default", &store);
+        assert!(!resolved);
+        assert_eq!(reason, "RefNotPermitted");
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs.iter().map(|r| r.weight).sum::<u32>(), 2);
+        assert_eq!(refs[0].namespace, "default");
+        assert_eq!(refs[0].name, "same-ns-svc");
+        assert_eq!(refs[0].port, 8080);
+        assert_eq!(refs[0].weight, 1);
+        assert!(refs[1].namespace.is_empty());
+        assert!(refs[1].name.is_empty());
+        assert_eq!(refs[1].port, 0);
+        assert_eq!(refs[1].weight, 1);
     }
 
     #[test]

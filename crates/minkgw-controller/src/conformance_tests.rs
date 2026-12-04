@@ -7003,4 +7003,225 @@ mod tests {
             Some("true")
         );
     }
+
+    #[test]
+    fn test_grpc_route_invalid_backend_preserves_weight_through_reconcile_and_compile() {
+        use crate::gateway_types::{
+            GRPCBackendRef, GRPCMethodMatch, GRPCRoute, GRPCRouteMatch, GRPCRouteRule,
+            GRPCRouteSpec, ParentReference,
+        };
+        use crate::reconcilers::grpc_route::reconcile_grpc_route_inner;
+        use kube::api::ObjectMeta;
+
+        let store = empty_store();
+        let ns = "gateway-conformance-infra";
+        setup_grpc_gateway_no_hostname(&store, ns, "same-namespace");
+        let svc = "gateway_api_conformance.echo_basic.grpcecho.GrpcEcho";
+
+        // Case 1: equal-weight core Service + unsupported API group Service
+        let invalid_kind_route = GRPCRoute {
+            metadata: ObjectMeta {
+                name: Some("grpc-invalid-kind-split".to_string()),
+                namespace: Some(ns.to_string()),
+                generation: Some(1),
+                ..Default::default()
+            },
+            spec: GRPCRouteSpec {
+                hostnames: vec![],
+                parent_refs: vec![ParentReference {
+                    name: "same-namespace".to_string(),
+                    ..Default::default()
+                }],
+                rules: vec![GRPCRouteRule {
+                    matches: vec![GRPCRouteMatch {
+                        method: Some(GRPCMethodMatch {
+                            match_type: Some("Exact".to_string()),
+                            service: Some(svc.to_string()),
+                            method: Some("Echo".to_string()),
+                        }),
+                        headers: vec![],
+                    }],
+                    filters: vec![],
+                    backend_refs: vec![
+                        GRPCBackendRef {
+                            name: "grpc-infra-backend-v1".to_string(),
+                            port: Some(8080),
+                            weight: Some(1),
+                            ..Default::default()
+                        },
+                        GRPCBackendRef {
+                            group: Some("example.com".to_string()),
+                            name: "unsupported-group-backend".to_string(),
+                            port: Some(8080),
+                            weight: Some(1),
+                            ..Default::default()
+                        },
+                    ],
+                }],
+            },
+            status: None,
+        };
+
+        let reason = reconcile_grpc_route_inner(&invalid_kind_route, &store)
+            .expect("reconcile should store InvalidKind split route");
+        assert_eq!(reason, "InvalidKind");
+        let key = NamespacedName {
+            namespace: ns.to_string(),
+            name: "grpc-invalid-kind-split".to_string(),
+        };
+        let stored = store.grpc_routes.get(&key).expect("route stored");
+        assert!(!stored.parent_refs[0].resolved_refs);
+        drop(stored);
+
+        let config = compile_config(&store);
+        assert!(
+            !config.backends.iter().any(|b| b.service_name.is_empty()),
+            "invalid placeholder must not appear in compiled BackendGroups"
+        );
+        assert_eq!(config.routes.len(), 1);
+        let route_cfg = &config.routes[0];
+        assert_eq!(route_cfg.protocol, "GRPC");
+        assert_eq!(route_cfg.weighted_backends.len(), 2);
+        assert_eq!(
+            route_cfg
+                .weighted_backends
+                .iter()
+                .map(|w| w.weight)
+                .sum::<u32>(),
+            2
+        );
+        assert_eq!(
+            route_cfg.weighted_backends[0].service_name,
+            "grpc-infra-backend-v1"
+        );
+        assert_eq!(route_cfg.weighted_backends[0].service_namespace, ns);
+        assert_eq!(route_cfg.weighted_backends[0].port, 8080);
+        assert_eq!(route_cfg.weighted_backends[0].weight, 1);
+        assert!(route_cfg.weighted_backends[1].service_name.is_empty());
+        assert!(route_cfg.weighted_backends[1].service_namespace.is_empty());
+        assert_eq!(route_cfg.weighted_backends[1].port, 0);
+        assert_eq!(route_cfg.weighted_backends[1].weight, 1);
+        assert!(route_cfg.weighted_backends[1].request_headers.is_none());
+        assert!(route_cfg.weighted_backends[1].response_headers.is_none());
+
+        // Case 2: equal-weight same-ns Service + cross-ns Service without ReferenceGrant
+        store.grpc_routes.remove(&key);
+        let missing_grant_route = GRPCRoute {
+            metadata: ObjectMeta {
+                name: Some("grpc-missing-grant-split".to_string()),
+                namespace: Some(ns.to_string()),
+                generation: Some(1),
+                ..Default::default()
+            },
+            spec: GRPCRouteSpec {
+                hostnames: vec![],
+                parent_refs: vec![ParentReference {
+                    name: "same-namespace".to_string(),
+                    ..Default::default()
+                }],
+                rules: vec![GRPCRouteRule {
+                    matches: vec![GRPCRouteMatch {
+                        method: Some(GRPCMethodMatch {
+                            match_type: Some("Exact".to_string()),
+                            service: Some(svc.to_string()),
+                            method: Some("EchoTwo".to_string()),
+                        }),
+                        headers: vec![],
+                    }],
+                    filters: vec![],
+                    backend_refs: vec![
+                        GRPCBackendRef {
+                            name: "grpc-infra-backend-v1".to_string(),
+                            port: Some(8080),
+                            weight: Some(1),
+                            ..Default::default()
+                        },
+                        GRPCBackendRef {
+                            namespace: Some("other-ns".to_string()),
+                            name: "ungranted-backend".to_string(),
+                            port: Some(8080),
+                            weight: Some(1),
+                            ..Default::default()
+                        },
+                    ],
+                }],
+            },
+            status: None,
+        };
+
+        let reason = reconcile_grpc_route_inner(&missing_grant_route, &store)
+            .expect("reconcile should store RefNotPermitted split route");
+        assert_eq!(reason, "RefNotPermitted");
+        let missing_key = NamespacedName {
+            namespace: ns.to_string(),
+            name: "grpc-missing-grant-split".to_string(),
+        };
+        assert!(!store.grpc_routes.get(&missing_key).unwrap().parent_refs[0].resolved_refs);
+        let config2 = compile_config(&store);
+        assert_eq!(config2.routes.len(), 1);
+        assert_eq!(config2.routes[0].weighted_backends.len(), 2);
+        assert_eq!(
+            config2.routes[0]
+                .weighted_backends
+                .iter()
+                .map(|w| w.weight)
+                .sum::<u32>(),
+            2
+        );
+        assert_eq!(
+            config2.routes[0].weighted_backends[0].service_name,
+            "grpc-infra-backend-v1"
+        );
+        assert!(
+            config2.routes[0].weighted_backends[1]
+                .service_name
+                .is_empty()
+        );
+        assert_eq!(config2.routes[0].weighted_backends[1].weight, 1);
+
+        // Case 3: single invalid backend compiles to empty target
+        store.grpc_routes.remove(&missing_key);
+        let single_invalid_route = GRPCRoute {
+            metadata: ObjectMeta {
+                name: Some("grpc-single-invalid".to_string()),
+                namespace: Some(ns.to_string()),
+                generation: Some(1),
+                ..Default::default()
+            },
+            spec: GRPCRouteSpec {
+                hostnames: vec![],
+                parent_refs: vec![ParentReference {
+                    name: "same-namespace".to_string(),
+                    ..Default::default()
+                }],
+                rules: vec![GRPCRouteRule {
+                    matches: vec![GRPCRouteMatch {
+                        method: Some(GRPCMethodMatch {
+                            match_type: Some("Exact".to_string()),
+                            service: Some(svc.to_string()),
+                            method: Some("EchoThree".to_string()),
+                        }),
+                        headers: vec![],
+                    }],
+                    filters: vec![],
+                    backend_refs: vec![GRPCBackendRef {
+                        group: Some("example.com".to_string()),
+                        name: "unsupported".to_string(),
+                        port: Some(8080),
+                        weight: Some(1),
+                        ..Default::default()
+                    }],
+                }],
+            },
+            status: None,
+        };
+        let reason3 = reconcile_grpc_route_inner(&single_invalid_route, &store)
+            .expect("reconcile single invalid backend succeeds");
+        assert_eq!(reason3, "InvalidKind");
+        let config3 = compile_config(&store);
+        assert_eq!(config3.routes.len(), 1);
+        assert!(config3.routes[0].service_name.is_empty());
+        assert_eq!(config3.routes[0].port, 0);
+        assert!(config3.routes[0].weighted_backends.is_empty());
+    }
 }

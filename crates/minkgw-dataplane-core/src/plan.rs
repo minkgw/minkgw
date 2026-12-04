@@ -96,6 +96,31 @@ impl Reply {
         self.headers.push((name, value));
         self
     }
+
+    /// Canonical gRPC Trailers-Only `UNAVAILABLE` (code 14) response: HTTP 200
+    /// with `content-type: application/grpc` and empty body so HTTP/2 sends
+    /// `HEADERS + END_STREAM`.
+    pub fn grpc_unavailable() -> Self {
+        Self {
+            status: 200,
+            headers: vec![
+                (
+                    http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/grpc"),
+                ),
+                (
+                    HeaderName::from_static("grpc-status"),
+                    HeaderValue::from_static("14"),
+                ),
+                (
+                    HeaderName::from_static("grpc-message"),
+                    HeaderValue::from_static("unavailable"),
+                ),
+            ],
+            body: Bytes::new(),
+            keepalive: true,
+        }
+    }
 }
 
 /// One stage of header mutations (add, set, remove).
@@ -433,10 +458,15 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
             ),
         };
 
-    // A route with no valid backends (e.g. a cross-namespace ref without a
-    // ReferenceGrant) compiles to an empty service name: 500.
+    // A route with no valid backends (e.g. invalid kind, cross-namespace ref
+    // without a ReferenceGrant, or unresolved ExtensionRef) compiles to an
+    // empty service name. gRPC routes return UNAVAILABLE per Gateway API; HTTP
+    // routes return 500.
     if service_name.is_empty() {
-        return Plan::Respond(Reply::empty(500));
+        return Plan::Respond(match pr.protocol {
+            BackendProtocol::Grpc => Reply::grpc_unavailable(),
+            _ => Reply::empty(500),
+        });
     }
 
     let pool = snap.lookup_pool(&service_namespace, &service_name, port);
@@ -2140,8 +2170,29 @@ mod tests {
         assert_eq!(h2.get("x-b").unwrap(), "1");
     }
 
+    fn assert_grpc_unavailable(reply: &Reply) {
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.is_empty());
+        assert!(
+            reply
+                .headers
+                .iter()
+                .any(|(k, v)| k == http::header::CONTENT_TYPE && v == "application/grpc"),
+            "expected application/grpc content-type, got {:?}",
+            reply.headers
+        );
+        assert!(
+            reply
+                .headers
+                .iter()
+                .any(|(k, v)| k.as_str() == "grpc-status" && v == "14"),
+            "expected grpc-status: 14, got {:?}",
+            reply.headers
+        );
+    }
+
     #[tokio::test]
-    async fn unresolved_extension_ref_returns_500_while_sibling_forwards() {
+    async fn unresolved_extension_ref_returns_error_while_sibling_forwards() {
         use crate::config_receiver::{ProxyState, apply_config};
         use minkgw_types::{
             BackendEndpoint, BackendGroup, CompiledConfig, HeaderMutation, PathRule, RouteConfig,
@@ -2149,11 +2200,23 @@ mod tests {
         };
         use std::collections::HashMap as StdHashMap;
 
-        crate::router::reset_weight_counter();
-
         let config = CompiledConfig {
             routes: vec![
-                // Broken rule (e.g. unresolved ExtensionRef compiled to empty target)
+                // Non-gRPC empty target must still return HTTP 500
+                RouteConfig {
+                    host: "http.example.com".into(),
+                    paths: vec![PathRule {
+                        path: "/broken".into(),
+                        match_type: "Prefix".into(),
+                    }],
+                    service_namespace: String::new(),
+                    service_name: String::new(),
+                    port: 0,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    ..Default::default()
+                },
+                // Broken gRPC rule (unresolved ExtensionRef compiled to empty target)
                 RouteConfig {
                     host: "grpc.example.com".into(),
                     paths: vec![PathRule {
@@ -2248,6 +2311,28 @@ mod tests {
         match plan_request(
             &snap,
             RequestFacts {
+                host: "http.example.com",
+                path: "/broken",
+                path_and_query: "/broken",
+                query: None,
+                method: "GET",
+                headers: &hdrs,
+                local_port: 80,
+                socket_is_tls: false,
+                sni: None,
+                peer_ip: None,
+            },
+            metrics,
+        )
+        .await
+        {
+            Plan::Respond(reply) => assert_eq!(reply.status, 500),
+            Plan::Forward(_) => panic!("broken HTTP route must return 500"),
+        }
+
+        match plan_request(
+            &snap,
+            RequestFacts {
                 host: "grpc.example.com",
                 path: "/pkg.Echo/Broken",
                 path_and_query: "/pkg.Echo/Broken",
@@ -2263,8 +2348,8 @@ mod tests {
         )
         .await
         {
-            Plan::Respond(reply) => assert_eq!(reply.status, 500),
-            Plan::Forward(_) => panic!("unresolved ExtensionRef rule must return 500"),
+            Plan::Respond(reply) => assert_grpc_unavailable(&reply),
+            Plan::Forward(_) => panic!("unresolved ExtensionRef gRPC rule must return UNAVAILABLE"),
         }
 
         match plan_request(
@@ -2294,48 +2379,141 @@ mod tests {
             Plan::Respond(r) => panic!("sibling healthy rule must forward, got {}", r.status),
         }
 
-        // First weighted pick hits broken backend -> 500; second hits grpc-ok -> Forward.
-        match plan_request(
-            &snap,
-            RequestFacts {
-                host: "grpc.example.com",
-                path: "/pkg.Echo/Split",
-                path_and_query: "/pkg.Echo/Split",
-                query: None,
-                method: "POST",
-                headers: &hdrs,
-                local_port: 80,
-                socket_is_tls: false,
-                sni: None,
-                peer_ip: None,
-            },
-            metrics,
-        )
-        .await
-        {
-            Plan::Respond(reply) => assert_eq!(reply.status, 500),
-            Plan::Forward(_) => panic!("broken weighted backend must return 500"),
+        let mut unavailable_count = 0usize;
+        let mut forward_count = 0usize;
+        for _ in 0..2 {
+            match plan_request(
+                &snap,
+                RequestFacts {
+                    host: "grpc.example.com",
+                    path: "/pkg.Echo/Split",
+                    path_and_query: "/pkg.Echo/Split",
+                    query: None,
+                    method: "POST",
+                    headers: &hdrs,
+                    local_port: 80,
+                    socket_is_tls: false,
+                    sni: None,
+                    peer_ip: None,
+                },
+                metrics,
+            )
+            .await
+            {
+                Plan::Respond(reply) => {
+                    assert_grpc_unavailable(&reply);
+                    unavailable_count += 1;
+                }
+                Plan::Forward(fwd) => {
+                    assert_eq!(fwd.service_name.as_ref(), "grpc-ok");
+                    forward_count += 1;
+                }
+            }
         }
-        match plan_request(
-            &snap,
-            RequestFacts {
-                host: "grpc.example.com",
-                path: "/pkg.Echo/Split",
-                path_and_query: "/pkg.Echo/Split",
-                query: None,
-                method: "POST",
-                headers: &hdrs,
-                local_port: 80,
-                socket_is_tls: false,
-                sni: None,
-                peer_ip: None,
-            },
-            metrics,
-        )
-        .await
-        {
-            Plan::Forward(fwd) => assert_eq!(fwd.service_name.as_ref(), "grpc-ok"),
-            Plan::Respond(r) => panic!("healthy weighted backend must forward, got {}", r.status),
+        assert_eq!(unavailable_count, 1);
+        assert_eq!(forward_count, 1);
+    }
+
+    #[tokio::test]
+    async fn grpc_invalid_backend_equal_weight_returns_unavailable_for_invalid_share_and_forwards_healthy_share()
+     {
+        use crate::config_receiver::{ProxyState, apply_config};
+        use minkgw_types::{
+            BackendEndpoint, BackendGroup, CompiledConfig, PathRule, RouteConfig, WeightedBackend,
+        };
+
+        let config = CompiledConfig {
+            routes: vec![RouteConfig {
+                host: "grpc.example.com".into(),
+                paths: vec![PathRule {
+                    path: "/pkg.Echo/Echo".into(),
+                    match_type: "Prefix".into(),
+                }],
+                service_namespace: "ns".into(),
+                service_name: "grpc-ok".into(),
+                port: 8080,
+                protocol: "GRPC".into(),
+                listener_port: 80,
+                weighted_backends: vec![
+                    WeightedBackend {
+                        service_namespace: "ns".into(),
+                        service_name: "grpc-ok".into(),
+                        port: 8080,
+                        weight: 1,
+                        request_headers: None,
+                        response_headers: None,
+                    },
+                    WeightedBackend {
+                        service_namespace: String::new(),
+                        service_name: String::new(),
+                        port: 0,
+                        weight: 1,
+                        request_headers: None,
+                        response_headers: None,
+                    },
+                ],
+                ..Default::default()
+            }],
+            backends: vec![BackendGroup {
+                service_namespace: "ns".into(),
+                service_name: "grpc-ok".into(),
+                port: 8080,
+                endpoints: vec![BackendEndpoint {
+                    address: "10.0.0.9".into(),
+                    port: 8080,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let state = ProxyState {
+            snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
+            lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
+            tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
+            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
+            l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::l4_proxy::L4Config::default(),
+            )),
+        };
+        apply_config(config, &state);
+        let snap = state.snapshot.load();
+        let metrics = metrics();
+        let hdrs = HeaderMap::new();
+
+        let mut unavailable_count = 0usize;
+        let mut forward_count = 0usize;
+        for _ in 0..2 {
+            match plan_request(
+                &snap,
+                RequestFacts {
+                    host: "grpc.example.com",
+                    path: "/pkg.Echo/Echo",
+                    path_and_query: "/pkg.Echo/Echo",
+                    query: None,
+                    method: "POST",
+                    headers: &hdrs,
+                    local_port: 80,
+                    socket_is_tls: false,
+                    sni: None,
+                    peer_ip: None,
+                },
+                metrics,
+            )
+            .await
+            {
+                Plan::Respond(reply) => {
+                    assert_grpc_unavailable(&reply);
+                    unavailable_count += 1;
+                }
+                Plan::Forward(fwd) => {
+                    assert_eq!(fwd.service_name.as_ref(), "grpc-ok");
+                    assert_eq!(fwd.protocol, BackendProtocol::Grpc);
+                    forward_count += 1;
+                }
+            }
         }
+        assert_eq!(unavailable_count, 1);
+        assert_eq!(forward_count, 1);
     }
 }

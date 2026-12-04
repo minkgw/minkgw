@@ -631,7 +631,8 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                 continue;
             }
             for backend_ref in &rule.backend_refs {
-                if has_unresolved_extension_ref(&backend_ref.filters) {
+                if backend_ref.name.is_empty() || has_unresolved_extension_ref(&backend_ref.filters)
+                {
                     continue;
                 }
                 let is_cross_ns = backend_ref.namespace != gr.namespace;
@@ -759,7 +760,9 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                         rule.backend_refs
                             .iter()
                             .map(|b| {
-                                let grant_revoked = b.namespace != gr.namespace
+                                let invalid_backend = b.name.is_empty();
+                                let grant_revoked = !invalid_backend
+                                    && b.namespace != gr.namespace
                                     && !crate::reconcilers::is_reference_allowed(
                                         &store.reference_grants,
                                         &gr.namespace,
@@ -775,7 +778,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                                     port,
                                     wb_req_headers,
                                     wb_resp_headers,
-                                ) = if grant_revoked || backend_unresolved {
+                                ) = if invalid_backend || grant_revoked || backend_unresolved {
                                     (String::new(), String::new(), 0u32, None, None)
                                 } else {
                                     (
@@ -914,17 +917,19 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                             } else {
                                 // Single backend
                                 let backend_ref = &rule.backend_refs[0];
-                                // Check if cross-namespace grant was revoked
-                                let (svc_ns, svc_name, svc_port) = if backend_ref.namespace
-                                    != gr.namespace
-                                    && !crate::reconcilers::is_reference_allowed(
-                                        &store.reference_grants,
-                                        &gr.namespace,
-                                        "GRPCRoute",
-                                        &backend_ref.namespace,
-                                        "Service",
-                                        Some(&backend_ref.name),
-                                    ) {
+                                // Invalid backend placeholders or cross-namespace refs without a
+                                // grant compile to an empty target so the dataplane returns gRPC
+                                // UNAVAILABLE.
+                                let (svc_ns, svc_name, svc_port) = if backend_ref.name.is_empty()
+                                    || (backend_ref.namespace != gr.namespace
+                                        && !crate::reconcilers::is_reference_allowed(
+                                            &store.reference_grants,
+                                            &gr.namespace,
+                                            "GRPCRoute",
+                                            &backend_ref.namespace,
+                                            "Service",
+                                            Some(&backend_ref.name),
+                                        )) {
                                     (String::new(), String::new(), 0u32)
                                 } else {
                                     (

@@ -42,6 +42,18 @@ pub struct GatewayClassSpec {
 pub struct GatewayClassStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<Condition>,
+
+    #[serde(
+        rename = "supportedFeatures",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub supported_features: Vec<SupportedFeature>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SupportedFeature {
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
