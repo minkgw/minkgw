@@ -19,50 +19,40 @@ use std::sync::Arc;
 // -- Core logic functions --
 
 /// Convert GRPCRouteFilterCRD entries to internal HTTPFilterState.
-fn convert_grpc_filters(spec_filters: &[GRPCRouteFilterCRD]) -> Vec<HTTPFilterState> {
+///
+/// Returns `(filters, all_resolved)` where `all_resolved` is false when an
+/// `ExtensionRef` custom filter cannot be resolved; `UnresolvedExtensionRef` is
+/// preserved in `filters` so compilation emits a fail-closed error route rather
+/// than skipping the filter and forwarding traffic.
+fn convert_grpc_filters(spec_filters: &[GRPCRouteFilterCRD]) -> (Vec<HTTPFilterState>, bool) {
     let mut results = Vec::new();
+    let mut all_resolved = true;
     for f in spec_filters {
         match f.filter_type.as_str() {
             "RequestHeaderModifier" => {
                 if let Some(ref m) = f.request_header_modifier {
-                    results.push(HTTPFilterState::RequestHeaderModifier {
-                        add: m
-                            .add
-                            .iter()
-                            .map(|h| (h.name.clone(), h.value.clone()))
-                            .collect(),
-                        set: m
-                            .set
-                            .iter()
-                            .map(|h| (h.name.clone(), h.value.clone()))
-                            .collect(),
-                        remove: m.remove.clone(),
-                    });
+                    results.push(super::convert_request_header_modifier(m));
                 }
             }
             "ResponseHeaderModifier" => {
                 if let Some(ref m) = f.response_header_modifier {
-                    results.push(HTTPFilterState::ResponseHeaderModifier {
-                        add: m
-                            .add
-                            .iter()
-                            .map(|h| (h.name.clone(), h.value.clone()))
-                            .collect(),
-                        set: m
-                            .set
-                            .iter()
-                            .map(|h| (h.name.clone(), h.value.clone()))
-                            .collect(),
-                        remove: m.remove.clone(),
-                    });
+                    results.push(super::convert_response_header_modifier(m));
                 }
+            }
+            "ExtensionRef" => {
+                log::warn!(
+                    "unresolved GRPCRoute ExtensionRef filter ({:?}); affected requests will receive an error",
+                    f.extension_ref
+                );
+                results.push(HTTPFilterState::UnresolvedExtensionRef);
+                all_resolved = false;
             }
             other => {
                 log::debug!("ignoring unsupported GRPCRoute filter type '{}'", other);
             }
         }
     }
-    results
+    (results, all_resolved)
 }
 
 /// Convert GRPCRouteMatch specs into GRPCRouteMatchState for ConfigStore.
@@ -159,19 +149,22 @@ fn bind_grpc_to_parents(
 }
 
 /// Resolve GRPCRoute backend refs using is_reference_allowed for cross-namespace.
-/// Returns (backend_refs, all_resolved).
+/// Returns (backend_refs, all_resolved, reason).
 fn resolve_grpc_backend_refs(
     rule: &GRPCRouteRule,
     route_namespace: &str,
     store: &ConfigStore,
-) -> (Vec<BackendRefState>, bool) {
+) -> (Vec<BackendRefState>, bool, &'static str) {
     let mut refs = Vec::new();
     let mut all_resolved = true;
+    let mut reason = "ResolvedRefs";
 
     for bref in &rule.backend_refs {
+        let group = bref.group.as_deref().unwrap_or("");
         let kind = bref.kind.as_deref().unwrap_or("Service");
-        if kind != "Service" {
+        if !group.is_empty() || kind != "Service" {
             all_resolved = false;
+            reason = "InvalidKind";
             continue;
         }
 
@@ -191,7 +184,18 @@ fn resolve_grpc_backend_refs(
             )
         {
             all_resolved = false;
+            if reason == "ResolvedRefs" {
+                reason = "RefNotPermitted";
+            }
             continue;
+        }
+
+        let (backend_filters, filters_resolved) = convert_grpc_filters(&bref.filters);
+        if !filters_resolved {
+            all_resolved = false;
+            if reason == "ResolvedRefs" {
+                reason = "InvalidKind";
+            }
         }
 
         refs.push(BackendRefState {
@@ -199,11 +203,11 @@ fn resolve_grpc_backend_refs(
             name: bref.name.clone(),
             port,
             weight,
-            filters: convert_grpc_filters(&bref.filters),
+            filters: backend_filters,
         });
     }
 
-    (refs, all_resolved)
+    (refs, all_resolved, reason)
 }
 
 /// Core reconciliation logic: builds GRPCRouteState from the route and inserts into store.
@@ -211,7 +215,7 @@ fn resolve_grpc_backend_refs(
 pub fn reconcile_grpc_route_inner(
     route: &GRPCRoute,
     store: &ConfigStore,
-) -> Result<(), ReconcileError> {
+) -> Result<&'static str, ReconcileError> {
     let name = route
         .metadata
         .name
@@ -230,12 +234,23 @@ pub fn reconcile_grpc_route_inner(
     // Process rules
     let mut rules = Vec::new();
     let mut all_refs_resolved = true;
+    let mut resolved_reason = "ResolvedRefs";
     for rule in &route.spec.rules {
         let matches = convert_grpc_matches(&rule.matches);
-        let filters = convert_grpc_filters(&rule.filters);
-        let (backend_refs, resolved) = resolve_grpc_backend_refs(rule, namespace, store);
-        if !resolved {
+        let (filters, rule_filters_resolved) = convert_grpc_filters(&rule.filters);
+        if !rule_filters_resolved {
             all_refs_resolved = false;
+            if resolved_reason == "ResolvedRefs" {
+                resolved_reason = "InvalidKind";
+            }
+        }
+        let (backend_refs, backends_resolved, backend_reason) =
+            resolve_grpc_backend_refs(rule, namespace, store);
+        if !backends_resolved {
+            all_refs_resolved = false;
+            if resolved_reason == "ResolvedRefs" {
+                resolved_reason = backend_reason;
+            }
         }
         rules.push(GRPCRouteRuleState {
             matches,
@@ -244,7 +259,7 @@ pub fn reconcile_grpc_route_inner(
         });
     }
 
-    // Update resolved_refs on parent_refs based on backend resolution
+    // Update resolved_refs on parent_refs based on backend/filter resolution
     for pref in &mut parent_refs {
         pref.resolved_refs = all_refs_resolved;
     }
@@ -255,7 +270,7 @@ pub fn reconcile_grpc_route_inner(
     };
     if !super::any_parent_known(store, &parent_refs) {
         super::remove_route(store, &store.grpc_routes, RouteKind::Grpc, &key);
-        return Ok(());
+        return Ok(resolved_reason);
     }
 
     let state = GRPCRouteState {
@@ -268,7 +283,7 @@ pub fn reconcile_grpc_route_inner(
 
     super::store_route(store, &store.grpc_routes, RouteKind::Grpc, key, state);
 
-    Ok(())
+    Ok(resolved_reason)
 }
 
 /// Main reconcile function for GRPCRoute resources.
@@ -294,7 +309,7 @@ pub async fn reconcile_grpc_route(
         return Ok(Action::await_change());
     }
 
-    reconcile_grpc_route_inner(&route, &ctx.store)?;
+    let resolved_reason = reconcile_grpc_route_inner(&route, &ctx.store)?;
     let generation = route.metadata.generation.unwrap_or(0).max(1);
 
     let route_key = NamespacedName {
@@ -332,12 +347,20 @@ pub async fn reconcile_grpc_route(
                 if pref.resolved_refs {
                     "ResolvedRefs"
                 } else {
-                    "BackendNotFound"
+                    resolved_reason
                 },
                 if pref.resolved_refs {
                     "All backend references resolved"
                 } else {
-                    "One or more backend references could not be resolved"
+                    match resolved_reason {
+                        "InvalidKind" => {
+                            "Backend ref or extensionRef filter has unsupported group or kind"
+                        }
+                        "RefNotPermitted" => {
+                            "Cross-namespace backend ref not permitted by ReferenceGrant"
+                        }
+                        _ => "One or more backend references could not be resolved",
+                    }
                 },
                 generation,
             );
@@ -738,8 +761,9 @@ mod tests {
             }],
         };
 
-        let (refs, resolved) = resolve_grpc_backend_refs(&rule, "default", &store);
+        let (refs, resolved, reason) = resolve_grpc_backend_refs(&rule, "default", &store);
         assert!(resolved);
+        assert_eq!(reason, "ResolvedRefs");
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].namespace, "default");
         assert_eq!(refs[0].name, "backend-svc");
@@ -761,8 +785,9 @@ mod tests {
             }],
         };
 
-        let (refs, resolved) = resolve_grpc_backend_refs(&rule, "default", &store);
+        let (refs, resolved, reason) = resolve_grpc_backend_refs(&rule, "default", &store);
         assert!(!resolved);
+        assert_eq!(reason, "RefNotPermitted");
         assert!(refs.is_empty());
     }
 
@@ -802,8 +827,9 @@ mod tests {
             }],
         };
 
-        let (refs, resolved) = resolve_grpc_backend_refs(&rule, "default", &store);
+        let (refs, resolved, reason) = resolve_grpc_backend_refs(&rule, "default", &store);
         assert!(resolved);
+        assert_eq!(reason, "ResolvedRefs");
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].namespace, "other-ns");
     }
@@ -1132,26 +1158,35 @@ mod tests {
                             }),
                             ..Default::default()
                         },
-                        GRPCRouteFilterCRD {
-                            filter_type: "ExtensionRef".to_string(),
-                            ..Default::default()
-                        },
                     ],
                     backend_refs: vec![GRPCBackendRef {
                         name: "backend".to_string(),
                         port: Some(8080),
                         weight: Some(1),
-                        filters: vec![GRPCRouteFilterCRD {
-                            filter_type: "RequestHeaderModifier".to_string(),
-                            request_header_modifier: Some(HTTPHeaderFilterCRD {
-                                add: vec![HTTPHeaderCRD {
-                                    name: "X-Backend".to_string(),
-                                    value: "v1".to_string(),
-                                }],
+                        filters: vec![
+                            GRPCRouteFilterCRD {
+                                filter_type: "RequestHeaderModifier".to_string(),
+                                request_header_modifier: Some(HTTPHeaderFilterCRD {
+                                    add: vec![HTTPHeaderCRD {
+                                        name: "X-Backend".to_string(),
+                                        value: "v1".to_string(),
+                                    }],
+                                    ..Default::default()
+                                }),
                                 ..Default::default()
-                            }),
-                            ..Default::default()
-                        }],
+                            },
+                            GRPCRouteFilterCRD {
+                                filter_type: "ResponseHeaderModifier".to_string(),
+                                response_header_modifier: Some(HTTPHeaderFilterCRD {
+                                    set: vec![HTTPHeaderCRD {
+                                        name: "X-Backend-Resp".to_string(),
+                                        value: "r1".to_string(),
+                                    }],
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                        ],
                         ..Default::default()
                     }],
                 }],
@@ -1159,13 +1194,15 @@ mod tests {
             status: None,
         };
 
-        reconcile_grpc_route_inner(&route, &store).expect("reconcile should succeed");
+        let reason = reconcile_grpc_route_inner(&route, &store).expect("reconcile should succeed");
+        assert_eq!(reason, "ResolvedRefs");
 
         let key = NamespacedName {
             namespace: "default".to_string(),
             name: "grpc-filters-route".to_string(),
         };
         let entry = store.grpc_routes.get(&key).expect("route should be stored");
+        assert!(entry.parent_refs[0].resolved_refs);
         assert_eq!(entry.rules[0].filters.len(), 2);
         assert_eq!(
             entry.rules[0].filters[0],
@@ -1183,7 +1220,7 @@ mod tests {
                 remove: vec![],
             }
         );
-        assert_eq!(entry.rules[0].backend_refs[0].filters.len(), 1);
+        assert_eq!(entry.rules[0].backend_refs[0].filters.len(), 2);
         assert_eq!(
             entry.rules[0].backend_refs[0].filters[0],
             HTTPFilterState::RequestHeaderModifier {
@@ -1192,5 +1229,143 @@ mod tests {
                 remove: vec![],
             }
         );
+        assert_eq!(
+            entry.rules[0].backend_refs[0].filters[1],
+            HTTPFilterState::ResponseHeaderModifier {
+                add: vec![],
+                set: vec![("X-Backend-Resp".to_string(), "r1".to_string())],
+                remove: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn test_reconcile_grpc_route_preserves_unresolved_extension_ref() {
+        use crate::gateway_types::{
+            GRPCRouteFilterCRD, HTTPHeaderCRD, HTTPHeaderFilterCRD, LocalObjectReference,
+        };
+
+        let store = make_store();
+        let gw_key = NamespacedName {
+            namespace: "default".to_string(),
+            name: "my-gw".to_string(),
+        };
+        store.gateways.insert(
+            gw_key,
+            make_gateway(
+                "my-gw",
+                "default",
+                vec![make_listener("http", "HTTP", true)],
+            ),
+        );
+
+        let ext_filter = GRPCRouteFilterCRD {
+            filter_type: "ExtensionRef".to_string(),
+            extension_ref: Some(LocalObjectReference {
+                group: "example.com".to_string(),
+                kind: "CustomFilter".to_string(),
+                name: "my-filter".to_string(),
+            }),
+            ..Default::default()
+        };
+
+        let route = GRPCRoute {
+            metadata: ObjectMeta {
+                name: Some("grpc-ext-ref-route".to_string()),
+                namespace: Some("default".to_string()),
+                generation: Some(1),
+                ..Default::default()
+            },
+            spec: GRPCRouteSpec {
+                hostnames: vec![],
+                parent_refs: vec![ParentReference {
+                    name: "my-gw".to_string(),
+                    ..Default::default()
+                }],
+                rules: vec![
+                    // Rule 0: rule-level ExtensionRef alongside a RequestHeaderModifier
+                    GRPCRouteRuleInput {
+                        matches: vec![],
+                        filters: vec![
+                            GRPCRouteFilterCRD {
+                                filter_type: "RequestHeaderModifier".to_string(),
+                                request_header_modifier: Some(HTTPHeaderFilterCRD {
+                                    set: vec![HTTPHeaderCRD {
+                                        name: "X-Rule-Broken".to_string(),
+                                        value: "1".to_string(),
+                                    }],
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            ext_filter.clone(),
+                        ],
+                        backend_refs: vec![GRPCBackendRef {
+                            name: "backend-v1".to_string(),
+                            port: Some(8080),
+                            weight: Some(1),
+                            ..Default::default()
+                        }],
+                    },
+                    // Rule 1: healthy rule filters, plus backend 0 with ExtensionRef and backend 1 clean
+                    GRPCRouteRuleInput {
+                        matches: vec![],
+                        filters: vec![GRPCRouteFilterCRD {
+                            filter_type: "RequestHeaderModifier".to_string(),
+                            request_header_modifier: Some(HTTPHeaderFilterCRD {
+                                set: vec![HTTPHeaderCRD {
+                                    name: "X-Rule-Ok".to_string(),
+                                    value: "1".to_string(),
+                                }],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }],
+                        backend_refs: vec![
+                            GRPCBackendRef {
+                                name: "backend-ext".to_string(),
+                                port: Some(8080),
+                                weight: Some(1),
+                                filters: vec![ext_filter],
+                                ..Default::default()
+                            },
+                            GRPCBackendRef {
+                                name: "backend-ok".to_string(),
+                                port: Some(8080),
+                                weight: Some(1),
+                                ..Default::default()
+                            },
+                        ],
+                    },
+                ],
+            },
+            status: None,
+        };
+
+        let reason = reconcile_grpc_route_inner(&route, &store).expect("reconcile should succeed");
+        assert_eq!(reason, "InvalidKind");
+
+        let key = NamespacedName {
+            namespace: "default".to_string(),
+            name: "grpc-ext-ref-route".to_string(),
+        };
+        let entry = store.grpc_routes.get(&key).expect("route should be stored");
+        assert!(!entry.parent_refs[0].resolved_refs);
+
+        assert!(
+            entry.rules[0]
+                .filters
+                .contains(&HTTPFilterState::UnresolvedExtensionRef)
+        );
+        assert_eq!(entry.rules[1].filters.len(), 1);
+        assert!(matches!(
+            entry.rules[1].filters[0],
+            HTTPFilterState::RequestHeaderModifier { .. }
+        ));
+        assert_eq!(
+            entry.rules[1].backend_refs[0].filters,
+            vec![HTTPFilterState::UnresolvedExtensionRef]
+        );
+        assert!(entry.rules[1].backend_refs[1].filters.is_empty());
     }
 }

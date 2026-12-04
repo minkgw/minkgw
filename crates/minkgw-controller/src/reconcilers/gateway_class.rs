@@ -32,6 +32,7 @@ const SUPPORTED_FEATURES: &[&str] = &[
     "HTTPRouteBackendTimeout",
     "HTTPRouteBackendRequestHeaderModifier",
     "GRPCRoute",
+    "GRPCRouteRequestHeaderModifier",
     "TLSRoute",
     "TCPRoute",
 ];
@@ -252,5 +253,11 @@ mod tests {
 
         let result = evaluate_gateway_class("c", "github.com/minkgw/minkgw", 1);
         assert!(result.is_some());
+    }
+
+    #[test]
+    fn test_supported_features_includes_grpc_request_header_modifier() {
+        assert!(SUPPORTED_FEATURES.contains(&"GRPCRoute"));
+        assert!(SUPPORTED_FEATURES.contains(&"GRPCRouteRequestHeaderModifier"));
     }
 }

@@ -780,6 +780,10 @@ pub enum HTTPFilterState {
         allow_credentials: bool,
         max_age: Option<u32>,
     },
+    /// An `ExtensionRef` custom filter that this controller cannot resolve.
+    /// Gateway API requires requests subject to an unresolved custom filter to
+    /// receive an HTTP error rather than forwarding with the filter skipped.
+    UnresolvedExtensionRef,
 }
 
 #[derive(Debug, Clone, PartialEq)]

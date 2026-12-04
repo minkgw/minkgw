@@ -6867,4 +6867,140 @@ mod tests {
         );
         assert_eq!(req_h.remove, vec!["X-Header-Remove-1", "X-Header-Remove-2"]);
     }
+
+    #[test]
+    fn test_grpc_unresolved_extension_ref_fails_closed_while_sibling_forwards() {
+        use crate::gateway_types::{
+            GRPCBackendRef, GRPCMethodMatch, GRPCRoute, GRPCRouteFilterCRD, GRPCRouteMatch,
+            GRPCRouteRule, GRPCRouteSpec, HTTPHeaderCRD, HTTPHeaderFilterCRD, LocalObjectReference,
+            ParentReference,
+        };
+        use crate::reconcilers::grpc_route::reconcile_grpc_route_inner;
+        use kube::api::ObjectMeta;
+
+        let store = empty_store();
+        let ns = "gateway-conformance-infra";
+        setup_grpc_gateway_no_hostname(&store, ns, "same-namespace");
+        let svc = "gateway_api_conformance.echo_basic.grpcecho.GrpcEcho";
+
+        let route = GRPCRoute {
+            metadata: ObjectMeta {
+                name: Some("grpc-ext-ref-route".to_string()),
+                namespace: Some(ns.to_string()),
+                generation: Some(1),
+                ..Default::default()
+            },
+            spec: GRPCRouteSpec {
+                hostnames: vec![],
+                parent_refs: vec![ParentReference {
+                    name: "same-namespace".to_string(),
+                    ..Default::default()
+                }],
+                rules: vec![
+                    // Rule 0: has unresolved ExtensionRef -> must compile fail-closed (empty target)
+                    GRPCRouteRule {
+                        matches: vec![GRPCRouteMatch {
+                            method: Some(GRPCMethodMatch {
+                                match_type: Some("Exact".to_string()),
+                                service: Some(svc.to_string()),
+                                method: Some("Echo".to_string()),
+                            }),
+                            headers: vec![],
+                        }],
+                        filters: vec![GRPCRouteFilterCRD {
+                            filter_type: "ExtensionRef".to_string(),
+                            extension_ref: Some(LocalObjectReference {
+                                group: "example.com".to_string(),
+                                kind: "CustomFilter".to_string(),
+                                name: "missing-filter".to_string(),
+                            }),
+                            ..Default::default()
+                        }],
+                        backend_refs: vec![GRPCBackendRef {
+                            name: "grpc-infra-backend-v1".to_string(),
+                            port: Some(8080),
+                            weight: Some(1),
+                            ..Default::default()
+                        }],
+                    },
+                    // Rule 1: sibling rule with valid RequestHeaderModifier -> must forward cleanly
+                    GRPCRouteRule {
+                        matches: vec![GRPCRouteMatch {
+                            method: Some(GRPCMethodMatch {
+                                match_type: Some("Exact".to_string()),
+                                service: Some(svc.to_string()),
+                                method: Some("EchoTwo".to_string()),
+                            }),
+                            headers: vec![],
+                        }],
+                        filters: vec![GRPCRouteFilterCRD {
+                            filter_type: "RequestHeaderModifier".to_string(),
+                            request_header_modifier: Some(HTTPHeaderFilterCRD {
+                                set: vec![HTTPHeaderCRD {
+                                    name: "X-Sibling-Ok".to_string(),
+                                    value: "true".to_string(),
+                                }],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }],
+                        backend_refs: vec![GRPCBackendRef {
+                            name: "grpc-infra-backend-v2".to_string(),
+                            port: Some(8080),
+                            weight: Some(1),
+                            ..Default::default()
+                        }],
+                    },
+                ],
+            },
+            status: None,
+        };
+
+        let reason = reconcile_grpc_route_inner(&route, &store)
+            .expect("reconcile should store route with ResolvedRefs=False");
+        assert_eq!(reason, "InvalidKind");
+        let stored = store
+            .grpc_routes
+            .get(&NamespacedName {
+                namespace: ns.to_string(),
+                name: "grpc-ext-ref-route".to_string(),
+            })
+            .expect("route stored");
+        assert!(!stored.parent_refs[0].resolved_refs);
+
+        let config = compile_config(&store);
+        assert_eq!(config.routes.len(), 2);
+
+        let echo_path = format!("/{svc}/Echo");
+        let echo_two_path = format!("/{svc}/EchoTwo");
+
+        let broken_route = config
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == echo_path)
+            .expect("broken Echo rule must compile to fail-closed RouteConfig");
+        assert!(
+            broken_route.service_name.is_empty() && broken_route.port == 0,
+            "rule with unresolved ExtensionRef must have empty backend so dataplane returns error"
+        );
+
+        let healthy_match = match_request(&config, svc, &echo_two_path, "POST", &[])
+            .expect("healthy sibling EchoTwo rule must still match");
+        assert_eq!(healthy_match.service_name(), "grpc-infra-backend-v2");
+        let healthy_route = config
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == echo_two_path)
+            .expect("healthy RouteConfig");
+        assert_eq!(
+            healthy_route
+                .request_headers
+                .as_ref()
+                .expect("healthy request_headers")
+                .set
+                .get("X-Sibling-Ok")
+                .map(String::as_str),
+            Some("true")
+        );
+    }
 }

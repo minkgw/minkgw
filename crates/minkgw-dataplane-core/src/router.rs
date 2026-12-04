@@ -67,7 +67,7 @@ pub const DEFAULT_MAX_REQUEST_BODY_BYTES: u64 = 10 * 1024 * 1024;
 // Internal types
 // ---------------------------------------------------------------------------
 
-/// A weighted backend with optional per-backend request header mutations.
+/// A weighted backend with optional per-backend request and response header mutations.
 #[derive(Clone)]
 pub struct WeightedBackendEntry {
     pub service_namespace: Arc<str>,
@@ -77,6 +77,9 @@ pub struct WeightedBackendEntry {
     pub request_headers_add: Arc<Vec<(HeaderName, HeaderValue)>>,
     pub request_headers_set: Arc<Vec<(HeaderName, HeaderValue)>>,
     pub request_headers_remove: Arc<Vec<HeaderName>>,
+    pub response_headers_add: Arc<Vec<(HeaderName, HeaderValue)>>,
+    pub response_headers_set: Arc<Vec<(HeaderName, HeaderValue)>>,
+    pub response_headers_remove: Arc<Vec<HeaderName>>,
 }
 
 /// Configuration for HTTP redirect responses (3xx).
@@ -2274,6 +2277,9 @@ mod tests {
             request_headers_add: Arc::new(Vec::new()),
             request_headers_set: Arc::new(Vec::new()),
             request_headers_remove: Arc::new(Vec::new()),
+            response_headers_add: Arc::new(Vec::new()),
+            response_headers_set: Arc::new(Vec::new()),
+            response_headers_remove: Arc::new(Vec::new()),
         }
     }
 

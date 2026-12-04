@@ -442,6 +442,8 @@ pub fn build_listener_buckets_from_proto(
                         .map(|wb| {
                             let (req_add, req_set, req_remove) =
                                 parse_header_mutations_from_proto(&wb.request_headers);
+                            let (resp_add, resp_set, resp_remove) =
+                                parse_header_mutations_from_proto(&wb.response_headers);
                             crate::router::WeightedBackendEntry {
                                 service_namespace: Arc::from(wb.service_namespace.as_str()),
                                 service_name: Arc::from(wb.service_name.as_str()),
@@ -450,6 +452,9 @@ pub fn build_listener_buckets_from_proto(
                                 request_headers_add: req_add,
                                 request_headers_set: req_set,
                                 request_headers_remove: req_remove,
+                                response_headers_add: resp_add,
+                                response_headers_set: resp_set,
+                                response_headers_remove: resp_remove,
                             }
                         })
                         .collect(),
@@ -6513,5 +6518,69 @@ mod tests {
             Some(expected),
             "IPv6-only TLSRoute backend must be selectable from L4Config::namespaced_lbs"
         );
+    }
+
+    #[test]
+    fn test_build_route_map_parses_weighted_backend_response_headers() {
+        use std::collections::HashMap as StdHashMap;
+
+        let routes = vec![RouteConfig {
+            host: "grpc.example.com".to_string(),
+            paths: vec![PathRule {
+                path: "/pkg.Echo/Call".to_string(),
+                match_type: "Prefix".to_string(),
+            }],
+            service_namespace: "ns".to_string(),
+            service_name: "svc-a".to_string(),
+            port: 8080,
+            protocol: "GRPC".to_string(),
+            weighted_backends: vec![
+                WeightedBackend {
+                    service_namespace: "ns".to_string(),
+                    service_name: "svc-a".to_string(),
+                    port: 8080,
+                    weight: 1,
+                    request_headers: Some(HeaderMutation {
+                        set: StdHashMap::from([("X-Req".into(), "a".into())]),
+                        ..Default::default()
+                    }),
+                    response_headers: Some(HeaderMutation {
+                        set: StdHashMap::from([("X-Resp-Set".into(), "from-a".into())]),
+                        add: StdHashMap::from([("X-Resp-Add".into(), "a1".into())]),
+                        remove: vec!["X-Resp-Drop".into()],
+                    }),
+                },
+                WeightedBackend {
+                    service_namespace: "ns".to_string(),
+                    service_name: "svc-b".to_string(),
+                    port: 8080,
+                    weight: 1,
+                    request_headers: None,
+                    response_headers: None,
+                },
+            ],
+            ..Default::default()
+        }];
+
+        let (route_map, _, _) = build_route_map_from_proto(&routes);
+        let hr = route_map.get("grpc.example.com").expect("host route");
+        let matched = &hr.rules[0];
+        assert_eq!(matched.weighted_backends.len(), 2);
+
+        let wb_a = &matched.weighted_backends[0];
+        assert_eq!(wb_a.request_headers_set.len(), 1);
+        assert_eq!(wb_a.response_headers_set.len(), 1);
+        assert_eq!(wb_a.response_headers_set[0].0.as_str(), "x-resp-set");
+        assert_eq!(wb_a.response_headers_set[0].1.to_str().unwrap(), "from-a");
+        assert_eq!(wb_a.response_headers_add.len(), 1);
+        assert_eq!(wb_a.response_headers_add[0].0.as_str(), "x-resp-add");
+        assert_eq!(wb_a.response_headers_add[0].1.to_str().unwrap(), "a1");
+        assert_eq!(wb_a.response_headers_remove.len(), 1);
+        assert_eq!(wb_a.response_headers_remove[0].as_str(), "x-resp-drop");
+
+        let wb_b = &matched.weighted_backends[1];
+        assert!(wb_b.response_headers_set.is_empty());
+        assert!(wb_b.response_headers_add.is_empty());
+        assert!(wb_b.response_headers_remove.is_empty());
     }
 }
