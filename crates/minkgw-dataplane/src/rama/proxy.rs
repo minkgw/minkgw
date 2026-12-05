@@ -31,13 +31,20 @@ use rama::tls::SecureTransport;
 use rama::tls::client::{ServerVerifyMode, TlsClientAuth, TlsServerName, TlsServerVerify};
 use rama::tls::rustls::client::RustlsServerCertVerifier;
 
+use minkgw_dataplane_core::ext_authz::{
+    AuthCheckInput, AuthDecision, AuthPhase, ExtAuthzClient, HeaderMutationOp,
+    apply_header_mutation_ops, record_body_too_large,
+};
 use minkgw_dataplane_core::metrics::{ProxyMetrics, status_label};
+use minkgw_dataplane_core::otel::traceparent_for_callout;
 use minkgw_dataplane_core::outlier::Outliers;
 use minkgw_dataplane_core::plan::{
-    Forward, HeaderSink, Plan, Reply, RequestFacts, apply_cors_response_headers, plan_request,
+    Forward, HeaderSink, ListenerResolution, Plan, Reply, RequestFacts,
+    apply_cors_response_headers, plan_request_with_listener, resolve_listener,
 };
 use minkgw_dataplane_core::router::{
-    RequestHeaders, SnapshotSlot, access_log_enabled, should_retry_status,
+    DEFAULT_MAX_REQUEST_BODY_BYTES, RequestHeaders, SnapshotSlot, access_log_enabled,
+    should_retry_status,
 };
 use minkgw_dataplane_core::types::BackendProtocol;
 
@@ -98,6 +105,7 @@ pub struct ProxyService {
     metrics: Arc<ProxyMetrics>,
     outliers: Arc<Outliers>,
     client: Upstream,
+    ext_authz: Arc<ExtAuthzClient>,
 }
 
 impl ProxyService {
@@ -112,7 +120,14 @@ impl ProxyService {
             metrics,
             outliers,
             client,
+            ext_authz: Arc::new(ExtAuthzClient::new()),
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn with_ext_authz(mut self, ext_authz: Arc<ExtAuthzClient>) -> Self {
+        self.ext_authz = ext_authz;
+        self
     }
 }
 
@@ -147,19 +162,109 @@ enum AttemptError {
     BodyTooLarge,
 }
 
+fn socket_addr_from_rama(addr: rama::net::address::SocketAddress) -> SocketAddr {
+    SocketAddr::new(addr.ip_addr, addr.port)
+}
+
+async fn ensure_buffered_body(
+    req: &mut Request,
+    buffered_body: &mut Option<Bytes>,
+    max_auth_size: u32,
+    max_request_body_bytes: u64,
+    phase: AuthPhase,
+    metrics: &ProxyMetrics,
+    overall_deadline: Option<Instant>,
+) -> Result<(), Reply> {
+    let cap = u64::from(max_auth_size);
+    let limit = if max_request_body_bytes > 0 {
+        cap.min(max_request_body_bytes)
+    } else {
+        cap
+    };
+    if let Some(existing) = buffered_body.as_ref() {
+        if (existing.len() as u64) > limit {
+            record_body_too_large(metrics, phase);
+            return Err(Reply::text(413, "Request Entity Too Large"));
+        }
+        return Ok(());
+    }
+
+    let content_len = req
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let lower_hint = StreamingBody::size_hint(req.body()).lower();
+    if content_len.is_some_and(|len| len > limit) || lower_hint > limit {
+        record_body_too_large(metrics, phase);
+        let mut reply = Reply::text(413, "Request Entity Too Large");
+        reply.keepalive = false;
+        return Err(reply);
+    }
+
+    let body = std::mem::replace(req.body_mut(), Body::empty());
+    let limited = body.limited(usize::try_from(limit).unwrap_or(usize::MAX));
+    let collect = limited.collect();
+    let collected = match overall_deadline {
+        Some(dl) => {
+            match tokio::time::timeout_at(tokio::time::Instant::from_std(dl), collect).await {
+                Ok(res) => res,
+                Err(_) => {
+                    let mut reply = Reply::empty(504);
+                    reply.keepalive = false;
+                    return Err(reply);
+                }
+            }
+        }
+        None => collect.await,
+    };
+
+    match collected {
+        Ok(c) => {
+            *buffered_body = Some(c.to_bytes());
+            Ok(())
+        }
+        Err(err) => {
+            let boxed: BoxError = Box::new(err);
+            if classify(&boxed) == AttemptError::BodyTooLarge {
+                record_body_too_large(metrics, phase);
+                let mut reply = Reply::text(413, "Request Entity Too Large");
+                reply.keepalive = false;
+                Err(reply)
+            } else {
+                let mut reply = Reply::empty(400);
+                reply.keepalive = false;
+                Err(reply)
+            }
+        }
+    }
+}
+
 impl ProxyService {
-    async fn handle(&self, req: Request) -> Response {
+    fn record_direct_reply(&self, label: &str, status: u16, start: Instant) {
+        self.metrics
+            .request_total
+            .with_label_values(&[label, status_label(status).as_str(), "http"])
+            .inc();
+        self.metrics
+            .request_duration
+            .with_label_values(&[label, "http"])
+            .observe(start.elapsed().as_secs_f64());
+    }
+
+    async fn handle(&self, mut req: Request) -> Response {
         let start = Instant::now();
 
         let socket = req
             .extensions()
             .get_ref::<SocketInfo>()
             .map(|s| (s.local_addr(), s.peer_addr()));
-        let local_port = socket
+        let local_addr: Option<SocketAddr> = socket
             .and_then(|(local, _)| local)
-            .map(|a| a.port)
-            .unwrap_or(80);
-        let peer_ip: Option<IpAddr> = socket.map(|(_, peer)| peer.ip_addr);
+            .map(socket_addr_from_rama);
+        let local_port = local_addr.map(|a| a.port()).unwrap_or(80);
+        let peer_addr: Option<SocketAddr> = socket.map(|(_, peer)| socket_addr_from_rama(peer));
+        let peer_ip: Option<IpAddr> = peer_addr.map(|a| a.ip());
         let sni: Option<String> = req
             .extensions()
             .get_ref::<SecureTransport>()
@@ -168,76 +273,46 @@ impl ProxyService {
             .map(|d| d.as_str().to_string());
         let socket_is_tls = req.extensions().contains::<SecureTransport>();
 
-        // The Host value is a cheap handle on the request's own bytes; only an
-        // HTTP/2 request without one copies the URI's host.
+        let http_protocol: &'static str = match req.version() {
+            Version::HTTP_2 => "HTTP/2",
+            Version::HTTP_10 => "HTTP/1.0",
+            _ => "HTTP/1.1",
+        };
+
+        // Preserve original Host / :authority (including port) for ext_authz
+        // AttributeContext, while deriving bare hostname (without port) for routing.
         let host_header: Option<HeaderValue> = req
             .headers()
             .get(HOST)
             .filter(|v| v.to_str().is_ok())
             .cloned();
-        let uri_host: Option<String> = match host_header {
-            Some(_) => None,
-            None => req.uri().host().map(|h| h.to_string()),
+        let uri_authority: Option<String> = if host_header.is_some() {
+            None
+        } else {
+            req.uri().authority().map(|a| a.to_string())
         };
-        let raw_host: &str = host_header
+        let raw_host_owned: String = host_header
             .as_ref()
             .and_then(|v| v.to_str().ok())
-            .or(uri_host.as_deref())
-            .unwrap_or("");
-        let host = raw_host.split(':').next().unwrap_or(raw_host);
-
-        let (plan, logged) = {
-            let path: std::borrow::Cow<'_, str> = req
-                .uri()
-                .path()
-                .map(|p| p.as_encoded_str())
-                .unwrap_or(std::borrow::Cow::Borrowed("/"));
-            let query: Option<std::borrow::Cow<'_, str>> =
-                req.uri().query().map(|q| q.as_encoded_str());
-            let target: std::borrow::Cow<'_, str> = match &query {
-                Some(q) => std::borrow::Cow::Owned(format!("{path}?{q}")),
-                None => std::borrow::Cow::Borrowed(&path),
-            };
-            let snap = self.snapshot.load();
-            let facts = RequestFacts {
-                host,
-                path: &path,
-                path_and_query: &target,
-                query: query.as_deref(),
-                method: req.method().as_str(),
-                headers: &Headers(req.headers()),
-                local_port,
-                socket_is_tls,
-                sni: sni.as_deref(),
-                peer_ip,
-            };
-            match plan_request(&snap, facts, &self.metrics).await {
-                Plan::Respond(reply) => {
-                    let status = reply.status;
-                    self.metrics
-                        .request_total
-                        .with_label_values(&["no_route", status_label(status).as_str(), "http"])
-                        .inc();
-                    self.metrics
-                        .request_duration
-                        .with_label_values(&["no_route", "http"])
-                        .observe(start.elapsed().as_secs_f64());
-                    access_log(
-                        peer_ip,
-                        req.method().as_str(),
-                        &path,
-                        "no_route",
-                        status,
-                        start,
-                    );
-                    return reply_response(reply);
-                }
-                Plan::Forward(plan) => {
-                    let logged = access_log_enabled()
-                        .then(|| (req.method().as_str().to_string(), path.into_owned()));
-                    (plan, logged)
-                }
-            }
+            .or(uri_authority.as_deref())
+            .unwrap_or("")
+            .to_string();
+        let host_owned: String = raw_host_owned
+            .parse::<http::uri::Authority>()
+            .ok()
+            .map(|a| a.host().to_string())
+            .unwrap_or_else(|| raw_host_owned.clone());
+        let method_owned = req.method().as_str().to_string();
+        let path_owned: String = req
+            .uri()
+            .path()
+            .map(|p| p.as_encoded_str().into_owned())
+            .unwrap_or_else(|| "/".to_string());
+        let query_owned: Option<String> =
+            req.uri().query().map(|q| q.as_encoded_str().into_owned());
+        let target_owned: String = match &query_owned {
+            Some(q) => format!("{path_owned}?{q}"),
+            None => path_owned.clone(),
         };
 
         // HTTP/2 carries the authority in `:authority`, not a `Host` header;
@@ -248,7 +323,172 @@ impl ProxyService {
             req.uri().authority().map(|a| a.to_string())
         };
 
-        let response = self.forward(req, &plan, peer_ip, authority).await;
+        let snap = self.snapshot.load();
+
+        // 1. Resolve listener + enforce SNI/Host 421 Misdirected Request FIRST
+        // (before running any pre-routing ExternalAuth filter).
+        let bucket = match resolve_listener(
+            &snap,
+            local_port,
+            socket_is_tls,
+            sni.as_deref(),
+            &host_owned,
+        ) {
+            ListenerResolution::Misdirected => {
+                let reply = Reply::empty(421);
+                self.record_direct_reply("no_route", reply.status, start);
+                access_log(
+                    peer_ip,
+                    &method_owned,
+                    &path_owned,
+                    "no_route",
+                    reply.status,
+                    start,
+                );
+                return reply_response(reply);
+            }
+            ListenerResolution::Matched(b) => Some(b),
+            ListenerResolution::Unmatched => None,
+        };
+
+        // 2. Execute GEP-5224 pre-routing ExternalAuth filters in strict order.
+        let mut buffered_body: Option<Bytes> = None;
+        let mut auth_response_headers: Vec<HeaderMutationOp> = Vec::new();
+        if let Some(b) = bucket
+            && !b.external_auth_filters.is_empty()
+        {
+            for filter in b.external_auth_filters.iter() {
+                if filter.forward_body_max_size > 0
+                    && let Err(reply) = ensure_buffered_body(
+                        &mut req,
+                        &mut buffered_body,
+                        filter.forward_body_max_size,
+                        DEFAULT_MAX_REQUEST_BODY_BYTES,
+                        AuthPhase::PreRouting,
+                        &self.metrics,
+                        None,
+                    )
+                    .await
+                {
+                    let status = reply.status;
+                    self.record_direct_reply("ext_authz", status, start);
+                    access_log(
+                        peer_ip,
+                        &method_owned,
+                        &path_owned,
+                        "ext_authz",
+                        status,
+                        start,
+                    );
+                    return reply_response(reply);
+                }
+
+                let tp = traceparent_for_callout(None, &Headers(req.headers()));
+                let decision = {
+                    let hdr_view = Headers(req.headers());
+                    let input = AuthCheckInput {
+                        method: &method_owned,
+                        path_and_query: &target_owned,
+                        host: &raw_host_owned,
+                        socket_is_tls,
+                        protocol: http_protocol,
+                        headers: &hdr_view,
+                        body: if filter.forward_body_max_size > 0 {
+                            buffered_body.as_deref()
+                        } else {
+                            None
+                        },
+                        peer_addr,
+                        local_addr,
+                        local_port,
+                        sni: sni.as_deref(),
+                        client_cert: None,
+                        traceparent: tp.as_deref(),
+                    };
+                    self.ext_authz
+                        .check(filter, AuthPhase::PreRouting, &input, &snap, &self.metrics)
+                        .await
+                };
+
+                match decision {
+                    AuthDecision::Allow {
+                        request_mutations,
+                        response_headers_to_add,
+                    } => {
+                        request_mutations.apply(&mut HeadersMut(req.headers_mut()));
+                        auth_response_headers.extend(response_headers_to_add);
+                    }
+                    AuthDecision::Deny(reply) => {
+                        let status = reply.status;
+                        self.record_direct_reply("ext_authz", status, start);
+                        access_log(
+                            peer_ip,
+                            &method_owned,
+                            &path_owned,
+                            "ext_authz",
+                            status,
+                            start,
+                        );
+                        return reply_response(reply);
+                    }
+                }
+            }
+        }
+
+        // 3. Match routes within the ALREADY-resolved listener bucket so any
+        // pre-routing header mutation preserves GEP-5224 Listener Match Invariance.
+        let (plan, logged) = {
+            let facts = RequestFacts {
+                host: &host_owned,
+                path: &path_owned,
+                path_and_query: &target_owned,
+                query: query_owned.as_deref(),
+                method: &method_owned,
+                headers: &Headers(req.headers()),
+                local_port,
+                socket_is_tls,
+                sni: sni.as_deref(),
+                peer_ip,
+            };
+            match plan_request_with_listener(&snap, bucket, facts, &self.metrics).await {
+                Plan::Respond(reply) => {
+                    let status = reply.status;
+                    self.record_direct_reply("no_route", status, start);
+                    access_log(
+                        peer_ip,
+                        &method_owned,
+                        &path_owned,
+                        "no_route",
+                        status,
+                        start,
+                    );
+                    let mut resp = reply_response(reply);
+                    if !auth_response_headers.is_empty() {
+                        apply_header_mutation_ops(
+                            &auth_response_headers,
+                            &mut HeadersMut(resp.headers_mut()),
+                        );
+                    }
+                    return resp;
+                }
+                Plan::Forward(plan) => {
+                    let logged =
+                        access_log_enabled().then(|| (method_owned.clone(), path_owned.clone()));
+                    (plan, logged)
+                }
+            }
+        };
+
+        let response = self
+            .forward_with_context(
+                req,
+                &plan,
+                peer_ip,
+                authority,
+                buffered_body,
+                auth_response_headers,
+            )
+            .await;
         let status = response.status().as_u16();
         let host_label = plan.service_name.as_ref();
         plan.finish(status);
@@ -259,12 +499,43 @@ impl ProxyService {
         response
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn forward(
         &self,
         req: Request,
         plan: &Forward,
         peer_ip: Option<IpAddr>,
         authority: Option<String>,
+    ) -> Response {
+        self.forward_with_context(req, plan, peer_ip, authority, None, Vec::new())
+            .await
+    }
+
+    async fn forward_with_context(
+        &self,
+        req: Request,
+        plan: &Forward,
+        peer_ip: Option<IpAddr>,
+        authority: Option<String>,
+        buffered_body: Option<Bytes>,
+        auth_response_headers: Vec<HeaderMutationOp>,
+    ) -> Response {
+        let mut resp = self
+            .forward_inner(req, plan, peer_ip, authority, buffered_body)
+            .await;
+        if resp.status() != StatusCode::SWITCHING_PROTOCOLS && !auth_response_headers.is_empty() {
+            apply_header_mutation_ops(&auth_response_headers, &mut HeadersMut(resp.headers_mut()));
+        }
+        resp
+    }
+
+    async fn forward_inner(
+        &self,
+        req: Request,
+        plan: &Forward,
+        peer_ip: Option<IpAddr>,
+        authority: Option<String>,
+        buffered_body: Option<Bytes>,
     ) -> Response {
         let Some(pool) = plan.pool.as_ref() else {
             if plan.protocol == BackendProtocol::Grpc {
@@ -292,7 +563,7 @@ impl ProxyService {
         let (parts, body) = req.into_parts();
         // Content-Length bodies were checked when planning; this bounds the
         // chunked and streamed ones as they flow to the backend.
-        let body = if plan.max_request_body_bytes > 0 {
+        let body = if buffered_body.is_none() && plan.max_request_body_bytes > 0 {
             body.limited(usize::try_from(plan.max_request_body_bytes).unwrap_or(usize::MAX))
         } else {
             body
@@ -337,33 +608,49 @@ impl ProxyService {
         // retries (HTTPRoute `timeouts.request`).
         let overall_deadline = plan.request_timeout.map(|d| Instant::now() + d);
 
-        // Bodies are buffered for replay only when the route retries and the
-        // body is small; otherwise the body streams once and there is no retry.
+        // Reuse pre-buffered auth body when present; otherwise buffer for replay
+        // only when the route retries and the body is small.
         let mut streaming: Option<Body> = None;
         let mut buffered: Option<Bytes> = None;
-        let small = StreamingBody::size_hint(&body)
-            .exact()
-            .is_some_and(|n| n <= RETRY_BUFFER_MAX);
-        if plan.max_retries > 0 && small {
-            let collect = body.collect();
-            let collected = match overall_deadline {
-                Some(dl) => {
-                    match tokio::time::timeout_at(tokio::time::Instant::from_std(dl), collect).await
-                    {
-                        Ok(res) => res,
-                        Err(_) => return status_response(StatusCode::GATEWAY_TIMEOUT),
-                    }
-                }
-                None => collect.await,
-            };
-            match collected {
-                Ok(collected) => buffered = Some(collected.to_bytes()),
-                Err(_) => return status_response(StatusCode::BAD_REQUEST),
+        if let Some(bytes) = buffered_body {
+            if plan.max_request_body_bytes > 0 && (bytes.len() as u64) > plan.max_request_body_bytes
+            {
+                return status_response(StatusCode::PAYLOAD_TOO_LARGE);
             }
+            if headers
+                .remove(rama::http::header::TRANSFER_ENCODING)
+                .is_some()
+                && let Ok(len_val) = HeaderValue::from_str(&bytes.len().to_string())
+            {
+                headers.insert(CONTENT_LENGTH, len_val);
+            }
+            buffered = Some(bytes);
         } else {
-            streaming = Some(body);
+            let small = StreamingBody::size_hint(&body)
+                .exact()
+                .is_some_and(|n| n <= RETRY_BUFFER_MAX);
+            if plan.max_retries > 0 && small {
+                let collect = body.collect();
+                let collected = match overall_deadline {
+                    Some(dl) => {
+                        match tokio::time::timeout_at(tokio::time::Instant::from_std(dl), collect)
+                            .await
+                        {
+                            Ok(res) => res,
+                            Err(_) => return status_response(StatusCode::GATEWAY_TIMEOUT),
+                        }
+                    }
+                    None => collect.await,
+                };
+                match collected {
+                    Ok(collected) => buffered = Some(collected.to_bytes()),
+                    Err(_) => return status_response(StatusCode::BAD_REQUEST),
+                }
+            } else {
+                streaming = Some(body);
+            }
         }
-        let retrying = buffered.is_some();
+        let retrying = buffered.is_some() && plan.max_retries > 0;
         let mut retries_left = if retrying { plan.max_retries } else { 0 };
         let mut incoming = Incoming {
             method,
@@ -783,7 +1070,7 @@ fn reply_response(reply: Reply) -> Response {
         StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     for (name, value) in &reply.headers {
         if let (Some(n), Some(v)) = (rama_name(name), rama_value(value)) {
-            resp.headers_mut().insert(n, v);
+            resp.headers_mut().append(n, v);
         }
     }
     if !reply.keepalive {
@@ -1444,6 +1731,7 @@ mod tests {
                 total_weight,
                 unresolved_filter,
                 route_hostname_specificity: 0,
+                external_auth_filters: Arc::new(Vec::new()),
             }
         };
 
@@ -1508,6 +1796,7 @@ mod tests {
                 .collect(),
             domain_wildcards: std::iter::empty().collect(),
             catch_all: None,
+            external_auth_filters: Arc::new(Vec::new()),
         };
 
         let mut snapshot = ProxySnapshot::default();
@@ -1736,6 +2025,7 @@ mod tests {
             total_weight: 1,
             unresolved_filter: false,
             route_hostname_specificity: 0,
+            external_auth_filters: Arc::new(Vec::new()),
         };
 
         let host_routes = HostRoutes {
@@ -1750,6 +2040,7 @@ mod tests {
                 .collect(),
             domain_wildcards: std::iter::empty().collect(),
             catch_all: None,
+            external_auth_filters: Arc::new(Vec::new()),
         };
 
         let mut snapshot = ProxySnapshot::default();
@@ -1901,6 +2192,7 @@ mod tests {
             total_weight: 1,
             unresolved_filter: false,
             route_hostname_specificity: 0,
+            external_auth_filters: Arc::new(Vec::new()),
         };
 
         let host_routes = HostRoutes {
@@ -1915,6 +2207,7 @@ mod tests {
                 .collect(),
             domain_wildcards: std::iter::empty().collect(),
             catch_all: None,
+            external_auth_filters: Arc::new(Vec::new()),
         };
 
         let mut snapshot = ProxySnapshot::default();
@@ -2537,5 +2830,761 @@ mod tests {
             1,
             "healthy second endpoint must receive the retried QUERY request"
         );
+    }
+
+    type MockAuthHandler = Arc<
+        dyn Fn(
+                tonic::Request<minkgw_types::proto::envoy::service::auth::v3::CheckRequest>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<
+                                tonic::Response<
+                                    minkgw_types::proto::envoy::service::auth::v3::CheckResponse,
+                                >,
+                                tonic::Status,
+                            >,
+                        > + Send,
+                >,
+            > + Send
+            + Sync,
+    >;
+
+    struct ProxyMockAuth {
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        handler: MockAuthHandler,
+    }
+
+    #[tonic::async_trait]
+    impl minkgw_types::proto::envoy::service::auth::v3::authorization_server::Authorization
+        for ProxyMockAuth
+    {
+        async fn check(
+            &self,
+            request: tonic::Request<minkgw_types::proto::envoy::service::auth::v3::CheckRequest>,
+        ) -> Result<
+            tonic::Response<minkgw_types::proto::envoy::service::auth::v3::CheckResponse>,
+            tonic::Status,
+        > {
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (self.handler)(request).await
+        }
+    }
+
+    async fn spawn_proxy_auth_server(
+        handler: MockAuthHandler,
+    ) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use minkgw_types::proto::envoy::service::auth::v3::authorization_server::AuthorizationServer;
+        use tokio::net::TcpListener;
+        use tokio_stream::wrappers::TcpListenerStream;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let svc = AuthorizationServer::new(ProxyMockAuth {
+            hits: Arc::clone(&hits),
+            handler,
+        });
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(svc)
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+        (addr, hits)
+    }
+
+    #[derive(Debug, Clone)]
+    struct CapturedHttp {
+        host: Option<String>,
+        headers: HeaderMap,
+        body: Vec<u8>,
+    }
+
+    async fn spawn_http_capture_backend() -> (
+        SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<tokio::sync::Mutex<Vec<CapturedHttp>>>,
+    ) {
+        use rama::http::server::HttpServer;
+        use rama::rt::Executor;
+        use rama::service::service_fn;
+        use rama::tcp::TcpStream;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let captured_bg = Arc::clone(&captured);
+
+        tokio::spawn(async move {
+            let server =
+                HttpServer::auto(Executor::default()).service(service_fn(move |req: Request| {
+                    let hits = Arc::clone(&hits_bg);
+                    let captured = Arc::clone(&captured_bg);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let host = req
+                            .headers()
+                            .get(HOST)
+                            .and_then(|v| v.to_str().ok())
+                            .map(|s| s.to_string());
+                        let headers = req.headers().clone();
+                        let body = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|c| c.to_bytes().to_vec())
+                            .unwrap_or_default();
+                        captured.lock().await.push(CapturedHttp {
+                            host,
+                            headers,
+                            body,
+                        });
+                        Ok::<_, std::convert::Infallible>(Response::new(Body::from("backend-ok")))
+                    }
+                }));
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let svc = server.clone();
+                tokio::spawn(async move {
+                    let _ = svc.serve(TcpStream::new(stream)).await;
+                });
+            }
+        });
+        (addr, hits, captured)
+    }
+
+    fn envoy_hv(
+        key: &str,
+        value: &str,
+        append: Option<bool>,
+    ) -> minkgw_types::proto::envoy::config::core::v3::HeaderValueOption {
+        use minkgw_types::proto::envoy::config::core::v3::{HeaderValue, HeaderValueOption};
+        #[allow(deprecated)]
+        HeaderValueOption {
+            header: Some(HeaderValue {
+                key: key.to_string(),
+                value: value.to_string(),
+                raw_value: Vec::new(),
+            }),
+            append,
+            append_action: 0,
+            keep_empty_value: false,
+        }
+    }
+
+    fn simple_route(ns: &str, svc: &str, port: u16) -> minkgw_dataplane_core::router::PathRoute {
+        use minkgw_dataplane_core::router::PathRoute;
+        use minkgw_dataplane_core::types::{BackendProtocol, PathMatchType};
+        PathRoute {
+            path: Arc::from("/"),
+            match_type: PathMatchType::Prefix,
+            service_namespace: Arc::from(ns),
+            service_name: Arc::from(svc),
+            port,
+            max_retries: 0,
+            upstream_tls: false,
+            upstream_sni: Arc::from(""),
+            upstream_verify: false,
+            protocol: BackendProtocol::Http,
+            request_headers_add: Arc::new(Vec::new()),
+            request_headers_set: Arc::new(Vec::new()),
+            request_headers_remove: Arc::new(Vec::new()),
+            response_headers_add: Arc::new(Vec::new()),
+            response_headers_set: Arc::new(Vec::new()),
+            response_headers_remove: Arc::new(Vec::new()),
+            header_matches: Vec::new(),
+            method_match: None,
+            query_param_matches: Vec::new(),
+            redirect: None,
+            url_rewrite: None,
+            listener_name: Arc::from("default"),
+            mirror_backends: Vec::new(),
+            weighted_backends: Vec::new(),
+            request_timeout: None,
+            backend_request_timeout: None,
+            cors: None,
+            retry_codes: Arc::new(Vec::new()),
+            total_weight: 0,
+            unresolved_filter: false,
+            route_hostname_specificity: 0,
+            external_auth_filters: Arc::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn reply_response_preserves_multiple_set_cookie_headers() {
+        let reply = Reply::text(302, "login")
+            .with_header(
+                ::http::header::LOCATION,
+                ::http::HeaderValue::from_static("https://auth.example.com/login"),
+            )
+            .with_header(
+                ::http::header::SET_COOKIE,
+                ::http::HeaderValue::from_static("a=1; Path=/; HttpOnly"),
+            )
+            .with_header(
+                ::http::header::SET_COOKIE,
+                ::http::HeaderValue::from_static("b=2; Path=/; Secure"),
+            );
+        let resp = reply_response(reply);
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        let cookies: Vec<&str> = resp
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(
+            cookies,
+            vec!["a=1; Path=/; HttpOnly", "b=2; Path=/; Secure"]
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_routing_421_short_circuits_before_auth_filter() {
+        use minkgw_dataplane_core::ext_authz::ExternalAuthFilter;
+        use minkgw_dataplane_core::outlier::{OutlierConfig, Outliers};
+        use minkgw_dataplane_core::pool::Pool;
+        use minkgw_dataplane_core::router::{HostRoutes, ListenerBucket, ProxySnapshot};
+        use minkgw_types::proto::envoy::service::auth::v3::{
+            CheckResponse, OkHttpResponse, check_response::HttpResponse,
+        };
+        use minkgw_types::proto::google::rpc::Status as RpcStatus;
+        use rama::net::address::{Domain, SocketAddress};
+        use rama::rt::Executor;
+        use rama::tls::ProtocolVersion;
+        use rama::tls::client::{ClientHello, ClientHelloExtension};
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::Ordering;
+
+        let (auth_addr, auth_hits) = spawn_proxy_auth_server(Arc::new(|_| {
+            Box::pin(async {
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: 0,
+                        message: String::new(),
+                        details: Vec::new(),
+                    }),
+                    http_response: Some(HttpResponse::OkResponse(OkHttpResponse::default())),
+                }))
+            })
+        }))
+        .await;
+        let (backend_addr, backend_hits, _) = spawn_http_capture_backend().await;
+
+        let unprotected_auth_bucket = ListenerBucket {
+            listener_hostname: Arc::from("auth.example.com"),
+            exact: [(
+                "auth.example.com".to_string(),
+                HostRoutes {
+                    exact_map: std::iter::empty().collect(),
+                    rules: vec![simple_route("default", "svc-auth", backend_addr.port())],
+                    catch_all: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            domain_wildcards: std::iter::empty().collect(),
+            catch_all: None,
+            external_auth_filters: Arc::new(Vec::new()),
+        };
+
+        let protected_api_bucket = ListenerBucket {
+            listener_hostname: Arc::from("api.example.com"),
+            exact: [(
+                "api.example.com".to_string(),
+                HostRoutes {
+                    exact_map: std::iter::empty().collect(),
+                    rules: vec![simple_route("default", "svc-api", backend_addr.port())],
+                    catch_all: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            domain_wildcards: std::iter::empty().collect(),
+            catch_all: None,
+            external_auth_filters: Arc::new(vec![ExternalAuthFilter {
+                protocol: Arc::from("GRPC"),
+                service_namespace: Arc::from("auth-ns"),
+                service_name: Arc::from("bridge"),
+                port: 9001,
+                allow_all_request_headers: true,
+                allowed_request_headers: Vec::new(),
+                forward_body_max_size: 0,
+                fail_closed_invalid: false,
+            }]),
+        };
+
+        let mut snap = ProxySnapshot::default();
+        snap.listeners_by_port
+            .insert(443, vec![unprotected_auth_bucket, protected_api_bucket]);
+        snap.namespaced_lbs.insert(
+            (Arc::from("auth-ns"), Arc::from("bridge"), 9001),
+            Arc::new(Pool::new([auth_addr])),
+        );
+        snap.namespaced_lbs.insert(
+            (
+                Arc::from("default"),
+                Arc::from("svc-api"),
+                backend_addr.port(),
+            ),
+            Arc::new(Pool::new([backend_addr])),
+        );
+
+        let slot = SnapshotSlot::default();
+        slot.store(Arc::new(snap));
+        let proxy = ProxyService::new(
+            slot,
+            test_metrics(),
+            Arc::new(Outliers::new(OutlierConfig::default())),
+            Upstream::new(Executor::default()),
+        )
+        .with_ext_authz(Arc::new(ExtAuthzClient::new()));
+
+        // Coalesced TLS connection with SNI=auth.example.com sends Host: api.example.com.
+        let req = Request::builder()
+            .method("GET")
+            .version(Version::HTTP_2)
+            .uri("https://api.example.com/secret")
+            .body(Body::empty())
+            .unwrap();
+        let hello = ClientHello::new(
+            ProtocolVersion::TLSv1_3,
+            Vec::new(),
+            Vec::new(),
+            vec![ClientHelloExtension::ServerName(Some(Domain::from_static(
+                "auth.example.com",
+            )))],
+        );
+        req.extensions()
+            .insert(SecureTransport::with_client_hello(hello));
+        req.extensions().insert(SocketInfo::new(
+            Some(SocketAddress {
+                ip_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port: 443,
+            }),
+            SocketAddress {
+                ip_addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+                port: 51000,
+            },
+        ));
+
+        let resp = proxy.handle(req).await;
+        assert_eq!(resp.status(), StatusCode::MISDIRECTED_REQUEST);
+        assert_eq!(
+            auth_hits.load(Ordering::SeqCst),
+            0,
+            "421 Misdirected Request must short-circuit before listener auth"
+        );
+        assert_eq!(backend_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn pre_routing_allow_mutates_headers_for_routing_and_attaches_response_headers() {
+        use minkgw_dataplane_core::ext_authz::ExternalAuthFilter;
+        use minkgw_dataplane_core::outlier::{OutlierConfig, Outliers};
+        use minkgw_dataplane_core::pool::Pool;
+        use minkgw_dataplane_core::router::{
+            HeaderMatchEntry, HeaderMatchType, HostRoutes, ListenerBucket, ProxySnapshot,
+        };
+        use minkgw_types::proto::envoy::service::auth::v3::{
+            CheckResponse, OkHttpResponse, check_response::HttpResponse,
+        };
+        use minkgw_types::proto::google::rpc::Status as RpcStatus;
+        use rama::rt::Executor;
+        use std::sync::atomic::Ordering;
+
+        let (auth_addr, auth_hits) = spawn_proxy_auth_server(Arc::new(|_| {
+            Box::pin(async {
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: 0,
+                        message: String::new(),
+                        details: Vec::new(),
+                    }),
+                    http_response: Some(HttpResponse::OkResponse(OkHttpResponse {
+                        headers: vec![
+                            envoy_hv("x-tenant", "beta", None),
+                            envoy_hv("Host", "evil.example.com", None),
+                            envoy_hv(":authority", "evil2.example.com", None),
+                        ],
+                        headers_to_remove: vec![
+                            "x-spoof".to_string(),
+                            "host".to_string(),
+                            ":authority".to_string(),
+                        ],
+                        response_headers_to_add: vec![
+                            envoy_hv("set-cookie", "sess=fresh1; Path=/", Some(true)),
+                            envoy_hv("set-cookie", "csrf=tok2; Path=/", Some(true)),
+                        ],
+                        query_parameters_to_set: Vec::new(),
+                        query_parameters_to_remove: Vec::new(),
+                    })),
+                }))
+            })
+        }))
+        .await;
+
+        let (backend_a_addr, backend_a_hits, _) = spawn_http_capture_backend().await;
+        let (backend_b_addr, backend_b_hits, captured_b) = spawn_http_capture_backend().await;
+
+        let mut beta_route = simple_route("default", "svc-beta", backend_b_addr.port());
+        beta_route.header_matches = vec![HeaderMatchEntry {
+            name: ::http::HeaderName::from_static("x-tenant"),
+            value: "beta".to_string(),
+            match_type: HeaderMatchType::Exact,
+        }];
+
+        let fallback_route = simple_route("default", "svc-alpha", backend_a_addr.port());
+
+        let bucket = ListenerBucket {
+            listener_hostname: Arc::from("app.example.com"),
+            exact: [(
+                "app.example.com".to_string(),
+                HostRoutes {
+                    exact_map: std::iter::empty().collect(),
+                    rules: vec![beta_route, fallback_route],
+                    catch_all: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            domain_wildcards: std::iter::empty().collect(),
+            catch_all: None,
+            external_auth_filters: Arc::new(vec![ExternalAuthFilter {
+                protocol: Arc::from("GRPC"),
+                service_namespace: Arc::from("auth-ns"),
+                service_name: Arc::from("bridge"),
+                port: 9001,
+                allow_all_request_headers: true,
+                allowed_request_headers: Vec::new(),
+                forward_body_max_size: 0,
+                fail_closed_invalid: false,
+            }]),
+        };
+
+        let mut snap = ProxySnapshot::default();
+        snap.listeners_by_port.insert(80, vec![bucket]);
+        snap.namespaced_lbs.insert(
+            (Arc::from("auth-ns"), Arc::from("bridge"), 9001),
+            Arc::new(Pool::new([auth_addr])),
+        );
+        snap.namespaced_lbs.insert(
+            (
+                Arc::from("default"),
+                Arc::from("svc-alpha"),
+                backend_a_addr.port(),
+            ),
+            Arc::new(Pool::new([backend_a_addr])),
+        );
+        snap.namespaced_lbs.insert(
+            (
+                Arc::from("default"),
+                Arc::from("svc-beta"),
+                backend_b_addr.port(),
+            ),
+            Arc::new(Pool::new([backend_b_addr])),
+        );
+
+        let slot = SnapshotSlot::default();
+        slot.store(Arc::new(snap));
+        let proxy = ProxyService::new(
+            slot,
+            test_metrics(),
+            Arc::new(Outliers::new(OutlierConfig::default())),
+            Upstream::new(Executor::default()),
+        );
+
+        let req = Request::builder()
+            .method("GET")
+            .version(Version::HTTP_11)
+            .uri("http://app.example.com/items")
+            .header("host", "app.example.com")
+            .header("x-spoof", "attacker")
+            .body(Body::empty())
+            .unwrap();
+        let resp = proxy.handle(req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(auth_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(backend_a_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(backend_b_hits.load(Ordering::SeqCst), 1);
+
+        let seen = captured_b.lock().await;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].host.as_deref(), Some("app.example.com"));
+        assert_eq!(
+            seen[0]
+                .headers
+                .get("x-tenant")
+                .and_then(|v| v.to_str().ok()),
+            Some("beta")
+        );
+        assert!(!seen[0].headers.contains_key("x-spoof"));
+
+        let cookies: Vec<&str> = resp
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(cookies, vec!["sess=fresh1; Path=/", "csrf=tok2; Path=/"]);
+    }
+
+    #[tokio::test]
+    async fn pre_routing_deny_returns_302_with_multi_set_cookie_and_zero_backend_hits() {
+        use minkgw_dataplane_core::ext_authz::ExternalAuthFilter;
+        use minkgw_dataplane_core::outlier::{OutlierConfig, Outliers};
+        use minkgw_dataplane_core::pool::Pool;
+        use minkgw_dataplane_core::router::{HostRoutes, ListenerBucket, ProxySnapshot};
+        use minkgw_types::proto::envoy::service::auth::v3::{
+            CheckResponse, DeniedHttpResponse, check_response::HttpResponse,
+        };
+        use minkgw_types::proto::envoy::r#type::v3::HttpStatus;
+        use minkgw_types::proto::google::rpc::Status as RpcStatus;
+        use rama::rt::Executor;
+        use std::sync::atomic::Ordering;
+
+        let (auth_addr, auth_hits) = spawn_proxy_auth_server(Arc::new(|_| {
+            Box::pin(async {
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: 7,
+                        message: "denied".to_string(),
+                        details: Vec::new(),
+                    }),
+                    http_response: Some(HttpResponse::DeniedResponse(DeniedHttpResponse {
+                        status: Some(HttpStatus { code: 302 }),
+                        headers: vec![
+                            envoy_hv("location", "https://auth.example.com/login", None),
+                            envoy_hv("set-cookie", "nonce=n1; Path=/", None),
+                            envoy_hv("set-cookie", "state=s2; Path=/", None),
+                        ],
+                        body: "redirecting".to_string(),
+                    })),
+                }))
+            })
+        }))
+        .await;
+        let (backend_addr, backend_hits, _) = spawn_http_capture_backend().await;
+
+        let route = simple_route("default", "svc-app", backend_addr.port());
+
+        let bucket = ListenerBucket {
+            listener_hostname: Arc::from("app.example.com"),
+            exact: [(
+                "app.example.com".to_string(),
+                HostRoutes {
+                    exact_map: std::iter::empty().collect(),
+                    rules: vec![route],
+                    catch_all: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            domain_wildcards: std::iter::empty().collect(),
+            catch_all: None,
+            external_auth_filters: Arc::new(vec![ExternalAuthFilter {
+                protocol: Arc::from("GRPC"),
+                service_namespace: Arc::from("auth-ns"),
+                service_name: Arc::from("bridge"),
+                port: 9001,
+                allow_all_request_headers: true,
+                allowed_request_headers: Vec::new(),
+                forward_body_max_size: 0,
+                fail_closed_invalid: false,
+            }]),
+        };
+
+        let mut snap = ProxySnapshot::default();
+        snap.listeners_by_port.insert(80, vec![bucket]);
+        snap.namespaced_lbs.insert(
+            (Arc::from("auth-ns"), Arc::from("bridge"), 9001),
+            Arc::new(Pool::new([auth_addr])),
+        );
+        snap.namespaced_lbs.insert(
+            (
+                Arc::from("default"),
+                Arc::from("svc-app"),
+                backend_addr.port(),
+            ),
+            Arc::new(Pool::new([backend_addr])),
+        );
+
+        let slot = SnapshotSlot::default();
+        slot.store(Arc::new(snap));
+        let proxy = ProxyService::new(
+            slot,
+            test_metrics(),
+            Arc::new(Outliers::new(OutlierConfig::default())),
+            Upstream::new(Executor::default()),
+        );
+
+        let req = Request::builder()
+            .method("GET")
+            .version(Version::HTTP_11)
+            .uri("http://app.example.com/private")
+            .header("host", "app.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp = proxy.handle(req).await;
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        assert_eq!(
+            resp.headers().get("location").and_then(|v| v.to_str().ok()),
+            Some("https://auth.example.com/login")
+        );
+        let cookies: Vec<&str> = resp
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(cookies, vec!["nonce=n1; Path=/", "state=s2; Path=/"]);
+        assert_eq!(auth_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(backend_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn pre_routing_forward_body_replays_to_upstream_and_rejects_oversize_with_413() {
+        use minkgw_dataplane_core::ext_authz::ExternalAuthFilter;
+        use minkgw_dataplane_core::outlier::{OutlierConfig, Outliers};
+        use minkgw_dataplane_core::pool::Pool;
+        use minkgw_dataplane_core::router::{HostRoutes, ListenerBucket, ProxySnapshot};
+        use minkgw_types::proto::envoy::service::auth::v3::{
+            CheckResponse, OkHttpResponse, check_response::HttpResponse,
+        };
+        use minkgw_types::proto::google::rpc::Status as RpcStatus;
+        use rama::rt::Executor;
+        use std::sync::atomic::Ordering;
+
+        let seen_bodies = Arc::new(tokio::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let seen_bodies_bg = Arc::clone(&seen_bodies);
+        let (auth_addr, auth_hits) = spawn_proxy_auth_server(Arc::new(move |req| {
+            let seen_bodies = Arc::clone(&seen_bodies_bg);
+            Box::pin(async move {
+                let raw = req
+                    .into_inner()
+                    .attributes
+                    .and_then(|a| a.request)
+                    .and_then(|r| r.http)
+                    .map(|h| h.raw_body)
+                    .unwrap_or_default();
+                seen_bodies.lock().await.push(raw);
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: 0,
+                        message: String::new(),
+                        details: Vec::new(),
+                    }),
+                    http_response: Some(HttpResponse::OkResponse(OkHttpResponse::default())),
+                }))
+            })
+        }))
+        .await;
+        let (backend_addr, backend_hits, captured) = spawn_http_capture_backend().await;
+
+        let route = simple_route("default", "svc-app", backend_addr.port());
+
+        let bucket = ListenerBucket {
+            listener_hostname: Arc::from("app.example.com"),
+            exact: [(
+                "app.example.com".to_string(),
+                HostRoutes {
+                    exact_map: std::iter::empty().collect(),
+                    rules: vec![route],
+                    catch_all: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            domain_wildcards: std::iter::empty().collect(),
+            catch_all: None,
+            external_auth_filters: Arc::new(vec![ExternalAuthFilter {
+                protocol: Arc::from("GRPC"),
+                service_namespace: Arc::from("auth-ns"),
+                service_name: Arc::from("bridge"),
+                port: 9001,
+                allow_all_request_headers: true,
+                allowed_request_headers: Vec::new(),
+                forward_body_max_size: 16,
+                fail_closed_invalid: false,
+            }]),
+        };
+
+        let mut snap = ProxySnapshot::default();
+        snap.listeners_by_port.insert(80, vec![bucket]);
+        snap.namespaced_lbs.insert(
+            (Arc::from("auth-ns"), Arc::from("bridge"), 9001),
+            Arc::new(Pool::new([auth_addr])),
+        );
+        snap.namespaced_lbs.insert(
+            (
+                Arc::from("default"),
+                Arc::from("svc-app"),
+                backend_addr.port(),
+            ),
+            Arc::new(Pool::new([backend_addr])),
+        );
+
+        let slot = SnapshotSlot::default();
+        slot.store(Arc::new(snap));
+        let proxy = ProxyService::new(
+            slot,
+            test_metrics(),
+            Arc::new(Outliers::new(OutlierConfig::default())),
+            Upstream::new(Executor::default()),
+        );
+
+        // 1. Body within maxSize (11 <= 16) is forwarded to auth and replayed to upstream.
+        let req_ok = Request::builder()
+            .method("POST")
+            .version(Version::HTTP_11)
+            .uri("http://app.example.com/submit")
+            .header("host", "app.example.com")
+            .header("content-length", "11")
+            .body(Body::from("hello world"))
+            .unwrap();
+        let resp_ok = proxy.handle(req_ok).await;
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+        assert_eq!(auth_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(backend_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(seen_bodies.lock().await[0], b"hello world");
+        assert_eq!(captured.lock().await[0].body, b"hello world");
+
+        // 2. Transfer-Encoding chunked body within maxSize also succeeds and sets Content-Length.
+        let req_chunked = Request::builder()
+            .method("POST")
+            .version(Version::HTTP_11)
+            .uri("http://app.example.com/submit")
+            .header("host", "app.example.com")
+            .header("transfer-encoding", "chunked")
+            .body(Body::from("chunk-ok"))
+            .unwrap();
+        let resp_chunked = proxy.handle(req_chunked).await;
+        assert_eq!(resp_chunked.status(), StatusCode::OK);
+        assert_eq!(auth_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(backend_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(seen_bodies.lock().await[1], b"chunk-ok");
+        assert_eq!(captured.lock().await[1].body, b"chunk-ok");
+
+        // 3. Body > maxSize (20 > 16) is rejected 413 without calling auth or backend.
+        let req_big = Request::builder()
+            .method("POST")
+            .version(Version::HTTP_11)
+            .uri("http://app.example.com/submit")
+            .header("host", "app.example.com")
+            .header("content-length", "20")
+            .body(Body::from("01234567890123456789"))
+            .unwrap();
+        let resp_big = proxy.handle(req_big).await;
+        assert_eq!(resp_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(auth_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(backend_hits.load(Ordering::SeqCst), 2);
     }
 }

@@ -212,16 +212,13 @@ fn parse_url_rewrite_from_proto(
 /// first), so a request resolves to the single most-specific listener.
 ///
 /// Returns true when the config carries non-empty `external_auth_filters` on
-/// any listener or route that this dataplane build does not yet enforce.
+/// any route that this Phase 3b build does not yet enforce (listener-level
+/// `external_auth_filters` are enforced pre-routing).
 pub fn has_unsupported_external_auth(config: &minkgw_types::CompiledConfig) -> bool {
     config
-        .listeners
+        .routes
         .iter()
-        .any(|l| !l.external_auth_filters.is_empty())
-        || config
-            .routes
-            .iter()
-            .any(|r| !r.external_auth_filters.is_empty())
+        .any(|r| !r.external_auth_filters.is_empty())
 }
 
 pub fn build_listener_buckets_from_proto(
@@ -514,6 +511,12 @@ pub fn build_listener_buckets_from_proto_with_listeners(
                     total_weight: spec.weighted_backends.iter().map(|wb| wb.weight).sum(),
                     unresolved_filter: spec.unresolved_filter
                         || !spec.external_auth_filters.is_empty(),
+                    external_auth_filters: Arc::new(
+                        spec.external_auth_filters
+                            .iter()
+                            .map(crate::ext_authz::ExternalAuthFilter::from_proto)
+                            .collect(),
+                    ),
                     route_hostname_specificity,
                 }
             };
@@ -602,6 +605,7 @@ pub fn build_listener_buckets_from_proto_with_listeners(
                 exact: HashMap::new(),
                 domain_wildcards: HashMap::new(),
                 catch_all: None,
+                external_auth_filters: Arc::new(Vec::new()),
             });
 
         if host == "*" {
@@ -615,87 +619,51 @@ pub fn build_listener_buckets_from_proto_with_listeners(
         }
     }
 
-    // Fail closed any HTTP/HTTPS listener carrying unsupported external_auth_filters
-    // in this Phase 1 build, and ensure buckets exist for both protected listeners
-    // (even with zero attached routes) and their unprotected siblings on the same port
-    // so 421 misdirected-request isolation still applies.
-    let fail_closed_route = |listener_name: &str| PathRoute {
-        path: Arc::from("/"),
-        match_type: PathMatchType::Prefix,
-        service_namespace: Arc::from(""),
-        service_name: Arc::from(""),
-        port: 0,
-        max_retries: 0,
-        upstream_tls: false,
-        upstream_sni: Arc::from(""),
-        upstream_verify: false,
-        protocol: BackendProtocol::Http,
-        request_headers_add: Arc::new(Vec::new()),
-        request_headers_set: Arc::new(Vec::new()),
-        request_headers_remove: Arc::new(Vec::new()),
-        response_headers_add: Arc::new(Vec::new()),
-        response_headers_set: Arc::new(Vec::new()),
-        response_headers_remove: Arc::new(Vec::new()),
-        header_matches: Vec::new(),
-        method_match: None,
-        query_param_matches: Vec::new(),
-        redirect: None,
-        url_rewrite: None,
-        listener_name: Arc::from(listener_name),
-        mirror_backends: Vec::new(),
-        weighted_backends: Vec::new(),
-        request_timeout: None,
-        backend_request_timeout: None,
-        cors: None,
-        retry_codes: Arc::new(Vec::new()),
-        total_weight: 0,
-        unresolved_filter: true,
-        route_hostname_specificity: 1,
-    };
-    let mark_bucket_fail_closed = |bucket: &mut ListenerBucket, listener_name: &str| {
-        bucket.exact.clear();
-        bucket.domain_wildcards.clear();
-        bucket.catch_all = Some(HostRoutes {
-            exact_map: HashMap::new(),
-            rules: Vec::new(),
-            catch_all: Some(fail_closed_route(listener_name)),
-        });
-    };
-
-    let mut ports_with_unsupported_auth: std::collections::HashSet<u16> =
+    // Attach pre-routing `external_auth_filters` to HTTP/HTTPS listener buckets
+    // (creating buckets even when a listener has zero attached routes), and on
+    // any non-zero port carrying listener auth ensure sibling HTTP/HTTPS
+    // listeners also have buckets so 421 SNI/Host isolation stays intact.
+    let mut ports_with_listener_auth: std::collections::HashSet<u16> =
         std::collections::HashSet::new();
     for l in listeners {
         let is_http =
             l.protocol.eq_ignore_ascii_case("HTTP") || l.protocol.eq_ignore_ascii_case("HTTPS");
-        if is_http && !l.external_auth_filters.is_empty() {
-            ports_with_unsupported_auth.insert(l.port as u16);
+        let port = l.port as u16;
+        if is_http && port != 0 && !l.external_auth_filters.is_empty() {
+            ports_with_listener_auth.insert(port);
         }
     }
-    if !ports_with_unsupported_auth.is_empty() {
-        for l in listeners {
-            let is_http =
-                l.protocol.eq_ignore_ascii_case("HTTP") || l.protocol.eq_ignore_ascii_case("HTTPS");
-            if !is_http {
-                continue;
-            }
-            let port = l.port as u16;
-            if !ports_with_unsupported_auth.contains(&port) {
-                continue;
-            }
-            let existing_key = buckets_by_key
-                .keys()
-                .find(|(p, lh)| *p == port && lh.eq_ignore_ascii_case(&l.hostname))
-                .cloned();
-            let key = existing_key.unwrap_or((port, l.hostname.clone()));
-            let bucket = buckets_by_key.entry(key).or_insert_with(|| ListenerBucket {
-                listener_hostname: Arc::from(l.hostname.as_str()),
-                exact: HashMap::new(),
-                domain_wildcards: HashMap::new(),
-                catch_all: None,
-            });
-            if !l.external_auth_filters.is_empty() {
-                mark_bucket_fail_closed(bucket, &l.name);
-            }
+    for l in listeners {
+        let is_http =
+            l.protocol.eq_ignore_ascii_case("HTTP") || l.protocol.eq_ignore_ascii_case("HTTPS");
+        if !is_http {
+            continue;
+        }
+        let port = l.port as u16;
+        let has_auth = !l.external_auth_filters.is_empty();
+        let sibling_on_auth_port = port != 0 && ports_with_listener_auth.contains(&port);
+        if !has_auth && !sibling_on_auth_port {
+            continue;
+        }
+        let existing_key = buckets_by_key
+            .keys()
+            .find(|(p, lh)| *p == port && lh.eq_ignore_ascii_case(&l.hostname))
+            .cloned();
+        let key = existing_key.unwrap_or((port, l.hostname.clone()));
+        let bucket = buckets_by_key.entry(key).or_insert_with(|| ListenerBucket {
+            listener_hostname: Arc::from(l.hostname.as_str()),
+            exact: HashMap::new(),
+            domain_wildcards: HashMap::new(),
+            catch_all: None,
+            external_auth_filters: Arc::new(Vec::new()),
+        });
+        if has_auth {
+            bucket.external_auth_filters = Arc::new(
+                l.external_auth_filters
+                    .iter()
+                    .map(crate::ext_authz::ExternalAuthFilter::from_proto)
+                    .collect(),
+            );
         }
     }
 
@@ -7350,7 +7318,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_receiver_fails_closed_and_withholds_ack_on_listener_external_auth() {
+    async fn test_receiver_applies_listener_external_auth_filters_and_acks() {
         use minkgw_types::proto::minkgw::config::v1::config_distribution_client::ConfigDistributionClient;
         use minkgw_types::proto::minkgw::config::v1::config_distribution_server::{
             ConfigDistribution, ConfigDistributionServer,
@@ -7564,29 +7532,85 @@ mod tests {
             backends: backends.clone(),
             ..Default::default()
         };
+        assert!(!has_unsupported_external_auth(&cfg_v2));
         cfg_tx.send(Ok(cfg_v2)).await.unwrap();
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
-            if let crate::plan::Plan::Respond(reply) =
-                check_plan("app.example.com", "/ok", Some("app.example.com")).await
-                && reply.status == 500
-            {
+            if reported.lock().await.as_slice() == [0x1111, 0x2222] {
                 break;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "Phase 1 receiver must fail closed (500) when listener external_auth_filters are non-empty"
+                "Phase 3b receiver must apply and ACK listener external_auth_filters"
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 
-        // Zero-route listener with external_auth_filters must also fail closed (500), not 404.
-        match check_plan("admin.example.com", "/anything", Some("admin.example.com")).await {
-            crate::plan::Plan::Respond(reply) => assert_eq!(reply.status, 500),
-            crate::plan::Plan::Forward(_) => panic!("zero-route auth listener must fail closed"),
+        {
+            let snap = state.snapshot.load();
+            match crate::plan::resolve_listener(
+                &snap,
+                443,
+                true,
+                Some("app.example.com"),
+                "app.example.com",
+            ) {
+                crate::plan::ListenerResolution::Matched(b) => {
+                    assert_eq!(b.external_auth_filters.len(), 1);
+                    assert_eq!(
+                        b.external_auth_filters[0].service_namespace.as_ref(),
+                        "auth-system"
+                    );
+                    assert_eq!(
+                        b.external_auth_filters[0].service_name.as_ref(),
+                        "identity-bridge"
+                    );
+                    assert_eq!(b.external_auth_filters[0].port, 9001);
+                }
+                _ => panic!("expected Matched apps listener"),
+            }
+            // Zero-route listener with external_auth_filters still creates a bucket carrying the filter.
+            match crate::plan::resolve_listener(
+                &snap,
+                443,
+                true,
+                Some("admin.example.com"),
+                "admin.example.com",
+            ) {
+                crate::plan::ListenerResolution::Matched(b) => {
+                    assert_eq!(b.external_auth_filters.len(), 1);
+                    assert_eq!(
+                        b.external_auth_filters[0].service_name.as_ref(),
+                        "identity-bridge"
+                    );
+                }
+                _ => panic!("expected Matched zero-route admin listener"),
+            }
+            // Unprotected sibling listener stays empty and 421 isolation still holds.
+            match crate::plan::resolve_listener(
+                &snap,
+                443,
+                true,
+                Some("auth.example.com"),
+                "auth.example.com",
+            ) {
+                crate::plan::ListenerResolution::Matched(b) => {
+                    assert!(b.external_auth_filters.is_empty());
+                }
+                _ => panic!("expected Matched unprotected auth listener"),
+            }
+            assert!(matches!(
+                crate::plan::resolve_listener(
+                    &snap,
+                    443,
+                    true,
+                    Some("auth.example.com"),
+                    "app.example.com",
+                ),
+                crate::plan::ListenerResolution::Misdirected
+            ));
         }
-        // Unprotected sibling listener continues forwarding and 421 isolation still holds.
         assert!(matches!(
             check_plan("auth.example.com", "/login", Some("auth.example.com")).await,
             crate::plan::Plan::Forward(_)
@@ -7595,23 +7619,20 @@ mod tests {
             crate::plan::Plan::Respond(reply) => assert_eq!(reply.status, 421),
             crate::plan::Plan::Forward(_) => panic!("SNI mismatch must still return 421"),
         }
-        // ReportApplied must NOT be sent for the unacknowledged v2 config.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert_eq!(reported.lock().await.as_slice(), &[0x1111]);
 
-        // v3: controller reverts to v1's exact fingerprint (auth removed); receiver must NOT treat it as heartbeat!
+        // v3: controller reverts to v1's exact fingerprint (auth removed); receiver applies and ACKs cleanly.
         let mut cfg_v3 = cfg_v1;
         cfg_v3.version = 3;
         cfg_tx.send(Ok(cfg_v3)).await.unwrap();
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
-            if reported.lock().await.as_slice() == [0x1111, 0x1111] {
+            if reported.lock().await.as_slice() == [0x1111, 0x2222, 0x1111] {
                 break;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "reverting from unacked auth snapshot back to v1 fingerprint must apply and ack"
+                "reverting from auth snapshot back to v1 fingerprint must apply and ack"
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
