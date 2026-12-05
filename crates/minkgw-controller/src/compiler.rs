@@ -1067,23 +1067,16 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             };
 
             for listener in gw.listeners.iter().filter(|l| {
-                l.protocol == "TLS"
-                    && l.accepted
-                    && parent_ref
-                        .section_name
-                        .as_deref()
-                        .is_none_or(|sn| sn == l.name)
-                    && parent_ref.port.is_none_or(|p| p == l.port)
-            }) {
-                if !crate::reconcilers::http_route::namespace_allowed(
-                    &listener.allowed_routes,
+                crate::reconcilers::tls_route::tls_listener_allows_route(
+                    l,
+                    parent_ref.section_name.as_deref(),
+                    parent_ref.port,
                     &tr.namespace,
                     &gw.namespace,
                     &route_ns_labels,
-                ) {
-                    continue;
-                }
-
+                    &tr.hostnames,
+                )
+            }) {
                 // Compute effective hostnames strictly for THIS listener.
                 let effective_pairs = compute_effective_hostnames_with_source(
                     std::slice::from_ref(&listener.hostname),

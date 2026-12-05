@@ -1058,6 +1058,12 @@ pub async fn reconcile_gateway(
                 .iter()
                 .filter(|entry| {
                     let route = entry.value();
+                    let route_ns_labels = ctx
+                        .store
+                        .namespace_labels
+                        .get(&route.namespace)
+                        .map(|v| v.value().clone())
+                        .unwrap_or_default();
                     route.parent_refs.iter().any(|pr| {
                         if pr.gateway_namespace != gateway_key.namespace
                             || pr.gateway_name != gateway_key.name
@@ -1065,24 +1071,16 @@ pub async fn reconcile_gateway(
                         {
                             return false;
                         }
-                        if let Some(ref sn) = pr.section_name {
-                            return sn == listener_name;
-                        }
                         if let Some(li) = listener_info {
-                            if li.protocol != "TLS" {
-                                return false;
-                            }
-                            // Hostname intersection: only count routes whose hostnames
-                            // intersect with this listener's hostname
-                            if let Some(ref lh) = li.hostname
-                                && !route.hostnames.is_empty()
-                                && !route.hostnames.iter().any(|rh| {
-                                    crate::reconcilers::tls_route::hostname_matches_pub(lh, rh)
-                                })
-                            {
-                                return false;
-                            }
-                            true
+                            crate::reconcilers::tls_route::tls_listener_allows_route(
+                                li,
+                                pr.section_name.as_deref(),
+                                pr.port,
+                                &route.namespace,
+                                &gateway_key.namespace,
+                                &route_ns_labels,
+                                &route.hostnames,
+                            )
                         } else {
                             false
                         }
