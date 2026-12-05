@@ -456,7 +456,7 @@ impl ProxyService {
                     break (status_response(StatusCode::BAD_GATEWAY), None);
                 }
                 Err(AttemptError::ConnectionReset(why)) => {
-                    if retries_left > 0 && is_idempotent_method(&incoming.method) {
+                    if retries_left > 0 && incoming.method.is_idempotent() {
                         retries_left -= 1;
                         warn!(
                             "upstream connection reset for {} ({why}), retrying ({retries_left} left)",
@@ -684,19 +684,6 @@ fn access_log(
             start.elapsed().as_secs_f64()
         );
     }
-}
-
-/// RFC 9110 §9.2.2 idempotent HTTP methods.
-///
-/// Ambiguous connection resets and premature EOFs before response headers
-/// are replayed automatically only for idempotent methods so non-idempotent
-/// requests (such as `POST` or `PATCH`) are never duplicated if the backend
-/// already processed the request before closing the socket.
-fn is_idempotent_method(method: &Method) -> bool {
-    matches!(
-        *method,
-        Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE
-    )
 }
 
 /// Connection-phase failures (dial, TLS) are distinguished from failures of
@@ -1984,15 +1971,16 @@ mod tests {
             Method::DELETE,
             Method::OPTIONS,
             Method::TRACE,
+            Method::QUERY,
         ] {
             assert!(
-                is_idempotent_method(&method),
+                method.is_idempotent(),
                 "{method} must be treated as idempotent"
             );
         }
         for method in [Method::POST, Method::PATCH, Method::CONNECT] {
             assert!(
-                !is_idempotent_method(&method),
+                !method.is_idempotent(),
                 "{method} must not be treated as idempotent"
             );
         }
@@ -2161,6 +2149,30 @@ mod tests {
             healthy_hits.load(Ordering::SeqCst),
             0,
             "healthy second endpoint must see zero requests after ambiguous POST connection reset"
+        );
+
+        // 3. Idempotent QUERY on the same read-then-close ConnectionReset MUST retry onto the healthy endpoint.
+        let plan_query = Forward {
+            pool: Some(Arc::new(Pool::new([reset_addr, healthy_addr]))),
+            ..plan_reset
+        };
+        let query_reset = Request::builder()
+            .method(Method::QUERY)
+            .uri("/ambiguous-reset-query")
+            .header(CONTENT_LENGTH, "7")
+            .body(Body::from("payload"))
+            .unwrap();
+        let resp_query = proxy.forward(query_reset, &plan_query, None, None).await;
+        assert_eq!(
+            resp_query.status(),
+            StatusCode::OK,
+            "buffered idempotent QUERY on ConnectionReset must retry onto healthy endpoint"
+        );
+        assert_eq!(reset_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            healthy_hits.load(Ordering::SeqCst),
+            1,
+            "healthy second endpoint must receive the retried QUERY request"
         );
     }
 }
