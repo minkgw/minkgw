@@ -17,6 +17,8 @@ pub struct ProxyMetrics {
     pub upstream_ejections_total: IntCounterVec,
     pub config_last_update_timestamp: Gauge,
     pub grpc_stream_connected: Gauge,
+    pub ext_authz_requests_total: IntCounterVec,
+    pub ext_authz_duration_seconds: HistogramVec,
 }
 
 impl Default for ProxyMetrics {
@@ -86,6 +88,21 @@ impl ProxyMetrics {
                 "Whether the gRPC config stream to the controller is connected (1) or not (0)"
             )
             .expect("grpc_stream_connected metric registration failed (duplicate?)"),
+            ext_authz_requests_total: register_int_counter_vec!(
+                "minkgw_ext_authz_requests_total",
+                "Total ext_authz authorization checks by phase, protocol, and decision",
+                &["phase", "protocol", "decision"]
+            )
+            .expect("minkgw_ext_authz_requests_total metric registration failed (duplicate?)"),
+            ext_authz_duration_seconds: register_histogram_vec!(
+                "minkgw_ext_authz_duration_seconds",
+                "ext_authz authorization check duration in seconds by phase and protocol",
+                &["phase", "protocol"],
+                vec![
+                    0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0
+                ]
+            )
+            .expect("minkgw_ext_authz_duration_seconds metric registration failed (duplicate?)"),
         }
     }
 }
@@ -251,5 +268,36 @@ mod tests {
             .with_label_values(&["test-svc"])
             .get();
         assert_eq!(after, before + 1);
+    }
+
+    #[test]
+    fn test_ext_authz_metrics() {
+        let m = shared_metrics();
+        let before = m
+            .ext_authz_requests_total
+            .with_label_values(&["pre_routing", "grpc", "allow"])
+            .get();
+        m.ext_authz_requests_total
+            .with_label_values(&["pre_routing", "grpc", "allow"])
+            .inc();
+        assert_eq!(
+            m.ext_authz_requests_total
+                .with_label_values(&["pre_routing", "grpc", "allow"])
+                .get(),
+            before + 1
+        );
+        let hist_before = m
+            .ext_authz_duration_seconds
+            .with_label_values(&["pre_routing", "grpc"])
+            .get_sample_count();
+        m.ext_authz_duration_seconds
+            .with_label_values(&["pre_routing", "grpc"])
+            .observe(0.002);
+        assert_eq!(
+            m.ext_authz_duration_seconds
+                .with_label_values(&["pre_routing", "grpc"])
+                .get_sample_count(),
+            hist_before + 1
+        );
     }
 }

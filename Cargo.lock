@@ -2305,6 +2305,7 @@ dependencies = [
  "dashmap",
  "hashbrown 0.17.1",
  "http",
+ "hyper-util",
  "log",
  "minkgw-types",
  "prometheus",
@@ -2319,6 +2320,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-stream",
  "tonic",
+ "tower",
  "x509-parser",
  "zeroize",
 ]
