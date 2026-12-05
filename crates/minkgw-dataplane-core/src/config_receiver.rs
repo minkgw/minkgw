@@ -190,7 +190,7 @@ fn parse_url_rewrite_from_proto(
         } else {
             Some(Arc::from(rw.hostname.as_str()))
         },
-        path: if rw.path.is_empty() {
+        path: if rw.path.is_empty() && rw.path_type != "ReplacePrefixMatch" {
             None
         } else {
             Some(rw.path.clone())
@@ -6778,5 +6778,73 @@ mod tests {
         assert_eq!(rw_a.path_type, "ReplacePrefixMatch");
 
         assert!(matched.weighted_backends[1].url_rewrite.is_none());
+
+        // Empty ReplacePrefixMatch ("") at both rule and backend levels must decode to Some(""),
+        // while a hostname-only rewrite (empty path and empty path_type) still decodes to None.
+        let edge_routes = vec![RouteConfig {
+            host: "edge.example.com".to_string(),
+            paths: vec![PathRule {
+                path: "/strip".to_string(),
+                match_type: "Prefix".to_string(),
+            }],
+            service_namespace: "ns".to_string(),
+            service_name: "svc-a".to_string(),
+            port: 8080,
+            protocol: "HTTP".to_string(),
+            url_rewrite: Some(minkgw_types::UrlRewriteFilter {
+                hostname: String::new(),
+                path: String::new(),
+                path_type: "ReplacePrefixMatch".to_string(),
+            }),
+            weighted_backends: vec![
+                WeightedBackend {
+                    service_namespace: "ns".to_string(),
+                    service_name: "svc-a".to_string(),
+                    port: 8080,
+                    weight: 1,
+                    url_rewrite: Some(minkgw_types::UrlRewriteFilter {
+                        hostname: String::new(),
+                        path: String::new(),
+                        path_type: "ReplacePrefixMatch".to_string(),
+                    }),
+                    ..Default::default()
+                },
+                WeightedBackend {
+                    service_namespace: "ns".to_string(),
+                    service_name: "svc-b".to_string(),
+                    port: 8080,
+                    weight: 1,
+                    url_rewrite: Some(minkgw_types::UrlRewriteFilter {
+                        hostname: "host-only.internal".to_string(),
+                        path: String::new(),
+                        path_type: String::new(),
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }];
+
+        let (edge_map, _, _) = build_route_map_from_proto(&edge_routes);
+        let edge_hr = edge_map.get("edge.example.com").expect("edge host route");
+        let edge_rule = &edge_hr.rules[0];
+        let rule_rw = edge_rule.url_rewrite.as_ref().expect("rule url_rewrite");
+        assert_eq!(rule_rw.path.as_deref(), Some(""));
+        assert_eq!(rule_rw.path_type, "ReplacePrefixMatch");
+
+        let wb_empty_rw = edge_rule.weighted_backends[0]
+            .url_rewrite
+            .as_ref()
+            .expect("backend empty ReplacePrefixMatch");
+        assert_eq!(wb_empty_rw.path.as_deref(), Some(""));
+        assert_eq!(wb_empty_rw.path_type, "ReplacePrefixMatch");
+
+        let wb_host_only = edge_rule.weighted_backends[1]
+            .url_rewrite
+            .as_ref()
+            .expect("backend hostname-only url_rewrite");
+        assert_eq!(wb_host_only.hostname.as_deref(), Some("host-only.internal"));
+        assert_eq!(wb_host_only.path, None);
+        assert!(wb_host_only.path_type.is_empty());
     }
 }

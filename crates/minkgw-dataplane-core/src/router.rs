@@ -293,21 +293,25 @@ impl PathRoute {
             "ReplacePrefixMatch" => {
                 // Replace the matched prefix with the new path
                 let prefix = self.path.as_ref();
-                if let Some(suffix) = original_path.strip_prefix(prefix) {
-                    let mut result = new_path.clone();
-                    if !result.ends_with('/') && !suffix.starts_with('/') && !suffix.is_empty() {
-                        result.push('/');
+                let mut result = if let Some(suffix) = original_path.strip_prefix(prefix) {
+                    let mut out = new_path.clone();
+                    if !out.ends_with('/') && !suffix.starts_with('/') && !suffix.is_empty() {
+                        out.push('/');
                     }
                     // Avoid double slash when replacement ends with '/' and suffix starts with '/'
-                    if result.ends_with('/') && suffix.starts_with('/') {
-                        result.push_str(&suffix[1..]);
+                    if out.ends_with('/') && suffix.starts_with('/') {
+                        out.push_str(&suffix[1..]);
                     } else {
-                        result.push_str(suffix);
+                        out.push_str(suffix);
                     }
-                    Some(result)
+                    out
                 } else {
-                    Some(new_path.clone())
+                    new_path.clone()
+                };
+                if result.is_empty() {
+                    result.push('/');
                 }
+                Some(result)
             }
             _ => None,
         }
@@ -3549,6 +3553,35 @@ mod tests {
         };
         let route = make_rewrite_route("/api", PathMatchType::Prefix, rewrite);
         assert_eq!(route.rewrite_path("/other/foo"), Some("/new".to_string()));
+    }
+
+    #[test]
+    fn rewrite_path_empty_replace_prefix_match_strips_prefix_and_normalizes_root() {
+        let empty_rewrite = UrlRewriteConfig {
+            hostname: None,
+            path: Some(String::new()),
+            path_type: "ReplacePrefixMatch".to_string(),
+        };
+
+        let strip = make_rewrite_route("/strip", PathMatchType::Prefix, empty_rewrite.clone());
+        assert_eq!(
+            strip.rewrite_path("/strip/original"),
+            Some("/original".to_string())
+        );
+        assert_eq!(strip.rewrite_path("/strip"), Some("/".to_string()));
+        assert_eq!(strip.rewrite_path("/strip/"), Some("/".to_string()));
+
+        let strip_slash =
+            make_rewrite_route("/strip/", PathMatchType::Prefix, empty_rewrite.clone());
+        assert_eq!(
+            strip_slash.rewrite_path("/strip/original"),
+            Some("/original".to_string())
+        );
+        assert_eq!(strip_slash.rewrite_path("/strip/"), Some("/".to_string()));
+
+        let root = make_rewrite_route("/", PathMatchType::Prefix, empty_rewrite);
+        assert_eq!(root.rewrite_path("/foo"), Some("/foo".to_string()));
+        assert_eq!(root.rewrite_path("/"), Some("/".to_string()));
     }
 
     // =======================================================================

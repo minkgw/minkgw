@@ -541,19 +541,20 @@ impl ProxyService {
     }
 
     /// The request one attempt sends and where it goes: same method and
-    /// target, the backend as the URI authority, the prepared headers, and
-    /// the TLS parameters as request extensions (read only when dialling).
+    /// target, the backend as the dial target (and URI authority for HTTP/1,
+    /// or the rewritten/`Host` authority for HTTP/2), the prepared headers,
+    /// and the TLS parameters as request extensions (read only when dialling).
     fn upstream_request(
         &self,
         incoming: &Incoming,
         uri: Uri,
-        headers: HeaderMap,
+        mut headers: HeaderMap,
         plan: &Forward,
         backend: SocketAddr,
         body: Body,
     ) -> (Request, UpstreamTarget) {
         let use_tls = plan.backend_tls.is_some() || plan.upstream_tls;
-        // The downstream URI with the backend as authority: path and query
+        // The downstream URI with the target authority: path and query
         // pass through untouched, no string round-trip. A URL rewrite is the
         // one case that re-parses.
         let mut uri = match &plan.rewrite_path {
@@ -571,8 +572,30 @@ impl ProxyService {
         } else {
             Protocol::HTTP
         });
-        uri.set_authority(Authority::from(backend));
         let h2 = matches!(plan.protocol, BackendProtocol::Grpc | BackendProtocol::H2c);
+        let authority = if h2 {
+            // HTTP/2 carries the request host in `:authority` (derived from the
+            // URI authority), while `UpstreamTarget.addr` drives TCP dialing
+            // and connection pooling.
+            plan.rewrite_hostname
+                .as_deref()
+                .and_then(|h| Authority::try_from(h).ok())
+                .or_else(|| {
+                    headers
+                        .get(HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|h| Authority::try_from(h).ok())
+                })
+                .unwrap_or_else(|| Authority::from(backend))
+        } else {
+            Authority::from(backend)
+        };
+        uri.set_authority(authority);
+        if h2 {
+            // RFC 9113 §8.3.1: send `:authority` instead of a duplicate or
+            // disagreeing `Host` header on HTTP/2 requests.
+            headers.remove(HOST);
+        }
         let version = if h2 {
             Version::HTTP_2
         } else if incoming.version == Version::HTTP_2 {
@@ -1717,5 +1740,180 @@ mod tests {
                 "backend.internal".to_string(),
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn h2c_backend_url_rewrite_preserves_query_and_rewrites_authority_end_to_end() {
+        use minkgw_dataplane_core::outlier::{OutlierConfig, Outliers};
+        use minkgw_dataplane_core::pool::Pool;
+        use minkgw_dataplane_core::router::{
+            HostRoutes, ListenerBucket, PathRoute, ProxySnapshot, UrlRewriteConfig,
+            WeightedBackendEntry,
+        };
+        use minkgw_dataplane_core::types::PathMatchType;
+        use rama::http::server::HttpServer;
+        use rama::rt::Executor;
+        use rama::service::service_fn;
+        use rama::tcp::TcpStream;
+        use tokio::net::TcpListener;
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct SeenH2 {
+            version: Version,
+            path_and_query: String,
+            authority: Option<String>,
+            has_host_header: bool,
+        }
+
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::<SeenH2>::new()));
+        let captured_bg = Arc::clone(&captured);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let server =
+                HttpServer::auto(Executor::default()).service(service_fn(move |req: Request| {
+                    let captured = Arc::clone(&captured_bg);
+                    async move {
+                        let path = req
+                            .uri()
+                            .path()
+                            .map(|p| p.as_encoded_str())
+                            .unwrap_or_default();
+                        let pq = match req.uri().query().map(|q| q.as_encoded_str()) {
+                            Some(q) => format!("{path}?{q}"),
+                            None => path.into_owned(),
+                        };
+                        let authority = req.uri().authority().map(|a| a.to_string());
+                        let has_host_header = req.headers().contains_key("host");
+                        captured.lock().await.push(SeenH2 {
+                            version: req.version(),
+                            path_and_query: pq,
+                            authority,
+                            has_host_header,
+                        });
+                        Ok::<_, std::convert::Infallible>(Response::new(Body::from("ok")))
+                    }
+                }));
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let svc = server.clone();
+                tokio::spawn(async move {
+                    let _ = svc.serve(TcpStream::new(stream)).await;
+                });
+            }
+        });
+
+        let route = PathRoute {
+            path: Arc::from("/prefix"),
+            match_type: PathMatchType::Prefix,
+            service_namespace: Arc::from("ns"),
+            service_name: Arc::from("svc-h2c"),
+            port: addr.port(),
+            max_retries: 0,
+            upstream_tls: false,
+            upstream_sni: Arc::from(""),
+            upstream_verify: false,
+            protocol: BackendProtocol::H2c,
+            request_headers_add: Arc::new(Vec::new()),
+            request_headers_set: Arc::new(Vec::new()),
+            request_headers_remove: Arc::new(Vec::new()),
+            response_headers_add: Arc::new(Vec::new()),
+            response_headers_set: Arc::new(Vec::new()),
+            response_headers_remove: Arc::new(Vec::new()),
+            header_matches: Vec::new(),
+            method_match: None,
+            query_param_matches: Vec::new(),
+            redirect: None,
+            url_rewrite: None,
+            listener_name: Arc::from("http"),
+            mirror_backends: Vec::new(),
+            weighted_backends: vec![WeightedBackendEntry {
+                service_namespace: Arc::from("ns"),
+                service_name: Arc::from("svc-h2c"),
+                port: addr.port(),
+                weight: 1,
+                request_headers_add: Arc::new(Vec::new()),
+                request_headers_set: Arc::new(Vec::new()),
+                request_headers_remove: Arc::new(Vec::new()),
+                response_headers_add: Arc::new(Vec::new()),
+                response_headers_set: Arc::new(Vec::new()),
+                response_headers_remove: Arc::new(Vec::new()),
+                unresolved_filter: false,
+                url_rewrite: Some(UrlRewriteConfig {
+                    hostname: Some(Arc::from("backend.internal")),
+                    path: Some("/rewritten-prefix".to_string()),
+                    path_type: "ReplacePrefixMatch".to_string(),
+                }),
+            }],
+            request_timeout: None,
+            backend_request_timeout: None,
+            cors: None,
+            retry_codes: Arc::new(Vec::new()),
+            total_weight: 1,
+            unresolved_filter: false,
+        };
+
+        let host_routes = HostRoutes {
+            exact_map: std::iter::empty().collect(),
+            rules: vec![route],
+            catch_all: None,
+        };
+        let bucket = ListenerBucket {
+            listener_hostname: Arc::from(""),
+            exact: [("example.com".to_string(), host_routes)]
+                .into_iter()
+                .collect(),
+            domain_wildcards: std::iter::empty().collect(),
+            catch_all: None,
+        };
+
+        let mut snapshot = ProxySnapshot::default();
+        snapshot.listeners_by_port.insert(80, vec![bucket]);
+        snapshot.namespaced_lbs.insert(
+            (Arc::from("ns"), Arc::from("svc-h2c"), addr.port()),
+            Arc::new(Pool::new([addr])),
+        );
+
+        let slot = SnapshotSlot::default();
+        slot.store(Arc::new(snapshot));
+        let proxy = ProxyService::new(
+            slot,
+            test_metrics(),
+            Arc::new(Outliers::new(OutlierConfig::default())),
+            Upstream::new(Executor::default()),
+        );
+
+        // Downstream HTTP/1.1 -> H2C upstream
+        let req_h1 = Request::builder()
+            .method("GET")
+            .version(Version::HTTP_11)
+            .uri("http://example.com/prefix/original?a=1&b=2")
+            .header("host", "example.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp_h1 = proxy.handle(req_h1).await;
+        assert_eq!(resp_h1.status(), StatusCode::OK);
+
+        // Downstream HTTP/2 -> H2C upstream
+        let req_h2 = Request::builder()
+            .method("GET")
+            .version(Version::HTTP_2)
+            .uri("http://example.com/prefix/original?a=1&b=2")
+            .body(Body::empty())
+            .unwrap();
+        let resp_h2 = proxy.handle(req_h2).await;
+        assert_eq!(resp_h2.status(), StatusCode::OK);
+
+        let got = captured.lock().await;
+        let expected = SeenH2 {
+            version: Version::HTTP_2,
+            path_and_query: "/rewritten-prefix/original?a=1&b=2".to_string(),
+            authority: Some("backend.internal".to_string()),
+            has_host_header: false,
+        };
+        assert_eq!(got.as_slice(), &[expected.clone(), expected]);
     }
 }

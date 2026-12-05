@@ -2784,6 +2784,32 @@ mod tests {
                     }],
                     ..Default::default()
                 },
+                // Empty replacePrefixMatch ("") edge case
+                RouteConfig {
+                    host: "example.com".into(),
+                    paths: vec![PathRule {
+                        path: "/strip-empty".into(),
+                        match_type: "Prefix".into(),
+                    }],
+                    service_namespace: "ns".into(),
+                    service_name: "svc-v1".into(),
+                    port: 8080,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    weighted_backends: vec![WeightedBackend {
+                        service_namespace: "ns".into(),
+                        service_name: "svc-v1".into(),
+                        port: 8080,
+                        weight: 1,
+                        url_rewrite: Some(UrlRewriteFilter {
+                            hostname: String::new(),
+                            path: String::new(),
+                            path_type: "ReplacePrefixMatch".into(),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
                 // Weighted split with distinct per-backend rewrites + rule-level fallback composition
                 RouteConfig {
                     host: "example.com".into(),
@@ -2919,6 +2945,12 @@ mod tests {
         assert_eq!(fwd.rewrite_path.as_deref(), Some("/original"));
 
         let fwd = plan_for("/strip").await;
+        assert_eq!(fwd.rewrite_path.as_deref(), Some("/"));
+
+        let fwd = plan_for("/strip-empty/original").await;
+        assert_eq!(fwd.rewrite_path.as_deref(), Some("/original"));
+
+        let fwd = plan_for("/strip-empty").await;
         assert_eq!(fwd.rewrite_path.as_deref(), Some("/"));
 
         // Weighted split over total_weight = 3 calls
