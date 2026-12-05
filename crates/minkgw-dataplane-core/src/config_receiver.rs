@@ -211,11 +211,16 @@ fn parse_url_rewrite_from_proto(
 /// each vector are pre-sorted by listener hostname specificity (most specific
 /// first), so a request resolves to the single most-specific listener.
 ///
-/// Returns true when the config carries non-empty `external_auth_filters` on
-/// any route that this Phase 3b build does not yet enforce (listener-level
-/// `external_auth_filters` are enforced pre-routing).
+/// Returns true when the config carries non-empty `external_auth_filters`
+/// that this Phase 3b build does not yet enforce (non-gRPC listener protocols
+/// or route-level `external_auth_filters`).
 pub fn has_unsupported_external_auth(config: &minkgw_types::CompiledConfig) -> bool {
-    config
+    config.listeners.iter().any(|l| {
+        l.external_auth_filters.iter().any(|f| {
+            !f.fail_closed_invalid
+                && !crate::ext_authz::is_supported_external_auth_protocol(&f.protocol)
+        })
+    }) || config
         .routes
         .iter()
         .any(|r| !r.external_auth_filters.is_empty())
@@ -7532,8 +7537,13 @@ mod tests {
             backends: backends.clone(),
             ..Default::default()
         };
-        assert!(!has_unsupported_external_auth(&cfg_v2));
-        cfg_tx.send(Ok(cfg_v2)).await.unwrap();
+        let mut cfg_v2_http = cfg_v2.clone();
+        cfg_v2_http.version = 3;
+        cfg_v2_http.fingerprint = 0x2223;
+        cfg_v2_http.listeners[1].external_auth_filters[0].protocol = "HTTP".to_string();
+        assert!(has_unsupported_external_auth(&cfg_v2_http));
+
+        cfg_tx.send(Ok(cfg_v2.clone())).await.unwrap();
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
@@ -7558,6 +7568,7 @@ mod tests {
             ) {
                 crate::plan::ListenerResolution::Matched(b) => {
                     assert_eq!(b.external_auth_filters.len(), 1);
+                    assert!(!b.external_auth_filters[0].fail_closed_invalid);
                     assert_eq!(
                         b.external_auth_filters[0].service_namespace.as_ref(),
                         "auth-system"
@@ -7620,19 +7631,47 @@ mod tests {
             crate::plan::Plan::Forward(_) => panic!("SNI mismatch must still return 421"),
         }
 
-        // v3: controller reverts to v1's exact fingerprint (auth removed); receiver applies and ACKs cleanly.
-        let mut cfg_v3 = cfg_v1;
-        cfg_v3.version = 3;
-        cfg_tx.send(Ok(cfg_v3)).await.unwrap();
+        // v3: unsupported HTTP-mode listener filter applies fail-closed sentinel and withholds ACK.
+        cfg_tx.send(Ok(cfg_v2_http)).await.unwrap();
+        let deadline_http = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let snap = state.snapshot.load();
+            if let crate::plan::ListenerResolution::Matched(b) = crate::plan::resolve_listener(
+                &snap,
+                443,
+                true,
+                Some("app.example.com"),
+                "app.example.com",
+            ) && b.external_auth_filters.len() == 1
+                && b.external_auth_filters[0].fail_closed_invalid
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline_http,
+                "unsupported HTTP listener filter should apply fail_closed_invalid sentinel"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            reported.lock().await.as_slice(),
+            &[0x1111, 0x2222],
+            "Programmed ACK must be withheld when listener uses unsupported HTTP protocol"
+        );
+
+        // v4: rollback to the supported gRPC listener snapshot (fingerprint 0x2222) applies and ACKs cleanly.
+        let mut cfg_v4 = cfg_v2;
+        cfg_v4.version = 4;
+        cfg_tx.send(Ok(cfg_v4)).await.unwrap();
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
-            if reported.lock().await.as_slice() == [0x1111, 0x2222, 0x1111] {
+            if reported.lock().await.as_slice() == [0x1111, 0x2222, 0x2222] {
                 break;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "reverting from auth snapshot back to v1 fingerprint must apply and ack"
+                "rolling back from unsupported HTTP filter to gRPC snapshot must apply and ack"
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -7643,7 +7682,7 @@ mod tests {
 
         drop(cfg_tx);
         let final_applied = recv_task.await.unwrap();
-        assert_eq!(final_applied.fingerprint, 0x1111);
+        assert_eq!(final_applied.fingerprint, 0x2222);
         server_task.abort();
     }
 

@@ -166,9 +166,28 @@ fn socket_addr_from_rama(addr: rama::net::address::SocketAddress) -> SocketAddr 
     SocketAddr::new(addr.ip_addr, addr.port)
 }
 
+struct BufferedBody {
+    bytes: Bytes,
+    trailers: Option<HeaderMap>,
+}
+
+impl BufferedBody {
+    fn has_trailers(&self) -> bool {
+        self.trailers.as_ref().is_some_and(|t| !t.is_empty())
+    }
+
+    fn to_body(&self) -> Body {
+        let body = Body::new(Full::new(self.bytes.clone()));
+        match &self.trailers {
+            Some(trailers) if !trailers.is_empty() => body.with_trailer_headers(trailers.clone()),
+            _ => body,
+        }
+    }
+}
+
 async fn ensure_buffered_body(
     req: &mut Request,
-    buffered_body: &mut Option<Bytes>,
+    buffered_body: &mut Option<BufferedBody>,
     max_auth_size: u32,
     max_request_body_bytes: u64,
     phase: AuthPhase,
@@ -182,7 +201,7 @@ async fn ensure_buffered_body(
         cap
     };
     if let Some(existing) = buffered_body.as_ref() {
-        if (existing.len() as u64) > limit {
+        if (existing.bytes.len() as u64) > limit {
             record_body_too_large(metrics, phase);
             return Err(Reply::text(413, "Request Entity Too Large"));
         }
@@ -221,7 +240,9 @@ async fn ensure_buffered_body(
 
     match collected {
         Ok(c) => {
-            *buffered_body = Some(c.to_bytes());
+            let trailers = c.trailers().cloned();
+            let bytes = c.to_bytes();
+            *buffered_body = Some(BufferedBody { bytes, trailers });
             Ok(())
         }
         Err(err) => {
@@ -272,6 +293,23 @@ impl ProxyService {
             .and_then(|h| h.ext_server_name())
             .map(|d| d.as_str().to_string());
         let socket_is_tls = req.extensions().contains::<SecureTransport>();
+        let client_cert: Option<Arc<str>> = req
+            .extensions()
+            .get_ref::<super::tls::FrontendClientCert>()
+            .map(|c| Arc::clone(&c.0))
+            .or_else(|| {
+                req.extensions()
+                    .get_ref::<rama::tls::client::NegotiatedTlsParameters>()
+                    .and_then(|p| p.peer_certificate_chain.as_ref())
+                    .and_then(|c| c.first())
+                    .map(|leaf| {
+                        Arc::from(
+                            minkgw_dataplane_core::ext_authz::url_encode_cert_der_as_pem(
+                                leaf.as_ref(),
+                            ),
+                        )
+                    })
+            });
 
         let http_protocol: &'static str = match req.version() {
             Version::HTTP_2 => "HTTP/2",
@@ -352,7 +390,7 @@ impl ProxyService {
         };
 
         // 2. Execute GEP-5224 pre-routing ExternalAuth filters in strict order.
-        let mut buffered_body: Option<Bytes> = None;
+        let mut buffered_body: Option<BufferedBody> = None;
         let mut auth_response_headers: Vec<HeaderMutationOp> = Vec::new();
         if let Some(b) = bucket
             && !b.external_auth_filters.is_empty()
@@ -380,7 +418,7 @@ impl ProxyService {
                         status,
                         start,
                     );
-                    return reply_response(reply);
+                    return reply_response_with_auth_headers(reply, &auth_response_headers);
                 }
 
                 let tp = traceparent_for_callout(None, &Headers(req.headers()));
@@ -394,7 +432,7 @@ impl ProxyService {
                         protocol: http_protocol,
                         headers: &hdr_view,
                         body: if filter.forward_body_max_size > 0 {
-                            buffered_body.as_deref()
+                            buffered_body.as_ref().map(|b| b.bytes.as_ref())
                         } else {
                             None
                         },
@@ -402,7 +440,7 @@ impl ProxyService {
                         local_addr,
                         local_port,
                         sni: sni.as_deref(),
-                        client_cert: None,
+                        client_cert: client_cert.as_deref(),
                         traceparent: tp.as_deref(),
                     };
                     self.ext_authz
@@ -429,7 +467,7 @@ impl ProxyService {
                             status,
                             start,
                         );
-                        return reply_response(reply);
+                        return reply_response_with_auth_headers(reply, &auth_response_headers);
                     }
                 }
             }
@@ -462,14 +500,7 @@ impl ProxyService {
                         status,
                         start,
                     );
-                    let mut resp = reply_response(reply);
-                    if !auth_response_headers.is_empty() {
-                        apply_header_mutation_ops(
-                            &auth_response_headers,
-                            &mut HeadersMut(resp.headers_mut()),
-                        );
-                    }
-                    return resp;
+                    return reply_response_with_auth_headers(reply, &auth_response_headers);
                 }
                 Plan::Forward(plan) => {
                     let logged =
@@ -517,7 +548,7 @@ impl ProxyService {
         plan: &Forward,
         peer_ip: Option<IpAddr>,
         authority: Option<String>,
-        buffered_body: Option<Bytes>,
+        buffered_body: Option<BufferedBody>,
         auth_response_headers: Vec<HeaderMutationOp>,
     ) -> Response {
         let mut resp = self
@@ -535,7 +566,7 @@ impl ProxyService {
         plan: &Forward,
         peer_ip: Option<IpAddr>,
         authority: Option<String>,
-        buffered_body: Option<Bytes>,
+        buffered_body: Option<BufferedBody>,
     ) -> Response {
         let Some(pool) = plan.pool.as_ref() else {
             if plan.protocol == BackendProtocol::Grpc {
@@ -611,20 +642,24 @@ impl ProxyService {
         // Reuse pre-buffered auth body when present; otherwise buffer for replay
         // only when the route retries and the body is small.
         let mut streaming: Option<Body> = None;
-        let mut buffered: Option<Bytes> = None;
-        if let Some(bytes) = buffered_body {
-            if plan.max_request_body_bytes > 0 && (bytes.len() as u64) > plan.max_request_body_bytes
+        let mut buffered: Option<BufferedBody> = None;
+        if let Some(buf) = buffered_body {
+            if plan.max_request_body_bytes > 0
+                && (buf.bytes.len() as u64) > plan.max_request_body_bytes
             {
                 return status_response(StatusCode::PAYLOAD_TOO_LARGE);
             }
-            if headers
+            if buf.has_trailers() {
+                headers.remove(rama::http::header::TRANSFER_ENCODING);
+                headers.remove(CONTENT_LENGTH);
+            } else if headers
                 .remove(rama::http::header::TRANSFER_ENCODING)
                 .is_some()
-                && let Ok(len_val) = HeaderValue::from_str(&bytes.len().to_string())
+                && let Ok(len_val) = HeaderValue::from_str(&buf.bytes.len().to_string())
             {
                 headers.insert(CONTENT_LENGTH, len_val);
             }
-            buffered = Some(bytes);
+            buffered = Some(buf);
         } else {
             let small = StreamingBody::size_hint(&body)
                 .exact()
@@ -643,7 +678,15 @@ impl ProxyService {
                     None => collect.await,
                 };
                 match collected {
-                    Ok(collected) => buffered = Some(collected.to_bytes()),
+                    Ok(collected) => {
+                        let trailers = collected.trailers().cloned();
+                        let bytes = collected.to_bytes();
+                        if trailers.as_ref().is_some_and(|t| !t.is_empty()) {
+                            headers.remove(rama::http::header::TRANSFER_ENCODING);
+                            headers.remove(CONTENT_LENGTH);
+                        }
+                        buffered = Some(BufferedBody { bytes, trailers });
+                    }
                     Err(_) => return status_response(StatusCode::BAD_REQUEST),
                 }
             } else {
@@ -685,7 +728,7 @@ impl ProxyService {
                 return status_response(StatusCode::INTERNAL_SERVER_ERROR);
             };
             let body = match (&buffered, streaming.take()) {
-                (Some(b), _) => Body::new(Full::new(b.clone())),
+                (Some(b), _) => b.to_body(),
                 (None, Some(b)) => b,
                 (None, None) => return status_response(StatusCode::BAD_GATEWAY),
             };
@@ -1060,6 +1103,13 @@ fn classify(err: &BoxError) -> AttemptError {
 }
 
 fn reply_response(reply: Reply) -> Response {
+    reply_response_with_auth_headers(reply, &[])
+}
+
+fn reply_response_with_auth_headers(
+    reply: Reply,
+    auth_response_headers: &[HeaderMutationOp],
+) -> Response {
     let body = if reply.body.is_empty() {
         Body::empty()
     } else {
@@ -1068,9 +1118,16 @@ fn reply_response(reply: Reply) -> Response {
     let mut resp = Response::new(body);
     *resp.status_mut() =
         StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if !auth_response_headers.is_empty() {
+        apply_header_mutation_ops(auth_response_headers, &mut HeadersMut(resp.headers_mut()));
+    }
     for (name, value) in &reply.headers {
         if let (Some(n), Some(v)) = (rama_name(name), rama_value(value)) {
-            resp.headers_mut().append(n, v);
+            if n == CONTENT_LENGTH {
+                resp.headers_mut().insert(n, v);
+            } else {
+                resp.headers_mut().append(n, v);
+            }
         }
     }
     if !reply.keepalive {
@@ -3586,5 +3643,550 @@ mod tests {
         assert_eq!(resp_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(auth_hits.load(Ordering::SeqCst), 2);
         assert_eq!(backend_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn pre_routing_passes_verified_mtls_client_cert_and_omits_for_plain_tls() {
+        use minkgw_dataplane_core::bootstrap::FrontendTls;
+        use minkgw_dataplane_core::ext_authz::{ExternalAuthFilter, url_encode_cert_der_as_pem};
+        use minkgw_dataplane_core::outlier::{OutlierConfig, Outliers};
+        use minkgw_dataplane_core::pool::Pool;
+        use minkgw_dataplane_core::router::{HostRoutes, ListenerBucket, ProxySnapshot};
+        use minkgw_dataplane_core::tls::{PortServerConfigs, ReloadableCertResolver};
+        use minkgw_types::proto::envoy::service::auth::v3::{
+            CheckResponse, OkHttpResponse, check_response::HttpResponse,
+        };
+        use minkgw_types::proto::google::rpc::Status as RpcStatus;
+        use rama::Service;
+        use rama::http::server::HttpServer;
+        use rama::rt::Executor;
+        use rama::tcp::TcpStream;
+        use rustls::RootCertStore;
+        use rustls::crypto::aws_lc_rs::sign::any_supported_type;
+        use rustls::server::WebPkiClientVerifier;
+        use rustls::sign::CertifiedKey;
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        // Issue server cert + separate client CA -> signed leaf client cert.
+        let (srv_pem, srv_key_pem) =
+            minkgw_dataplane_core::tls::generate_self_signed_cert().unwrap();
+        let srv_chain: Vec<CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut srv_pem.as_bytes())
+                .map(|c| c.unwrap())
+                .collect();
+        let srv_key: PrivateKeyDer<'static> =
+            rustls_pemfile::private_key(&mut srv_key_pem.as_bytes())
+                .unwrap()
+                .unwrap();
+
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_kp = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
+        let ca_issuer = rcgen::Issuer::new(ca_params, ca_kp);
+
+        let mut client_params =
+            rcgen::CertificateParams::new(vec!["client.example.com".into()]).unwrap();
+        client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let client_kp = rcgen::KeyPair::generate().unwrap();
+        let client_cert = client_params.signed_by(&client_kp, &ca_issuer).unwrap();
+        let client_cert_der = client_cert.der().clone();
+        let client_key_der = PrivateKeyDer::Pkcs8(client_kp.serialize_der().into());
+
+        let expected_encoded_cert = url_encode_cert_der_as_pem(client_cert_der.as_ref());
+
+        let seen_certs = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let seen_certs_bg = Arc::clone(&seen_certs);
+        let (auth_addr, auth_hits) = spawn_proxy_auth_server(Arc::new(move |req| {
+            let seen_certs = Arc::clone(&seen_certs_bg);
+            Box::pin(async move {
+                let cert = req
+                    .into_inner()
+                    .attributes
+                    .and_then(|a| a.source)
+                    .map(|s| s.certificate)
+                    .unwrap_or_default();
+                seen_certs.lock().await.push(cert);
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: 0,
+                        message: String::new(),
+                        details: Vec::new(),
+                    }),
+                    http_response: Some(HttpResponse::OkResponse(OkHttpResponse::default())),
+                }))
+            })
+        }))
+        .await;
+
+        let (backend_addr, backend_hits, _) = spawn_http_capture_backend().await;
+
+        let make_tls_server_and_run =
+            |server_cfg: Arc<rustls::ServerConfig>,
+             port_for_snapshot: u16,
+             proxy_snap: ProxySnapshot| {
+                let resolver_key =
+                    CertifiedKey::new(srv_chain.clone(), any_supported_type(&srv_key).unwrap());
+                let frontend_tls = Arc::new(FrontendTls {
+                    resolver: Arc::new(ReloadableCertResolver::new(resolver_key)),
+                    server_config: server_cfg,
+                    port_configs: Arc::new(PortServerConfigs::default()),
+                });
+                let slot = SnapshotSlot::default();
+                slot.store(Arc::new(proxy_snap));
+                let proxy = Arc::new(ProxyService::new(
+                    slot,
+                    test_metrics(),
+                    Arc::new(Outliers::new(OutlierConfig::default())),
+                    Upstream::new(Executor::default()),
+                ));
+                let http = HttpServer::auto(Executor::default()).service(proxy);
+                let acceptor =
+                    Arc::new(super::super::tls::PortTlsAcceptor::new(frontend_tls, http));
+                let _ = port_for_snapshot;
+                async move {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    tokio::spawn(async move {
+                        loop {
+                            let Ok((stream, _)) = listener.accept().await else {
+                                break;
+                            };
+                            let svc = Arc::clone(&acceptor);
+                            tokio::spawn(async move {
+                                let _ = svc.serve(TcpStream::new(stream)).await;
+                            });
+                        }
+                    });
+                    addr
+                }
+            };
+
+        let build_snap = |backend_port: u16| {
+            let make_bucket = || ListenerBucket {
+                listener_hostname: Arc::from("localhost"),
+                exact: [(
+                    "localhost".to_string(),
+                    HostRoutes {
+                        exact_map: std::iter::empty().collect(),
+                        rules: vec![simple_route("default", "svc-app", backend_port)],
+                        catch_all: None,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                domain_wildcards: std::iter::empty().collect(),
+                catch_all: None,
+                external_auth_filters: Arc::new(vec![ExternalAuthFilter {
+                    protocol: Arc::from("GRPC"),
+                    service_namespace: Arc::from("auth-ns"),
+                    service_name: Arc::from("bridge"),
+                    port: 9001,
+                    allow_all_request_headers: true,
+                    allowed_request_headers: Vec::new(),
+                    forward_body_max_size: 0,
+                    fail_closed_invalid: false,
+                }]),
+            };
+            let mut snap = ProxySnapshot::default();
+            // Listener TcpStream in test without SocketInfo defaults local_port=80; also register 443.
+            snap.listeners_by_port.insert(80, vec![make_bucket()]);
+            snap.listeners_by_port.insert(443, vec![make_bucket()]);
+            snap.namespaced_lbs.insert(
+                (Arc::from("auth-ns"), Arc::from("bridge"), 9001),
+                Arc::new(Pool::new([auth_addr])),
+            );
+            snap.namespaced_lbs.insert(
+                (Arc::from("default"), Arc::from("svc-app"), backend_port),
+                Arc::new(Pool::new([backend_addr])),
+            );
+            snap
+        };
+
+        let mut client_ca_roots = RootCertStore::empty();
+        client_ca_roots.add(ca_cert.der().clone()).unwrap();
+        let client_verifier = WebPkiClientVerifier::builder(Arc::new(client_ca_roots))
+            .build()
+            .unwrap();
+        let mtls_server_cfg = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_client_cert_verifier(client_verifier)
+                .with_single_cert(srv_chain.clone(), srv_key.clone_key())
+                .unwrap(),
+        );
+        let plain_server_cfg = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(srv_chain.clone(), srv_key.clone_key())
+                .unwrap(),
+        );
+
+        let mtls_addr =
+            make_tls_server_and_run(mtls_server_cfg, 443, build_snap(backend_addr.port())).await;
+        let plain_addr =
+            make_tls_server_and_run(plain_server_cfg, 443, build_snap(backend_addr.port())).await;
+
+        let mut srv_roots = RootCertStore::empty();
+        for c in &srv_chain {
+            srv_roots.add(c.clone()).unwrap();
+        }
+        let client_cfg_with_cert = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(srv_roots.clone())
+                .with_client_auth_cert(vec![client_cert_der.clone()], client_key_der)
+                .unwrap(),
+        );
+        let client_cfg_plain = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(srv_roots)
+                .with_no_client_auth(),
+        );
+
+        let send_https_req = |addr: SocketAddr, cfg: Arc<rustls::ClientConfig>| async move {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let connector = tokio_rustls::TlsConnector::from(cfg);
+            let mut tls = connector
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await
+                .unwrap();
+            tls.write_all(b"GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            tls.flush().await.unwrap();
+            let mut buf = Vec::new();
+            let _ = tls.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+
+        let resp_mtls = send_https_req(mtls_addr, client_cfg_with_cert).await;
+        assert!(resp_mtls.starts_with("HTTP/1.1 200 OK"), "{resp_mtls}");
+
+        let resp_plain = send_https_req(plain_addr, client_cfg_plain).await;
+        assert!(resp_plain.starts_with("HTTP/1.1 200 OK"), "{resp_plain}");
+
+        assert_eq!(auth_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(backend_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let certs = seen_certs.lock().await;
+        assert_eq!(certs[0], expected_encoded_cert);
+        assert!(
+            certs[1].is_empty(),
+            "plain TLS must omit source.certificate"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_routing_two_filters_preserve_first_filter_response_headers_on_second_deny_and_body_error()
+     {
+        use minkgw_dataplane_core::ext_authz::ExternalAuthFilter;
+        use minkgw_dataplane_core::outlier::{OutlierConfig, Outliers};
+        use minkgw_dataplane_core::pool::Pool;
+        use minkgw_dataplane_core::router::{HostRoutes, ListenerBucket, ProxySnapshot};
+        use minkgw_types::proto::envoy::service::auth::v3::{
+            CheckResponse, DeniedHttpResponse, OkHttpResponse, check_response::HttpResponse,
+        };
+        use minkgw_types::proto::envoy::r#type::v3::HttpStatus;
+        use minkgw_types::proto::google::rpc::Status as RpcStatus;
+        use rama::rt::Executor;
+        use std::sync::atomic::Ordering;
+
+        let (auth1_addr, auth1_hits) = spawn_proxy_auth_server(Arc::new(|_| {
+            Box::pin(async {
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: 0,
+                        message: String::new(),
+                        details: Vec::new(),
+                    }),
+                    http_response: Some(HttpResponse::OkResponse(OkHttpResponse {
+                        response_headers_to_add: vec![envoy_hv(
+                            "set-cookie",
+                            "refresh=done; Path=/",
+                            None,
+                        )],
+                        ..Default::default()
+                    })),
+                }))
+            })
+        }))
+        .await;
+
+        let (auth2_addr, auth2_hits) = spawn_proxy_auth_server(Arc::new(|_| {
+            Box::pin(async {
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: 7,
+                        message: "denied".to_string(),
+                        details: Vec::new(),
+                    }),
+                    http_response: Some(HttpResponse::DeniedResponse(DeniedHttpResponse {
+                        status: Some(HttpStatus { code: 302 }),
+                        headers: vec![
+                            envoy_hv("location", "https://login.example.com", None),
+                            envoy_hv("set-cookie", "a=1; Path=/", None),
+                            envoy_hv("set-cookie", "b=2; Path=/", None),
+                        ],
+                        body: "denied".to_string(),
+                    })),
+                }))
+            })
+        }))
+        .await;
+
+        let (backend_addr, backend_hits, _) = spawn_http_capture_backend().await;
+
+        let route = simple_route("default", "svc-app", backend_addr.port());
+        let bucket = ListenerBucket {
+            listener_hostname: Arc::from("app.example.com"),
+            exact: [(
+                "app.example.com".to_string(),
+                HostRoutes {
+                    exact_map: std::iter::empty().collect(),
+                    rules: vec![route],
+                    catch_all: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            domain_wildcards: std::iter::empty().collect(),
+            catch_all: None,
+            external_auth_filters: Arc::new(vec![
+                ExternalAuthFilter {
+                    protocol: Arc::from("GRPC"),
+                    service_namespace: Arc::from("auth-ns"),
+                    service_name: Arc::from("f1"),
+                    port: 9001,
+                    allow_all_request_headers: true,
+                    allowed_request_headers: Vec::new(),
+                    forward_body_max_size: 0,
+                    fail_closed_invalid: false,
+                },
+                ExternalAuthFilter {
+                    protocol: Arc::from("GRPC"),
+                    service_namespace: Arc::from("auth-ns"),
+                    service_name: Arc::from("f2"),
+                    port: 9002,
+                    allow_all_request_headers: true,
+                    allowed_request_headers: Vec::new(),
+                    forward_body_max_size: 8,
+                    fail_closed_invalid: false,
+                },
+            ]),
+        };
+
+        let mut snap = ProxySnapshot::default();
+        snap.listeners_by_port.insert(80, vec![bucket]);
+        snap.namespaced_lbs.insert(
+            (Arc::from("auth-ns"), Arc::from("f1"), 9001),
+            Arc::new(Pool::new([auth1_addr])),
+        );
+        snap.namespaced_lbs.insert(
+            (Arc::from("auth-ns"), Arc::from("f2"), 9002),
+            Arc::new(Pool::new([auth2_addr])),
+        );
+        snap.namespaced_lbs.insert(
+            (
+                Arc::from("default"),
+                Arc::from("svc-app"),
+                backend_addr.port(),
+            ),
+            Arc::new(Pool::new([backend_addr])),
+        );
+
+        let slot = SnapshotSlot::default();
+        slot.store(Arc::new(snap));
+        let proxy = ProxyService::new(
+            slot,
+            test_metrics(),
+            Arc::new(Outliers::new(OutlierConfig::default())),
+            Upstream::new(Executor::default()),
+        );
+
+        // 1. Filter 1 allows with Set-Cookie: refresh=done; Filter 2 denies with 302 + 2 Set-Cookies.
+        let req_deny = Request::builder()
+            .method("GET")
+            .version(Version::HTTP_11)
+            .uri("http://app.example.com/private")
+            .header("host", "app.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp_deny = proxy.handle(req_deny).await;
+        assert_eq!(resp_deny.status(), StatusCode::FOUND);
+        let cookies_deny: Vec<&str> = resp_deny
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(
+            cookies_deny,
+            vec!["refresh=done; Path=/", "a=1; Path=/", "b=2; Path=/"]
+        );
+
+        // 2. Filter 1 allows with Set-Cookie: refresh=done; Filter 2 rejects > maxSize body with 413.
+        let req_big = Request::builder()
+            .method("POST")
+            .version(Version::HTTP_11)
+            .uri("http://app.example.com/private")
+            .header("host", "app.example.com")
+            .header("content-length", "20")
+            .body(Body::from("01234567890123456789"))
+            .unwrap();
+        let resp_big = proxy.handle(req_big).await;
+        assert_eq!(resp_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let cookies_big: Vec<&str> = resp_big
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(cookies_big, vec!["refresh=done; Path=/"]);
+        assert_eq!(auth1_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(auth2_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(backend_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn pre_routing_forward_body_preserves_http2_request_trailers() {
+        use minkgw_dataplane_core::ext_authz::ExternalAuthFilter;
+        use minkgw_dataplane_core::outlier::{OutlierConfig, Outliers};
+        use minkgw_dataplane_core::pool::Pool;
+        use minkgw_dataplane_core::router::{HostRoutes, ListenerBucket, ProxySnapshot};
+        use minkgw_types::proto::envoy::service::auth::v3::{
+            CheckResponse, OkHttpResponse, check_response::HttpResponse,
+        };
+        use minkgw_types::proto::google::rpc::Status as RpcStatus;
+        use rama::http::server::HttpServer;
+        use rama::rt::Executor;
+        use rama::service::service_fn;
+        use rama::tcp::TcpStream;
+        use tokio::net::TcpListener;
+
+        let seen_auth_bodies = Arc::new(tokio::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let seen_auth_bg = Arc::clone(&seen_auth_bodies);
+        let (auth_addr, _) = spawn_proxy_auth_server(Arc::new(move |req| {
+            let seen_auth = Arc::clone(&seen_auth_bg);
+            Box::pin(async move {
+                let raw = req
+                    .into_inner()
+                    .attributes
+                    .and_then(|a| a.request)
+                    .and_then(|r| r.http)
+                    .map(|h| h.raw_body)
+                    .unwrap_or_default();
+                seen_auth.lock().await.push(raw);
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: 0,
+                        message: String::new(),
+                        details: Vec::new(),
+                    }),
+                    http_response: Some(HttpResponse::OkResponse(OkHttpResponse::default())),
+                }))
+            })
+        }))
+        .await;
+
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::<(Vec<u8>, HeaderMap)>::new()));
+        let captured_bg = Arc::clone(&captured);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h2_backend_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let server =
+                HttpServer::auto(Executor::default()).service(service_fn(move |req: Request| {
+                    let captured = Arc::clone(&captured_bg);
+                    async move {
+                        let collected = req.into_body().collect().await.unwrap();
+                        let trailers = collected.trailers().cloned().unwrap_or_default();
+                        let bytes = collected.to_bytes().to_vec();
+                        captured.lock().await.push((bytes, trailers));
+                        Ok::<_, std::convert::Infallible>(Response::new(Body::from("h2-ok")))
+                    }
+                }));
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let svc = server.clone();
+                tokio::spawn(async move {
+                    let _ = svc.serve(TcpStream::new(stream)).await;
+                });
+            }
+        });
+
+        let mut route = simple_route("default", "svc-h2", h2_backend_addr.port());
+        route.protocol = BackendProtocol::H2c;
+        let bucket = ListenerBucket {
+            listener_hostname: Arc::from("h2.example.com"),
+            exact: [(
+                "h2.example.com".to_string(),
+                HostRoutes {
+                    exact_map: std::iter::empty().collect(),
+                    rules: vec![route],
+                    catch_all: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            domain_wildcards: std::iter::empty().collect(),
+            catch_all: None,
+            external_auth_filters: Arc::new(vec![ExternalAuthFilter {
+                protocol: Arc::from("GRPC"),
+                service_namespace: Arc::from("auth-ns"),
+                service_name: Arc::from("bridge"),
+                port: 9001,
+                allow_all_request_headers: true,
+                allowed_request_headers: Vec::new(),
+                forward_body_max_size: 64,
+                fail_closed_invalid: false,
+            }]),
+        };
+
+        let mut snap = ProxySnapshot::default();
+        snap.listeners_by_port.insert(80, vec![bucket]);
+        snap.namespaced_lbs.insert(
+            (Arc::from("auth-ns"), Arc::from("bridge"), 9001),
+            Arc::new(Pool::new([auth_addr])),
+        );
+        snap.namespaced_lbs.insert(
+            (
+                Arc::from("default"),
+                Arc::from("svc-h2"),
+                h2_backend_addr.port(),
+            ),
+            Arc::new(Pool::new([h2_backend_addr])),
+        );
+
+        let slot = SnapshotSlot::default();
+        slot.store(Arc::new(snap));
+        let proxy = ProxyService::new(
+            slot,
+            test_metrics(),
+            Arc::new(Outliers::new(OutlierConfig::default())),
+            Upstream::new(Executor::default()),
+        );
+
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-checksum", HeaderValue::from_static("sha256=deadbeef"));
+        let req = Request::builder()
+            .method("POST")
+            .version(Version::HTTP_2)
+            .uri("http://h2.example.com/upload")
+            .body(Body::from("hello-h2").with_trailer_headers(trailers))
+            .unwrap();
+
+        let resp = proxy.handle(req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(seen_auth_bodies.lock().await[0], b"hello-h2");
+        let got = captured.lock().await;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, b"hello-h2");
+        assert_eq!(
+            got[0].1.get("x-checksum").and_then(|v| v.to_str().ok()),
+            Some("sha256=deadbeef")
+        );
     }
 }
