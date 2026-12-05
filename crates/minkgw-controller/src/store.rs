@@ -124,6 +124,9 @@ pub enum Event {
     /// Whether `gateway` runs its current config slice may have changed: a
     /// data plane acked or disconnected, or the slice was recompiled.
     Programmed(NamespacedName),
+    /// One or more `ExternalAuth` backend services attached to a Gateway or
+    /// ListenerSet were added, modified, or removed.
+    AuthBackends(Vec<NamespacedName>),
 }
 
 /// How long a Gateway stays Programmed after its slice was recompiled while
@@ -512,6 +515,47 @@ impl RouteState for HTTPRouteState {
             })
             .collect()
     }
+    fn backends(&self) -> Vec<NamespacedName> {
+        let mut out: Vec<NamespacedName> = self
+            .backend_refs()
+            .into_iter()
+            .map(|b| NamespacedName {
+                namespace: b.namespace.clone(),
+                name: b.name.clone(),
+            })
+            .collect();
+        for rule in &self.rules {
+            for filter in &rule.filters {
+                if let HTTPFilterState::ExternalAuth(ea) = filter
+                    && let Some(backend) = ea.referenced_backend()
+                {
+                    out.push(backend);
+                }
+            }
+        }
+        out
+    }
+}
+
+impl HTTPRouteState {
+    /// Returns `(service_namespace, service_name, port)` for every valid
+    /// `ExternalAuth` backend referenced by any rule in this route.
+    pub fn external_auth_service_ports(&self) -> Vec<(&str, &str, u16)> {
+        self.rules
+            .iter()
+            .flat_map(|r| &r.filters)
+            .filter_map(|f| match f {
+                HTTPFilterState::ExternalAuth(ea) if !ea.fail_closed_invalid && ea.port > 0 => {
+                    Some((
+                        ea.service_namespace.as_str(),
+                        ea.service_name.as_str(),
+                        ea.port,
+                    ))
+                }
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 impl RouteState for GRPCRouteState {
@@ -658,6 +702,79 @@ pub struct ClientValidationRefs {
     pub ref_error: Option<(String, String)>,
 }
 
+/// Resolved or fail-closed `ExternalAuth` filter configuration attached to a
+/// `Gateway`/`ListenerSet` listener or an `HTTPRoute` rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalAuthFilterState {
+    pub protocol: String,
+    pub service_namespace: String,
+    pub service_name: String,
+    pub port: u16,
+    pub allowed_request_headers: Vec<String>,
+    pub allowed_response_headers: Vec<String>,
+    pub http_path_prefix: Option<String>,
+    pub forward_body_max_size: Option<u32>,
+    pub fail_closed_invalid: bool,
+}
+
+impl ExternalAuthFilterState {
+    /// Returns a fail-closed sentinel that compiles to `ExternalAuthConfig { fail_closed_invalid: true }`
+    /// so misconfigured or unpermitted filters never pass traffic through unauthenticated.
+    pub fn fail_closed_sentinel() -> Self {
+        Self {
+            protocol: "GRPC".to_string(),
+            service_namespace: String::new(),
+            service_name: String::new(),
+            port: 0,
+            allowed_request_headers: Vec::new(),
+            allowed_response_headers: Vec::new(),
+            http_path_prefix: None,
+            forward_body_max_size: None,
+            fail_closed_invalid: true,
+        }
+    }
+
+    /// Returns the resolved auth backend Service `NamespacedName` when valid and permitted.
+    pub fn valid_backend(&self) -> Option<NamespacedName> {
+        if !self.fail_closed_invalid && !self.service_name.is_empty() && self.port > 0 {
+            Some(NamespacedName {
+                namespace: self.service_namespace.clone(),
+                name: self.service_name.clone(),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Returns the referenced Service `NamespacedName` whenever a service name is
+    /// recorded (valid or `BackendNotFound`), excluding `RefNotPermitted`/invalid kinds.
+    pub fn referenced_backend(&self) -> Option<NamespacedName> {
+        if !self.service_name.is_empty() && self.port > 0 {
+            Some(NamespacedName {
+                namespace: self.service_namespace.clone(),
+                name: self.service_name.clone(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Collects unique valid `ExternalAuth` backend Service names across accepted listeners.
+pub fn auth_backend_names(listeners: &[ListenerState]) -> Vec<NamespacedName> {
+    let mut backends = Vec::new();
+    for listener in listeners.iter().filter(|l| l.accepted) {
+        for filter in &listener.external_auth_filters {
+            if let Some(backend) = filter.valid_backend()
+                && !backends.contains(&backend)
+            {
+                backends.push(backend);
+            }
+        }
+    }
+    backends
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ListenerState {
     pub name: String,
@@ -674,6 +791,8 @@ pub struct ListenerState {
     /// TLS mode for TLS protocol listeners: "Passthrough" or "Terminate".
     /// None for non-TLS listeners.
     pub tls_mode: Option<String>,
+    /// Listener-level `ExternalAuth` filters compiled in request order.
+    pub external_auth_filters: Vec<ExternalAuthFilterState>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -797,6 +916,8 @@ pub enum HTTPFilterState {
     /// Gateway API requires requests subject to an unresolved custom filter to
     /// receive an HTTP error rather than forwarding with the filter skipped.
     UnresolvedExtensionRef,
+    /// An `ExternalAuth` filter (resolved or fail-closed sentinel).
+    ExternalAuth(ExternalAuthFilterState),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1460,6 +1581,7 @@ mod tests {
                     },
                     tls_cert_refs: vec![("default".to_string(), "tls-cert".to_string())],
                     tls_mode: Some("Terminate".to_string()),
+                    external_auth_filters: vec![],
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,

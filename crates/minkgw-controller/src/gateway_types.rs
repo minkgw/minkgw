@@ -248,6 +248,117 @@ pub struct Listener {
         skip_serializing_if = "Option::is_none"
     )]
     pub allowed_routes: Option<AllowedRoutes>,
+
+    /// Listener-level request filters (GEP-5224 / Gateway API v1.7.0 Experimental).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters: Option<ListenerFilters>,
+}
+
+/// `Listener.filters` container in Gateway API v1.7.0 (`Gateway` and `ListenerSet`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ListenerFilters {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<ListenerFilter>,
+}
+
+/// One request filter under `listeners[].filters.requests`.
+///
+/// Represented as a flat struct (mirroring `GRPCRouteFilterCRD`) so unsupported
+/// or future filter types deserialize safely without breaking kube watches.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ListenerFilter {
+    #[serde(rename = "type")]
+    pub filter_type: String,
+
+    #[serde(
+        rename = "externalAuth",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub external_auth: Option<HTTPExternalAuthFilter>,
+
+    #[serde(
+        rename = "extensionRef",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub extension_ref: Option<LocalObjectReference>,
+}
+
+/// Gateway API `BackendObjectReference` used by `ExternalAuth.backendRef`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct BackendObjectReference {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+
+    pub name: String,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+/// `ExternalAuth` filter configuration (GEP-5224 & GEP-1494).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct HTTPExternalAuthFilter {
+    pub protocol: String,
+
+    #[serde(rename = "backendRef")]
+    pub backend_ref: BackendObjectReference,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc: Option<GRPCAuthConfig>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<HTTPAuthConfig>,
+
+    #[serde(
+        rename = "forwardBody",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub forward_body: Option<ForwardBodyConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct GRPCAuthConfig {
+    #[serde(
+        rename = "allowedHeaders",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub allowed_headers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct HTTPAuthConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+
+    #[serde(
+        rename = "allowedHeaders",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub allowed_headers: Vec<String>,
+
+    #[serde(
+        rename = "allowedResponseHeaders",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub allowed_response_headers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ForwardBodyConfig {
+    #[serde(rename = "maxSize", default, skip_serializing_if = "Option::is_none")]
+    pub max_size: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -694,6 +805,10 @@ pub enum HTTPRouteFilterCRD {
     },
     CORS {
         cors: CORSFilterCRD,
+    },
+    ExternalAuth {
+        #[serde(rename = "externalAuth")]
+        external_auth: HTTPExternalAuthFilter,
     },
 }
 
@@ -1243,5 +1358,172 @@ mod address_tests {
             rule.backend_refs[0].filters[0].filter_type,
             "RequestHeaderModifier"
         );
+    }
+
+    #[test]
+    fn gateway_listener_external_auth_and_unknown_filters_deserialize() {
+        let gw: Gateway = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": { "name": "auth-gw", "namespace": "default" },
+            "spec": {
+                "gatewayClassName": "minkgw",
+                "listeners": [
+                    {
+                        "name": "http",
+                        "port": 80,
+                        "protocol": "HTTP",
+                        "filters": {
+                            "requests": [
+                                {
+                                    "type": "ExternalAuth",
+                                    "externalAuth": {
+                                        "protocol": "GRPC",
+                                        "backendRef": {
+                                            "name": "auth-svc",
+                                            "namespace": "auth",
+                                            "port": 9001
+                                        },
+                                        "grpc": {
+                                            "allowedHeaders": ["X-User-Id", "Authorization"]
+                                        },
+                                        "forwardBody": {
+                                            "maxSize": 4096
+                                        }
+                                    }
+                                },
+                                {
+                                    "type": "FutureUnknownListenerFilter",
+                                    "futureConfig": { "enabled": true }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        }))
+        .expect("Gateway with listener filters.requests must deserialize");
+
+        assert_eq!(gw.spec.listeners.len(), 1);
+        let filters = gw.spec.listeners[0]
+            .filters
+            .as_ref()
+            .expect("filters must be present");
+        assert_eq!(filters.requests.len(), 2);
+        assert_eq!(filters.requests[0].filter_type, "ExternalAuth");
+        let auth = filters.requests[0]
+            .external_auth
+            .as_ref()
+            .expect("externalAuth must be populated");
+        assert_eq!(auth.protocol, "GRPC");
+        assert_eq!(auth.backend_ref.name, "auth-svc");
+        assert_eq!(auth.backend_ref.namespace.as_deref(), Some("auth"));
+        assert_eq!(auth.backend_ref.port, Some(9001));
+        assert_eq!(
+            auth.grpc.as_ref().expect("grpc config").allowed_headers,
+            vec!["X-User-Id", "Authorization"]
+        );
+        assert_eq!(
+            auth.forward_body.as_ref().expect("forwardBody").max_size,
+            Some(4096)
+        );
+        assert_eq!(
+            filters.requests[1].filter_type,
+            "FutureUnknownListenerFilter"
+        );
+        assert!(filters.requests[1].external_auth.is_none());
+    }
+
+    #[test]
+    fn listenerset_and_httproute_external_auth_deserialize() {
+        let ls: ListenerSet = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "ListenerSet",
+            "metadata": { "name": "auth-ls", "namespace": "apps" },
+            "spec": {
+                "parentRef": { "name": "main-gw", "namespace": "infra" },
+                "listeners": [{
+                    "name": "https-auth",
+                    "port": 443,
+                    "protocol": "HTTPS",
+                    "filters": {
+                        "requests": [{
+                            "type": "ExternalAuth",
+                            "externalAuth": {
+                                "protocol": "GRPC",
+                                "backendRef": {
+                                    "group": "",
+                                    "kind": "Service",
+                                    "name": "ext-auth",
+                                    "port": 50051
+                                }
+                            }
+                        }]
+                    }
+                }]
+            }
+        }))
+        .expect("ListenerSet with filters.requests must deserialize");
+
+        assert_eq!(ls.spec.listeners.len(), 1);
+        let ls_req = &ls.spec.listeners[0]
+            .filters
+            .as_ref()
+            .expect("ls filters")
+            .requests[0];
+        assert_eq!(ls_req.filter_type, "ExternalAuth");
+        assert_eq!(
+            ls_req
+                .external_auth
+                .as_ref()
+                .expect("ls externalAuth")
+                .backend_ref
+                .port,
+            Some(50051)
+        );
+
+        let route: HTTPRoute = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": { "name": "auth-route", "namespace": "apps" },
+            "spec": {
+                "rules": [{
+                    "filters": [{
+                        "type": "ExternalAuth",
+                        "externalAuth": {
+                            "protocol": "GRPC",
+                            "backendRef": { "name": "route-auth", "port": 9002 },
+                            "grpc": { "allowedHeaders": ["X-Tenant"] },
+                            "forwardBody": { "maxSize": 8192 }
+                        }
+                    }],
+                    "backendRefs": [{ "name": "app-svc", "port": 8080 }]
+                }]
+            }
+        }))
+        .expect("HTTPRoute with ExternalAuth filter must deserialize");
+
+        assert_eq!(route.spec.rules.len(), 1);
+        assert_eq!(route.spec.rules[0].filters.len(), 1);
+        match &route.spec.rules[0].filters[0] {
+            HTTPRouteFilterCRD::ExternalAuth { external_auth } => {
+                assert_eq!(external_auth.protocol, "GRPC");
+                assert_eq!(external_auth.backend_ref.name, "route-auth");
+                assert_eq!(external_auth.backend_ref.port, Some(9002));
+                assert_eq!(
+                    external_auth.grpc.as_ref().expect("grpc").allowed_headers,
+                    vec!["X-Tenant"]
+                );
+                assert_eq!(
+                    external_auth
+                        .forward_body
+                        .as_ref()
+                        .expect("forwardBody")
+                        .max_size,
+                    Some(8192)
+                );
+            }
+            other => panic!("expected ExternalAuth filter, got {other:?}"),
+        }
     }
 }

@@ -636,6 +636,13 @@ fn convert_filters(
                     max_age: cors.max_age,
                 });
             }
+            HTTPRouteFilterCRD::ExternalAuth { .. } => {
+                // Validated and resolved by resolve_filters; any direct conversion
+                // fallback (including per-backend filters) fails closed.
+                results.push(HTTPFilterState::ExternalAuth(
+                    crate::store::ExternalAuthFilterState::fail_closed_sentinel(),
+                ));
+            }
         }
     }
 
@@ -728,17 +735,56 @@ fn resolve_backend_refs(
 /// Unpermitted, invalid-kind, or missing mirror backends are dropped from the
 /// compiled filters and flip `resolved` to `false` with the corresponding
 /// Gateway API `ResolvedRefs` reason (`InvalidKind`, `RefNotPermitted`, or
-/// `BackendNotFound`).
-fn resolve_filters(
+/// `BackendNotFound`), and any filter-level `Accepted=False` reason
+/// (e.g. `UnsupportedValue`) separately so binding/acceptance and ref
+/// resolution stay decoupled.
+fn resolve_filters_with_accepted(
     filters: &[HTTPRouteFilterCRD],
     route_namespace: &str,
     store: &ConfigStore,
-) -> (Vec<HTTPFilterState>, bool, &'static str) {
+) -> (
+    Vec<HTTPFilterState>,
+    bool,
+    &'static str,
+    Option<&'static str>,
+) {
     let mut results = Vec::new();
     let mut all_resolved = true;
     let mut reason = "ResolvedRefs";
+    let mut accepted_err: Option<&'static str> = None;
 
     for filter in filters {
+        if let HTTPRouteFilterCRD::ExternalAuth { external_auth } = filter {
+            let (state, err) = super::external_auth::validate_external_auth_filter(
+                external_auth,
+                route_namespace,
+                "HTTPRoute",
+                store,
+            );
+            // Always keep the filter (or fail-closed sentinel) in rule order.
+            results.push(HTTPFilterState::ExternalAuth(state));
+            match err {
+                Some(super::external_auth::FilterConditionError::AcceptedFalse {
+                    reason: acc_reason,
+                    ..
+                }) => {
+                    if accepted_err.is_none() {
+                        accepted_err = Some(acc_reason);
+                    }
+                }
+                Some(super::external_auth::FilterConditionError::ResolvedRefsFalse {
+                    reason: r,
+                    ..
+                }) => {
+                    all_resolved = false;
+                    if reason == "ResolvedRefs" {
+                        reason = r;
+                    }
+                }
+                None => {}
+            }
+            continue;
+        }
         if let HTTPRouteFilterCRD::RequestMirror { request_mirror } = filter {
             let bref = &request_mirror.backend_ref;
             let group = bref.group.as_deref().unwrap_or("");
@@ -788,6 +834,17 @@ fn resolve_filters(
         ));
     }
 
+    (results, all_resolved, reason, accepted_err)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn resolve_filters(
+    filters: &[HTTPRouteFilterCRD],
+    route_namespace: &str,
+    store: &ConfigStore,
+) -> (Vec<HTTPFilterState>, bool, &'static str) {
+    let (results, all_resolved, reason, _accepted_err) =
+        resolve_filters_with_accepted(filters, route_namespace, store);
     (results, all_resolved, reason)
 }
 
@@ -849,11 +906,29 @@ pub async fn reconcile_http_route(
     let mut rules = Vec::new();
     let mut all_rules_resolved = true;
     let mut resolved_reason = "ResolvedRefs";
+    let mut route_accepted_err: Option<&'static str> = None;
 
     for rule_spec in &route.spec.rules {
         let (matches, has_invalid_regex) = convert_matches(&rule_spec.matches);
-        let (filters, filters_resolved, filter_reason) =
-            resolve_filters(&rule_spec.filters, namespace, store);
+        let (mut filters, filters_resolved, filter_reason, filter_accepted_err) =
+            resolve_filters_with_accepted(&rule_spec.filters, namespace, store);
+        if let Some(reason) = filter_accepted_err
+            && route_accepted_err.is_none()
+        {
+            route_accepted_err = Some(reason);
+        }
+        if rule_spec.backend_refs.iter().any(|b| {
+            b.filters
+                .iter()
+                .any(|f| matches!(f, HTTPRouteFilterCRD::ExternalAuth { .. }))
+        }) {
+            if route_accepted_err.is_none() {
+                route_accepted_err = Some("UnsupportedValue");
+            }
+            filters.push(HTTPFilterState::ExternalAuth(
+                crate::store::ExternalAuthFilterState::fail_closed_sentinel(),
+            ));
+        }
         let (backend_refs, rule_resolved, rule_reason) =
             resolve_backend_refs(&rule_spec.backend_refs, namespace, store);
 
@@ -897,10 +972,15 @@ pub async fn reconcile_http_route(
         });
     }
 
-    // Update resolved_refs on accepted parent refs based on backend resolution
+    // Update resolved_refs on accepted parent refs based on backend resolution,
+    // and propagate filter-level UnsupportedValue without overwriting binding errors.
     for pref in &mut parent_refs {
         if pref.accepted {
             pref.resolved_refs = all_rules_resolved;
+            if let Some(reason) = route_accepted_err {
+                pref.accepted = false;
+                pref.reject_reason = Some(reason.to_string());
+            }
         }
     }
 
@@ -940,6 +1020,8 @@ pub async fn reconcile_http_route(
                 "Route accepted by parent Gateway"
             } else if reject_reason == "NoMatchingListenerHostname" {
                 "Route hostname does not match any listener hostname"
+            } else if reject_reason == "UnsupportedValue" {
+                "One or more route filters have an unsupported configuration"
             } else {
                 "Route not allowed by listener"
             },
@@ -1165,6 +1247,7 @@ mod tests {
             },
             tls_cert_refs: vec![],
             tls_mode: None,
+            external_auth_filters: vec![],
         }
     }
 
@@ -4195,5 +4278,274 @@ mod tests {
                 path_type: Some("ReplacePrefixMatch".into()),
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn test_httproute_external_auth_reconcile_and_sentinels() {
+        use crate::gateway_types::{
+            BackendObjectReference, HTTPExternalAuthFilter, HTTPRouteFilterCRD,
+        };
+        use crate::store::{ReferenceGrantFrom, ReferenceGrantState, ReferenceGrantTo, RouteState};
+        use kube::api::ObjectMeta;
+
+        let store = Arc::new(ConfigStore::new());
+        let (gw_key, gw) = make_gateway(
+            "gw",
+            "apps",
+            vec![make_listener("http", 80, "HTTP", None, "Same")],
+        );
+        store.gateways.insert(gw_key, gw);
+        store.service_port_map.insert(
+            ServiceKey {
+                namespace: "apps".into(),
+                name: "app".into(),
+                port: 8080,
+            },
+            8080,
+        );
+
+        let mk_ea = |proto: &str, ns: Option<&str>| HTTPExternalAuthFilter {
+            protocol: proto.into(),
+            backend_ref: BackendObjectReference {
+                group: None,
+                kind: Some("Service".into()),
+                name: "auth-svc".into(),
+                namespace: ns.map(str::to_string),
+                port: Some(9001),
+            },
+            grpc: None,
+            http: None,
+            forward_body: None,
+        };
+
+        let mk_route = |name: &str,
+                        parent_name: &str,
+                        rule_filters: Vec<HTTPRouteFilterCRD>,
+                        backend_filters: Vec<HTTPRouteFilterCRD>| {
+            Arc::new(HTTPRoute {
+                metadata: ObjectMeta {
+                    name: Some(name.into()),
+                    namespace: Some("apps".into()),
+                    generation: Some(1),
+                    ..Default::default()
+                },
+                spec: crate::gateway_types::HTTPRouteSpec {
+                    parent_refs: vec![ParentReference {
+                        group: None,
+                        kind: None,
+                        name: parent_name.into(),
+                        namespace: None,
+                        section_name: None,
+                        port: None,
+                    }],
+                    hostnames: vec![],
+                    rules: vec![HTTPRouteRule {
+                        matches: vec![],
+                        filters: rule_filters,
+                        backend_refs: vec![HTTPBackendRef {
+                            name: "app".into(),
+                            namespace: None,
+                            port: Some(8080),
+                            weight: Some(1),
+                            group: None,
+                            kind: None,
+                            filters: backend_filters,
+                        }],
+                        timeouts: None,
+                        retry: None,
+                    }],
+                },
+                status: None,
+            })
+        };
+
+        // 1. Cross-ns without ReferenceGrant -> Accepted=True, ResolvedRefs=False/RefNotPermitted, sentinel kept!
+        let cross_filter = vec![HTTPRouteFilterCRD::ExternalAuth {
+            external_auth: mk_ea("GRPC", Some("auth")),
+        }];
+        let (filters_ng, resolved_ng, reason_ng, acc_ng) =
+            resolve_filters_with_accepted(&cross_filter, "apps", &store);
+        assert!(!resolved_ng);
+        assert_eq!(reason_ng, "RefNotPermitted");
+        assert!(acc_ng.is_none());
+        assert!(matches!(
+            filters_ng.first(),
+            Some(HTTPFilterState::ExternalAuth(ea)) if ea.fail_closed_invalid
+        ));
+
+        let ctx = Arc::new(ReconcileContext {
+            store: store.clone(),
+            client: dummy_client(),
+        });
+        reconcile_http_route(
+            mk_route("rt-ng", "gw", cross_filter.clone(), vec![]),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+        {
+            let st_ng = store
+                .http_routes
+                .get(&NamespacedName {
+                    namespace: "apps".into(),
+                    name: "rt-ng".into(),
+                })
+                .unwrap();
+            assert!(st_ng.parent_refs[0].accepted);
+            assert!(!st_ng.parent_refs[0].resolved_refs);
+        }
+
+        // 2. Grant added without Service -> BackendNotFound, referenced_backend kept, valid_backend None
+        store.reference_grants.insert(
+            NamespacedName {
+                namespace: "auth".into(),
+                name: "allow-hr".into(),
+            },
+            ReferenceGrantState {
+                namespace: "auth".into(),
+                from: vec![ReferenceGrantFrom {
+                    group: "gateway.networking.k8s.io".into(),
+                    kind: "HTTPRoute".into(),
+                    namespace: "apps".into(),
+                }],
+                to: vec![ReferenceGrantTo {
+                    group: String::new(),
+                    kind: "Service".into(),
+                    name: Some("auth-svc".into()),
+                }],
+            },
+        );
+        let (filters_bnf, resolved_bnf, reason_bnf, _) =
+            resolve_filters_with_accepted(&cross_filter, "apps", &store);
+        assert!(!resolved_bnf);
+        assert_eq!(reason_bnf, "BackendNotFound");
+        match &filters_bnf[0] {
+            HTTPFilterState::ExternalAuth(ea) => {
+                assert!(ea.fail_closed_invalid);
+                assert!(ea.valid_backend().is_none());
+                assert_eq!(
+                    ea.referenced_backend(),
+                    Some(NamespacedName {
+                        namespace: "auth".into(),
+                        name: "auth-svc".into(),
+                    })
+                );
+            }
+            other => panic!("expected ExternalAuth, got {other:?}"),
+        }
+
+        // 3. Service added -> valid backend included in RouteState::backends()
+        store.service_port_map.insert(
+            ServiceKey {
+                namespace: "auth".into(),
+                name: "auth-svc".into(),
+                port: 9001,
+            },
+            9001,
+        );
+        reconcile_http_route(mk_route("rt-ok", "gw", cross_filter, vec![]), ctx.clone())
+            .await
+            .unwrap();
+        {
+            let st_ok = store
+                .http_routes
+                .get(&NamespacedName {
+                    namespace: "apps".into(),
+                    name: "rt-ok".into(),
+                })
+                .unwrap();
+            assert!(st_ok.parent_refs[0].accepted);
+            assert!(st_ok.parent_refs[0].resolved_refs);
+            assert!(st_ok.backends().contains(&NamespacedName {
+                namespace: "auth".into(),
+                name: "auth-svc".into(),
+            }));
+        }
+
+        // 4. Unsupported HTTP protocol -> Accepted=False/UnsupportedValue while keeping ResolvedRefs=True
+        let bad_proto = vec![HTTPRouteFilterCRD::ExternalAuth {
+            external_auth: mk_ea("HTTP", None),
+        }];
+        let (_f_bp, resolved_bp, _reason_bp, acc_bp) =
+            resolve_filters_with_accepted(&bad_proto, "apps", &store);
+        assert!(resolved_bp);
+        assert_eq!(acc_bp, Some("UnsupportedValue"));
+
+        reconcile_http_route(
+            mk_route("rt-bad", "gw", bad_proto.clone(), vec![]),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+        {
+            let st_bad = store
+                .http_routes
+                .get(&NamespacedName {
+                    namespace: "apps".into(),
+                    name: "rt-bad".into(),
+                })
+                .unwrap();
+            assert!(!st_bad.parent_refs[0].accepted);
+            assert!(st_bad.parent_refs[0].resolved_refs);
+            assert_eq!(
+                st_bad.parent_refs[0].reject_reason.as_deref(),
+                Some("UnsupportedValue")
+            );
+        }
+
+        // 5. Binding failure reason (NoMatchingParent/NotAllowedByListeners) is NOT overwritten
+        let (cross_gw_key, cross_gw) = make_gateway(
+            "restrictive",
+            "other",
+            vec![make_listener("http", 80, "HTTP", None, "Same")],
+        );
+        store.gateways.insert(cross_gw_key, cross_gw);
+        let mut unbound = mk_route("rt-unbound", "restrictive", bad_proto, vec![]);
+        Arc::make_mut(&mut unbound).spec.parent_refs[0].namespace = Some("other".into());
+        reconcile_http_route(unbound, ctx.clone()).await.unwrap();
+        {
+            let st_unbound = store
+                .http_routes
+                .get(&NamespacedName {
+                    namespace: "apps".into(),
+                    name: "rt-unbound".into(),
+                })
+                .unwrap();
+            assert_eq!(
+                st_unbound.parent_refs[0].reject_reason.as_deref(),
+                Some("NotAllowedByListeners")
+            );
+        }
+
+        // 6. Per-backend ExternalAuth filter in HTTPBackendRef.filters rejected fail-closed with UnsupportedValue
+        reconcile_http_route(
+            mk_route(
+                "rt-per-backend",
+                "gw",
+                vec![],
+                vec![HTTPRouteFilterCRD::ExternalAuth {
+                    external_auth: mk_ea("GRPC", Some("auth")),
+                }],
+            ),
+            ctx,
+        )
+        .await
+        .unwrap();
+        let st_pb = store
+            .http_routes
+            .get(&NamespacedName {
+                namespace: "apps".into(),
+                name: "rt-per-backend".into(),
+            })
+            .unwrap();
+        assert!(!st_pb.parent_refs[0].accepted);
+        assert_eq!(
+            st_pb.parent_refs[0].reject_reason.as_deref(),
+            Some("UnsupportedValue")
+        );
+        assert!(matches!(
+            st_pb.rules[0].filters.last(),
+            Some(HTTPFilterState::ExternalAuth(ea)) if ea.fail_closed_invalid
+        ));
     }
 }

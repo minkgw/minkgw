@@ -696,6 +696,29 @@ pub(crate) fn evaluate_gateway(
             resolved_refs_message = client_validation_message.as_str();
         }
 
+        let (external_auth_filters, filter_accepted_err, filter_resolved_err) =
+            crate::reconcilers::external_auth::validate_listener_filters(
+                l, namespace, "Gateway", store,
+            );
+        if let Some((reason, msg)) = &filter_accepted_err
+            && accepted
+        {
+            accepted = false;
+            if let Some(cond) = conditions.iter_mut().find(|c| c.type_ == "Accepted") {
+                cond.status = "False".to_string();
+                cond.reason = (*reason).to_string();
+                cond.message = msg.clone();
+            }
+        }
+        if let Some((reason, msg)) = &filter_resolved_err
+            && resolved_refs
+        {
+            resolved_refs = false;
+            resolved_refs_reason = reason;
+            resolved_refs_message = msg.as_str();
+        }
+        let is_programmed = is_programmed && accepted;
+
         // Programmed check: once the compiler has produced config, the listener is
         // considered programmed. The data plane DaemonSet binds all configured ports
         // at startup, so port availability is guaranteed by the Helm chart.
@@ -793,6 +816,7 @@ pub(crate) fn evaluate_gateway(
             allowed_routes,
             tls_cert_refs,
             tls_mode,
+            external_auth_filters,
         });
 
         per_listener_conditions.push((l.name.clone(), conditions, supported_kinds));
@@ -871,7 +895,12 @@ pub async fn reconcile_gateway(
             name: name.to_string(),
         };
         ctx.store.gateway_tls.remove(&key);
-        ctx.store.remove_and_notify(&ctx.store.gateways, &key);
+        if let Some((_, gone)) = ctx.store.remove_and_notify(&ctx.store.gateways, &key) {
+            let old_auth = crate::store::auth_backend_names(&gone.listeners);
+            if !old_auth.is_empty() {
+                ctx.store.publish(Event::AuthBackends(old_auth));
+            }
+        }
         return Ok(Action::await_change());
     }
 
@@ -955,11 +984,29 @@ pub async fn reconcile_gateway(
             .insert(key.clone(), gateway_tls.clone())
             != Some(gateway_tls.clone())
     };
+    let new_auth = crate::store::auth_backend_names(&state.listeners);
+    let old_auth = ctx
+        .store
+        .gateways
+        .get(&key)
+        .map(|e| crate::store::auth_backend_names(&e.value().listeners))
+        .unwrap_or_default();
     let state_changed = ctx
         .store
         .insert_and_notify(&ctx.store.gateways, key.clone(), state);
     if tls_changed && !state_changed {
         ctx.store.notify_change();
+    }
+    if state_changed && old_auth != new_auth {
+        let mut changed = old_auth;
+        for b in new_auth {
+            if !changed.contains(&b) {
+                changed.push(b);
+            }
+        }
+        if !changed.is_empty() {
+            ctx.store.publish(Event::AuthBackends(changed));
+        }
     }
     if state_changed || tls_changed {
         ctx.store.publish(Event::Gateway(key));
@@ -1857,6 +1904,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             hostname: hostname.map(|s| s.to_string()),
             tls: None,
             allowed_routes: None,
+            filters: None,
         }
     }
 
@@ -2388,6 +2436,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             },
             tls_cert_refs: vec![],
             tls_mode: None,
+            external_auth_filters: vec![],
         };
         let listener2 = crate::store::ListenerState {
             name: "listener-2".to_string(),
@@ -2554,6 +2603,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             },
             tls_cert_refs: vec![],
             tls_mode: None,
+            external_auth_filters: vec![],
         };
         store.gateways.insert(
             gw_key.clone(),
@@ -2626,6 +2676,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             },
             tls_cert_refs: vec![],
             tls_mode: Some("Terminate".to_string()),
+            external_auth_filters: vec![],
         };
 
         let listener_passthrough = crate::store::ListenerState {
@@ -2642,6 +2693,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             },
             tls_cert_refs: vec![],
             tls_mode: Some("Passthrough".to_string()),
+            external_auth_filters: vec![],
         };
 
         store.gateways.insert(
@@ -2757,6 +2809,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             },
             tls_cert_refs: vec![],
             tls_mode: Some("Passthrough".to_string()),
+            external_auth_filters: vec![],
         };
 
         store.namespace_labels.insert(
@@ -3507,5 +3560,316 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             ),
             "second reconcile must ignore an obsolete listener retained solely by a foreign manager"
         );
+    }
+
+    #[test]
+    fn test_gateway_listener_external_auth_validation_and_conditions() {
+        use crate::gateway_types::{
+            BackendObjectReference, ForwardBodyConfig, GRPCAuthConfig, HTTPAuthConfig,
+            HTTPExternalAuthFilter, ListenerFilter, ListenerFilters,
+        };
+        use crate::store::{ReferenceGrantFrom, ReferenceGrantState, ReferenceGrantTo, ServiceKey};
+
+        let store = make_store_with_class();
+        store.service_port_map.insert(
+            ServiceKey {
+                namespace: "default".into(),
+                name: "auth-svc".into(),
+                port: 9001,
+            },
+            9001,
+        );
+
+        let mk_ea_listener = |name: &str, proto: &str, ea: Option<HTTPExternalAuthFilter>| {
+            let mut l = make_listener_spec(name, 80, proto, Some("app.example.com"));
+            l.filters = Some(ListenerFilters {
+                requests: vec![ListenerFilter {
+                    filter_type: "ExternalAuth".into(),
+                    external_auth: ea,
+                    extension_ref: None,
+                }],
+            });
+            l
+        };
+
+        let valid_ea = HTTPExternalAuthFilter {
+            protocol: "GRPC".into(),
+            backend_ref: BackendObjectReference {
+                group: None,
+                kind: Some("Service".into()),
+                name: "auth-svc".into(),
+                namespace: None,
+                port: Some(9001),
+            },
+            grpc: Some(GRPCAuthConfig {
+                allowed_headers: vec!["Authorization".into(), "X-User".into()],
+            }),
+            http: None,
+            forward_body: Some(ForwardBodyConfig {
+                max_size: Some(1024),
+            }),
+        };
+
+        // 1. Valid GRPC ExternalAuth
+        let (state, conds, _) = evaluate_gateway(
+            "gw",
+            "default",
+            1,
+            "my-class",
+            &[mk_ea_listener("ok", "HTTP", Some(valid_ea.clone()))],
+            &GatewayTlsState::default(),
+            None,
+            vec![],
+            &store,
+        );
+        assert!(state.listeners[0].accepted);
+        assert!(state.listeners[0].resolved_refs);
+        assert_eq!(state.listeners[0].external_auth_filters.len(), 1);
+        assert!(!state.listeners[0].external_auth_filters[0].fail_closed_invalid);
+        assert_eq!(
+            state.listeners[0].external_auth_filters[0].forward_body_max_size,
+            Some(1024)
+        );
+        assert_eq!(crate::store::auth_backend_names(&state.listeners).len(), 1);
+        assert_eq!(
+            conds[0].1.iter().filter(|c| c.type_ == "Accepted").count(),
+            1
+        );
+
+        // 2. Unsupported HTTP protocol, http config on GRPC, negative maxSize, port=0 -> UnsupportedValue
+        let mut http_ea = valid_ea.clone();
+        http_ea.protocol = "HTTP".into();
+        let mut extra_http_ea = valid_ea.clone();
+        extra_http_ea.http = Some(HTTPAuthConfig::default());
+        let mut neg_body_ea = valid_ea.clone();
+        neg_body_ea.forward_body = Some(ForwardBodyConfig { max_size: Some(-1) });
+        let mut zero_port_ea = valid_ea.clone();
+        zero_port_ea.backend_ref.port = Some(0);
+
+        for bad in [http_ea.clone(), extra_http_ea, neg_body_ea, zero_port_ea] {
+            let (st, cs, _) = evaluate_gateway(
+                "gw",
+                "default",
+                1,
+                "my-class",
+                &[mk_ea_listener("bad", "HTTP", Some(bad))],
+                &GatewayTlsState::default(),
+                None,
+                vec![],
+                &store,
+            );
+            assert!(!st.listeners[0].accepted);
+            assert!(st.listeners[0].resolved_refs);
+            assert!(st.listeners[0].external_auth_filters[0].fail_closed_invalid);
+            assert!(crate::store::auth_backend_names(&st.listeners).is_empty());
+            let accepted_conds: Vec<_> = cs[0].1.iter().filter(|c| c.type_ == "Accepted").collect();
+            assert_eq!(accepted_conds.len(), 1, "must update Accepted in-place");
+            assert_eq!(accepted_conds[0].status, "False");
+            assert_eq!(accepted_conds[0].reason, "UnsupportedValue");
+            let prog = cs[0].1.iter().find(|c| c.type_ == "Programmed").unwrap();
+            assert_eq!(prog.status, "False");
+        }
+
+        // 3. Non-HTTP/HTTPS listener + ExtensionRef + unknown filter type
+        let tcp_bad = mk_ea_listener("tcp", "TCP", Some(valid_ea.clone()));
+        let (st_tcp, cs_tcp, _) = evaluate_gateway(
+            "gw",
+            "default",
+            1,
+            "my-class",
+            &[tcp_bad],
+            &GatewayTlsState::default(),
+            None,
+            vec![],
+            &store,
+        );
+        assert!(!st_tcp.listeners[0].accepted);
+        assert_eq!(
+            cs_tcp[0]
+                .1
+                .iter()
+                .find(|c| c.type_ == "Accepted")
+                .unwrap()
+                .reason,
+            "InvalidListenerFilter"
+        );
+
+        let mut ext_ref_l = make_listener_spec("ext", 80, "HTTP", None);
+        ext_ref_l.filters = Some(ListenerFilters {
+            requests: vec![ListenerFilter {
+                filter_type: "ExtensionRef".into(),
+                external_auth: None,
+                extension_ref: None,
+            }],
+        });
+        let (st_ext, cs_ext, _) = evaluate_gateway(
+            "gw",
+            "default",
+            1,
+            "my-class",
+            &[ext_ref_l],
+            &GatewayTlsState::default(),
+            None,
+            vec![],
+            &store,
+        );
+        assert!(st_ext.listeners[0].accepted);
+        assert!(!st_ext.listeners[0].resolved_refs);
+        assert!(st_ext.listeners[0].external_auth_filters[0].fail_closed_invalid);
+        assert_eq!(
+            cs_ext[0]
+                .1
+                .iter()
+                .find(|c| c.type_ == "ResolvedRefs")
+                .unwrap()
+                .reason,
+            "InvalidListenerFilterRef"
+        );
+
+        let mut unk_l = make_listener_spec("unk", 80, "HTTP", None);
+        unk_l.filters = Some(ListenerFilters {
+            requests: vec![ListenerFilter {
+                filter_type: "FutureFilter".into(),
+                external_auth: None,
+                extension_ref: None,
+            }],
+        });
+        let (st_unk, cs_unk, _) = evaluate_gateway(
+            "gw",
+            "default",
+            1,
+            "my-class",
+            &[unk_l],
+            &GatewayTlsState::default(),
+            None,
+            vec![],
+            &store,
+        );
+        assert!(!st_unk.listeners[0].accepted);
+        assert!(st_unk.listeners[0].external_auth_filters[0].fail_closed_invalid);
+        assert_eq!(
+            cs_unk[0]
+                .1
+                .iter()
+                .find(|c| c.type_ == "Accepted")
+                .unwrap()
+                .reason,
+            "InvalidListenerFilter"
+        );
+
+        // 4. Higher-priority InvalidGatewayClass preserved
+        let (_, cs_gc, _) = evaluate_gateway(
+            "gw",
+            "default",
+            1,
+            "unknown-class",
+            &[mk_ea_listener("bad", "HTTP", Some(http_ea))],
+            &GatewayTlsState::default(),
+            None,
+            vec![],
+            &store,
+        );
+        assert_eq!(
+            cs_gc[0]
+                .1
+                .iter()
+                .find(|c| c.type_ == "Accepted")
+                .unwrap()
+                .reason,
+            "InvalidGatewayClass"
+        );
+
+        // 5. Cross-ns RefNotPermitted checked BEFORE BackendNotFound
+        let mut cross_ns_ea = valid_ea;
+        cross_ns_ea.backend_ref.namespace = Some("auth".into());
+        cross_ns_ea.backend_ref.name = "missing-until-granted".into();
+        let (st_no_grant, cs_no_grant, _) = evaluate_gateway(
+            "gw",
+            "default",
+            1,
+            "my-class",
+            &[mk_ea_listener("xns", "HTTP", Some(cross_ns_ea.clone()))],
+            &GatewayTlsState::default(),
+            None,
+            vec![],
+            &store,
+        );
+        assert!(st_no_grant.listeners[0].accepted);
+        assert!(!st_no_grant.listeners[0].resolved_refs);
+        assert!(st_no_grant.listeners[0].external_auth_filters[0].fail_closed_invalid);
+        assert_eq!(
+            cs_no_grant[0]
+                .1
+                .iter()
+                .find(|c| c.type_ == "ResolvedRefs")
+                .unwrap()
+                .reason,
+            "RefNotPermitted"
+        );
+
+        store.reference_grants.insert(
+            NamespacedName {
+                namespace: "auth".into(),
+                name: "allow-gw".into(),
+            },
+            ReferenceGrantState {
+                namespace: "auth".into(),
+                from: vec![ReferenceGrantFrom {
+                    group: "gateway.networking.k8s.io".into(),
+                    kind: "Gateway".into(),
+                    namespace: "default".into(),
+                }],
+                to: vec![ReferenceGrantTo {
+                    group: String::new(),
+                    kind: "Service".into(),
+                    name: None,
+                }],
+            },
+        );
+        let (st_missing_svc, cs_missing_svc, _) = evaluate_gateway(
+            "gw",
+            "default",
+            1,
+            "my-class",
+            &[mk_ea_listener("xns", "HTTP", Some(cross_ns_ea.clone()))],
+            &GatewayTlsState::default(),
+            None,
+            vec![],
+            &store,
+        );
+        assert!(!st_missing_svc.listeners[0].resolved_refs);
+        assert!(st_missing_svc.listeners[0].external_auth_filters[0].fail_closed_invalid);
+        assert_eq!(
+            cs_missing_svc[0]
+                .1
+                .iter()
+                .find(|c| c.type_ == "ResolvedRefs")
+                .unwrap()
+                .reason,
+            "BackendNotFound"
+        );
+
+        store.service_port_map.insert(
+            ServiceKey {
+                namespace: "auth".into(),
+                name: "missing-until-granted".into(),
+                port: 9001,
+            },
+            9001,
+        );
+        let (st_ok, _, _) = evaluate_gateway(
+            "gw",
+            "default",
+            1,
+            "my-class",
+            &[mk_ea_listener("xns", "HTTP", Some(cross_ns_ea))],
+            &GatewayTlsState::default(),
+            None,
+            vec![],
+            &store,
+        );
+        assert!(st_ok.listeners[0].accepted);
+        assert!(st_ok.listeners[0].resolved_refs);
+        assert!(!st_ok.listeners[0].external_auth_filters[0].fail_closed_invalid);
     }
 }
