@@ -70,9 +70,10 @@ func TestConformance(t *testing.T) {
 		features.SupportHTTPRouteBackendProtocolWebSocket,
 		// Extended: CORS
 		features.SupportHTTPRouteCORS,
-		// Extended: rule-level retry on upstream status codes (HTTPRouteRetryCodes;
-		// backoff and connection-error variants are not claimed).
+		// Extended: rule-level retry on upstream status codes and connection errors
+		// (HTTPRouteRetryBackoff is not claimed).
 		features.SupportHTTPRouteRetryCodes,
+		features.SupportHTTPRouteRetryConnectionError,
 		// Extended: port 8080 (non-standard listener port)
 		features.SupportGatewayPort8080,
 		// TLS
