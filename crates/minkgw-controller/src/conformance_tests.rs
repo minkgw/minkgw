@@ -111,16 +111,6 @@ mod tests {
             by_host.entry(route.host.clone()).or_default().push(route);
         }
 
-        let route_hostname_spec = |hostname: &str| -> u32 {
-            if hostname.is_empty() || hostname == "*" {
-                1
-            } else if let Some(suffix) = hostname.strip_prefix("*.") {
-                1000 + suffix.len() as u32
-            } else {
-                10_000 + hostname.len() as u32
-            }
-        };
-
         let sort_candidates = |mut candidates: Vec<&'a RouteConfig>| -> Vec<&'a RouteConfig> {
             candidates.sort_by(|a, b| {
                 let a_src = if a.route_hostname.is_empty() {
@@ -133,7 +123,8 @@ mod tests {
                 } else {
                     b.route_hostname.as_str()
                 };
-                let host_ord = route_hostname_spec(b_src).cmp(&route_hostname_spec(a_src));
+                let host_ord = minkgw_types::route_hostname_specificity(b_src)
+                    .cmp(&minkgw_types::route_hostname_specificity(a_src));
                 if host_ord != std::cmp::Ordering::Equal {
                     return host_ord;
                 }

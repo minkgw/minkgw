@@ -1013,18 +1013,7 @@ pub fn listener_specificity(listener_hostname: &str) -> u32 {
     }
 }
 
-/// Specificity rank of an original route hostname for
-/// `GatewayRouteHostnameIntersectionPrecedence`.
-/// Higher = more specific: exact > `*.a.b` > `*.b` > `*` / `""`.
-pub fn route_hostname_specificity(hostname: &str) -> u32 {
-    if hostname.is_empty() || hostname == "*" {
-        1
-    } else if let Some(suffix) = hostname.strip_prefix("*.") {
-        1000 + suffix.len() as u32
-    } else {
-        10_000 + hostname.len() as u32
-    }
-}
+pub use minkgw_types::route_hostname_specificity;
 
 impl ListenerBucket {
     /// Match a request within this already-selected listener bucket, trying

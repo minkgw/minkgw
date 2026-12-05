@@ -1035,15 +1035,15 @@ pub fn build_l4_config_from_proto_with_lbs(
 
     let mut l4 = L4Config::default();
 
-    // Group routes by listener_hostname, tracking mode/cert/port per listener
+    // Group routes by (listener_port, listener_hostname), tracking mode/cert per listener
+    type TlsListenerKey = (u16, String);
     struct ListenerBuild {
         routes: HashMap<String, TlsBackendTarget>,
         route_specs: HashMap<String, u32>,
         tls_mode: TlsMode,
         cert: Option<Arc<rustls::sign::CertifiedKey>>,
-        listener_port: u16,
     }
-    let mut listeners_map: HashMap<String, ListenerBuild> = HashMap::new();
+    let mut listeners_map: HashMap<TlsListenerKey, ListenerBuild> = HashMap::new();
 
     for tls_route in &config.tls_passthrough_routes {
         let backend = TlsBackendTarget::new(
@@ -1051,7 +1051,8 @@ pub fn build_l4_config_from_proto_with_lbs(
             tls_route.backend_service.clone(),
             tls_route.backend_port as u16,
         );
-        let listener_key = tls_route.listener_hostname.clone();
+        let listener_port = tls_route.listener_port as u16;
+        let listener_key = (listener_port, tls_route.listener_hostname.clone());
 
         let tls_mode = if tls_route.tls_mode == "Terminate" {
             TlsMode::Terminate
@@ -1082,14 +1083,10 @@ pub fn build_l4_config_from_proto_with_lbs(
                 route_specs: HashMap::new(),
                 tls_mode: tls_mode.clone(),
                 cert: cert.clone(),
-                listener_port: tls_route.listener_port as u16,
             });
-        // Update cert/mode if this route has better data
+        // Update cert if this route carries one and the entry lacks one yet
         if cert.is_some() && entry.cert.is_none() {
             entry.cert = cert;
-        }
-        if entry.listener_port == 0 && tls_route.listener_port > 0 {
-            entry.listener_port = tls_route.listener_port as u16;
         }
         for (idx, hostname) in tls_route.sni_hostnames.iter().enumerate() {
             let source = tls_route
@@ -1098,7 +1095,7 @@ pub fn build_l4_config_from_proto_with_lbs(
                 .filter(|s| !s.is_empty())
                 .map(String::as_str)
                 .unwrap_or(hostname.as_str());
-            let spec = crate::router::route_hostname_specificity(source);
+            let spec = minkgw_types::route_hostname_specificity(source);
             let should_insert = match entry.route_specs.get(hostname) {
                 None => true,
                 Some(&existing_spec) => spec > existing_spec,
@@ -1110,29 +1107,57 @@ pub fn build_l4_config_from_proto_with_lbs(
         }
     }
 
-    // Also add listener hostnames that have no routes (for rejection)
-    for lh in &config.tls_passthrough_listener_hostnames {
-        listeners_map
-            .entry(lh.clone())
-            .or_insert_with(|| ListenerBuild {
-                routes: HashMap::new(),
-                route_specs: HashMap::new(),
-                tls_mode: TlsMode::Passthrough,
-                cert: None,
-                listener_port: 0,
-            });
+    // Add TLS listeners from config.listeners that have no routes yet (for SNI rejection),
+    // preserving their exact listener_port so they never shadow listeners on other ports.
+    for listener in &config.listeners {
+        if listener.protocol == "TLS"
+            && let Ok(port) = u16::try_from(listener.port)
+            && port > 0
+            && !listener.hostname.is_empty()
+        {
+            listeners_map
+                .entry((port, listener.hostname.clone()))
+                .or_insert_with(|| ListenerBuild {
+                    routes: HashMap::new(),
+                    route_specs: HashMap::new(),
+                    tls_mode: TlsMode::Passthrough,
+                    cert: None,
+                });
+        }
     }
 
-    // Build per-listener config
-    for (hostname, build) in listeners_map {
+    // Backward compatibility: for snapshots/tests that populate
+    // tls_passthrough_listener_hostnames without config.listeners, register a
+    // wildcard-port (0) entry only if no port-scoped listener already covers lh.
+    for lh in &config.tls_passthrough_listener_hostnames {
+        if !listeners_map.keys().any(|(_, h)| h == lh) {
+            listeners_map.insert(
+                (0, lh.clone()),
+                ListenerBuild {
+                    routes: HashMap::new(),
+                    route_specs: HashMap::new(),
+                    tls_mode: TlsMode::Passthrough,
+                    cert: None,
+                },
+            );
+        }
+    }
+
+    // Build per-listener config in deterministic (port, hostname) order
+    for ((listener_port, hostname), build) in listeners_map {
         l4.tls_listeners.push(TlsPassthroughListener {
             hostname,
             routes: build.routes,
             tls_mode: build.tls_mode,
             cert: build.cert,
-            listener_port: build.listener_port,
+            listener_port,
         });
     }
+    l4.tls_listeners.sort_by(|a, b| {
+        a.listener_port
+            .cmp(&b.listener_port)
+            .then_with(|| a.hostname.cmp(&b.hostname))
+    });
 
     l4.tcp_proxy = l4_targets(&config.tcp_proxy_routes);
     l4.udp_proxy = l4_targets(&config.udp_proxy_routes);
@@ -6920,5 +6945,96 @@ mod tests {
             }
             other => panic!("expected Passthrough, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_build_l4_config_scopes_tls_hostname_precedence_by_listener_port() {
+        use crate::l4_proxy::{MuxDecision, sni_mux_decision_for_port};
+
+        let config = minkgw_types::CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            version: 1,
+            listeners: vec![
+                minkgw_types::Listener {
+                    name: "tls-443".into(),
+                    port: 443,
+                    protocol: "TLS".into(),
+                    hostname: "abc.example.com".into(),
+                    ..Default::default()
+                },
+                minkgw_types::Listener {
+                    name: "tls-8443".into(),
+                    port: 8443,
+                    protocol: "TLS".into(),
+                    hostname: "abc.example.com".into(),
+                    ..Default::default()
+                },
+                minkgw_types::Listener {
+                    name: "tls-9443-empty".into(),
+                    port: 9443,
+                    protocol: "TLS".into(),
+                    hostname: "abc.example.com".into(),
+                    ..Default::default()
+                },
+            ],
+            tls_passthrough_listener_hostnames: vec!["abc.example.com".into()],
+            tls_passthrough_routes: vec![
+                minkgw_types::TlsPassthroughRoute {
+                    sni_hostnames: vec!["abc.example.com".into()],
+                    route_hostnames: vec!["*.example.com".into()],
+                    backend_namespace: "ns".into(),
+                    backend_service: "svc-443-wild".into(),
+                    backend_port: 443,
+                    listener_name: "tls-443".into(),
+                    listener_hostname: "abc.example.com".into(),
+                    tls_mode: "Passthrough".into(),
+                    listener_port: 443,
+                    ..Default::default()
+                },
+                minkgw_types::TlsPassthroughRoute {
+                    sni_hostnames: vec!["abc.example.com".into()],
+                    route_hostnames: vec!["*.example.com".into()],
+                    backend_namespace: "ns".into(),
+                    backend_service: "svc-8443-wild".into(),
+                    backend_port: 443,
+                    listener_name: "tls-8443".into(),
+                    listener_hostname: "abc.example.com".into(),
+                    tls_mode: "Passthrough".into(),
+                    listener_port: 8443,
+                    ..Default::default()
+                },
+                minkgw_types::TlsPassthroughRoute {
+                    sni_hostnames: vec!["abc.example.com".into()],
+                    route_hostnames: vec!["abc.example.com".into()],
+                    backend_namespace: "ns".into(),
+                    backend_service: "svc-8443-exact".into(),
+                    backend_port: 443,
+                    listener_name: "tls-8443".into(),
+                    listener_hostname: "abc.example.com".into(),
+                    tls_mode: "Passthrough".into(),
+                    listener_port: 8443,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let l4 = build_l4_config_from_proto(&config);
+
+        match sni_mux_decision_for_port(&l4, Some("abc.example.com"), 443) {
+            MuxDecision::Passthrough { service, .. } => assert_eq!(service, "svc-443-wild"),
+            other => panic!("expected Passthrough on port 443, got {other:?}"),
+        }
+        match sni_mux_decision_for_port(&l4, Some("abc.example.com"), 8443) {
+            MuxDecision::Passthrough { service, .. } => assert_eq!(service, "svc-8443-exact"),
+            other => panic!("expected Passthrough on port 8443, got {other:?}"),
+        }
+        assert!(
+            matches!(
+                sni_mux_decision_for_port(&l4, Some("abc.example.com"), 9443),
+                MuxDecision::Reject
+            ),
+            "empty TLS listener on port 9443 must reject without shadowing 443 or 8443"
+        );
     }
 }

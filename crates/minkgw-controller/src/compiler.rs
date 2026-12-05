@@ -11,7 +11,7 @@ use minkgw_types::*;
 
 use crate::store::{
     ConfigStore, GatewayState, HTTPFilterState, HTTPRouteRuleState, HTTPRouteState, L4RouteState,
-    NamespacedName, ParentRefState, ServiceKey, TLSRouteState,
+    NamespacedName, ServiceKey, TLSRouteState,
 };
 
 /// The Gateway a parentRef ultimately belongs to: the Gateway itself, or the
@@ -1044,129 +1044,140 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         }
     }
 
-    // Compile TLS passthrough routes.
-    // The compiler re-evaluates parent ref binding directly from the gateway store,
-    // NOT from the reconciler's `accepted` flag. This eliminates race conditions
-    // where the TLSRoute reconciler runs before its Gateway is in the store.
+    // Compile TLS routes per (accepted parent_ref, matching accepted TLS listener)
+    // attachment so routes targeting multiple listeners compute independent
+    // hostname intersections and emit one entry per attachment.
     let mut tls_passthrough_routes = Vec::new();
     for (_key, tr) in &tls_routes {
-        // Try each parent ref — find the first one whose gateway+listener exists in the store
-        let resolved = tr.parent_refs.iter().find_map(|pr| {
+        let mut seen_listeners: std::collections::HashSet<(String, String, String)> =
+            std::collections::HashSet::new();
+        let route_ns_labels = store
+            .namespace_labels
+            .get(&tr.namespace)
+            .map(|v| v.value().clone())
+            .unwrap_or_default();
+
+        for parent_ref in tr.parent_refs.iter().filter(|pr| pr.accepted) {
             let gw_key = NamespacedName {
-                namespace: pr.gateway_namespace.clone(),
-                name: pr.gateway_name.clone(),
+                namespace: parent_ref.gateway_namespace.clone(),
+                name: parent_ref.gateway_name.clone(),
             };
-            let gw = gw_map.get(&gw_key)?;
+            let Some(gw) = gw_map.get(&gw_key) else {
+                continue;
+            };
 
-            let listener = if let Some(ref sn) = pr.section_name {
-                gw.listeners
-                    .iter()
-                    .find(|l| l.name == *sn && l.protocol == "TLS" && l.accepted)
-            } else {
-                // No sectionName: find the TLS listener whose hostname best matches
-                let tls_listeners: Vec<_> = gw
-                    .listeners
-                    .iter()
-                    .filter(|l| l.protocol == "TLS" && l.accepted)
-                    .collect();
-                if tls_listeners.len() <= 1 {
-                    tls_listeners.into_iter().next()
-                } else {
-                    tls_listeners.into_iter().find(|l| {
-                        if let Some(ref lh) = l.hostname {
-                            tr.hostnames.iter().any(|rh| {
-                                crate::reconcilers::tls_route::hostname_matches_pub(lh, rh)
-                            })
-                        } else {
-                            true // empty hostname matches all
-                        }
-                    })
+            for listener in gw.listeners.iter().filter(|l| {
+                l.protocol == "TLS"
+                    && l.accepted
+                    && parent_ref
+                        .section_name
+                        .as_deref()
+                        .is_none_or(|sn| sn == l.name)
+                    && parent_ref.port.is_none_or(|p| p == l.port)
+            }) {
+                if !crate::reconcilers::http_route::namespace_allowed(
+                    &listener.allowed_routes,
+                    &tr.namespace,
+                    &gw.namespace,
+                    &route_ns_labels,
+                ) {
+                    continue;
                 }
-            };
 
-            listener.map(|l| (pr, l.clone()))
-        });
+                // Compute effective hostnames strictly for THIS listener.
+                let effective_pairs = compute_effective_hostnames_with_source(
+                    std::slice::from_ref(&listener.hostname),
+                    &tr.hostnames,
+                );
+                if effective_pairs.is_empty() {
+                    continue;
+                }
 
-        let (parent_ref, listener) = match resolved {
-            Some((pr, l)) => (pr, l),
-            None => continue, // No matching gateway+listener found in store
-        };
+                if !seen_listeners.insert((
+                    parent_ref.gateway_namespace.clone(),
+                    parent_ref.gateway_name.clone(),
+                    listener.name.clone(),
+                )) {
+                    continue;
+                }
 
-        let listener_name = parent_ref.section_name.clone().unwrap_or_default();
-        let listener_hostname = listener.hostname.clone().unwrap_or_default();
-        let listener_port = listener.port as u32;
-        let tls_mode = listener
-            .tls_mode
-            .clone()
-            .unwrap_or_else(|| "Passthrough".to_string());
+                let listener_name = parent_ref
+                    .section_name
+                    .clone()
+                    .unwrap_or_else(|| listener.name.clone());
+                let listener_hostname = listener.hostname.clone().unwrap_or_default();
+                let listener_port = listener.port as u32;
+                let tls_mode = listener
+                    .tls_mode
+                    .clone()
+                    .unwrap_or_else(|| "Passthrough".to_string());
 
-        // For Terminate mode, resolve cert data from the listener's certificateRef Secret
-        let (cert_pem, key_pem) = if tls_mode == "Terminate" {
-            listener
-                .tls_cert_refs
-                .first()
-                .and_then(|(ns, name)| {
-                    let secret_key = NamespacedName {
-                        namespace: ns.clone(),
-                        name: name.clone(),
-                    };
-                    store.secrets.get(&secret_key).and_then(|secret| {
-                        let cert = secret.data.get("tls.crt")?.clone();
-                        let key = secret.data.get("tls.key")?.clone();
-                        Some((cert, key))
-                    })
-                })
-                .unwrap_or_default()
-        } else {
-            (String::new(), String::new())
-        };
+                // For Terminate mode, resolve cert data from the listener's certificateRef Secret
+                let (cert_pem, key_pem) = if tls_mode == "Terminate" {
+                    listener
+                        .tls_cert_refs
+                        .first()
+                        .and_then(|(ns, name)| {
+                            let secret_key = NamespacedName {
+                                namespace: ns.clone(),
+                                name: name.clone(),
+                            };
+                            store.secrets.get(&secret_key).and_then(|secret| {
+                                let cert = secret.data.get("tls.crt")?.clone();
+                                let key = secret.data.get("tls.key")?.clone();
+                                Some((cert, key))
+                            })
+                        })
+                        .unwrap_or_default()
+                } else {
+                    (String::new(), String::new())
+                };
 
-        // Compute effective hostnames and originating route hostnames by
-        // intersecting route hostnames with listener hostnames.
-        let effective_pairs = compute_effective_hostnames_tls_with_source(tr, &gw_map);
-        let (effective_hostnames, effective_route_hostnames): (Vec<String>, Vec<String>) =
-            effective_pairs.into_iter().unzip();
+                let (effective_hostnames, effective_route_hostnames): (Vec<String>, Vec<String>) =
+                    effective_pairs.into_iter().unzip();
 
-        if let Some(backend) = tr.backend_refs.first() {
-            backend_keys.insert(ServiceKey {
-                namespace: backend.namespace.clone(),
-                name: backend.name.clone(),
-                port: backend.port,
-            });
+                if let Some(backend) = tr.backend_refs.first() {
+                    backend_keys.insert(ServiceKey {
+                        namespace: backend.namespace.clone(),
+                        name: backend.name.clone(),
+                        port: backend.port,
+                    });
 
-            tls_passthrough_routes.push(TlsPassthroughRoute {
-                sni_hostnames: effective_hostnames,
-                route_hostnames: effective_route_hostnames,
-                backend_service: backend.name.clone(),
-                backend_port: backend.port as u32,
-                listener_name: listener_name.clone(),
-                listener_hostname: listener_hostname.clone(),
-                tls_mode: tls_mode.clone(),
-                cert_pem: cert_pem.clone(),
-                key_pem: key_pem.clone(),
-                listener_port,
-                gateway_namespace: parent_ref.gateway_namespace.clone(),
-                gateway_name: parent_ref.gateway_name.clone(),
-                backend_namespace: backend.namespace.clone(),
-            });
-        } else if !effective_hostnames.is_empty() {
-            // No backend but route has effective hostnames — register SNI so the
-            // mux rejects instead of forwarding to the HTTPS service
-            tls_passthrough_routes.push(TlsPassthroughRoute {
-                sni_hostnames: effective_hostnames,
-                route_hostnames: effective_route_hostnames,
-                backend_service: String::new(),
-                backend_port: 0,
-                listener_name: listener_name.clone(),
-                listener_hostname: listener_hostname.clone(),
-                tls_mode: tls_mode.clone(),
-                cert_pem: cert_pem.clone(),
-                key_pem: key_pem.clone(),
-                listener_port,
-                gateway_namespace: parent_ref.gateway_namespace.clone(),
-                gateway_name: parent_ref.gateway_name.clone(),
-                backend_namespace: String::new(),
-            });
+                    tls_passthrough_routes.push(TlsPassthroughRoute {
+                        sni_hostnames: effective_hostnames,
+                        route_hostnames: effective_route_hostnames,
+                        backend_service: backend.name.clone(),
+                        backend_port: backend.port as u32,
+                        listener_name,
+                        listener_hostname,
+                        tls_mode,
+                        cert_pem,
+                        key_pem,
+                        listener_port,
+                        gateway_namespace: parent_ref.gateway_namespace.clone(),
+                        gateway_name: parent_ref.gateway_name.clone(),
+                        backend_namespace: backend.namespace.clone(),
+                    });
+                } else {
+                    // No backend but route has effective hostnames — register SNI so the
+                    // mux rejects instead of forwarding to the HTTPS service
+                    tls_passthrough_routes.push(TlsPassthroughRoute {
+                        sni_hostnames: effective_hostnames,
+                        route_hostnames: effective_route_hostnames,
+                        backend_service: String::new(),
+                        backend_port: 0,
+                        listener_name,
+                        listener_hostname,
+                        tls_mode,
+                        cert_pem,
+                        key_pem,
+                        listener_port,
+                        gateway_namespace: parent_ref.gateway_namespace.clone(),
+                        gateway_name: parent_ref.gateway_name.clone(),
+                        backend_namespace: String::new(),
+                    });
+                }
+            }
         }
     }
 
@@ -1423,8 +1434,9 @@ fn compile_l4_routes(
 /// - Both unset → `*`
 ///
 /// Shared helper: collect listener hostnames from parent refs, filtered by protocol.
+#[cfg(test)]
 fn collect_listener_hostnames(
-    parent_refs: &[ParentRefState],
+    parent_refs: &[crate::store::ParentRefState],
     gw_map: &HashMap<NamespacedName, GatewayState>,
     protocol_filter: &[&str],
 ) -> Vec<Option<String>> {
@@ -1481,16 +1493,6 @@ fn cmp_route_age(
     .then_with(|| a_key.name.cmp(&b_key.name))
 }
 
-fn route_hostname_specificity(hostname: &str) -> u32 {
-    if hostname.is_empty() || hostname == "*" {
-        1
-    } else if let Some(suffix) = hostname.strip_prefix("*.") {
-        1000 + suffix.len() as u32
-    } else {
-        10_000 + hostname.len() as u32
-    }
-}
-
 /// Shared helper: compute effective hostnames by intersecting route hostnames
 /// with listener hostnames, tracking the originating (most specific) route
 /// hostname for each effective hostname (`GatewayRouteHostnameIntersectionPrecedence`).
@@ -1514,7 +1516,9 @@ fn compute_effective_hostnames_with_source(
             v.insert(source);
         }
         std::collections::btree_map::Entry::Occupied(mut o) => {
-            if route_hostname_specificity(&source) > route_hostname_specificity(o.get()) {
+            if minkgw_types::route_hostname_specificity(&source)
+                > minkgw_types::route_hostname_specificity(o.get())
+            {
                 o.insert(source);
             }
         }
@@ -1563,14 +1567,6 @@ fn compute_effective_hostnames(
         .into_iter()
         .map(|(h, _)| h)
         .collect()
-}
-
-fn compute_effective_hostnames_tls_with_source(
-    tr: &TLSRouteState,
-    gw_map: &HashMap<NamespacedName, GatewayState>,
-) -> Vec<(String, String)> {
-    let listener_hostnames = collect_listener_hostnames(&tr.parent_refs, gw_map, &["TLS"]);
-    compute_effective_hostnames_with_source(&listener_hostnames, &tr.hostnames)
 }
 
 /// Pick the oldest of two BackendTLSPolicy candidates by creation_timestamp.
@@ -1974,10 +1970,14 @@ fn compile_http_rule(
     result
 }
 
-/// Compute an order-independent fingerprint for a CompiledConfig.
-/// Uses wrapping-add of per-element proto-encoded hashes so DashMap iteration
-/// order doesn't matter. This replaces the clone+sort+compare pattern —
-/// zero clones, O(n) hashing during compilation.
+/// Compute a fingerprint for a CompiledConfig.
+///
+/// Order-sensitive for precedence-ordered route collections (`routes` and
+/// `tls_passthrough_routes`) so creationTimestamp/tie-break flips always publish
+/// an updated config, while remaining order-independent (wrapping-add) for
+/// unordered collections (`backends`, `listeners`, `tcp_proxy_routes`,
+/// `udp_proxy_routes`, `tls_passthrough_listener_hostnames`,
+/// `gateway_backend_tls`).
 pub(crate) fn config_fingerprint(config: &CompiledConfig) -> u64 {
     use prost::Message;
     use std::collections::hash_map::DefaultHasher;
@@ -1993,21 +1993,28 @@ pub(crate) fn config_fingerprint(config: &CompiledConfig) -> u64 {
         hash_bytes(&msg.encode_to_vec())
     }
 
-    // Order-independent: wrapping add of individual hashes.
-    // Same set of elements in any order → same fingerprint.
-    let mut fp: u64 = 0;
-    for r in &config.routes {
-        fp = fp.wrapping_add(hash_msg(r));
+    fn hash_ordered_msgs<M: Message>(tag: &[u8], msgs: &[M]) -> u64 {
+        let mut h = DefaultHasher::new();
+        tag.hash(&mut h);
+        msgs.len().hash(&mut h);
+        for msg in msgs {
+            msg.encode_to_vec().hash(&mut h);
+        }
+        h.finish()
     }
+
+    let mut fp: u64 = 0;
+    fp = fp.wrapping_add(hash_ordered_msgs(b"routes", &config.routes));
     for b in &config.backends {
         fp = fp.wrapping_add(hash_msg(b));
     }
     for l in &config.listeners {
         fp = fp.wrapping_add(hash_msg(l));
     }
-    for t in &config.tls_passthrough_routes {
-        fp = fp.wrapping_add(hash_msg(t));
-    }
+    fp = fp.wrapping_add(hash_ordered_msgs(
+        b"tls_passthrough_routes",
+        &config.tls_passthrough_routes,
+    ));
     for t in &config.tcp_proxy_routes {
         fp = fp.wrapping_add(hash_msg(t));
     }
@@ -9459,5 +9466,294 @@ mod tests {
                 .map(String::as_str),
             Some("ok")
         );
+    }
+
+    #[test]
+    fn test_config_fingerprint_reflects_route_precedence_order_and_keeps_unordered_collections_independent()
+     {
+        let ts = |secs: i64| {
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                k8s_openapi::jiff::Timestamp::from_second(secs).unwrap(),
+            ))
+        };
+
+        // 1. Two equally specific HTTPRoutes: recreating the older route with a later
+        // creationTimestamp flips the winner (svc-a -> svc-b) and must change both
+        // global config_fingerprint and Gateway-scoped fingerprint.
+        let http_store = empty_store();
+        let http_parent = setup_default_gateway(&http_store);
+        let mk_http = |ns: &str, svc: &str, secs: i64| HTTPRouteState {
+            namespace: ns.to_string(),
+            hostnames: vec!["same.example.com".to_string()],
+            parent_refs: vec![http_parent.clone()],
+            rules: vec![HTTPRouteRuleState {
+                matches: vec![HTTPRouteMatchState {
+                    path: Some(("/path".to_string(), "Prefix".to_string())),
+                    headers: vec![],
+                    method: None,
+                    query_params: vec![],
+                }],
+                filters: vec![],
+                backend_refs: vec![BackendRefState {
+                    namespace: ns.to_string(),
+                    name: svc.to_string(),
+                    port: 8080,
+                    weight: 1,
+                    filters: vec![],
+                }],
+                request_timeout_ms: None,
+                backend_request_timeout_ms: None,
+                retry: None,
+            }],
+            generation: 1,
+            creation_timestamp: ts(secs),
+        };
+        let http_a_key = NamespacedName {
+            namespace: "default".into(),
+            name: "route-a".into(),
+        };
+        let http_b_key = NamespacedName {
+            namespace: "default".into(),
+            name: "route-b".into(),
+        };
+        http_store
+            .http_routes
+            .insert(http_a_key.clone(), mk_http("default", "svc-a", 100));
+        http_store
+            .http_routes
+            .insert(http_b_key.clone(), mk_http("default", "svc-b", 200));
+
+        let cfg_before = compile_config(&http_store);
+        assert_eq!(cfg_before.routes.len(), 2);
+        assert_eq!(cfg_before.routes[0].service_name, "svc-a");
+        let fp_before = config_fingerprint(&cfg_before);
+        let slice_before = scope_config(&cfg_before, "default", "test-gw").fingerprint;
+
+        // Recreate route-a with a later timestamp than route-b -> svc-b moves first.
+        http_store
+            .http_routes
+            .insert(http_a_key, mk_http("default", "svc-a", 300));
+        let cfg_after = compile_config(&http_store);
+        assert_eq!(cfg_after.routes.len(), 2);
+        assert_eq!(cfg_after.routes[0].service_name, "svc-b");
+        let fp_after = config_fingerprint(&cfg_after);
+        let slice_after = scope_config(&cfg_after, "default", "test-gw").fingerprint;
+        assert_ne!(
+            fp_before, fp_after,
+            "swapping HTTPRoute precedence order must change config_fingerprint"
+        );
+        assert_ne!(
+            slice_before, slice_after,
+            "swapping HTTPRoute precedence order must change Gateway slice fingerprint"
+        );
+
+        // 2. Two equally specific TLSRoutes: recreating the older route with a later
+        // timestamp flips tls_passthrough_routes order and must change config_fingerprint.
+        let tls_store = empty_store();
+        setup_tls_gateway(
+            &tls_store,
+            "default",
+            "tls-gw",
+            "tls",
+            Some("abc.example.com"),
+        );
+        let mk_tls = |svc: &str, secs: i64| TLSRouteState {
+            namespace: "default".into(),
+            hostnames: vec!["*.example.com".into()],
+            parent_refs: vec![ParentRefState {
+                parent_kind: ParentKind::Gateway,
+                gateway_namespace: "default".into(),
+                gateway_name: "tls-gw".into(),
+                section_name: Some("tls".into()),
+                port: None,
+                accepted: true,
+                resolved_refs: true,
+                reject_reason: None,
+            }],
+            backend_refs: vec![BackendRefState {
+                namespace: "default".into(),
+                name: svc.into(),
+                port: 443,
+                weight: 1,
+                filters: vec![],
+            }],
+            generation: 1,
+            creation_timestamp: ts(secs),
+            resolved_reason: "ResolvedRefs".into(),
+        };
+        let tls_a_key = NamespacedName {
+            namespace: "default".into(),
+            name: "tls-a".into(),
+        };
+        let tls_b_key = NamespacedName {
+            namespace: "default".into(),
+            name: "tls-b".into(),
+        };
+        tls_store
+            .tls_routes
+            .insert(tls_a_key.clone(), mk_tls("tls-svc-a", 100));
+        tls_store
+            .tls_routes
+            .insert(tls_b_key, mk_tls("tls-svc-b", 200));
+
+        let tls_before = compile_config(&tls_store);
+        assert_eq!(
+            tls_before.tls_passthrough_routes[0].backend_service,
+            "tls-svc-a"
+        );
+        let tls_fp_before = config_fingerprint(&tls_before);
+
+        tls_store
+            .tls_routes
+            .insert(tls_a_key, mk_tls("tls-svc-a", 300));
+        let tls_after = compile_config(&tls_store);
+        assert_eq!(
+            tls_after.tls_passthrough_routes[0].backend_service,
+            "tls-svc-b"
+        );
+        let tls_fp_after = config_fingerprint(&tls_after);
+        assert_ne!(
+            tls_fp_before, tls_fp_after,
+            "swapping TLSRoute precedence order must change config_fingerprint"
+        );
+
+        // 3. Permuting unordered collections (backends, listeners) keeps the same fingerprint.
+        let mut permuted = cfg_after.clone();
+        permuted.backends.push(BackendGroup {
+            service_namespace: "ns".into(),
+            service_name: "svc-x".into(),
+            port: 8080,
+            ..Default::default()
+        });
+        permuted.backends.push(BackendGroup {
+            service_namespace: "ns".into(),
+            service_name: "svc-y".into(),
+            port: 8080,
+            ..Default::default()
+        });
+        permuted.listeners.push(Listener {
+            name: "l1".into(),
+            port: 81,
+            protocol: "HTTP".into(),
+            ..Default::default()
+        });
+        permuted.listeners.push(Listener {
+            name: "l2".into(),
+            port: 82,
+            protocol: "HTTP".into(),
+            ..Default::default()
+        });
+        let fp_orig = config_fingerprint(&permuted);
+        permuted.backends.reverse();
+        permuted.listeners.reverse();
+        let fp_rev = config_fingerprint(&permuted);
+        assert_eq!(
+            fp_orig, fp_rev,
+            "permuting unordered backends/listeners must preserve config_fingerprint"
+        );
+    }
+
+    #[test]
+    fn test_compile_tls_route_multiple_listeners_computes_per_attachment_hostnames() {
+        let store = empty_store();
+        let mk_listener = |name: &str, port: u16, hostname: &str| ListenerState {
+            name: name.to_string(),
+            port,
+            protocol: "TLS".to_string(),
+            hostname: Some(hostname.to_string()),
+            accepted: true,
+            conflicted: false,
+            resolved_refs: true,
+            allowed_routes: AllowedRoutesState {
+                namespaces_from: "Same".to_string(),
+                namespace_selector: None,
+            },
+            tls_cert_refs: vec![],
+            tls_mode: Some("Passthrough".to_string()),
+        };
+        store.gateways.insert(
+            NamespacedName {
+                namespace: "default".into(),
+                name: "multi-tls-gw".into(),
+            },
+            GatewayState {
+                name: "multi-tls-gw".into(),
+                namespace: "default".into(),
+                listeners: vec![
+                    mk_listener("tls-wc-443", 443, "*.example.com"),
+                    mk_listener("tls-exact-8443", 8443, "abc.example.com"),
+                    mk_listener("tls-other-9443", 9443, "*.other.com"),
+                ],
+                generation: 1,
+                allowed_listener_namespaces_from: None,
+                allowed_listener_match_labels: Vec::new(),
+            },
+        );
+
+        store.tls_routes.insert(
+            NamespacedName {
+                namespace: "default".into(),
+                name: "multi-attach-tls".into(),
+            },
+            TLSRouteState {
+                namespace: "default".into(),
+                hostnames: vec!["*.example.com".into(), "foo.other.com".into()],
+                parent_refs: vec![
+                    ParentRefState {
+                        parent_kind: ParentKind::Gateway,
+                        gateway_namespace: "default".into(),
+                        gateway_name: "multi-tls-gw".into(),
+                        section_name: Some("tls-wc-443".into()),
+                        port: None,
+                        accepted: true,
+                        resolved_refs: true,
+                        reject_reason: None,
+                    },
+                    ParentRefState {
+                        parent_kind: ParentKind::Gateway,
+                        gateway_namespace: "default".into(),
+                        gateway_name: "multi-tls-gw".into(),
+                        section_name: Some("tls-exact-8443".into()),
+                        port: None,
+                        accepted: true,
+                        resolved_refs: true,
+                        reject_reason: None,
+                    },
+                ],
+                backend_refs: vec![BackendRefState {
+                    namespace: "default".into(),
+                    name: "tls-backend".into(),
+                    port: 443,
+                    weight: 1,
+                    filters: vec![],
+                }],
+                generation: 1,
+                creation_timestamp: None,
+                resolved_reason: "ResolvedRefs".into(),
+            },
+        );
+
+        let config = compile_config(&store);
+        assert_eq!(config.tls_passthrough_routes.len(), 2);
+
+        let r443 = config
+            .tls_passthrough_routes
+            .iter()
+            .find(|r| r.listener_port == 443)
+            .expect("route on port 443");
+        assert_eq!(r443.listener_name, "tls-wc-443");
+        assert_eq!(r443.listener_hostname, "*.example.com");
+        assert_eq!(r443.sni_hostnames, vec!["*.example.com"]);
+        assert_eq!(r443.route_hostnames, vec!["*.example.com"]);
+
+        let r8443 = config
+            .tls_passthrough_routes
+            .iter()
+            .find(|r| r.listener_port == 8443)
+            .expect("route on port 8443");
+        assert_eq!(r8443.listener_name, "tls-exact-8443");
+        assert_eq!(r8443.listener_hostname, "abc.example.com");
+        assert_eq!(r8443.sni_hostnames, vec!["abc.example.com"]);
+        assert_eq!(r8443.route_hostnames, vec!["*.example.com"]);
     }
 }

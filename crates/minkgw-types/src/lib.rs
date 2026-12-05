@@ -49,3 +49,16 @@ pub use proto::minkgw::config::v1::*;
 /// must reject `1.x` dataplanes.
 pub const SCHEMA_VERSION: &str = "2.0.0";
 pub const SCHEMA_MAJOR: &str = "2";
+
+/// Hostname specificity score used by `GatewayRouteHostnameIntersectionPrecedence`
+/// across the controller and dataplane:
+/// exact hostname > more-specific wildcard (`*.a.b`) > less-specific wildcard (`*.b`) > empty/`*`.
+pub fn route_hostname_specificity(hostname: &str) -> u32 {
+    if hostname.is_empty() || hostname == "*" {
+        1
+    } else if let Some(suffix) = hostname.strip_prefix("*.") {
+        1000 + suffix.len() as u32
+    } else {
+        10_000 + hostname.len() as u32
+    }
+}
