@@ -406,7 +406,7 @@ pub(crate) fn resolve_gateway_tls(
 
 /// Returns None if the GatewayClass is not accepted (Gateway should be rejected).
 #[allow(clippy::too_many_arguments)] // mirrors the Gateway spec fields it evaluates
-fn evaluate_gateway(
+pub(crate) fn evaluate_gateway(
     name: &str,
     namespace: &str,
     generation: i64,
@@ -746,8 +746,9 @@ fn evaluate_gateway(
             generation,
         ));
 
-        // AllowedRoutes defaults. Parse selector.matchLabels when `Selector`
-        // mode is used so route reconcilers can filter by namespace labels.
+        // AllowedRoutes defaults. Preserve the full Kubernetes LabelSelector
+        // (`matchLabels` and `matchExpressions`) when `Selector` mode is used
+        // so route reconcilers can filter by namespace labels.
         let allowed_routes = l
             .allowed_routes
             .as_ref()
@@ -757,16 +758,7 @@ fn evaluate_gateway(
                     .as_ref()
                     .and_then(|ns| ns.from.clone())
                     .unwrap_or_else(|| "Same".to_string());
-                let namespace_selector = ar
-                    .namespaces
-                    .as_ref()
-                    .and_then(|ns| ns.selector.as_ref())
-                    .map(|sel| {
-                        sel.match_labels
-                            .as_ref()
-                            .map(|ml| ml.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-                            .unwrap_or_default()
-                    });
+                let namespace_selector = ar.namespaces.as_ref().and_then(|ns| ns.selector.clone());
                 AllowedRoutesState {
                     namespaces_from,
                     namespace_selector,
@@ -816,6 +808,40 @@ fn evaluate_gateway(
     };
 
     (gateway_state, per_listener_conditions, gc_accepted)
+}
+
+/// Count accepted `TLSRoute`s in `store` attached to `listener` on `gateway_key`.
+pub(crate) fn count_attached_tls_routes(
+    store: &ConfigStore,
+    gateway_key: &NamespacedName,
+    listener: &crate::store::ListenerState,
+) -> i64 {
+    store
+        .tls_routes
+        .iter()
+        .filter(|entry| {
+            let route = entry.value();
+            let route_ns_labels = store
+                .namespace_labels
+                .get(&route.namespace)
+                .map(|v| v.value().clone())
+                .unwrap_or_default();
+            route.parent_refs.iter().any(|pr| {
+                pr.gateway_namespace == gateway_key.namespace
+                    && pr.gateway_name == gateway_key.name
+                    && pr.accepted
+                    && crate::reconcilers::tls_route::tls_listener_allows_route(
+                        listener,
+                        pr.section_name.as_deref(),
+                        pr.port,
+                        &route.namespace,
+                        &gateway_key.namespace,
+                        &route_ns_labels,
+                        &route.hostnames,
+                    )
+            })
+        })
+        .count() as i64
 }
 
 /// How often a Gateway whose dataplane Service is not yet reachable re-probes
@@ -1052,41 +1078,9 @@ pub async fn reconcile_gateway(
                 .count() as i64;
 
             // Also count TLS routes attached to this listener
-            let attached_tls = ctx
-                .store
-                .tls_routes
-                .iter()
-                .filter(|entry| {
-                    let route = entry.value();
-                    let route_ns_labels = ctx
-                        .store
-                        .namespace_labels
-                        .get(&route.namespace)
-                        .map(|v| v.value().clone())
-                        .unwrap_or_default();
-                    route.parent_refs.iter().any(|pr| {
-                        if pr.gateway_namespace != gateway_key.namespace
-                            || pr.gateway_name != gateway_key.name
-                            || !pr.accepted
-                        {
-                            return false;
-                        }
-                        if let Some(li) = listener_info {
-                            crate::reconcilers::tls_route::tls_listener_allows_route(
-                                li,
-                                pr.section_name.as_deref(),
-                                pr.port,
-                                &route.namespace,
-                                &gateway_key.namespace,
-                                &route_ns_labels,
-                                &route.hostnames,
-                            )
-                        } else {
-                            false
-                        }
-                    })
-                })
-                .count() as i64;
+            let attached_tls = listener_info
+                .map(|li| count_attached_tls_routes(&ctx.store, &gateway_key, li))
+                .unwrap_or(0);
 
             // Also count TCP and UDP routes attached to this listener. Every
             // accepted route counts, including ones the compiler later drops as
@@ -2621,46 +2615,6 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         );
     }
 
-    /// Count TLS routes attached to a specific listener (test helper).
-    fn count_attached_tls_routes_for_listener(
-        store: &ConfigStore,
-        gateway_key: &NamespacedName,
-        listener: &crate::store::ListenerState,
-    ) -> i64 {
-        store
-            .tls_routes
-            .iter()
-            .filter(|entry| {
-                let route = entry.value();
-                route.parent_refs.iter().any(|pr| {
-                    if pr.gateway_namespace != gateway_key.namespace
-                        || pr.gateway_name != gateway_key.name
-                        || !pr.accepted
-                    {
-                        return false;
-                    }
-                    if let Some(ref sn) = pr.section_name {
-                        return sn == &listener.name;
-                    }
-                    if listener.protocol != "TLS" {
-                        return false;
-                    }
-                    // Hostname intersection
-                    if let Some(ref lh) = listener.hostname
-                        && !route.hostnames.is_empty()
-                        && !route
-                            .hostnames
-                            .iter()
-                            .any(|rh| crate::reconcilers::tls_route::hostname_matches_pub(lh, rh))
-                    {
-                        return false;
-                    }
-                    true
-                })
-            })
-            .count() as i64
-    }
-
     #[test]
     fn test_tls_attached_routes_mixed_termination_per_listener() {
         // Conformance: TLSRouteMixedTerminationSameNamespace
@@ -2772,16 +2726,154 @@ mlMFuOUI1YNH4Hyldg8G3cWE
 
         // Terminate listener should have 1 attached route (tls.example.com only)
         assert_eq!(
-            count_attached_tls_routes_for_listener(&store, &gw_key, &listener_terminate),
+            count_attached_tls_routes(&store, &gw_key, &listener_terminate),
             1,
             "Terminate listener (tls.example.com) should have 1 attached route"
         );
 
         // Passthrough listener should have 1 attached route (abc.example.com only)
         assert_eq!(
-            count_attached_tls_routes_for_listener(&store, &gw_key, &listener_passthrough),
+            count_attached_tls_routes(&store, &gw_key, &listener_passthrough),
             1,
             "Passthrough listener (abc.example.com) should have 1 attached route"
+        );
+    }
+
+    #[test]
+    fn test_count_attached_tls_routes_enforces_section_name_port_and_namespace_selector() {
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
+            LabelSelector, LabelSelectorRequirement,
+        };
+        use std::collections::BTreeMap;
+
+        let store = Arc::new(ConfigStore::new());
+        let gw_key = NamespacedName {
+            namespace: "gw-ns".to_string(),
+            name: "selector-gw".to_string(),
+        };
+
+        let mut listener = crate::store::ListenerState {
+            name: "tls-blue".to_string(),
+            port: 8443,
+            protocol: "TLS".to_string(),
+            hostname: Some("*.example.com".to_string()),
+            accepted: true,
+            conflicted: false,
+            resolved_refs: true,
+            allowed_routes: crate::store::AllowedRoutesState {
+                namespaces_from: "Selector".to_string(),
+                namespace_selector: Some(LabelSelector {
+                    match_labels: None,
+                    match_expressions: Some(vec![LabelSelectorRequirement {
+                        key: "team".to_string(),
+                        operator: "In".to_string(),
+                        values: Some(vec!["blue".to_string()]),
+                    }]),
+                }),
+            },
+            tls_cert_refs: vec![],
+            tls_mode: Some("Passthrough".to_string()),
+        };
+
+        store.namespace_labels.insert(
+            "ns-blue".to_string(),
+            BTreeMap::from([("team".to_string(), "blue".to_string())]),
+        );
+        store.namespace_labels.insert(
+            "ns-red".to_string(),
+            BTreeMap::from([("team".to_string(), "red".to_string())]),
+        );
+
+        // Matching sectionName + matching port (8443) + matching namespace -> COUNTED
+        store.tls_routes.insert(
+            NamespacedName {
+                namespace: "ns-blue".to_string(),
+                name: "ok-route".to_string(),
+            },
+            crate::store::TLSRouteState {
+                namespace: "ns-blue".to_string(),
+                hostnames: vec!["ok.example.com".to_string()],
+                parent_refs: vec![ParentRefState {
+                    parent_kind: ParentKind::Gateway,
+                    gateway_namespace: "gw-ns".to_string(),
+                    gateway_name: "selector-gw".to_string(),
+                    section_name: Some("tls-blue".to_string()),
+                    port: Some(8443),
+                    accepted: true,
+                    resolved_refs: true,
+                    reject_reason: None,
+                }],
+                backend_refs: vec![],
+                generation: 1,
+                creation_timestamp: None,
+                resolved_reason: "ResolvedRefs".to_string(),
+            },
+        );
+
+        // Matching sectionName, mismatched port (9443) -> NOT counted
+        store.tls_routes.insert(
+            NamespacedName {
+                namespace: "ns-blue".to_string(),
+                name: "wrong-port-route".to_string(),
+            },
+            crate::store::TLSRouteState {
+                namespace: "ns-blue".to_string(),
+                hostnames: vec!["bad-port.example.com".to_string()],
+                parent_refs: vec![ParentRefState {
+                    parent_kind: ParentKind::Gateway,
+                    gateway_namespace: "gw-ns".to_string(),
+                    gateway_name: "selector-gw".to_string(),
+                    section_name: Some("tls-blue".to_string()),
+                    port: Some(9443),
+                    accepted: true,
+                    resolved_refs: true,
+                    reject_reason: None,
+                }],
+                backend_refs: vec![],
+                generation: 1,
+                creation_timestamp: None,
+                resolved_reason: "ResolvedRefs".to_string(),
+            },
+        );
+
+        // Matching sectionName + port, disallowed namespace -> NOT counted
+        store.tls_routes.insert(
+            NamespacedName {
+                namespace: "ns-red".to_string(),
+                name: "disallowed-ns-route".to_string(),
+            },
+            crate::store::TLSRouteState {
+                namespace: "ns-red".to_string(),
+                hostnames: vec!["red.example.com".to_string()],
+                parent_refs: vec![ParentRefState {
+                    parent_kind: ParentKind::Gateway,
+                    gateway_namespace: "gw-ns".to_string(),
+                    gateway_name: "selector-gw".to_string(),
+                    section_name: Some("tls-blue".to_string()),
+                    port: Some(8443),
+                    accepted: true,
+                    resolved_refs: true,
+                    reject_reason: None,
+                }],
+                backend_refs: vec![],
+                generation: 1,
+                creation_timestamp: None,
+                resolved_reason: "ResolvedRefs".to_string(),
+            },
+        );
+
+        assert_eq!(
+            count_attached_tls_routes(&store, &gw_key, &listener),
+            1,
+            "only route matching sectionName, port, and Selector must count"
+        );
+
+        // Unaccepted listener must count zero routes
+        listener.accepted = false;
+        assert_eq!(
+            count_attached_tls_routes(&store, &gw_key, &listener),
+            0,
+            "unaccepted listener must report zero attached routes"
         );
     }
 

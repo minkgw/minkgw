@@ -174,8 +174,9 @@ pub fn evaluate_listener_set(
             protocol_claims.entry(l.port).or_insert(l.protocol.clone());
         }
 
-        // Parse allowedRoutes. `namespaces.selector.matchLabels` populates
-        // namespace_selector so route reconcilers can filter by ns labels.
+        // Parse allowedRoutes. Preserve the full Kubernetes LabelSelector
+        // (`matchLabels` and `matchExpressions`) so route reconcilers can
+        // filter by namespace labels.
         let allowed_routes = l
             .allowed_routes
             .as_ref()
@@ -185,16 +186,7 @@ pub fn evaluate_listener_set(
                     .as_ref()
                     .and_then(|ns| ns.from.clone())
                     .unwrap_or_else(|| "Same".to_string());
-                let namespace_selector = ar
-                    .namespaces
-                    .as_ref()
-                    .and_then(|ns| ns.selector.as_ref())
-                    .map(|sel| {
-                        sel.match_labels
-                            .as_ref()
-                            .map(|ml| ml.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-                            .unwrap_or_default()
-                    });
+                let namespace_selector = ar.namespaces.as_ref().and_then(|ns| ns.selector.clone());
                 AllowedRoutesState {
                     namespaces_from: from,
                     namespace_selector,
@@ -1047,9 +1039,13 @@ mod tests {
     fn namespace_allowed_selector_matches_labels() {
         use crate::reconcilers::http_route::namespace_allowed;
         use crate::store::AllowedRoutesState;
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
         let allowed = AllowedRoutesState {
             namespaces_from: "Selector".to_string(),
-            namespace_selector: Some(vec![("allowed".to_string(), "ns".to_string())]),
+            namespace_selector: Some(LabelSelector {
+                match_labels: Some(BTreeMap::from([("allowed".to_string(), "ns".to_string())])),
+                match_expressions: None,
+            }),
         };
         let mut labels = BTreeMap::new();
         labels.insert("allowed".to_string(), "ns".to_string());
@@ -1063,9 +1059,10 @@ mod tests {
     fn namespace_allowed_selector_empty_labels_match_all() {
         use crate::reconcilers::http_route::namespace_allowed;
         use crate::store::AllowedRoutesState;
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
         let allowed = AllowedRoutesState {
             namespaces_from: "Selector".to_string(),
-            namespace_selector: Some(Vec::new()),
+            namespace_selector: Some(LabelSelector::default()),
         };
         let labels = BTreeMap::new();
         assert!(namespace_allowed(&allowed, "any-ns", "gw-ns", &labels));
@@ -1081,6 +1078,143 @@ mod tests {
         };
         let labels = BTreeMap::new();
         assert!(!namespace_allowed(&allowed, "any-ns", "gw-ns", &labels));
+    }
+
+    #[test]
+    fn namespace_allowed_selector_match_expressions() {
+        use crate::reconcilers::http_route::namespace_allowed;
+        use crate::store::AllowedRoutesState;
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
+            LabelSelector, LabelSelectorRequirement,
+        };
+
+        // Combined In + NotIn + Exists + DoesNotExist + matchLabels
+        let allowed = AllowedRoutesState {
+            namespaces_from: "Selector".to_string(),
+            namespace_selector: Some(LabelSelector {
+                match_labels: Some(BTreeMap::from([("tier".to_string(), "app".to_string())])),
+                match_expressions: Some(vec![
+                    LabelSelectorRequirement {
+                        key: "team".to_string(),
+                        operator: "In".to_string(),
+                        values: Some(vec!["blue".to_string(), "teal".to_string()]),
+                    },
+                    LabelSelectorRequirement {
+                        key: "env".to_string(),
+                        operator: "NotIn".to_string(),
+                        values: Some(vec!["blocked".to_string()]),
+                    },
+                    LabelSelectorRequirement {
+                        key: "tenant".to_string(),
+                        operator: "Exists".to_string(),
+                        values: None,
+                    },
+                    LabelSelectorRequirement {
+                        key: "deprecated".to_string(),
+                        operator: "DoesNotExist".to_string(),
+                        values: None,
+                    },
+                ]),
+            }),
+        };
+
+        let matching = BTreeMap::from([
+            ("tier".to_string(), "app".to_string()),
+            ("team".to_string(), "blue".to_string()),
+            ("tenant".to_string(), "acme".to_string()),
+        ]);
+        // Notice "env" is absent -> NotIn matches
+        assert!(namespace_allowed(&allowed, "ns-ok", "gw-ns", &matching));
+
+        // Present env=staging -> NotIn matches
+        let mut with_env = matching.clone();
+        with_env.insert("env".to_string(), "staging".to_string());
+        assert!(namespace_allowed(&allowed, "ns-ok-env", "gw-ns", &with_env));
+
+        // env=blocked fails NotIn
+        let mut blocked = matching.clone();
+        blocked.insert("env".to_string(), "blocked".to_string());
+        assert!(!namespace_allowed(
+            &allowed,
+            "ns-blocked",
+            "gw-ns",
+            &blocked
+        ));
+
+        // team=red fails In
+        let mut wrong_team = matching.clone();
+        wrong_team.insert("team".to_string(), "red".to_string());
+        assert!(!namespace_allowed(&allowed, "ns-red", "gw-ns", &wrong_team));
+
+        // Missing tenant fails Exists
+        let mut no_tenant = matching.clone();
+        no_tenant.remove("tenant");
+        assert!(!namespace_allowed(
+            &allowed,
+            "ns-no-tenant",
+            "gw-ns",
+            &no_tenant
+        ));
+
+        // Present deprecated fails DoesNotExist
+        let mut deprecated = matching.clone();
+        deprecated.insert("deprecated".to_string(), "true".to_string());
+        assert!(!namespace_allowed(
+            &allowed,
+            "ns-deprecated",
+            "gw-ns",
+            &deprecated
+        ));
+
+        // Invalid/unknown constraints fail closed
+        let unknown_op = AllowedRoutesState {
+            namespaces_from: "Selector".to_string(),
+            namespace_selector: Some(LabelSelector {
+                match_labels: None,
+                match_expressions: Some(vec![LabelSelectorRequirement {
+                    key: "team".to_string(),
+                    operator: "Gt".to_string(),
+                    values: Some(vec!["1".to_string()]),
+                }]),
+            }),
+        };
+        assert!(!namespace_allowed(&unknown_op, "any", "gw-ns", &matching));
+
+        let empty_in_values = AllowedRoutesState {
+            namespaces_from: "Selector".to_string(),
+            namespace_selector: Some(LabelSelector {
+                match_labels: None,
+                match_expressions: Some(vec![LabelSelectorRequirement {
+                    key: "team".to_string(),
+                    operator: "NotIn".to_string(),
+                    values: Some(vec![]),
+                }]),
+            }),
+        };
+        assert!(!namespace_allowed(
+            &empty_in_values,
+            "any",
+            "gw-ns",
+            &matching
+        ));
+
+        let non_empty_exists = AllowedRoutesState {
+            namespaces_from: "Selector".to_string(),
+            namespace_selector: Some(LabelSelector {
+                match_labels: None,
+                match_expressions: Some(vec![LabelSelectorRequirement {
+                    key: "team".to_string(),
+                    operator: "Exists".to_string(),
+                    values: Some(vec!["unexpected".to_string()]),
+                }]),
+            }),
+        };
+        assert!(!namespace_allowed(
+            &non_empty_exists,
+            "any",
+            "gw-ns",
+            &matching
+        ));
     }
 
     #[test]

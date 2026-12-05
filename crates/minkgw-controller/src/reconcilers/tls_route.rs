@@ -1404,6 +1404,7 @@ mod tests {
 
     #[test]
     fn test_tls_route_selector_namespace_reconcile_and_compile() {
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
         use std::collections::BTreeMap;
 
         let store = ConfigStore::new();
@@ -1416,7 +1417,10 @@ mod tests {
         tls_listener.tls_mode = Some("Passthrough".to_string());
         tls_listener.allowed_routes = AllowedRoutesState {
             namespaces_from: "Selector".to_string(),
-            namespace_selector: Some(vec![("team".to_string(), "blue".to_string())]),
+            namespace_selector: Some(LabelSelector {
+                match_labels: Some(BTreeMap::from([("team".to_string(), "blue".to_string())])),
+                match_expressions: None,
+            }),
         };
 
         store.gateways.insert(
@@ -1558,6 +1562,188 @@ mod tests {
         assert_eq!(emitted.backend_namespace, "ns-blue");
         assert_eq!(emitted.backend_service, "svc-blue");
         assert_eq!(emitted.listener_port, 8443);
+    }
+
+    #[test]
+    fn test_tls_route_gateway_decoded_match_expressions_selector_end_to_end() {
+        use crate::store::{GatewayClassState, GatewayTlsState};
+        use std::collections::BTreeMap;
+
+        let store = ConfigStore::new();
+        store.gateway_classes.insert(
+            "minkgw".to_string(),
+            GatewayClassState {
+                accepted: true,
+                generation: 1,
+            },
+        );
+
+        // Decode a Gateway YAML/JSON payload whose TLS listener uses ONLY
+        // `selector.matchExpressions` (no `matchLabels`).
+        let gw: crate::gateway_types::Gateway = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {
+                "name": "expr-gw",
+                "namespace": "gw-ns",
+                "generation": 1
+            },
+            "spec": {
+                "gatewayClassName": "minkgw",
+                "listeners": [{
+                    "name": "tls-expr",
+                    "port": 8443,
+                    "protocol": "TLS",
+                    "hostname": "*.example.com",
+                    "tls": { "mode": "Passthrough" },
+                    "allowedRoutes": {
+                        "namespaces": {
+                            "from": "Selector",
+                            "selector": {
+                                "matchExpressions": [{
+                                    "key": "team",
+                                    "operator": "In",
+                                    "values": ["blue", "teal"]
+                                }]
+                            }
+                        }
+                    }
+                }]
+            }
+        }))
+        .unwrap();
+
+        let (gw_state, _, gc_accepted) = crate::reconcilers::gateway::evaluate_gateway(
+            "expr-gw",
+            "gw-ns",
+            1,
+            &gw.spec.gateway_class_name,
+            &gw.spec.listeners,
+            &GatewayTlsState::default(),
+            None,
+            Vec::new(),
+            &store,
+        );
+        assert!(gc_accepted);
+        assert!(
+            gw_state.listeners[0]
+                .allowed_routes
+                .namespace_selector
+                .as_ref()
+                .and_then(|s| s.match_expressions.as_ref())
+                .is_some_and(|exprs| exprs.len() == 1),
+            "evaluate_gateway must preserve matchExpressions in AllowedRoutesState"
+        );
+
+        let gw_key = NamespacedName {
+            namespace: "gw-ns".to_string(),
+            name: "expr-gw".to_string(),
+        };
+        store.gateways.insert(gw_key.clone(), gw_state.clone());
+
+        store.namespace_labels.insert(
+            "ns-blue".to_string(),
+            BTreeMap::from([("team".to_string(), "blue".to_string())]),
+        );
+        store.namespace_labels.insert(
+            "ns-teal".to_string(),
+            BTreeMap::from([("team".to_string(), "teal".to_string())]),
+        );
+        store.namespace_labels.insert(
+            "ns-red".to_string(),
+            BTreeMap::from([("team".to_string(), "red".to_string())]),
+        );
+
+        for (ns, svc) in [
+            ("ns-blue", "svc-blue"),
+            ("ns-teal", "svc-teal"),
+            ("ns-red", "svc-red"),
+            ("ns-empty", "svc-empty"),
+        ] {
+            store.endpoints.insert(
+                ServiceKey {
+                    namespace: ns.to_string(),
+                    name: svc.to_string(),
+                    port: 8443,
+                },
+                vec![BackendEndpoint {
+                    address: "10.0.0.30".to_string(),
+                    port: 8443,
+                }],
+            );
+        }
+
+        for (route_name, ns, host, svc, expect_accepted) in [
+            ("r-blue", "ns-blue", "blue.example.com", "svc-blue", true),
+            ("r-teal", "ns-teal", "teal.example.com", "svc-teal", true),
+            ("r-red", "ns-red", "red.example.com", "svc-red", false),
+            (
+                "r-empty",
+                "ns-empty",
+                "empty.example.com",
+                "svc-empty",
+                false,
+            ),
+        ] {
+            let route = make_tls_route(
+                route_name,
+                ns,
+                vec![ParentReference {
+                    name: "expr-gw".to_string(),
+                    namespace: Some("gw-ns".to_string()),
+                    section_name: Some("tls-expr".to_string()),
+                    port: Some(8443),
+                    ..Default::default()
+                }],
+                vec![host.to_string()],
+                vec![TLSBackendRef {
+                    name: svc.to_string(),
+                    port: Some(8443),
+                    ..Default::default()
+                }],
+            );
+            reconcile_tls_route_inner(&route, &store).unwrap();
+            let stored = store
+                .tls_routes
+                .get(&NamespacedName {
+                    namespace: ns.to_string(),
+                    name: route_name.to_string(),
+                })
+                .unwrap();
+            assert_eq!(
+                stored.parent_refs[0].accepted, expect_accepted,
+                "unexpected acceptance for {ns}/{route_name}"
+            );
+            if !expect_accepted {
+                assert_eq!(
+                    stored.parent_refs[0].reject_reason.as_deref(),
+                    Some("NotAllowedByListeners")
+                );
+            }
+        }
+
+        let compiled = crate::compiler::compile_config(&store);
+        let mut compiled_hosts: Vec<&str> = compiled
+            .tls_passthrough_routes
+            .iter()
+            .flat_map(|r| r.sni_hostnames.iter().map(|s| s.as_str()))
+            .collect();
+        compiled_hosts.sort();
+        assert_eq!(
+            compiled_hosts,
+            vec!["blue.example.com", "teal.example.com"],
+            "only matchExpressions-matching namespaces should compile"
+        );
+
+        assert_eq!(
+            crate::reconcilers::gateway::count_attached_tls_routes(
+                &store,
+                &gw_key,
+                &gw_state.listeners[0]
+            ),
+            2,
+            "Gateway status attachedRoutes must count exactly the two allowed namespaces"
+        );
     }
 
     #[test]

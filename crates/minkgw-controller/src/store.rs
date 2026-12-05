@@ -668,11 +668,11 @@ pub struct ListenerState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AllowedRoutesState {
     pub namespaces_from: String,
-    /// matchLabels for `namespaces.from: Selector`. `None` means no selector
-    /// was configured; `Some(vec)` lists the required (key, value) pairs that
-    /// the route's namespace labels must all contain. An empty `Some(vec)`
-    /// matches all namespaces (per K8s LabelSelector semantics).
-    pub namespace_selector: Option<Vec<(String, String)>>,
+    /// LabelSelector for `namespaces.from: Selector`. `None` means no selector
+    /// was configured; `Some(selector)` preserves both `matchLabels` and
+    /// `matchExpressions`. An empty `LabelSelector::default()` matches all
+    /// namespaces per Kubernetes LabelSelector semantics.
+    pub namespace_selector: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

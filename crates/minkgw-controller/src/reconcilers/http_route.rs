@@ -294,6 +294,48 @@ pub(crate) fn hostnames_compatible(
     false
 }
 
+/// Evaluate a Kubernetes `LabelSelector` (`matchLabels` and `matchExpressions`)
+/// against a resource's label map. All specified constraints are AND-ed, and an
+/// empty `LabelSelector` matches all resources per Kubernetes semantics.
+pub(crate) fn label_selector_matches(
+    selector: &k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector,
+    labels: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    if let Some(match_labels) = &selector.match_labels
+        && !match_labels
+            .iter()
+            .all(|(k, v)| labels.get(k).is_some_and(|rv| rv == v))
+    {
+        return false;
+    }
+    if let Some(exprs) = &selector.match_expressions {
+        for req in exprs {
+            let values = req.values.as_deref().unwrap_or(&[]);
+            let matched = match req.operator.as_str() {
+                "In" => {
+                    !values.is_empty()
+                        && labels
+                            .get(&req.key)
+                            .is_some_and(|rv| values.iter().any(|v| v == rv))
+                }
+                "NotIn" => {
+                    !values.is_empty()
+                        && !labels
+                            .get(&req.key)
+                            .is_some_and(|rv| values.iter().any(|v| v == rv))
+                }
+                "Exists" => values.is_empty() && labels.contains_key(&req.key),
+                "DoesNotExist" => values.is_empty() && !labels.contains_key(&req.key),
+                _ => false,
+            };
+            if !matched {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Check if route namespace is allowed by listener's allowedRoutes policy.
 ///
 /// `route_ns_labels` is the label map of the route's own namespace (needed for
@@ -312,11 +354,7 @@ pub(crate) fn namespace_allowed(
         "Selector" => match &allowed.namespace_selector {
             // No selector configured under Selector mode — reject (safe default).
             None => false,
-            // Empty matchLabels = match all (K8s LabelSelector semantics).
-            Some(labels) if labels.is_empty() => true,
-            Some(labels) => labels
-                .iter()
-                .all(|(k, v)| route_ns_labels.get(k).is_some_and(|rv| rv == v)),
+            Some(selector) => label_selector_matches(selector, route_ns_labels),
         },
         _ => false,
     }
