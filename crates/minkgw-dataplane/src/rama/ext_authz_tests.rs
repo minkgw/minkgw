@@ -481,6 +481,8 @@ async fn scenario_02_oidc_silent_refresh_on_200_ok() {
 
 #[tokio::test]
 async fn scenario_03_wif_api_http_and_grpc() {
+    use minkgw_types::proto::envoy::service::auth::v3::authorization_client::AuthorizationClient;
+
     let (auth_addr, auth_hits) = spawn_auth_grpc(Arc::new(|req| {
         Box::pin(async move {
             let headers = req
@@ -511,7 +513,11 @@ async fn scenario_03_wif_api_http_and_grpc() {
                     Ok(tonic::Response::new(denied_response(
                         7,
                         200,
-                        vec![envoy_hv("grpc-status", "7", None)],
+                        vec![
+                            envoy_hv("content-type", "application/grpc", None),
+                            envoy_hv("grpc-status", "7", None),
+                            envoy_hv("grpc-message", "forbidden", None),
+                        ],
                         "",
                     )))
                 } else {
@@ -526,7 +532,11 @@ async fn scenario_03_wif_api_http_and_grpc() {
                 Ok(tonic::Response::new(denied_response(
                     16,
                     200,
-                    vec![envoy_hv("grpc-status", "16", None)],
+                    vec![
+                        envoy_hv("content-type", "application/grpc", None),
+                        envoy_hv("grpc-status", "16", None),
+                        envoy_hv("grpc-message", "unauthenticated", None),
+                    ],
                     "",
                 )))
             } else {
@@ -540,39 +550,94 @@ async fn scenario_03_wif_api_http_and_grpc() {
         })
     }))
     .await;
-    let (backend_addr, backend_hits, captured) = spawn_upstream_backend().await;
+    let (http_backend_addr, http_backend_hits, http_captured) = spawn_upstream_backend().await;
 
-    let mut route = base_route("api", "wif-svc", backend_addr.port());
-    route.external_auth_filters = Arc::new(vec![grpc_filter("auth", "wif-bridge", 9001, 0)]);
+    let grpc_seen_subjects = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let grpc_seen_bg = Arc::clone(&grpc_seen_subjects);
+    let (grpc_backend_addr, grpc_backend_hits) = spawn_auth_grpc(Arc::new(move |req| {
+        let seen = Arc::clone(&grpc_seen_bg);
+        Box::pin(async move {
+            let subj = req
+                .metadata()
+                .get("x-wif-subject")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            seen.lock().await.push(subj);
+            Ok(tonic::Response::new(ok_response(OkHttpResponse::default())))
+        })
+    }))
+    .await;
 
-    let bucket = ListenerBucket {
-        listener_hostname: Arc::from("api.example.com"),
-        exact: [(
-            "api.example.com".to_string(),
-            HostRoutes {
-                exact_map: std::iter::empty().collect(),
-                rules: vec![route],
-                catch_all: None,
-            },
-        )]
-        .into_iter()
-        .collect(),
-        domain_wildcards: std::iter::empty().collect(),
-        catch_all: None,
-        external_auth_filters: Arc::new(Vec::new()),
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let wif_filter = Arc::new(vec![grpc_filter("auth", "wif-bridge", 9001, 0)]);
+    let make_bucket = || {
+        let mut grpc_route = base_route("api", "wif-grpc-svc", grpc_backend_addr.port());
+        grpc_route.path = Arc::from("/envoy.service.auth.v3.Authorization");
+        grpc_route.protocol = BackendProtocol::Grpc;
+        grpc_route.external_auth_filters = Arc::clone(&wif_filter);
+
+        let mut http_route = base_route("api", "wif-svc", http_backend_addr.port());
+        http_route.external_auth_filters = Arc::clone(&wif_filter);
+
+        ListenerBucket {
+            listener_hostname: Arc::from("api.example.com"),
+            exact: [(
+                "api.example.com".to_string(),
+                HostRoutes {
+                    exact_map: std::iter::empty().collect(),
+                    rules: vec![grpc_route, http_route],
+                    catch_all: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            domain_wildcards: std::iter::empty().collect(),
+            catch_all: None,
+            external_auth_filters: Arc::new(Vec::new()),
+        }
     };
 
     let mut snap = ProxySnapshot::default();
-    snap.listeners_by_port.insert(80, vec![bucket]);
+    snap.listeners_by_port.insert(80, vec![make_bucket()]);
+    snap.listeners_by_port
+        .insert(proxy_addr.port(), vec![make_bucket()]);
     snap.namespaced_lbs.insert(
         (Arc::from("auth"), Arc::from("wif-bridge"), 9001),
         Arc::new(Pool::new([auth_addr])),
     );
     snap.namespaced_lbs.insert(
-        (Arc::from("api"), Arc::from("wif-svc"), backend_addr.port()),
-        Arc::new(Pool::new([backend_addr])),
+        (
+            Arc::from("api"),
+            Arc::from("wif-svc"),
+            http_backend_addr.port(),
+        ),
+        Arc::new(Pool::new([http_backend_addr])),
     );
-    let proxy = proxy_with_snapshot(snap);
+    snap.namespaced_lbs.insert(
+        (
+            Arc::from("api"),
+            Arc::from("wif-grpc-svc"),
+            grpc_backend_addr.port(),
+        ),
+        Arc::new(Pool::new([grpc_backend_addr])),
+    );
+    let proxy = Arc::new(proxy_with_snapshot(snap));
+
+    let http_server = HttpServer::auto(Executor::default()).service(Arc::clone(&proxy));
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let svc = http_server.clone();
+            tokio::spawn(async move {
+                let _ = svc.serve(TcpStream::new(stream)).await;
+            });
+        }
+    });
 
     // HTTP unauthenticated -> 401 + WWW-Authenticate
     let req_http_unauth = Request::builder()
@@ -592,11 +657,11 @@ async fn scenario_03_wif_api_http_and_grpc() {
         Some("Bearer realm=\"wif\"")
     );
 
-    // gRPC unauthenticated -> HTTP 200 with grpc-status: 16
+    // Direct proxy response preserves both content-type: application/grpc and grpc-status
     let req_grpc_unauth = Request::builder()
         .method("POST")
         .version(Version::HTTP_2)
-        .uri("http://api.example.com/pkg.Svc/Call")
+        .uri("http://api.example.com/envoy.service.auth.v3.Authorization/Check")
         .header("content-type", "application/grpc")
         .body(Body::empty())
         .unwrap();
@@ -605,31 +670,19 @@ async fn scenario_03_wif_api_http_and_grpc() {
     assert_eq!(
         resp_grpc_16
             .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/grpc")
+    );
+    assert_eq!(
+        resp_grpc_16
+            .headers()
             .get("grpc-status")
             .and_then(|v| v.to_str().ok()),
         Some("16")
     );
 
-    // gRPC forbidden -> HTTP 200 with grpc-status: 7
-    let req_grpc_forbid = Request::builder()
-        .method("POST")
-        .version(Version::HTTP_2)
-        .uri("http://api.example.com/pkg.Svc/Call")
-        .header("content-type", "application/grpc")
-        .header("authorization", "Bearer forbidden-jwt")
-        .body(Body::empty())
-        .unwrap();
-    let resp_grpc_7 = proxy.handle(req_grpc_forbid).await;
-    assert_eq!(resp_grpc_7.status(), StatusCode::OK);
-    assert_eq!(
-        resp_grpc_7
-            .headers()
-            .get("grpc-status")
-            .and_then(|v| v.to_str().ok()),
-        Some("7")
-    );
-
-    // Valid Bearer -> 200 forwarded with x-wif-subject
+    // Valid HTTP Bearer -> 200 forwarded with x-wif-subject
     let req_valid = Request::builder()
         .method("GET")
         .version(Version::HTTP_11)
@@ -640,14 +693,56 @@ async fn scenario_03_wif_api_http_and_grpc() {
         .unwrap();
     let resp_ok = proxy.handle(req_valid).await;
     assert_eq!(resp_ok.status(), StatusCode::OK);
-    assert_eq!(auth_hits.load(Ordering::SeqCst), 4);
-    assert_eq!(backend_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(http_backend_hits.load(Ordering::SeqCst), 1);
     assert_eq!(
-        captured.lock().await[0]
+        http_captured.lock().await[0]
             .headers
             .get("x-wif-subject")
             .and_then(|v| v.to_str().ok()),
         Some("spiffe://cluster/sa/worker")
+    );
+
+    // Real downstream HTTP/2 tonic gRPC client over loopback
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{proxy_addr}"))
+        .unwrap()
+        .origin(http::Uri::from_static("http://api.example.com"))
+        .connect()
+        .await
+        .unwrap();
+    let mut grpc_client = AuthorizationClient::new(channel);
+
+    // 1. Unauthenticated gRPC -> Unauthenticated (code 16)
+    let err_unauth = grpc_client
+        .check(tonic::Request::new(CheckRequest::default()))
+        .await
+        .unwrap_err();
+    assert_eq!(err_unauth.code(), tonic::Code::Unauthenticated);
+    assert_eq!(err_unauth.message(), "unauthenticated");
+
+    // 2. Forbidden gRPC Bearer -> PermissionDenied (code 7)
+    let mut req_forbid = tonic::Request::new(CheckRequest::default());
+    req_forbid
+        .metadata_mut()
+        .insert("authorization", "Bearer forbidden-jwt".parse().unwrap());
+    let err_forbid = grpc_client.check(req_forbid).await.unwrap_err();
+    assert_eq!(err_forbid.code(), tonic::Code::PermissionDenied);
+    assert_eq!(err_forbid.message(), "forbidden");
+
+    // 3. Valid gRPC Bearer -> Allowed and forwarded with x-wif-subject to upstream gRPC backend
+    let mut req_grpc_ok = tonic::Request::new(CheckRequest::default());
+    req_grpc_ok
+        .metadata_mut()
+        .insert("authorization", "Bearer valid-wif-jwt".parse().unwrap());
+    grpc_client
+        .check(req_grpc_ok)
+        .await
+        .expect("valid WIF Bearer must succeed over loopback HTTP/2 gRPC");
+
+    assert_eq!(auth_hits.load(Ordering::SeqCst), 6);
+    assert_eq!(grpc_backend_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        grpc_seen_subjects.lock().await.as_slice(),
+        &["spiffe://cluster/sa/worker".to_string()]
     );
 }
 
@@ -1110,7 +1205,7 @@ async fn scenario_08_forward_body_cap_replay_and_h2_trailers() {
         );
     }
 
-    // 2. Body > maxSize (21 > 16) rejected with 413 without calling auth or backend.
+    // 2. Body > maxSize with Content-Length (21 > 16) rejected before buffering.
     let req_big = Request::builder()
         .method("POST")
         .version(Version::HTTP_11)
@@ -1121,20 +1216,56 @@ async fn scenario_08_forward_body_cap_replay_and_h2_trailers() {
         .unwrap();
     let resp_big = proxy.handle(req_big).await;
     assert_eq!(resp_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 3. Unknown-length streamed body (> 16 across two chunks, no Content-Length) rejected during collection.
+    let streamed = Body::from_stream(tokio_stream::iter([
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"0123456789")),
+        Ok(bytes::Bytes::from_static(b"01234567890")),
+    ]));
+    let req_stream_big = Request::builder()
+        .method("POST")
+        .version(Version::HTTP_11)
+        .uri("http://upload.example.com/ingest")
+        .header("host", "upload.example.com")
+        .body(streamed)
+        .unwrap();
+    let resp_stream_big = proxy.handle(req_stream_big).await;
+    assert_eq!(resp_stream_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
     assert_eq!(auth_hits.load(Ordering::SeqCst), 1);
     assert_eq!(backend_hits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
 async fn scenario_09_namespaced_backend_disambiguation() {
-    let (auth_a_addr, hits_a) = spawn_auth_grpc(Arc::new(|_| {
-        Box::pin(async {
-            Ok(tonic::Response::new(ok_response(OkHttpResponse {
-                headers: vec![envoy_hv("x-auth-ns", "ns-a", None)],
-                ..Default::default()
-            })))
-        })
-    }))
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.clone().self_signed(&ca_key).unwrap();
+    let ca_issuer = rcgen::Issuer::new(ca_params, &ca_key);
+
+    let mut leaf_params =
+        rcgen::CertificateParams::new(vec!["bridge-a.auth.local".to_string()]).unwrap();
+    leaf_params.is_ca = rcgen::IsCa::ExplicitNoCa;
+    leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_issuer).unwrap();
+
+    // ns-a speaks verified TLS; ns-b uses plaintext — proves policy lookup is namespaced too.
+    let (auth_a_addr, hits_a) = spawn_auth_tls_grpc(
+        leaf_cert.pem(),
+        leaf_key.serialize_pem(),
+        Arc::new(|_| {
+            Box::pin(async {
+                Ok(tonic::Response::new(ok_response(OkHttpResponse {
+                    headers: vec![envoy_hv("x-auth-ns", "ns-a", None)],
+                    ..Default::default()
+                })))
+            })
+        }),
+    )
     .await;
     let (auth_b_addr, hits_b) = spawn_auth_grpc(Arc::new(|_| {
         Box::pin(async {
@@ -1189,6 +1320,15 @@ async fn scenario_09_namespaced_backend_disambiguation() {
     snap.namespaced_lbs.insert(
         (Arc::from("ns-b"), Arc::from("identity-bridge"), 9001),
         Arc::new(Pool::new([auth_b_addr])),
+    );
+    snap.backend_tls.insert(
+        (Arc::from("ns-a"), Arc::from("identity-bridge"), 9001),
+        BackendTlsEntry::Valid(Arc::new(BackendTlsInfo {
+            ca_certs_der: Arc::new(vec![ca_cert.der().to_vec()]),
+            hostname: Arc::from("bridge-a.auth.local"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        })),
     );
     snap.namespaced_lbs.insert(
         (Arc::from("default"), Arc::from("app"), backend_addr.port()),
