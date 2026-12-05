@@ -10733,11 +10733,12 @@ mod tests {
             },
         );
 
-        // Bound HTTPRoute rejected via UnsupportedValue compiles ONLY the broken rule.
+        // Partially-invalid accepted HTTPRoute compiles BOTH the fail-closed broken rule
+        // AND its healthy sibling rule.
         store.http_routes.insert(
             NamespacedName {
                 namespace: "apps".to_string(),
-                name: "hr-unsupported".to_string(),
+                name: "hr-partially-invalid".to_string(),
             },
             HTTPRouteState {
                 namespace: "apps".to_string(),
@@ -10748,9 +10749,9 @@ mod tests {
                     gateway_name: "gw".to_string(),
                     section_name: Some("wildcard".to_string()),
                     port: None,
-                    accepted: false,
+                    accepted: true,
                     resolved_refs: true,
-                    reject_reason: Some("UnsupportedValue".to_string()),
+                    reject_reason: None,
                 }],
                 rules: vec![
                     HTTPRouteRuleState {
@@ -10794,6 +10795,45 @@ mod tests {
                         retry: None,
                     },
                 ],
+                generation: 1,
+                creation_timestamp: None,
+            },
+        );
+
+        // Fully-invalid bound HTTPRoute rejected via UnsupportedValue still compiles fail-closed.
+        store.http_routes.insert(
+            NamespacedName {
+                namespace: "apps".to_string(),
+                name: "hr-all-unsupported".to_string(),
+            },
+            HTTPRouteState {
+                namespace: "apps".to_string(),
+                hostnames: vec!["allbad.example.com".to_string()],
+                parent_refs: vec![ParentRefState {
+                    parent_kind: ParentKind::Gateway,
+                    gateway_namespace: "infra".to_string(),
+                    gateway_name: "gw".to_string(),
+                    section_name: Some("wildcard".to_string()),
+                    port: None,
+                    accepted: false,
+                    resolved_refs: true,
+                    reject_reason: Some("UnsupportedValue".to_string()),
+                }],
+                rules: vec![HTTPRouteRuleState {
+                    matches: vec![HTTPRouteMatchState {
+                        path: Some(("/all-broken".to_string(), "PathPrefix".to_string())),
+                        headers: vec![],
+                        method: None,
+                        query_params: vec![],
+                    }],
+                    filters: vec![HTTPFilterState::ExternalAuth(
+                        ExternalAuthFilterState::fail_closed_sentinel(),
+                    )],
+                    backend_refs: vec![],
+                    request_timeout_ms: None,
+                    backend_request_timeout_ms: None,
+                    retry: None,
+                }],
                 generation: 1,
                 creation_timestamp: None,
             },
@@ -10858,8 +10898,25 @@ mod tests {
             "NotAllowed ListenerSet must not compile"
         );
 
-        assert_eq!(cfg.routes.len(), 1);
-        assert_eq!(cfg.routes[0].paths[0].path, "/broken");
-        assert!(cfg.routes[0].external_auth_filters[0].fail_closed_invalid);
+        assert_eq!(cfg.routes.len(), 3);
+        let broken = cfg
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == "/broken")
+            .unwrap();
+        assert!(broken.external_auth_filters[0].fail_closed_invalid);
+        let sibling = cfg
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == "/sibling")
+            .unwrap();
+        assert!(sibling.external_auth_filters.is_empty());
+        assert_eq!(sibling.service_name, "app");
+        let all_broken = cfg
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == "/all-broken")
+            .unwrap();
+        assert!(all_broken.external_auth_filters[0].fail_closed_invalid);
     }
 }

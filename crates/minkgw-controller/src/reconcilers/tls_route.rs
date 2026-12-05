@@ -1799,6 +1799,7 @@ mod tests {
             stored_wrong.parent_refs[0].reject_reason.as_deref(),
             Some("NoMatchingParent")
         );
+        drop(stored_wrong);
         assert!(
             crate::compiler::compile_config(&store)
                 .tls_passthrough_routes
@@ -1832,6 +1833,7 @@ mod tests {
             .unwrap();
         assert!(stored_ok.parent_refs[0].accepted);
         assert_eq!(stored_ok.parent_refs[0].reject_reason, None);
+        drop(stored_ok);
 
         let compiled = crate::compiler::compile_config(&store);
         assert_eq!(compiled.tls_passthrough_routes.len(), 1);

@@ -130,17 +130,15 @@ pub fn validate_external_auth_filter(
         );
     }
 
-    let svc_exists = store.service_port_map.iter().any(|entry| {
-        let key = entry.key();
-        key.namespace == target_ns && key.name == filter.backend_ref.name
-    }) || store.endpoints.iter().any(|entry| {
-        let key = entry.key();
-        key.namespace == target_ns && key.name == filter.backend_ref.name
-    });
-
-    if !svc_exists {
-        // Keep the target namespace/name on BackendNotFound so Service creation events
-        // still trigger route re-reconciliation, while keeping fail_closed_invalid = true.
+    let service_key = crate::store::ServiceKey {
+        namespace: target_ns.to_string(),
+        name: filter.backend_ref.name.clone(),
+        port,
+    };
+    if !store.service_port_map.contains_key(&service_key) {
+        // Keep the target namespace/name/port on BackendNotFound so Service
+        // creation/update events still trigger route re-reconciliation, while
+        // keeping fail_closed_invalid = true.
         let mut sentinel = ExternalAuthFilterState::fail_closed_sentinel();
         sentinel.service_namespace = target_ns.to_string();
         sentinel.service_name = filter.backend_ref.name.clone();
@@ -150,7 +148,7 @@ pub fn validate_external_auth_filter(
             Some(FilterConditionError::ResolvedRefsFalse {
                 reason: "BackendNotFound",
                 message: format!(
-                    "ExternalAuth backend Service {target_ns}/{} not found",
+                    "ExternalAuth backend Service {target_ns}/{}:{port} not found",
                     filter.backend_ref.name
                 ),
             }),
@@ -272,4 +270,125 @@ pub fn validate_listener_filters(
     }
 
     (out, accepted_err, resolved_refs_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gateway_types::BackendObjectReference;
+    use crate::store::{NamespacedName, ServiceKey};
+    use minkgw_types::BackendEndpoint;
+
+    fn mk_grpc_ea(ns: Option<&str>, name: &str, port: u16) -> HTTPExternalAuthFilter {
+        HTTPExternalAuthFilter {
+            protocol: "GRPC".to_string(),
+            backend_ref: BackendObjectReference {
+                group: None,
+                kind: Some("Service".to_string()),
+                name: name.to_string(),
+                namespace: ns.map(str::to_string),
+                port: Some(port),
+            },
+            grpc: None,
+            http: None,
+            forward_body: None,
+        }
+    }
+
+    #[test]
+    fn validate_external_auth_requires_declared_service_port() {
+        let store = ConfigStore::new();
+        // Service declares port 9001 mapped to target port 19001.
+        store.service_port_map.insert(
+            ServiceKey {
+                namespace: "auth".to_string(),
+                name: "identity-bridge".to_string(),
+                port: 9001,
+            },
+            19001,
+        );
+        // EndpointSlice stores target port 19001 only (not a declared Service port).
+        store.endpoints.insert(
+            ServiceKey {
+                namespace: "auth".to_string(),
+                name: "identity-bridge".to_string(),
+                port: 19001,
+            },
+            vec![BackendEndpoint {
+                address: "10.0.0.50".to_string(),
+                port: 19001,
+            }],
+        );
+
+        // 1. Declared Service port 9001 -> valid even when zero endpoints exist on port 9001.
+        let (ok_state, ok_err) = validate_external_auth_filter(
+            &mk_grpc_ea(None, "identity-bridge", 9001),
+            "auth",
+            "HTTPRoute",
+            &store,
+        );
+        assert!(ok_err.is_none(), "expected None, got {ok_err:?}");
+        assert!(!ok_state.fail_closed_invalid);
+        assert_eq!(ok_state.port, 9001);
+
+        // 2. Declared Service port 9001 with zero EndpointSlice entries anywhere for the Service -> still valid.
+        let store_no_eps = ConfigStore::new();
+        store_no_eps.service_port_map.insert(
+            ServiceKey {
+                namespace: "auth".to_string(),
+                name: "identity-bridge".to_string(),
+                port: 9001,
+            },
+            19001,
+        );
+        let (zero_ep_state, zero_ep_err) = validate_external_auth_filter(
+            &mk_grpc_ea(None, "identity-bridge", 9001),
+            "auth",
+            "Gateway",
+            &store_no_eps,
+        );
+        assert!(zero_ep_err.is_none(), "expected None, got {zero_ep_err:?}");
+        assert!(!zero_ep_state.fail_closed_invalid);
+
+        // 3. Undeclared Service port 9002 -> BackendNotFound fail-closed sentinel.
+        let (bad_port_state, bad_port_err) = validate_external_auth_filter(
+            &mk_grpc_ea(None, "identity-bridge", 9002),
+            "auth",
+            "HTTPRoute",
+            &store,
+        );
+        assert_eq!(
+            bad_port_err,
+            Some(FilterConditionError::ResolvedRefsFalse {
+                reason: "BackendNotFound",
+                message: "ExternalAuth backend Service auth/identity-bridge:9002 not found"
+                    .to_string(),
+            })
+        );
+        assert!(bad_port_state.fail_closed_invalid);
+        assert!(bad_port_state.valid_backend().is_none());
+        assert_eq!(
+            bad_port_state.referenced_backend(),
+            Some(NamespacedName {
+                namespace: "auth".to_string(),
+                name: "identity-bridge".to_string(),
+            })
+        );
+
+        // 4. Target port 19001 present only in EndpointSlice -> must also fail with BackendNotFound.
+        let (target_port_state, target_port_err) = validate_external_auth_filter(
+            &mk_grpc_ea(None, "identity-bridge", 19001),
+            "auth",
+            "ListenerSet",
+            &store,
+        );
+        assert!(matches!(
+            target_port_err,
+            Some(FilterConditionError::ResolvedRefsFalse {
+                reason: "BackendNotFound",
+                ..
+            })
+        ));
+        assert!(target_port_state.fail_closed_invalid);
+    }
 }
