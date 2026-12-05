@@ -2772,6 +2772,7 @@ mod tests {
                             match_type: "Exact".to_string(),
                             headers: vec![],
                         }],
+                        filters: vec![],
                         backend_refs: vec![BackendRefState {
                             namespace: "default".to_string(),
                             name: "grpc-infra-backend-v1".to_string(),
@@ -2788,6 +2789,7 @@ mod tests {
                             match_type: "Exact".to_string(),
                             headers: vec![],
                         }],
+                        filters: vec![],
                         backend_refs: vec![BackendRefState {
                             namespace: "default".to_string(),
                             name: "grpc-infra-backend-v2".to_string(),
@@ -2886,6 +2888,7 @@ mod tests {
                                 "Exact".to_string(),
                             )],
                         }],
+                        filters: vec![],
                         backend_refs: vec![BackendRefState {
                             namespace: "default".to_string(),
                             name: "grpc-infra-backend-v1".to_string(),
@@ -2906,6 +2909,7 @@ mod tests {
                                 "Exact".to_string(),
                             )],
                         }],
+                        filters: vec![],
                         backend_refs: vec![BackendRefState {
                             namespace: "default".to_string(),
                             name: "grpc-infra-backend-v2".to_string(),
@@ -2933,6 +2937,7 @@ mod tests {
                                 ),
                             ],
                         }],
+                        filters: vec![],
                         backend_refs: vec![BackendRefState {
                             namespace: "default".to_string(),
                             name: "grpc-infra-backend-v1".to_string(),
@@ -2965,6 +2970,7 @@ mod tests {
                                 )],
                             },
                         ],
+                        filters: vec![],
                         backend_refs: vec![BackendRefState {
                             namespace: "default".to_string(),
                             name: "grpc-infra-backend-v1".to_string(),
@@ -2997,6 +3003,7 @@ mod tests {
                                 )],
                             },
                         ],
+                        filters: vec![],
                         backend_refs: vec![BackendRefState {
                             namespace: "default".to_string(),
                             name: "grpc-infra-backend-v2".to_string(),
@@ -3225,6 +3232,7 @@ mod tests {
                         match_type: "Exact".to_string(),
                         headers: vec![],
                     }],
+                    filters: vec![],
                     backend_refs: vec![BackendRefState {
                         namespace: "default".to_string(),
                         name: "grpc-infra-backend-v1".to_string(),
@@ -3264,6 +3272,7 @@ mod tests {
                         match_type: "Exact".to_string(),
                         headers: vec![],
                     }],
+                    filters: vec![],
                     backend_refs: vec![BackendRefState {
                         namespace: "default".to_string(),
                         name: "grpc-infra-backend-v2".to_string(),
@@ -3315,6 +3324,7 @@ mod tests {
                         match_type: "Exact".to_string(),
                         headers: vec![],
                     }],
+                    filters: vec![],
                     backend_refs: vec![BackendRefState {
                         namespace: "default".to_string(),
                         name: "grpc-infra-backend-v3".to_string(),
@@ -6627,6 +6637,7 @@ mod tests {
                         match_type: "Exact".into(),
                         headers: vec![],
                     }],
+                    filters: vec![],
                     backend_refs: vec![BackendRefState {
                         namespace: ns.into(),
                         name: "grpc-infra-backend-v1".into(),
@@ -6655,6 +6666,7 @@ mod tests {
                         match_type: "Exact".into(),
                         headers: vec![],
                     }],
+                    filters: vec![],
                     backend_refs: vec![BackendRefState {
                         namespace: ns.into(),
                         name: "grpc-infra-backend-v2".into(),
@@ -6683,6 +6695,7 @@ mod tests {
                         match_type: "Exact".into(),
                         headers: vec![],
                     }],
+                    filters: vec![],
                     backend_refs: vec![BackendRefState {
                         namespace: ns.into(),
                         name: "grpc-infra-backend-v3".into(),
@@ -6723,5 +6736,560 @@ mod tests {
         let all_echo_two = match_request(&all_ns_gw, authority, &echo_two_path, "POST", &[])
             .expect("all-namespaces should match its dedicated EchoTwo route");
         assert_eq!(all_echo_two.service_name(), "grpc-infra-backend-v3");
+    }
+
+    // -----------------------------------------------------------------------
+    // TEST: GRPCRouteRequestHeaderModifier (Gateway API v1.7.0 Extended)
+    // -----------------------------------------------------------------------
+    // Reproduces upstream `grpcroute-request-header-modifier.yaml` (set, add,
+    // remove, and multi-operation rules) through the reconciler + compiler +
+    // dataplane-matching pipeline.
+    #[test]
+    fn test_grpc_request_header_modifier_e2e() {
+        let store = empty_store();
+        let ns = "gateway-conformance-infra";
+        let parent = setup_grpc_gateway_no_hostname(&store, ns, "same-namespace");
+        let svc = "gateway_api_conformance.echo_basic.grpcecho.GrpcEcho";
+
+        store.grpc_routes.insert(
+            NamespacedName {
+                namespace: ns.into(),
+                name: "grpc-request-header-modifier".into(),
+            },
+            GRPCRouteState {
+                namespace: ns.into(),
+                hostnames: vec![],
+                parent_refs: vec![parent],
+                rules: vec![
+                    GRPCRouteRuleState {
+                        matches: vec![GRPCRouteMatchState {
+                            service: Some(svc.into()),
+                            method: Some("Echo".into()),
+                            match_type: "Exact".into(),
+                            headers: vec![],
+                        }],
+                        filters: vec![HTTPFilterState::RequestHeaderModifier {
+                            set: vec![("X-Header-Set".into(), "set-overwrites-values".into())],
+                            add: vec![],
+                            remove: vec![],
+                        }],
+                        backend_refs: vec![BackendRefState {
+                            namespace: ns.into(),
+                            name: "grpc-infra-backend-v1".into(),
+                            port: 8080,
+                            weight: 1,
+                            filters: vec![],
+                        }],
+                    },
+                    GRPCRouteRuleState {
+                        matches: vec![GRPCRouteMatchState {
+                            service: Some(svc.into()),
+                            method: Some("EchoTwo".into()),
+                            match_type: "Exact".into(),
+                            headers: vec![],
+                        }],
+                        filters: vec![HTTPFilterState::RequestHeaderModifier {
+                            set: vec![
+                                ("X-Header-Set-1".into(), "header-set-1".into()),
+                                ("X-Header-Set-2".into(), "header-set-2".into()),
+                            ],
+                            add: vec![
+                                ("X-Header-Add-1".into(), "header-add-1".into()),
+                                ("X-Header-Add-2".into(), "header-add-2".into()),
+                            ],
+                            remove: vec!["X-Header-Remove-1".into(), "X-Header-Remove-2".into()],
+                        }],
+                        backend_refs: vec![BackendRefState {
+                            namespace: ns.into(),
+                            name: "grpc-infra-backend-v2".into(),
+                            port: 8080,
+                            weight: 1,
+                            filters: vec![],
+                        }],
+                    },
+                ],
+                generation: 1,
+            },
+        );
+
+        let config = compile_config(&store);
+        assert_eq!(config.routes.len(), 2);
+
+        let echo_path = format!("/{svc}/Echo");
+        let echo_two_path = format!("/{svc}/EchoTwo");
+
+        let echo_match =
+            match_request(&config, svc, &echo_path, "POST", &[]).expect("Echo route must match");
+        assert_eq!(echo_match.service_name(), "grpc-infra-backend-v1");
+        let echo_route = config
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == echo_path)
+            .expect("Echo RouteConfig");
+        assert_eq!(
+            echo_route
+                .request_headers
+                .as_ref()
+                .expect("Echo request_headers")
+                .set
+                .get("X-Header-Set")
+                .map(String::as_str),
+            Some("set-overwrites-values")
+        );
+
+        let echo_two_match = match_request(&config, svc, &echo_two_path, "POST", &[])
+            .expect("EchoTwo route must match");
+        assert_eq!(echo_two_match.service_name(), "grpc-infra-backend-v2");
+        let echo_two_route = config
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == echo_two_path)
+            .expect("EchoTwo RouteConfig");
+        let req_h = echo_two_route
+            .request_headers
+            .as_ref()
+            .expect("EchoTwo request_headers");
+        assert_eq!(
+            req_h.set.get("X-Header-Set-1").map(String::as_str),
+            Some("header-set-1")
+        );
+        assert_eq!(
+            req_h.set.get("X-Header-Set-2").map(String::as_str),
+            Some("header-set-2")
+        );
+        assert_eq!(
+            req_h.add.get("X-Header-Add-1").map(String::as_str),
+            Some("header-add-1")
+        );
+        assert_eq!(
+            req_h.add.get("X-Header-Add-2").map(String::as_str),
+            Some("header-add-2")
+        );
+        assert_eq!(req_h.remove, vec!["X-Header-Remove-1", "X-Header-Remove-2"]);
+    }
+
+    #[test]
+    fn test_grpc_unresolved_extension_ref_fails_closed_while_sibling_forwards() {
+        use crate::gateway_types::{
+            GRPCBackendRef, GRPCMethodMatch, GRPCRoute, GRPCRouteFilterCRD, GRPCRouteMatch,
+            GRPCRouteRule, GRPCRouteSpec, HTTPHeaderCRD, HTTPHeaderFilterCRD, LocalObjectReference,
+            ParentReference,
+        };
+        use crate::reconcilers::grpc_route::reconcile_grpc_route_inner;
+        use kube::api::ObjectMeta;
+
+        let store = empty_store();
+        let ns = "gateway-conformance-infra";
+        setup_grpc_gateway_no_hostname(&store, ns, "same-namespace");
+        let svc = "gateway_api_conformance.echo_basic.grpcecho.GrpcEcho";
+
+        let route = GRPCRoute {
+            metadata: ObjectMeta {
+                name: Some("grpc-ext-ref-route".to_string()),
+                namespace: Some(ns.to_string()),
+                generation: Some(1),
+                ..Default::default()
+            },
+            spec: GRPCRouteSpec {
+                hostnames: vec![],
+                parent_refs: vec![ParentReference {
+                    name: "same-namespace".to_string(),
+                    ..Default::default()
+                }],
+                rules: vec![
+                    // Rule 0: has unresolved ExtensionRef -> must compile fail-closed (empty target)
+                    GRPCRouteRule {
+                        matches: vec![GRPCRouteMatch {
+                            method: Some(GRPCMethodMatch {
+                                match_type: Some("Exact".to_string()),
+                                service: Some(svc.to_string()),
+                                method: Some("Echo".to_string()),
+                            }),
+                            headers: vec![],
+                        }],
+                        filters: vec![GRPCRouteFilterCRD {
+                            filter_type: "ExtensionRef".to_string(),
+                            extension_ref: Some(LocalObjectReference {
+                                group: "example.com".to_string(),
+                                kind: "CustomFilter".to_string(),
+                                name: "missing-filter".to_string(),
+                            }),
+                            ..Default::default()
+                        }],
+                        backend_refs: vec![GRPCBackendRef {
+                            name: "grpc-infra-backend-v1".to_string(),
+                            port: Some(8080),
+                            weight: Some(1),
+                            ..Default::default()
+                        }],
+                    },
+                    // Rule 1: sibling rule with valid RequestHeaderModifier -> must forward cleanly
+                    GRPCRouteRule {
+                        matches: vec![GRPCRouteMatch {
+                            method: Some(GRPCMethodMatch {
+                                match_type: Some("Exact".to_string()),
+                                service: Some(svc.to_string()),
+                                method: Some("EchoTwo".to_string()),
+                            }),
+                            headers: vec![],
+                        }],
+                        filters: vec![GRPCRouteFilterCRD {
+                            filter_type: "RequestHeaderModifier".to_string(),
+                            request_header_modifier: Some(HTTPHeaderFilterCRD {
+                                set: vec![HTTPHeaderCRD {
+                                    name: "X-Sibling-Ok".to_string(),
+                                    value: "true".to_string(),
+                                }],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }],
+                        backend_refs: vec![GRPCBackendRef {
+                            name: "grpc-infra-backend-v2".to_string(),
+                            port: Some(8080),
+                            weight: Some(1),
+                            ..Default::default()
+                        }],
+                    },
+                    // Rule 2: equal-weight backends where backend 0 has unresolved ExtensionRef and backend 1 is clean
+                    GRPCRouteRule {
+                        matches: vec![GRPCRouteMatch {
+                            method: Some(GRPCMethodMatch {
+                                match_type: Some("Exact".to_string()),
+                                service: Some(svc.to_string()),
+                                method: Some("EchoThree".to_string()),
+                            }),
+                            headers: vec![],
+                        }],
+                        filters: vec![],
+                        backend_refs: vec![
+                            GRPCBackendRef {
+                                name: "grpc-infra-backend-v1".to_string(),
+                                port: Some(8080),
+                                weight: Some(1),
+                                filters: vec![GRPCRouteFilterCRD {
+                                    filter_type: "ExtensionRef".to_string(),
+                                    extension_ref: Some(LocalObjectReference {
+                                        group: "example.com".to_string(),
+                                        kind: "CustomFilter".to_string(),
+                                        name: "missing-backend-filter".to_string(),
+                                    }),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            },
+                            GRPCBackendRef {
+                                name: "grpc-infra-backend-v2".to_string(),
+                                port: Some(8080),
+                                weight: Some(1),
+                                ..Default::default()
+                            },
+                        ],
+                    },
+                ],
+            },
+            status: None,
+        };
+
+        let reason = reconcile_grpc_route_inner(&route, &store)
+            .expect("reconcile should store route with ResolvedRefs=False");
+        assert_eq!(reason, "InvalidKind");
+        let stored = store
+            .grpc_routes
+            .get(&NamespacedName {
+                namespace: ns.to_string(),
+                name: "grpc-ext-ref-route".to_string(),
+            })
+            .expect("route stored");
+        assert!(!stored.parent_refs[0].resolved_refs);
+
+        let config = compile_config(&store);
+        assert_eq!(config.routes.len(), 3);
+
+        let echo_path = format!("/{svc}/Echo");
+        let echo_two_path = format!("/{svc}/EchoTwo");
+        let echo_three_path = format!("/{svc}/EchoThree");
+
+        let broken_route = config
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == echo_path)
+            .expect("broken Echo rule must compile to fail-closed RouteConfig");
+        assert!(
+            broken_route.service_name.is_empty() && broken_route.port == 0,
+            "rule with unresolved ExtensionRef must have empty backend so dataplane returns error"
+        );
+        assert!(
+            broken_route.unresolved_filter,
+            "rule with unresolved ExtensionRef must be flagged unresolved_filter"
+        );
+
+        let healthy_match = match_request(&config, svc, &echo_two_path, "POST", &[])
+            .expect("healthy sibling EchoTwo rule must still match");
+        assert_eq!(healthy_match.service_name(), "grpc-infra-backend-v2");
+        let healthy_route = config
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == echo_two_path)
+            .expect("healthy RouteConfig");
+        assert!(!healthy_route.unresolved_filter);
+        assert_eq!(
+            healthy_route
+                .request_headers
+                .as_ref()
+                .expect("healthy request_headers")
+                .set
+                .get("X-Sibling-Ok")
+                .map(String::as_str),
+            Some("true")
+        );
+
+        let split_route = config
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == echo_three_path)
+            .expect("per-backend ExtensionRef split RouteConfig");
+        assert!(
+            !split_route.unresolved_filter,
+            "rule-level unresolved_filter must stay false when only one weighted backend has ExtensionRef"
+        );
+        assert_eq!(split_route.weighted_backends.len(), 2);
+        assert!(split_route.weighted_backends[0].service_name.is_empty());
+        assert_eq!(split_route.weighted_backends[0].weight, 1);
+        assert!(split_route.weighted_backends[0].unresolved_filter);
+        assert_eq!(
+            split_route.weighted_backends[1].service_name,
+            "grpc-infra-backend-v2"
+        );
+        assert_eq!(split_route.weighted_backends[1].weight, 1);
+        assert!(!split_route.weighted_backends[1].unresolved_filter);
+    }
+
+    #[test]
+    fn test_grpc_route_invalid_backend_preserves_weight_through_reconcile_and_compile() {
+        use crate::gateway_types::{
+            GRPCBackendRef, GRPCMethodMatch, GRPCRoute, GRPCRouteMatch, GRPCRouteRule,
+            GRPCRouteSpec, ParentReference,
+        };
+        use crate::reconcilers::grpc_route::reconcile_grpc_route_inner;
+        use kube::api::ObjectMeta;
+
+        let store = empty_store();
+        let ns = "gateway-conformance-infra";
+        setup_grpc_gateway_no_hostname(&store, ns, "same-namespace");
+        let svc = "gateway_api_conformance.echo_basic.grpcecho.GrpcEcho";
+
+        // Case 1: equal-weight core Service + unsupported API group Service
+        let invalid_kind_route = GRPCRoute {
+            metadata: ObjectMeta {
+                name: Some("grpc-invalid-kind-split".to_string()),
+                namespace: Some(ns.to_string()),
+                generation: Some(1),
+                ..Default::default()
+            },
+            spec: GRPCRouteSpec {
+                hostnames: vec![],
+                parent_refs: vec![ParentReference {
+                    name: "same-namespace".to_string(),
+                    ..Default::default()
+                }],
+                rules: vec![GRPCRouteRule {
+                    matches: vec![GRPCRouteMatch {
+                        method: Some(GRPCMethodMatch {
+                            match_type: Some("Exact".to_string()),
+                            service: Some(svc.to_string()),
+                            method: Some("Echo".to_string()),
+                        }),
+                        headers: vec![],
+                    }],
+                    filters: vec![],
+                    backend_refs: vec![
+                        GRPCBackendRef {
+                            name: "grpc-infra-backend-v1".to_string(),
+                            port: Some(8080),
+                            weight: Some(1),
+                            ..Default::default()
+                        },
+                        GRPCBackendRef {
+                            group: Some("example.com".to_string()),
+                            name: "unsupported-group-backend".to_string(),
+                            port: Some(8080),
+                            weight: Some(1),
+                            ..Default::default()
+                        },
+                    ],
+                }],
+            },
+            status: None,
+        };
+
+        let reason = reconcile_grpc_route_inner(&invalid_kind_route, &store)
+            .expect("reconcile should store InvalidKind split route");
+        assert_eq!(reason, "InvalidKind");
+        let key = NamespacedName {
+            namespace: ns.to_string(),
+            name: "grpc-invalid-kind-split".to_string(),
+        };
+        let stored = store.grpc_routes.get(&key).expect("route stored");
+        assert!(!stored.parent_refs[0].resolved_refs);
+        drop(stored);
+
+        let config = compile_config(&store);
+        assert!(
+            !config.backends.iter().any(|b| b.service_name.is_empty()),
+            "invalid placeholder must not appear in compiled BackendGroups"
+        );
+        assert_eq!(config.routes.len(), 1);
+        let route_cfg = &config.routes[0];
+        assert_eq!(route_cfg.protocol, "GRPC");
+        assert!(!route_cfg.unresolved_filter);
+        assert_eq!(route_cfg.weighted_backends.len(), 2);
+        assert_eq!(
+            route_cfg
+                .weighted_backends
+                .iter()
+                .map(|w| w.weight)
+                .sum::<u32>(),
+            2
+        );
+        assert_eq!(
+            route_cfg.weighted_backends[0].service_name,
+            "grpc-infra-backend-v1"
+        );
+        assert_eq!(route_cfg.weighted_backends[0].service_namespace, ns);
+        assert_eq!(route_cfg.weighted_backends[0].port, 8080);
+        assert_eq!(route_cfg.weighted_backends[0].weight, 1);
+        assert!(!route_cfg.weighted_backends[0].unresolved_filter);
+        assert!(route_cfg.weighted_backends[1].service_name.is_empty());
+        assert!(route_cfg.weighted_backends[1].service_namespace.is_empty());
+        assert_eq!(route_cfg.weighted_backends[1].port, 0);
+        assert_eq!(route_cfg.weighted_backends[1].weight, 1);
+        assert!(!route_cfg.weighted_backends[1].unresolved_filter);
+        assert!(route_cfg.weighted_backends[1].request_headers.is_none());
+        assert!(route_cfg.weighted_backends[1].response_headers.is_none());
+
+        // Case 2: equal-weight same-ns Service + cross-ns Service without ReferenceGrant
+        store.grpc_routes.remove(&key);
+        let missing_grant_route = GRPCRoute {
+            metadata: ObjectMeta {
+                name: Some("grpc-missing-grant-split".to_string()),
+                namespace: Some(ns.to_string()),
+                generation: Some(1),
+                ..Default::default()
+            },
+            spec: GRPCRouteSpec {
+                hostnames: vec![],
+                parent_refs: vec![ParentReference {
+                    name: "same-namespace".to_string(),
+                    ..Default::default()
+                }],
+                rules: vec![GRPCRouteRule {
+                    matches: vec![GRPCRouteMatch {
+                        method: Some(GRPCMethodMatch {
+                            match_type: Some("Exact".to_string()),
+                            service: Some(svc.to_string()),
+                            method: Some("EchoTwo".to_string()),
+                        }),
+                        headers: vec![],
+                    }],
+                    filters: vec![],
+                    backend_refs: vec![
+                        GRPCBackendRef {
+                            name: "grpc-infra-backend-v1".to_string(),
+                            port: Some(8080),
+                            weight: Some(1),
+                            ..Default::default()
+                        },
+                        GRPCBackendRef {
+                            namespace: Some("other-ns".to_string()),
+                            name: "ungranted-backend".to_string(),
+                            port: Some(8080),
+                            weight: Some(1),
+                            ..Default::default()
+                        },
+                    ],
+                }],
+            },
+            status: None,
+        };
+
+        let reason = reconcile_grpc_route_inner(&missing_grant_route, &store)
+            .expect("reconcile should store RefNotPermitted split route");
+        assert_eq!(reason, "RefNotPermitted");
+        let missing_key = NamespacedName {
+            namespace: ns.to_string(),
+            name: "grpc-missing-grant-split".to_string(),
+        };
+        assert!(!store.grpc_routes.get(&missing_key).unwrap().parent_refs[0].resolved_refs);
+        let config2 = compile_config(&store);
+        assert_eq!(config2.routes.len(), 1);
+        assert!(!config2.routes[0].unresolved_filter);
+        assert_eq!(config2.routes[0].weighted_backends.len(), 2);
+        assert_eq!(
+            config2.routes[0]
+                .weighted_backends
+                .iter()
+                .map(|w| w.weight)
+                .sum::<u32>(),
+            2
+        );
+        assert_eq!(
+            config2.routes[0].weighted_backends[0].service_name,
+            "grpc-infra-backend-v1"
+        );
+        assert!(!config2.routes[0].weighted_backends[0].unresolved_filter);
+        assert!(
+            config2.routes[0].weighted_backends[1]
+                .service_name
+                .is_empty()
+        );
+        assert_eq!(config2.routes[0].weighted_backends[1].weight, 1);
+        assert!(!config2.routes[0].weighted_backends[1].unresolved_filter);
+
+        // Case 3: single invalid backend compiles to empty target without unresolved_filter
+        store.grpc_routes.remove(&missing_key);
+        let single_invalid_route = GRPCRoute {
+            metadata: ObjectMeta {
+                name: Some("grpc-single-invalid".to_string()),
+                namespace: Some(ns.to_string()),
+                generation: Some(1),
+                ..Default::default()
+            },
+            spec: GRPCRouteSpec {
+                hostnames: vec![],
+                parent_refs: vec![ParentReference {
+                    name: "same-namespace".to_string(),
+                    ..Default::default()
+                }],
+                rules: vec![GRPCRouteRule {
+                    matches: vec![GRPCRouteMatch {
+                        method: Some(GRPCMethodMatch {
+                            match_type: Some("Exact".to_string()),
+                            service: Some(svc.to_string()),
+                            method: Some("EchoThree".to_string()),
+                        }),
+                        headers: vec![],
+                    }],
+                    filters: vec![],
+                    backend_refs: vec![GRPCBackendRef {
+                        group: Some("example.com".to_string()),
+                        name: "unsupported".to_string(),
+                        port: Some(8080),
+                        weight: Some(1),
+                        ..Default::default()
+                    }],
+                }],
+            },
+            status: None,
+        };
+        let reason3 = reconcile_grpc_route_inner(&single_invalid_route, &store)
+            .expect("reconcile single invalid backend succeeds");
+        assert_eq!(reason3, "InvalidKind");
+        let config3 = compile_config(&store);
+        assert_eq!(config3.routes.len(), 1);
+        assert!(config3.routes[0].service_name.is_empty());
+        assert_eq!(config3.routes[0].port, 0);
+        assert!(config3.routes[0].weighted_backends.is_empty());
+        assert!(!config3.routes[0].unresolved_filter);
     }
 }

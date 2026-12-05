@@ -82,6 +82,7 @@ func TestConformance(t *testing.T) {
 		// gRPC
 		features.SupportGRPCRoute,
 		features.SupportGRPCRouteNamedRouteRule,
+		features.SupportGRPCRouteRequestHeaderModifier,
 		// BackendTLSPolicy
 		features.SupportBackendTLSPolicy,
 		features.SupportBackendTLSPolicySANValidation,

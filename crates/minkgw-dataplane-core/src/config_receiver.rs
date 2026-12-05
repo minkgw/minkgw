@@ -442,6 +442,8 @@ pub fn build_listener_buckets_from_proto(
                         .map(|wb| {
                             let (req_add, req_set, req_remove) =
                                 parse_header_mutations_from_proto(&wb.request_headers);
+                            let (resp_add, resp_set, resp_remove) =
+                                parse_header_mutations_from_proto(&wb.response_headers);
                             crate::router::WeightedBackendEntry {
                                 service_namespace: Arc::from(wb.service_namespace.as_str()),
                                 service_name: Arc::from(wb.service_name.as_str()),
@@ -450,6 +452,10 @@ pub fn build_listener_buckets_from_proto(
                                 request_headers_add: req_add,
                                 request_headers_set: req_set,
                                 request_headers_remove: req_remove,
+                                response_headers_add: resp_add,
+                                response_headers_set: resp_set,
+                                response_headers_remove: resp_remove,
+                                unresolved_filter: wb.unresolved_filter,
                             }
                         })
                         .collect(),
@@ -472,6 +478,7 @@ pub fn build_listener_buckets_from_proto(
                     ),
                     // PERF-10: Pre-compute total weight to avoid per-request summation
                     total_weight: spec.weighted_backends.iter().map(|wb| wb.weight).sum(),
+                    unresolved_filter: spec.unresolved_filter,
                 }
             };
 
@@ -1173,10 +1180,11 @@ pub fn validate_config(config: &minkgw_types::CompiledConfig) -> Result<Vec<Stri
     let mut seen_keys = hashbrown::HashSet::new();
     for (i, route) in config.routes.iter().enumerate() {
         // A route with no service_name *and* no weighted_backends cannot be proxied
-        // (unless it is a redirect-only route).
+        // (unless it is a redirect-only or unresolved-filter error route).
         if route.service_name.is_empty()
             && route.weighted_backends.is_empty()
             && route.redirect.is_none()
+            && !route.unresolved_filter
         {
             return Err(format!(
                 "route[{}]: empty service_name with no weighted_backends and no redirect",
@@ -1185,7 +1193,11 @@ pub fn validate_config(config: &minkgw_types::CompiledConfig) -> Result<Vec<Stri
         }
 
         // Port 0 is never valid for a backend.
-        if route.port == 0 && route.weighted_backends.is_empty() && route.redirect.is_none() {
+        if route.port == 0
+            && route.weighted_backends.is_empty()
+            && route.redirect.is_none()
+            && !route.unresolved_filter
+        {
             return Err(format!(
                 "route[{}] ({}): port is 0",
                 i,
@@ -1242,6 +1254,9 @@ pub fn validate_config(config: &minkgw_types::CompiledConfig) -> Result<Vec<Stri
 
         // Validate weighted_backends entries.
         for (j, wb) in route.weighted_backends.iter().enumerate() {
+            if wb.unresolved_filter {
+                continue;
+            }
             if wb.service_name.is_empty() {
                 return Err(format!(
                     "route[{}].weighted_backends[{}]: empty service_name",
@@ -1280,9 +1295,9 @@ pub fn validate_config(config: &minkgw_types::CompiledConfig) -> Result<Vec<Stri
         // Routes with no backends will 502.
         if route.service_name.is_empty()
             && route.weighted_backends.is_empty()
-            && route.redirect.is_some()
+            && (route.redirect.is_some() || route.unresolved_filter)
         {
-            // Redirect-only routes are fine -- they never proxy.
+            // Redirect-only and unresolved-filter error routes are fine -- they never proxy.
         } else if route.weighted_backends.is_empty() && route.service_name.is_empty() {
             warnings.push(format!("route[{}]: no backends configured -- will 502", i));
         }
@@ -6045,6 +6060,125 @@ mod tests {
         assert!(result.unwrap().is_empty());
     }
 
+    #[test]
+    fn test_validate_config_allows_unresolved_filter_empty_targets_and_checks_subsequent_entries() {
+        let base_routes = vec![
+            // Rule-level unresolved ExtensionRef compiles with empty target and unresolved_filter: true.
+            RouteConfig {
+                host: "grpc.example.com".into(),
+                paths: vec![PathRule {
+                    path: "/pkg.Echo/ExtRule".into(),
+                    match_type: "Prefix".into(),
+                }],
+                service_name: String::new(),
+                port: 0,
+                protocol: "GRPC".into(),
+                listener_port: 80,
+                unresolved_filter: true,
+                ..Default::default()
+            },
+            // Per-backend unresolved ExtensionRef in a weighted split compiles empty target with wb.unresolved_filter: true.
+            RouteConfig {
+                host: "grpc.example.com".into(),
+                paths: vec![PathRule {
+                    path: "/pkg.Echo/ExtSplit".into(),
+                    match_type: "Prefix".into(),
+                }],
+                service_name: String::new(),
+                port: 0,
+                protocol: "GRPC".into(),
+                listener_port: 80,
+                weighted_backends: vec![
+                    WeightedBackend {
+                        service_namespace: String::new(),
+                        service_name: String::new(),
+                        port: 0,
+                        weight: 1,
+                        unresolved_filter: true,
+                        ..Default::default()
+                    },
+                    WeightedBackend {
+                        service_namespace: "ns".into(),
+                        service_name: "svc-ok".into(),
+                        port: 8080,
+                        weight: 1,
+                        unresolved_filter: false,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        ];
+
+        // 1. Both flagged intentional-error routes pass with zero warnings.
+        let clean = CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.into(),
+            version: 1,
+            routes: base_routes.clone(),
+            listeners: vec![minkgw_types::Listener {
+                name: "http".into(),
+                port: 80,
+                protocol: "HTTP".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let warnings = validate_config(&clean)
+            .expect("unresolved_filter empty targets must pass validate_config");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        // 2a. An unrelated malformed route later in the same snapshot is still reported.
+        let mut with_bad_later_route = clean.clone();
+        with_bad_later_route.routes.push(RouteConfig {
+            host: "app.example.com".into(),
+            paths: vec![PathRule {
+                path: "/bad".into(),
+                match_type: "Prefix".into(),
+            }],
+            service_name: String::new(),
+            port: 0,
+            listener_port: 80,
+            unresolved_filter: false,
+            ..Default::default()
+        });
+        let err_route = validate_config(&with_bad_later_route)
+            .expect_err("later malformed route without unresolved_filter must fail validation");
+        assert!(err_route.contains("route[2]"), "got {err_route}");
+
+        // 2b. An unrelated malformed listener later in the same snapshot is still reported.
+        let mut with_bad_listener = clean;
+        with_bad_listener.listeners.push(minkgw_types::Listener {
+            name: "bad-listener".into(),
+            port: 0,
+            protocol: "HTTP".into(),
+            ..Default::default()
+        });
+        let err_listener = validate_config(&with_bad_listener)
+            .expect_err("malformed listener must still fail validation");
+        assert!(err_listener.contains("port is 0"), "got {err_listener}");
+
+        // 3. Only service-name and port checks are exempted: empty host with paths still fails.
+        let bad_host = CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.into(),
+            version: 1,
+            routes: vec![RouteConfig {
+                host: String::new(),
+                paths: vec![PathRule {
+                    path: "/pkg.Echo/NoHost".into(),
+                    match_type: "Prefix".into(),
+                }],
+                service_name: String::new(),
+                port: 0,
+                unresolved_filter: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err_host = validate_config(&bad_host)
+            .expect_err("unresolved_filter route with empty host and paths must fail validation");
+        assert!(err_host.contains("empty hostname"), "got {err_host}");
+    }
+
     // -----------------------------------------------------------------------
     // mTLS: frontend client validation + backend client certificates
     // -----------------------------------------------------------------------
@@ -6513,5 +6647,71 @@ mod tests {
             Some(expected),
             "IPv6-only TLSRoute backend must be selectable from L4Config::namespaced_lbs"
         );
+    }
+
+    #[test]
+    fn test_build_route_map_parses_weighted_backend_response_headers() {
+        use std::collections::HashMap as StdHashMap;
+
+        let routes = vec![RouteConfig {
+            host: "grpc.example.com".to_string(),
+            paths: vec![PathRule {
+                path: "/pkg.Echo/Call".to_string(),
+                match_type: "Prefix".to_string(),
+            }],
+            service_namespace: "ns".to_string(),
+            service_name: "svc-a".to_string(),
+            port: 8080,
+            protocol: "GRPC".to_string(),
+            weighted_backends: vec![
+                WeightedBackend {
+                    service_namespace: "ns".to_string(),
+                    service_name: "svc-a".to_string(),
+                    port: 8080,
+                    weight: 1,
+                    request_headers: Some(HeaderMutation {
+                        set: StdHashMap::from([("X-Req".into(), "a".into())]),
+                        ..Default::default()
+                    }),
+                    response_headers: Some(HeaderMutation {
+                        set: StdHashMap::from([("X-Resp-Set".into(), "from-a".into())]),
+                        add: StdHashMap::from([("X-Resp-Add".into(), "a1".into())]),
+                        remove: vec!["X-Resp-Drop".into()],
+                    }),
+                    unresolved_filter: false,
+                },
+                WeightedBackend {
+                    service_namespace: "ns".to_string(),
+                    service_name: "svc-b".to_string(),
+                    port: 8080,
+                    weight: 1,
+                    request_headers: None,
+                    response_headers: None,
+                    unresolved_filter: false,
+                },
+            ],
+            ..Default::default()
+        }];
+
+        let (route_map, _, _) = build_route_map_from_proto(&routes);
+        let hr = route_map.get("grpc.example.com").expect("host route");
+        let matched = &hr.rules[0];
+        assert_eq!(matched.weighted_backends.len(), 2);
+
+        let wb_a = &matched.weighted_backends[0];
+        assert_eq!(wb_a.request_headers_set.len(), 1);
+        assert_eq!(wb_a.response_headers_set.len(), 1);
+        assert_eq!(wb_a.response_headers_set[0].0.as_str(), "x-resp-set");
+        assert_eq!(wb_a.response_headers_set[0].1.to_str().unwrap(), "from-a");
+        assert_eq!(wb_a.response_headers_add.len(), 1);
+        assert_eq!(wb_a.response_headers_add[0].0.as_str(), "x-resp-add");
+        assert_eq!(wb_a.response_headers_add[0].1.to_str().unwrap(), "a1");
+        assert_eq!(wb_a.response_headers_remove.len(), 1);
+        assert_eq!(wb_a.response_headers_remove[0].as_str(), "x-resp-drop");
+
+        let wb_b = &matched.weighted_backends[1];
+        assert!(wb_b.response_headers_set.is_empty());
+        assert!(wb_b.response_headers_add.is_empty());
+        assert!(wb_b.response_headers_remove.is_empty());
     }
 }

@@ -482,40 +482,16 @@ fn convert_filters(
             HTTPRouteFilterCRD::RequestHeaderModifier {
                 request_header_modifier,
             } => {
-                let add: Vec<(String, String)> = request_header_modifier
-                    .add
-                    .iter()
-                    .map(|h| (h.name.clone(), h.value.clone()))
-                    .collect();
-                let set: Vec<(String, String)> = request_header_modifier
-                    .set
-                    .iter()
-                    .map(|h| (h.name.clone(), h.value.clone()))
-                    .collect();
-                results.push(HTTPFilterState::RequestHeaderModifier {
-                    add,
-                    set,
-                    remove: request_header_modifier.remove.clone(),
-                });
+                results.push(super::convert_request_header_modifier(
+                    request_header_modifier,
+                ));
             }
             HTTPRouteFilterCRD::ResponseHeaderModifier {
                 response_header_modifier,
             } => {
-                let add: Vec<(String, String)> = response_header_modifier
-                    .add
-                    .iter()
-                    .map(|h| (h.name.clone(), h.value.clone()))
-                    .collect();
-                let set: Vec<(String, String)> = response_header_modifier
-                    .set
-                    .iter()
-                    .map(|h| (h.name.clone(), h.value.clone()))
-                    .collect();
-                results.push(HTTPFilterState::ResponseHeaderModifier {
-                    add,
-                    set,
-                    remove: response_header_modifier.remove.clone(),
-                });
+                results.push(super::convert_response_header_modifier(
+                    response_header_modifier,
+                ));
             }
             HTTPRouteFilterCRD::RequestRedirect { request_redirect } => {
                 let (path, path_type) = if let Some(ref pm) = request_redirect.path {

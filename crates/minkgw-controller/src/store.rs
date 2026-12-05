@@ -472,6 +472,7 @@ pub trait RouteState {
         let mut v: Vec<NamespacedName> = self
             .backend_refs()
             .into_iter()
+            .filter(|b| !b.name.is_empty())
             .map(|b| NamespacedName {
                 namespace: b.namespace.clone(),
                 name: b.name.clone(),
@@ -780,6 +781,10 @@ pub enum HTTPFilterState {
         allow_credentials: bool,
         max_age: Option<u32>,
     },
+    /// An `ExtensionRef` custom filter that this controller cannot resolve.
+    /// Gateway API requires requests subject to an unresolved custom filter to
+    /// receive an HTTP error rather than forwarding with the filter skipped.
+    UnresolvedExtensionRef,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -804,6 +809,7 @@ pub struct GRPCRouteState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GRPCRouteRuleState {
     pub matches: Vec<GRPCRouteMatchState>,
+    pub filters: Vec<HTTPFilterState>,
     pub backend_refs: Vec<BackendRefState>,
 }
 

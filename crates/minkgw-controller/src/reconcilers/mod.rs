@@ -551,6 +551,50 @@ pub fn is_reference_allowed_from(
     false
 }
 
+struct HeaderFilterOps {
+    add: Vec<(String, String)>,
+    set: Vec<(String, String)>,
+    remove: Vec<String>,
+}
+
+fn extract_header_filter_ops(m: &crate::gateway_types::HTTPHeaderFilterCRD) -> HeaderFilterOps {
+    HeaderFilterOps {
+        add: m
+            .add
+            .iter()
+            .map(|h| (h.name.clone(), h.value.clone()))
+            .collect(),
+        set: m
+            .set
+            .iter()
+            .map(|h| (h.name.clone(), h.value.clone()))
+            .collect(),
+        remove: m.remove.clone(),
+    }
+}
+
+pub(crate) fn convert_request_header_modifier(
+    m: &crate::gateway_types::HTTPHeaderFilterCRD,
+) -> crate::store::HTTPFilterState {
+    let ops = extract_header_filter_ops(m);
+    crate::store::HTTPFilterState::RequestHeaderModifier {
+        add: ops.add,
+        set: ops.set,
+        remove: ops.remove,
+    }
+}
+
+pub(crate) fn convert_response_header_modifier(
+    m: &crate::gateway_types::HTTPHeaderFilterCRD,
+) -> crate::store::HTTPFilterState {
+    let ops = extract_header_filter_ops(m);
+    crate::store::HTTPFilterState::ResponseHeaderModifier {
+        add: ops.add,
+        set: ops.set,
+        remove: ops.remove,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

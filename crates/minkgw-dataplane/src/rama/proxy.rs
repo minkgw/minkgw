@@ -265,6 +265,9 @@ impl ProxyService {
         authority: Option<String>,
     ) -> Response {
         let Some(pool) = plan.pool.as_ref() else {
+            if plan.protocol == BackendProtocol::Grpc {
+                return reply_response(Reply::grpc_unavailable());
+            }
             return status_response(StatusCode::INTERNAL_SERVER_ERROR);
         };
 
@@ -387,6 +390,9 @@ impl ProxyService {
                 }
             };
             let Some(backend) = pool.select() else {
+                if plan.protocol == BackendProtocol::Grpc {
+                    return reply_response(Reply::grpc_unavailable());
+                }
                 return status_response(StatusCode::INTERNAL_SERVER_ERROR);
             };
             let body = match (&buffered, streaming.take()) {
@@ -694,7 +700,12 @@ fn classify(err: &BoxError) -> AttemptError {
 }
 
 fn reply_response(reply: Reply) -> Response {
-    let mut resp = Response::new(Body::new(Full::new(reply.body)));
+    let body = if reply.body.is_empty() {
+        Body::empty()
+    } else {
+        Body::new(Full::new(reply.body))
+    };
+    let mut resp = Response::new(body);
     *resp.status_mut() =
         StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     for (name, value) in &reply.headers {
@@ -845,16 +856,8 @@ mod tests {
             max_retries,
             retry_codes: Arc::new(retry_codes),
             max_request_body_bytes: 1024 * 1024,
-            request_headers: HeaderMutations {
-                add: Arc::new(Vec::new()),
-                set: Arc::new(Vec::new()),
-                remove: Arc::new(Vec::new()),
-            },
-            response_headers: HeaderMutations {
-                add: Arc::new(Vec::new()),
-                set: Arc::new(Vec::new()),
-                remove: Arc::new(Vec::new()),
-            },
+            request_headers: HeaderMutations::default(),
+            response_headers: HeaderMutations::default(),
             rewrite_path: None,
             rewrite_hostname: None,
             cors: None,
@@ -1029,6 +1032,528 @@ mod tests {
             .expect("body within deadline succeeds")
             .to_bytes();
         assert_eq!(body.as_ref(), b"ok");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn grpc_h2_request_and_response_header_modifiers_end_to_end() {
+        use minkgw_dataplane_core::plan::HeaderMutations;
+        use rama::http::server::HttpServer;
+        use rama::rt::Executor;
+        use rama::service::service_fn;
+        use rama::tcp::TcpStream;
+        use tokio::net::TcpListener;
+
+        // Real HTTP/2 backend that records every received request header and
+        // returns a response header for response_headers modifier verification.
+        let received = Arc::new(tokio::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let received_bg = Arc::clone(&received);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let server =
+                HttpServer::auto(Executor::default()).service(service_fn(move |req: Request| {
+                    let received = Arc::clone(&received_bg);
+                    async move {
+                        let pairs: Vec<(String, String)> = req
+                            .headers()
+                            .iter()
+                            .map(|(k, v)| {
+                                (
+                                    k.as_str().to_string(),
+                                    v.to_str().unwrap_or_default().to_string(),
+                                )
+                            })
+                            .collect();
+                        *received.lock().await = pairs;
+                        let resp = Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/grpc")
+                            .header("x-resp-remove", "drop-me")
+                            .header("x-resp-add", "backend-val")
+                            .body(Body::empty())
+                            .unwrap();
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                }));
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let svc = server.clone();
+                tokio::spawn(async move {
+                    let _ = svc.serve(TcpStream::new(stream)).await;
+                });
+            }
+        });
+
+        let (proxy, mut plan) = test_proxy_and_plan(addr, None, None, 0, vec![]);
+        plan.protocol = BackendProtocol::Grpc;
+        plan.request_headers = HeaderMutations {
+            set: Arc::new(vec![
+                (
+                    http::HeaderName::from_static("x-header-set-1"),
+                    http::HeaderValue::from_static("header-set-1"),
+                ),
+                (
+                    http::HeaderName::from_static("x-header-set-2"),
+                    http::HeaderValue::from_static("header-set-2"),
+                ),
+            ]),
+            add: Arc::new(vec![
+                (
+                    http::HeaderName::from_static("x-header-add-1"),
+                    http::HeaderValue::from_static("header-add-1"),
+                ),
+                (
+                    http::HeaderName::from_static("x-header-add-2"),
+                    http::HeaderValue::from_static("header-add-2"),
+                ),
+            ]),
+            remove: Arc::new(vec![
+                http::HeaderName::from_static("x-header-remove-1"),
+                http::HeaderName::from_static("x-header-remove-2"),
+            ]),
+            ..Default::default()
+        };
+        plan.response_headers = HeaderMutations {
+            set: Arc::new(vec![(
+                http::HeaderName::from_static("x-resp-set"),
+                http::HeaderValue::from_static("proxy-set"),
+            )]),
+            add: Arc::new(vec![(
+                http::HeaderName::from_static("x-resp-add"),
+                http::HeaderValue::from_static("proxy-add"),
+            )]),
+            remove: Arc::new(vec![http::HeaderName::from_static("x-resp-remove")]),
+            ..Default::default()
+        };
+
+        let req = Request::builder()
+            .method("POST")
+            .version(Version::HTTP_2)
+            .uri("http://grpc.example.com/gateway_api_conformance.echo_basic.grpcecho.GrpcEcho/EchoTwo")
+            .header("content-type", "application/grpc")
+            .header("x-header-set-1", "original-set-1")
+            .header("x-header-add-1", "existing-add-1")
+            .header("x-header-remove-1", "should-be-removed-1")
+            .header("some-other-header", "keep-me")
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = proxy.forward(req, &plan, None, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-resp-set")
+                .and_then(|v| v.to_str().ok()),
+            Some("proxy-set")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-resp-add")
+                .and_then(|v| v.to_str().ok()),
+            Some("backend-val,proxy-add")
+        );
+        assert!(resp.headers().get("x-resp-remove").is_none());
+
+        let got = received.lock().await;
+        let find = |k: &str| {
+            got.iter()
+                .find(|(name, _)| name == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(find("x-header-set-1"), Some("header-set-1"));
+        assert_eq!(find("x-header-set-2"), Some("header-set-2"));
+        assert_eq!(find("x-header-add-1"), Some("existing-add-1,header-add-1"));
+        assert_eq!(find("x-header-add-2"), Some("header-add-2"));
+        assert_eq!(find("x-header-remove-1"), None);
+        assert_eq!(find("x-header-remove-2"), None);
+        assert_eq!(find("some-other-header"), Some("keep-me"));
+    }
+
+    #[tokio::test]
+    async fn grpc_h2_two_stage_rule_and_backend_header_modifiers_end_to_end() {
+        use minkgw_dataplane_core::plan::{HeaderMutationSet, HeaderMutations};
+        use rama::http::server::HttpServer;
+        use rama::rt::Executor;
+        use rama::service::service_fn;
+        use rama::tcp::TcpStream;
+        use tokio::net::TcpListener;
+
+        let received = Arc::new(tokio::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let received_bg = Arc::clone(&received);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let server =
+                HttpServer::auto(Executor::default()).service(service_fn(move |req: Request| {
+                    let received = Arc::clone(&received_bg);
+                    async move {
+                        let pairs: Vec<(String, String)> = req
+                            .headers()
+                            .iter()
+                            .map(|(k, v)| {
+                                (
+                                    k.as_str().to_string(),
+                                    v.to_str().unwrap_or_default().to_string(),
+                                )
+                            })
+                            .collect();
+                        *received.lock().await = pairs;
+                        let resp = Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/grpc")
+                            .body(Body::empty())
+                            .unwrap();
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                }));
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let svc = server.clone();
+                tokio::spawn(async move {
+                    let _ = svc.serve(TcpStream::new(stream)).await;
+                });
+            }
+        });
+
+        let (proxy, mut plan) = test_proxy_and_plan(addr, None, None, 0, vec![]);
+        plan.protocol = BackendProtocol::Grpc;
+        plan.request_headers = HeaderMutations {
+            set: Arc::new(vec![(
+                http::HeaderName::from_static("x-rule-also"),
+                http::HeaderValue::from_static("rule"),
+            )]),
+            ..Default::default()
+        }
+        .with_then(HeaderMutationSet {
+            add: Arc::new(vec![(
+                http::HeaderName::from_static("x-backend-only"),
+                http::HeaderValue::from_static("v2"),
+            )]),
+            ..Default::default()
+        });
+        plan.response_headers = HeaderMutations {
+            set: Arc::new(vec![(
+                http::HeaderName::from_static("x-rule-resp"),
+                http::HeaderValue::from_static("rule"),
+            )]),
+            ..Default::default()
+        }
+        .with_then(HeaderMutationSet {
+            set: Arc::new(vec![(
+                http::HeaderName::from_static("x-backend-resp"),
+                http::HeaderValue::from_static("v2"),
+            )]),
+            ..Default::default()
+        });
+
+        let req = Request::builder()
+            .method("POST")
+            .version(Version::HTTP_2)
+            .uri("http://grpc.example.com/pkg.Echo/BackendMod")
+            .header("content-type", "application/grpc")
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = proxy.forward(req, &plan, None, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-rule-resp")
+                .and_then(|v| v.to_str().ok()),
+            Some("rule")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-backend-resp")
+                .and_then(|v| v.to_str().ok()),
+            Some("v2")
+        );
+
+        let got = received.lock().await;
+        let find = |k: &str| {
+            got.iter()
+                .find(|(name, _)| name == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(find("x-rule-also"), Some("rule"));
+        assert_eq!(find("x-backend-only"), Some("v2"));
+    }
+
+    #[tokio::test]
+    async fn grpc_h2_invalid_backend_weighted_split_returns_unavailable_and_forwards() {
+        use minkgw_dataplane_core::outlier::{OutlierConfig, Outliers};
+        use minkgw_dataplane_core::pool::Pool;
+        use minkgw_dataplane_core::router::{
+            HostRoutes, ListenerBucket, PathRoute, ProxySnapshot, WeightedBackendEntry,
+        };
+        use minkgw_dataplane_core::types::PathMatchType;
+        use rama::http::server::HttpServer;
+        use rama::rt::Executor;
+        use rama::service::service_fn;
+        use rama::tcp::TcpStream;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let server =
+                HttpServer::auto(Executor::default()).service(service_fn(move |_req: Request| {
+                    let hits = Arc::clone(&hits_bg);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let resp = Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/grpc")
+                            .header("grpc-status", "0")
+                            .body(Body::empty())
+                            .unwrap();
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                }));
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let svc = server.clone();
+                tokio::spawn(async move {
+                    let _ = svc.serve(TcpStream::new(stream)).await;
+                });
+            }
+        });
+
+        let make_route = |path: &str,
+                          service_namespace: &str,
+                          service_name: &str,
+                          port: u16,
+                          unresolved_filter: bool,
+                          weighted_backends: Vec<WeightedBackendEntry>| {
+            let total_weight = weighted_backends.iter().map(|b| b.weight).sum();
+            PathRoute {
+                path: Arc::from(path),
+                match_type: PathMatchType::Prefix,
+                service_namespace: Arc::from(service_namespace),
+                service_name: Arc::from(service_name),
+                port,
+                max_retries: 0,
+                upstream_tls: false,
+                upstream_sni: Arc::from(""),
+                upstream_verify: false,
+                protocol: BackendProtocol::Grpc,
+                request_headers_add: Arc::new(Vec::new()),
+                request_headers_set: Arc::new(Vec::new()),
+                request_headers_remove: Arc::new(Vec::new()),
+                response_headers_add: Arc::new(Vec::new()),
+                response_headers_set: Arc::new(Vec::new()),
+                response_headers_remove: Arc::new(Vec::new()),
+                header_matches: Vec::new(),
+                method_match: None,
+                query_param_matches: Vec::new(),
+                redirect: None,
+                url_rewrite: None,
+                listener_name: Arc::from("grpc"),
+                mirror_backends: Vec::new(),
+                weighted_backends,
+                request_timeout: None,
+                backend_request_timeout: None,
+                cors: None,
+                retry_codes: Arc::new(Vec::new()),
+                total_weight,
+                unresolved_filter,
+            }
+        };
+
+        let weighted_entry =
+            |ns: &str, name: &str, port: u16, weight: u32, unresolved_filter: bool| {
+                WeightedBackendEntry {
+                    service_namespace: Arc::from(ns),
+                    service_name: Arc::from(name),
+                    port,
+                    weight,
+                    request_headers_add: Arc::new(Vec::new()),
+                    request_headers_set: Arc::new(Vec::new()),
+                    request_headers_remove: Arc::new(Vec::new()),
+                    response_headers_add: Arc::new(Vec::new()),
+                    response_headers_set: Arc::new(Vec::new()),
+                    response_headers_remove: Arc::new(Vec::new()),
+                    unresolved_filter,
+                }
+            };
+
+        let split_route = make_route(
+            "/pkg.Echo/Split",
+            "ns",
+            "grpc-ok",
+            addr.port(),
+            false,
+            vec![
+                weighted_entry("ns", "grpc-ok", addr.port(), 1, false),
+                weighted_entry("", "", 0, 1, false),
+            ],
+        );
+        let no_pool_route =
+            make_route("/pkg.Echo/NoPool", "ns", "missing-svc", 8080, false, vec![]);
+        let ext_rule_route = make_route("/pkg.Echo/ExtRule", "", "", 0, true, vec![]);
+        let ext_backend_split_route = make_route(
+            "/pkg.Echo/ExtBackendSplit",
+            "ns",
+            "grpc-ok",
+            addr.port(),
+            false,
+            vec![
+                weighted_entry("ns", "grpc-ok", addr.port(), 1, false),
+                weighted_entry("", "", 0, 1, true),
+            ],
+        );
+
+        let host_routes = HostRoutes {
+            exact_map: std::iter::empty().collect(),
+            rules: vec![
+                split_route,
+                no_pool_route,
+                ext_rule_route,
+                ext_backend_split_route,
+            ],
+            catch_all: None,
+        };
+        let bucket = ListenerBucket {
+            listener_hostname: Arc::from(""),
+            exact: [("grpc.example.com".to_string(), host_routes)]
+                .into_iter()
+                .collect(),
+            domain_wildcards: std::iter::empty().collect(),
+            catch_all: None,
+        };
+
+        let mut snapshot = ProxySnapshot::default();
+        snapshot.listeners_by_port.insert(80, vec![bucket]);
+        snapshot.namespaced_lbs.insert(
+            (Arc::from("ns"), Arc::from("grpc-ok"), addr.port()),
+            Arc::new(Pool::new([addr])),
+        );
+
+        let slot = SnapshotSlot::default();
+        slot.store(Arc::new(snapshot));
+        let proxy = ProxyService::new(
+            slot,
+            test_metrics(),
+            Arc::new(Outliers::new(OutlierConfig::default())),
+            Upstream::new(Executor::default()),
+        );
+
+        let mut ok_count = 0usize;
+        let mut unavailable_count = 0usize;
+        for _ in 0..2 {
+            let req = Request::builder()
+                .method("POST")
+                .version(Version::HTTP_2)
+                .uri("http://grpc.example.com/pkg.Echo/Split")
+                .header("content-type", "application/grpc")
+                .body(Body::empty())
+                .unwrap();
+
+            let resp = proxy.handle(req).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/grpc")
+            );
+            match resp
+                .headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok())
+            {
+                Some("0") => ok_count += 1,
+                Some("14") => {
+                    assert!(resp.body().is_end_stream());
+                    unavailable_count += 1;
+                }
+                other => panic!("unexpected grpc-status: {other:?}"),
+            }
+        }
+        assert_eq!(ok_count, 1);
+        assert_eq!(unavailable_count, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let missing_req = Request::builder()
+            .method("POST")
+            .version(Version::HTTP_2)
+            .uri("http://grpc.example.com/pkg.Echo/NoPool")
+            .header("content-type", "application/grpc")
+            .body(Body::empty())
+            .unwrap();
+        let missing_resp = proxy.handle(missing_req).await;
+        assert_eq!(missing_resp.status(), StatusCode::OK);
+        assert_eq!(
+            missing_resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/grpc")
+        );
+        assert_eq!(
+            missing_resp
+                .headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok()),
+            Some("14")
+        );
+        assert!(missing_resp.body().is_end_stream());
+
+        let ext_rule_req = Request::builder()
+            .method("POST")
+            .version(Version::HTTP_2)
+            .uri("http://grpc.example.com/pkg.Echo/ExtRule")
+            .header("content-type", "application/grpc")
+            .body(Body::empty())
+            .unwrap();
+        let ext_rule_resp = proxy.handle(ext_rule_req).await;
+        assert_eq!(
+            ext_rule_resp.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "rule-level unresolved ExtensionRef must return HTTP 500"
+        );
+
+        let mut ext_split_ok = 0usize;
+        let mut ext_split_500 = 0usize;
+        for _ in 0..2 {
+            let req = Request::builder()
+                .method("POST")
+                .version(Version::HTTP_2)
+                .uri("http://grpc.example.com/pkg.Echo/ExtBackendSplit")
+                .header("content-type", "application/grpc")
+                .body(Body::empty())
+                .unwrap();
+
+            let resp = proxy.handle(req).await;
+            match resp.status() {
+                StatusCode::OK => {
+                    assert_eq!(
+                        resp.headers()
+                            .get("grpc-status")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("0")
+                    );
+                    ext_split_ok += 1;
+                }
+                StatusCode::INTERNAL_SERVER_ERROR => ext_split_500 += 1,
+                other => panic!("unexpected status for ExtBackendSplit: {other}"),
+            }
+        }
+        assert_eq!(ext_split_ok, 1);
+        assert_eq!(ext_split_500, 1);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }

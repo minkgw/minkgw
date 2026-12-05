@@ -264,6 +264,24 @@ where
     unreachable!("conflict retry loop always returns on success or error")
 }
 
+/// Apply a status subresource payload using Server-Side Apply with field manager "minkgw".
+pub async fn apply_status<K>(
+    api: &Api<K>,
+    name: &str,
+    desired_status: serde_json::Value,
+) -> Result<(), kube::Error>
+where
+    K: Resource + Serialize + DeserializeOwned + Clone + Debug,
+{
+    let pp = PatchParams::apply("minkgw").force();
+    with_write_timeout(
+        "status patch",
+        api.patch_status(name, &pp, &Patch::Apply(desired_status)),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Patch the status subresource only if the desired conditions differ from
 /// current conditions (diff-before-write to prevent reconciler feedback loops).
 /// Uses server-side apply with field manager "minkgw".
@@ -280,13 +298,7 @@ where
     if conditions_equal(current_conditions, desired_conditions) {
         return Ok(());
     }
-    let pp = PatchParams::apply("minkgw").force();
-    with_write_timeout(
-        "status patch",
-        api.patch_status(name, &pp, &Patch::Apply(desired_status)),
-    )
-    .await?;
-    Ok(())
+    apply_status(api, name, desired_status).await
 }
 
 #[cfg(test)]
