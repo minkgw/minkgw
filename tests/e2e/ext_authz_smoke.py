@@ -1182,7 +1182,9 @@ def _run_smoke_scenarios(pf: PortForwarder, tls: TlsMaterial, verbose: bool) -> 
         )
         assert status == 200, f"expected 200, got {status}: {raw!r}"
         payload = json.loads(raw)
-        assert payload["contentLength"] == 16, payload
+        assert payload["service"] == "echo-v1", payload
+        assert payload["method"] == "POST", payload
+        assert get_header_ci(payload["headers"], "content-length") == ["16"], payload["headers"]
         received = "\n".join(get_header_ci(payload["headers"], "x-ext-authz-check-received"))
         assert "hello-ext-authz!" in received, received
 
