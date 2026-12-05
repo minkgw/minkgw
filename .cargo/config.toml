@@ -1,0 +1,6 @@
+[alias]
+# Workspace line coverage (`cargo coverage`). CI runs the same alias to
+# produce the tests and coverage badges. Requires `cargo-llvm-cov` and the
+# `llvm-tools-preview` rustup component. Add `--fail-under-lines <N>` here
+# to enforce a coverage floor.
+coverage = "llvm-cov --workspace --all-features"

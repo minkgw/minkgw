@@ -90,7 +90,7 @@ The stream between controller and dataplanes carries the compiled routing config
 
 ## Building Images
 
-Both images build from `rust:1.98-alpine` with musl into a `FROM scratch` final stage: no shell, no libc, just the binary, running as UID 1000. `deploy/docker/Dockerfile.controller` and `Dockerfile.dataplane` are the release builds; the `.dev` variants build the debug profile for fast iteration. BuildKit cache mounts keep the cargo registry and target directory between builds.
+Both images build from `rust:1.100.1-alpine` with musl into a `FROM scratch` final stage: no shell, no libc, just the binary, running as UID 1000. `deploy/docker/Dockerfile.controller` and `Dockerfile.dataplane` are the release builds; the `.dev` variants build the debug profile for fast iteration. BuildKit cache mounts keep the cargo registry and target directory between builds.
 
 ```bash
 make build                # both release images, tagged minkgw/{controller,dataplane}:dev

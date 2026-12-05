@@ -6,7 +6,7 @@ minkgw is a Kubernetes Gateway API implementation written in Rust, with its data
 
 ### Prerequisites
 
-- **Rust** (edition 2024, MSRV 1.98) -- install via [rustup](https://rustup.rs/)
+- **Rust** (edition 2024, MSRV 1.100.1) -- install via [rustup](https://rustup.rs/)
 - **protoc** -- protobuf compiler, needed by the `minkgw-types` build script
 - **Docker** -- for building container images
 - **k3d** -- for running conformance tests against a local cluster
