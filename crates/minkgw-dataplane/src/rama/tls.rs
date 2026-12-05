@@ -11,7 +11,9 @@ use rama::error::BoxError;
 use rama::extensions::ExtensionsRef;
 use rama::net::stream::SocketInfo;
 use rama::tcp::TcpStream;
-use rama::tls::client::{ClientAuth, ClientAuthData, TlsServerTrust, TlsServerTrustAnchors};
+use rama::tls::client::{
+    ClientAuth, ClientAuthData, NegotiatedTlsParameters, TlsServerTrust, TlsServerTrustAnchors,
+};
 use rama::tls::rustls::server::{
     DynamicConfigProvider, RustlsServerConfigExt, TlsAcceptorService, TlsStream,
 };
@@ -21,8 +23,15 @@ use rustls::client::danger::ServerCertVerifier;
 use rustls::{RootCertStore, ServerConfig};
 
 use minkgw_dataplane_core::bootstrap::FrontendTls;
+use minkgw_dataplane_core::ext_authz::url_encode_cert_der_as_pem;
 use minkgw_dataplane_core::router::{BackendTlsInfo, ClientIdentity};
 use minkgw_dataplane_core::tls::SanCheckingVerifier;
+
+/// Verified frontend leaf client certificate encoded as Envoy URL-escaped PEM.
+#[derive(Clone, Debug)]
+pub struct FrontendClientCert(pub Arc<str>);
+
+impl rama::extensions::Extension for FrontendClientCert {}
 
 /// Terminates TLS with the `ServerConfig` the core holds for the port the
 /// connection arrived on (frontend client-certificate validation is per
@@ -37,6 +46,48 @@ pub struct PortTlsAcceptor<S> {
 impl<S> PortTlsAcceptor<S> {
     pub fn new(tls: Arc<FrontendTls>, inner: S) -> Self {
         Self { tls, inner }
+    }
+}
+
+#[derive(Clone)]
+struct PeerCertExtractor<S>(S);
+
+impl<S> Service<TlsStream<TcpStream>> for PeerCertExtractor<S>
+where
+    S: Service<TlsStream<TcpStream>, Error: Into<BoxError>> + Clone,
+{
+    type Output = S::Output;
+    type Error = BoxError;
+
+    async fn serve(&self, stream: TlsStream<TcpStream>) -> Result<Self::Output, Self::Error> {
+        let raw: rama::tls::rustls::dep::tokio_rustls::server::TlsStream<TcpStream> = stream.into();
+        let peer_certs = raw
+            .get_ref()
+            .1
+            .peer_certificates()
+            .filter(|certs| !certs.is_empty())
+            .map(|certs| {
+                certs
+                    .iter()
+                    .map(|c| c.clone().into_owned())
+                    .collect::<Vec<CertificateDer<'static>>>()
+            });
+        let stream = TlsStream::new(raw);
+        if let Some(certs) = peer_certs {
+            let encoded = url_encode_cert_der_as_pem(certs[0].as_ref());
+            stream
+                .extensions()
+                .insert(FrontendClientCert(Arc::from(encoded)));
+            if let Some(mut params) = stream
+                .extensions()
+                .get_ref::<NegotiatedTlsParameters>()
+                .cloned()
+            {
+                params.peer_certificate_chain = Some(certs);
+                stream.extensions().insert(params);
+            }
+        }
+        self.0.serve(stream).await.map_err(Into::into)
     }
 }
 
@@ -57,7 +108,7 @@ where
             .and_then(|p| self.tls.port_configs.config_for_port(p))
             .unwrap_or_else(|| self.tls.server_config.clone());
         let tls_config = TlsServerConfig::new().with_dynamic_config(Arc::new(Fixed(config)));
-        TlsAcceptorService::new(tls_config, self.inner.clone(), true)
+        TlsAcceptorService::new(tls_config, PeerCertExtractor(self.inner.clone()), true)
             .serve(stream)
             .await
     }

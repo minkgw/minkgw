@@ -323,9 +323,76 @@ pub enum Plan {
     Forward(Box<Forward>),
 }
 
-/// Decide what to do with one request.
+/// Result of resolving which listener claims a request before any pre-routing
+/// filter executes (enforcing 421 Misdirected Request before auth and
+/// GEP-5224 Listener Match Invariance across pre-routing mutations).
+pub enum ListenerResolution<'a> {
+    Matched(&'a ListenerBucket),
+    Unmatched,
+    Misdirected,
+}
+
+/// Resolve the listener claiming `(local_port, socket_is_tls, sni, host)`,
+/// enforcing HTTP/2 SNI-vs-Host `421 Misdirected Request` isolation first.
+pub fn resolve_listener<'a>(
+    snap: &'a ProxySnapshot,
+    local_port: u16,
+    socket_is_tls: bool,
+    sni: Option<&str>,
+    host: &str,
+) -> ListenerResolution<'a> {
+    let (_scheme, port) = listener_scheme_and_port(local_port, socket_is_tls);
+    if socket_is_tls {
+        let port_buckets: &[ListenerBucket] = snap
+            .listeners_by_port
+            .get(&port)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let sni_norm = sni.map(|s| s.trim_end_matches('.'));
+        if detect_misdirected_request(sni_norm, host, port_buckets) {
+            log::debug!("421 Misdirected: sni={sni_norm:?} host={host} port={port}");
+            return ListenerResolution::Misdirected;
+        }
+    }
+
+    let bucket = snap
+        .listeners_by_port
+        .get(&port)
+        .and_then(|bs| select_listener_bucket(host, bs))
+        .or_else(|| select_listener_bucket(host, &snap.any_port_listeners));
+    match bucket {
+        Some(b) => ListenerResolution::Matched(b),
+        None => ListenerResolution::Unmatched,
+    }
+}
+
+/// Decide what to do with one request after resolving its listener.
 pub async fn plan_request<H: RequestHeaders + ?Sized>(
     snap: &ProxySnapshot,
+    facts: RequestFacts<'_, H>,
+    metrics: &ProxyMetrics,
+) -> Plan {
+    let bucket = match resolve_listener(
+        snap,
+        facts.local_port,
+        facts.socket_is_tls,
+        facts.sni,
+        facts.host,
+    ) {
+        ListenerResolution::Misdirected => return Plan::Respond(Reply::empty(421)),
+        ListenerResolution::Matched(b) => Some(b),
+        ListenerResolution::Unmatched => None,
+    };
+    plan_request_with_listener(snap, bucket, facts, metrics).await
+}
+
+/// Match routes and plan forwarding within an already-resolved [`ListenerBucket`].
+/// Callers invoking pre-routing `ExternalAuth` filters must use [`resolve_listener`]
+/// first and pass the resulting bucket here so pre-routing mutations never re-run
+/// listener selection (GEP-5224 Listener Match Invariance).
+pub async fn plan_request_with_listener<H: RequestHeaders + ?Sized>(
+    snap: &ProxySnapshot,
+    bucket: Option<&ListenerBucket>,
     facts: RequestFacts<'_, H>,
     metrics: &ProxyMetrics,
 ) -> Plan {
@@ -333,31 +400,6 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
         listener_scheme_and_port(facts.local_port, facts.socket_is_tls);
     let host = facts.host;
 
-    // HTTPRouteHTTPSListenerDetectMisdirectedRequests (GEP-1486): on HTTPS,
-    // compare the listener that the TLS handshake selected (by SNI) with the
-    // listener that the HTTP Host header claims. If they differ, 421 before
-    // any routing.
-    if facts.socket_is_tls {
-        let port_buckets: &[ListenerBucket] = snap
-            .listeners_by_port
-            .get(&local_port)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-        let sni = facts.sni.map(|s| s.trim_end_matches('.'));
-        if detect_misdirected_request(sni, host, port_buckets) {
-            log::debug!("421 Misdirected: sni={sni:?} host={host} port={local_port}");
-            return Plan::Respond(Reply::empty(421));
-        }
-    }
-
-    // GatewayHTTPListenerIsolation: resolve the listener claiming this request
-    // first (most-specific listener hostname on the matching port), then match
-    // routes only within that listener.
-    let bucket = snap
-        .listeners_by_port
-        .get(&local_port)
-        .and_then(|bs| select_listener_bucket(host, bs))
-        .or_else(|| select_listener_bucket(host, &snap.any_port_listeners));
     log::debug!(
         "route lookup: host={} local_port={} chosen_listener={:?}",
         host,
@@ -851,6 +893,7 @@ mod tests {
             exact: HashMap::from([(host.to_string(), host_routes)]),
             domain_wildcards: HashMap::new(),
             catch_all: None,
+            external_auth_filters: Arc::new(Vec::new()),
         };
         let mut snap = ProxySnapshot::default();
         snap.listeners_by_port.insert(80, vec![bucket]);
@@ -997,6 +1040,7 @@ mod tests {
             exact: HashMap::from([("app.example.com".to_string(), host_routes)]),
             domain_wildcards: HashMap::new(),
             catch_all: None,
+            external_auth_filters: Arc::new(Vec::new()),
         };
         let mut snap = ProxySnapshot::default();
         snap.listeners_by_port.insert(80, vec![bucket]);
@@ -1049,6 +1093,7 @@ mod tests {
             exact: HashMap::from([("app.example.com".to_string(), host_routes)]),
             domain_wildcards: HashMap::new(),
             catch_all: None,
+            external_auth_filters: Arc::new(Vec::new()),
         };
         let mut snap = ProxySnapshot::default();
         snap.listeners_by_port.insert(80, vec![bucket]);
@@ -1468,6 +1513,7 @@ mod tests {
             exact: HashMap::from([("app.example.com".to_string(), host_routes)]),
             domain_wildcards: HashMap::new(),
             catch_all: None,
+            external_auth_filters: Arc::new(Vec::new()),
         };
 
         let mut snap = ProxySnapshot::default();
@@ -3467,6 +3513,117 @@ mod tests {
         match plan_with("hdr.example.com", "/hdr/test", &canary_hdrs).await {
             Plan::Forward(fwd) => assert_eq!(fwd.service_name.as_ref(), "svc-v1"),
             Plan::Respond(r) => panic!("expected Forward for /hdr/test, got {}", r.status),
+        }
+    }
+
+    #[test]
+    fn resolve_listener_classifies_misdirected_matched_and_unmatched() {
+        let make_tls_bucket = |host: &str, svc: &str| {
+            let mut route = crate::router::test_support::path_route("/", PathMatchType::Prefix);
+            route.service_name = Arc::from(svc);
+            let host_routes = HostRoutes {
+                exact_map: HashMap::new(),
+                rules: vec![route],
+                catch_all: None,
+            };
+            ListenerBucket {
+                listener_hostname: Arc::from(host),
+                exact: HashMap::from([(host.to_string(), host_routes)]),
+                domain_wildcards: HashMap::new(),
+                catch_all: None,
+                external_auth_filters: Arc::new(Vec::new()),
+            }
+        };
+
+        let mut snap = ProxySnapshot::default();
+        snap.listeners_by_port.insert(
+            443,
+            vec![
+                make_tls_bucket("a.example.com", "svc-a"),
+                make_tls_bucket("b.example.com", "svc-b"),
+            ],
+        );
+
+        // Coalesced HTTPS SNI != Host -> 421 Misdirected Request before listener auth/routing.
+        assert!(matches!(
+            resolve_listener(&snap, 443, true, Some("a.example.com"), "b.example.com"),
+            ListenerResolution::Misdirected
+        ));
+
+        // Matching SNI and Host resolves to the listener claiming that hostname.
+        match resolve_listener(&snap, 443, true, Some("a.example.com"), "a.example.com") {
+            ListenerResolution::Matched(b) => {
+                assert_eq!(b.listener_hostname.as_ref(), "a.example.com")
+            }
+            other => panic!(
+                "expected Matched(a.example.com), got {:?}",
+                matches!(other, ListenerResolution::Misdirected)
+            ),
+        }
+
+        // Unmatched hostname without catch-all resolves to Unmatched.
+        assert!(matches!(
+            resolve_listener(&snap, 443, true, None, "other.example.com"),
+            ListenerResolution::Unmatched
+        ));
+    }
+
+    #[tokio::test]
+    async fn plan_request_with_listener_preserves_listener_match_invariance() {
+        let make_bucket = |host: &str, svc: &str| {
+            let mut route = crate::router::test_support::path_route("/", PathMatchType::Prefix);
+            route.service_name = Arc::from(svc);
+            let host_routes = HostRoutes {
+                exact_map: HashMap::new(),
+                rules: vec![route],
+                catch_all: None,
+            };
+            ListenerBucket {
+                listener_hostname: Arc::from(host),
+                exact: HashMap::from([(host.to_string(), host_routes)]),
+                domain_wildcards: HashMap::new(),
+                catch_all: None,
+                external_auth_filters: Arc::new(Vec::new()),
+            }
+        };
+
+        let mut snap = ProxySnapshot::default();
+        snap.listeners_by_port.insert(
+            80,
+            vec![
+                make_bucket("a.example.com", "svc-a"),
+                make_bucket("b.example.com", "svc-b"),
+            ],
+        );
+
+        let bucket_a = match resolve_listener(&snap, 80, false, None, "a.example.com") {
+            ListenerResolution::Matched(b) => b,
+            _ => panic!("expected bucket a.example.com"),
+        };
+
+        // Pre-routing auth mutates Host/:authority to b.example.com; route planning stays pinned
+        // to the initially matched listener bucket and fails closed with 404 rather than crossing
+        // into b.example.com's listener.
+        let hdrs = HeaderMap::new();
+        let mutated_facts = RequestFacts {
+            host: "b.example.com",
+            path: "/",
+            path_and_query: "/",
+            query: None,
+            method: "GET",
+            headers: &hdrs,
+            local_port: 80,
+            socket_is_tls: false,
+            sni: None,
+            peer_ip: None,
+        };
+
+        match plan_request_with_listener(&snap, Some(bucket_a), mutated_facts, metrics()).await {
+            Plan::Respond(r) => assert_eq!(r.status, 404),
+            Plan::Forward(f) => panic!(
+                "Host mutation must not cross listener boundary, routed to {}",
+                f.service_name
+            ),
         }
     }
 }

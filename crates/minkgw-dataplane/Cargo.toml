@@ -26,7 +26,10 @@ rustls = { workspace = true }
 arrayvec = { workspace = true }
 
 [dev-dependencies]
+minkgw-types = { path = "../minkgw-types" }
 tokio-rustls = { workspace = true }
+tokio-stream = { workspace = true }
+tonic = { workspace = true }
 rustls-pemfile = { workspace = true }
 rustls-pki-types = { workspace = true }
 rcgen = "0.14"

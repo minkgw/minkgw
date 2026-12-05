@@ -271,6 +271,8 @@ pub struct PathRoute {
     // PERF-10: Pre-computed total weight for weighted backend selection
     pub total_weight: u32,
     pub unresolved_filter: bool,
+    /// Post-routing ExternalAuth filters from HTTPRouteRule.filters (GEP-1494).
+    pub external_auth_filters: Arc<Vec<crate::ext_authz::ExternalAuthFilter>>,
     /// Specificity of the original route hostname (`GatewayRouteHostnameIntersectionPrecedence`).
     pub route_hostname_specificity: u32,
 }
@@ -900,6 +902,8 @@ pub struct ListenerBucket {
     pub domain_wildcards: HashMap<String, HostRoutes>,
     /// Route host "*" catch-all within this listener.
     pub catch_all: Option<HostRoutes>,
+    /// Ordered pre-routing ExternalAuth filters from `Listener.filters.requests` (GEP-5224).
+    pub external_auth_filters: Arc<Vec<crate::ext_authz::ExternalAuthFilter>>,
 }
 
 pub struct ProxySnapshot {
@@ -1481,6 +1485,7 @@ pub fn build_route_map(
                 retry_codes: Arc::new(Vec::new()),
                 total_weight: 0,
                 unresolved_filter: false,
+                external_auth_filters: Arc::new(Vec::new()),
                 route_hostname_specificity: 0,
             };
 
@@ -1575,6 +1580,7 @@ pub mod test_support {
             retry_codes: Arc::new(Vec::new()),
             total_weight: 0,
             unresolved_filter: false,
+            external_auth_filters: Arc::new(Vec::new()),
             route_hostname_specificity: 0,
         }
     }
@@ -4886,6 +4892,7 @@ mod tests {
             exact: HashMap::new(),
             domain_wildcards: HashMap::new(),
             catch_all: None,
+            external_auth_filters: Arc::new(Vec::new()),
         }
     }
 
@@ -5148,6 +5155,7 @@ mod tests {
             .into_iter()
             .collect(),
             catch_all: Some(make_host_routes(vec![catch_all_route], None)),
+            external_auth_filters: Arc::new(Vec::new()),
         };
 
         let mut h_a = http::HeaderMap::new();
