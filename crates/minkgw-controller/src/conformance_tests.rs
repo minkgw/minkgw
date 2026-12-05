@@ -311,6 +311,7 @@ mod tests {
                     },
                     tls_cert_refs: vec![],
                     tls_mode: None,
+                    external_auth_filters: vec![],
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
@@ -359,6 +360,7 @@ mod tests {
                     },
                     tls_cert_refs: vec![],
                     tls_mode: None,
+                    external_auth_filters: vec![],
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
@@ -409,6 +411,7 @@ mod tests {
                 },
                 tls_cert_refs: vec![],
                 tls_mode: None,
+                external_auth_filters: vec![],
             })
             .collect();
         store.gateways.insert(
@@ -1905,6 +1908,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     },
                     ListenerState {
                         name: "web".to_string(),
@@ -1920,6 +1924,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     },
                 ],
                 generation: 1,
@@ -2202,6 +2207,7 @@ mod tests {
                     },
                     tls_cert_refs: vec![],
                     tls_mode: None,
+                    external_auth_filters: vec![],
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
@@ -2305,6 +2311,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     },
                     ListenerState {
                         name: "listener-2".to_string(),
@@ -2320,6 +2327,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     },
                     ListenerState {
                         name: "listener-3".to_string(),
@@ -2335,6 +2343,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     },
                     ListenerState {
                         name: "listener-4".to_string(),
@@ -2350,6 +2359,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     },
                     ListenerState {
                         name: "listener-5".to_string(),
@@ -2365,6 +2375,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     },
                 ],
                 generation: 1,
@@ -2588,6 +2599,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     },
                     ListenerState {
                         name: "listener-2".to_string(),
@@ -2603,6 +2615,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     },
                     ListenerState {
                         name: "listener-3".to_string(),
@@ -2618,6 +2631,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     },
                     ListenerState {
                         name: "listener-4".to_string(),
@@ -2633,6 +2647,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     },
                 ],
                 generation: 1,
@@ -3191,6 +3206,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     },
                     ListenerState {
                         name: "listener-2".to_string(),
@@ -3206,6 +3222,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     },
                     ListenerState {
                         name: "listener-3".to_string(),
@@ -3221,6 +3238,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     },
                     ListenerState {
                         name: "listener-4".to_string(),
@@ -3236,6 +3254,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     },
                 ],
                 generation: 1,
@@ -5713,6 +5732,7 @@ mod tests {
                 },
                 tls_cert_refs: cert_ref.clone(),
                 tls_mode: Some("Terminate".to_string()),
+                external_auth_filters: vec![],
             },
             ListenerState {
                 name: "https-with-hostname".to_string(),
@@ -5728,6 +5748,7 @@ mod tests {
                 },
                 tls_cert_refs: cert_ref.clone(),
                 tls_mode: Some("Terminate".to_string()),
+                external_auth_filters: vec![],
             },
             ListenerState {
                 name: "https-with-wildcard-hostname".to_string(),
@@ -5743,6 +5764,7 @@ mod tests {
                 },
                 tls_cert_refs: cert_ref.clone(),
                 tls_mode: Some("Terminate".to_string()),
+                external_auth_filters: vec![],
             },
             ListenerState {
                 name: "https-with-hostname-matching-wildcard".to_string(),
@@ -5758,6 +5780,7 @@ mod tests {
                 },
                 tls_cert_refs: cert_ref,
                 tls_mode: Some("Terminate".to_string()),
+                external_auth_filters: vec![],
             },
         ]
     }
@@ -5956,6 +5979,7 @@ mod tests {
             },
             tls_cert_refs: vec![],
             tls_mode: None,
+            external_auth_filters: vec![],
         }
     }
 
@@ -6065,6 +6089,7 @@ mod tests {
             },
             tls_cert_refs: cert_ref.clone(),
             tls_mode: Some("Terminate".to_string()),
+            external_auth_filters: vec![],
         };
         store.gateways.insert(
             NamespacedName {
@@ -7388,6 +7413,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     }],
                     generation: 1,
                     allowed_listener_namespaces_from: None,
@@ -7711,6 +7737,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     }],
                     generation: 1,
                     allowed_listener_namespaces_from: None,
@@ -7842,6 +7869,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: Some("Passthrough".to_string()),
+                        external_auth_filters: vec![],
                     }],
                     generation: 1,
                     allowed_listener_namespaces_from: None,

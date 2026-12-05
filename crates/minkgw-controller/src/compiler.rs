@@ -123,6 +123,30 @@ pub fn scope_config(config: &CompiledConfig, namespace: &str, name: &str) -> Com
                 m.port,
             );
         }
+        for ea in &r.external_auth_filters {
+            if !ea.fail_closed_invalid && ea.port > 0 {
+                mark_backend(
+                    &mut wanted_by_ns,
+                    &mut wanted_by_name,
+                    &ea.service_namespace,
+                    &ea.service_name,
+                    ea.port,
+                );
+            }
+        }
+    }
+    for l in &listeners {
+        for ea in &l.external_auth_filters {
+            if !ea.fail_closed_invalid && ea.port > 0 {
+                mark_backend(
+                    &mut wanted_by_ns,
+                    &mut wanted_by_name,
+                    &ea.service_namespace,
+                    &ea.service_name,
+                    ea.port,
+                );
+            }
+        }
     }
     for t in &tls_passthrough_routes {
         mark_backend(
@@ -347,27 +371,43 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     // listeners to their parent Gateway) so per-Gateway data planes can be
     // given exactly their slice of the config.
     let gateway_listener_iter = gateways.iter().flat_map(|(k, gw)| {
-        let owner = (k.namespace.clone(), k.name.clone());
-        gw.listeners.iter().map(move |l| (owner.clone(), l.clone()))
+        let gw_owner = (k.namespace.clone(), k.name.clone());
+        let filter_owner = ("Gateway", k.namespace.clone());
+        gw.listeners
+            .iter()
+            .map(move |l| (gw_owner.clone(), filter_owner.clone(), l.clone()))
     });
     let listener_set_listener_iter = listener_sets
         .iter()
         .filter_map(|(_k, ls)| {
-            if ls.accepted {
-                let owner = (
+            if ls.accepted || ls.not_accepted_reason.as_deref() == Some("ListenersNotValid") {
+                let gw_owner = (
                     ls.parent_gateway.namespace.clone(),
                     ls.parent_gateway.name.clone(),
                 );
-                Some((owner, ls.listeners.clone()))
+                let filter_owner = ("ListenerSet", ls.namespace.clone());
+                Some((gw_owner, filter_owner, ls.listeners.clone()))
             } else {
                 None
             }
         })
-        .flat_map(|(owner, listeners)| listeners.into_iter().map(move |l| (owner.clone(), l)));
-    for ((gw_ns, gw_name), listener) in gateway_listener_iter.chain(listener_set_listener_iter) {
+        .flat_map(|(gw_owner, filter_owner, listeners)| {
+            listeners
+                .into_iter()
+                .map(move |l| (gw_owner.clone(), filter_owner.clone(), l))
+        });
+    for ((gw_ns, gw_name), (filter_owner_kind, filter_owner_ns), listener) in
+        gateway_listener_iter.chain(listener_set_listener_iter)
+    {
         {
             let listener = &listener;
-            if listener.accepted {
+            let has_fail_closed_auth = !listener.conflicted
+                && matches!(listener.protocol.as_str(), "HTTP" | "HTTPS")
+                && listener
+                    .external_auth_filters
+                    .iter()
+                    .any(|f| f.fail_closed_invalid);
+            if listener.accepted || has_fail_closed_auth {
                 // For HTTPS/TLS Terminate listeners, resolve cert data from Secrets
                 let tls_cert_ref = if matches!(listener.protocol.as_str(), "HTTPS" | "TLS")
                     && !listener.tls_cert_refs.is_empty()
@@ -399,6 +439,20 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     None
                 };
 
+                let external_auth_filters: Vec<ExternalAuthConfig> = listener
+                    .external_auth_filters
+                    .iter()
+                    .map(|ea| {
+                        compile_external_auth_filter(
+                            ea,
+                            filter_owner_kind,
+                            &filter_owner_ns,
+                            store,
+                            &mut backend_keys,
+                        )
+                    })
+                    .collect();
+
                 listeners.push(Listener {
                     name: listener.name.clone(),
                     port: listener.port as u32,
@@ -408,7 +462,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     gateway_namespace: gw_ns.clone(),
                     gateway_name: gw_name.clone(),
                     client_validation,
-                    external_auth_filters: vec![],
+                    external_auth_filters,
                 });
             }
         }
@@ -427,6 +481,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     // by resolve_backend_refs, so the data plane returns HTTP 500 naturally
     // when no endpoints exist.
     for (_, hr) in &http_routes {
+        let route_has_fail_closed_auth = hr.rules.iter().any(rule_has_fail_closed_auth);
         // Track backend keys and cross-namespace namespace mapping ONCE per
         // HTTPRoute, regardless of how many listeners it binds to. Otherwise
         // we would insert the same keys repeatedly.
@@ -459,8 +514,13 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         // Walk every (accepted parent_ref, matching HTTP/HTTPS listener) pair
         // and emit routes tagged with that listener's hostname. Both Gateway
         // and ListenerSet parents contribute listeners; resolution depends on
-        // parent_kind.
-        for parent_ref in hr.parent_refs.iter().filter(|pr| pr.accepted) {
+        // parent_kind. Also compile bound routes rejected due to UnsupportedValue
+        // on fail-closed auth filters so misconfigured rules still block.
+        for parent_ref in hr.parent_refs.iter().filter(|pr| {
+            pr.accepted
+                || (route_has_fail_closed_auth
+                    && pr.reject_reason.as_deref() == Some("UnsupportedValue"))
+        }) {
             let parent_key = NamespacedName {
                 namespace: parent_ref.gateway_namespace.clone(),
                 name: parent_ref.gateway_name.clone(),
@@ -546,6 +606,9 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                 }
 
                 for rule in &hr.rules {
+                    if !parent_ref.accepted && !rule_has_fail_closed_auth(rule) {
+                        continue;
+                    }
                     let placeholder = effective_hosts
                         .first()
                         .map(|(h, _)| h.as_str())
@@ -556,6 +619,9 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                         &listener_name,
                         listener_port,
                         &listener_hostname_str,
+                        store,
+                        &hr.namespace,
+                        &mut backend_keys,
                     );
                     for rc in base_configs.iter_mut() {
                         rc.gateway_namespace = owner_ns.clone();
@@ -1628,16 +1694,79 @@ fn filters_to_url_rewrite(filters: &[HTTPFilterState]) -> Option<UrlRewriteFilte
     None
 }
 
+fn compile_external_auth_filter(
+    ea: &crate::store::ExternalAuthFilterState,
+    owner_kind: &str,
+    owner_namespace: &str,
+    store: &ConfigStore,
+    backend_keys: &mut std::collections::HashSet<ServiceKey>,
+) -> ExternalAuthConfig {
+    if ea.fail_closed_invalid || ea.service_name.is_empty() || ea.port == 0 {
+        return ExternalAuthConfig {
+            fail_closed_invalid: true,
+            ..Default::default()
+        };
+    }
+    if ea.service_namespace != owner_namespace
+        && !crate::reconcilers::is_reference_allowed(
+            &store.reference_grants,
+            owner_namespace,
+            owner_kind,
+            &ea.service_namespace,
+            "Service",
+            Some(&ea.service_name),
+        )
+    {
+        return ExternalAuthConfig {
+            fail_closed_invalid: true,
+            ..Default::default()
+        };
+    }
+    backend_keys.insert(ServiceKey {
+        namespace: ea.service_namespace.clone(),
+        name: ea.service_name.clone(),
+        port: ea.port,
+    });
+    ExternalAuthConfig {
+        protocol: ea.protocol.clone(),
+        service_namespace: ea.service_namespace.clone(),
+        service_name: ea.service_name.clone(),
+        port: ea.port as u32,
+        allowed_request_headers: ea.allowed_request_headers.clone(),
+        allowed_response_headers: ea.allowed_response_headers.clone(),
+        http_path_prefix: ea.http_path_prefix.clone().unwrap_or_default(),
+        forward_body_max_size: ea.forward_body_max_size.unwrap_or(0),
+        fail_closed_invalid: false,
+    }
+}
+
+fn rule_has_fail_closed_auth(rule: &HTTPRouteRuleState) -> bool {
+    rule.filters.iter().any(|f| {
+        matches!(
+            f,
+            HTTPFilterState::ExternalAuth(ea) if ea.fail_closed_invalid
+        )
+    }) || rule.backend_refs.iter().any(|b| {
+        b.filters
+            .iter()
+            .any(|f| matches!(f, HTTPFilterState::ExternalAuth(_)))
+    })
+}
+
 /// Gateway API spec: multiple match entries within a rule's `matches` array
 /// are OR'd — each match entry produces its own RouteConfig(s). Multiple
 /// fields within a single match entry (path + headers + method + query params)
 /// are AND'd within that RouteConfig.
+#[allow(clippy::too_many_arguments)]
 fn compile_http_rule(
     rule: &HTTPRouteRuleState,
     default_host: &str,
     listener_name: &str,
     listener_port: u16,
     listener_hostname: &str,
+    store: &ConfigStore,
+    route_namespace: &str,
+    backend_keys: &mut std::collections::HashSet<ServiceKey>,
 ) -> Vec<RouteConfig> {
     let mut result = Vec::new();
 
@@ -1649,6 +1778,7 @@ fn compile_http_rule(
     let mut mirror_backends: Vec<MirrorBackend> = Vec::new();
     let mut cors: Option<CorsConfig> = None;
     let mut rule_has_unresolved_filter = false;
+    let mut external_auth_filters: Vec<ExternalAuthConfig> = Vec::new();
 
     for filter in &rule.filters {
         match filter {
@@ -1743,7 +1873,28 @@ fn compile_http_rule(
             HTTPFilterState::UnresolvedExtensionRef => {
                 rule_has_unresolved_filter = true;
             }
+            HTTPFilterState::ExternalAuth(ea) => {
+                external_auth_filters.push(compile_external_auth_filter(
+                    ea,
+                    "HTTPRoute",
+                    route_namespace,
+                    store,
+                    backend_keys,
+                ));
+            }
         }
+    }
+
+    if rule.backend_refs.iter().any(|b| {
+        b.filters
+            .iter()
+            .any(|f| matches!(f, HTTPFilterState::ExternalAuth(_)))
+    }) && !external_auth_filters.iter().any(|f| f.fail_closed_invalid)
+    {
+        external_auth_filters.push(ExternalAuthConfig {
+            fail_closed_invalid: true,
+            ..Default::default()
+        });
     }
 
     // Build weighted backends list (triggered by multiple backends, non-default weights,
@@ -1874,6 +2025,7 @@ fn compile_http_rule(
                 retry_codes: retry_codes.clone(),
                 cors: None,
                 unresolved_filter: true,
+                external_auth_filters: external_auth_filters.clone(),
                 ..Default::default()
             });
             continue;
@@ -1908,6 +2060,7 @@ fn compile_http_rule(
                 max_retries,
                 retry_codes: retry_codes.clone(),
                 cors: cors.clone(),
+                external_auth_filters: external_auth_filters.clone(),
                 ..Default::default()
             });
         } else if rule.backend_refs.is_empty() {
@@ -1938,6 +2091,7 @@ fn compile_http_rule(
                 max_retries,
                 retry_codes: retry_codes.clone(),
                 cors: cors.clone(),
+                external_auth_filters: external_auth_filters.clone(),
                 ..Default::default()
             });
         } else {
@@ -1966,6 +2120,7 @@ fn compile_http_rule(
                     max_retries,
                     retry_codes: retry_codes.clone(),
                     cors: cors.clone(),
+                    external_auth_filters: external_auth_filters.clone(),
                     ..Default::default()
                 });
             }
@@ -2210,6 +2365,7 @@ mod tests {
                     },
                     tls_cert_refs: vec![],
                     tls_mode: None,
+                    external_auth_filters: vec![],
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
@@ -2569,6 +2725,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     },
                     ListenerState {
                         name: "https".to_string(),
@@ -2584,6 +2741,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     },
                 ],
                 generation: 1,
@@ -3016,6 +3174,7 @@ mod tests {
                 },
                 tls_cert_refs: vec![],
                 tls_mode: Some("Passthrough".to_string()),
+                external_auth_filters: vec![],
             }],
         );
     }
@@ -3192,6 +3351,7 @@ mod tests {
                     },
                     tls_cert_refs: vec![],
                     tls_mode: None,
+                    external_auth_filters: vec![],
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
@@ -3279,6 +3439,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     })
                     .collect(),
                 generation: 1,
@@ -3615,6 +3776,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     },
                     ListenerState {
                         name: "tcp".into(),
@@ -3630,6 +3792,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
+                        external_auth_filters: vec![],
                     },
                 ],
                 generation: 1,
@@ -3980,6 +4143,7 @@ mod tests {
                     },
                     tls_cert_refs: vec![],
                     tls_mode: None,
+                    external_auth_filters: vec![],
                 })
                 .collect(),
             ..Default::default()
@@ -4117,6 +4281,7 @@ mod tests {
                     },
                     tls_cert_refs: vec![],
                     tls_mode: None,
+                    external_auth_filters: vec![],
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
@@ -4865,6 +5030,7 @@ mod tests {
             },
             tls_cert_refs: vec![],
             tls_mode: None,
+            external_auth_filters: vec![],
         }
     }
 
@@ -5915,6 +6081,7 @@ mod tests {
                     },
                     tls_cert_refs: vec![("default".to_string(), "my-tls-secret".to_string())],
                     tls_mode: None,
+                    external_auth_filters: vec![],
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
@@ -5972,6 +6139,7 @@ mod tests {
                     // Reference to a secret that doesn't exist in the store
                     tls_cert_refs: vec![("default".to_string(), "missing-secret".to_string())],
                     tls_mode: None,
+                    external_auth_filters: vec![],
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
@@ -6630,6 +6798,7 @@ mod tests {
                     },
                     tls_cert_refs: vec![],
                     tls_mode: None,
+                    external_auth_filters: vec![],
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
@@ -6710,6 +6879,7 @@ mod tests {
                     },
                     tls_cert_refs: vec![],
                     tls_mode: None,
+                    external_auth_filters: vec![],
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
@@ -6805,6 +6975,7 @@ mod tests {
                     },
                     tls_cert_refs: vec![("default".to_string(), "tls-secret".to_string())],
                     tls_mode: Some("Terminate".to_string()),
+                    external_auth_filters: vec![],
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
@@ -6882,6 +7053,7 @@ mod tests {
                     },
                     tls_cert_refs: vec![],
                     tls_mode: Some("Passthrough".to_string()),
+                    external_auth_filters: vec![],
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
@@ -6979,6 +7151,7 @@ mod tests {
                             "tls-terminate-checks-certificate".to_string(),
                         )],
                         tls_mode: Some("Terminate".to_string()),
+                        external_auth_filters: vec![],
                     },
                     ListenerState {
                         name: "tls-passthrough".to_string(),
@@ -6994,6 +7167,7 @@ mod tests {
                         },
                         tls_cert_refs: vec![],
                         tls_mode: Some("Passthrough".to_string()),
+                        external_auth_filters: vec![],
                     },
                 ],
                 generation: 1,
@@ -7151,6 +7325,7 @@ mod tests {
                 },
                 tls_cert_refs: vec![],
                 tls_mode: Some("Passthrough".to_string()),
+                external_auth_filters: vec![],
             }
         }
 
@@ -7526,6 +7701,7 @@ mod tests {
                     },
                     tls_cert_refs: vec![],
                     tls_mode: Some("Passthrough".to_string()),
+                    external_auth_filters: vec![],
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
@@ -7640,6 +7816,7 @@ mod tests {
                     },
                     tls_cert_refs: vec![],
                     tls_mode: Some("Terminate".to_string()),
+                    external_auth_filters: vec![],
                 },
                 ListenerState {
                     name: "https-with-hostname".to_string(),
@@ -7655,6 +7832,7 @@ mod tests {
                     },
                     tls_cert_refs: vec![],
                     tls_mode: Some("Terminate".to_string()),
+                    external_auth_filters: vec![],
                 },
             ],
         );
@@ -8234,6 +8412,7 @@ mod tests {
                         accepted: true,
                         resolved_refs: true,
                         conflicted: false,
+                        external_auth_filters: vec![],
                     }],
                     generation: 1,
                     allowed_listener_namespaces_from: None,
@@ -8463,6 +8642,7 @@ mod tests {
                         accepted: true,
                         resolved_refs: true,
                         conflicted: false,
+                        external_auth_filters: vec![],
                     }],
                     generation: 1,
                     allowed_listener_namespaces_from: None,
@@ -8718,6 +8898,7 @@ mod tests {
                     accepted: true,
                     resolved_refs: true,
                     conflicted: false,
+                    external_auth_filters: vec![],
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
@@ -9675,6 +9856,7 @@ mod tests {
             },
             tls_cert_refs: vec![],
             tls_mode: Some("Passthrough".to_string()),
+            external_auth_filters: vec![],
         };
         store.gateways.insert(
             NamespacedName {
@@ -9791,6 +9973,7 @@ mod tests {
                     },
                     tls_cert_refs: vec![],
                     tls_mode: None,
+                    external_auth_filters: vec![],
                 }],
             },
         );
@@ -9979,5 +10162,761 @@ mod tests {
             split.weighted_backends[2].url_rewrite.is_none(),
             "unresolved ExtensionRef backend must clear url_rewrite"
         );
+    }
+
+    #[test]
+    fn test_compile_external_auth_listener_route_tls_and_cross_ns_scope() {
+        let store = empty_store();
+
+        let mk_auth_ea = |ns: &str| ExternalAuthFilterState {
+            protocol: "GRPC".to_string(),
+            service_namespace: ns.to_string(),
+            service_name: "identity-bridge".to_string(),
+            port: 9001,
+            allowed_request_headers: vec!["Authorization".to_string()],
+            allowed_response_headers: vec![],
+            http_path_prefix: None,
+            forward_body_max_size: Some(2048),
+            fail_closed_invalid: false,
+        };
+
+        // Two same-named auth services in ns-a and ns-b, plus an app backend in ns-a.
+        for ns in ["ns-a", "ns-b"] {
+            store.endpoints.insert(
+                ServiceKey {
+                    namespace: ns.to_string(),
+                    name: "identity-bridge".to_string(),
+                    port: 9001,
+                },
+                vec![BackendEndpoint {
+                    address: if ns == "ns-a" { "10.0.1.1" } else { "10.0.2.1" }.to_string(),
+                    port: 9001,
+                }],
+            );
+        }
+        store.endpoints.insert(
+            ServiceKey {
+                namespace: "ns-a".to_string(),
+                name: "app-svc".to_string(),
+                port: 8080,
+            },
+            vec![BackendEndpoint {
+                address: "10.0.1.9".to_string(),
+                port: 8080,
+            }],
+        );
+
+        // ns-a has valid BackendTLSPolicy; ns-b has invalid (unaccepted) BackendTLSPolicy.
+        store.backend_tls_policies.insert(
+            NamespacedName {
+                namespace: "ns-a".to_string(),
+                name: "auth-tls".to_string(),
+            },
+            BackendTLSPolicyState {
+                target: PolicyTargetKey {
+                    group: String::new(),
+                    kind: "Service".to_string(),
+                    namespace: "ns-a".to_string(),
+                    name: "identity-bridge".to_string(),
+                    section_name: None,
+                },
+                ca_cert_pem: "---CERT-A---".to_string(),
+                hostname: "auth-a.internal".to_string(),
+                subject_alt_names: vec![],
+                generation: 1,
+                creation_timestamp: None,
+                accepted: true,
+            },
+        );
+        store.backend_tls_policies.insert(
+            NamespacedName {
+                namespace: "ns-b".to_string(),
+                name: "auth-tls".to_string(),
+            },
+            BackendTLSPolicyState {
+                target: PolicyTargetKey {
+                    group: String::new(),
+                    kind: "Service".to_string(),
+                    namespace: "ns-b".to_string(),
+                    name: "identity-bridge".to_string(),
+                    section_name: None,
+                },
+                ca_cert_pem: String::new(),
+                hostname: "auth-b.internal".to_string(),
+                subject_alt_names: vec![],
+                generation: 1,
+                creation_timestamp: None,
+                accepted: false,
+            },
+        );
+
+        // Two Gateways in ns-a and ns-b.
+        store.gateways.insert(
+            NamespacedName {
+                namespace: "ns-a".to_string(),
+                name: "gw-a".to_string(),
+            },
+            GatewayState {
+                name: "gw-a".to_string(),
+                namespace: "ns-a".to_string(),
+                listeners: vec![ListenerState {
+                    name: "http".to_string(),
+                    port: 80,
+                    protocol: "HTTP".to_string(),
+                    hostname: Some("a.example.com".to_string()),
+                    accepted: true,
+                    conflicted: false,
+                    resolved_refs: true,
+                    allowed_routes: AllowedRoutesState {
+                        namespaces_from: "Same".to_string(),
+                        namespace_selector: None,
+                    },
+                    tls_cert_refs: vec![],
+                    tls_mode: None,
+                    external_auth_filters: vec![mk_auth_ea("ns-a")],
+                }],
+                generation: 1,
+                allowed_listener_namespaces_from: None,
+                allowed_listener_match_labels: Vec::new(),
+            },
+        );
+        store.gateways.insert(
+            NamespacedName {
+                namespace: "ns-b".to_string(),
+                name: "gw-b".to_string(),
+            },
+            GatewayState {
+                name: "gw-b".to_string(),
+                namespace: "ns-b".to_string(),
+                listeners: vec![ListenerState {
+                    name: "http".to_string(),
+                    port: 80,
+                    protocol: "HTTP".to_string(),
+                    hostname: Some("b.example.com".to_string()),
+                    accepted: true,
+                    conflicted: false,
+                    resolved_refs: true,
+                    allowed_routes: AllowedRoutesState {
+                        namespaces_from: "Same".to_string(),
+                        namespace_selector: None,
+                    },
+                    tls_cert_refs: vec![],
+                    tls_mode: None,
+                    external_auth_filters: vec![],
+                }],
+                generation: 1,
+                allowed_listener_namespaces_from: None,
+                allowed_listener_match_labels: Vec::new(),
+            },
+        );
+
+        // Route on gw-b using route-level ExternalAuth targeting ns-b/identity-bridge.
+        store.http_routes.insert(
+            NamespacedName {
+                namespace: "ns-b".to_string(),
+                name: "route-b".to_string(),
+            },
+            HTTPRouteState {
+                namespace: "ns-b".to_string(),
+                hostnames: vec![],
+                parent_refs: vec![ParentRefState {
+                    parent_kind: ParentKind::Gateway,
+                    gateway_namespace: "ns-b".to_string(),
+                    gateway_name: "gw-b".to_string(),
+                    section_name: None,
+                    port: None,
+                    accepted: true,
+                    resolved_refs: true,
+                    reject_reason: None,
+                }],
+                rules: vec![HTTPRouteRuleState {
+                    matches: vec![HTTPRouteMatchState {
+                        path: Some(("/private".to_string(), "PathPrefix".to_string())),
+                        headers: vec![],
+                        method: None,
+                        query_params: vec![],
+                    }],
+                    filters: vec![HTTPFilterState::ExternalAuth(mk_auth_ea("ns-b"))],
+                    backend_refs: vec![BackendRefState {
+                        namespace: "ns-a".to_string(),
+                        name: "app-svc".to_string(),
+                        port: 8080,
+                        weight: 1,
+                        filters: vec![],
+                    }],
+                    request_timeout_ms: None,
+                    backend_request_timeout_ms: None,
+                    retry: None,
+                }],
+                generation: 1,
+                creation_timestamp: None,
+            },
+        );
+
+        let full = compile_config(&store);
+        assert_eq!(full.listeners.len(), 2);
+        let l_a = full
+            .listeners
+            .iter()
+            .find(|l| l.gateway_namespace == "ns-a")
+            .unwrap();
+        assert_eq!(l_a.external_auth_filters.len(), 1);
+        assert_eq!(l_a.external_auth_filters[0].service_namespace, "ns-a");
+        assert_eq!(l_a.external_auth_filters[0].forward_body_max_size, 2048);
+        assert!(!l_a.external_auth_filters[0].fail_closed_invalid);
+
+        let r_b = full
+            .routes
+            .iter()
+            .find(|r| r.gateway_namespace == "ns-b")
+            .unwrap();
+        assert_eq!(r_b.external_auth_filters.len(), 1);
+        assert_eq!(r_b.external_auth_filters[0].service_namespace, "ns-b");
+
+        let bg_a = full
+            .backends
+            .iter()
+            .find(|b| b.service_namespace == "ns-a" && b.service_name == "identity-bridge")
+            .expect("ns-a/identity-bridge backend");
+        assert!(!bg_a.backend_tls.as_ref().expect("valid tls").invalid);
+
+        let bg_b = full
+            .backends
+            .iter()
+            .find(|b| b.service_namespace == "ns-b" && b.service_name == "identity-bridge")
+            .expect("ns-b/identity-bridge backend");
+        assert!(
+            bg_b.backend_tls
+                .as_ref()
+                .expect("invalid tls fail-closed")
+                .invalid
+        );
+
+        // scope_config keeps each Gateway's same-named auth service isolated.
+        let slice_a = scope_config(&full, "ns-a", "gw-a");
+        assert!(
+            slice_a
+                .backends
+                .iter()
+                .any(|b| b.service_namespace == "ns-a" && b.service_name == "identity-bridge")
+        );
+        assert!(
+            !slice_a
+                .backends
+                .iter()
+                .any(|b| b.service_namespace == "ns-b" && b.service_name == "identity-bridge")
+        );
+
+        let slice_b = scope_config(&full, "ns-b", "gw-b");
+        assert!(
+            slice_b
+                .backends
+                .iter()
+                .any(|b| b.service_namespace == "ns-b" && b.service_name == "identity-bridge")
+        );
+        assert!(
+            !slice_b
+                .backends
+                .iter()
+                .any(|b| b.service_namespace == "ns-a" && b.service_name == "identity-bridge")
+        );
+    }
+
+    #[test]
+    fn test_compile_external_auth_revoked_grant_flips_fail_closed() {
+        let store = empty_store();
+        store.endpoints.insert(
+            ServiceKey {
+                namespace: "auth".to_string(),
+                name: "auth-svc".to_string(),
+                port: 9001,
+            },
+            vec![BackendEndpoint {
+                address: "10.0.9.1".to_string(),
+                port: 9001,
+            }],
+        );
+        // Grant ONLY permits Gateway in infra -> auth/auth-svc, NOT ListenerSet in apps!
+        store.reference_grants.insert(
+            NamespacedName {
+                namespace: "auth".to_string(),
+                name: "only-gw".to_string(),
+            },
+            ReferenceGrantState {
+                namespace: "auth".to_string(),
+                from: vec![ReferenceGrantFrom {
+                    group: "gateway.networking.k8s.io".to_string(),
+                    kind: "Gateway".to_string(),
+                    namespace: "infra".to_string(),
+                }],
+                to: vec![ReferenceGrantTo {
+                    group: String::new(),
+                    kind: "Service".to_string(),
+                    name: Some("auth-svc".to_string()),
+                }],
+            },
+        );
+
+        let valid_cross_ns = ExternalAuthFilterState {
+            protocol: "GRPC".to_string(),
+            service_namespace: "auth".to_string(),
+            service_name: "auth-svc".to_string(),
+            port: 9001,
+            allowed_request_headers: vec![],
+            allowed_response_headers: vec![],
+            http_path_prefix: None,
+            forward_body_max_size: None,
+            fail_closed_invalid: false,
+        };
+
+        // Gateway in `other` (revoked grant) + ListenerSet in `apps` (parent Gateway in `infra`).
+        store.gateways.insert(
+            NamespacedName {
+                namespace: "other".to_string(),
+                name: "gw-revoked".to_string(),
+            },
+            GatewayState {
+                name: "gw-revoked".to_string(),
+                namespace: "other".to_string(),
+                listeners: vec![ListenerState {
+                    name: "http".to_string(),
+                    port: 80,
+                    protocol: "HTTP".to_string(),
+                    hostname: Some("gw.example.com".to_string()),
+                    accepted: true,
+                    conflicted: false,
+                    resolved_refs: true,
+                    allowed_routes: AllowedRoutesState {
+                        namespaces_from: "Same".to_string(),
+                        namespace_selector: None,
+                    },
+                    tls_cert_refs: vec![],
+                    tls_mode: None,
+                    external_auth_filters: vec![valid_cross_ns.clone()],
+                }],
+                generation: 1,
+                allowed_listener_namespaces_from: None,
+                allowed_listener_match_labels: Vec::new(),
+            },
+        );
+        store.gateways.insert(
+            NamespacedName {
+                namespace: "infra".to_string(),
+                name: "parent-gw".to_string(),
+            },
+            GatewayState {
+                name: "parent-gw".to_string(),
+                namespace: "infra".to_string(),
+                listeners: vec![],
+                generation: 1,
+                allowed_listener_namespaces_from: Some("All".to_string()),
+                allowed_listener_match_labels: Vec::new(),
+            },
+        );
+        store.listener_sets.insert(
+            NamespacedName {
+                namespace: "apps".to_string(),
+                name: "ls-revoked".to_string(),
+            },
+            ListenerSetState {
+                name: "ls-revoked".to_string(),
+                namespace: "apps".to_string(),
+                parent_gateway: NamespacedName {
+                    namespace: "infra".to_string(),
+                    name: "parent-gw".to_string(),
+                },
+                listeners: vec![ListenerState {
+                    name: "ls-http".to_string(),
+                    port: 81,
+                    protocol: "HTTP".to_string(),
+                    hostname: Some("ls.example.com".to_string()),
+                    accepted: true,
+                    conflicted: false,
+                    resolved_refs: true,
+                    allowed_routes: AllowedRoutesState {
+                        namespaces_from: "Same".to_string(),
+                        namespace_selector: None,
+                    },
+                    tls_cert_refs: vec![],
+                    tls_mode: None,
+                    external_auth_filters: vec![valid_cross_ns.clone()],
+                }],
+                accepted: true,
+                generation: 1,
+                not_accepted_reason: None,
+                creation_timestamp: 0,
+            },
+        );
+        store.http_routes.insert(
+            NamespacedName {
+                namespace: "apps".to_string(),
+                name: "hr-revoked".to_string(),
+            },
+            HTTPRouteState {
+                namespace: "apps".to_string(),
+                hostnames: vec![],
+                parent_refs: vec![ParentRefState {
+                    parent_kind: ParentKind::ListenerSet,
+                    gateway_namespace: "apps".to_string(),
+                    gateway_name: "ls-revoked".to_string(),
+                    section_name: None,
+                    port: None,
+                    accepted: true,
+                    resolved_refs: true,
+                    reject_reason: None,
+                }],
+                rules: vec![HTTPRouteRuleState {
+                    matches: vec![],
+                    filters: vec![HTTPFilterState::ExternalAuth(valid_cross_ns)],
+                    backend_refs: vec![],
+                    request_timeout_ms: None,
+                    backend_request_timeout_ms: None,
+                    retry: None,
+                }],
+                generation: 1,
+                creation_timestamp: None,
+            },
+        );
+
+        let cfg = compile_config(&store);
+        assert!(
+            cfg.backends.is_empty(),
+            "revoked grant must not emit backend"
+        );
+        assert!(
+            cfg.listeners
+                .iter()
+                .all(|l| l.external_auth_filters[0].fail_closed_invalid),
+            "Gateway and ListenerSet (using ls.namespace) must flip fail_closed_invalid on revoked grant"
+        );
+        assert!(
+            cfg.routes[0].external_auth_filters[0].fail_closed_invalid,
+            "HTTPRoute must flip fail_closed_invalid on revoked grant"
+        );
+    }
+
+    #[test]
+    fn test_compile_fail_closed_listeners_and_httproute_unsupported_value_isolation() {
+        let store = empty_store();
+
+        store.gateways.insert(
+            NamespacedName {
+                namespace: "infra".to_string(),
+                name: "gw".to_string(),
+            },
+            GatewayState {
+                name: "gw".to_string(),
+                namespace: "infra".to_string(),
+                listeners: vec![
+                    ListenerState {
+                        name: "wildcard".to_string(),
+                        port: 80,
+                        protocol: "HTTP".to_string(),
+                        hostname: None,
+                        accepted: true,
+                        conflicted: false,
+                        resolved_refs: true,
+                        allowed_routes: AllowedRoutesState {
+                            namespaces_from: "All".to_string(),
+                            namespace_selector: None,
+                        },
+                        tls_cert_refs: vec![],
+                        tls_mode: None,
+                        external_auth_filters: vec![],
+                    },
+                    ListenerState {
+                        name: "bad-auth".to_string(),
+                        port: 80,
+                        protocol: "HTTP".to_string(),
+                        hostname: Some("app.example.com".to_string()),
+                        accepted: false,
+                        conflicted: false,
+                        resolved_refs: true,
+                        allowed_routes: AllowedRoutesState {
+                            namespaces_from: "Same".to_string(),
+                            namespace_selector: None,
+                        },
+                        tls_cert_refs: vec![],
+                        tls_mode: None,
+                        external_auth_filters: vec![ExternalAuthFilterState::fail_closed_sentinel()],
+                    },
+                    ListenerState {
+                        name: "conflicted-auth".to_string(),
+                        port: 80,
+                        protocol: "HTTP".to_string(),
+                        hostname: Some("conflict.example.com".to_string()),
+                        accepted: false,
+                        conflicted: true,
+                        resolved_refs: true,
+                        allowed_routes: AllowedRoutesState {
+                            namespaces_from: "Same".to_string(),
+                            namespace_selector: None,
+                        },
+                        tls_cert_refs: vec![],
+                        tls_mode: None,
+                        external_auth_filters: vec![ExternalAuthFilterState::fail_closed_sentinel()],
+                    },
+                ],
+                generation: 1,
+                allowed_listener_namespaces_from: Some("All".to_string()),
+                allowed_listener_match_labels: Vec::new(),
+            },
+        );
+
+        // ListenerSet with ListenersNotValid (compiles fail-closed) vs NotAllowed (excluded).
+        store.listener_sets.insert(
+            NamespacedName {
+                namespace: "apps".to_string(),
+                name: "ls-invalid".to_string(),
+            },
+            ListenerSetState {
+                name: "ls-invalid".to_string(),
+                namespace: "apps".to_string(),
+                parent_gateway: NamespacedName {
+                    namespace: "infra".to_string(),
+                    name: "gw".to_string(),
+                },
+                listeners: vec![ListenerState {
+                    name: "ls-bad-auth".to_string(),
+                    port: 80,
+                    protocol: "HTTP".to_string(),
+                    hostname: Some("ls.example.com".to_string()),
+                    accepted: false,
+                    conflicted: false,
+                    resolved_refs: true,
+                    allowed_routes: AllowedRoutesState {
+                        namespaces_from: "Same".to_string(),
+                        namespace_selector: None,
+                    },
+                    tls_cert_refs: vec![],
+                    tls_mode: None,
+                    external_auth_filters: vec![ExternalAuthFilterState::fail_closed_sentinel()],
+                }],
+                accepted: false,
+                generation: 1,
+                not_accepted_reason: Some("ListenersNotValid".to_string()),
+                creation_timestamp: 0,
+            },
+        );
+        store.listener_sets.insert(
+            NamespacedName {
+                namespace: "apps".to_string(),
+                name: "ls-not-allowed".to_string(),
+            },
+            ListenerSetState {
+                name: "ls-not-allowed".to_string(),
+                namespace: "apps".to_string(),
+                parent_gateway: NamespacedName {
+                    namespace: "infra".to_string(),
+                    name: "gw".to_string(),
+                },
+                listeners: vec![ListenerState {
+                    name: "denied".to_string(),
+                    port: 80,
+                    protocol: "HTTP".to_string(),
+                    hostname: Some("denied.example.com".to_string()),
+                    accepted: false,
+                    conflicted: false,
+                    resolved_refs: true,
+                    allowed_routes: AllowedRoutesState {
+                        namespaces_from: "Same".to_string(),
+                        namespace_selector: None,
+                    },
+                    tls_cert_refs: vec![],
+                    tls_mode: None,
+                    external_auth_filters: vec![ExternalAuthFilterState::fail_closed_sentinel()],
+                }],
+                accepted: false,
+                generation: 1,
+                not_accepted_reason: Some("NotAllowed".to_string()),
+                creation_timestamp: 0,
+            },
+        );
+
+        // Partially-invalid accepted HTTPRoute compiles BOTH the fail-closed broken rule
+        // AND its healthy sibling rule.
+        store.http_routes.insert(
+            NamespacedName {
+                namespace: "apps".to_string(),
+                name: "hr-partially-invalid".to_string(),
+            },
+            HTTPRouteState {
+                namespace: "apps".to_string(),
+                hostnames: vec!["ok.example.com".to_string()],
+                parent_refs: vec![ParentRefState {
+                    parent_kind: ParentKind::Gateway,
+                    gateway_namespace: "infra".to_string(),
+                    gateway_name: "gw".to_string(),
+                    section_name: Some("wildcard".to_string()),
+                    port: None,
+                    accepted: true,
+                    resolved_refs: true,
+                    reject_reason: None,
+                }],
+                rules: vec![
+                    HTTPRouteRuleState {
+                        matches: vec![HTTPRouteMatchState {
+                            path: Some(("/broken".to_string(), "PathPrefix".to_string())),
+                            headers: vec![],
+                            method: None,
+                            query_params: vec![],
+                        }],
+                        filters: vec![HTTPFilterState::ExternalAuth(
+                            ExternalAuthFilterState::fail_closed_sentinel(),
+                        )],
+                        backend_refs: vec![BackendRefState {
+                            namespace: "apps".to_string(),
+                            name: "app".to_string(),
+                            port: 8080,
+                            weight: 1,
+                            filters: vec![],
+                        }],
+                        request_timeout_ms: None,
+                        backend_request_timeout_ms: None,
+                        retry: None,
+                    },
+                    HTTPRouteRuleState {
+                        matches: vec![HTTPRouteMatchState {
+                            path: Some(("/sibling".to_string(), "PathPrefix".to_string())),
+                            headers: vec![],
+                            method: None,
+                            query_params: vec![],
+                        }],
+                        filters: vec![],
+                        backend_refs: vec![BackendRefState {
+                            namespace: "apps".to_string(),
+                            name: "app".to_string(),
+                            port: 8080,
+                            weight: 1,
+                            filters: vec![],
+                        }],
+                        request_timeout_ms: None,
+                        backend_request_timeout_ms: None,
+                        retry: None,
+                    },
+                ],
+                generation: 1,
+                creation_timestamp: None,
+            },
+        );
+
+        // Fully-invalid bound HTTPRoute rejected via UnsupportedValue still compiles fail-closed.
+        store.http_routes.insert(
+            NamespacedName {
+                namespace: "apps".to_string(),
+                name: "hr-all-unsupported".to_string(),
+            },
+            HTTPRouteState {
+                namespace: "apps".to_string(),
+                hostnames: vec!["allbad.example.com".to_string()],
+                parent_refs: vec![ParentRefState {
+                    parent_kind: ParentKind::Gateway,
+                    gateway_namespace: "infra".to_string(),
+                    gateway_name: "gw".to_string(),
+                    section_name: Some("wildcard".to_string()),
+                    port: None,
+                    accepted: false,
+                    resolved_refs: true,
+                    reject_reason: Some("UnsupportedValue".to_string()),
+                }],
+                rules: vec![HTTPRouteRuleState {
+                    matches: vec![HTTPRouteMatchState {
+                        path: Some(("/all-broken".to_string(), "PathPrefix".to_string())),
+                        headers: vec![],
+                        method: None,
+                        query_params: vec![],
+                    }],
+                    filters: vec![HTTPFilterState::ExternalAuth(
+                        ExternalAuthFilterState::fail_closed_sentinel(),
+                    )],
+                    backend_refs: vec![],
+                    request_timeout_ms: None,
+                    backend_request_timeout_ms: None,
+                    retry: None,
+                }],
+                generation: 1,
+                creation_timestamp: None,
+            },
+        );
+
+        // Unbound route with NotAllowedByListeners must never compile even if fail-closed.
+        store.http_routes.insert(
+            NamespacedName {
+                namespace: "apps".to_string(),
+                name: "hr-unbound".to_string(),
+            },
+            HTTPRouteState {
+                namespace: "apps".to_string(),
+                hostnames: vec!["unbound.example.com".to_string()],
+                parent_refs: vec![ParentRefState {
+                    parent_kind: ParentKind::Gateway,
+                    gateway_namespace: "infra".to_string(),
+                    gateway_name: "gw".to_string(),
+                    section_name: Some("wildcard".to_string()),
+                    port: None,
+                    accepted: false,
+                    resolved_refs: true,
+                    reject_reason: Some("NotAllowedByListeners".to_string()),
+                }],
+                rules: vec![HTTPRouteRuleState {
+                    matches: vec![HTTPRouteMatchState {
+                        path: Some(("/unbound".to_string(), "PathPrefix".to_string())),
+                        headers: vec![],
+                        method: None,
+                        query_params: vec![],
+                    }],
+                    filters: vec![HTTPFilterState::ExternalAuth(
+                        ExternalAuthFilterState::fail_closed_sentinel(),
+                    )],
+                    backend_refs: vec![],
+                    request_timeout_ms: None,
+                    backend_request_timeout_ms: None,
+                    retry: None,
+                }],
+                generation: 1,
+                creation_timestamp: None,
+            },
+        );
+
+        let cfg = compile_config(&store);
+        let listener_names: Vec<&str> = cfg.listeners.iter().map(|l| l.name.as_str()).collect();
+        assert!(listener_names.contains(&"wildcard"));
+        assert!(
+            listener_names.contains(&"bad-auth"),
+            "non-conflicted fail-closed Gateway listener must compile to block wildcard fallthrough"
+        );
+        assert!(
+            !listener_names.contains(&"conflicted-auth"),
+            "conflicted listener must never compile"
+        );
+        assert!(
+            listener_names.contains(&"ls-bad-auth"),
+            "ListenersNotValid ListenerSet with fail-closed auth listener must compile"
+        );
+        assert!(
+            !listener_names.contains(&"denied"),
+            "NotAllowed ListenerSet must not compile"
+        );
+
+        assert_eq!(cfg.routes.len(), 3);
+        let broken = cfg
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == "/broken")
+            .unwrap();
+        assert!(broken.external_auth_filters[0].fail_closed_invalid);
+        let sibling = cfg
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == "/sibling")
+            .unwrap();
+        assert!(sibling.external_auth_filters.is_empty());
+        assert_eq!(sibling.service_name, "app");
+        let all_broken = cfg
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == "/all-broken")
+            .unwrap();
+        assert!(all_broken.external_auth_filters[0].fail_closed_invalid);
     }
 }

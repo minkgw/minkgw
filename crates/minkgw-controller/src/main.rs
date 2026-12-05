@@ -208,11 +208,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     name: name.to_string(),
                 };
                 store.gateway_tls.remove(&key);
-                let removed = store.remove_and_notify(&store.gateways, &key).is_some();
-                if removed {
-                    store.publish(Event::Gateway(key));
+                match store.remove_and_notify(&store.gateways, &key) {
+                    Some((_, gone)) => {
+                        let old_auth = crate::store::auth_backend_names(&gone.listeners);
+                        if !old_auth.is_empty() {
+                            store.publish(Event::AuthBackends(old_auth));
+                        }
+                        store.publish(Event::Gateway(key));
+                        true
+                    }
+                    None => false,
                 }
-                removed
             },
         )),
     );
@@ -235,6 +241,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 match store.remove_and_notify(&store.listener_sets, &key) {
                     Some((_, gone)) => {
+                        if gone.accepted {
+                            let old_auth = crate::store::auth_backend_names(&gone.listeners);
+                            if !old_auth.is_empty() {
+                                store.publish(Event::AuthBackends(old_auth));
+                            }
+                        }
                         store.publish(Event::ListenerSet {
                             key,
                             parent: gone.parent_gateway,
@@ -666,12 +678,31 @@ impl PruneReaders {
             &live_names(&self.http_routes),
             "HTTPRoute",
         );
-        pruned += prune_map(&store.gateways, &live_names(&self.gateways), "Gateway");
-        pruned += prune_map(
-            &store.listener_sets,
-            &live_names(&self.listener_sets),
-            "ListenerSet",
-        );
+        let live_gw = live_names(&self.gateways);
+        let stale_gw_auth: Vec<_> = store
+            .gateways
+            .iter()
+            .filter(|e| !live_gw.contains(&(e.key().namespace.clone(), e.key().name.clone())))
+            .flat_map(|e| crate::store::auth_backend_names(&e.value().listeners))
+            .collect();
+        pruned += prune_map(&store.gateways, &live_gw, "Gateway");
+        if !stale_gw_auth.is_empty() {
+            store.publish(Event::AuthBackends(stale_gw_auth));
+        }
+        let live_ls = live_names(&self.listener_sets);
+        let stale_ls_auth: Vec<_> = store
+            .listener_sets
+            .iter()
+            .filter(|e| {
+                !live_ls.contains(&(e.key().namespace.clone(), e.key().name.clone()))
+                    && e.value().accepted
+            })
+            .flat_map(|e| crate::store::auth_backend_names(&e.value().listeners))
+            .collect();
+        pruned += prune_map(&store.listener_sets, &live_ls, "ListenerSet");
+        if !stale_ls_auth.is_empty() {
+            store.publish(Event::AuthBackends(stale_ls_auth));
+        }
         pruned += prune_map(
             &store.reference_grants,
             &live_names(&self.reference_grants),

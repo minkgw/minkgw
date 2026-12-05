@@ -337,10 +337,24 @@ pub fn evaluate_listener_set(
                 )
             });
 
-        let resolved_refs =
-            !invalid_route_kinds && !ref_not_permitted && frontend_validation_error.is_none();
-        let l_accepted =
-            attach_allowed && protocol_supported && !conflicted && resolved_refs && !no_valid_ca;
+        let (external_auth_filters, filter_accepted_err, filter_resolved_err) =
+            crate::reconcilers::external_auth::validate_listener_filters(
+                l,
+                &namespace,
+                "ListenerSet",
+                store,
+            );
+
+        let resolved_refs = !invalid_route_kinds
+            && !ref_not_permitted
+            && frontend_validation_error.is_none()
+            && filter_resolved_err.is_none();
+        let l_accepted = attach_allowed
+            && protocol_supported
+            && !conflicted
+            && resolved_refs
+            && !no_valid_ca
+            && filter_accepted_err.is_none();
         let l_programmed = l_accepted;
 
         listener_states.push(ListenerState {
@@ -354,11 +368,12 @@ pub fn evaluate_listener_set(
             allowed_routes,
             tls_cert_refs,
             tls_mode,
+            external_auth_filters,
         });
 
         // Accepted/reason depends on what went wrong (priority: NotAllowed >
         // UnsupportedProtocol > HostnameConflict / ProtocolConflict >
-        // InvalidRouteKinds / RefNotPermitted > Accepted).
+        // InvalidRouteKinds / RefNotPermitted > listener filters > Accepted).
         let (accept_reason, accept_msg): (&str, &str) = if !attach_allowed {
             ("NotAllowed", "ListenerSet not allowed on parent Gateway")
         } else if !protocol_supported {
@@ -383,6 +398,10 @@ pub fn evaluate_listener_set(
                 "RefNotPermitted",
                 "Cross-namespace certificate reference not permitted by ReferenceGrant",
             )
+        } else if let Some((reason, message)) = filter_accepted_err.as_ref() {
+            (*reason, message.as_str())
+        } else if let Some((reason, message)) = filter_resolved_err.as_ref() {
+            (*reason, message.as_str())
         } else if no_valid_ca {
             (
                 "NoValidCACertificate",
@@ -429,6 +448,8 @@ pub fn evaluate_listener_set(
             )
         } else if let Some((reason, message)) = frontend_validation_error.as_ref() {
             (reason.as_str(), message.as_str())
+        } else if let Some((reason, message)) = filter_resolved_err.as_ref() {
+            (*reason, message.as_str())
         } else {
             ("ResolvedRefs", "All refs resolved")
         };
@@ -551,6 +572,12 @@ pub async fn reconcile_listener_set(
             name: name.clone(),
         };
         if let Some((_, gone)) = ctx.store.remove_and_notify(&ctx.store.listener_sets, &key) {
+            if gone.accepted {
+                let old_auth = crate::store::auth_backend_names(&gone.listeners);
+                if !old_auth.is_empty() {
+                    ctx.store.publish(Event::AuthBackends(old_auth));
+                }
+            }
             ctx.store.publish(Event::ListenerSet {
                 key,
                 parent: gone.parent_gateway,
@@ -579,10 +606,33 @@ pub async fn reconcile_listener_set(
     // Keep listeners for the attached-routes counting closure below.
     let state_listeners = state.listeners.clone();
     let parent = state.parent_gateway.clone();
+    let new_auth = if state.accepted {
+        crate::store::auth_backend_names(&state.listeners)
+    } else {
+        Vec::new()
+    };
+    let old_auth = ctx
+        .store
+        .listener_sets
+        .get(&key)
+        .filter(|e| e.value().accepted)
+        .map(|e| crate::store::auth_backend_names(&e.value().listeners))
+        .unwrap_or_default();
     if ctx
         .store
         .insert_and_notify(&ctx.store.listener_sets, key.clone(), state)
     {
+        if old_auth != new_auth {
+            let mut changed = old_auth;
+            for b in new_auth {
+                if !changed.contains(&b) {
+                    changed.push(b);
+                }
+            }
+            if !changed.is_empty() {
+                ctx.store.publish(Event::AuthBackends(changed));
+            }
+        }
         ctx.store.publish(Event::ListenerSet { key, parent });
     }
 
@@ -915,6 +965,7 @@ mod tests {
                     kind: "HTTPRoute".to_string(),
                 }],
             }),
+            filters: None,
         };
         let ls = ls_with_listener("infra", "ls", &parent, listener);
 
@@ -959,6 +1010,7 @@ mod tests {
                 }],
             }),
             allowed_routes: None,
+            filters: None,
         };
         let ls = ls_with_listener("cross-ns", "ls-no-grant", &parent, listener);
 
@@ -1020,6 +1072,7 @@ mod tests {
                 }],
             }),
             allowed_routes: None,
+            filters: None,
         };
         let ls = ls_with_listener("infra", "ls-grant", &parent, listener);
 
@@ -1408,5 +1461,177 @@ mod tests {
             &desired_listeners,
             &listener_statuses,
         ));
+    }
+
+    #[test]
+    fn test_listenerset_external_auth_reference_grant_and_listeners_not_valid() {
+        use crate::gateway_types::{
+            BackendObjectReference, HTTPExternalAuthFilter, ListenerFilter, ListenerFilters,
+        };
+        use crate::store::{
+            GatewayState, NamespacedName, ReferenceGrantFrom, ReferenceGrantState,
+            ReferenceGrantTo, ServiceKey,
+        };
+
+        let store = ConfigStore::new();
+        store.gateways.insert(
+            NamespacedName {
+                namespace: "infra".into(),
+                name: "gw".into(),
+            },
+            GatewayState {
+                name: "gw".into(),
+                namespace: "infra".into(),
+                listeners: vec![],
+                generation: 1,
+                allowed_listener_namespaces_from: Some("All".into()),
+                allowed_listener_match_labels: vec![],
+            },
+        );
+        store.service_port_map.insert(
+            ServiceKey {
+                namespace: "auth".into(),
+                name: "auth-svc".into(),
+                port: 9001,
+            },
+            9001,
+        );
+        // Grant permits Gateway in infra — NOT ListenerSet in apps!
+        store.reference_grants.insert(
+            NamespacedName {
+                namespace: "auth".into(),
+                name: "gw-only".into(),
+            },
+            ReferenceGrantState {
+                namespace: "auth".into(),
+                from: vec![ReferenceGrantFrom {
+                    group: "gateway.networking.k8s.io".into(),
+                    kind: "Gateway".into(),
+                    namespace: "infra".into(),
+                }],
+                to: vec![ReferenceGrantTo {
+                    group: String::new(),
+                    kind: "Service".into(),
+                    name: Some("auth-svc".into()),
+                }],
+            },
+        );
+
+        let ls = ListenerSet {
+            metadata: ObjectMeta {
+                name: Some("ls-auth".into()),
+                namespace: Some("apps".into()),
+                generation: Some(1),
+                ..Default::default()
+            },
+            spec: ListenerSetSpec {
+                parent_ref: ParentGatewayReference {
+                    group: Some("gateway.networking.k8s.io".into()),
+                    kind: Some("Gateway".into()),
+                    name: "gw".into(),
+                    namespace: Some("infra".into()),
+                },
+                listeners: vec![Listener {
+                    name: "http-auth".into(),
+                    port: 8080,
+                    protocol: "HTTP".into(),
+                    hostname: Some("ls.example.com".into()),
+                    allowed_routes: None,
+                    tls: None,
+                    filters: Some(ListenerFilters {
+                        requests: vec![ListenerFilter {
+                            filter_type: "ExternalAuth".into(),
+                            external_auth: Some(HTTPExternalAuthFilter {
+                                protocol: "GRPC".into(),
+                                backend_ref: BackendObjectReference {
+                                    group: None,
+                                    kind: Some("Service".into()),
+                                    name: "auth-svc".into(),
+                                    namespace: Some("auth".into()),
+                                    port: Some(9001),
+                                },
+                                grpc: None,
+                                http: None,
+                                forward_body: None,
+                            }),
+                            extension_ref: None,
+                        }],
+                    }),
+                }],
+            },
+            status: None,
+        };
+
+        // Without ListenerSet grant in `apps`, ListenerSet fails closed with RefNotPermitted.
+        let (st_denied, _top_denied, per_denied) = evaluate_listener_set(&ls, &store, &empty());
+        assert!(!st_denied.accepted);
+        assert_eq!(
+            st_denied.not_accepted_reason.as_deref(),
+            Some("ListenersNotValid")
+        );
+        assert!(st_denied.listeners[0].external_auth_filters[0].fail_closed_invalid);
+        assert_eq!(
+            per_denied[0]
+                .1
+                .iter()
+                .find(|c| c.type_ == "ResolvedRefs")
+                .unwrap()
+                .reason,
+            "RefNotPermitted"
+        );
+
+        // Adding ListenerSet grant in `apps` resolves and accepts the listener.
+        store.reference_grants.insert(
+            NamespacedName {
+                namespace: "auth".into(),
+                name: "ls-grant".into(),
+            },
+            ReferenceGrantState {
+                namespace: "auth".into(),
+                from: vec![ReferenceGrantFrom {
+                    group: "gateway.networking.k8s.io".into(),
+                    kind: "ListenerSet".into(),
+                    namespace: "apps".into(),
+                }],
+                to: vec![ReferenceGrantTo {
+                    group: String::new(),
+                    kind: "Service".into(),
+                    name: Some("auth-svc".into()),
+                }],
+            },
+        );
+        let (st_ok, _top_ok, per_ok) = evaluate_listener_set(&ls, &store, &empty());
+        assert!(st_ok.accepted);
+        assert!(st_ok.listeners[0].accepted);
+        assert!(st_ok.listeners[0].resolved_refs);
+        assert!(!st_ok.listeners[0].external_auth_filters[0].fail_closed_invalid);
+        assert_eq!(
+            per_ok[0].1.iter().filter(|c| c.type_ == "Accepted").count(),
+            1
+        );
+
+        // Unsupported HTTP protocol -> ListenersNotValid with fail-closed sentinel preserved.
+        let mut ls_http = ls;
+        ls_http.spec.listeners[0].filters.as_mut().unwrap().requests[0]
+            .external_auth
+            .as_mut()
+            .unwrap()
+            .protocol = "HTTP".into();
+        let (st_http, _top_http, per_http) = evaluate_listener_set(&ls_http, &store, &empty());
+        assert!(!st_http.accepted);
+        assert_eq!(
+            st_http.not_accepted_reason.as_deref(),
+            Some("ListenersNotValid")
+        );
+        assert!(st_http.listeners[0].external_auth_filters[0].fail_closed_invalid);
+        assert_eq!(
+            per_http[0]
+                .1
+                .iter()
+                .find(|c| c.type_ == "Accepted")
+                .unwrap()
+                .reason,
+            "UnsupportedValue"
+        );
     }
 }
