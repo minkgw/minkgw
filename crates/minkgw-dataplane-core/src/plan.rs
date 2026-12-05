@@ -500,6 +500,21 @@ pub async fn plan_request_with_listener<H: RequestHeaders + ?Sized>(
         return Plan::Respond(Reply::empty(500));
     }
 
+    // Compute matched CORS response context before RequestRedirect so post-routing
+    // denials on redirect rules also preserve allowed-origin CORS headers.
+    let origin_header = pr
+        .cors
+        .as_ref()
+        .and_then(|cors_cfg| header_str(facts.headers, "origin").map(|o| (cors_cfg, o)));
+    let matched_cors = origin_header.and_then(|(cors_cfg, origin)| {
+        if !cors_origin_matches(&cors_cfg.allow_origins, origin) {
+            return None;
+        }
+        let has_credentials =
+            facts.headers.contains("cookie") || facts.headers.contains("authorization");
+        Some((origin.to_string(), Arc::clone(cors_cfg), has_credentials))
+    });
+
     if let Some(redirect) = &pr.redirect {
         let location =
             redirect_location(pr, redirect, host, facts.path, original_scheme, local_port);
@@ -507,37 +522,29 @@ pub async fn plan_request_with_listener<H: RequestHeaders + ?Sized>(
             pr,
             Reply::empty(redirect.status_code)
                 .with_header(http::header::LOCATION, header_value(&location)),
-            None,
+            matched_cors,
         );
     }
 
     // CORS: check Origin against allow_origins. Browser CORS preflight OPTIONS
     // requests do not carry credentials and must succeed before route auth.
-    let mut cors = None;
-    if let Some(cors_cfg) = &pr.cors
-        && let Some(origin) = header_str(facts.headers, "origin")
-    {
-        let origin_matched = cors_origin_matches(&cors_cfg.allow_origins, origin);
-        let is_preflight =
-            facts.method == "OPTIONS" && facts.headers.contains("access-control-request-method");
-        // Non-matching origin preflight: 403 with no CORS headers.
-        if !origin_matched && is_preflight {
-            return Plan::Respond(Reply::empty(403));
-        }
-        if origin_matched {
-            let has_credentials =
-                facts.headers.contains("cookie") || facts.headers.contains("authorization");
-            if is_preflight {
+    let is_preflight =
+        facts.method == "OPTIONS" && facts.headers.contains("access-control-request-method");
+    if is_preflight && origin_header.is_some() {
+        match matched_cors {
+            // Non-matching origin preflight: 403 with no CORS headers.
+            None => return Plan::Respond(Reply::empty(403)),
+            Some((origin, cors_cfg, has_credentials)) => {
                 return Plan::Respond(preflight_reply(
-                    cors_cfg,
-                    origin,
+                    &cors_cfg,
+                    &origin,
                     has_credentials,
                     facts.headers,
                 ));
             }
-            cors = Some((origin.to_string(), Arc::clone(cors_cfg), has_credentials));
         }
     }
+    let cors = matched_cors;
 
     // Request body size limit.
     let max_request_body_bytes = DEFAULT_MAX_REQUEST_BODY_BYTES;

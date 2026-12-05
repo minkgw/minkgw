@@ -5408,7 +5408,7 @@ mod tests {
         use minkgw_dataplane_core::outlier::{OutlierConfig, Outliers};
         use minkgw_dataplane_core::pool::Pool;
         use minkgw_dataplane_core::router::{
-            BackendTlsEntry, CorsConfig, HostRoutes, ListenerBucket,
+            BackendTlsEntry, CorsConfig, HostRoutes, ListenerBucket, RedirectConfig,
         };
         use minkgw_types::proto::envoy::service::auth::v3::{
             CheckResponse, DeniedHttpResponse, check_response::HttpResponse,
@@ -5466,6 +5466,19 @@ mod tests {
         fwd_route.cors = Some(Arc::clone(&cors_cfg));
         fwd_route.external_auth_filters = Arc::clone(&filter);
 
+        let mut redirect_route = simple_route("default", "unused", 8080);
+        redirect_route.path = Arc::from("/redirect");
+        redirect_route.cors = Some(Arc::clone(&cors_cfg));
+        redirect_route.redirect = Some(RedirectConfig {
+            scheme: Some("https".to_string()),
+            hostname: Some("target.example.com".to_string()),
+            port: None,
+            path: None,
+            path_type: String::new(),
+            status_code: 302,
+        });
+        redirect_route.external_auth_filters = Arc::clone(&filter);
+
         let mut bad_tls_route = simple_route("default", "svc-bad-tls", 443);
         bad_tls_route.path = Arc::from("/bad-tls");
         bad_tls_route.cors = Some(cors_cfg);
@@ -5477,7 +5490,7 @@ mod tests {
                 "app.example.com".to_string(),
                 HostRoutes {
                     exact_map: std::iter::empty().collect(),
-                    rules: vec![fwd_route, bad_tls_route],
+                    rules: vec![fwd_route, redirect_route, bad_tls_route],
                     catch_all: None,
                 },
             )]
@@ -5586,7 +5599,52 @@ mod tests {
             Some("https://allowed.example.com")
         );
 
-        assert_eq!(auth_hits.load(Ordering::SeqCst), 3);
+        // 4. Redirect rule (PostAuthRespond before forwarding): allowed origin preserves CORS,
+        //    disallowed origin omits Access-Control-Allow-Origin.
+        let req_redir_allowed = Request::builder()
+            .method("GET")
+            .version(Version::HTTP_11)
+            .uri("http://app.example.com/redirect")
+            .header("host", "app.example.com")
+            .header("origin", "https://allowed.example.com")
+            .header("cookie", "sid=1")
+            .body(Body::empty())
+            .unwrap();
+        let resp_redir_allowed = proxy.handle(req_redir_allowed).await;
+        assert_eq!(resp_redir_allowed.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            resp_redir_allowed
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://allowed.example.com")
+        );
+        assert_eq!(
+            resp_redir_allowed
+                .headers()
+                .get("access-control-allow-credentials")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+
+        let req_redir_disallowed = Request::builder()
+            .method("GET")
+            .version(Version::HTTP_11)
+            .uri("http://app.example.com/redirect")
+            .header("host", "app.example.com")
+            .header("origin", "https://disallowed.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp_redir_disallowed = proxy.handle(req_redir_disallowed).await;
+        assert_eq!(resp_redir_disallowed.status(), StatusCode::FORBIDDEN);
+        assert!(
+            resp_redir_disallowed
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none()
+        );
+
+        assert_eq!(auth_hits.load(Ordering::SeqCst), 5);
         assert_eq!(backend_hits.load(Ordering::SeqCst), 0);
     }
 }
