@@ -290,21 +290,45 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         .collect();
     let ls_map: HashMap<NamespacedName, crate::store::ListenerSetState> =
         listener_sets.iter().cloned().collect();
-    let http_routes: Vec<(NamespacedName, HTTPRouteState)> = store
+    let mut http_routes: Vec<(NamespacedName, HTTPRouteState)> = store
         .http_routes
         .iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
-    let grpc_routes: Vec<(NamespacedName, _)> = store
+    http_routes.sort_by(|(ka, a), (kb, b)| {
+        cmp_route_age(
+            ka,
+            a.creation_timestamp.as_ref(),
+            kb,
+            b.creation_timestamp.as_ref(),
+        )
+    });
+    let mut grpc_routes: Vec<(NamespacedName, _)> = store
         .grpc_routes
         .iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
-    let tls_routes: Vec<(NamespacedName, TLSRouteState)> = store
+    grpc_routes.sort_by(|(ka, a), (kb, b)| {
+        cmp_route_age(
+            ka,
+            a.creation_timestamp.as_ref(),
+            kb,
+            b.creation_timestamp.as_ref(),
+        )
+    });
+    let mut tls_routes: Vec<(NamespacedName, TLSRouteState)> = store
         .tls_routes
         .iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
+    tls_routes.sort_by(|(ka, a), (kb, b)| {
+        cmp_route_age(
+            ka,
+            a.creation_timestamp.as_ref(),
+            kb,
+            b.creation_timestamp.as_ref(),
+        )
+    });
     let tcp_routes: Vec<(NamespacedName, L4RouteState)> = store
         .tcp_routes
         .iter()
@@ -514,8 +538,9 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                 // Effective hosts for THIS listener only (intersect route
                 // hostnames with listener hostname, or default to listener
                 // hostname when the route has no hostnames, or "*" when both
-                // are unrestricted).
-                let effective_hosts = compute_effective_hostnames_inner(
+                // are unrestricted), paired with the originating route hostname
+                // for `GatewayRouteHostnameIntersectionPrecedence`.
+                let effective_hosts = compute_effective_hostnames_with_source(
                     std::slice::from_ref(&listener.hostname),
                     &hr.hostnames,
                 );
@@ -524,7 +549,10 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                 }
 
                 for rule in &hr.rules {
-                    let placeholder = effective_hosts.first().map(|s| s.as_str()).unwrap_or("*");
+                    let placeholder = effective_hosts
+                        .first()
+                        .map(|(h, _)| h.as_str())
+                        .unwrap_or("*");
                     let mut base_configs = compile_http_rule(
                         rule,
                         placeholder,
@@ -572,13 +600,15 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                         }
                     }
 
-                    for host in &effective_hosts {
+                    for (host, route_hostname) in &effective_hosts {
                         for rc in &base_configs {
                             let mut route = rc.clone();
                             route.host = host.clone();
+                            route.route_hostname = route_hostname.clone();
                             log::debug!(
-                                "compiled route host={} service={} listener_port={} listener_name={} listener_hostname={}",
+                                "compiled route host={} route_hostname={} service={} listener_port={} listener_name={} listener_hostname={}",
                                 host,
+                                route_hostname,
                                 route.service_name,
                                 listener_port,
                                 listener_name,
@@ -727,7 +757,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     &ls_map,
                 );
 
-                let effective_hosts = compute_effective_hostnames_inner(
+                let effective_hosts = compute_effective_hostnames_with_source(
                     std::slice::from_ref(&listener.hostname),
                     &gr.hostnames,
                 );
@@ -848,13 +878,14 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                             })
                             .unwrap_or_default();
 
-                        for host in &effective_hosts {
+                        for (host, route_hostname) in &effective_hosts {
                             if rule_unresolved {
                                 // Unresolved ExtensionRef filter: emit fail-closed RouteConfig
                                 // with empty target so the dataplane returns an error instead
                                 // of forwarding or falling through to sibling rules.
                                 routes.push(RouteConfig {
                                     host: host.clone(),
+                                    route_hostname: route_hostname.clone(),
                                     paths: paths.clone(),
                                     service_namespace: String::new(),
                                     service_name: String::new(),
@@ -879,6 +910,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                                 let primary = &weighted_backends[0];
                                 routes.push(RouteConfig {
                                     host: host.clone(),
+                                    route_hostname: route_hostname.clone(),
                                     paths: paths.clone(),
                                     service_namespace: primary.service_namespace.clone(),
                                     service_name: primary.service_name.clone(),
@@ -900,6 +932,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                                 // No backends — emit route for matching only
                                 routes.push(RouteConfig {
                                     host: host.clone(),
+                                    route_hostname: route_hostname.clone(),
                                     paths: paths.clone(),
                                     service_namespace: String::new(),
                                     service_name: String::new(),
@@ -942,6 +975,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                                 };
                                 routes.push(RouteConfig {
                                     host: host.clone(),
+                                    route_hostname: route_hostname.clone(),
                                     paths: paths.clone(),
                                     service_namespace: svc_ns,
                                     service_name: svc_name,
@@ -1087,8 +1121,11 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             (String::new(), String::new())
         };
 
-        // Compute effective hostnames by intersecting route hostnames with listener hostnames
-        let effective_hostnames = compute_effective_hostnames_tls(tr, &gw_map);
+        // Compute effective hostnames and originating route hostnames by
+        // intersecting route hostnames with listener hostnames.
+        let effective_pairs = compute_effective_hostnames_tls_with_source(tr, &gw_map);
+        let (effective_hostnames, effective_route_hostnames): (Vec<String>, Vec<String>) =
+            effective_pairs.into_iter().unzip();
 
         if let Some(backend) = tr.backend_refs.first() {
             backend_keys.insert(ServiceKey {
@@ -1099,6 +1136,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
 
             tls_passthrough_routes.push(TlsPassthroughRoute {
                 sni_hostnames: effective_hostnames,
+                route_hostnames: effective_route_hostnames,
                 backend_service: backend.name.clone(),
                 backend_port: backend.port as u32,
                 listener_name: listener_name.clone(),
@@ -1116,6 +1154,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
             // mux rejects instead of forwarding to the HTTPS service
             tls_passthrough_routes.push(TlsPassthroughRoute {
                 sni_hostnames: effective_hostnames,
+                route_hostnames: effective_route_hostnames,
                 backend_service: String::new(),
                 backend_port: 0,
                 listener_name: listener_name.clone(),
@@ -1423,43 +1462,83 @@ fn collect_listener_hostnames(
     listener_hostnames
 }
 
+/// Deterministic route age comparator: oldest creationTimestamp first,
+/// missing timestamps ordered after populated ones, ties broken by
+/// namespace/name ascending.
+fn cmp_route_age(
+    a_key: &NamespacedName,
+    a_ts: Option<&Time>,
+    b_key: &NamespacedName,
+    b_ts: Option<&Time>,
+) -> std::cmp::Ordering {
+    match (a_ts, b_ts) {
+        (Some(at), Some(bt)) => at.0.cmp(&bt.0),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+    .then_with(|| a_key.namespace.cmp(&b_key.namespace))
+    .then_with(|| a_key.name.cmp(&b_key.name))
+}
+
+fn route_hostname_specificity(hostname: &str) -> u32 {
+    if hostname.is_empty() || hostname == "*" {
+        1
+    } else if let Some(suffix) = hostname.strip_prefix("*.") {
+        1000 + suffix.len() as u32
+    } else {
+        10_000 + hostname.len() as u32
+    }
+}
+
 /// Shared helper: compute effective hostnames by intersecting route hostnames
-/// with listener hostnames. Uses case-insensitive, single-level wildcard
-/// semantics per Gateway API spec.
-fn compute_effective_hostnames_inner(
+/// with listener hostnames, tracking the originating (most specific) route
+/// hostname for each effective hostname (`GatewayRouteHostnameIntersectionPrecedence`).
+fn compute_effective_hostnames_with_source(
     listener_hostnames: &[Option<String>],
     route_hostnames: &[String],
-) -> Vec<String> {
+) -> Vec<(String, String)> {
     use crate::reconcilers::intersect_hostnames;
 
     if listener_hostnames.is_empty() {
         return Vec::new();
     }
 
-    // Ordered: this list is part of the compiled RouteConfig, and the config
-    // fingerprint must not change when nothing did. A HashSet here made every
-    // compile of a multi-hostname route look new, and the Programmed flip that
-    // followed each "new" config re-ran the compile for ever.
-    let mut effective = std::collections::BTreeSet::new();
+    // Ordered BTreeMap preserves deterministic order for config fingerprinting
+    // and keeps the most specific originating route hostname when two route
+    // hostnames on the same route intersect to the same effective hostname.
+    let mut effective: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let mut insert_candidate = |host: String, source: String| match effective.entry(host) {
+        std::collections::btree_map::Entry::Vacant(v) => {
+            v.insert(source);
+        }
+        std::collections::btree_map::Entry::Occupied(mut o) => {
+            if route_hostname_specificity(&source) > route_hostname_specificity(o.get()) {
+                o.insert(source);
+            }
+        }
+    };
 
     for listener_hostname in listener_hostnames {
         match listener_hostname {
             None => {
                 if route_hostnames.is_empty() {
-                    effective.insert("*".to_string());
+                    insert_candidate("*".to_string(), "*".to_string());
                 } else {
                     for rh in route_hostnames {
-                        effective.insert(rh.to_ascii_lowercase());
+                        let lc = rh.to_ascii_lowercase();
+                        insert_candidate(lc.clone(), lc);
                     }
                 }
             }
             Some(lh) => {
                 if route_hostnames.is_empty() {
-                    effective.insert(lh.to_ascii_lowercase());
+                    insert_candidate(lh.to_ascii_lowercase(), "*".to_string());
                 } else {
                     for rh in route_hostnames {
                         if let Some(result) = intersect_hostnames(lh, rh) {
-                            effective.insert(result);
+                            insert_candidate(result, rh.to_ascii_lowercase());
                         }
                     }
                 }
@@ -1480,15 +1559,18 @@ fn compute_effective_hostnames(
 ) -> Vec<String> {
     let listener_hostnames =
         collect_listener_hostnames(&hr.parent_refs, gw_map, &["HTTP", "HTTPS"]);
-    compute_effective_hostnames_inner(&listener_hostnames, &hr.hostnames)
+    compute_effective_hostnames_with_source(&listener_hostnames, &hr.hostnames)
+        .into_iter()
+        .map(|(h, _)| h)
+        .collect()
 }
 
-fn compute_effective_hostnames_tls(
+fn compute_effective_hostnames_tls_with_source(
     tr: &TLSRouteState,
     gw_map: &HashMap<NamespacedName, GatewayState>,
-) -> Vec<String> {
+) -> Vec<(String, String)> {
     let listener_hostnames = collect_listener_hostnames(&tr.parent_refs, gw_map, &["TLS"]);
-    compute_effective_hostnames_inner(&listener_hostnames, &tr.hostnames)
+    compute_effective_hostnames_with_source(&listener_hostnames, &tr.hostnames)
 }
 
 /// Pick the oldest of two BackendTLSPolicy candidates by creation_timestamp.
@@ -2178,6 +2260,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2230,6 +2313,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2282,6 +2366,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2332,6 +2417,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2381,6 +2467,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2424,6 +2511,7 @@ mod tests {
                     }],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2533,6 +2621,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2621,6 +2710,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2702,6 +2792,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2771,6 +2862,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2821,6 +2913,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2870,6 +2963,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2948,6 +3042,7 @@ mod tests {
                     filters: vec![],
                 }],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".to_string(),
             },
         );
@@ -2999,6 +3094,7 @@ mod tests {
                 }],
                 backend_refs: vec![], // No valid backends
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "InvalidKind".to_string(),
             },
         );
@@ -3043,6 +3139,7 @@ mod tests {
                 }],
                 backend_refs: vec![],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "BackendNotFound".to_string(),
             },
         );
@@ -3788,6 +3885,7 @@ mod tests {
                     filters: vec![],
                 }],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".to_string(),
             },
         );
@@ -4059,6 +4157,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
         store.notify_change();
@@ -4178,6 +4277,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -4241,6 +4341,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -4299,6 +4400,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -4353,6 +4455,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -4412,6 +4515,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -4567,6 +4671,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -4624,6 +4729,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -4686,6 +4792,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -4812,6 +4919,7 @@ mod tests {
                 retry: None,
             }],
             generation: 1,
+            creation_timestamp: None,
         }
     }
 
@@ -5450,6 +5558,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -5575,6 +5684,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -5629,6 +5739,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -5713,6 +5824,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -6038,6 +6150,7 @@ mod tests {
             }],
             rules: vec![],
             generation: 1,
+            creation_timestamp: None,
         };
 
         let effective = compute_effective_hostnames(&hr, &gw_map_from_store(&store));
@@ -6280,6 +6393,7 @@ mod tests {
                     }],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -6325,6 +6439,7 @@ mod tests {
                     }],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -6376,6 +6491,7 @@ mod tests {
                     }],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -6450,6 +6566,7 @@ mod tests {
                     ],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -6536,6 +6653,7 @@ mod tests {
                     filters: vec![],
                 }],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".to_string(),
             },
         );
@@ -6614,6 +6732,7 @@ mod tests {
                     filters: vec![],
                 }],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".to_string(),
             },
         );
@@ -6708,6 +6827,7 @@ mod tests {
                     filters: vec![],
                 }],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".to_string(),
             },
         );
@@ -6783,6 +6903,7 @@ mod tests {
                     filters: vec![],
                 }],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".to_string(),
             },
         );
@@ -6897,6 +7018,7 @@ mod tests {
                     filters: vec![],
                 }],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".to_string(),
             },
         );
@@ -6929,6 +7051,7 @@ mod tests {
                     filters: vec![],
                 }],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".to_string(),
             },
         );
@@ -7085,6 +7208,7 @@ mod tests {
                     filters: vec![],
                 }],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".to_string(),
             },
         );
@@ -7117,6 +7241,7 @@ mod tests {
                     filters: vec![],
                 }],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".to_string(),
             },
         );
@@ -7149,6 +7274,7 @@ mod tests {
                     filters: vec![],
                 }],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".to_string(),
             },
         );
@@ -7181,6 +7307,7 @@ mod tests {
                     filters: vec![],
                 }],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".to_string(),
             },
         );
@@ -7213,6 +7340,7 @@ mod tests {
                     filters: vec![],
                 }],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".to_string(),
             },
         );
@@ -7245,6 +7373,7 @@ mod tests {
                     filters: vec![],
                 }],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".to_string(),
             },
         );
@@ -7277,6 +7406,7 @@ mod tests {
                     filters: vec![],
                 }],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".to_string(),
             },
         );
@@ -7416,6 +7546,7 @@ mod tests {
                     filters: vec![],
                 }],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".to_string(),
             },
         );
@@ -7550,6 +7681,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -7588,6 +7720,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -7963,6 +8096,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -8208,6 +8342,7 @@ mod tests {
                     filters: vec![],
                 }],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".into(),
             },
         );
@@ -8228,6 +8363,7 @@ mod tests {
                     filters: vec![],
                 }],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".into(),
             },
         );
@@ -8248,6 +8384,7 @@ mod tests {
                     filters: vec![],
                 }],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".into(),
             },
         );
@@ -8452,6 +8589,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -8477,6 +8615,7 @@ mod tests {
                     }],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -8505,6 +8644,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -8638,6 +8778,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -8799,6 +8940,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -8920,6 +9062,7 @@ mod tests {
                     }],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -9015,6 +9158,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -9061,6 +9205,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -9251,6 +9396,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 

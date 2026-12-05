@@ -18,6 +18,7 @@ use std::sync::Arc;
 const SUPPORTED_FEATURES: &[&str] = &[
     "GRPCRoute",
     "GRPCRouteRequestHeaderModifier",
+    "GatewayRouteHostnameIntersectionPrecedence",
     "HTTPRoute",
     "HTTPRouteBackendRequestHeaderModifier",
     "HTTPRouteBackendTimeout",

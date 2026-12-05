@@ -100,77 +100,97 @@ mod tests {
             .filter(|r| r.listener_hostname == chosen_lh)
             .collect();
 
-        // Within the listener, build a host-keyed map and run the existing
-        // fallback chain (exact host → domain wildcard → catch-all). This
-        // handles route-level hostname narrowing from intersection.
+        // Within the listener, group routes by effective host and try host
+        // groups in specificity order: exact host -> longest-to-shortest domain
+        // wildcard -> catch-all `"*"`. If a more-specific host group matches
+        // the Host header but none of its rules match path/method/headers,
+        // fall through to less-specific host groups in the same listener.
         let mut by_host: std::collections::HashMap<String, Vec<&RouteConfig>> =
             std::collections::HashMap::new();
         for route in listener_routes {
             by_host.entry(route.host.clone()).or_default().push(route);
         }
 
-        let candidates: Vec<&RouteConfig> = if let Some(routes) = by_host.get(host) {
-            routes.clone()
-        } else {
-            let mut found: Option<Vec<&RouteConfig>> = None;
-            let mut search = host;
-            while let Some(dot) = search.find('.') {
-                let suffix = &search[dot..]; // ".b.bar.com"
-                let wildcard_key = format!("*.{}", &suffix[1..]);
-                if let Some(routes) = by_host.get(&wildcard_key) {
-                    found = Some(routes.clone());
-                    break;
-                }
-                search = &search[dot + 1..];
+        let route_hostname_spec = |hostname: &str| -> u32 {
+            if hostname.is_empty() || hostname == "*" {
+                1
+            } else if let Some(suffix) = hostname.strip_prefix("*.") {
+                1000 + suffix.len() as u32
+            } else {
+                10_000 + hostname.len() as u32
             }
-            found
-                .or_else(|| by_host.get("*").cloned())
-                .unwrap_or_default()
         };
-        if candidates.is_empty() {
-            return None;
+
+        let sort_candidates = |mut candidates: Vec<&'a RouteConfig>| -> Vec<&'a RouteConfig> {
+            candidates.sort_by(|a, b| {
+                let a_src = if a.route_hostname.is_empty() {
+                    a.host.as_str()
+                } else {
+                    a.route_hostname.as_str()
+                };
+                let b_src = if b.route_hostname.is_empty() {
+                    b.host.as_str()
+                } else {
+                    b.route_hostname.as_str()
+                };
+                let host_ord = route_hostname_spec(b_src).cmp(&route_hostname_spec(a_src));
+                if host_ord != std::cmp::Ordering::Equal {
+                    return host_ord;
+                }
+
+                let a_path = a.paths.first();
+                let b_path = b.paths.first();
+                let a_type = a_path.map(|p| p.match_type.as_str()).unwrap_or("");
+                let b_type = b_path.map(|p| p.match_type.as_str()).unwrap_or("");
+                let a_len = a_path.map(|p| p.path.len()).unwrap_or(0);
+                let b_len = b_path.map(|p| p.path.len()).unwrap_or(0);
+
+                // Exact before Prefix
+                let type_ord = match (a_type, b_type) {
+                    ("Exact", "Exact") => std::cmp::Ordering::Equal,
+                    ("Exact", _) => std::cmp::Ordering::Less,
+                    (_, "Exact") => std::cmp::Ordering::Greater,
+                    _ => std::cmp::Ordering::Equal,
+                };
+                if type_ord != std::cmp::Ordering::Equal {
+                    return type_ord;
+                }
+                // Longer paths first (more specific)
+                let path_ord = b_len.cmp(&a_len);
+                if path_ord != std::cmp::Ordering::Equal {
+                    return path_ord;
+                }
+                // More header matches first (more specific, per Gateway API spec)
+                b.header_matches.len().cmp(&a.header_matches.len())
+            });
+            candidates
+        };
+
+        let mut host_groups: Vec<Vec<&RouteConfig>> = Vec::new();
+        if let Some(routes) = by_host.get(host) {
+            host_groups.push(routes.clone());
+        }
+        let mut search = host;
+        while let Some(dot) = search.find('.') {
+            let suffix = &search[dot..]; // ".b.bar.com"
+            let wildcard_key = format!("*.{}", &suffix[1..]);
+            if let Some(routes) = by_host.get(&wildcard_key) {
+                host_groups.push(routes.clone());
+            }
+            search = &search[dot + 1..];
+        }
+        if let Some(routes) = by_host.get("*") {
+            host_groups.push(routes.clone());
         }
 
-        // Sort candidates by specificity (mirrors the dataplane's sorting):
-        // 1. Exact paths before Prefix paths
-        // 2. Longer paths first (more specific)
-        // 3. More header matches first (more specific)
-        let mut sorted: Vec<&RouteConfig> = candidates;
-        sorted.sort_by(|a, b| {
-            let a_path = a.paths.first();
-            let b_path = b.paths.first();
-            let a_type = a_path.map(|p| p.match_type.as_str()).unwrap_or("");
-            let b_type = b_path.map(|p| p.match_type.as_str()).unwrap_or("");
-            let a_len = a_path.map(|p| p.path.len()).unwrap_or(0);
-            let b_len = b_path.map(|p| p.path.len()).unwrap_or(0);
-
-            // Exact before Prefix
-            let type_ord = match (a_type, b_type) {
-                ("Exact", "Exact") => std::cmp::Ordering::Equal,
-                ("Exact", _) => std::cmp::Ordering::Less,
-                (_, "Exact") => std::cmp::Ordering::Greater,
-                _ => std::cmp::Ordering::Equal,
-            };
-            if type_ord != std::cmp::Ordering::Equal {
-                return type_ord;
-            }
-            // Longer paths first (more specific)
-            let path_ord = b_len.cmp(&a_len);
-            if path_ord != std::cmp::Ordering::Equal {
-                return path_ord;
-            }
-            // More header matches first (more specific, per Gateway API spec)
-            b.header_matches.len().cmp(&a.header_matches.len())
-        });
-
-        for route in &sorted {
-            if route_matches(route, path, method, headers) {
-                return Some(MatchedRoute { route });
+        for group in host_groups {
+            for route in sort_candidates(group) {
+                if route_matches(route, path, method, headers) {
+                    return Some(MatchedRoute { route });
+                }
             }
         }
 
-        // Check catch-all routes (routes with no paths = match any path)
-        // These are already in sorted and would have been checked above with empty paths.
         None
     }
 
@@ -469,6 +489,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
     }
@@ -556,6 +577,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -703,6 +725,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -815,6 +838,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -913,6 +937,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -971,6 +996,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1020,6 +1046,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1085,6 +1112,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1152,6 +1180,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1214,6 +1243,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1278,6 +1308,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1319,6 +1350,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1379,6 +1411,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1459,6 +1492,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1544,6 +1578,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1633,6 +1668,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1740,6 +1776,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1823,6 +1860,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -1941,6 +1979,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2022,6 +2061,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2056,6 +2096,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2121,6 +2162,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2217,6 +2259,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2379,6 +2422,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2435,6 +2479,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2478,6 +2523,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2639,6 +2685,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2689,6 +2736,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2800,6 +2848,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -3014,6 +3063,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -3242,6 +3292,7 @@ mod tests {
                     }],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -3282,6 +3333,7 @@ mod tests {
                     }],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -3334,6 +3386,7 @@ mod tests {
                     }],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -3425,6 +3478,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
         add_endpoints(store, ns, backend_name, 8080, &["10.0.0.1"]);
@@ -3506,6 +3560,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
         add_endpoints(store, ns, backend_name, backend_port, &["10.0.0.1"]);
@@ -3555,6 +3610,7 @@ mod tests {
                     rule("/retry/code-all-attempts-2", vec![500, 502, 503, 504], 2),
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
         add_endpoints(
@@ -3828,6 +3884,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -5984,6 +6041,7 @@ mod tests {
                     retry: None,
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
     }
@@ -6420,6 +6478,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -6474,6 +6533,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -6560,6 +6620,7 @@ mod tests {
                     }),
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -6647,6 +6708,7 @@ mod tests {
                     }],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -6676,6 +6738,7 @@ mod tests {
                     }],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -6705,6 +6768,7 @@ mod tests {
                     }],
                 }],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -6809,6 +6873,7 @@ mod tests {
                     },
                 ],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -7291,5 +7356,642 @@ mod tests {
         assert_eq!(config3.routes[0].port, 0);
         assert!(config3.routes[0].weighted_backends.is_empty());
         assert!(!config3.routes[0].unresolved_filter);
+    }
+
+    // -----------------------------------------------------------------------
+    // TEST: GatewayRouteHostnameIntersectionPrecedence (HTTP, gRPC, TLS)
+    // Mirrors:
+    //   - httproute-multiple-routes-attachment-same-hostname-intersection.go
+    //   - grpcroute-multiple-routes-attachment-same-hostname-intersection.go
+    //   - tlsroute-multiple-routes-attachment-same-hostname-intersection.go
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_e2e_httproute_multiple_routes_same_hostname_intersection_precedence() {
+        let ns = "gateway-conformance-infra";
+        let ts = |secs: i64| {
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                k8s_openapi::jiff::Timestamp::from_second(secs).unwrap(),
+            ))
+        };
+        let make_gw = |store: &ConfigStore, name: &str, listener_host: &str| {
+            store.gateways.insert(
+                NamespacedName {
+                    namespace: ns.to_string(),
+                    name: name.to_string(),
+                },
+                GatewayState {
+                    name: name.to_string(),
+                    namespace: ns.to_string(),
+                    listeners: vec![ListenerState {
+                        name: "listener".to_string(),
+                        port: 80,
+                        protocol: "HTTP".to_string(),
+                        hostname: Some(listener_host.to_string()),
+                        accepted: true,
+                        conflicted: false,
+                        resolved_refs: true,
+                        allowed_routes: AllowedRoutesState {
+                            namespaces_from: "Same".to_string(),
+                            namespace_selector: None,
+                        },
+                        tls_cert_refs: vec![],
+                        tls_mode: None,
+                    }],
+                    generation: 1,
+                    allowed_listener_namespaces_from: None,
+                    allowed_listener_match_labels: Vec::new(),
+                },
+            );
+            ParentRefState {
+                parent_kind: ParentKind::Gateway,
+                gateway_namespace: ns.to_string(),
+                gateway_name: name.to_string(),
+                section_name: None,
+                port: None,
+                accepted: true,
+                resolved_refs: true,
+                reject_reason: None,
+            }
+        };
+        let make_route = |store: &ConfigStore,
+                          name: &str,
+                          parent: ParentRefState,
+                          hostnames: Vec<&str>,
+                          path: Option<&str>,
+                          headers: Vec<(&str, &str)>,
+                          backend: &str,
+                          secs: i64| {
+            store.http_routes.insert(
+                NamespacedName {
+                    namespace: ns.to_string(),
+                    name: name.to_string(),
+                },
+                HTTPRouteState {
+                    namespace: ns.to_string(),
+                    hostnames: hostnames.into_iter().map(String::from).collect(),
+                    parent_refs: vec![parent],
+                    rules: vec![HTTPRouteRuleState {
+                        matches: if path.is_none() && headers.is_empty() {
+                            vec![]
+                        } else {
+                            vec![HTTPRouteMatchState {
+                                path: path.map(|p| (p.to_string(), "Prefix".to_string())),
+                                headers: headers
+                                    .into_iter()
+                                    .map(|(k, v)| {
+                                        (k.to_string(), v.to_string(), "Exact".to_string())
+                                    })
+                                    .collect(),
+                                method: None,
+                                query_params: vec![],
+                            }]
+                        },
+                        filters: vec![],
+                        backend_refs: vec![BackendRefState {
+                            namespace: ns.to_string(),
+                            name: backend.to_string(),
+                            port: 8080,
+                            weight: 1,
+                            filters: vec![],
+                        }],
+                        request_timeout_ms: None,
+                        backend_request_timeout_ms: None,
+                        retry: None,
+                    }],
+                    generation: 1,
+                    creation_timestamp: ts(secs),
+                },
+            );
+        };
+
+        // Subtest 1: exact listener `abc.example.com`; newer `abc.example.com` beats older `*.example.com`
+        {
+            let store = empty_store();
+            let parent = make_gw(&store, "gw-1", "abc.example.com");
+            // Insert newer route with alphabetically earlier name first to ensure age + specificity govern ordering.
+            make_route(
+                &store,
+                "a-newer-exact",
+                parent.clone(),
+                vec!["abc.example.com"],
+                None,
+                vec![],
+                "infra-backend-v2",
+                2000,
+            );
+            make_route(
+                &store,
+                "z-older-wc",
+                parent,
+                vec!["*.example.com"],
+                None,
+                vec![],
+                "infra-backend-v1",
+                1000,
+            );
+            let config = compile_config(&store);
+            let matched = match_request(&config, "abc.example.com", "/", "GET", &[]).unwrap();
+            assert_eq!(matched.route.service_name, "infra-backend-v2");
+        }
+
+        // Subtest 2: exact listener `abc.example.com`; newer `abc.example.com` + shorter `/path` beats older `*.example.com` + `/path/prefix`
+        {
+            let store = empty_store();
+            let parent = make_gw(&store, "gw-2", "abc.example.com");
+            make_route(
+                &store,
+                "newer-exact",
+                parent.clone(),
+                vec!["abc.example.com"],
+                Some("/path"),
+                vec![],
+                "infra-backend-v2",
+                2000,
+            );
+            make_route(
+                &store,
+                "older-wc",
+                parent,
+                vec!["*.example.com"],
+                Some("/path/prefix"),
+                vec![],
+                "infra-backend-v1",
+                1000,
+            );
+            let config = compile_config(&store);
+            let matched = match_request(
+                &config,
+                "abc.example.com",
+                "/path/prefix/longer",
+                "GET",
+                &[],
+            )
+            .unwrap();
+            assert_eq!(matched.route.service_name, "infra-backend-v2");
+        }
+
+        // Subtest 3: exact listener `abc.example.com`; unmatched header on exact route falls through to older wildcard route
+        {
+            let store = empty_store();
+            let parent = make_gw(&store, "gw-3", "abc.example.com");
+            make_route(
+                &store,
+                "newer-exact",
+                parent.clone(),
+                vec!["abc.example.com"],
+                Some("/path"),
+                vec![("Header-A", "A")],
+                "infra-backend-v2",
+                2000,
+            );
+            make_route(
+                &store,
+                "older-wc",
+                parent,
+                vec!["*.example.com"],
+                Some("/path/prefix"),
+                vec![("Header-B", "B")],
+                "infra-backend-v1",
+                1000,
+            );
+            let config = compile_config(&store);
+            let matched_both = match_request(
+                &config,
+                "abc.example.com",
+                "/path/prefix/longer",
+                "GET",
+                &[("Header-A", "A"), ("Header-B", "B")],
+            )
+            .unwrap();
+            assert_eq!(matched_both.route.service_name, "infra-backend-v2");
+
+            let matched_b_only = match_request(
+                &config,
+                "abc.example.com",
+                "/path/prefix/longer",
+                "GET",
+                &[("Header-B", "B")],
+            )
+            .unwrap();
+            assert_eq!(matched_b_only.route.service_name, "infra-backend-v1");
+        }
+
+        // Subtest 4: wildcard listener `*.example.com`; newer `*.example.com` beats older `*.com`
+        {
+            let store = empty_store();
+            let parent = make_gw(&store, "gw-4", "*.example.com");
+            make_route(
+                &store,
+                "newer-more-specific",
+                parent.clone(),
+                vec!["*.example.com"],
+                None,
+                vec![],
+                "infra-backend-v2",
+                2000,
+            );
+            make_route(
+                &store,
+                "older-less-specific",
+                parent,
+                vec!["*.com"],
+                None,
+                vec![],
+                "infra-backend-v1",
+                1000,
+            );
+            let config = compile_config(&store);
+            let matched = match_request(&config, "abc.example.com", "/", "GET", &[]).unwrap();
+            assert_eq!(matched.route.service_name, "infra-backend-v2");
+        }
+
+        // Subtest 5: wildcard listener `*.example.com`; newer `*.example.com` + shorter `/path` beats older `*.com` + `/path/prefix`
+        {
+            let store = empty_store();
+            let parent = make_gw(&store, "gw-5", "*.example.com");
+            make_route(
+                &store,
+                "newer-more-specific",
+                parent.clone(),
+                vec!["*.example.com"],
+                Some("/path"),
+                vec![],
+                "infra-backend-v2",
+                2000,
+            );
+            make_route(
+                &store,
+                "older-less-specific",
+                parent,
+                vec!["*.com"],
+                Some("/path/prefix"),
+                vec![],
+                "infra-backend-v1",
+                1000,
+            );
+            let config = compile_config(&store);
+            let matched = match_request(
+                &config,
+                "abc.example.com",
+                "/path/prefix/longer",
+                "GET",
+                &[],
+            )
+            .unwrap();
+            assert_eq!(matched.route.service_name, "infra-backend-v2");
+        }
+
+        // Subtest 6: wildcard listener `*.example.com`; unmatched header on `*.example.com` falls through to older `*.com`
+        {
+            let store = empty_store();
+            let parent = make_gw(&store, "gw-6", "*.example.com");
+            make_route(
+                &store,
+                "newer-more-specific",
+                parent.clone(),
+                vec!["*.example.com"],
+                Some("/path"),
+                vec![("Header-A", "A")],
+                "infra-backend-v2",
+                2000,
+            );
+            make_route(
+                &store,
+                "older-less-specific",
+                parent,
+                vec!["*.com"],
+                Some("/path/prefix"),
+                vec![("Header-B", "B")],
+                "infra-backend-v1",
+                1000,
+            );
+            let config = compile_config(&store);
+            let matched_both = match_request(
+                &config,
+                "abc.example.com",
+                "/path/prefix/longer",
+                "GET",
+                &[("Header-A", "A"), ("Header-B", "B")],
+            )
+            .unwrap();
+            assert_eq!(matched_both.route.service_name, "infra-backend-v2");
+
+            let matched_b_only = match_request(
+                &config,
+                "abc.example.com",
+                "/path/prefix/longer",
+                "GET",
+                &[("Header-B", "B")],
+            )
+            .unwrap();
+            assert_eq!(matched_b_only.route.service_name, "infra-backend-v1");
+        }
+    }
+
+    #[test]
+    fn test_e2e_grpcroute_multiple_routes_same_hostname_intersection_precedence() {
+        let ns = "gateway-conformance-infra";
+        let ts = |secs: i64| {
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                k8s_openapi::jiff::Timestamp::from_second(secs).unwrap(),
+            ))
+        };
+        let make_gw = |store: &ConfigStore, name: &str, listener_host: &str| {
+            store.gateways.insert(
+                NamespacedName {
+                    namespace: ns.to_string(),
+                    name: name.to_string(),
+                },
+                GatewayState {
+                    name: name.to_string(),
+                    namespace: ns.to_string(),
+                    listeners: vec![ListenerState {
+                        name: "listener".to_string(),
+                        port: 80,
+                        protocol: "HTTP".to_string(),
+                        hostname: Some(listener_host.to_string()),
+                        accepted: true,
+                        conflicted: false,
+                        resolved_refs: true,
+                        allowed_routes: AllowedRoutesState {
+                            namespaces_from: "Same".to_string(),
+                            namespace_selector: None,
+                        },
+                        tls_cert_refs: vec![],
+                        tls_mode: None,
+                    }],
+                    generation: 1,
+                    allowed_listener_namespaces_from: None,
+                    allowed_listener_match_labels: Vec::new(),
+                },
+            );
+            ParentRefState {
+                parent_kind: ParentKind::Gateway,
+                gateway_namespace: ns.to_string(),
+                gateway_name: name.to_string(),
+                section_name: None,
+                port: None,
+                accepted: true,
+                resolved_refs: true,
+                reject_reason: None,
+            }
+        };
+        let make_grpc_route = |store: &ConfigStore,
+                               name: &str,
+                               parent: ParentRefState,
+                               hostnames: Vec<&str>,
+                               backend: &str,
+                               secs: i64| {
+            store.grpc_routes.insert(
+                NamespacedName {
+                    namespace: ns.to_string(),
+                    name: name.to_string(),
+                },
+                GRPCRouteState {
+                    namespace: ns.to_string(),
+                    hostnames: hostnames.into_iter().map(String::from).collect(),
+                    parent_refs: vec![parent],
+                    rules: vec![GRPCRouteRuleState {
+                        matches: vec![],
+                        filters: vec![],
+                        backend_refs: vec![BackendRefState {
+                            namespace: ns.to_string(),
+                            name: backend.to_string(),
+                            port: 8080,
+                            weight: 1,
+                            filters: vec![],
+                        }],
+                    }],
+                    generation: 1,
+                    creation_timestamp: ts(secs),
+                },
+            );
+        };
+
+        // Subtest 1: exact listener `abc.example.com`; newer `abc.example.com` beats older `*.example.com`
+        {
+            let store = empty_store();
+            let parent = make_gw(&store, "gw-grpc-exact", "abc.example.com");
+            make_grpc_route(
+                &store,
+                "grpcroute-exact-newer",
+                parent.clone(),
+                vec!["abc.example.com"],
+                "grpc-infra-backend-v2",
+                2000,
+            );
+            make_grpc_route(
+                &store,
+                "grpcroute-wc-older",
+                parent,
+                vec!["*.example.com"],
+                "grpc-infra-backend-v1",
+                1000,
+            );
+            let config = compile_config(&store);
+            let matched = match_request(&config, "abc.example.com", "/", "POST", &[]).unwrap();
+            assert_eq!(matched.route.service_name, "grpc-infra-backend-v2");
+        }
+
+        // Subtest 2: wildcard listener `*.example.com`; newer `*.example.com` beats older `*.com`
+        {
+            let store = empty_store();
+            let parent = make_gw(&store, "gw-grpc-wc", "*.example.com");
+            make_grpc_route(
+                &store,
+                "grpcroute-more-specific-newer",
+                parent.clone(),
+                vec!["*.example.com"],
+                "grpc-infra-backend-v2",
+                2000,
+            );
+            make_grpc_route(
+                &store,
+                "grpcroute-less-specific-older",
+                parent,
+                vec!["*.com"],
+                "grpc-infra-backend-v1",
+                1000,
+            );
+            let config = compile_config(&store);
+            let matched = match_request(&config, "abc.example.com", "/", "POST", &[]).unwrap();
+            assert_eq!(matched.route.service_name, "grpc-infra-backend-v2");
+        }
+    }
+
+    #[test]
+    fn test_e2e_tlsroute_multiple_routes_same_hostname_intersection_precedence() {
+        let ns = "gateway-conformance-infra";
+        let ts = |secs: i64| {
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                k8s_openapi::jiff::Timestamp::from_second(secs).unwrap(),
+            ))
+        };
+        let make_tls_gw = |store: &ConfigStore, name: &str, listener_host: &str| {
+            store.gateways.insert(
+                NamespacedName {
+                    namespace: ns.to_string(),
+                    name: name.to_string(),
+                },
+                GatewayState {
+                    name: name.to_string(),
+                    namespace: ns.to_string(),
+                    listeners: vec![ListenerState {
+                        name: "tls".to_string(),
+                        port: 443,
+                        protocol: "TLS".to_string(),
+                        hostname: Some(listener_host.to_string()),
+                        accepted: true,
+                        conflicted: false,
+                        resolved_refs: true,
+                        allowed_routes: AllowedRoutesState {
+                            namespaces_from: "Same".to_string(),
+                            namespace_selector: None,
+                        },
+                        tls_cert_refs: vec![],
+                        tls_mode: Some("Passthrough".to_string()),
+                    }],
+                    generation: 1,
+                    allowed_listener_namespaces_from: None,
+                    allowed_listener_match_labels: Vec::new(),
+                },
+            );
+            ParentRefState {
+                parent_kind: ParentKind::Gateway,
+                gateway_namespace: ns.to_string(),
+                gateway_name: name.to_string(),
+                section_name: None,
+                port: None,
+                accepted: true,
+                resolved_refs: true,
+                reject_reason: None,
+            }
+        };
+        let make_tls_route = |store: &ConfigStore,
+                              name: &str,
+                              parent: ParentRefState,
+                              hostnames: Vec<&str>,
+                              backend: &str,
+                              secs: i64| {
+            store.tls_routes.insert(
+                NamespacedName {
+                    namespace: ns.to_string(),
+                    name: name.to_string(),
+                },
+                crate::store::TLSRouteState {
+                    namespace: ns.to_string(),
+                    hostnames: hostnames.into_iter().map(String::from).collect(),
+                    parent_refs: vec![parent],
+                    backend_refs: vec![BackendRefState {
+                        namespace: ns.to_string(),
+                        name: backend.to_string(),
+                        port: 443,
+                        weight: 1,
+                        filters: vec![],
+                    }],
+                    generation: 1,
+                    creation_timestamp: ts(secs),
+                    resolved_reason: "ResolvedRefs".to_string(),
+                },
+            );
+        };
+
+        // Subtest 1: exact listener `abc.example.com`; emit oldest-first + preserve original route_hostnames
+        {
+            let store = empty_store();
+            let parent = make_tls_gw(&store, "gw-tls-exact", "abc.example.com");
+            // Newer route has earlier name to prove creation_timestamp controls compiler emission order.
+            make_tls_route(
+                &store,
+                "a-tlsroute-exact-newer",
+                parent.clone(),
+                vec!["abc.example.com"],
+                "tls-backend-2",
+                2000,
+            );
+            make_tls_route(
+                &store,
+                "z-tlsroute-wc-older",
+                parent,
+                vec!["*.example.com"],
+                "tls-backend",
+                1000,
+            );
+            let config = compile_config(&store);
+            assert_eq!(config.tls_passthrough_routes.len(), 2);
+            assert_eq!(
+                config.tls_passthrough_routes[0].backend_service,
+                "tls-backend"
+            );
+            assert_eq!(
+                config.tls_passthrough_routes[0].sni_hostnames,
+                vec!["abc.example.com"]
+            );
+            assert_eq!(
+                config.tls_passthrough_routes[0].route_hostnames,
+                vec!["*.example.com"]
+            );
+            assert_eq!(
+                config.tls_passthrough_routes[1].backend_service,
+                "tls-backend-2"
+            );
+            assert_eq!(
+                config.tls_passthrough_routes[1].sni_hostnames,
+                vec!["abc.example.com"]
+            );
+            assert_eq!(
+                config.tls_passthrough_routes[1].route_hostnames,
+                vec!["abc.example.com"]
+            );
+        }
+
+        // Subtest 2: wildcard listener `*.example.com`; emit oldest-first + preserve `*.com` vs `*.example.com`
+        {
+            let store = empty_store();
+            let parent = make_tls_gw(&store, "gw-tls-wc", "*.example.com");
+            make_tls_route(
+                &store,
+                "a-tlsroute-more-specific-wc-newer",
+                parent.clone(),
+                vec!["*.example.com"],
+                "tls-backend-2",
+                2000,
+            );
+            make_tls_route(
+                &store,
+                "z-tlsroute-less-specific-wc-older",
+                parent,
+                vec!["*.com"],
+                "tls-backend",
+                1000,
+            );
+            let config = compile_config(&store);
+            assert_eq!(config.tls_passthrough_routes.len(), 2);
+            assert_eq!(
+                config.tls_passthrough_routes[0].backend_service,
+                "tls-backend"
+            );
+            assert_eq!(
+                config.tls_passthrough_routes[0].sni_hostnames,
+                vec!["*.example.com"]
+            );
+            assert_eq!(
+                config.tls_passthrough_routes[0].route_hostnames,
+                vec!["*.com"]
+            );
+            assert_eq!(
+                config.tls_passthrough_routes[1].backend_service,
+                "tls-backend-2"
+            );
+            assert_eq!(
+                config.tls_passthrough_routes[1].sni_hostnames,
+                vec!["*.example.com"]
+            );
+            assert_eq!(
+                config.tls_passthrough_routes[1].route_hostnames,
+                vec!["*.example.com"]
+            );
+        }
     }
 }

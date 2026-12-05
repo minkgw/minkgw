@@ -2761,6 +2761,7 @@ mod tests {
                     listener_port: 8443,
                     gateway_namespace: "gw-ns".into(),
                     gateway_name: "gw".into(),
+                    route_hostnames: vec![],
                 },
                 TlsPassthroughRoute {
                     sni_hostnames: vec!["b.example.com".into()],
@@ -2775,6 +2776,7 @@ mod tests {
                     listener_port: 8443,
                     gateway_namespace: "gw-ns".into(),
                     gateway_name: "gw".into(),
+                    route_hostnames: vec![],
                 },
             ],
             backends: vec![

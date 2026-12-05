@@ -1370,6 +1370,7 @@ mod tests {
                 retry_codes: Arc::new(Vec::new()),
                 total_weight,
                 unresolved_filter,
+                route_hostname_specificity: 0,
             }
         };
 

@@ -682,6 +682,7 @@ pub struct HTTPRouteState {
     pub parent_refs: Vec<ParentRefState>,
     pub rules: Vec<HTTPRouteRuleState>,
     pub generation: i64,
+    pub creation_timestamp: Option<Time>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -804,6 +805,7 @@ pub struct GRPCRouteState {
     pub parent_refs: Vec<ParentRefState>,
     pub rules: Vec<GRPCRouteRuleState>,
     pub generation: i64,
+    pub creation_timestamp: Option<Time>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -829,6 +831,7 @@ pub struct TLSRouteState {
     pub parent_refs: Vec<ParentRefState>,
     pub backend_refs: Vec<BackendRefState>,
     pub generation: i64,
+    pub creation_timestamp: Option<Time>,
     /// Reason for ResolvedRefs condition when not resolved (e.g. "InvalidKind", "BackendNotFound", "RefNotPermitted")
     pub resolved_reason: String,
 }

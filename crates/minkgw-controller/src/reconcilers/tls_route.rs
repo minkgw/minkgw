@@ -282,6 +282,7 @@ pub fn reconcile_tls_route_inner(
         parent_refs,
         backend_refs,
         generation,
+        creation_timestamp: route.metadata.creation_timestamp.clone(),
         resolved_reason: resolved_reason.to_string(),
     };
 

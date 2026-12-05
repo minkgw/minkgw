@@ -38,6 +38,7 @@ func TestConformance(t *testing.T) {
 		features.SupportGatewayInfrastructure,
 		features.SupportGatewayAddressEmpty,
 		features.SupportGatewayHTTPSListenerDetectMisdirectedRequests,
+		features.SupportGatewayRouteHostnameIntersectionPrecedence,
 		features.SupportListenerSet,
 		features.SupportHTTPRoute,
 		features.SupportReferenceGrant,

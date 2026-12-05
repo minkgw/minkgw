@@ -2461,6 +2461,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 parent_refs: vec![parent.clone()],
                 rules: vec![],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2476,6 +2477,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 parent_refs: vec![parent.clone()],
                 rules: vec![],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2491,6 +2493,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 parent_refs: vec![parent.clone()],
                 rules: vec![],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2506,6 +2509,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 parent_refs: vec![parent.clone()],
                 rules: vec![],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2526,6 +2530,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 parent_refs: vec![rejected_parent],
                 rules: vec![],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2607,6 +2612,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 }],
                 rules: vec![],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
 
@@ -2735,6 +2741,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 }],
                 backend_refs: vec![],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".to_string(),
             },
         );
@@ -2760,6 +2767,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 }],
                 backend_refs: vec![],
                 generation: 1,
+                creation_timestamp: None,
                 resolved_reason: "ResolvedRefs".to_string(),
             },
         );

@@ -365,6 +365,7 @@ mod tests {
                 parent_refs: vec![],
                 rules: vec![],
                 generation: 1,
+                creation_timestamp: None,
             },
         );
         let evict = gone_map(|s| &s.http_routes);

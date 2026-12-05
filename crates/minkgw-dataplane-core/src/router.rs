@@ -270,6 +270,8 @@ pub struct PathRoute {
     // PERF-10: Pre-computed total weight for weighted backend selection
     pub total_weight: u32,
     pub unresolved_filter: bool,
+    /// Specificity of the original route hostname (`GatewayRouteHostnameIntersectionPrecedence`).
+    pub route_hostname_specificity: u32,
 }
 
 impl PathRoute {
@@ -319,7 +321,7 @@ pub struct HostRoutes {
     /// Exact path → routes for O(1) lookup. Multiple routes may share a path
     /// (differentiated by headers/method/query).
     pub exact_map: HashMap<Arc<str>, Vec<PathRoute>>,
-    /// Prefix rules sorted longest-first for linear scan.
+    /// Prefix rules sorted by route_hostname_specificity DESC, then longest-first.
     pub rules: Vec<PathRoute>,
     /// Catch-all when no paths are specified.
     pub catch_all: Option<PathRoute>,
@@ -363,6 +365,12 @@ impl HostRoutes {
 
     /// Multi-dimensional request matching: path + method + headers + query params.
     /// Returns the first route where ALL dimensions match.
+    ///
+    /// Per `GatewayRouteHostnameIntersectionPrecedence`, original route hostname
+    /// specificity outranks path type (Exact vs Prefix): if a matching prefix rule
+    /// has strictly higher `route_hostname_specificity` than the best matching exact
+    /// rule, the prefix rule wins; otherwise (equal or lower hostname specificity),
+    /// exact path match takes precedence.
     pub fn match_request(
         &self,
         request_path: &str,
@@ -370,16 +378,30 @@ impl HostRoutes {
         headers: &(impl RequestHeaders + ?Sized),
         query: Option<&str>,
     ) -> Option<&PathRoute> {
-        // O(1) exact path lookup
-        if let Some(exact_routes) = self.exact_map.get(request_path) {
-            for rule in exact_routes {
-                if self.extra_dimensions_match(rule, method, headers, query) {
+        // O(1) exact path lookup (pre-sorted by route_hostname_specificity DESC, then specificity)
+        let exact_hit = self.exact_map.get(request_path).and_then(|exact_routes| {
+            exact_routes
+                .iter()
+                .find(|rule| self.extra_dimensions_match(rule, method, headers, query))
+        });
+
+        if let Some(eh) = exact_hit {
+            // Only a Prefix/Regex rule with strictly higher original route hostname
+            // specificity can override an Exact path match (`rules` is sorted DESC).
+            for rule in &self.rules {
+                if rule.route_hostname_specificity <= eh.route_hostname_specificity {
+                    break;
+                }
+                if self.path_matches(rule, request_path)
+                    && self.extra_dimensions_match(rule, method, headers, query)
+                {
                     return Some(rule);
                 }
             }
+            return Some(eh);
         }
 
-        // Prefix rules (sorted longest-first)
+        // Prefix rules (sorted route_hostname_specificity DESC, then longest-first)
         for rule in &self.rules {
             if self.path_matches(rule, request_path)
                 && self.extra_dimensions_match(rule, method, headers, query)
@@ -991,9 +1013,68 @@ pub fn listener_specificity(listener_hostname: &str) -> u32 {
     }
 }
 
+/// Specificity rank of an original route hostname for
+/// `GatewayRouteHostnameIntersectionPrecedence`.
+/// Higher = more specific: exact > `*.a.b` > `*.b` > `*` / `""`.
+pub fn route_hostname_specificity(hostname: &str) -> u32 {
+    if hostname.is_empty() || hostname == "*" {
+        1
+    } else if let Some(suffix) = hostname.strip_prefix("*.") {
+        1000 + suffix.len() as u32
+    } else {
+        10_000 + hostname.len() as u32
+    }
+}
+
+impl ListenerBucket {
+    /// Match a request within this already-selected listener bucket, trying
+    /// exact host routes first, then longest-to-shortest domain wildcards,
+    /// then the catch-all `"*"` host routes.
+    ///
+    /// If a more-specific host group exists (e.g., exact `abc.example.com`)
+    /// but none of its rules match the request's path/method/headers/query,
+    /// matching falls through to less-specific host groups within this same
+    /// listener (`GatewayRouteHostnameIntersectionPrecedence`), while preserving
+    /// strict cross-listener isolation (`GatewayHTTPListenerIsolation`).
+    pub fn match_request(
+        &self,
+        host: &str,
+        path: &str,
+        method: &str,
+        headers: &(impl RequestHeaders + ?Sized),
+        query: Option<&str>,
+    ) -> Option<&PathRoute> {
+        if let Some(hr) = self.exact.get(host)
+            && let Some(pr) = hr.match_request(path, method, headers, query)
+        {
+            return Some(pr);
+        }
+
+        let mut search = host;
+        while let Some(dot) = search.find('.') {
+            let suffix = &search[dot..]; // ".example.com"
+            if let Some(hr) = self.domain_wildcards.get(suffix)
+                && let Some(pr) = hr.match_request(path, method, headers, query)
+            {
+                return Some(pr);
+            }
+            search = &search[dot + 1..];
+        }
+
+        if let Some(ref ca) = self.catch_all
+            && let Some(pr) = ca.match_request(path, method, headers, query)
+        {
+            return Some(pr);
+        }
+
+        None
+    }
+}
+
 /// Look up a host in a plain domain-wildcard suffix map (no port suffixes).
 /// Equivalent to `lookup_domain_wildcard` but used when the bucket already
 /// scopes by port.
+#[cfg(test)]
 pub fn lookup_domain_wildcard_bucket<'a>(
     host: &str,
     map: &'a HashMap<String, HostRoutes>,
@@ -1357,6 +1438,7 @@ pub fn build_route_map(
                 retry_codes: Arc::new(Vec::new()),
                 total_weight: 0,
                 unresolved_filter: false,
+                route_hostname_specificity: 0,
             };
 
             let has_paths = spec.paths.as_ref().is_some_and(|v| !v.is_empty());
@@ -1451,6 +1533,7 @@ pub mod test_support {
             retry_codes: Arc::new(Vec::new()),
             total_weight: 0,
             unresolved_filter: false,
+            route_hostname_specificity: 0,
         }
     }
 }
@@ -4859,5 +4942,171 @@ mod tests {
             "other.example.com",
             &buckets
         ));
+    }
+
+    #[test]
+    fn host_routes_higher_route_hostname_specificity_prefix_beats_exact() {
+        let mut wildcard_exact = make_path_route("/path/exact", PathMatchType::Exact);
+        wildcard_exact.service_name = Arc::from("wildcard-exact-svc");
+        wildcard_exact.route_hostname_specificity = route_hostname_specificity("*.example.com");
+
+        let mut exact_host_prefix = make_path_route("/path", PathMatchType::Prefix);
+        exact_host_prefix.service_name = Arc::from("exact-host-prefix-svc");
+        exact_host_prefix.route_hostname_specificity =
+            route_hostname_specificity("abc.example.com");
+
+        // Sort rules DESC by route_hostname_specificity (as config_receiver does)
+        let hr = make_host_routes(vec![wildcard_exact, exact_host_prefix], None);
+
+        // Even though /path/exact is PathMatchType::Exact, exact route_hostname beats wildcard route_hostname.
+        let matched = hr
+            .match_request("/path/exact", "GET", &http::HeaderMap::new(), None)
+            .expect("should match higher-specificity prefix route");
+        assert_eq!(matched.service_name.as_ref(), "exact-host-prefix-svc");
+
+        // When route_hostname_specificity is equal, Exact path still beats Prefix.
+        let mut same_spec_exact = make_path_route("/path/exact", PathMatchType::Exact);
+        same_spec_exact.service_name = Arc::from("same-spec-exact-svc");
+        same_spec_exact.route_hostname_specificity = route_hostname_specificity("*.example.com");
+
+        let mut same_spec_prefix = make_path_route("/path", PathMatchType::Prefix);
+        same_spec_prefix.service_name = Arc::from("same-spec-prefix-svc");
+        same_spec_prefix.route_hostname_specificity = route_hostname_specificity("*.example.com");
+
+        let hr_same = make_host_routes(vec![same_spec_exact, same_spec_prefix], None);
+        let matched_same = hr_same
+            .match_request("/path/exact", "GET", &http::HeaderMap::new(), None)
+            .expect("equal specificity should prefer Exact");
+        assert_eq!(matched_same.service_name.as_ref(), "same-spec-exact-svc");
+    }
+
+    #[test]
+    fn listener_bucket_match_request_falls_through_within_same_listener() {
+        let mut exact_header_route = make_path_route_with_headers(
+            "/path",
+            PathMatchType::Prefix,
+            vec![HeaderMatchEntry {
+                name: HeaderName::from_static("header-a"),
+                value: "A".to_string(),
+                match_type: HeaderMatchType::Exact,
+            }],
+        );
+        exact_header_route.service_name = Arc::from("exact-v2");
+
+        let mut sub_wc_route = make_path_route_with_headers(
+            "/path",
+            PathMatchType::Prefix,
+            vec![HeaderMatchEntry {
+                name: HeaderName::from_static("header-sub"),
+                value: "S".to_string(),
+                match_type: HeaderMatchType::Exact,
+            }],
+        );
+        sub_wc_route.service_name = Arc::from("sub-wc-v2");
+
+        let mut wc_route = make_path_route_with_headers(
+            "/path/prefix",
+            PathMatchType::Prefix,
+            vec![HeaderMatchEntry {
+                name: HeaderName::from_static("header-b"),
+                value: "B".to_string(),
+                match_type: HeaderMatchType::Exact,
+            }],
+        );
+        wc_route.service_name = Arc::from("wc-v1");
+
+        let mut catch_all_route = make_path_route("/", PathMatchType::Prefix);
+        catch_all_route.service_name = Arc::from("catch-all");
+
+        let bucket = ListenerBucket {
+            listener_hostname: Arc::from(""),
+            exact: [(
+                "abc.sub.example.com".to_string(),
+                make_host_routes(vec![exact_header_route], None),
+            )]
+            .into_iter()
+            .collect(),
+            domain_wildcards: [
+                (
+                    ".sub.example.com".to_string(),
+                    make_host_routes(vec![sub_wc_route], None),
+                ),
+                (
+                    ".example.com".to_string(),
+                    make_host_routes(vec![wc_route], None),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            catch_all: Some(make_host_routes(vec![catch_all_route], None)),
+        };
+
+        let mut h_a = http::HeaderMap::new();
+        h_a.insert("header-a", HeaderValue::from_static("A"));
+        h_a.insert("header-b", HeaderValue::from_static("B"));
+        assert_eq!(
+            bucket
+                .match_request(
+                    "abc.sub.example.com",
+                    "/path/prefix/longer",
+                    "GET",
+                    &h_a,
+                    None
+                )
+                .unwrap()
+                .service_name
+                .as_ref(),
+            "exact-v2"
+        );
+
+        let mut h_sub = http::HeaderMap::new();
+        h_sub.insert("header-sub", HeaderValue::from_static("S"));
+        h_sub.insert("header-b", HeaderValue::from_static("B"));
+        assert_eq!(
+            bucket
+                .match_request(
+                    "abc.sub.example.com",
+                    "/path/prefix/longer",
+                    "GET",
+                    &h_sub,
+                    None
+                )
+                .unwrap()
+                .service_name
+                .as_ref(),
+            "sub-wc-v2"
+        );
+
+        let mut h_b = http::HeaderMap::new();
+        h_b.insert("header-b", HeaderValue::from_static("B"));
+        assert_eq!(
+            bucket
+                .match_request(
+                    "abc.sub.example.com",
+                    "/path/prefix/longer",
+                    "GET",
+                    &h_b,
+                    None
+                )
+                .unwrap()
+                .service_name
+                .as_ref(),
+            "wc-v1"
+        );
+
+        assert_eq!(
+            bucket
+                .match_request(
+                    "abc.sub.example.com",
+                    "/other",
+                    "GET",
+                    &http::HeaderMap::new(),
+                    None
+                )
+                .unwrap()
+                .service_name
+                .as_ref(),
+            "catch-all"
+        );
     }
 }
