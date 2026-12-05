@@ -308,7 +308,7 @@ mod tests {
         use proto::envoy::r#type::v3::StatusCode;
 
         // Wire-format bytes constructed directly from the field numbers of
-        // envoyproxy/data-plane-api@a132ef48594d0b5242e2f3c6ba7f42e2f (not generated
+        // envoyproxy/data-plane-api@a132ef48594d0b5242d5c0edb13e3c6ba7f42e2f (not generated
         // via prost's encoder), so accidental field renumbering fails decoding.
         #[rustfmt::skip]
         const CHECK_REQ: &[u8] = &[
