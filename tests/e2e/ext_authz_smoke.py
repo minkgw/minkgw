@@ -46,7 +46,7 @@ DENIED_NS = "ext-authz-denied"
 GATEWAY_NAME = "ext-authz-gw"
 GATEWAY_CLASS = "minkgw"
 LISTENERSET_NAME = "ext-authz-ls"
-CONTROLLER_NAME = "minkgw.dev/gateway-controller"
+CONTROLLER_NAME = "github.com/minkgw/minkgw"
 
 T = TypeVar("T")
 

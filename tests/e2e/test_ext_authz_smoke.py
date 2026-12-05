@@ -83,6 +83,7 @@ class ExtAuthzSmokeUnitTests(unittest.TestCase):
             self.assertIn("TLS Web Client Authentication", cli_text)
 
     def test_render_manifests_satisfies_cel_and_topology_requirements(self) -> None:
+        self.assertEqual(smoke.CONTROLLER_NAME, "github.com/minkgw/minkgw")
         with tempfile.TemporaryDirectory() as tmp:
             tls = smoke.generate_tls_material(pathlib.Path(tmp))
             manifest = smoke.render_manifests(tls=tls)
