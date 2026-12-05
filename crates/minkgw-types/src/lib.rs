@@ -296,4 +296,126 @@ mod tests {
             other => panic!("expected DeniedResponse, got {other:?}"),
         }
     }
+
+    #[test]
+    #[allow(deprecated)]
+    fn envoy_ext_authz_v3_decodes_upstream_wire_fixtures() {
+        use proto::envoy::config::core::v3::address::Address as AddrOneof;
+        use proto::envoy::config::core::v3::header_value_option::HeaderAppendAction;
+        use proto::envoy::config::core::v3::socket_address::PortSpecifier;
+        use proto::envoy::service::auth::v3::check_response::HttpResponse;
+        use proto::envoy::service::auth::v3::{CheckRequest, CheckResponse};
+        use proto::envoy::r#type::v3::StatusCode;
+
+        // Wire-format bytes constructed directly from the field numbers of
+        // envoyproxy/data-plane-api@a132ef48594d0b5242e2f3c6ba7f42e2f (not generated
+        // via prost's encoder), so accidental field renumbering fails decoding.
+        #[rustfmt::skip]
+        const CHECK_REQ: &[u8] = &[
+            0x0a, 0x82, 0x01, 0x0a, 0x12, 0x0a, 0x10, 0x0a, 0x0e, 0x12, 0x08, 0x31, 0x30, 0x2e,
+            0x30, 0x2e, 0x30, 0x2e, 0x35, 0x18, 0xca, 0xd1, 0x02, 0x22, 0x59, 0x0a, 0x08, 0x08,
+            0x80, 0xe2, 0xcf, 0xaa, 0x06, 0x10, 0x7b, 0x12, 0x4d, 0x12, 0x04, 0x50, 0x4f, 0x53,
+            0x54, 0x1a, 0x1b, 0x0a, 0x0d, 0x61, 0x75, 0x74, 0x68, 0x6f, 0x72, 0x69, 0x7a, 0x61,
+            0x74, 0x69, 0x6f, 0x6e, 0x12, 0x0a, 0x42, 0x65, 0x61, 0x72, 0x65, 0x72, 0x20, 0x74,
+            0x6f, 0x6b, 0x22, 0x04, 0x2f, 0x61, 0x70, 0x69, 0x2a, 0x0f, 0x61, 0x70, 0x70, 0x2e,
+            0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x63, 0x6f, 0x6d, 0x32, 0x05, 0x68,
+            0x74, 0x74, 0x70, 0x73, 0x52, 0x06, 0x48, 0x54, 0x54, 0x50, 0x2f, 0x32, 0x62, 0x02,
+            0x68, 0x69, 0x62, 0x11, 0x0a, 0x0f, 0x61, 0x70, 0x70, 0x2e, 0x65, 0x78, 0x61, 0x6d,
+            0x70, 0x6c, 0x65, 0x2e, 0x63, 0x6f, 0x6d,
+        ];
+        #[rustfmt::skip]
+        const OK_RESP: &[u8] = &[
+            0x0a, 0x00, 0x1a, 0x41, 0x12, 0x18, 0x0a, 0x14, 0x0a, 0x0b, 0x78, 0x2d, 0x61, 0x75,
+            0x74, 0x68, 0x2d, 0x75, 0x73, 0x65, 0x72, 0x12, 0x05, 0x61, 0x6c, 0x69, 0x63, 0x65,
+            0x18, 0x02, 0x2a, 0x06, 0x63, 0x6f, 0x6f, 0x6b, 0x69, 0x65, 0x32, 0x1d, 0x0a, 0x17,
+            0x0a, 0x0a, 0x73, 0x65, 0x74, 0x2d, 0x63, 0x6f, 0x6f, 0x6b, 0x69, 0x65, 0x12, 0x09,
+            0x73, 0x69, 0x64, 0x3d, 0x66, 0x72, 0x65, 0x73, 0x68, 0x12, 0x02, 0x08, 0x01,
+        ];
+        #[rustfmt::skip]
+        const DENIED_RESP: &[u8] = &[
+            0x0a, 0x0a, 0x08, 0x07, 0x12, 0x06, 0x64, 0x65, 0x6e, 0x69, 0x65, 0x64, 0x12, 0x54,
+            0x0a, 0x03, 0x08, 0xae, 0x02, 0x12, 0x2c, 0x0a, 0x2a, 0x0a, 0x08, 0x6c, 0x6f, 0x63,
+            0x61, 0x74, 0x69, 0x6f, 0x6e, 0x12, 0x1e, 0x68, 0x74, 0x74, 0x70, 0x73, 0x3a, 0x2f,
+            0x2f, 0x61, 0x75, 0x74, 0x68, 0x2e, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e,
+            0x63, 0x6f, 0x6d, 0x2f, 0x6c, 0x6f, 0x67, 0x69, 0x6e, 0x12, 0x18, 0x0a, 0x14, 0x0a,
+            0x0a, 0x73, 0x65, 0x74, 0x2d, 0x63, 0x6f, 0x6f, 0x6b, 0x69, 0x65, 0x12, 0x06, 0x63,
+            0x73, 0x72, 0x66, 0x3d, 0x31, 0x18, 0x00, 0x1a, 0x05, 0x6c, 0x6f, 0x67, 0x69, 0x6e,
+        ];
+
+        let req = CheckRequest::decode(CHECK_REQ).unwrap();
+        let attrs = req.attributes.unwrap();
+        match attrs.source.unwrap().address.unwrap().address.unwrap() {
+            AddrOneof::SocketAddress(sa) => {
+                assert_eq!(sa.address, "10.0.0.5");
+                assert_eq!(sa.port_specifier, Some(PortSpecifier::PortValue(43210)));
+            }
+            other => panic!("expected SocketAddress, got {other:?}"),
+        }
+        let req_meta = attrs.request.unwrap();
+        let ts = req_meta.time.unwrap();
+        assert_eq!(ts.seconds, 1_700_000_000);
+        assert_eq!(ts.nanos, 123);
+        let http = req_meta.http.unwrap();
+        assert_eq!(http.method, "POST");
+        assert_eq!(
+            http.headers.get("authorization").map(String::as_str),
+            Some("Bearer tok")
+        );
+        assert_eq!(http.path, "/api");
+        assert_eq!(http.host, "app.example.com");
+        assert_eq!(http.scheme, "https");
+        assert_eq!(http.protocol, "HTTP/2");
+        assert_eq!(http.raw_body, b"hi");
+        assert_eq!(attrs.tls_session.unwrap().sni, "app.example.com");
+
+        let ok = CheckResponse::decode(OK_RESP).unwrap();
+        assert_eq!(ok.status.unwrap().code, 0);
+        match ok.http_response.unwrap() {
+            HttpResponse::OkResponse(r) => {
+                assert_eq!(r.headers.len(), 1);
+                assert_eq!(
+                    r.headers[0].append_action,
+                    HeaderAppendAction::OverwriteIfExistsOrAdd as i32
+                );
+                assert_eq!(r.headers[0].header.as_ref().unwrap().key, "x-auth-user");
+                assert_eq!(r.headers[0].header.as_ref().unwrap().value, "alice");
+                assert_eq!(r.headers_to_remove, vec!["cookie"]);
+                assert_eq!(r.response_headers_to_add.len(), 1);
+                assert_eq!(r.response_headers_to_add[0].append, Some(true));
+                assert_eq!(
+                    r.response_headers_to_add[0].header.as_ref().unwrap().key,
+                    "set-cookie"
+                );
+                assert_eq!(
+                    r.response_headers_to_add[0].header.as_ref().unwrap().value,
+                    "sid=fresh"
+                );
+            }
+            other => panic!("expected OkResponse, got {other:?}"),
+        }
+
+        let denied = CheckResponse::decode(DENIED_RESP).unwrap();
+        let st = denied.status.unwrap();
+        assert_eq!(st.code, 7);
+        assert_eq!(st.message, "denied");
+        match denied.http_response.unwrap() {
+            HttpResponse::DeniedResponse(d) => {
+                assert_eq!(d.status.unwrap().code, StatusCode::Found as i32);
+                assert_eq!(d.headers.len(), 2);
+                assert_eq!(d.headers[0].header.as_ref().unwrap().key, "location");
+                assert_eq!(
+                    d.headers[0].header.as_ref().unwrap().value,
+                    "https://auth.example.com/login"
+                );
+                assert_eq!(d.headers[1].header.as_ref().unwrap().key, "set-cookie");
+                assert_eq!(d.headers[1].header.as_ref().unwrap().value, "csrf=1");
+                assert_eq!(
+                    d.headers[1].append_action,
+                    HeaderAppendAction::AppendIfExistsOrAdd as i32
+                );
+                assert_eq!(d.body, "login");
+            }
+            other => panic!("expected DeniedResponse, got {other:?}"),
+        }
+    }
 }
