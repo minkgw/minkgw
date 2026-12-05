@@ -385,4 +385,103 @@ mod tests {
         };
         assert!(!check_dataplane_rollout(&dep, &[unknown_slice], &[], NEW_IMAGE).is_complete());
     }
+
+    #[test]
+    fn two_replica_mixed_3_0_0_rollout_stays_pending_until_all_endpoints_run_3_0_0() {
+        const NEW_IMAGE: &str = "ghcr.io/minkgw/minkgw-dataplane:3.0.0";
+
+        for old_image in [
+            "ghcr.io/minkgw/minkgw-dataplane:2.0.0",
+            "ghcr.io/minkgw/minkgw-dataplane:1.0.0",
+        ] {
+            let gw = NamespacedName {
+                namespace: "default".to_string(),
+                name: "gw-auth".to_string(),
+            };
+            let store = ConfigStore::new();
+            store
+                .compiled_fingerprint
+                .store(0x300, std::sync::atomic::Ordering::Release);
+            store
+                .compiled_gateway_fingerprints
+                .insert(gw.clone(), 0x300);
+            assert!(store.record_applied("dp-v3-1", gw.clone(), 0x300));
+            assert!(
+                store.is_programmed_for(&gw),
+                "Gateway Programmed=True flips once any 3.0.0 replica ACKs {old_image}"
+            );
+
+            let pod_v3_1 = make_pod("dp-v3-1", "10.0.1.1", NEW_IMAGE);
+            let pod_old_1 = make_pod("dp-old-1", "10.0.1.2", old_image);
+            let pod_v3_2 = make_pod("dp-v3-2", "10.0.1.3", NEW_IMAGE);
+
+            // Mixed 3.0.0 + old replica still Ready in EndpointSlice -> Pending.
+            let rolling_dep = make_deployment(2, 2, 2, 2, 1, 2, 0);
+            let mixed_slice = EndpointSlice {
+                endpoints: Some(vec![
+                    make_endpoint("dp-v3-1", "10.0.1.1", true, true),
+                    make_endpoint("dp-old-1", "10.0.1.2", true, true),
+                ]),
+                ..Default::default()
+            };
+            match check_dataplane_rollout(
+                &rolling_dep,
+                std::slice::from_ref(&mixed_slice),
+                &[pod_v3_1.clone(), pod_old_1.clone()],
+                NEW_IMAGE,
+            ) {
+                RolloutState::Pending(reasons) => {
+                    assert!(reasons.iter().any(|r| r.contains("updatedReplicas")));
+                    assert!(
+                        reasons
+                            .iter()
+                            .any(|r| r.contains("dp-old-1") && r.contains(old_image))
+                    );
+                }
+                RolloutState::Complete => {
+                    panic!("mixed 3.0.0 / {old_image} rollout must remain Pending")
+                }
+            }
+
+            // Draining terminating old pod still marked serving -> Pending.
+            let converged_dep = make_deployment(2, 2, 2, 2, 2, 2, 0);
+            let draining_slice = EndpointSlice {
+                endpoints: Some(vec![
+                    make_endpoint("dp-v3-1", "10.0.1.1", true, true),
+                    make_endpoint("dp-v3-2", "10.0.1.3", true, true),
+                    make_endpoint("dp-old-1", "10.0.1.2", false, true),
+                ]),
+                ..Default::default()
+            };
+            assert!(
+                !check_dataplane_rollout(
+                    &converged_dep,
+                    &[draining_slice],
+                    &[pod_v3_1.clone(), pod_v3_2.clone(), pod_old_1.clone()],
+                    NEW_IMAGE,
+                )
+                .is_complete(),
+                "rollout must wait while {old_image} pod is still serving"
+            );
+
+            // All Ready/serving endpoints belong to 3.0.0 pods -> Complete.
+            let complete_slice = EndpointSlice {
+                endpoints: Some(vec![
+                    make_endpoint("dp-v3-1", "10.0.1.1", true, true),
+                    make_endpoint("dp-v3-2", "10.0.1.3", true, true),
+                    make_endpoint("dp-old-1", "10.0.1.2", false, false),
+                ]),
+                ..Default::default()
+            };
+            assert_eq!(
+                check_dataplane_rollout(
+                    &converged_dep,
+                    &[complete_slice],
+                    &[pod_v3_1, pod_v3_2, pod_old_1],
+                    NEW_IMAGE,
+                ),
+                RolloutState::Complete
+            );
+        }
+    }
 }

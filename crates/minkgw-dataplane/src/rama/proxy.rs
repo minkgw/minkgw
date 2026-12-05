@@ -364,7 +364,7 @@ impl ProxyService {
         Ok(())
     }
 
-    async fn handle(&self, mut req: Request) -> Response {
+    pub(super) async fn handle(&self, mut req: Request) -> Response {
         let start = Instant::now();
 
         let socket = req
@@ -1330,6 +1330,11 @@ fn status_response(status: StatusCode) -> Response {
 }
 
 #[cfg(test)]
+pub(super) fn ext_authz_test_metrics() -> Arc<ProxyMetrics> {
+    tests::test_metrics()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1414,7 +1419,7 @@ mod tests {
         (addr, hits)
     }
 
-    fn test_metrics() -> Arc<ProxyMetrics> {
+    pub(super) fn test_metrics() -> Arc<ProxyMetrics> {
         static METRICS: std::sync::OnceLock<Arc<ProxyMetrics>> = std::sync::OnceLock::new();
         Arc::clone(METRICS.get_or_init(|| Arc::new(ProxyMetrics::new())))
     }
