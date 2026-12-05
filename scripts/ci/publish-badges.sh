@@ -44,6 +44,10 @@ badges_branch=${BADGES_BRANCH:-badges}
 attempts=${BADGES_ATTEMPTS:-5}
 here=$(cd "$(dirname "$0")" && pwd)
 
+parsed=$(sh "$here/check-coverage-report.sh" "$summary_json" "$coverage_log")
+percent=${parsed%% *}
+passed=${parsed#* }
+
 # Exits 0 (nothing to do) unless the source branch on the remote still
 # points at the commit these figures were measured at, or has moved past
 # it only by documentation changes. Exits 1 if the remote can't be queried
@@ -78,10 +82,6 @@ source_is_current() {
 }
 source_is_current
 
-percent=$(jq '.data[0].totals.lines.percent' "$summary_json" | awk '{printf "%.1f", $1}')
-passed=$(grep -E '^test result: ok\.' "$coverage_log" \
-    | sed -E 's/^test result: ok\. ([0-9]+) passed.*/\1/' \
-    | awk '{s += $1} END {print s + 0}')
 whole=${percent%.*}
 if [ "$whole" -ge 90 ]; then color=brightgreen
 elif [ "$whole" -ge 80 ]; then color=green

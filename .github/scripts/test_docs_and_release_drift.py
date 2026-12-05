@@ -470,9 +470,16 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
         self._assert_contains(ci_checks, "tool: cargo-llvm-cov@0.9.2", "ci-checks.yml cargo-llvm-cov pin")
         self._assert_contains(ci_checks, "cargo coverage --locked ", "ci-checks.yml coverage command")
         self._assert_contains(ci_checks, "persist-credentials: false", "ci-checks.yml coverage credential isolation")
+        self._assert_contains(ci_checks, "scripts/ci/check-coverage-report.sh", "ci-checks.yml report check script")
         self._assert_contains(ci_checks, "scripts/ci/publish-badges.sh", "ci-checks.yml publish-badges script")
         self._assert_contains(ci_checks, "scripts/ci/verify-badges-render.sh", "ci-checks.yml verify-badges script")
         self._assert_contains(ci_checks, "test_badge_scripts.py", "ci-checks.yml badge script unit tests")
+        self._assert_contains(ci_checks, "github.run_id", "ci-checks.yml non-PR concurrency isolation")
+        self._assert_contains(
+            ci_checks,
+            "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+            "ci-checks.yml PR-only cancellation",
+        )
 
 
 if __name__ == "__main__":

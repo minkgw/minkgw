@@ -55,7 +55,13 @@ def _init_repo_with_remote(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathli
 
 class BadgeScriptsTests(unittest.TestCase):
     def test_ci_scripts_exist_executable_and_pass_sh_n(self) -> None:
-        expected = ("badge.sh", "docs-only.sh", "publish-badges.sh", "verify-badges-render.sh")
+        expected = (
+            "badge.sh",
+            "check-coverage-report.sh",
+            "docs-only.sh",
+            "publish-badges.sh",
+            "verify-badges-render.sh",
+        )
         for name in expected:
             path = CI_SCRIPTS_DIR / name
             self.assertTrue(path.is_file(), f"missing CI script: {path}")
@@ -304,6 +310,161 @@ class BadgeScriptsTests(unittest.TestCase):
             proc = _run(["sh", verify_sh, "minkgw/minkgw", "main"], env=env)
             self.assertEqual(proc.returncode, 1)
             self.assertIn("is not served as SVG", proc.stderr)
+
+    def test_check_coverage_report_sh_validation(self) -> None:
+        check_sh = str(CI_SCRIPTS_DIR / "check-coverage-report.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            cov_json = tmp_path / "coverage.json"
+            cov_log = tmp_path / "coverage.log"
+
+            valid_log = (
+                "test result: ok. 502 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.7s\n"
+                "test result: ok. 510 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.7s\n"
+                "test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.0s\n"
+                "test result: ok. 386 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.6s\n"
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.0s\n"
+                "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.0s\n"
+            )
+            cov_json.write_text(
+                json.dumps({"data": [{"totals": {"lines": {"count": 47899, "covered": 43070, "percent": 89.91836}}}]}),
+                encoding="utf-8",
+            )
+            cov_log.write_text(valid_log, encoding="utf-8")
+            proc = _run(["sh", check_sh, str(cov_json), str(cov_log)])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "89.9 1428")
+
+            # Valid below-threshold report: tests all passed, cargo-llvm-cov printed threshold error -> still exits 0
+            cov_json.write_text(
+                json.dumps({"data": [{"totals": {"lines": {"count": 1000, "covered": 724, "percent": 72.44}}}]}),
+                encoding="utf-8",
+            )
+            cov_log.write_text(
+                "test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+                "error: line coverage 72.44% is less than 85%\n",
+                encoding="utf-8",
+            )
+            proc = _run(["sh", check_sh, str(cov_json), str(cov_log)])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "72.4 50")
+
+            # Invalid / incomplete JSON payloads -> exit 1
+            cov_log.write_text(valid_log, encoding="utf-8")
+            bad_jsons = [
+                '{"data":[]}',
+                '{"data":[{"totals":{"lines":{"percent":null}}}]}',
+                '{"data":[{"totals":{"lines":{"percent":"85.0"}}}]}',
+                '{"data":[{"totals":{"lines":{"count":0,"covered":0,"percent":0}}}]}',
+                '{"data":[{"totals":{"lines":{"percent":101}}}]}',
+                "",
+                "{not-json",
+            ]
+            for payload in bad_jsons:
+                cov_json.write_text(payload, encoding="utf-8")
+                proc = _run(["sh", check_sh, str(cov_json), str(cov_log)])
+                self.assertEqual(proc.returncode, 1, f"expected exit 1 for JSON {payload!r}, got stdout={proc.stdout!r}")
+
+            # Incomplete / failing logs -> exit 1
+            cov_json.write_text(
+                json.dumps({"data": [{"totals": {"lines": {"count": 100, "covered": 80, "percent": 80.0}}}]}),
+                encoding="utf-8",
+            )
+            bad_logs = [
+                "",
+                "Compiling minkgw-controller v0.4.2\nerror: could not compile\n",
+                "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+                (
+                    "test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+                    "test result: FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n"
+                ),
+            ]
+            for log_text in bad_logs:
+                cov_log.write_text(log_text, encoding="utf-8")
+                proc = _run(["sh", check_sh, str(cov_json), str(cov_log)])
+                self.assertEqual(proc.returncode, 1, f"expected exit 1 for log {log_text!r}, got stdout={proc.stdout!r}")
+
+    def test_publish_badges_sh_rejects_incomplete_and_publishes_below_threshold(self) -> None:
+        publish_sh = str(CI_SCRIPTS_DIR / "publish-badges.sh")
+        git_env = {
+            "GIT_AUTHOR_NAME": "github-actions[bot]",
+            "GIT_AUTHOR_EMAIL": "41898282+github-actions[bot]@users.noreply.github.com",
+            "GIT_COMMITTER_NAME": "github-actions[bot]",
+            "GIT_COMMITTER_EMAIL": "41898282+github-actions[bot]@users.noreply.github.com",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            remote, work, sha1 = _init_repo_with_remote(tmp_path)
+            cov_json = tmp_path / "coverage.json"
+            cov_log = tmp_path / "coverage.log"
+
+            # 1. Incomplete report on fresh repo must fail and must NOT create refs/heads/badges
+            cov_json.write_text('{"data":[]}', encoding="utf-8")
+            cov_log.write_text("Compiling minkgw-controller\n", encoding="utf-8")
+            proc = _run(["sh", publish_sh, "main", sha1, str(cov_json), str(cov_log)], cwd=work, env=git_env)
+            self.assertNotEqual(proc.returncode, 0)
+            refs = _run(["git", "ls-remote", "--heads", str(remote), "badges"]).stdout.strip()
+            self.assertEqual(refs, "", f"badges branch should not exist yet, got {refs!r}")
+
+            # 2. Publish a valid baseline report
+            cov_json.write_text(
+                json.dumps({"data": [{"totals": {"lines": {"count": 1000, "covered": 899, "percent": 89.91}}}]}),
+                encoding="utf-8",
+            )
+            cov_log.write_text(
+                "test result: ok. 120 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+                encoding="utf-8",
+            )
+            proc = _run(["sh", publish_sh, "main", sha1, str(cov_json), str(cov_log)], cwd=work, env=git_env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+            inspect_dir = tmp_path / "inspect"
+            _run(["git", "clone", "--branch", "badges", str(remote), str(inspect_dir)])
+            tip_1 = _git(inspect_dir, "rev-parse", "HEAD").stdout.strip()
+
+            # 3. Incomplete JSON, missing test summaries, or FAILED summary must leave badges branch untouched
+            incomplete_cases = [
+                ('{"data":[]}', "test result: ok. 120 passed; 0 failed; 0 ignored\n"),
+                (
+                    json.dumps({"data": [{"totals": {"lines": {"count": 1000, "covered": 899, "percent": 89.91}}}]}),
+                    "Compiling only\n",
+                ),
+                (
+                    json.dumps({"data": [{"totals": {"lines": {"count": 1000, "covered": 899, "percent": 89.91}}}]}),
+                    "test result: FAILED. 10 passed; 1 failed; 0 ignored\n",
+                ),
+            ]
+            for bad_json, bad_log in incomplete_cases:
+                cov_json.write_text(bad_json, encoding="utf-8")
+                cov_log.write_text(bad_log, encoding="utf-8")
+                proc = _run(["sh", publish_sh, "main", sha1, str(cov_json), str(cov_log)], cwd=work, env=git_env)
+                self.assertNotEqual(proc.returncode, 0)
+                _git(inspect_dir, "pull", "-q")
+                self.assertEqual(_git(inspect_dir, "rev-parse", "HEAD").stdout.strip(), tip_1)
+                summary = json.loads((inspect_dir / "main" / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(summary["lines_percent"], 89.9)
+                self.assertEqual(summary["tests_passed"], 120)
+
+            # 4. Valid below-threshold report (all tests passed) succeeds and updates badges
+            cov_json.write_text(
+                json.dumps({"data": [{"totals": {"lines": {"count": 1000, "covered": 724, "percent": 72.44}}}]}),
+                encoding="utf-8",
+            )
+            cov_log.write_text(
+                "test result: ok. 125 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+                "error: line coverage 72.44% is less than 85%\n",
+                encoding="utf-8",
+            )
+            proc = _run(["sh", publish_sh, "main", sha1, str(cov_json), str(cov_log)], cwd=work, env=git_env)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            _git(inspect_dir, "pull", "-q")
+            self.assertNotEqual(_git(inspect_dir, "rev-parse", "HEAD").stdout.strip(), tip_1)
+            cov_svg = (inspect_dir / "main" / "coverage.svg").read_text(encoding="utf-8")
+            self.assertIn("72.4%", cov_svg)
+            self.assertIn("#a4a61d", cov_svg)
+            summary = json.loads((inspect_dir / "main" / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["lines_percent"], 72.4)
+            self.assertEqual(summary["tests_passed"], 125)
 
 
 if __name__ == "__main__":

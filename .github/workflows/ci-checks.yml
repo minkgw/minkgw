@@ -12,7 +12,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-checks-${{ github.ref }}
+  # Pull requests share one group per PR ref so newer pushes cancel stale runs.
+  # Non-PR runs (main pushes, workflow_dispatch) get unique per-run groups so a
+  # docs-only push can never evict a pending code push from the queue; the
+  # publish-badges job handles branch ordering via source_is_current.
+  group: >-
+    ${{ github.event_name == 'pull_request'
+        && format('ci-checks-{0}', github.ref)
+        || format('ci-checks-{0}-{1}', github.ref, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -179,8 +186,7 @@ jobs:
         id: report
         if: always()
         run: |
-          if [ -s target/coverage/coverage.json ] &&
-            ! grep -q '^test result: FAILED' target/coverage/coverage.log; then
+          if sh scripts/ci/check-coverage-report.sh target/coverage/coverage.json target/coverage/coverage.log >/dev/null; then
             echo complete=true >> "$GITHUB_OUTPUT"
           fi
 
