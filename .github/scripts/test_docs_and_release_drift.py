@@ -480,6 +480,11 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
             "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
             "ci-checks.yml PR-only cancellation",
         )
+        self._require_match(
+            r"badges-\$\{\{\s*github\.ref_name\s*\}\}\s+cancel-in-progress:\s*false\s+queue:\s*max\b",
+            ci_checks,
+            "ci-checks.yml publish-badges queue: max concurrency block",
+        )
 
 
 if __name__ == "__main__":

@@ -206,8 +206,12 @@ jobs:
     permissions:
       contents: write
     concurrency:
+      # Keep up to 100 pending publishers so an older commit finishing coverage
+      # out of order cannot replace a newer commit's queued publisher; each
+      # publisher decides via source_is_current whether it is still current.
       group: badges-${{ github.ref_name }}
       cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@v7
 
