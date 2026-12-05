@@ -211,8 +211,28 @@ fn parse_url_rewrite_from_proto(
 /// each vector are pre-sorted by listener hostname specificity (most specific
 /// first), so a request resolves to the single most-specific listener.
 ///
+/// Returns true when the config carries non-empty `external_auth_filters` on
+/// any listener or route that this dataplane build does not yet enforce.
+pub fn has_unsupported_external_auth(config: &minkgw_types::CompiledConfig) -> bool {
+    config
+        .listeners
+        .iter()
+        .any(|l| !l.external_auth_filters.is_empty())
+        || config
+            .routes
+            .iter()
+            .any(|r| !r.external_auth_filters.is_empty())
+}
+
 pub fn build_listener_buckets_from_proto(
     routes: &[minkgw_types::RouteConfig],
+) -> (HashMap<u16, Vec<ListenerBucket>>, Vec<ListenerBucket>) {
+    build_listener_buckets_from_proto_with_listeners(routes, &[])
+}
+
+pub fn build_listener_buckets_from_proto_with_listeners(
+    routes: &[minkgw_types::RouteConfig],
+    listeners: &[minkgw_types::Listener],
 ) -> (HashMap<u16, Vec<ListenerBucket>>, Vec<ListenerBucket>) {
     // Group routes by (listener_port, listener_hostname, route_host). Listener
     // isolation requires this tri-key because two listeners on the same port
@@ -492,7 +512,8 @@ pub fn build_listener_buckets_from_proto(
                     ),
                     // PERF-10: Pre-compute total weight to avoid per-request summation
                     total_weight: spec.weighted_backends.iter().map(|wb| wb.weight).sum(),
-                    unresolved_filter: spec.unresolved_filter,
+                    unresolved_filter: spec.unresolved_filter
+                        || !spec.external_auth_filters.is_empty(),
                     route_hostname_specificity,
                 }
             };
@@ -591,6 +612,90 @@ pub fn build_listener_buckets_from_proto(
                 .insert(format!(".{}", wildcard_suffix), host_routes);
         } else {
             bucket.exact.insert(host, host_routes);
+        }
+    }
+
+    // Fail closed any HTTP/HTTPS listener carrying unsupported external_auth_filters
+    // in this Phase 1 build, and ensure buckets exist for both protected listeners
+    // (even with zero attached routes) and their unprotected siblings on the same port
+    // so 421 misdirected-request isolation still applies.
+    let fail_closed_route = |listener_name: &str| PathRoute {
+        path: Arc::from("/"),
+        match_type: PathMatchType::Prefix,
+        service_namespace: Arc::from(""),
+        service_name: Arc::from(""),
+        port: 0,
+        max_retries: 0,
+        upstream_tls: false,
+        upstream_sni: Arc::from(""),
+        upstream_verify: false,
+        protocol: BackendProtocol::Http,
+        request_headers_add: Arc::new(Vec::new()),
+        request_headers_set: Arc::new(Vec::new()),
+        request_headers_remove: Arc::new(Vec::new()),
+        response_headers_add: Arc::new(Vec::new()),
+        response_headers_set: Arc::new(Vec::new()),
+        response_headers_remove: Arc::new(Vec::new()),
+        header_matches: Vec::new(),
+        method_match: None,
+        query_param_matches: Vec::new(),
+        redirect: None,
+        url_rewrite: None,
+        listener_name: Arc::from(listener_name),
+        mirror_backends: Vec::new(),
+        weighted_backends: Vec::new(),
+        request_timeout: None,
+        backend_request_timeout: None,
+        cors: None,
+        retry_codes: Arc::new(Vec::new()),
+        total_weight: 0,
+        unresolved_filter: true,
+        route_hostname_specificity: 1,
+    };
+    let mark_bucket_fail_closed = |bucket: &mut ListenerBucket, listener_name: &str| {
+        bucket.exact.clear();
+        bucket.domain_wildcards.clear();
+        bucket.catch_all = Some(HostRoutes {
+            exact_map: HashMap::new(),
+            rules: Vec::new(),
+            catch_all: Some(fail_closed_route(listener_name)),
+        });
+    };
+
+    let mut ports_with_unsupported_auth: std::collections::HashSet<u16> =
+        std::collections::HashSet::new();
+    for l in listeners {
+        let is_http =
+            l.protocol.eq_ignore_ascii_case("HTTP") || l.protocol.eq_ignore_ascii_case("HTTPS");
+        if is_http && !l.external_auth_filters.is_empty() {
+            ports_with_unsupported_auth.insert(l.port as u16);
+        }
+    }
+    if !ports_with_unsupported_auth.is_empty() {
+        for l in listeners {
+            let is_http =
+                l.protocol.eq_ignore_ascii_case("HTTP") || l.protocol.eq_ignore_ascii_case("HTTPS");
+            if !is_http {
+                continue;
+            }
+            let port = l.port as u16;
+            if !ports_with_unsupported_auth.contains(&port) {
+                continue;
+            }
+            let existing_key = buckets_by_key
+                .keys()
+                .find(|(p, lh)| *p == port && lh.eq_ignore_ascii_case(&l.hostname))
+                .cloned();
+            let key = existing_key.unwrap_or((port, l.hostname.clone()));
+            let bucket = buckets_by_key.entry(key).or_insert_with(|| ListenerBucket {
+                listener_hostname: Arc::from(l.hostname.as_str()),
+                exact: HashMap::new(),
+                domain_wildcards: HashMap::new(),
+                catch_all: None,
+            });
+            if !l.external_auth_filters.is_empty() {
+                mark_bucket_fail_closed(bucket, &l.name);
+            }
         }
     }
 
@@ -1414,7 +1519,7 @@ pub fn apply_config(mut config: minkgw_types::CompiledConfig, state: &ProxyState
 
     // Shadow-build: construct new listener buckets.
     let (new_listeners_by_port, new_any_port_listeners) =
-        build_listener_buckets_from_proto(&config.routes);
+        build_listener_buckets_from_proto_with_listeners(&config.routes, &config.listeners);
     let (new_lbs, new_lb_signatures) = build_lb_map_from_proto(
         &config.backends,
         &current_snap.lbs,
@@ -1635,8 +1740,13 @@ pub async fn config_stream_loop(
 /// Identity of the config currently applied by this data plane.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AppliedConfig {
+    /// Last config acknowledged to the controller (`ConfigRequest.last_applied_*`).
     pub fingerprint: u64,
     pub version: u64,
+    /// Last snapshot installed locally (including unacknowledged fail-closed snapshots),
+    /// used by [`apply_decision`] so reverting to a prior fingerprint is not treated as a heartbeat.
+    pub live_fingerprint: u64,
+    pub live_version: u64,
 }
 
 /// A tonic endpoint for `addr` (`host:port`) with the TLS policy the
@@ -1715,9 +1825,6 @@ async fn connect_and_stream(
     metrics: &Arc<crate::metrics::ProxyMetrics>,
     applied: &mut AppliedConfig,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use std::sync::atomic::Ordering;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
     let endpoint = grpc_client_endpoint(controller_addr)?;
 
     let mut client =
@@ -1735,14 +1842,44 @@ async fn connect_and_stream(
              Dataplanes are provisioned per Gateway by the controller."
         );
     }
+
+    stream_from_client(
+        &mut client,
+        controller_addr,
+        &node_id,
+        &gateway_namespace,
+        &gateway_name,
+        state,
+        readiness,
+        metrics,
+        applied,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_from_client(
+    client: &mut minkgw_types::proto::minkgw::config::v1::config_distribution_client::ConfigDistributionClient<tonic::transport::Channel>,
+    controller_addr: &str,
+    node_id: &str,
+    gateway_namespace: &str,
+    gateway_name: &str,
+    state: &Arc<ProxyState>,
+    readiness: &Readiness,
+    metrics: &crate::metrics::ProxyMetrics,
+    applied: &mut AppliedConfig,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
     let request = minkgw_types::ConfigRequest {
-        node_id: node_id.clone(),
+        node_id: node_id.to_string(),
         last_known_version: applied.version,
         schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
         last_applied_version: applied.version,
         last_applied_fingerprint: applied.fingerprint,
-        gateway_namespace: gateway_namespace.clone(),
-        gateway_name: gateway_name.clone(),
+        gateway_namespace: gateway_namespace.to_string(),
+        gateway_name: gateway_name.to_string(),
     };
 
     let mut stream = client.stream_config(request).await?.into_inner();
@@ -1771,8 +1908,8 @@ async fn connect_and_stream(
         match apply_decision(
             config.fingerprint,
             config.version,
-            applied.fingerprint,
-            applied.version,
+            applied.live_fingerprint,
+            applied.live_version,
         ) {
             ApplyDecision::Apply => {}
             ApplyDecision::Heartbeat => {
@@ -1784,7 +1921,7 @@ async fn connect_and_stream(
                 // Still update timestamp for staleness tracking
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
-                    .unwrap()
+                    .unwrap_or_default()
                     .as_secs();
                 readiness.last_config_time.store(now, Ordering::Release);
                 metrics.config_last_update_timestamp.set(now as f64);
@@ -1794,7 +1931,7 @@ async fn connect_and_stream(
                 log::warn!(
                     "rejecting config version {} (current: {}) from a controller without fingerprints",
                     config.version,
-                    applied.version
+                    applied.live_version
                 );
                 continue;
             }
@@ -1822,6 +1959,7 @@ async fn connect_and_stream(
             }
         }
 
+        let unsupported_auth = has_unsupported_external_auth(&config);
         log::info!(
             "applying config version {} (schema {}, fingerprint {:#x})",
             config.version,
@@ -1838,9 +1976,42 @@ async fn connect_and_stream(
                 .set(group.endpoints.len() as i64);
         }
         apply_config(config, state);
+
+        if unsupported_auth {
+            log::error!(
+                "config v{} (fingerprint {:#x}) carries external_auth_filters that this \
+                 dataplane build does not yet enforce; failing affected listeners/routes \
+                 closed and withholding Programmed ACK",
+                version,
+                fingerprint
+            );
+            metrics
+                .watcher_errors_total
+                .with_label_values(&["unsupported_external_auth"])
+                .inc();
+            // Do not claim this snapshot was programmed (now or on reconnect),
+            // while still tracking live_fingerprint so rolling back to an earlier
+            // snapshot without auth is not skipped as a heartbeat.
+            *applied = AppliedConfig {
+                fingerprint: 0,
+                version: 0,
+                live_fingerprint: fingerprint,
+                live_version: version,
+            };
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            readiness.last_config_time.store(now, Ordering::Release);
+            metrics.config_last_update_timestamp.set(now as f64);
+            continue;
+        }
+
         *applied = AppliedConfig {
             fingerprint,
             version,
+            live_fingerprint: fingerprint,
+            live_version: version,
         };
 
         // Programmed ACK. Best effort: the controller also learns what we run
@@ -1848,11 +2019,11 @@ async fn connect_and_stream(
         // the Gateway's Programmed condition.
         if fingerprint != 0 {
             let report = minkgw_types::AppliedReport {
-                node_id: node_id.clone(),
+                node_id: node_id.to_string(),
                 fingerprint,
                 version,
-                gateway_namespace: gateway_namespace.clone(),
-                gateway_name: gateway_name.clone(),
+                gateway_namespace: gateway_namespace.to_string(),
+                gateway_name: gateway_name.to_string(),
             };
             match tokio::time::timeout(Duration::from_secs(5), client.report_applied(report)).await
             {
@@ -1864,7 +2035,7 @@ async fn connect_and_stream(
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
         readiness.last_config_time.store(now, Ordering::Release);
         metrics.config_last_update_timestamp.set(now as f64);
@@ -2157,21 +2328,25 @@ mod tests {
 
     #[test]
     fn test_schema_version_compatible() {
-        assert!(is_schema_compatible("2.0.0"));
-        assert!(is_schema_compatible("2.1.0"));
-        assert!(is_schema_compatible("2.99.0"));
+        assert!(is_schema_compatible("3.0.0"));
+        assert!(is_schema_compatible("3.1.0"));
+        assert!(is_schema_compatible("3.99.0"));
     }
 
     #[test]
     fn test_schema_version_incompatible() {
         assert!(!is_schema_compatible("1.0.0"));
         assert!(!is_schema_compatible("1.9.0"));
-        assert!(!is_schema_compatible("3.0.0"));
+        assert!(!is_schema_compatible("2.0.0"));
+        assert!(!is_schema_compatible("2.1.0"));
+        assert!(!is_schema_compatible("4.0.0"));
         assert!(!is_schema_compatible("0.1.0"));
         assert!(!is_schema_compatible(""));
-        // Verify a 1.x dataplane rejects a 2.0.0 snapshot carrying BackendTlsConfig.invalid.
-        assert!(!is_schema_compatible_for_major("2.0.0", "1"));
+        // Verify 1.x and TLS-only 2.x dataplanes reject 3.0.0 snapshots carrying ExternalAuthConfig.
+        assert!(!is_schema_compatible_for_major("3.0.0", "1"));
+        assert!(!is_schema_compatible_for_major("3.0.0", "2"));
         assert!(is_schema_compatible_for_major("1.0.0", "1"));
+        assert!(is_schema_compatible_for_major("2.0.0", "2"));
     }
 
     // -----------------------------------------------------------------------
@@ -5075,6 +5250,7 @@ mod tests {
                 gateway_namespace: String::new(),
                 gateway_name: String::new(),
                 client_validation: None,
+                external_auth_filters: vec![],
             }],
             ..Default::default()
         };
@@ -5109,6 +5285,7 @@ mod tests {
                 gateway_namespace: String::new(),
                 gateway_name: String::new(),
                 client_validation: None,
+                external_auth_filters: vec![],
             }],
             ..Default::default()
         };
@@ -6270,6 +6447,7 @@ mod tests {
             gateway_namespace: "ns".to_string(),
             gateway_name: "gw".to_string(),
             client_validation: cv,
+            external_auth_filters: vec![],
         }
     }
 
@@ -7169,5 +7347,449 @@ mod tests {
         assert_eq!(wb_host_only.hostname.as_deref(), Some("host-only.internal"));
         assert_eq!(wb_host_only.path, None);
         assert!(wb_host_only.path_type.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_receiver_fails_closed_and_withholds_ack_on_listener_external_auth() {
+        use minkgw_types::proto::minkgw::config::v1::config_distribution_client::ConfigDistributionClient;
+        use minkgw_types::proto::minkgw::config::v1::config_distribution_server::{
+            ConfigDistribution, ConfigDistributionServer,
+        };
+        use tokio::sync::{Mutex, mpsc};
+        use tokio_stream::wrappers::ReceiverStream;
+
+        struct MockController {
+            stream_rx: Mutex<Option<mpsc::Receiver<Result<CompiledConfig, tonic::Status>>>>,
+            reported: Arc<Mutex<Vec<u64>>>,
+        }
+
+        #[tonic::async_trait]
+        impl ConfigDistribution for MockController {
+            type StreamConfigStream = ReceiverStream<Result<CompiledConfig, tonic::Status>>;
+
+            async fn stream_config(
+                &self,
+                _request: tonic::Request<ConfigRequest>,
+            ) -> Result<tonic::Response<Self::StreamConfigStream>, tonic::Status> {
+                let rx = self
+                    .stream_rx
+                    .lock()
+                    .await
+                    .take()
+                    .ok_or_else(|| tonic::Status::internal("stream already consumed"))?;
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn report_applied(
+                &self,
+                request: tonic::Request<AppliedReport>,
+            ) -> Result<tonic::Response<AppliedAck>, tonic::Status> {
+                self.reported
+                    .lock()
+                    .await
+                    .push(request.into_inner().fingerprint);
+                Ok(tonic::Response::new(AppliedAck {}))
+            }
+        }
+
+        let (cfg_tx, cfg_rx) = mpsc::channel(8);
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let controller = MockController {
+            stream_rx: Mutex::new(Some(cfg_rx)),
+            reported: Arc::clone(&reported),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(ConfigDistributionServer::new(controller))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+
+        let state = Arc::new(empty_proxy_state());
+        let readiness = Arc::new(Readiness::default());
+        let metrics = crate::metrics::shared_metrics();
+        let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap();
+        let mut client = ConfigDistributionClient::connect(endpoint).await.unwrap();
+
+        let state_bg = Arc::clone(&state);
+        let readiness_bg = Arc::clone(&readiness);
+        let recv_task = tokio::spawn(async move {
+            let mut applied = AppliedConfig::default();
+            stream_from_client(
+                &mut client,
+                &addr.to_string(),
+                "dp-phase1",
+                "gateway-system",
+                "prod-gw",
+                &state_bg,
+                &readiness_bg,
+                metrics,
+                &mut applied,
+            )
+            .await
+            .unwrap();
+            applied
+        });
+
+        let mk_listener = |name: &str, hostname: &str, filters: Vec<ExternalAuthConfig>| Listener {
+            name: name.to_string(),
+            port: 443,
+            protocol: "HTTPS".to_string(),
+            hostname: hostname.to_string(),
+            gateway_namespace: "gateway-system".to_string(),
+            gateway_name: "prod-gw".to_string(),
+            external_auth_filters: filters,
+            ..Default::default()
+        };
+        let mk_route = |listener_name: &str, listener_host: &str, host: &str| RouteConfig {
+            host: host.to_string(),
+            listener_name: listener_name.to_string(),
+            listener_port: 443,
+            listener_hostname: listener_host.to_string(),
+            gateway_namespace: "gateway-system".to_string(),
+            gateway_name: "prod-gw".to_string(),
+            service_namespace: "apps".to_string(),
+            service_name: "app-svc".to_string(),
+            port: 8080,
+            protocol: "HTTP".to_string(),
+            paths: vec![PathRule {
+                path: "/".to_string(),
+                match_type: "Prefix".to_string(),
+            }],
+            ..Default::default()
+        };
+        let backends = vec![BackendGroup {
+            service_namespace: "apps".to_string(),
+            service_name: "app-svc".to_string(),
+            port: 8080,
+            endpoints: vec![BackendEndpoint {
+                address: "10.0.0.10".to_string(),
+                port: 8080,
+            }],
+            ..Default::default()
+        }];
+        let sample_auth = ExternalAuthConfig {
+            protocol: "GRPC".to_string(),
+            service_namespace: "auth-system".to_string(),
+            service_name: "identity-bridge".to_string(),
+            port: 9001,
+            ..Default::default()
+        };
+
+        let cfg_v1 = CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            version: 1,
+            fingerprint: 0x1111,
+            listeners: vec![
+                mk_listener("auth", "auth.example.com", vec![]),
+                mk_listener("apps", "*.example.com", vec![]),
+            ],
+            routes: vec![
+                mk_route("auth", "auth.example.com", "auth.example.com"),
+                mk_route("apps", "*.example.com", "*.example.com"),
+            ],
+            backends: backends.clone(),
+            ..Default::default()
+        };
+        cfg_tx.send(Ok(cfg_v1.clone())).await.unwrap();
+
+        // Wait until v1 is applied and acked.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if reported.lock().await.as_slice() == [0x1111] {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for v1 ReportApplied"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            readiness
+                .config_received
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+
+        let check_plan = |host: &str, path: &str, sni: Option<&str>| {
+            let snap = state.snapshot.load();
+            let host_owned = host.to_string();
+            let path_owned = path.to_string();
+            let sni_owned = sni.map(str::to_string);
+            async move {
+                let hdrs = http::HeaderMap::new();
+                crate::plan::plan_request(
+                    &snap,
+                    crate::plan::RequestFacts {
+                        host: &host_owned,
+                        path: &path_owned,
+                        path_and_query: &path_owned,
+                        query: None,
+                        method: "GET",
+                        headers: &hdrs,
+                        local_port: 443,
+                        socket_is_tls: true,
+                        sni: sni_owned.as_deref(),
+                        peer_ip: None,
+                    },
+                    metrics,
+                )
+                .await
+            }
+        };
+
+        assert!(matches!(
+            check_plan("app.example.com", "/ok", Some("app.example.com")).await,
+            crate::plan::Plan::Forward(_)
+        ));
+
+        // v2: controller enables ExternalAuth on *.example.com + a zero-route admin.example.com listener.
+        let cfg_v2 = CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            version: 2,
+            fingerprint: 0x2222,
+            listeners: vec![
+                mk_listener("auth", "auth.example.com", vec![]),
+                mk_listener("apps", "*.example.com", vec![sample_auth.clone()]),
+                mk_listener("admin", "admin.example.com", vec![sample_auth]),
+            ],
+            routes: vec![
+                mk_route("auth", "auth.example.com", "auth.example.com"),
+                mk_route("apps", "*.example.com", "*.example.com"),
+            ],
+            backends: backends.clone(),
+            ..Default::default()
+        };
+        cfg_tx.send(Ok(cfg_v2)).await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let crate::plan::Plan::Respond(reply) =
+                check_plan("app.example.com", "/ok", Some("app.example.com")).await
+                && reply.status == 500
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Phase 1 receiver must fail closed (500) when listener external_auth_filters are non-empty"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // Zero-route listener with external_auth_filters must also fail closed (500), not 404.
+        match check_plan("admin.example.com", "/anything", Some("admin.example.com")).await {
+            crate::plan::Plan::Respond(reply) => assert_eq!(reply.status, 500),
+            crate::plan::Plan::Forward(_) => panic!("zero-route auth listener must fail closed"),
+        }
+        // Unprotected sibling listener continues forwarding and 421 isolation still holds.
+        assert!(matches!(
+            check_plan("auth.example.com", "/login", Some("auth.example.com")).await,
+            crate::plan::Plan::Forward(_)
+        ));
+        match check_plan("app.example.com", "/ok", Some("auth.example.com")).await {
+            crate::plan::Plan::Respond(reply) => assert_eq!(reply.status, 421),
+            crate::plan::Plan::Forward(_) => panic!("SNI mismatch must still return 421"),
+        }
+        // ReportApplied must NOT be sent for the unacknowledged v2 config.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(reported.lock().await.as_slice(), &[0x1111]);
+
+        // v3: controller reverts to v1's exact fingerprint (auth removed); receiver must NOT treat it as heartbeat!
+        let mut cfg_v3 = cfg_v1;
+        cfg_v3.version = 3;
+        cfg_tx.send(Ok(cfg_v3)).await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if reported.lock().await.as_slice() == [0x1111, 0x1111] {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "reverting from unacked auth snapshot back to v1 fingerprint must apply and ack"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(matches!(
+            check_plan("app.example.com", "/ok", Some("app.example.com")).await,
+            crate::plan::Plan::Forward(_)
+        ));
+
+        drop(cfg_tx);
+        let final_applied = recv_task.await.unwrap();
+        assert_eq!(final_applied.fingerprint, 0x1111);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_receiver_cold_start_route_external_auth_fails_closed_without_readiness() {
+        use minkgw_types::proto::minkgw::config::v1::config_distribution_client::ConfigDistributionClient;
+        use minkgw_types::proto::minkgw::config::v1::config_distribution_server::{
+            ConfigDistribution, ConfigDistributionServer,
+        };
+        use tokio::sync::{Mutex, mpsc};
+        use tokio_stream::wrappers::ReceiverStream;
+
+        struct MockController {
+            stream_rx: Mutex<Option<mpsc::Receiver<Result<CompiledConfig, tonic::Status>>>>,
+            reported: Arc<Mutex<Vec<u64>>>,
+        }
+
+        #[tonic::async_trait]
+        impl ConfigDistribution for MockController {
+            type StreamConfigStream = ReceiverStream<Result<CompiledConfig, tonic::Status>>;
+
+            async fn stream_config(
+                &self,
+                _request: tonic::Request<ConfigRequest>,
+            ) -> Result<tonic::Response<Self::StreamConfigStream>, tonic::Status> {
+                let rx = self
+                    .stream_rx
+                    .lock()
+                    .await
+                    .take()
+                    .ok_or_else(|| tonic::Status::internal("stream already consumed"))?;
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn report_applied(
+                &self,
+                request: tonic::Request<AppliedReport>,
+            ) -> Result<tonic::Response<AppliedAck>, tonic::Status> {
+                self.reported
+                    .lock()
+                    .await
+                    .push(request.into_inner().fingerprint);
+                Ok(tonic::Response::new(AppliedAck {}))
+            }
+        }
+
+        let (cfg_tx, cfg_rx) = mpsc::channel(4);
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let controller = MockController {
+            stream_rx: Mutex::new(Some(cfg_rx)),
+            reported: Arc::clone(&reported),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(ConfigDistributionServer::new(controller))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+
+        let state = Arc::new(empty_proxy_state());
+        let readiness = Arc::new(Readiness::default());
+        let metrics = crate::metrics::shared_metrics();
+        let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap();
+        let mut client = ConfigDistributionClient::connect(endpoint).await.unwrap();
+
+        let state_bg = Arc::clone(&state);
+        let readiness_bg = Arc::clone(&readiness);
+        let recv_task = tokio::spawn(async move {
+            let mut applied = AppliedConfig::default();
+            stream_from_client(
+                &mut client,
+                &addr.to_string(),
+                "dp-phase1",
+                "apps",
+                "gw",
+                &state_bg,
+                &readiness_bg,
+                metrics,
+                &mut applied,
+            )
+            .await
+            .unwrap();
+            applied
+        });
+
+        let cfg = CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            version: 1,
+            fingerprint: 0x3333,
+            routes: vec![RouteConfig {
+                host: "api.example.com".to_string(),
+                listener_port: 80,
+                service_namespace: "apps".to_string(),
+                service_name: "api-svc".to_string(),
+                port: 8080,
+                protocol: "HTTP".to_string(),
+                paths: vec![PathRule {
+                    path: "/secure".to_string(),
+                    match_type: "Prefix".to_string(),
+                }],
+                external_auth_filters: vec![ExternalAuthConfig {
+                    protocol: "GRPC".to_string(),
+                    service_namespace: "auth".to_string(),
+                    service_name: "bridge".to_string(),
+                    port: 9001,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            backends: vec![BackendGroup {
+                service_namespace: "apps".to_string(),
+                service_name: "api-svc".to_string(),
+                port: 8080,
+                endpoints: vec![BackendEndpoint {
+                    address: "10.0.0.20".to_string(),
+                    port: 8080,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        cfg_tx.send(Ok(cfg)).await.unwrap();
+        drop(cfg_tx);
+
+        let applied = recv_task.await.unwrap();
+        assert_eq!(applied.fingerprint, 0, "acked fingerprint must stay 0");
+        assert!(
+            reported.lock().await.is_empty(),
+            "ReportApplied must not be called"
+        );
+        assert!(
+            !readiness
+                .config_received
+                .load(std::sync::atomic::Ordering::Acquire),
+            "readiness must stay unready when initial config has unsupported external_auth_filters"
+        );
+
+        let snap = state.snapshot.load();
+        let hdrs = http::HeaderMap::new();
+        match crate::plan::plan_request(
+            &snap,
+            crate::plan::RequestFacts {
+                host: "api.example.com",
+                path: "/secure",
+                path_and_query: "/secure",
+                query: None,
+                method: "GET",
+                headers: &hdrs,
+                local_port: 80,
+                socket_is_tls: false,
+                sni: None,
+                peer_ip: None,
+            },
+            metrics,
+        )
+        .await
+        {
+            crate::plan::Plan::Respond(reply) => assert_eq!(reply.status, 500),
+            crate::plan::Plan::Forward(_) => {
+                panic!("route with unsupported external_auth_filters must fail closed (500)")
+            }
+        }
+
+        server_task.abort();
     }
 }

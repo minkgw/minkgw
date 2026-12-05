@@ -1,0 +1,55 @@
+syntax = "proto3";
+
+package envoy.service.auth.v3;
+
+import "envoy/config/core/v3/address.proto";
+import "envoy/config/core/v3/base.proto";
+import "google/protobuf/timestamp.proto";
+
+// An attribute is a piece of metadata that describes an activity on a network.
+message AttributeContext {
+  // This message defines attributes for a node that handles a network request.
+  message Peer {
+    envoy.config.core.v3.Address address = 1;
+    string service = 2;
+    map<string, string> labels = 3;
+    string principal = 4;
+    string certificate = 5;
+  }
+
+  // Represents a network request, such as an HTTP request.
+  message Request {
+    google.protobuf.Timestamp time = 1;
+    HttpRequest http = 2;
+  }
+
+  // This message defines attributes for an HTTP request.
+  message HttpRequest {
+    string id = 1;
+    string method = 2;
+    map<string, string> headers = 3;
+    string path = 4;
+    string host = 5;
+    string scheme = 6;
+    string query = 7;
+    string fragment = 8;
+    int64 size = 9;
+    string protocol = 10;
+    string body = 11;
+    bytes raw_body = 12;
+    envoy.config.core.v3.HeaderMap header_map = 13;
+  }
+
+  // This message defines attributes for the underlying TLS session.
+  message TLSSession {
+    string sni = 1;
+  }
+
+  Peer source = 1;
+  Peer destination = 2;
+  reserved 3;
+  Request request = 4;
+  map<string, string> context_extensions = 10;
+  reserved 11, 13;
+  TLSSession tls_session = 12;
+}

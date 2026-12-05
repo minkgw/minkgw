@@ -77,9 +77,10 @@ impl ConfigDistribution for ConfigServer {
         );
 
         // Validate schema version compatibility (major version must match).
-        // Reject older major versions (e.g. 1.x) and empty versions so an
-        // incompatible dataplane cannot accept a 2.x snapshot and silently drop
-        // fail-closed fields like BackendTlsConfig.invalid as unknown proto3 fields.
+        // Reject older major versions (e.g. 1.x, 2.x) and empty versions so an
+        // incompatible dataplane cannot accept a 3.x snapshot and silently drop
+        // fail-closed fields like ExternalAuthConfig or BackendTlsConfig.invalid
+        // as unknown proto3 fields.
         let our_major = minkgw_types::SCHEMA_MAJOR;
         let their_major = req.schema_version.split('.').next().unwrap_or("");
         if req.schema_version.is_empty() || their_major != our_major {
@@ -471,7 +472,7 @@ mod tests {
             store: Arc::clone(&store),
         };
 
-        for bad_version in ["1.0.0", "1.9.0", "", "3.0.0"] {
+        for bad_version in ["1.0.0", "1.9.0", "2.0.0", "2.1.0", "", "4.0.0"] {
             let request = Request::new(ConfigRequest {
                 node_id: format!("dp-{bad_version}"),
                 last_known_version: 0,
@@ -494,7 +495,7 @@ mod tests {
         }
         assert!(store.data_plane_applied.is_empty());
 
-        for ok_version in ["2.0.0", "2.1.0"] {
+        for ok_version in ["3.0.0", "3.1.0"] {
             let request = Request::new(ConfigRequest {
                 node_id: format!("dp-{ok_version}"),
                 last_known_version: 0,
