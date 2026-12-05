@@ -137,6 +137,8 @@ struct Incoming {
 enum AttemptError {
     /// Nothing reached the backend (dial, TLS handshake).
     Connect(String),
+    /// The upstream closed or reset the TCP/HTTP connection before sending response headers.
+    ConnectionReset(String),
     /// Our own deadline fired.
     Timeout,
     /// The exchange failed after the connection was up.
@@ -453,6 +455,18 @@ impl ProxyService {
                     warn!("upstream connect failed for {}: {why}", plan.service_name);
                     break (status_response(StatusCode::BAD_GATEWAY), None);
                 }
+                Err(AttemptError::ConnectionReset(why)) => {
+                    if retries_left > 0 && incoming.method.is_idempotent() {
+                        retries_left -= 1;
+                        warn!(
+                            "upstream connection reset for {} ({why}), retrying ({retries_left} left)",
+                            plan.service_name
+                        );
+                        continue;
+                    }
+                    warn!("upstream connection reset for {}: {why}", plan.service_name);
+                    break (status_response(StatusCode::BAD_GATEWAY), None);
+                }
                 Err(AttemptError::Timeout) => {
                     break (
                         status_response(if plan.has_timeout {
@@ -704,7 +718,13 @@ fn access_log(
 /// Connection-phase failures (dial, TLS) are distinguished from failures of
 /// an established exchange so retries and outlier ejection only fire when
 /// the backend never answered.
+///
+/// TCP connection resets and premature EOFs before response headers
+/// (`ConnectionReset`) are retried only for idempotent methods when the route
+/// configures retries, without falsely ejecting healthy endpoints that close
+/// idle keep-alive sockets.
 fn classify(err: &BoxError) -> AttemptError {
+    let mut connection_reset: Option<String> = None;
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
     while let Some(e) = cur {
         if let Some(ce) = e.downcast_ref::<ConnectionError>() {
@@ -723,7 +743,31 @@ fn classify(err: &BoxError) -> AttemptError {
         {
             return AttemptError::BodyTooLarge;
         }
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::ConnectionRefused {
+                return AttemptError::Connect(io_err.to_string());
+            }
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            ) && connection_reset.is_none()
+            {
+                connection_reset = Some(io_err.to_string());
+            }
+        }
+        if let Some(http_err) = e.downcast_ref::<rama::http::core::Error>()
+            && (http_err.is_incomplete_message() || http_err.is_closed() || http_err.is_canceled())
+            && connection_reset.is_none()
+        {
+            connection_reset = Some(http_err.to_string());
+        }
         cur = e.source();
+    }
+    if let Some(why) = connection_reset {
+        return AttemptError::ConnectionReset(why);
     }
     AttemptError::Exchange(err.to_string())
 }
@@ -1915,5 +1959,580 @@ mod tests {
             has_host_header: false,
         };
         assert_eq!(got.as_slice(), &[expected.clone(), expected]);
+    }
+
+    #[tokio::test]
+    async fn classify_detects_io_and_http_connection_resets_with_precedence() {
+        #[derive(Debug)]
+        struct Wrap {
+            msg: &'static str,
+            inner: BoxError,
+        }
+        impl std::fmt::Display for Wrap {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{}", self.msg)
+            }
+        }
+        impl std::error::Error for Wrap {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(self.inner.as_ref())
+            }
+        }
+
+        let refused: BoxError = Box::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused",
+        ));
+        assert!(matches!(classify(&refused), AttemptError::Connect(_)));
+
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::UnexpectedEof,
+        ] {
+            let direct: BoxError = Box::new(std::io::Error::new(kind, "reset"));
+            assert!(
+                matches!(classify(&direct), AttemptError::ConnectionReset(_)),
+                "expected ConnectionReset for {kind:?}"
+            );
+            let wrapped: BoxError = Box::new(Wrap {
+                msg: "upstream send failed",
+                inner: Box::new(std::io::Error::new(kind, "reset")),
+            });
+            assert!(
+                matches!(classify(&wrapped), AttemptError::ConnectionReset(_)),
+                "expected ConnectionReset for wrapped {kind:?}"
+            );
+        }
+
+        // Terminal BodyTooLarge deeper in the source chain must beat an outer ConnectionReset io error.
+        let body_too_large: BoxError = Box::new(
+            Body::new(Full::new(Bytes::from_static(b"0123456789")))
+                .limited(4)
+                .collect()
+                .await
+                .unwrap_err(),
+        );
+        #[derive(Debug)]
+        struct ResetThenBodyTooLarge(BoxError);
+        impl std::fmt::Display for ResetThenBodyTooLarge {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "body too large")
+            }
+        }
+        impl std::error::Error for ResetThenBodyTooLarge {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(self.0.as_ref())
+            }
+        }
+        let reset_with_body_err: BoxError = Box::new(Wrap {
+            msg: "io reset wrapper",
+            inner: Box::new(ResetThenBodyTooLarge(body_too_large)),
+        });
+        assert_eq!(classify(&reset_with_body_err), AttemptError::BodyTooLarge);
+
+        // Timed out deeper in the chain must still beat an outer ConnectionReset io error.
+        let elapsed_err = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        let reset_with_timeout: BoxError = Box::new(Wrap {
+            msg: "wrapper",
+            inner: Box::new(elapsed_err),
+        });
+        assert_eq!(classify(&reset_with_timeout), AttemptError::Timeout);
+
+        // Plain string error stays Exchange.
+        let plain: BoxError = "connection reset".into();
+        assert!(matches!(classify(&plain), AttemptError::Exchange(_)));
+    }
+
+    async fn spawn_closing_then_healthy_backend(
+        fail_attempts: usize,
+        read_before_close: bool,
+    ) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let idx = hits_bg.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    if idx < fail_attempts {
+                        if read_before_close {
+                            let mut buf = [0u8; 4096];
+                            let _ = stream.read(&mut buf).await;
+                        }
+                        drop(stream);
+                        return;
+                    }
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        (addr, hits)
+    }
+
+    #[tokio::test]
+    async fn retry_connection_error_succeeds_across_broken_connect_and_reset_pools() {
+        use minkgw_dataplane_core::metrics::RouteMetrics;
+        use minkgw_dataplane_core::outlier::OutlierConfig;
+        use minkgw_dataplane_core::plan::HeaderMutations;
+        use minkgw_dataplane_core::pool::Pool;
+        use rama::rt::Executor;
+        use std::sync::atomic::Ordering;
+
+        let (healthy_addr, healthy_hits) =
+            spawn_delayed_backend(vec![(Duration::ZERO, 200, Duration::ZERO)]).await;
+
+        // Grab an unused local port so connecting to it triggers ECONNREFUSED immediately.
+        let refused_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refused_addr = refused_listener.local_addr().unwrap();
+        drop(refused_listener);
+
+        let metrics = test_metrics();
+        let service_name: Arc<str> = Arc::from("conn-err-svc");
+        let route_metrics = Arc::new(RouteMetrics::new(&metrics, &service_name, "http"));
+        let proxy = ProxyService::new(
+            SnapshotSlot::default(),
+            Arc::clone(&metrics),
+            Arc::new(Outliers::new(OutlierConfig::default())),
+            Upstream::new(Executor::default()),
+        );
+        let plan_refused = Forward {
+            service_name: Arc::clone(&service_name),
+            port: healthy_addr.port(),
+            pool: Some(Arc::new(Pool::new([refused_addr, healthy_addr]))),
+            backend_tls: None,
+            client_identity: None,
+            upstream_tls: false,
+            upstream_sni: Arc::from(""),
+            upstream_verify: false,
+            protocol: BackendProtocol::Http,
+            backend_request_timeout: None,
+            request_timeout: None,
+            has_timeout: false,
+            max_retries: 100,
+            retry_codes: Arc::new(Vec::new()),
+            max_request_body_bytes: 1024 * 1024,
+            request_headers: HeaderMutations::default(),
+            response_headers: HeaderMutations::default(),
+            rewrite_path: None,
+            rewrite_hostname: None,
+            cors: None,
+            metrics: Arc::clone(&route_metrics),
+            trace: None,
+        };
+        for i in 0..10 {
+            let req = Request::builder()
+                .uri("/retry-on-connection-errors")
+                .body(Body::empty())
+                .unwrap();
+            let resp = proxy.forward(req, &plan_refused, None, None).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "request {i} with ECONNREFUSED peer must succeed"
+            );
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body.as_ref(), b"ok");
+        }
+        assert_eq!(healthy_hits.load(Ordering::SeqCst), 10);
+
+        // Now test broken endpoints that accept TCP and drop before sending response headers
+        // (both immediate drop and read-then-drop).
+        for read_before_close in [false, true] {
+            let (reset_addr, reset_hits) =
+                spawn_closing_then_healthy_backend(usize::MAX, read_before_close).await;
+            let (ok_addr, ok_hits) =
+                spawn_delayed_backend(vec![(Duration::ZERO, 200, Duration::ZERO)]).await;
+            let reset_pool = Arc::new(Pool::new([reset_addr, ok_addr]));
+            let mut plan_reset = Forward {
+                service_name: Arc::clone(&service_name),
+                port: ok_addr.port(),
+                pool: Some(Arc::clone(&reset_pool)),
+                backend_tls: None,
+                client_identity: None,
+                upstream_tls: false,
+                upstream_sni: Arc::from(""),
+                upstream_verify: false,
+                protocol: BackendProtocol::Http,
+                backend_request_timeout: None,
+                request_timeout: None,
+                has_timeout: false,
+                max_retries: 100,
+                retry_codes: Arc::new(Vec::new()),
+                max_request_body_bytes: 1024 * 1024,
+                request_headers: HeaderMutations::default(),
+                response_headers: HeaderMutations::default(),
+                rewrite_path: None,
+                rewrite_hostname: None,
+                cors: None,
+                metrics: Arc::clone(&route_metrics),
+                trace: None,
+            };
+            plan_reset.metrics = Arc::clone(&route_metrics);
+
+            for i in 0..10 {
+                let req = Request::builder()
+                    .uri("/retry-on-connection-reset")
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = proxy.forward(req, &plan_reset, None, None).await;
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::OK,
+                    "request {i} (read_before_close={read_before_close}) must retry onto healthy endpoint"
+                );
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(body.as_ref(), b"ok");
+            }
+            assert_eq!(ok_hits.load(Ordering::SeqCst), 10);
+            assert!(
+                reset_hits.load(Ordering::SeqCst) >= 5,
+                "round-robin must have hit reset endpoint at least 5 times"
+            );
+            assert!(
+                reset_pool.ready(&reset_addr),
+                "ConnectionReset must not trigger outlier ejection"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_connection_error_respects_budget_and_skips_malformed_http() {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // First 2 connections close before headers; 3rd succeeds.
+        // max_retries = 2 -> succeeds on 3rd attempt (3 hits).
+        let (addr_ok, hits_ok) = spawn_closing_then_healthy_backend(2, true).await;
+        let (proxy, plan_ok) = test_proxy_and_plan(addr_ok, None, None, 2, vec![]);
+        let resp = proxy
+            .forward(
+                Request::builder()
+                    .uri("/recover")
+                    .body(Body::empty())
+                    .unwrap(),
+                &plan_ok,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(hits_ok.load(Ordering::SeqCst), 3);
+
+        // max_retries = 1 -> stops after 2 failed attempts with 502.
+        let (addr_exhausted, hits_exhausted) = spawn_closing_then_healthy_backend(2, true).await;
+        let (proxy, plan_exhausted) = test_proxy_and_plan(addr_exhausted, None, None, 1, vec![]);
+        let resp = proxy
+            .forward(
+                Request::builder()
+                    .uri("/exhausted")
+                    .body(Body::empty())
+                    .unwrap(),
+                &plan_exhausted,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(hits_exhausted.load(Ordering::SeqCst), 2);
+
+        // max_retries = 0 -> never retries (1 hit, 502).
+        let (addr_zero, hits_zero) = spawn_closing_then_healthy_backend(2, true).await;
+        let (proxy, plan_zero) = test_proxy_and_plan(addr_zero, None, None, 0, vec![]);
+        let resp = proxy
+            .forward(
+                Request::builder()
+                    .uri("/no-retry")
+                    .body(Body::empty())
+                    .unwrap(),
+                &plan_zero,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(hits_zero.load(Ordering::SeqCst), 1);
+
+        // Malformed HTTP response is a parse error, NOT a connection reset — must NOT retry.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_http_addr = listener.local_addr().unwrap();
+        let bad_http_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bad_http_hits_bg = Arc::clone(&bad_http_hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                bad_http_hits_bg.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream.write_all(b"NOT_HTTP\r\n\r\n").await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let (proxy, plan_parse) = test_proxy_and_plan(bad_http_addr, None, None, 3, vec![]);
+        let resp = proxy
+            .forward(
+                Request::builder()
+                    .uri("/bad-http")
+                    .body(Body::empty())
+                    .unwrap(),
+                &plan_parse,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            bad_http_hits.load(Ordering::SeqCst),
+            1,
+            "malformed HTTP response must not be retried as a connection reset"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_connection_reset_skips_non_idempotent_post_while_connect_error_retries() {
+        use minkgw_dataplane_core::metrics::RouteMetrics;
+        use minkgw_dataplane_core::outlier::OutlierConfig;
+        use minkgw_dataplane_core::plan::HeaderMutations;
+        use minkgw_dataplane_core::pool::Pool;
+        use rama::rt::Executor;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        for method in [
+            Method::GET,
+            Method::HEAD,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+            Method::TRACE,
+            Method::QUERY,
+        ] {
+            assert!(
+                method.is_idempotent(),
+                "{method} must be treated as idempotent"
+            );
+        }
+        for method in [Method::POST, Method::PATCH, Method::CONNECT] {
+            assert!(
+                !method.is_idempotent(),
+                "{method} must not be treated as idempotent"
+            );
+        }
+
+        let metrics = test_metrics();
+        let service_name: Arc<str> = Arc::from("conn-err-post-svc");
+        let route_metrics = Arc::new(RouteMetrics::new(&metrics, &service_name, "http"));
+        let proxy = ProxyService::new(
+            SnapshotSlot::default(),
+            Arc::clone(&metrics),
+            Arc::new(Outliers::new(OutlierConfig::default())),
+            Upstream::new(Executor::default()),
+        );
+
+        let bind_sorted_pair = || async {
+            let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a1 = l1.local_addr().unwrap();
+            let a2 = l2.local_addr().unwrap();
+            if a1 <= a2 {
+                ((l1, a1), (l2, a2))
+            } else {
+                ((l2, a2), (l1, a1))
+            }
+        };
+
+        // 1. Pre-processing Connect failure (ECONNREFUSED): buffered POST MUST retry onto healthy endpoint.
+        let ((refused_listener, refused_addr), (ok_listener, ok_addr)) = bind_sorted_pair().await;
+        drop(refused_listener);
+        let ok_hits_connect = Arc::new(AtomicUsize::new(0));
+        let ok_hits_connect_bg = Arc::clone(&ok_hits_connect);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = ok_listener.accept().await else {
+                    break;
+                };
+                ok_hits_connect_bg.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let plan_refused = Forward {
+            service_name: Arc::clone(&service_name),
+            port: ok_addr.port(),
+            pool: Some(Arc::new(Pool::new([refused_addr, ok_addr]))),
+            backend_tls: None,
+            client_identity: None,
+            upstream_tls: false,
+            upstream_sni: Arc::from(""),
+            upstream_verify: false,
+            protocol: BackendProtocol::Http,
+            backend_request_timeout: None,
+            request_timeout: None,
+            has_timeout: false,
+            max_retries: 100,
+            retry_codes: Arc::new(Vec::new()),
+            max_request_body_bytes: 1024 * 1024,
+            request_headers: HeaderMutations::default(),
+            response_headers: HeaderMutations::default(),
+            rewrite_path: None,
+            rewrite_hostname: None,
+            cors: None,
+            metrics: Arc::clone(&route_metrics),
+            trace: None,
+        };
+        let post_refused = Request::builder()
+            .method(Method::POST)
+            .uri("/connect-failure-post")
+            .header(CONTENT_LENGTH, "7")
+            .body(Body::from("payload"))
+            .unwrap();
+        let resp_refused = proxy.forward(post_refused, &plan_refused, None, None).await;
+        assert_eq!(
+            resp_refused.status(),
+            StatusCode::OK,
+            "buffered POST on ECONNREFUSED must retry onto healthy endpoint"
+        );
+        assert_eq!(ok_hits_connect.load(Ordering::SeqCst), 1);
+
+        // 2. Ambiguous ConnectionReset (read-then-close): buffered POST must NOT replay onto the healthy endpoint.
+        let ((reset_listener, reset_addr), (healthy_listener, healthy_addr)) =
+            bind_sorted_pair().await;
+        let reset_hits = Arc::new(AtomicUsize::new(0));
+        let reset_hits_bg = Arc::clone(&reset_hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = reset_listener.accept().await else {
+                    break;
+                };
+                reset_hits_bg.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    drop(stream);
+                });
+            }
+        });
+        let healthy_hits = Arc::new(AtomicUsize::new(0));
+        let healthy_hits_bg = Arc::clone(&healthy_hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = healthy_listener.accept().await else {
+                    break;
+                };
+                healthy_hits_bg.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let plan_reset = Forward {
+            service_name: Arc::clone(&service_name),
+            port: healthy_addr.port(),
+            pool: Some(Arc::new(Pool::new([reset_addr, healthy_addr]))),
+            backend_tls: None,
+            client_identity: None,
+            upstream_tls: false,
+            upstream_sni: Arc::from(""),
+            upstream_verify: false,
+            protocol: BackendProtocol::Http,
+            backend_request_timeout: None,
+            request_timeout: None,
+            has_timeout: false,
+            max_retries: 100,
+            retry_codes: Arc::new(Vec::new()),
+            max_request_body_bytes: 1024 * 1024,
+            request_headers: HeaderMutations::default(),
+            response_headers: HeaderMutations::default(),
+            rewrite_path: None,
+            rewrite_hostname: None,
+            cors: None,
+            metrics: Arc::clone(&route_metrics),
+            trace: None,
+        };
+        let post_reset = Request::builder()
+            .method(Method::POST)
+            .uri("/ambiguous-reset-post")
+            .header(CONTENT_LENGTH, "7")
+            .body(Body::from("payload"))
+            .unwrap();
+        let resp_reset = proxy.forward(post_reset, &plan_reset, None, None).await;
+        assert_eq!(
+            resp_reset.status(),
+            StatusCode::BAD_GATEWAY,
+            "buffered POST on read-then-close ConnectionReset must fail closed with 502"
+        );
+        assert_eq!(reset_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            healthy_hits.load(Ordering::SeqCst),
+            0,
+            "healthy second endpoint must see zero requests after ambiguous POST connection reset"
+        );
+
+        // 3. Idempotent QUERY on the same read-then-close ConnectionReset MUST retry onto the healthy endpoint.
+        let plan_query = Forward {
+            pool: Some(Arc::new(Pool::new([reset_addr, healthy_addr]))),
+            ..plan_reset
+        };
+        let query_reset = Request::builder()
+            .method(Method::QUERY)
+            .uri("/ambiguous-reset-query")
+            .header(CONTENT_LENGTH, "7")
+            .body(Body::from("payload"))
+            .unwrap();
+        let resp_query = proxy.forward(query_reset, &plan_query, None, None).await;
+        assert_eq!(
+            resp_query.status(),
+            StatusCode::OK,
+            "buffered idempotent QUERY on ConnectionReset must retry onto healthy endpoint"
+        );
+        assert_eq!(reset_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            healthy_hits.load(Ordering::SeqCst),
+            1,
+            "healthy second endpoint must receive the retried QUERY request"
+        );
     }
 }
