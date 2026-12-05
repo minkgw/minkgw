@@ -189,7 +189,7 @@ async fn httproute_rule_order_first_rule_wins_and_invalid_first_rule_does_not_fa
             assert_eq!(f.service_name.as_ref(), "infra-backend-v1");
             assert!(f.pool.is_some());
         }
-        Plan::Respond(r) => panic!(
+        Plan::Respond(r) | Plan::PostAuthRespond { reply: r, .. } => panic!(
             "expected forward to infra-backend-v1, got status {}",
             r.status
         ),
@@ -218,7 +218,7 @@ async fn httproute_rule_order_first_rule_wins_and_invalid_first_rule_does_not_fa
                 "nonexistent backend must have no endpoint pool (proxy returns 500)"
             );
         }
-        Plan::Respond(r) => assert_eq!(r.status, 500),
+        Plan::Respond(r) | Plan::PostAuthRespond { reply: r, .. } => assert_eq!(r.status, 500),
     }
 
     // 3. InvalidKind / RefNotPermitted first rule -> responds 500 directly,
@@ -236,7 +236,7 @@ async fn httproute_rule_order_first_rule_wins_and_invalid_first_rule_does_not_fa
         peer_ip: None,
     };
     match plan_request(&snap, invalid_kind_facts, &metrics).await {
-        Plan::Respond(r) => assert_eq!(r.status, 500),
+        Plan::Respond(r) | Plan::PostAuthRespond { reply: r, .. } => assert_eq!(r.status, 500),
         Plan::Forward(f) => panic!(
             "invalid-kind first rule must return 500, not forward to {}",
             f.service_name
