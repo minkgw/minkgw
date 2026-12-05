@@ -677,21 +677,9 @@ fn translate_check_response(resp: CheckResponse, phase: AuthPhase) -> (&'static 
         }
         (Some(_), Some(HttpResponse::ErrorResponse(err_resp)))
         | (None, Some(HttpResponse::ErrorResponse(err_resp))) => {
-            let label = if status_code.is_some() {
-                "deny"
-            } else {
-                "error"
-            };
-            (label, AuthDecision::Deny(denied_reply(err_resp, 500)))
+            ("error", AuthDecision::Deny(denied_reply(err_resp, 500)))
         }
-        (Some(code), _) => {
-            let http_status = if code == tonic::Code::Unauthenticated as i32 {
-                401
-            } else {
-                403
-            };
-            ("deny", AuthDecision::Deny(Reply::empty(http_status)))
-        }
+        (Some(_), _) => ("deny", AuthDecision::Deny(Reply::empty(403))),
         (None, _) => {
             warn!(
                 "ext_authz CheckResponse omitted status without http_response in phase {}; failing closed with 502",
@@ -729,8 +717,8 @@ fn resolve_append_action(opt: &HeaderValueOption) -> HeaderAppendOp {
         Ok(HeaderAppendAction::OverwriteIfExistsOrAdd) => HeaderAppendOp::OverwriteIfExistsOrAdd,
         Ok(HeaderAppendAction::OverwriteIfExists) => HeaderAppendOp::OverwriteIfExists,
         Ok(HeaderAppendAction::AppendIfExistsOrAdd) | Err(_) => match opt.append {
-            Some(false) => HeaderAppendOp::OverwriteIfExistsOrAdd,
-            _ => HeaderAppendOp::AppendIfExistsOrAdd,
+            Some(true) => HeaderAppendOp::AppendIfExistsOrAdd,
+            Some(false) | None => HeaderAppendOp::OverwriteIfExistsOrAdd,
         },
     }
 }
@@ -1023,10 +1011,12 @@ mod tests {
                     }),
                     http_response: Some(HttpResponse::OkResponse(OkHttpResponse {
                         headers: vec![
+                            // append_action = 0 + append = None -> Envoy defaults to OverwriteIfExistsOrAdd
+                            hv_opt("x-team", "platform", Vec::new(), 0, None, false),
                             // append_action = 0 + append = Some(false) -> OverwriteIfExistsOrAdd
                             hv_opt("x-user", "alice", Vec::new(), 0, Some(false), false),
-                            // append_action = 0 + append = None -> AppendIfExistsOrAdd
-                            hv_opt("x-roles", "admin", Vec::new(), 0, None, false),
+                            // append_action = 0 + append = Some(true) -> AppendIfExistsOrAdd
+                            hv_opt("x-roles", "admin", Vec::new(), 0, Some(true), false),
                             // AddIfAbsent = 1 (x-existing already present -> no-op; x-new -> added)
                             hv_opt("x-existing", "override", Vec::new(), 1, None, false),
                             hv_opt("x-new", "fresh", Vec::new(), 1, None, false),
@@ -1045,7 +1035,7 @@ mod tests {
                                 "sid=new1; HttpOnly",
                                 Vec::new(),
                                 0,
-                                None,
+                                Some(true),
                                 false,
                             ),
                             hv_opt(
@@ -1053,7 +1043,7 @@ mod tests {
                                 "csrf=tok2; Path=/",
                                 Vec::new(),
                                 0,
-                                None,
+                                Some(true),
                                 false,
                             ),
                         ],
@@ -1066,6 +1056,7 @@ mod tests {
         .await;
 
         let hdrs = TestHeaders(vec![
+            ("x-team".to_string(), b"stale".to_vec()),
             ("x-user".to_string(), b"spoofed-user".to_vec()),
             ("x-roles".to_string(), b"reader".to_vec()),
             ("x-existing".to_string(), b"keep-me".to_vec()),
@@ -1094,6 +1085,7 @@ mod tests {
         };
 
         let mut upstream = http::HeaderMap::new();
+        upstream.insert("x-team", HeaderValue::from_static("stale"));
         upstream.insert("x-user", HeaderValue::from_static("spoofed-user"));
         upstream.insert("x-roles", HeaderValue::from_static("reader"));
         upstream.insert("x-existing", HeaderValue::from_static("keep-me"));
@@ -1101,6 +1093,12 @@ mod tests {
         upstream.insert("x-spoofed", HeaderValue::from_static("secret"));
         request_mutations.apply(&mut upstream);
 
+        let teams: Vec<&str> = upstream
+            .get_all("x-team")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(teams, vec!["platform"]);
         assert_eq!(upstream.get("x-user").unwrap(), "alice");
         let roles: Vec<&str> = upstream
             .get_all("x-roles")
@@ -1732,5 +1730,141 @@ mod tests {
             client.check(&filter, AuthPhase::PreRouting, &input, &snap_bad_ca, test_metrics()).await,
             AuthDecision::Deny(r) if r.status == 502
         ));
+    }
+
+    #[tokio::test]
+    async fn bare_denial_falls_back_to_403_and_error_response_increments_error_metric() {
+        let m = test_metrics();
+        let client = ExtAuthzClient::new();
+        let hdrs = TestHeaders(Vec::new());
+        let input = base_input(&hdrs);
+        let filter = grpc_filter("auth", "bridge", 9001, &[]);
+
+        // 1. Bare UNAUTHENTICATED without http_response -> 403 fallback + decision="deny"
+        let addr_bare = spawn_plaintext_auth_server(Arc::new(|_| {
+            Box::pin(async {
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: tonic::Code::Unauthenticated as i32,
+                        message: "missing token".to_string(),
+                        details: Vec::new(),
+                    }),
+                    http_response: None,
+                }))
+            })
+        }))
+        .await;
+        let snap_bare = snapshot_with_backend("auth", "bridge", 9001, Some(addr_bare), None);
+        let deny_before = m
+            .ext_authz_requests_total
+            .with_label_values(&["post_routing", "grpc", "deny"])
+            .get();
+        let AuthDecision::Deny(reply_bare) = client
+            .check(&filter, AuthPhase::PostRouting, &input, &snap_bare, m)
+            .await
+        else {
+            panic!("expected Deny");
+        };
+        assert_eq!(reply_bare.status, 403);
+        assert_eq!(
+            m.ext_authz_requests_total
+                .with_label_values(&["post_routing", "grpc", "deny"])
+                .get(),
+            deny_before + 1
+        );
+
+        // 2. Explicit DeniedHttpResponse 401 with WWW-Authenticate -> 401 + challenge preserved + decision="deny"
+        let addr_401 = spawn_plaintext_auth_server(Arc::new(|_| {
+            Box::pin(async {
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: tonic::Code::Unauthenticated as i32,
+                        message: "invalid token".to_string(),
+                        details: Vec::new(),
+                    }),
+                    http_response: Some(HttpResponse::DeniedResponse(DeniedHttpResponse {
+                        status: Some(HttpStatus { code: 401 }),
+                        headers: vec![hv_opt(
+                            "WWW-Authenticate",
+                            "Bearer realm=\"example\"",
+                            Vec::new(),
+                            0,
+                            None,
+                            false,
+                        )],
+                        body: "unauthorized".to_string(),
+                    })),
+                }))
+            })
+        }))
+        .await;
+        let snap_401 = snapshot_with_backend("auth", "bridge", 9001, Some(addr_401), None);
+        let AuthDecision::Deny(reply_401) = client
+            .check(&filter, AuthPhase::PostRouting, &input, &snap_401, m)
+            .await
+        else {
+            panic!("expected Deny");
+        };
+        assert_eq!(reply_401.status, 401);
+        assert!(reply_401.headers.iter().any(|(k, v)| {
+            k == http::header::WWW_AUTHENTICATE && v == "Bearer realm=\"example\""
+        }));
+
+        // 3. Top-level INTERNAL + ErrorResponse (503) -> preserves 503 reply AND increments decision="error" (not "deny")
+        let addr_err = spawn_plaintext_auth_server(Arc::new(|_| {
+            Box::pin(async {
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: tonic::Code::Internal as i32,
+                        message: "idp upstream down".to_string(),
+                        details: Vec::new(),
+                    }),
+                    http_response: Some(HttpResponse::ErrorResponse(DeniedHttpResponse {
+                        status: Some(HttpStatus { code: 503 }),
+                        headers: vec![hv_opt("x-err", "bridge-down", Vec::new(), 0, None, false)],
+                        body: "auth backend unavailable".to_string(),
+                    })),
+                }))
+            })
+        }))
+        .await;
+        let snap_err = snapshot_with_backend("auth", "bridge", 9001, Some(addr_err), None);
+        let deny_before_err = m
+            .ext_authz_requests_total
+            .with_label_values(&["post_routing", "grpc", "deny"])
+            .get();
+        let error_before = m
+            .ext_authz_requests_total
+            .with_label_values(&["post_routing", "grpc", "error"])
+            .get();
+        let AuthDecision::Deny(reply_err) = client
+            .check(&filter, AuthPhase::PostRouting, &input, &snap_err, m)
+            .await
+        else {
+            panic!("expected Deny");
+        };
+        assert_eq!(reply_err.status, 503);
+        assert_eq!(
+            reply_err.body,
+            Bytes::from_static(b"auth backend unavailable")
+        );
+        assert!(
+            reply_err
+                .headers
+                .iter()
+                .any(|(k, v)| k == "x-err" && v == "bridge-down")
+        );
+        assert_eq!(
+            m.ext_authz_requests_total
+                .with_label_values(&["post_routing", "grpc", "error"])
+                .get(),
+            error_before + 1
+        );
+        assert_eq!(
+            m.ext_authz_requests_total
+                .with_label_values(&["post_routing", "grpc", "deny"])
+                .get(),
+            deny_before_err
+        );
     }
 }
