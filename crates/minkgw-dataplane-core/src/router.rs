@@ -67,7 +67,7 @@ pub const DEFAULT_MAX_REQUEST_BODY_BYTES: u64 = 10 * 1024 * 1024;
 // Internal types
 // ---------------------------------------------------------------------------
 
-/// A weighted backend with optional per-backend request and response header mutations.
+/// A weighted backend with optional per-backend header mutations and URL rewrite.
 #[derive(Clone)]
 pub struct WeightedBackendEntry {
     pub service_namespace: Arc<str>,
@@ -81,6 +81,7 @@ pub struct WeightedBackendEntry {
     pub response_headers_set: Arc<Vec<(HeaderName, HeaderValue)>>,
     pub response_headers_remove: Arc<Vec<HeaderName>>,
     pub unresolved_filter: bool,
+    pub url_rewrite: Option<UrlRewriteConfig>,
 }
 
 /// Configuration for HTTP redirect responses (3xx).
@@ -274,6 +275,52 @@ pub struct PathRoute {
     pub route_hostname_specificity: u32,
 }
 
+/// Normalize a configured Gateway API `PathPrefix` by stripping trailing `/`
+/// characters except on the root prefix `"/"`.
+///
+/// Per Gateway API v1.7.0, a trailing `/` in a configured `PathPrefix` (other
+/// than `"/"`) is insignificant for matching, precedence, and
+/// `ReplacePrefixMatch` substitution.
+#[inline]
+pub fn normalize_path_prefix(prefix: &str) -> &str {
+    if prefix.len() > 1 {
+        let trimmed = prefix.trim_end_matches('/');
+        if trimmed.is_empty() { "/" } else { trimmed }
+    } else {
+        prefix
+    }
+}
+
+/// Apply Gateway API `ReplacePrefixMatch` substitution against a normalized
+/// configured prefix while preserving any trailing `/` present in
+/// `original_path` where required by the spec.
+pub fn replace_prefix_match(
+    configured_prefix: &str,
+    replacement: &str,
+    original_path: &str,
+) -> String {
+    let prefix = normalize_path_prefix(configured_prefix);
+    let mut result = if let Some(suffix) = original_path.strip_prefix(prefix) {
+        let mut out = replacement.to_string();
+        if !out.ends_with('/') && !suffix.starts_with('/') && !suffix.is_empty() {
+            out.push('/');
+        }
+        // Avoid double slash when replacement ends with '/' and suffix starts with '/'
+        if out.ends_with('/') && suffix.starts_with('/') {
+            out.push_str(&suffix[1..]);
+        } else {
+            out.push_str(suffix);
+        }
+        out
+    } else {
+        replacement.to_string()
+    };
+    if result.is_empty() {
+        result.push('/');
+    }
+    result
+}
+
 impl PathRoute {
     /// Returns true if this route is a redirect (should return 3xx, not proxy).
     #[cfg(test)]
@@ -281,33 +328,41 @@ impl PathRoute {
         self.redirect.is_some()
     }
 
-    /// Applies URL rewrite to the given path, returning the rewritten path if applicable.
-    pub fn rewrite_path(&self, original_path: &str) -> Option<String> {
-        let rewrite = self.url_rewrite.as_ref()?;
+    /// Effective path length for Gateway API rule precedence sorting.
+    ///
+    /// For `PathPrefix`, trailing `/` (other than `"/"`) is insignificant so
+    /// `/foo/` does not outrank `/foo`.
+    #[inline]
+    pub fn precedence_path_len(&self) -> usize {
+        match self.match_type {
+            PathMatchType::Prefix => normalize_path_prefix(self.path.as_ref()).len(),
+            PathMatchType::Exact | PathMatchType::RegularExpression(_) => self.path.len(),
+        }
+    }
+
+    /// Applies URL rewrite to the given path using `rewrite`, returning the
+    /// rewritten path if `rewrite` specifies a path replacement.
+    pub fn rewrite_path_with(
+        &self,
+        rewrite: &UrlRewriteConfig,
+        original_path: &str,
+    ) -> Option<String> {
         let new_path = rewrite.path.as_ref()?;
         match rewrite.path_type.as_str() {
             "ReplaceFullPath" => Some(new_path.clone()),
-            "ReplacePrefixMatch" => {
-                // Replace the matched prefix with the new path
-                let prefix = self.path.as_ref();
-                if let Some(suffix) = original_path.strip_prefix(prefix) {
-                    let mut result = new_path.clone();
-                    if !result.ends_with('/') && !suffix.starts_with('/') && !suffix.is_empty() {
-                        result.push('/');
-                    }
-                    // Avoid double slash when replacement ends with '/' and suffix starts with '/'
-                    if result.ends_with('/') && suffix.starts_with('/') {
-                        result.push_str(&suffix[1..]);
-                    } else {
-                        result.push_str(suffix);
-                    }
-                    Some(result)
-                } else {
-                    Some(new_path.clone())
-                }
-            }
+            "ReplacePrefixMatch" => Some(replace_prefix_match(
+                self.path.as_ref(),
+                new_path,
+                original_path,
+            )),
             _ => None,
         }
+    }
+
+    /// Applies URL rewrite to the given path, returning the rewritten path if applicable.
+    pub fn rewrite_path(&self, original_path: &str) -> Option<String> {
+        let rewrite = self.url_rewrite.as_ref()?;
+        self.rewrite_path_with(rewrite, original_path)
     }
 
     /// Returns the rewrite hostname if URL rewrite is configured with a hostname.
@@ -423,12 +478,11 @@ impl HostRoutes {
         match rule.match_type {
             PathMatchType::Exact => request_path == rule.path.as_ref(),
             PathMatchType::Prefix => {
-                let prefix = rule.path.as_ref();
-                if request_path.starts_with(prefix) {
-                    let plen = prefix.len();
-                    request_path.len() == plen
-                        || request_path.as_bytes()[plen] == b'/'
-                        || prefix.ends_with('/')
+                let prefix = normalize_path_prefix(rule.path.as_ref());
+                if prefix == "/" {
+                    request_path.starts_with('/')
+                } else if let Some(rest) = request_path.strip_prefix(prefix) {
+                    rest.is_empty() || rest.starts_with('/')
                 } else {
                     false
                 }
@@ -1452,9 +1506,8 @@ pub fn build_route_map(
         // Per Gateway API spec, routes with more header matches are more
         // specific and should be checked before less-specific routes.
         prefix_rules.sort_by(|a, b| {
-            b.path
-                .len()
-                .cmp(&a.path.len())
+            b.precedence_path_len()
+                .cmp(&a.precedence_path_len())
                 .then_with(|| b.header_matches.len().cmp(&a.header_matches.len()))
         });
 
@@ -1628,7 +1681,10 @@ mod tests {
     #[test]
     fn trailing_slash_prefix_matches() {
         let routes = make_host_routes(vec![make_path_route("/api/", PathMatchType::Prefix)], None);
+        assert!(routes.match_path("/api").is_some());
+        assert!(routes.match_path("/api/").is_some());
         assert!(routes.match_path("/api/foo").is_some());
+        assert!(routes.match_path("/apiary").is_none());
     }
 
     #[test]
@@ -2357,6 +2413,7 @@ mod tests {
             response_headers_set: Arc::new(Vec::new()),
             response_headers_remove: Arc::new(Vec::new()),
             unresolved_filter: false,
+            url_rewrite: None,
         }
     }
 
@@ -3609,6 +3666,69 @@ mod tests {
         };
         let route = make_rewrite_route("/api", PathMatchType::Prefix, rewrite);
         assert_eq!(route.rewrite_path("/other/foo"), Some("/new".to_string()));
+    }
+
+    #[test]
+    fn rewrite_path_empty_replace_prefix_match_strips_prefix_and_normalizes_root() {
+        let empty_rewrite = UrlRewriteConfig {
+            hostname: None,
+            path: Some(String::new()),
+            path_type: "ReplacePrefixMatch".to_string(),
+        };
+
+        let strip = make_rewrite_route("/strip", PathMatchType::Prefix, empty_rewrite.clone());
+        assert_eq!(
+            strip.rewrite_path("/strip/original"),
+            Some("/original".to_string())
+        );
+        assert_eq!(strip.rewrite_path("/strip"), Some("/".to_string()));
+        assert_eq!(strip.rewrite_path("/strip/"), Some("/".to_string()));
+
+        let strip_slash =
+            make_rewrite_route("/strip/", PathMatchType::Prefix, empty_rewrite.clone());
+        assert_eq!(
+            strip_slash.rewrite_path("/strip/original"),
+            Some("/original".to_string())
+        );
+        assert_eq!(strip_slash.rewrite_path("/strip/"), Some("/".to_string()));
+
+        let root = make_rewrite_route("/", PathMatchType::Prefix, empty_rewrite);
+        assert_eq!(root.rewrite_path("/foo"), Some("/foo".to_string()));
+        assert_eq!(root.rewrite_path("/"), Some("/".to_string()));
+    }
+
+    #[test]
+    fn replace_prefix_match_matches_gateway_api_spec_table() {
+        let cases = [
+            // (request_path, configured_prefix, replace_prefix, expected)
+            ("/foo/bar", "/foo", "/xyz", "/xyz/bar"),
+            ("/foo/bar", "/foo", "/xyz/", "/xyz/bar"),
+            ("/foo/bar", "/foo/", "/xyz", "/xyz/bar"),
+            ("/foo/bar", "/foo/", "/xyz/", "/xyz/bar"),
+            ("/foo", "/foo", "/xyz", "/xyz"),
+            ("/foo/", "/foo", "/xyz", "/xyz/"),
+            ("/foo", "/foo/", "/xyz", "/xyz"),
+            ("/foo/", "/foo/", "/xyz", "/xyz/"),
+            ("/foo/bar", "/foo", "", "/bar"),
+            ("/foo/", "/foo", "", "/"),
+            ("/foo", "/foo", "", "/"),
+            ("/foo/bar", "/foo/", "", "/bar"),
+            ("/foo/", "/foo/", "", "/"),
+            ("/foo", "/foo/", "", "/"),
+            ("/foo/", "/foo", "/", "/"),
+            ("/foo", "/foo", "/", "/"),
+            ("/foo/", "/foo/", "/", "/"),
+            ("/foo", "/foo/", "/", "/"),
+            ("/foo/bar", "/", "/xyz", "/xyz/foo/bar"),
+            ("/", "/", "/xyz", "/xyz"),
+        ];
+        for (req, prefix, repl, expected) in cases {
+            assert_eq!(
+                replace_prefix_match(prefix, repl, req),
+                expected,
+                "req={req}, prefix={prefix}, repl={repl}"
+            );
+        }
     }
 
     // =======================================================================

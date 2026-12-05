@@ -4119,4 +4119,81 @@ mod tests {
             "ReferenceGrant change in mirror namespace must trigger HTTPRoute"
         );
     }
+
+    #[test]
+    fn test_resolve_backend_refs_parses_url_rewrite_filters() {
+        use crate::gateway_types::{HTTPPathModifierCRD, HTTPURLRewriteFilterCRD};
+
+        let store = ConfigStore::new();
+        store.service_port_map.insert(
+            ServiceKey {
+                namespace: "default".into(),
+                name: "infra-backend-v1".into(),
+                port: 8080,
+            },
+            8080,
+        );
+
+        let backend_refs = vec![
+            HTTPBackendRef {
+                name: "infra-backend-v1".into(),
+                namespace: None,
+                port: Some(8080),
+                weight: Some(1),
+                group: None,
+                kind: None,
+                filters: vec![HTTPRouteFilterCRD::URLRewrite {
+                    url_rewrite: HTTPURLRewriteFilterCRD {
+                        hostname: Some("backend.example.com".into()),
+                        path: Some(HTTPPathModifierCRD {
+                            modifier_type: Some("ReplaceFullPath".into()),
+                            replace_full_path: Some("/rewritten-full".into()),
+                            replace_prefix_match: None,
+                        }),
+                    },
+                }],
+            },
+            HTTPBackendRef {
+                name: "infra-backend-v1".into(),
+                namespace: None,
+                port: Some(8080),
+                weight: Some(2),
+                group: None,
+                kind: None,
+                filters: vec![HTTPRouteFilterCRD::URLRewrite {
+                    url_rewrite: HTTPURLRewriteFilterCRD {
+                        hostname: None,
+                        path: Some(HTTPPathModifierCRD {
+                            modifier_type: Some("ReplacePrefixMatch".into()),
+                            replace_full_path: None,
+                            replace_prefix_match: Some("/rewritten-prefix".into()),
+                        }),
+                    },
+                }],
+            },
+        ];
+
+        let (resolved_refs, resolved, reason) =
+            resolve_backend_refs(&backend_refs, "default", &store);
+        assert!(resolved);
+        assert_eq!(reason, "ResolvedRefs");
+        assert_eq!(resolved_refs.len(), 2);
+
+        assert_eq!(
+            resolved_refs[0].filters,
+            vec![HTTPFilterState::URLRewrite {
+                hostname: Some("backend.example.com".into()),
+                path: Some("/rewritten-full".into()),
+                path_type: Some("ReplaceFullPath".into()),
+            }]
+        );
+        assert_eq!(
+            resolved_refs[1].filters,
+            vec![HTTPFilterState::URLRewrite {
+                hostname: None,
+                path: Some("/rewritten-prefix".into()),
+                path_type: Some("ReplacePrefixMatch".into()),
+            }]
+        );
+    }
 }
