@@ -4,7 +4,9 @@ A minimalist Kubernetes Gateway API implementation in Rust, serving traffic on [
 
 <!-- badges -->
 [![Gateway API Conformance](https://img.shields.io/badge/Gateway%20API-v1.7.0%20%C2%B7%20140%2F140-blue)](https://gateway-api.sigs.k8s.io/)
-[![Rust](https://img.shields.io/badge/rust-1.98%2B-orange)](https://www.rust-lang.org/)
+[![Tests](https://github.com/minkgw/minkgw/raw/badges/main/tests.svg)](https://github.com/minkgw/minkgw/actions/workflows/ci-checks.yml?query=branch%3Amain)
+[![Coverage](https://github.com/minkgw/minkgw/raw/badges/main/coverage.svg)](https://github.com/minkgw/minkgw/actions/workflows/ci-checks.yml?query=branch%3Amain)
+[![Rust](https://img.shields.io/badge/rust-1.100.1%2B-orange)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](#license)
 
 ## What minkgw is
@@ -184,11 +186,12 @@ Documentation:
 
 ## Building from Source
 
-Requires Rust 1.98+ and `protoc`.
+Requires Rust 1.100.1+ and `protoc`.
 
 ```bash
 cargo build --workspace --release
 cargo test --workspace -- --test-threads=1 -q
+cargo coverage -- --test-threads=1   # line coverage via .cargo/config.toml (needs cargo-llvm-cov + llvm-tools-preview)
 make build      # controller and dataplane images
 ```
 

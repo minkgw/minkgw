@@ -363,6 +363,7 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
             "docker/build-push-action@v7",
             "Swatinem/rust-cache@v2",
             "dtolnay/rust-toolchain@v1",
+            "taiki-e/install-action@v2",
         })
         uses_re = re.compile(r"""^\s*(?:-\s*)?uses:\s*['"]?([^\s'"#]+)['"]?""", re.M)
         seen_action_refs: set[str] = set()
@@ -413,25 +414,77 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
             f"workflow HELM_VERSION mismatch across workflows: {helm_versions}",
         )
 
-        # Rust toolchain pin alignment and --locked enforcement across Cargo.toml, ci-checks.yml, Dockerfiles, and README.md.
+        # Rust toolchain pin alignment and --locked enforcement across Cargo.toml, ci-checks.yml, Dockerfiles, and docs.
         workspace = tomllib.loads(self._read("Cargo.toml"))
         rust_msrv = workspace["workspace"]["package"]["rust-version"]
         ci_checks = self._read(".github", "workflows", "ci-checks.yml")
         ci_rust = self._require_match(
             r"^\s*RUST_VERSION:\s*(\d+\.\d+\.\d+)\s*$", ci_checks, "ci-checks.yml RUST_VERSION", re.M
         ).group(1)
-        self.assertEqual(
-            ".".join(ci_rust.split(".")[:2]),
-            rust_msrv,
-            f"ci-checks.yml RUST_VERSION ({ci_rust}) minor must match Cargo.toml rust-version ({rust_msrv})",
-        )
+        if rust_msrv.count(".") >= 2:
+            self.assertEqual(
+                ci_rust,
+                rust_msrv,
+                f"ci-checks.yml RUST_VERSION ({ci_rust}) must match Cargo.toml rust-version ({rust_msrv})",
+            )
+        else:
+            self.assertEqual(
+                ".".join(ci_rust.split(".")[:2]),
+                rust_msrv,
+                f"ci-checks.yml RUST_VERSION ({ci_rust}) minor must match Cargo.toml rust-version ({rust_msrv})",
+            )
         self._assert_contains(ci_checks, "cargo fmt --all -- --check", "ci-checks.yml")
         self._assert_contains(ci_checks, "cargo clippy --locked ", "ci-checks.yml")
         self._assert_contains(ci_checks, "cargo test --locked ", "ci-checks.yml")
-        self._assert_contains(self._read("README.md"), f"rust-{rust_msrv}%2B-", "README.md Rust badge")
+        readme = self._read("README.md")
+        self._assert_contains(readme, f"rust-{rust_msrv}%2B-", "README.md Rust badge")
+        self._assert_contains(readme, f"Requires Rust {rust_msrv}+", "README.md Building from Source")
+        self._assert_contains(self._read("CONTRIBUTING.md"), f"MSRV {rust_msrv}", "CONTRIBUTING.md MSRV")
+        self._assert_contains(
+            self._read("docs", "deployment.md"), f"`rust:{rust_msrv}-alpine`", "docs/deployment.md"
+        )
         for df in sorted(pathlib.Path(REPO_ROOT, "deploy", "docker").glob("Dockerfile.*")):
             rel_df = str(df.relative_to(REPO_ROOT))
             self._assert_contains(df.read_text(encoding="utf-8"), f"FROM rust:{rust_msrv}-alpine", rel_df)
+
+    def test_readme_badges_and_coverage_workflow_stay_aligned(self) -> None:
+        readme = self._read("README.md")
+        wf_link = "https://github.com/minkgw/minkgw/actions/workflows/ci-checks.yml?query=branch%3Amain"
+        self._assert_contains(
+            readme,
+            f"[![Tests](https://github.com/minkgw/minkgw/raw/badges/main/tests.svg)]({wf_link})",
+            "README.md Tests badge",
+        )
+        self._assert_contains(
+            readme,
+            f"[![Coverage](https://github.com/minkgw/minkgw/raw/badges/main/coverage.svg)]({wf_link})",
+            "README.md Coverage badge",
+        )
+
+        cargo_config = tomllib.loads(self._read(".cargo", "config.toml"))
+        coverage_alias = cargo_config.get("alias", {}).get("coverage", "")
+        self.assertIn("llvm-cov --workspace", coverage_alias)
+        self.assertIn("--fail-under-lines", coverage_alias)
+
+        ci_checks = self._read(".github", "workflows", "ci-checks.yml")
+        self._assert_contains(ci_checks, "tool: cargo-llvm-cov@0.9.2", "ci-checks.yml cargo-llvm-cov pin")
+        self._assert_contains(ci_checks, "cargo coverage --locked ", "ci-checks.yml coverage command")
+        self._assert_contains(ci_checks, "persist-credentials: false", "ci-checks.yml coverage credential isolation")
+        self._assert_contains(ci_checks, "scripts/ci/check-coverage-report.sh", "ci-checks.yml report check script")
+        self._assert_contains(ci_checks, "scripts/ci/publish-badges.sh", "ci-checks.yml publish-badges script")
+        self._assert_contains(ci_checks, "scripts/ci/verify-badges-render.sh", "ci-checks.yml verify-badges script")
+        self._assert_contains(ci_checks, "test_badge_scripts.py", "ci-checks.yml badge script unit tests")
+        self._assert_contains(ci_checks, "github.run_id", "ci-checks.yml non-PR concurrency isolation")
+        self._assert_contains(
+            ci_checks,
+            "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+            "ci-checks.yml PR-only cancellation",
+        )
+        self._require_match(
+            r"badges-\$\{\{\s*github\.ref_name\s*\}\}\s+cancel-in-progress:\s*false\s+queue:\s*max\b",
+            ci_checks,
+            "ci-checks.yml publish-badges queue: max concurrency block",
+        )
 
 
 if __name__ == "__main__":

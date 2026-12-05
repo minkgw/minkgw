@@ -6,19 +6,60 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-checks-${{ github.ref }}
-  cancel-in-progress: true
+  # Pull requests share one group per PR ref so newer pushes cancel stale runs.
+  # Non-PR runs (main pushes, workflow_dispatch) get unique per-run groups so a
+  # docs-only push can never evict a pending code push from the queue; the
+  # publish-badges job handles branch ordering via source_is_current.
+  group: >-
+    ${{ github.event_name == 'pull_request'
+        && format('ci-checks-{0}', github.ref)
+        || format('ci-checks-{0}-{1}', github.ref, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   HELM_VERSION: v3.22.1
-  RUST_VERSION: 1.98.0
+  RUST_VERSION: 1.100.1
 
 jobs:
+  # Decides whether this change needs the Rust build, test, and coverage jobs.
+  # When every changed file is documentation (scripts/ci/docs-only.sh), those
+  # jobs are skipped, while `scripts-docs-chart` always runs and `verify-badges`
+  # checks the README badges on main.
+  changes:
+    name: classify changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.classify.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      - name: Classify
+        id: classify
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          base=
+          case "$EVENT" in
+            pull_request) base=HEAD^1 ;;
+            push) if git fetch -q --depth=1 origin "$BEFORE"; then base=$BEFORE; fi ;;
+          esac
+          if [ -n "$base" ] && sh scripts/ci/docs-only.sh "$base" HEAD; then
+            echo "Only documentation changed; skipping Rust build, test, and coverage jobs."
+            echo code=false >> "$GITHUB_OUTPUT"
+          else
+            echo code=true >> "$GITHUB_OUTPUT"
+          fi
+
   scripts-docs-chart:
     name: scripts, docs drift, and helm lint
     runs-on: ubuntu-24.04
@@ -32,14 +73,36 @@ jobs:
       - name: Test conformance helper scripts
         run: python3 -W error .github/scripts/test_conformance_scripts.py -v
 
+      - name: Test badge helper scripts
+        run: python3 -W error .github/scripts/test_badge_scripts.py -v
+
       - name: Test docs and release metadata alignment
         run: python3 -W error .github/scripts/test_docs_and_release_drift.py -v
 
       - name: Lint Helm chart
         run: helm lint deploy/helm
 
+  # A docs-only push to main publishes no badges but may have changed the
+  # README that embeds them, so check that it still renders the badges
+  # already published for main.
+  verify-badges:
+    name: verify README badges
+    needs: changes
+    if: needs.changes.outputs.code == 'false' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify the README badges render
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/ci/verify-badges-render.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
+
   rust:
     name: rust fmt, clippy, and tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -64,3 +127,111 @@ jobs:
 
       - name: Run cargo test
         run: cargo test --locked --workspace --no-fail-fast -- --test-threads=1 -q
+
+  # Line coverage measurement and artifact upload for badge publication. The
+  # job has read-only access; badge publication is a separate job.
+  coverage:
+    name: coverage
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      report: ${{ steps.report.outputs.complete }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@0.9.2
+
+      - name: Run cargo coverage
+        run: |
+          set -o pipefail
+          mkdir -p target/coverage
+          cargo coverage --locked --json --summary-only --output-path target/coverage/coverage.json -- --test-threads=1 2>&1 \
+            | tee target/coverage/coverage.log
+
+      - name: Coverage summary
+        if: always()
+        run: cargo llvm-cov report --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: target/coverage/
+          if-no-files-found: error
+
+      # Tells publish-badges whether there are figures to publish: a
+      # coverage report from a run whose tests all passed. That holds when
+      # only a coverage threshold was missed, but not when the tests failed.
+      - name: Check for a complete coverage report
+        id: report
+        if: always()
+        run: |
+          if sh scripts/ci/check-coverage-report.sh target/coverage/coverage.json target/coverage/coverage.log >/dev/null; then
+            echo complete=true >> "$GITHUB_OUTPUT"
+          fi
+
+  # Publishes the coverage and test-count badges for the pushed branch to
+  # the `badges` branch (path `<branch>/`) as SVG files; the README embeds
+  # `main/` through github.com. A separate job so that only this step,
+  # which runs no project code, holds a write-capable token.
+  publish-badges:
+    name: publish badges
+    if: >-
+      !cancelled() && needs.coverage.outputs.report == 'true' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+    needs: coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      # Keep up to 100 pending publishers so an older commit finishing coverage
+      # out of order cannot replace a newer commit's queued publisher; each
+      # publisher decides via source_is_current whether it is still current.
+      group: badges-${{ github.ref_name }}
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: coverage
+          path: target/coverage
+
+      - name: Publish
+        env:
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: sh scripts/ci/publish-badges.sh "$GITHUB_REF_NAME" "$GITHUB_SHA" target/coverage/coverage.json target/coverage/coverage.log
+
+      # Fetches the README as GitHub renders it and checks that it embeds
+      # the tests and coverage badges once each and that GitHub serves the
+      # files just published as SVG images.
+      - name: Verify the README badges render
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/ci/verify-badges-render.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"

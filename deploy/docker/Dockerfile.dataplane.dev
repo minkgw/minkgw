@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-FROM rust:1.98-alpine AS builder
+FROM rust:1.100.1-alpine AS builder
 RUN apk add --no-cache musl-dev cmake make perl build-base protoc
 
 WORKDIR /src
