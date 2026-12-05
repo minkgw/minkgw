@@ -164,6 +164,11 @@ message RouteConfig {
   // distinguishing unresolved filters from invalid backends which return gRPC UNAVAILABLE).
   bool unresolved_filter = 46;
 
+  // Original route hostname that produced `host` via listener intersection.
+  // "*" when the route specified no hostnames (lowest precedence).
+  // "" (proto3 default) means fall back to `host` for backward compatibility.
+  string route_hostname = 47;
+
   // Removed: policy-CRD fields (connect timeouts, rate limit, circuit breaker,
   // connection cap, auth, IP allowlist, body limit, retry_on, ext auth), the
   // AI gateway fields and the deprecated single mirror_backend.
@@ -261,6 +266,9 @@ message TlsPassthroughRoute {
   string gateway_namespace = 10;
   string gateway_name = 11;
   string backend_namespace = 12; // Namespace of backend_service for multi-ns isolation
+  // Original route hostname corresponding 1:1 with `sni_hostnames` (same index).
+  // "*" when the route specified no hostnames; empty falls back to `sni_hostnames[i]`.
+  repeated string route_hostnames = 13;
 }
 
 message L4ProxyRoute {

@@ -214,6 +214,17 @@ impl ConfigStore {
         self.publish(Event::Programmed(gateway.clone()));
     }
 
+    /// Return a clone of the cached labels for `namespace`, or `None` if the
+    /// Namespace reconciler has not cached it yet (or it was deleted).
+    pub fn cached_namespace_labels(
+        &self,
+        namespace: &str,
+    ) -> Option<std::collections::BTreeMap<String, String>> {
+        self.namespace_labels
+            .get(namespace)
+            .map(|v| v.value().clone())
+    }
+
     /// Insert a value and automatically notify the compilation loop.
     /// Use this instead of directly accessing DashMap fields + manual notify_change()
     /// to prevent silent config propagation delays from missed notifications.
@@ -668,11 +679,11 @@ pub struct ListenerState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AllowedRoutesState {
     pub namespaces_from: String,
-    /// matchLabels for `namespaces.from: Selector`. `None` means no selector
-    /// was configured; `Some(vec)` lists the required (key, value) pairs that
-    /// the route's namespace labels must all contain. An empty `Some(vec)`
-    /// matches all namespaces (per K8s LabelSelector semantics).
-    pub namespace_selector: Option<Vec<(String, String)>>,
+    /// LabelSelector for `namespaces.from: Selector`. `None` means no selector
+    /// was configured; `Some(selector)` preserves both `matchLabels` and
+    /// `matchExpressions`. An empty `LabelSelector::default()` matches all
+    /// namespaces per Kubernetes LabelSelector semantics.
+    pub namespace_selector: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -682,6 +693,7 @@ pub struct HTTPRouteState {
     pub parent_refs: Vec<ParentRefState>,
     pub rules: Vec<HTTPRouteRuleState>,
     pub generation: i64,
+    pub creation_timestamp: Option<Time>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -804,6 +816,7 @@ pub struct GRPCRouteState {
     pub parent_refs: Vec<ParentRefState>,
     pub rules: Vec<GRPCRouteRuleState>,
     pub generation: i64,
+    pub creation_timestamp: Option<Time>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -829,6 +842,7 @@ pub struct TLSRouteState {
     pub parent_refs: Vec<ParentRefState>,
     pub backend_refs: Vec<BackendRefState>,
     pub generation: i64,
+    pub creation_timestamp: Option<Time>,
     /// Reason for ResolvedRefs condition when not resolved (e.g. "InvalidKind", "BackendNotFound", "RefNotPermitted")
     pub resolved_reason: String,
 }

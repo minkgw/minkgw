@@ -20,8 +20,8 @@ use crate::router::{
     BackendTlsEntry, BackendTlsInfo, ClientIdentity, CorsConfig, DEFAULT_MAX_REQUEST_BODY_BYTES,
     ListenerBucket, PathRoute, ProxySnapshot, RequestHeaders, cors_allow_origin_value,
     cors_headers_value, cors_methods_value, cors_origin_matches, detect_misdirected_request,
-    header_str, listener_scheme_and_port, lookup_domain_wildcard_bucket, select_listener_bucket,
-    select_weighted_backend, spawn_mirror_request,
+    header_str, listener_scheme_and_port, select_listener_bucket, select_weighted_backend,
+    spawn_mirror_request,
 };
 use crate::types::BackendProtocol;
 
@@ -364,14 +364,8 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
         local_port,
         bucket.map(|b| b.listener_hostname.as_ref())
     );
-    let host_routes = bucket.and_then(|b| {
-        b.exact
-            .get(host)
-            .or_else(|| lookup_domain_wildcard_bucket(host, &b.domain_wildcards))
-            .or(b.catch_all.as_ref())
-    });
-    let Some(pr) = host_routes
-        .and_then(|hr| hr.match_request(facts.path, facts.method, facts.headers, facts.query))
+    let Some(pr) = bucket
+        .and_then(|b| b.match_request(host, facts.path, facts.method, facts.headers, facts.query))
     else {
         let mut reply = Reply::text(404, "no route");
         reply.keepalive = false;
@@ -2683,6 +2677,277 @@ mod tests {
         assert_eq!(forward_count, 1);
         assert_eq!(unavailable_count, 1);
         assert_eq!(http_500_count, 1);
+    }
+
+    #[tokio::test]
+    async fn hostname_intersection_precedence_and_intra_listener_fallback_preserve_isolation() {
+        use crate::config_receiver::{ProxyState, apply_config};
+        use minkgw_types::{
+            BackendEndpoint, BackendGroup, CompiledConfig, HeaderMatch, PathRule, RouteConfig,
+        };
+
+        // Listener 1 (port 80): exact listener `abc.example.com`
+        //   - Older wildcard route (`*.example.com`, intersected -> `abc.example.com`)
+        //     matching /path/prefix (and even an Exact path rule to verify hostname beats Exact)
+        //   - Newer exact route (`abc.example.com`, intersected -> `abc.example.com`)
+        //     matching shorter /path + Header-A: A
+        // Listener 2 (port 80): catch-all listener `""`
+        //   - Catch-all route (`"*"`, / -> catchall-svc): must NOT receive traffic
+        //     claimed by Listener 1 even when Listener 1 returns 404 (GatewayHTTPListenerIsolation).
+        let config = CompiledConfig {
+            routes: vec![
+                // Older wildcard route placed FIRST in config array
+                RouteConfig {
+                    host: "abc.example.com".into(),
+                    route_hostname: "*.example.com".into(),
+                    paths: vec![PathRule {
+                        path: "/path/prefix/longer".into(),
+                        match_type: "Exact".into(),
+                    }],
+                    header_matches: vec![HeaderMatch {
+                        name: "Header-B".into(),
+                        value: "B".into(),
+                        match_type: "Exact".into(),
+                    }],
+                    service_namespace: "ns".into(),
+                    service_name: "svc-v1".into(),
+                    port: 8080,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    listener_hostname: "abc.example.com".into(),
+                    ..Default::default()
+                },
+                // Newer exact route placed SECOND in config array, shorter Prefix /path
+                RouteConfig {
+                    host: "abc.example.com".into(),
+                    route_hostname: "abc.example.com".into(),
+                    paths: vec![PathRule {
+                        path: "/path".into(),
+                        match_type: "Prefix".into(),
+                    }],
+                    header_matches: vec![HeaderMatch {
+                        name: "Header-A".into(),
+                        value: "A".into(),
+                        match_type: "Exact".into(),
+                    }],
+                    service_namespace: "ns".into(),
+                    service_name: "svc-v2".into(),
+                    port: 8080,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    listener_hostname: "abc.example.com".into(),
+                    ..Default::default()
+                },
+                // Catch-all listener (`""`) route for isolation check
+                RouteConfig {
+                    host: "*".into(),
+                    route_hostname: "*".into(),
+                    paths: vec![PathRule {
+                        path: "/".into(),
+                        match_type: "Prefix".into(),
+                    }],
+                    service_namespace: "ns".into(),
+                    service_name: "svc-catchall".into(),
+                    port: 8080,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    listener_hostname: String::new(),
+                    ..Default::default()
+                },
+                // Wildcard listener (`*.example.com`) with gRPC routes
+                RouteConfig {
+                    host: "*.example.com".into(),
+                    route_hostname: "*.com".into(),
+                    paths: vec![],
+                    service_namespace: "ns".into(),
+                    service_name: "grpc-v1".into(),
+                    port: 8080,
+                    protocol: "GRPC".into(),
+                    listener_port: 8080,
+                    listener_hostname: "*.example.com".into(),
+                    ..Default::default()
+                },
+                RouteConfig {
+                    host: "*.example.com".into(),
+                    route_hostname: "*.example.com".into(),
+                    paths: vec![],
+                    service_namespace: "ns".into(),
+                    service_name: "grpc-v2".into(),
+                    port: 8080,
+                    protocol: "GRPC".into(),
+                    listener_port: 8080,
+                    listener_hostname: "*.example.com".into(),
+                    ..Default::default()
+                },
+            ],
+            backends: vec![
+                BackendGroup {
+                    service_namespace: "ns".into(),
+                    service_name: "svc-v1".into(),
+                    port: 8080,
+                    endpoints: vec![BackendEndpoint {
+                        address: "10.0.0.1".into(),
+                        port: 8080,
+                    }],
+                    ..Default::default()
+                },
+                BackendGroup {
+                    service_namespace: "ns".into(),
+                    service_name: "svc-v2".into(),
+                    port: 8080,
+                    endpoints: vec![BackendEndpoint {
+                        address: "10.0.0.2".into(),
+                        port: 8080,
+                    }],
+                    ..Default::default()
+                },
+                BackendGroup {
+                    service_namespace: "ns".into(),
+                    service_name: "svc-catchall".into(),
+                    port: 8080,
+                    endpoints: vec![BackendEndpoint {
+                        address: "10.0.0.3".into(),
+                        port: 8080,
+                    }],
+                    ..Default::default()
+                },
+                BackendGroup {
+                    service_namespace: "ns".into(),
+                    service_name: "grpc-v1".into(),
+                    port: 8080,
+                    endpoints: vec![BackendEndpoint {
+                        address: "10.0.0.4".into(),
+                        port: 8080,
+                    }],
+                    ..Default::default()
+                },
+                BackendGroup {
+                    service_namespace: "ns".into(),
+                    service_name: "grpc-v2".into(),
+                    port: 8080,
+                    endpoints: vec![BackendEndpoint {
+                        address: "10.0.0.5".into(),
+                        port: 8080,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let state = ProxyState {
+            snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
+            lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
+            tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
+            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
+            l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::l4_proxy::L4Config::default(),
+            )),
+        };
+        apply_config(config, &state);
+        let snap = state.snapshot.load();
+        let metrics = metrics();
+
+        // Both Header-A and Header-B present: exact route (svc-v2) beats wildcard Exact-path route (svc-v1)
+        let mut h_both = HeaderMap::new();
+        h_both.insert("header-a", HeaderValue::from_static("A"));
+        h_both.insert("header-b", HeaderValue::from_static("B"));
+        match plan_request(
+            &snap,
+            RequestFacts {
+                host: "abc.example.com",
+                path: "/path/prefix/longer",
+                path_and_query: "/path/prefix/longer",
+                query: None,
+                method: "GET",
+                headers: &h_both,
+                local_port: 80,
+                socket_is_tls: false,
+                sni: None,
+                peer_ip: None,
+            },
+            metrics,
+        )
+        .await
+        {
+            Plan::Forward(fwd) => assert_eq!(fwd.service_name.as_ref(), "svc-v2"),
+            Plan::Respond(r) => panic!("expected svc-v2, got {}", r.status),
+        }
+
+        // Only Header-B present: falls through within same listener to wildcard route (svc-v1)
+        let mut h_b = HeaderMap::new();
+        h_b.insert("header-b", HeaderValue::from_static("B"));
+        match plan_request(
+            &snap,
+            RequestFacts {
+                host: "abc.example.com",
+                path: "/path/prefix/longer",
+                path_and_query: "/path/prefix/longer",
+                query: None,
+                method: "GET",
+                headers: &h_b,
+                local_port: 80,
+                socket_is_tls: false,
+                sni: None,
+                peer_ip: None,
+            },
+            metrics,
+        )
+        .await
+        {
+            Plan::Forward(fwd) => assert_eq!(fwd.service_name.as_ref(), "svc-v1"),
+            Plan::Respond(r) => panic!("expected svc-v1, got {}", r.status),
+        }
+
+        // Listener isolation: unmatched request on abc.example.com returns 404, never leaks to svc-catchall
+        let empty = HeaderMap::new();
+        match plan_request(
+            &snap,
+            RequestFacts {
+                host: "abc.example.com",
+                path: "/unmatched",
+                path_and_query: "/unmatched",
+                query: None,
+                method: "GET",
+                headers: &empty,
+                local_port: 80,
+                socket_is_tls: false,
+                sni: None,
+                peer_ip: None,
+            },
+            metrics,
+        )
+        .await
+        {
+            Plan::Respond(reply) => assert_eq!(reply.status, 404),
+            Plan::Forward(fwd) => panic!(
+                "GatewayHTTPListenerIsolation violated: leaked to {}",
+                fwd.service_name
+            ),
+        }
+
+        // gRPC: more specific wildcard `*.example.com` beats older less specific `*.com`
+        match plan_request(
+            &snap,
+            RequestFacts {
+                host: "abc.example.com",
+                path: "/pkg.Echo/Call",
+                path_and_query: "/pkg.Echo/Call",
+                query: None,
+                method: "POST",
+                headers: &empty,
+                local_port: 8080,
+                socket_is_tls: false,
+                sni: None,
+                peer_ip: None,
+            },
+            metrics,
+        )
+        .await
+        {
+            Plan::Forward(fwd) => assert_eq!(fwd.service_name.as_ref(), "grpc-v2"),
+            Plan::Respond(r) => panic!("expected grpc-v2, got {}", r.status),
+        }
     }
 
     #[tokio::test]

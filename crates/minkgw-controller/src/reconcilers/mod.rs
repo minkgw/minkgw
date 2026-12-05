@@ -260,6 +260,7 @@ mod parent_known_tests {
                 retry: None,
             }],
             generation: 1,
+            creation_timestamp: None,
         };
 
         // RouteState::backend_refs exposes both primary and mirror Services with exact ports.

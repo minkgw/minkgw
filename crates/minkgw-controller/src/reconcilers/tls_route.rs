@@ -25,13 +25,98 @@ use std::sync::Arc;
 // Reconciler functions
 // ---------------------------------------------------------------------------
 
+/// Outcome of checking whether a single Gateway listener can accept a `TLSRoute`
+/// for a given `parentRef`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TlsListenerMatch {
+    /// Listener does not match the `parentRef`'s `sectionName` or `port`.
+    ParentMismatch,
+    /// Listener matched `sectionName`/`port`, but its protocol is not `TLS`.
+    ProtocolMismatch,
+    /// Listener speaks `TLS`, but its hostname does not intersect the route's hostnames.
+    HostnameMismatch,
+    /// Listener speaks `TLS` and matches hostnames, but `allowedRoutes` forbids the route's namespace.
+    NamespaceNotAllowed,
+    /// Listener allows the route, but the listener itself is not `Accepted`.
+    ListenerNotAccepted,
+    /// Listener is `Accepted` and allows the route.
+    Allowed,
+}
+
+/// Evaluate whether a single Gateway listener allows a `TLSRoute` attachment.
+///
+/// Shared across TLSRoute reconciliation, config compilation, and Gateway
+/// `attachedRoutes` status counting so all three enforce identical
+/// `sectionName`, `port`, protocol, hostname intersection, cached-label
+/// `allowedRoutes.namespaces`, and listener acceptance checks.
+pub(crate) fn evaluate_tls_listener(
+    listener: &crate::store::ListenerState,
+    section_name: Option<&str>,
+    port: Option<u16>,
+    route_namespace: &str,
+    gateway_namespace: &str,
+    route_ns_labels: Option<&std::collections::BTreeMap<String, String>>,
+    route_hostnames: &[String],
+) -> TlsListenerMatch {
+    if section_name.is_some_and(|sn| sn != listener.name) {
+        return TlsListenerMatch::ParentMismatch;
+    }
+    if port.is_some_and(|p| p != listener.port) {
+        return TlsListenerMatch::ParentMismatch;
+    }
+    if listener.protocol != "TLS" {
+        return TlsListenerMatch::ProtocolMismatch;
+    }
+    if let Some(ref lh) = listener.hostname
+        && !route_hostnames.is_empty()
+        && !route_hostnames.iter().any(|rh| hostname_matches(lh, rh))
+    {
+        return TlsListenerMatch::HostnameMismatch;
+    }
+    if !namespace_allowed(
+        &listener.allowed_routes,
+        route_namespace,
+        gateway_namespace,
+        route_ns_labels,
+    ) {
+        return TlsListenerMatch::NamespaceNotAllowed;
+    }
+    if !listener.accepted {
+        return TlsListenerMatch::ListenerNotAccepted;
+    }
+    TlsListenerMatch::Allowed
+}
+
+/// Returns `true` iff `listener` is `Accepted` and allows this `TLSRoute` attachment.
+pub(crate) fn tls_listener_allows_route(
+    listener: &crate::store::ListenerState,
+    section_name: Option<&str>,
+    port: Option<u16>,
+    route_namespace: &str,
+    gateway_namespace: &str,
+    route_ns_labels: Option<&std::collections::BTreeMap<String, String>>,
+    route_hostnames: &[String],
+) -> bool {
+    evaluate_tls_listener(
+        listener,
+        section_name,
+        port,
+        route_namespace,
+        gateway_namespace,
+        route_ns_labels,
+        route_hostnames,
+    ) == TlsListenerMatch::Allowed
+}
+
 /// Validate parentRef bindings against Gateway listeners for TLS protocol.
 ///
 /// For each parentRef, checks:
 /// - Gateway exists in store
-/// - sectionName matches a listener (if specified)
+/// - sectionName and port match a listener (if specified)
 /// - Listener protocol is "TLS"
 /// - Listener hostname is compatible with route hostnames
+/// - Listener `allowedRoutes.namespaces` permits the route's namespace
+/// - Listener itself is `Accepted`
 fn bind_to_parents_tls(
     parent_refs: &[ParentReference],
     route_namespace: &str,
@@ -39,6 +124,7 @@ fn bind_to_parents_tls(
     store: &ConfigStore,
 ) -> Vec<ParentRefState> {
     let mut results = Vec::new();
+    let route_ns_labels = store.cached_namespace_labels(route_namespace);
 
     for pref in parent_refs {
         let group = pref.group.as_deref().unwrap_or("gateway.networking.k8s.io");
@@ -71,72 +157,50 @@ fn bind_to_parents_tls(
             }
         };
 
-        // If sectionName is specified, check it matches a listener
-        if let Some(ref section) = pref.section_name
-            && !gw.listeners.iter().any(|l| l.name == *section)
-        {
-            results.push(ParentRefState {
-                parent_kind: ParentKind::Gateway,
-                gateway_namespace: gw_namespace.to_string(),
-                gateway_name: gw_name.to_string(),
-                section_name: pref.section_name.clone(),
-                port: pref.port,
-                accepted: false,
-                resolved_refs: true,
-                reject_reason: Some("NoMatchingParent".to_string()),
-            });
-            continue;
-        }
-
         let section_name = pref.section_name.as_deref();
 
         let mut accepted = false;
+        let mut has_parent_match = false;
         let mut has_protocol_match = false;
         let mut has_hostname_match = false;
 
         for l in &gw.listeners {
-            // If sectionName specified, must match
-            if let Some(sn) = section_name
-                && sn != l.name
-            {
-                continue;
-            }
-
-            // TLSRoute only binds to TLS protocol listeners
-            if l.protocol != "TLS" {
-                continue;
-            }
-            has_protocol_match = true;
-
-            // Hostname compatibility
-            if let Some(ref lh) = l.hostname
-                && !route_hostnames.is_empty()
-                && !route_hostnames.iter().any(|rh| hostname_matches(lh, rh))
-            {
-                continue;
-            }
-            has_hostname_match = true;
-
-            // AllowedRoutes namespace check. TLSRoute does not currently
-            // evaluate Selector mode — pass empty labels (Same/All unaffected).
-            let empty_labels = std::collections::BTreeMap::new();
-            if !namespace_allowed(
-                &l.allowed_routes,
+            match evaluate_tls_listener(
+                l,
+                section_name,
+                pref.port,
                 route_namespace,
                 &gw.namespace,
-                &empty_labels,
+                route_ns_labels.as_ref(),
+                route_hostnames,
             ) {
-                continue;
-            }
-
-            if l.accepted {
-                accepted = true;
-                break;
+                TlsListenerMatch::ParentMismatch => continue,
+                TlsListenerMatch::ProtocolMismatch => {
+                    has_parent_match = true;
+                }
+                TlsListenerMatch::HostnameMismatch => {
+                    has_parent_match = true;
+                    has_protocol_match = true;
+                }
+                TlsListenerMatch::NamespaceNotAllowed | TlsListenerMatch::ListenerNotAccepted => {
+                    has_parent_match = true;
+                    has_protocol_match = true;
+                    has_hostname_match = true;
+                }
+                TlsListenerMatch::Allowed => {
+                    has_parent_match = true;
+                    has_protocol_match = true;
+                    has_hostname_match = true;
+                    accepted = true;
+                    break;
+                }
             }
         }
 
         let reject_reason = if accepted {
             None
+        } else if !has_parent_match {
+            Some("NoMatchingParent".to_string())
         } else if has_protocol_match && !has_hostname_match {
             Some("NoMatchingListenerHostname".to_string())
         } else {
@@ -282,6 +346,7 @@ pub fn reconcile_tls_route_inner(
         parent_refs,
         backend_refs,
         generation,
+        creation_timestamp: route.metadata.creation_timestamp.clone(),
         resolved_reason: resolved_reason.to_string(),
     };
 
@@ -1331,5 +1396,706 @@ mod tests {
         assert_eq!(stored.backend_refs.len(), 1);
         assert_eq!(stored.backend_refs[0].name, "tcp-backend");
         assert_eq!(stored.backend_refs[0].port, 8443);
+    }
+
+    #[test]
+    fn test_tls_route_selector_namespace_reconcile_and_compile() {
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
+        use std::collections::BTreeMap;
+
+        let store = ConfigStore::new();
+        let gw_key = NamespacedName {
+            namespace: "gw-ns".to_string(),
+            name: "selector-gw".to_string(),
+        };
+
+        let mut tls_listener = make_listener("tls-blue", "TLS", 8443, Some("*.example.com"), true);
+        tls_listener.tls_mode = Some("Passthrough".to_string());
+        tls_listener.allowed_routes = AllowedRoutesState {
+            namespaces_from: "Selector".to_string(),
+            namespace_selector: Some(LabelSelector {
+                match_labels: Some(BTreeMap::from([("team".to_string(), "blue".to_string())])),
+                match_expressions: None,
+            }),
+        };
+
+        store.gateways.insert(
+            gw_key,
+            make_gateway("selector-gw", "gw-ns", vec![tls_listener]),
+        );
+
+        // Cached Namespace labels in store.namespace_labels (updated by Namespace reconciler)
+        store.namespace_labels.insert(
+            "ns-blue".to_string(),
+            BTreeMap::from([("team".to_string(), "blue".to_string())]),
+        );
+        store.namespace_labels.insert(
+            "ns-red".to_string(),
+            BTreeMap::from([("team".to_string(), "red".to_string())]),
+        );
+        // "ns-unlabeled" intentionally has no entry in namespace_labels
+
+        for (ns, svc) in [
+            ("ns-blue", "svc-blue"),
+            ("ns-red", "svc-red"),
+            ("ns-unlabeled", "svc-none"),
+        ] {
+            store.endpoints.insert(
+                ServiceKey {
+                    namespace: ns.to_string(),
+                    name: svc.to_string(),
+                    port: 8443,
+                },
+                vec![BackendEndpoint {
+                    address: "10.0.0.10".to_string(),
+                    port: 8443,
+                }],
+            );
+        }
+
+        let parent = vec![ParentReference {
+            name: "selector-gw".to_string(),
+            namespace: Some("gw-ns".to_string()),
+            ..Default::default()
+        }];
+
+        let route_blue = make_tls_route(
+            "route-blue",
+            "ns-blue",
+            parent.clone(),
+            vec!["blue.example.com".to_string()],
+            vec![TLSBackendRef {
+                name: "svc-blue".to_string(),
+                port: Some(8443),
+                ..Default::default()
+            }],
+        );
+        let route_red = make_tls_route(
+            "route-red",
+            "ns-red",
+            parent.clone(),
+            vec!["red.example.com".to_string()],
+            vec![TLSBackendRef {
+                name: "svc-red".to_string(),
+                port: Some(8443),
+                ..Default::default()
+            }],
+        );
+        let route_unlabeled = make_tls_route(
+            "route-unlabeled",
+            "ns-unlabeled",
+            parent,
+            vec!["none.example.com".to_string()],
+            vec![TLSBackendRef {
+                name: "svc-none".to_string(),
+                port: Some(8443),
+                ..Default::default()
+            }],
+        );
+
+        reconcile_tls_route_inner(&route_blue, &store).unwrap();
+        reconcile_tls_route_inner(&route_red, &store).unwrap();
+        reconcile_tls_route_inner(&route_unlabeled, &store).unwrap();
+
+        let stored_blue = store
+            .tls_routes
+            .get(&NamespacedName {
+                namespace: "ns-blue".to_string(),
+                name: "route-blue".to_string(),
+            })
+            .unwrap();
+        assert!(
+            stored_blue.parent_refs[0].accepted,
+            "matching selector namespace must be accepted"
+        );
+        assert_eq!(stored_blue.parent_refs[0].reject_reason, None);
+
+        let stored_red = store
+            .tls_routes
+            .get(&NamespacedName {
+                namespace: "ns-red".to_string(),
+                name: "route-red".to_string(),
+            })
+            .unwrap();
+        assert!(
+            !stored_red.parent_refs[0].accepted,
+            "nonmatching selector namespace must be rejected"
+        );
+        assert_eq!(
+            stored_red.parent_refs[0].reject_reason.as_deref(),
+            Some("NotAllowedByListeners")
+        );
+
+        let stored_unlabeled = store
+            .tls_routes
+            .get(&NamespacedName {
+                namespace: "ns-unlabeled".to_string(),
+                name: "route-unlabeled".to_string(),
+            })
+            .unwrap();
+        assert!(
+            !stored_unlabeled.parent_refs[0].accepted,
+            "unlabeled namespace must be rejected by Selector"
+        );
+        assert_eq!(
+            stored_unlabeled.parent_refs[0].reject_reason.as_deref(),
+            Some("NotAllowedByListeners")
+        );
+
+        let compiled = crate::compiler::compile_config(&store);
+        assert_eq!(
+            compiled.tls_passthrough_routes.len(),
+            1,
+            "only matching namespace route should compile; got: {:?}",
+            compiled
+                .tls_passthrough_routes
+                .iter()
+                .map(|r| &r.sni_hostnames)
+                .collect::<Vec<_>>()
+        );
+        let emitted = &compiled.tls_passthrough_routes[0];
+        assert_eq!(emitted.sni_hostnames, vec!["blue.example.com"]);
+        assert_eq!(emitted.backend_namespace, "ns-blue");
+        assert_eq!(emitted.backend_service, "svc-blue");
+        assert_eq!(emitted.listener_port, 8443);
+    }
+
+    #[test]
+    fn test_tls_route_gateway_decoded_match_expressions_selector_end_to_end() {
+        use crate::store::{GatewayClassState, GatewayTlsState};
+        use std::collections::BTreeMap;
+
+        let store = ConfigStore::new();
+        store.gateway_classes.insert(
+            "minkgw".to_string(),
+            GatewayClassState {
+                accepted: true,
+                generation: 1,
+            },
+        );
+
+        // Decode a Gateway YAML/JSON payload whose TLS listener uses ONLY
+        // `selector.matchExpressions` (no `matchLabels`).
+        let gw: crate::gateway_types::Gateway = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {
+                "name": "expr-gw",
+                "namespace": "gw-ns",
+                "generation": 1
+            },
+            "spec": {
+                "gatewayClassName": "minkgw",
+                "listeners": [{
+                    "name": "tls-expr",
+                    "port": 8443,
+                    "protocol": "TLS",
+                    "hostname": "*.example.com",
+                    "tls": { "mode": "Passthrough" },
+                    "allowedRoutes": {
+                        "namespaces": {
+                            "from": "Selector",
+                            "selector": {
+                                "matchExpressions": [{
+                                    "key": "team",
+                                    "operator": "In",
+                                    "values": ["blue", "teal"]
+                                }]
+                            }
+                        }
+                    }
+                }]
+            }
+        }))
+        .unwrap();
+
+        let (gw_state, _, gc_accepted) = crate::reconcilers::gateway::evaluate_gateway(
+            "expr-gw",
+            "gw-ns",
+            1,
+            &gw.spec.gateway_class_name,
+            &gw.spec.listeners,
+            &GatewayTlsState::default(),
+            None,
+            Vec::new(),
+            &store,
+        );
+        assert!(gc_accepted);
+        assert!(
+            gw_state.listeners[0]
+                .allowed_routes
+                .namespace_selector
+                .as_ref()
+                .and_then(|s| s.match_expressions.as_ref())
+                .is_some_and(|exprs| exprs.len() == 1),
+            "evaluate_gateway must preserve matchExpressions in AllowedRoutesState"
+        );
+
+        let gw_key = NamespacedName {
+            namespace: "gw-ns".to_string(),
+            name: "expr-gw".to_string(),
+        };
+        store.gateways.insert(gw_key.clone(), gw_state.clone());
+
+        store.namespace_labels.insert(
+            "ns-blue".to_string(),
+            BTreeMap::from([("team".to_string(), "blue".to_string())]),
+        );
+        store.namespace_labels.insert(
+            "ns-teal".to_string(),
+            BTreeMap::from([("team".to_string(), "teal".to_string())]),
+        );
+        store.namespace_labels.insert(
+            "ns-red".to_string(),
+            BTreeMap::from([("team".to_string(), "red".to_string())]),
+        );
+
+        for (ns, svc) in [
+            ("ns-blue", "svc-blue"),
+            ("ns-teal", "svc-teal"),
+            ("ns-red", "svc-red"),
+            ("ns-empty", "svc-empty"),
+        ] {
+            store.endpoints.insert(
+                ServiceKey {
+                    namespace: ns.to_string(),
+                    name: svc.to_string(),
+                    port: 8443,
+                },
+                vec![BackendEndpoint {
+                    address: "10.0.0.30".to_string(),
+                    port: 8443,
+                }],
+            );
+        }
+
+        for (route_name, ns, host, svc, expect_accepted) in [
+            ("r-blue", "ns-blue", "blue.example.com", "svc-blue", true),
+            ("r-teal", "ns-teal", "teal.example.com", "svc-teal", true),
+            ("r-red", "ns-red", "red.example.com", "svc-red", false),
+            (
+                "r-empty",
+                "ns-empty",
+                "empty.example.com",
+                "svc-empty",
+                false,
+            ),
+        ] {
+            let route = make_tls_route(
+                route_name,
+                ns,
+                vec![ParentReference {
+                    name: "expr-gw".to_string(),
+                    namespace: Some("gw-ns".to_string()),
+                    section_name: Some("tls-expr".to_string()),
+                    port: Some(8443),
+                    ..Default::default()
+                }],
+                vec![host.to_string()],
+                vec![TLSBackendRef {
+                    name: svc.to_string(),
+                    port: Some(8443),
+                    ..Default::default()
+                }],
+            );
+            reconcile_tls_route_inner(&route, &store).unwrap();
+            let stored = store
+                .tls_routes
+                .get(&NamespacedName {
+                    namespace: ns.to_string(),
+                    name: route_name.to_string(),
+                })
+                .unwrap();
+            assert_eq!(
+                stored.parent_refs[0].accepted, expect_accepted,
+                "unexpected acceptance for {ns}/{route_name}"
+            );
+            if !expect_accepted {
+                assert_eq!(
+                    stored.parent_refs[0].reject_reason.as_deref(),
+                    Some("NotAllowedByListeners")
+                );
+            }
+        }
+
+        let compiled = crate::compiler::compile_config(&store);
+        let mut compiled_hosts: Vec<&str> = compiled
+            .tls_passthrough_routes
+            .iter()
+            .flat_map(|r| r.sni_hostnames.iter().map(|s| s.as_str()))
+            .collect();
+        compiled_hosts.sort();
+        assert_eq!(
+            compiled_hosts,
+            vec!["blue.example.com", "teal.example.com"],
+            "only matchExpressions-matching namespaces should compile"
+        );
+
+        assert_eq!(
+            crate::reconcilers::gateway::count_attached_tls_routes(
+                &store,
+                &gw_key,
+                &gw_state.listeners[0]
+            ),
+            2,
+            "Gateway status attachedRoutes must count exactly the two allowed namespaces"
+        );
+    }
+
+    #[test]
+    fn test_tls_route_parent_port_filter_reconcile_and_compile() {
+        let store = ConfigStore::new();
+        let gw_key = NamespacedName {
+            namespace: "default".to_string(),
+            name: "port-gw".to_string(),
+        };
+
+        let mut tls_listener = make_listener("tls-8443", "TLS", 8443, Some("*.example.com"), true);
+        tls_listener.tls_mode = Some("Passthrough".to_string());
+        store.gateways.insert(
+            gw_key,
+            make_gateway("port-gw", "default", vec![tls_listener]),
+        );
+
+        store.endpoints.insert(
+            ServiceKey {
+                namespace: "default".to_string(),
+                name: "svc".to_string(),
+                port: 8443,
+            },
+            vec![BackendEndpoint {
+                address: "10.0.0.20".to_string(),
+                port: 8443,
+            }],
+        );
+
+        let wrong_port_route = make_tls_route(
+            "wrong-port",
+            "default",
+            vec![ParentReference {
+                name: "port-gw".to_string(),
+                port: Some(9443),
+                ..Default::default()
+            }],
+            vec!["wrong-port.example.com".to_string()],
+            vec![TLSBackendRef {
+                name: "svc".to_string(),
+                port: Some(8443),
+                ..Default::default()
+            }],
+        );
+        reconcile_tls_route_inner(&wrong_port_route, &store).unwrap();
+
+        let stored_wrong = store
+            .tls_routes
+            .get(&NamespacedName {
+                namespace: "default".to_string(),
+                name: "wrong-port".to_string(),
+            })
+            .unwrap();
+        assert!(!stored_wrong.parent_refs[0].accepted);
+        assert_eq!(
+            stored_wrong.parent_refs[0].reject_reason.as_deref(),
+            Some("NoMatchingParent")
+        );
+        assert!(
+            crate::compiler::compile_config(&store)
+                .tls_passthrough_routes
+                .is_empty(),
+            "mismatched parentRef.port must compile no TLS passthrough routes"
+        );
+
+        let matching_port_route = make_tls_route(
+            "matching-port",
+            "default",
+            vec![ParentReference {
+                name: "port-gw".to_string(),
+                port: Some(8443),
+                ..Default::default()
+            }],
+            vec!["port-match.example.com".to_string()],
+            vec![TLSBackendRef {
+                name: "svc".to_string(),
+                port: Some(8443),
+                ..Default::default()
+            }],
+        );
+        reconcile_tls_route_inner(&matching_port_route, &store).unwrap();
+
+        let stored_ok = store
+            .tls_routes
+            .get(&NamespacedName {
+                namespace: "default".to_string(),
+                name: "matching-port".to_string(),
+            })
+            .unwrap();
+        assert!(stored_ok.parent_refs[0].accepted);
+        assert_eq!(stored_ok.parent_refs[0].reject_reason, None);
+
+        let compiled = crate::compiler::compile_config(&store);
+        assert_eq!(compiled.tls_passthrough_routes.len(), 1);
+        assert_eq!(
+            compiled.tls_passthrough_routes[0].sni_hostnames,
+            vec!["port-match.example.com"]
+        );
+        assert_eq!(compiled.tls_passthrough_routes[0].listener_port, 8443);
+    }
+
+    #[test]
+    fn test_tls_route_negative_selector_defers_on_cache_miss_until_namespace_cached() {
+        use crate::store::{GatewayClassState, GatewayTlsState};
+        use std::collections::BTreeMap;
+
+        let store = ConfigStore::new();
+        store.gateway_classes.insert(
+            "minkgw".to_string(),
+            GatewayClassState {
+                accepted: true,
+                generation: 1,
+            },
+        );
+
+        let gw: crate::gateway_types::Gateway = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {
+                "name": "neg-selector-gw",
+                "namespace": "gw-ns",
+                "generation": 1
+            },
+            "spec": {
+                "gatewayClassName": "minkgw",
+                "listeners": [{
+                    "name": "tls-neg",
+                    "port": 8443,
+                    "protocol": "TLS",
+                    "hostname": "*.example.com",
+                    "tls": { "mode": "Passthrough" },
+                    "allowedRoutes": {
+                        "namespaces": {
+                            "from": "Selector",
+                            "selector": {
+                                "matchExpressions": [
+                                    {
+                                        "key": "restricted",
+                                        "operator": "DoesNotExist"
+                                    },
+                                    {
+                                        "key": "env",
+                                        "operator": "NotIn",
+                                        "values": ["blocked"]
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }]
+            }
+        }))
+        .unwrap();
+
+        let (gw_state, _, gc_accepted) = crate::reconcilers::gateway::evaluate_gateway(
+            "neg-selector-gw",
+            "gw-ns",
+            1,
+            &gw.spec.gateway_class_name,
+            &gw.spec.listeners,
+            &GatewayTlsState::default(),
+            None,
+            Vec::new(),
+            &store,
+        );
+        assert!(gc_accepted);
+        let gw_key = NamespacedName {
+            namespace: "gw-ns".to_string(),
+            name: "neg-selector-gw".to_string(),
+        };
+        store.gateways.insert(gw_key.clone(), gw_state.clone());
+
+        for (ns, svc) in [
+            ("ns-pending", "svc-pending"),
+            ("ns-restricted", "svc-restricted"),
+            ("ns-blocked", "svc-blocked"),
+        ] {
+            store.endpoints.insert(
+                ServiceKey {
+                    namespace: ns.to_string(),
+                    name: svc.to_string(),
+                    port: 8443,
+                },
+                vec![BackendEndpoint {
+                    address: "10.0.0.40".to_string(),
+                    port: 8443,
+                }],
+            );
+        }
+
+        let make_route = |name: &str, ns: &str, host: &str, svc: &str| {
+            make_tls_route(
+                name,
+                ns,
+                vec![ParentReference {
+                    name: "neg-selector-gw".to_string(),
+                    namespace: Some("gw-ns".to_string()),
+                    section_name: Some("tls-neg".to_string()),
+                    port: Some(8443),
+                    ..Default::default()
+                }],
+                vec![host.to_string()],
+                vec![TLSBackendRef {
+                    name: svc.to_string(),
+                    port: Some(8443),
+                    ..Default::default()
+                }],
+            )
+        };
+
+        let pending_route = make_route(
+            "route-pending",
+            "ns-pending",
+            "pending.example.com",
+            "svc-pending",
+        );
+        let pending_key = NamespacedName {
+            namespace: "ns-pending".to_string(),
+            name: "route-pending".to_string(),
+        };
+
+        // 1. Cache miss: `ns-pending` is not yet in `store.namespace_labels`.
+        // Even though the selector uses DoesNotExist + NotIn, it must NOT
+        // fabricate an empty map and admit the route before the Namespace arrives.
+        reconcile_tls_route_inner(&pending_route, &store).unwrap();
+        {
+            let stored = store.tls_routes.get(&pending_key).unwrap();
+            assert!(
+                !stored.parent_refs[0].accepted,
+                "cache miss must defer DoesNotExist/NotIn acceptance until Namespace labels are cached"
+            );
+            assert_eq!(
+                stored.parent_refs[0].reject_reason.as_deref(),
+                Some("NotAllowedByListeners")
+            );
+        }
+        assert!(
+            crate::compiler::compile_config(&store)
+                .tls_passthrough_routes
+                .is_empty(),
+            "cache miss must compile zero routes"
+        );
+        assert_eq!(
+            crate::reconcilers::gateway::count_attached_tls_routes(
+                &store,
+                &gw_key,
+                &gw_state.listeners[0]
+            ),
+            0,
+            "cache miss must report zero attached routes"
+        );
+
+        // Defense-in-depth: even if stored parent_refs were previously accepted
+        // (e.g. Namespace removed later), compiler & status counter must exclude it on cache miss.
+        if let Some(mut entry) = store.tls_routes.get_mut(&pending_key) {
+            entry.parent_refs[0].accepted = true;
+        }
+        assert!(
+            crate::compiler::compile_config(&store)
+                .tls_passthrough_routes
+                .is_empty(),
+            "compiler must exclude DoesNotExist/NotIn route while Namespace entry is missing"
+        );
+        assert_eq!(
+            crate::reconcilers::gateway::count_attached_tls_routes(
+                &store,
+                &gw_key,
+                &gw_state.listeners[0]
+            ),
+            0,
+            "attachedRoutes counter must exclude DoesNotExist/NotIn route while Namespace entry is missing"
+        );
+
+        // 2. Namespace event caches `ns-pending` with genuinely empty labels (`BTreeMap::new()`).
+        // Now `DoesNotExist` and `NotIn` legitimately hold -> route is accepted, compiled, and counted.
+        store
+            .namespace_labels
+            .insert("ns-pending".to_string(), BTreeMap::new());
+        reconcile_tls_route_inner(&pending_route, &store).unwrap();
+        {
+            let stored = store.tls_routes.get(&pending_key).unwrap();
+            assert!(
+                stored.parent_refs[0].accepted,
+                "cached namespace with genuinely empty labels must satisfy DoesNotExist and NotIn"
+            );
+            assert_eq!(stored.parent_refs[0].reject_reason, None);
+        }
+        let compiled = crate::compiler::compile_config(&store);
+        assert_eq!(compiled.tls_passthrough_routes.len(), 1);
+        assert_eq!(
+            compiled.tls_passthrough_routes[0].sni_hostnames,
+            vec!["pending.example.com"]
+        );
+        assert_eq!(
+            crate::reconcilers::gateway::count_attached_tls_routes(
+                &store,
+                &gw_key,
+                &gw_state.listeners[0]
+            ),
+            1
+        );
+
+        // 3. Cached namespaces violating DoesNotExist (`restricted=yes`) or NotIn (`env=blocked`)
+        // remain rejected, omitted from compiled config, and omitted from attachedRoutes.
+        store.namespace_labels.insert(
+            "ns-restricted".to_string(),
+            BTreeMap::from([("restricted".to_string(), "yes".to_string())]),
+        );
+        store.namespace_labels.insert(
+            "ns-blocked".to_string(),
+            BTreeMap::from([("env".to_string(), "blocked".to_string())]),
+        );
+
+        for (name, ns, host, svc) in [
+            (
+                "route-restricted",
+                "ns-restricted",
+                "restricted.example.com",
+                "svc-restricted",
+            ),
+            (
+                "route-blocked",
+                "ns-blocked",
+                "blocked.example.com",
+                "svc-blocked",
+            ),
+        ] {
+            let route = make_route(name, ns, host, svc);
+            reconcile_tls_route_inner(&route, &store).unwrap();
+            let stored = store
+                .tls_routes
+                .get(&NamespacedName {
+                    namespace: ns.to_string(),
+                    name: name.to_string(),
+                })
+                .unwrap();
+            assert!(!stored.parent_refs[0].accepted);
+            assert_eq!(
+                stored.parent_refs[0].reject_reason.as_deref(),
+                Some("NotAllowedByListeners")
+            );
+        }
+
+        let compiled = crate::compiler::compile_config(&store);
+        assert_eq!(compiled.tls_passthrough_routes.len(), 1);
+        assert_eq!(
+            compiled.tls_passthrough_routes[0].sni_hostnames,
+            vec!["pending.example.com"]
+        );
+        assert_eq!(
+            crate::reconcilers::gateway::count_attached_tls_routes(
+                &store,
+                &gw_key,
+                &gw_state.listeners[0]
+            ),
+            1
+        );
     }
 }

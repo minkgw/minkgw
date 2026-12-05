@@ -174,8 +174,9 @@ pub fn evaluate_listener_set(
             protocol_claims.entry(l.port).or_insert(l.protocol.clone());
         }
 
-        // Parse allowedRoutes. `namespaces.selector.matchLabels` populates
-        // namespace_selector so route reconcilers can filter by ns labels.
+        // Parse allowedRoutes. Preserve the full Kubernetes LabelSelector
+        // (`matchLabels` and `matchExpressions`) so route reconcilers can
+        // filter by namespace labels.
         let allowed_routes = l
             .allowed_routes
             .as_ref()
@@ -185,16 +186,7 @@ pub fn evaluate_listener_set(
                     .as_ref()
                     .and_then(|ns| ns.from.clone())
                     .unwrap_or_else(|| "Same".to_string());
-                let namespace_selector = ar
-                    .namespaces
-                    .as_ref()
-                    .and_then(|ns| ns.selector.as_ref())
-                    .map(|sel| {
-                        sel.match_labels
-                            .as_ref()
-                            .map(|ml| ml.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-                            .unwrap_or_default()
-                    });
+                let namespace_selector = ar.namespaces.as_ref().and_then(|ns| ns.selector.clone());
                 AllowedRoutesState {
                     namespaces_from: from,
                     namespace_selector,
@@ -658,17 +650,12 @@ pub async fn reconcile_listener_set(
             ) {
                 return false;
             }
-            let route_ns_labels = ctx
-                .store
-                .namespace_labels
-                .get(route_ns)
-                .map(|v| v.value().clone())
-                .unwrap_or_default();
+            let route_ns_labels = ctx.store.cached_namespace_labels(route_ns);
             crate::reconcilers::http_route::namespace_allowed(
                 &listener.allowed_routes,
                 route_ns,
                 &ls_namespace,
-                &route_ns_labels,
+                route_ns_labels.as_ref(),
             )
         };
         let mut count = 0i64;
@@ -1047,28 +1034,50 @@ mod tests {
     fn namespace_allowed_selector_matches_labels() {
         use crate::reconcilers::http_route::namespace_allowed;
         use crate::store::AllowedRoutesState;
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
         let allowed = AllowedRoutesState {
             namespaces_from: "Selector".to_string(),
-            namespace_selector: Some(vec![("allowed".to_string(), "ns".to_string())]),
+            namespace_selector: Some(LabelSelector {
+                match_labels: Some(BTreeMap::from([("allowed".to_string(), "ns".to_string())])),
+                match_expressions: None,
+            }),
         };
         let mut labels = BTreeMap::new();
         labels.insert("allowed".to_string(), "ns".to_string());
-        assert!(namespace_allowed(&allowed, "other-ns", "gw-ns", &labels));
+        assert!(namespace_allowed(
+            &allowed,
+            "other-ns",
+            "gw-ns",
+            Some(&labels)
+        ));
 
         let wrong = BTreeMap::new();
-        assert!(!namespace_allowed(&allowed, "other-ns", "gw-ns", &wrong));
+        assert!(!namespace_allowed(
+            &allowed,
+            "other-ns",
+            "gw-ns",
+            Some(&wrong)
+        ));
+        assert!(!namespace_allowed(&allowed, "other-ns", "gw-ns", None));
     }
 
     #[test]
     fn namespace_allowed_selector_empty_labels_match_all() {
         use crate::reconcilers::http_route::namespace_allowed;
         use crate::store::AllowedRoutesState;
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
         let allowed = AllowedRoutesState {
             namespaces_from: "Selector".to_string(),
-            namespace_selector: Some(Vec::new()),
+            namespace_selector: Some(LabelSelector::default()),
         };
         let labels = BTreeMap::new();
-        assert!(namespace_allowed(&allowed, "any-ns", "gw-ns", &labels));
+        assert!(namespace_allowed(
+            &allowed,
+            "any-ns",
+            "gw-ns",
+            Some(&labels)
+        ));
+        assert!(namespace_allowed(&allowed, "any-ns", "gw-ns", None));
     }
 
     #[test]
@@ -1080,7 +1089,243 @@ mod tests {
             namespace_selector: None,
         };
         let labels = BTreeMap::new();
-        assert!(!namespace_allowed(&allowed, "any-ns", "gw-ns", &labels));
+        assert!(!namespace_allowed(
+            &allowed,
+            "any-ns",
+            "gw-ns",
+            Some(&labels)
+        ));
+        assert!(!namespace_allowed(&allowed, "any-ns", "gw-ns", None));
+    }
+
+    #[test]
+    fn namespace_allowed_selector_match_expressions() {
+        use crate::reconcilers::http_route::namespace_allowed;
+        use crate::store::AllowedRoutesState;
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
+            LabelSelector, LabelSelectorRequirement,
+        };
+
+        // Combined In + NotIn + Exists + DoesNotExist + matchLabels
+        let allowed = AllowedRoutesState {
+            namespaces_from: "Selector".to_string(),
+            namespace_selector: Some(LabelSelector {
+                match_labels: Some(BTreeMap::from([("tier".to_string(), "app".to_string())])),
+                match_expressions: Some(vec![
+                    LabelSelectorRequirement {
+                        key: "team".to_string(),
+                        operator: "In".to_string(),
+                        values: Some(vec!["blue".to_string(), "teal".to_string()]),
+                    },
+                    LabelSelectorRequirement {
+                        key: "env".to_string(),
+                        operator: "NotIn".to_string(),
+                        values: Some(vec!["blocked".to_string()]),
+                    },
+                    LabelSelectorRequirement {
+                        key: "tenant".to_string(),
+                        operator: "Exists".to_string(),
+                        values: None,
+                    },
+                    LabelSelectorRequirement {
+                        key: "deprecated".to_string(),
+                        operator: "DoesNotExist".to_string(),
+                        values: None,
+                    },
+                ]),
+            }),
+        };
+
+        let matching = BTreeMap::from([
+            ("tier".to_string(), "app".to_string()),
+            ("team".to_string(), "blue".to_string()),
+            ("tenant".to_string(), "acme".to_string()),
+        ]);
+        // Notice "env" is absent -> NotIn matches
+        assert!(namespace_allowed(
+            &allowed,
+            "ns-ok",
+            "gw-ns",
+            Some(&matching)
+        ));
+
+        // Present env=staging -> NotIn matches
+        let mut with_env = matching.clone();
+        with_env.insert("env".to_string(), "staging".to_string());
+        assert!(namespace_allowed(
+            &allowed,
+            "ns-ok-env",
+            "gw-ns",
+            Some(&with_env)
+        ));
+
+        // env=blocked fails NotIn
+        let mut blocked = matching.clone();
+        blocked.insert("env".to_string(), "blocked".to_string());
+        assert!(!namespace_allowed(
+            &allowed,
+            "ns-blocked",
+            "gw-ns",
+            Some(&blocked)
+        ));
+
+        // team=red fails In
+        let mut wrong_team = matching.clone();
+        wrong_team.insert("team".to_string(), "red".to_string());
+        assert!(!namespace_allowed(
+            &allowed,
+            "ns-red",
+            "gw-ns",
+            Some(&wrong_team)
+        ));
+
+        // Missing tenant fails Exists
+        let mut no_tenant = matching.clone();
+        no_tenant.remove("tenant");
+        assert!(!namespace_allowed(
+            &allowed,
+            "ns-no-tenant",
+            "gw-ns",
+            Some(&no_tenant)
+        ));
+
+        // Present deprecated fails DoesNotExist
+        let mut deprecated = matching.clone();
+        deprecated.insert("deprecated".to_string(), "true".to_string());
+        assert!(!namespace_allowed(
+            &allowed,
+            "ns-deprecated",
+            "gw-ns",
+            Some(&deprecated)
+        ));
+
+        // Cache miss -> rejected even though DoesNotExist and NotIn are present
+        assert!(!namespace_allowed(&allowed, "ns-pending", "gw-ns", None));
+
+        // Invalid/unknown constraints fail closed
+        let unknown_op = AllowedRoutesState {
+            namespaces_from: "Selector".to_string(),
+            namespace_selector: Some(LabelSelector {
+                match_labels: None,
+                match_expressions: Some(vec![LabelSelectorRequirement {
+                    key: "team".to_string(),
+                    operator: "Gt".to_string(),
+                    values: Some(vec!["1".to_string()]),
+                }]),
+            }),
+        };
+        assert!(!namespace_allowed(
+            &unknown_op,
+            "any",
+            "gw-ns",
+            Some(&matching)
+        ));
+
+        let empty_in_values = AllowedRoutesState {
+            namespaces_from: "Selector".to_string(),
+            namespace_selector: Some(LabelSelector {
+                match_labels: None,
+                match_expressions: Some(vec![LabelSelectorRequirement {
+                    key: "team".to_string(),
+                    operator: "NotIn".to_string(),
+                    values: Some(vec![]),
+                }]),
+            }),
+        };
+        assert!(!namespace_allowed(
+            &empty_in_values,
+            "any",
+            "gw-ns",
+            Some(&matching)
+        ));
+
+        let non_empty_exists = AllowedRoutesState {
+            namespaces_from: "Selector".to_string(),
+            namespace_selector: Some(LabelSelector {
+                match_labels: None,
+                match_expressions: Some(vec![LabelSelectorRequirement {
+                    key: "team".to_string(),
+                    operator: "Exists".to_string(),
+                    values: Some(vec!["unexpected".to_string()]),
+                }]),
+            }),
+        };
+        assert!(!namespace_allowed(
+            &non_empty_exists,
+            "any",
+            "gw-ns",
+            Some(&matching)
+        ));
+    }
+
+    #[test]
+    fn namespace_allowed_selector_defers_on_cache_miss_vs_absent_label() {
+        use crate::reconcilers::http_route::namespace_allowed;
+        use crate::store::AllowedRoutesState;
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
+            LabelSelector, LabelSelectorRequirement,
+        };
+
+        let empty = BTreeMap::new();
+
+        let does_not_exist = AllowedRoutesState {
+            namespaces_from: "Selector".to_string(),
+            namespace_selector: Some(LabelSelector {
+                match_labels: None,
+                match_expressions: Some(vec![LabelSelectorRequirement {
+                    key: "restricted".to_string(),
+                    operator: "DoesNotExist".to_string(),
+                    values: None,
+                }]),
+            }),
+        };
+        // Cache miss (`None`) MUST reject rather than fabricate an empty map.
+        assert!(!namespace_allowed(&does_not_exist, "ns-a", "gw-ns", None));
+        // Cached namespace with genuinely absent label matches `DoesNotExist`.
+        assert!(namespace_allowed(
+            &does_not_exist,
+            "ns-a",
+            "gw-ns",
+            Some(&empty)
+        ));
+        let with_restricted = BTreeMap::from([("restricted".to_string(), "1".to_string())]);
+        assert!(!namespace_allowed(
+            &does_not_exist,
+            "ns-a",
+            "gw-ns",
+            Some(&with_restricted)
+        ));
+
+        let not_in = AllowedRoutesState {
+            namespaces_from: "Selector".to_string(),
+            namespace_selector: Some(LabelSelector {
+                match_labels: None,
+                match_expressions: Some(vec![LabelSelectorRequirement {
+                    key: "env".to_string(),
+                    operator: "NotIn".to_string(),
+                    values: Some(vec!["blocked".to_string()]),
+                }]),
+            }),
+        };
+        assert!(!namespace_allowed(&not_in, "ns-b", "gw-ns", None));
+        assert!(namespace_allowed(&not_in, "ns-b", "gw-ns", Some(&empty)));
+        let staging = BTreeMap::from([("env".to_string(), "staging".to_string())]);
+        assert!(namespace_allowed(&not_in, "ns-b", "gw-ns", Some(&staging)));
+        let blocked = BTreeMap::from([("env".to_string(), "blocked".to_string())]);
+        assert!(!namespace_allowed(&not_in, "ns-b", "gw-ns", Some(&blocked)));
+
+        // Unconstrained empty LabelSelector matches even before cache warms.
+        let empty_selector = AllowedRoutesState {
+            namespaces_from: "Selector".to_string(),
+            namespace_selector: Some(LabelSelector::default()),
+        };
+        assert!(namespace_allowed(&empty_selector, "ns-c", "gw-ns", None));
+        assert!(namespace_allowed(
+            &empty_selector,
+            "ns-c",
+            "gw-ns",
+            Some(&empty)
+        ));
     }
 
     #[test]
