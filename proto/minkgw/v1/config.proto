@@ -75,6 +75,8 @@ message Listener {
   // Frontend client certificate validation (Gateway `spec.tls.frontend`),
   // HTTPS listeners only. Absent = clients are not asked for a certificate.
   optional ClientValidation client_validation = 8;
+  // Ordered pre-routing ExternalAuth filters (GEP-5224 `listeners[].filters.requests`).
+  repeated ExternalAuthConfig external_auth_filters = 9;
 }
 
 message TlsCertRef {
@@ -169,10 +171,27 @@ message RouteConfig {
   // "" (proto3 default) means fall back to `host` for backward compatibility.
   string route_hostname = 47;
 
+  // Ordered post-routing ExternalAuth filters (GEP-1494 `HTTPRouteRule.filters`).
+  repeated ExternalAuthConfig external_auth_filters = 48;
+
   // Removed: policy-CRD fields (connect timeouts, rate limit, circuit breaker,
   // connection cap, auth, IP allowlist, body limit, retry_on, ext auth), the
   // AI gateway fields and the deprecated single mirror_backend.
   reserved 5, 11, 12, 13, 21, 25, 29, 30, 31, 36 to 44;
+}
+
+// External authorization filter configuration (GEP-5224 listener pre-routing
+// and GEP-1494 HTTPRouteRule post-routing).
+message ExternalAuthConfig {
+  string protocol = 1;                  // "GRPC" (or "HTTP" when enabled)
+  string service_name = 2;              // Resolved backend Service name (empty => fail-closed sentinel)
+  uint32 port = 3;                      // Backend Service port
+  repeated string allowed_request_headers = 4;   // Empty => all headers (GRPC) or mandatory set (HTTP)
+  repeated string allowed_response_headers = 5;  // HTTP mode only
+  string http_path_prefix = 6;          // HTTP mode only
+  uint32 forward_body_max_size = 7;     // 0 => do not buffer/forward body
+  bool fail_closed_invalid = 8;         // True when filter failed controller validation (always reject)
+  string service_namespace = 9;         // Namespace of backendRef Service (always populated when valid)
 }
 
 message PathRule {

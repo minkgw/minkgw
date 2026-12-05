@@ -408,6 +408,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     gateway_namespace: gw_ns.clone(),
                     gateway_name: gw_name.clone(),
                     client_validation,
+                    external_auth_filters: vec![],
                 });
             }
         }

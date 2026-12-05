@@ -2157,21 +2157,25 @@ mod tests {
 
     #[test]
     fn test_schema_version_compatible() {
-        assert!(is_schema_compatible("2.0.0"));
-        assert!(is_schema_compatible("2.1.0"));
-        assert!(is_schema_compatible("2.99.0"));
+        assert!(is_schema_compatible("3.0.0"));
+        assert!(is_schema_compatible("3.1.0"));
+        assert!(is_schema_compatible("3.99.0"));
     }
 
     #[test]
     fn test_schema_version_incompatible() {
         assert!(!is_schema_compatible("1.0.0"));
         assert!(!is_schema_compatible("1.9.0"));
-        assert!(!is_schema_compatible("3.0.0"));
+        assert!(!is_schema_compatible("2.0.0"));
+        assert!(!is_schema_compatible("2.1.0"));
+        assert!(!is_schema_compatible("4.0.0"));
         assert!(!is_schema_compatible("0.1.0"));
         assert!(!is_schema_compatible(""));
-        // Verify a 1.x dataplane rejects a 2.0.0 snapshot carrying BackendTlsConfig.invalid.
-        assert!(!is_schema_compatible_for_major("2.0.0", "1"));
+        // Verify 1.x and TLS-only 2.x dataplanes reject 3.0.0 snapshots carrying ExternalAuthConfig.
+        assert!(!is_schema_compatible_for_major("3.0.0", "1"));
+        assert!(!is_schema_compatible_for_major("3.0.0", "2"));
         assert!(is_schema_compatible_for_major("1.0.0", "1"));
+        assert!(is_schema_compatible_for_major("2.0.0", "2"));
     }
 
     // -----------------------------------------------------------------------
@@ -5075,6 +5079,7 @@ mod tests {
                 gateway_namespace: String::new(),
                 gateway_name: String::new(),
                 client_validation: None,
+                external_auth_filters: vec![],
             }],
             ..Default::default()
         };
@@ -5109,6 +5114,7 @@ mod tests {
                 gateway_namespace: String::new(),
                 gateway_name: String::new(),
                 client_validation: None,
+                external_auth_filters: vec![],
             }],
             ..Default::default()
         };
@@ -6270,6 +6276,7 @@ mod tests {
             gateway_namespace: "ns".to_string(),
             gateway_name: "gw".to_string(),
             client_validation: cv,
+            external_auth_filters: vec![],
         }
     }
 

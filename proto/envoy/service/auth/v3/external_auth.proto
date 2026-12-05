@@ -1,0 +1,83 @@
+syntax = "proto3";
+
+package envoy.service.auth.v3;
+
+import "envoy/config/core/v3/base.proto";
+import "envoy/service/auth/v3/attribute_context.proto";
+import "envoy/type/v3/http_status.proto";
+import "google/rpc/status.proto";
+
+// A generic interface for performing authorization check on incoming requests to
+// a networked service.
+service Authorization {
+  // Performs authorization check based on the attributes associated with the
+  // incoming request, and returns status `OK` or not `OK`.
+  rpc Check(CheckRequest) returns (CheckResponse);
+}
+
+message CheckRequest {
+  // The request attributes.
+  AttributeContext attributes = 1;
+}
+
+// HTTP attributes for a denied response.
+message DeniedHttpResponse {
+  // This field allows the authorization service to send an HTTP response status
+  // code to the downstream client. If not set, Envoy sends `403 Forbidden` HTTP
+  // status code by default.
+  envoy.type.v3.HttpStatus status = 1;
+
+  // This field allows the authorization service to send HTTP response headers
+  // to the downstream client. Note that the `append` field in `HeaderValueOption`
+  // defaults to false when used in this message.
+  repeated envoy.config.core.v3.HeaderValueOption headers = 2;
+
+  // This field allows the authorization service to send a response body data
+  // to the downstream client.
+  string body = 3;
+}
+
+// HTTP attributes for an OK response.
+message OkHttpResponse {
+  // HTTP entity headers in addition to the original request headers.
+  repeated envoy.config.core.v3.HeaderValueOption headers = 2;
+
+  // Deprecated `dynamic_metadata`.
+  reserved 3;
+
+  // HTTP entity headers to remove from the original request before dispatching
+  // it to the upstream.
+  repeated string headers_to_remove = 5;
+
+  // This field allows the authorization service to send HTTP response headers
+  // to the downstream client on success.
+  repeated envoy.config.core.v3.HeaderValueOption response_headers_to_add = 6;
+
+  // Query parameters to set (and overwrite) on the original request.
+  repeated envoy.config.core.v3.QueryParameter query_parameters_to_set = 7;
+
+  // Query parameter names to remove from the original request.
+  repeated string query_parameters_to_remove = 8;
+}
+
+// Intended for gRPC and Network Authorization servers `only`.
+message CheckResponse {
+  // Status `OK` allows the request. Any other status indicates the request should
+  // be denied.
+  google.rpc.Status status = 1;
+
+  // An message that contains HTTP response attributes.
+  oneof http_response {
+    // Supplies http attributes for a denied response.
+    DeniedHttpResponse denied_response = 2;
+
+    // Supplies http attributes for an ok response.
+    OkHttpResponse ok_response = 3;
+
+    // Supplies HTTP attributes for an error response.
+    DeniedHttpResponse error_response = 5;
+  }
+
+  // `dynamic_metadata` is reserved (not propagated in initial implementation).
+  reserved 4;
+}

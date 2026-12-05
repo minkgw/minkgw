@@ -1,0 +1,61 @@
+syntax = "proto3";
+
+package envoy.config.core.v3;
+
+import "google/protobuf/wrappers.proto";
+
+// Header name/value pair.
+message HeaderValue {
+  // Header name.
+  string key = 1;
+
+  // Header value.
+  string value = 2;
+
+  // Header value is encoded as bytes.
+  bytes raw_value = 3;
+}
+
+// Header name/value pair plus option to control append behavior.
+message HeaderValueOption {
+  // Describes the supported actions types for header append action.
+  enum HeaderAppendAction {
+    // If the header already exists, this action will append the specified value.
+    APPEND_IF_EXISTS_OR_ADD = 0;
+
+    // If the header already exists, this will be a no-op.
+    ADD_IF_ABSENT = 1;
+
+    // If the header already exists, it will be overwritten.
+    OVERWRITE_IF_EXISTS_OR_ADD = 2;
+
+    // If the header already exists, it will be overwritten. If absent, no-op.
+    OVERWRITE_IF_EXISTS = 3;
+  }
+
+  // Header name/value pair that this option applies to.
+  HeaderValue header = 1;
+
+  // Deprecated in favor of `append_action`.
+  google.protobuf.BoolValue append = 2 [deprecated = true];
+
+  // Describes the action taken to append/overwrite a header value for an existing header.
+  HeaderAppendAction append_action = 3;
+
+  // Is true if empty values are allowed.
+  bool keep_empty_value = 4;
+}
+
+// Wrapper for a set of headers.
+message HeaderMap {
+  repeated HeaderValue headers = 1;
+}
+
+// Query parameter name/value pair.
+message QueryParameter {
+  // The key of the query parameter. Case sensitive.
+  string key = 1;
+
+  // The value of the query parameter.
+  string value = 2;
+}
