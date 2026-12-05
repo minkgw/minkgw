@@ -464,6 +464,7 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
         cargo_config = tomllib.loads(self._read(".cargo", "config.toml"))
         coverage_alias = cargo_config.get("alias", {}).get("coverage", "")
         self.assertIn("llvm-cov --workspace", coverage_alias)
+        self.assertIn("--fail-under-lines", coverage_alias)
 
         ci_checks = self._read(".github", "workflows", "ci-checks.yml")
         self._assert_contains(ci_checks, "tool: cargo-llvm-cov@0.9.2", "ci-checks.yml cargo-llvm-cov pin")
