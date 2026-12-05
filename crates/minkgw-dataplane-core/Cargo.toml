@@ -32,6 +32,8 @@ arrayvec = { workspace = true }
 rcgen = "0.14"
 rand = "0.10"
 zeroize = { version = "1", features = ["derive"] }
+tower = { workspace = true }
+hyper-util = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
