@@ -557,7 +557,13 @@ impl ProxyService {
         // pass through untouched, no string round-trip. A URL rewrite is the
         // one case that re-parses.
         let mut uri = match &plan.rewrite_path {
-            Some(path) => format!("http://{backend}{path}").parse().unwrap_or(uri),
+            Some(path) => {
+                let rewritten = match uri.query() {
+                    Some(q) => format!("http://{backend}{path}?{q}"),
+                    None => format!("http://{backend}{path}"),
+                };
+                rewritten.parse().unwrap_or(uri)
+            }
             None => uri,
         };
         uri.set_scheme(if use_tls {
@@ -1387,6 +1393,7 @@ mod tests {
                     response_headers_set: Arc::new(Vec::new()),
                     response_headers_remove: Arc::new(Vec::new()),
                     unresolved_filter,
+                    url_rewrite: None,
                 }
             };
 
@@ -1555,5 +1562,160 @@ mod tests {
         assert_eq!(ext_split_ok, 1);
         assert_eq!(ext_split_500, 1);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn http1_backend_url_rewrite_preserves_query_and_rewrites_host_end_to_end() {
+        use minkgw_dataplane_core::outlier::{OutlierConfig, Outliers};
+        use minkgw_dataplane_core::pool::Pool;
+        use minkgw_dataplane_core::router::{
+            HostRoutes, ListenerBucket, PathRoute, ProxySnapshot, UrlRewriteConfig,
+            WeightedBackendEntry,
+        };
+        use minkgw_dataplane_core::types::PathMatchType;
+        use rama::http::server::HttpServer;
+        use rama::rt::Executor;
+        use rama::service::service_fn;
+        use rama::tcp::TcpStream;
+        use tokio::net::TcpListener;
+
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let captured_bg = Arc::clone(&captured);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let server =
+                HttpServer::auto(Executor::default()).service(service_fn(move |req: Request| {
+                    let captured = Arc::clone(&captured_bg);
+                    async move {
+                        let path = req
+                            .uri()
+                            .path()
+                            .map(|p| p.as_encoded_str())
+                            .unwrap_or_default();
+                        let pq = match req.uri().query().map(|q| q.as_encoded_str()) {
+                            Some(q) => format!("{path}?{q}"),
+                            None => path.into_owned(),
+                        };
+                        let host = req
+                            .headers()
+                            .get("host")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string();
+                        captured.lock().await.push((pq, host));
+                        Ok::<_, std::convert::Infallible>(Response::new(Body::from("ok")))
+                    }
+                }));
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let svc = server.clone();
+                tokio::spawn(async move {
+                    let _ = svc.serve(TcpStream::new(stream)).await;
+                });
+            }
+        });
+
+        let route = PathRoute {
+            path: Arc::from("/prefix"),
+            match_type: PathMatchType::Prefix,
+            service_namespace: Arc::from("ns"),
+            service_name: Arc::from("svc-a"),
+            port: addr.port(),
+            max_retries: 0,
+            upstream_tls: false,
+            upstream_sni: Arc::from(""),
+            upstream_verify: false,
+            protocol: BackendProtocol::Http,
+            request_headers_add: Arc::new(Vec::new()),
+            request_headers_set: Arc::new(Vec::new()),
+            request_headers_remove: Arc::new(Vec::new()),
+            response_headers_add: Arc::new(Vec::new()),
+            response_headers_set: Arc::new(Vec::new()),
+            response_headers_remove: Arc::new(Vec::new()),
+            header_matches: Vec::new(),
+            method_match: None,
+            query_param_matches: Vec::new(),
+            redirect: None,
+            url_rewrite: None,
+            listener_name: Arc::from("http"),
+            mirror_backends: Vec::new(),
+            weighted_backends: vec![WeightedBackendEntry {
+                service_namespace: Arc::from("ns"),
+                service_name: Arc::from("svc-a"),
+                port: addr.port(),
+                weight: 1,
+                request_headers_add: Arc::new(Vec::new()),
+                request_headers_set: Arc::new(Vec::new()),
+                request_headers_remove: Arc::new(Vec::new()),
+                response_headers_add: Arc::new(Vec::new()),
+                response_headers_set: Arc::new(Vec::new()),
+                response_headers_remove: Arc::new(Vec::new()),
+                unresolved_filter: false,
+                url_rewrite: Some(UrlRewriteConfig {
+                    hostname: Some(Arc::from("backend.internal")),
+                    path: Some("/rewritten-prefix".to_string()),
+                    path_type: "ReplacePrefixMatch".to_string(),
+                }),
+            }],
+            request_timeout: None,
+            backend_request_timeout: None,
+            cors: None,
+            retry_codes: Arc::new(Vec::new()),
+            total_weight: 1,
+            unresolved_filter: false,
+        };
+
+        let host_routes = HostRoutes {
+            exact_map: std::iter::empty().collect(),
+            rules: vec![route],
+            catch_all: None,
+        };
+        let bucket = ListenerBucket {
+            listener_hostname: Arc::from(""),
+            exact: [("example.com".to_string(), host_routes)]
+                .into_iter()
+                .collect(),
+            domain_wildcards: std::iter::empty().collect(),
+            catch_all: None,
+        };
+
+        let mut snapshot = ProxySnapshot::default();
+        snapshot.listeners_by_port.insert(80, vec![bucket]);
+        snapshot.namespaced_lbs.insert(
+            (Arc::from("ns"), Arc::from("svc-a"), addr.port()),
+            Arc::new(Pool::new([addr])),
+        );
+
+        let slot = SnapshotSlot::default();
+        slot.store(Arc::new(snapshot));
+        let proxy = ProxyService::new(
+            slot,
+            test_metrics(),
+            Arc::new(Outliers::new(OutlierConfig::default())),
+            Upstream::new(Executor::default()),
+        );
+
+        let req = Request::builder()
+            .method("GET")
+            .version(Version::HTTP_11)
+            .uri("http://example.com/prefix/original?a=1&b=2")
+            .header("host", "example.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp = proxy.handle(req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let got = captured.lock().await;
+        assert_eq!(
+            got.as_slice(),
+            &[(
+                "/rewritten-prefix/original?a=1&b=2".to_string(),
+                "backend.internal".to_string(),
+            )]
+        );
     }
 }

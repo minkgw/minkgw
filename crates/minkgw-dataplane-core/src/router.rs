@@ -67,7 +67,7 @@ pub const DEFAULT_MAX_REQUEST_BODY_BYTES: u64 = 10 * 1024 * 1024;
 // Internal types
 // ---------------------------------------------------------------------------
 
-/// A weighted backend with optional per-backend request and response header mutations.
+/// A weighted backend with optional per-backend header mutations and URL rewrite.
 #[derive(Clone)]
 pub struct WeightedBackendEntry {
     pub service_namespace: Arc<str>,
@@ -81,6 +81,7 @@ pub struct WeightedBackendEntry {
     pub response_headers_set: Arc<Vec<(HeaderName, HeaderValue)>>,
     pub response_headers_remove: Arc<Vec<HeaderName>>,
     pub unresolved_filter: bool,
+    pub url_rewrite: Option<UrlRewriteConfig>,
 }
 
 /// Configuration for HTTP redirect responses (3xx).
@@ -279,9 +280,13 @@ impl PathRoute {
         self.redirect.is_some()
     }
 
-    /// Applies URL rewrite to the given path, returning the rewritten path if applicable.
-    pub fn rewrite_path(&self, original_path: &str) -> Option<String> {
-        let rewrite = self.url_rewrite.as_ref()?;
+    /// Applies URL rewrite to the given path using `rewrite`, returning the
+    /// rewritten path if `rewrite` specifies a path replacement.
+    pub fn rewrite_path_with(
+        &self,
+        rewrite: &UrlRewriteConfig,
+        original_path: &str,
+    ) -> Option<String> {
         let new_path = rewrite.path.as_ref()?;
         match rewrite.path_type.as_str() {
             "ReplaceFullPath" => Some(new_path.clone()),
@@ -306,6 +311,12 @@ impl PathRoute {
             }
             _ => None,
         }
+    }
+
+    /// Applies URL rewrite to the given path, returning the rewritten path if applicable.
+    pub fn rewrite_path(&self, original_path: &str) -> Option<String> {
+        let rewrite = self.url_rewrite.as_ref()?;
+        self.rewrite_path_with(rewrite, original_path)
     }
 
     /// Returns the rewrite hostname if URL rewrite is configured with a hostname.
@@ -2285,6 +2296,7 @@ mod tests {
             response_headers_set: Arc::new(Vec::new()),
             response_headers_remove: Arc::new(Vec::new()),
             unresolved_filter: false,
+            url_rewrite: None,
         }
     }
 

@@ -797,6 +797,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                                     request_headers: wb_req_headers,
                                     response_headers: wb_resp_headers,
                                     unresolved_filter: backend_unresolved,
+                                    url_rewrite: None,
                                 }
                             })
                             .collect()
@@ -1362,6 +1363,7 @@ fn compile_l4_routes(
                         request_headers: None,
                         response_headers: None,
                         unresolved_filter: false,
+                        url_rewrite: None,
                     })
                     .collect(),
                 gateway_namespace: c.listener_key.0.clone(),
@@ -1547,6 +1549,25 @@ fn filters_to_response_header_mutation(filters: &[HTTPFilterState]) -> Option<He
     None
 }
 
+/// Convert a URLRewrite filter state into a UrlRewriteFilter proto.
+fn filters_to_url_rewrite(filters: &[HTTPFilterState]) -> Option<UrlRewriteFilter> {
+    for filter in filters {
+        if let HTTPFilterState::URLRewrite {
+            hostname,
+            path,
+            path_type,
+        } = filter
+        {
+            return Some(UrlRewriteFilter {
+                hostname: hostname.clone().unwrap_or_default(),
+                path: path.clone().unwrap_or_default(),
+                path_type: path_type.clone().unwrap_or_default(),
+            });
+        }
+    }
+    None
+}
+
 /// Gateway API spec: multiple match entries within a rule's `matches` array
 /// are OR'd — each match entry produces its own RouteConfig(s). Multiple
 /// fields within a single match entry (path + headers + method + query params)
@@ -1685,6 +1706,7 @@ fn compile_http_rule(
                         request_headers: None,
                         response_headers: None,
                         unresolved_filter: true,
+                        url_rewrite: None,
                     }
                 } else {
                     WeightedBackend {
@@ -1695,6 +1717,7 @@ fn compile_http_rule(
                         request_headers: filters_to_request_header_mutation(&b.filters),
                         response_headers: filters_to_response_header_mutation(&b.filters),
                         unresolved_filter: false,
+                        url_rewrite: filters_to_url_rewrite(&b.filters),
                     }
                 }
             })
@@ -9312,6 +9335,224 @@ mod tests {
                 .get("X-Good-Backend")
                 .map(String::as_str),
             Some("ok")
+        );
+    }
+
+    #[test]
+    fn test_compile_http_backend_ref_url_rewrite() {
+        let store = ConfigStore::new();
+        let gw_key = NamespacedName {
+            namespace: "default".to_string(),
+            name: "gw".to_string(),
+        };
+        store.gateways.insert(
+            gw_key,
+            GatewayState {
+                name: "gw".to_string(),
+                namespace: "default".to_string(),
+                generation: 1,
+                allowed_listener_namespaces_from: None,
+                allowed_listener_match_labels: vec![],
+                listeners: vec![ListenerState {
+                    name: "http".to_string(),
+                    port: 80,
+                    protocol: "HTTP".to_string(),
+                    hostname: None,
+                    accepted: true,
+                    conflicted: false,
+                    resolved_refs: true,
+                    allowed_routes: AllowedRoutesState {
+                        namespaces_from: "Same".to_string(),
+                        namespace_selector: None,
+                    },
+                    tls_cert_refs: vec![],
+                    tls_mode: None,
+                }],
+            },
+        );
+
+        let parent_ref = ParentRefState {
+            parent_kind: crate::store::ParentKind::Gateway,
+            gateway_namespace: "default".to_string(),
+            gateway_name: "gw".to_string(),
+            section_name: Some("http".to_string()),
+            port: None,
+            accepted: true,
+            resolved_refs: true,
+            reject_reason: None,
+        };
+
+        store.http_routes.insert(
+            NamespacedName {
+                namespace: "default".to_string(),
+                name: "backend-url-rewrite".to_string(),
+            },
+            HTTPRouteState {
+                namespace: "default".to_string(),
+                hostnames: vec!["example.com".to_string()],
+                parent_refs: vec![parent_ref],
+                rules: vec![
+                    // Single backendRef with ReplaceFullPath
+                    HTTPRouteRuleState {
+                        matches: vec![HTTPRouteMatchState {
+                            path: Some(("/full".to_string(), "Prefix".to_string())),
+                            headers: vec![],
+                            method: None,
+                            query_params: vec![],
+                        }],
+                        filters: vec![],
+                        backend_refs: vec![BackendRefState {
+                            namespace: "default".to_string(),
+                            name: "svc-full".to_string(),
+                            port: 8080,
+                            weight: 1,
+                            filters: vec![HTTPFilterState::URLRewrite {
+                                hostname: None,
+                                path: Some("/rewritten-full".to_string()),
+                                path_type: Some("ReplaceFullPath".to_string()),
+                            }],
+                        }],
+                        request_timeout_ms: None,
+                        backend_request_timeout_ms: None,
+                        retry: None,
+                    },
+                    // Single backendRef with ReplacePrefixMatch + hostname
+                    HTTPRouteRuleState {
+                        matches: vec![HTTPRouteMatchState {
+                            path: Some(("/prefix".to_string(), "Prefix".to_string())),
+                            headers: vec![],
+                            method: None,
+                            query_params: vec![],
+                        }],
+                        filters: vec![],
+                        backend_refs: vec![BackendRefState {
+                            namespace: "default".to_string(),
+                            name: "svc-prefix".to_string(),
+                            port: 8080,
+                            weight: 1,
+                            filters: vec![HTTPFilterState::URLRewrite {
+                                hostname: Some("backend.internal".to_string()),
+                                path: Some("/rewritten-prefix".to_string()),
+                                path_type: Some("ReplacePrefixMatch".to_string()),
+                            }],
+                        }],
+                        request_timeout_ms: None,
+                        backend_request_timeout_ms: None,
+                        retry: None,
+                    },
+                    // Weighted split with distinct per-backend rewrites + unresolved custom filter
+                    HTTPRouteRuleState {
+                        matches: vec![HTTPRouteMatchState {
+                            path: Some(("/split".to_string(), "Prefix".to_string())),
+                            headers: vec![],
+                            method: None,
+                            query_params: vec![],
+                        }],
+                        filters: vec![],
+                        backend_refs: vec![
+                            BackendRefState {
+                                namespace: "default".to_string(),
+                                name: "svc-a".to_string(),
+                                port: 8080,
+                                weight: 1,
+                                filters: vec![HTTPFilterState::URLRewrite {
+                                    hostname: Some("a.internal".to_string()),
+                                    path: Some("/v1".to_string()),
+                                    path_type: Some("ReplacePrefixMatch".to_string()),
+                                }],
+                            },
+                            BackendRefState {
+                                namespace: "default".to_string(),
+                                name: "svc-b".to_string(),
+                                port: 8080,
+                                weight: 2,
+                                filters: vec![HTTPFilterState::URLRewrite {
+                                    hostname: Some("b.internal".to_string()),
+                                    path: Some("/v2".to_string()),
+                                    path_type: Some("ReplaceFullPath".to_string()),
+                                }],
+                            },
+                            BackendRefState {
+                                namespace: "default".to_string(),
+                                name: "svc-bad".to_string(),
+                                port: 8080,
+                                weight: 1,
+                                filters: vec![
+                                    HTTPFilterState::URLRewrite {
+                                        hostname: Some("bad.internal".to_string()),
+                                        path: Some("/bad".to_string()),
+                                        path_type: Some("ReplaceFullPath".to_string()),
+                                    },
+                                    HTTPFilterState::UnresolvedExtensionRef,
+                                ],
+                            },
+                        ],
+                        request_timeout_ms: None,
+                        backend_request_timeout_ms: None,
+                        retry: None,
+                    },
+                ],
+                generation: 1,
+            },
+        );
+
+        let config = compile_config(&store);
+        assert_eq!(config.routes.len(), 3);
+
+        let full = config
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == "/full")
+            .expect("/full route");
+        assert_eq!(full.weighted_backends.len(), 1);
+        let rw_full = full.weighted_backends[0]
+            .url_rewrite
+            .as_ref()
+            .expect("full rewrite");
+        assert_eq!(rw_full.path, "/rewritten-full");
+        assert_eq!(rw_full.path_type, "ReplaceFullPath");
+        assert!(rw_full.hostname.is_empty());
+
+        let prefix = config
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == "/prefix")
+            .expect("/prefix route");
+        assert_eq!(prefix.weighted_backends.len(), 1);
+        let rw_prefix = prefix.weighted_backends[0]
+            .url_rewrite
+            .as_ref()
+            .expect("prefix rewrite");
+        assert_eq!(rw_prefix.hostname, "backend.internal");
+        assert_eq!(rw_prefix.path, "/rewritten-prefix");
+        assert_eq!(rw_prefix.path_type, "ReplacePrefixMatch");
+
+        let split = config
+            .routes
+            .iter()
+            .find(|r| r.paths[0].path == "/split")
+            .expect("/split route");
+        assert_eq!(split.weighted_backends.len(), 3);
+        assert_eq!(
+            split.weighted_backends[0]
+                .url_rewrite
+                .as_ref()
+                .expect("svc-a rewrite")
+                .hostname,
+            "a.internal"
+        );
+        assert_eq!(
+            split.weighted_backends[1]
+                .url_rewrite
+                .as_ref()
+                .expect("svc-b rewrite")
+                .path,
+            "/v2"
+        );
+        assert!(split.weighted_backends[2].unresolved_filter);
+        assert!(
+            split.weighted_backends[2].url_rewrite.is_none(),
+            "unresolved ExtensionRef backend must clear url_rewrite"
         );
     }
 }
