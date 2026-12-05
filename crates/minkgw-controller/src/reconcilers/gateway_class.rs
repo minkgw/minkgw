@@ -32,6 +32,7 @@ const SUPPORTED_FEATURES: &[&str] = &[
     "HTTPRouteRequestMirror",
     "HTTPRouteRequestTimeout",
     "HTTPRouteResponseHeaderModifier",
+    "HTTPRouteRetryConnectionError",
     "HTTPRouteSchemeRedirect",
     "TCPRoute",
     "TLSRoute",
