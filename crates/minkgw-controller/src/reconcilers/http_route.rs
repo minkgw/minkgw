@@ -47,7 +47,7 @@ use std::sync::Arc;
 pub(crate) fn bind_to_parents(
     parent_refs: &[ParentReference],
     route_namespace: &str,
-    route_ns_labels: &std::collections::BTreeMap<String, String>,
+    route_ns_labels: Option<&std::collections::BTreeMap<String, String>>,
     route_hostnames: &[String],
     store: &ConfigStore,
 ) -> Vec<ParentRefState> {
@@ -294,13 +294,38 @@ pub(crate) fn hostnames_compatible(
     false
 }
 
+fn selector_has_constraints(
+    selector: &k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector,
+) -> bool {
+    selector
+        .match_labels
+        .as_ref()
+        .is_some_and(|m| !m.is_empty())
+        || selector
+            .match_expressions
+            .as_ref()
+            .is_some_and(|e| !e.is_empty())
+}
+
 /// Evaluate a Kubernetes `LabelSelector` (`matchLabels` and `matchExpressions`)
-/// against a resource's label map. All specified constraints are AND-ed, and an
-/// empty `LabelSelector` matches all resources per Kubernetes semantics.
+/// against a resource's cached label map.
+///
+/// `labels` is `None` on a namespace-cache miss (the Namespace reconciler has
+/// not observed this namespace yet, or it was deleted). A cache miss defers
+/// (rejects) any selector with label constraints so negative operators such as
+/// `DoesNotExist` and `NotIn` never admit a route prematurely against a
+/// fabricated empty map; an unconstrained empty `LabelSelector` matches all
+/// namespaces regardless.
 pub(crate) fn label_selector_matches(
     selector: &k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector,
-    labels: &std::collections::BTreeMap<String, String>,
+    labels: Option<&std::collections::BTreeMap<String, String>>,
 ) -> bool {
+    if !selector_has_constraints(selector) {
+        return true;
+    }
+    let Some(labels) = labels else {
+        return false;
+    };
     if let Some(match_labels) = &selector.match_labels
         && !match_labels
             .iter()
@@ -338,15 +363,16 @@ pub(crate) fn label_selector_matches(
 
 /// Check if route namespace is allowed by listener's allowedRoutes policy.
 ///
-/// `route_ns_labels` is the label map of the route's own namespace (needed for
-/// `Selector` mode). Callers that don't know labels should pass an empty map —
-/// this correctly rejects cross-namespace routes under `Selector` while leaving
-/// `Same`/`All` unaffected.
+/// `route_ns_labels` is `Some(&map)` when the Namespace reconciler has cached
+/// the route's namespace labels, or `None` on a cache miss (unknown namespace).
+/// Under `Selector` mode, a cache miss rejects any constrained selector until
+/// the Namespace reconciler populates the cache, while leaving `Same`/`All`
+/// and empty selectors unaffected.
 pub(crate) fn namespace_allowed(
     allowed: &crate::store::AllowedRoutesState,
     route_namespace: &str,
     gateway_namespace: &str,
-    route_ns_labels: &std::collections::BTreeMap<String, String>,
+    route_ns_labels: Option<&std::collections::BTreeMap<String, String>>,
 ) -> bool {
     match allowed.namespaces_from.as_str() {
         "Same" => route_namespace == gateway_namespace,
@@ -805,21 +831,16 @@ pub async fn reconcile_http_route(
     let store = &ctx.store;
 
     // Read route's namespace labels from the store cache (populated by the
-    // Namespace reconciler). Empty when the Namespace reconciler hasn't seen
-    // this namespace yet — Selector mode then rejects until the cache warms
-    // up. Labels changes trigger change_notify which requeues this route.
-    let route_ns_labels: std::collections::BTreeMap<String, String> = ctx
-        .store
-        .namespace_labels
-        .get(namespace)
-        .map(|v| v.value().clone())
-        .unwrap_or_default();
+    // Namespace reconciler). `None` means the Namespace reconciler hasn't seen
+    // this namespace yet — Selector mode defers label-constrained selectors
+    // until labels are cached. Changes trigger notify_change which requeues.
+    let route_ns_labels = ctx.store.cached_namespace_labels(namespace);
 
     // Validate parentRef bindings
     let mut parent_refs = bind_to_parents(
         &route.spec.parent_refs,
         namespace,
-        &route_ns_labels,
+        route_ns_labels.as_ref(),
         &hostnames,
         store,
     );
@@ -1191,13 +1212,7 @@ mod tests {
         store.gateways.insert(key, gw);
 
         let refs = vec![make_parent_ref("my-gw", None, None)];
-        let result = bind_to_parents(
-            &refs,
-            "default",
-            &std::collections::BTreeMap::new(),
-            &[],
-            &store,
-        );
+        let result = bind_to_parents(&refs, "default", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(result[0].accepted);
@@ -1215,13 +1230,7 @@ mod tests {
         store.gateways.insert(key, gw);
 
         let refs = vec![make_parent_ref("my-gw", Some("infra"), None)];
-        let result = bind_to_parents(
-            &refs,
-            "app-ns",
-            &std::collections::BTreeMap::new(),
-            &[],
-            &store,
-        );
+        let result = bind_to_parents(&refs, "app-ns", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -1244,13 +1253,7 @@ mod tests {
         store.gateways.insert(key, gw);
 
         let refs = vec![make_parent_ref("my-gw", None, Some("https"))];
-        let result = bind_to_parents(
-            &refs,
-            "default",
-            &std::collections::BTreeMap::new(),
-            &[],
-            &store,
-        );
+        let result = bind_to_parents(&refs, "default", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(result[0].accepted);
@@ -1268,13 +1271,7 @@ mod tests {
         store.gateways.insert(key, gw);
 
         let refs = vec![make_parent_ref("my-gw", None, Some("nonexistent"))];
-        let result = bind_to_parents(
-            &refs,
-            "default",
-            &std::collections::BTreeMap::new(),
-            &[],
-            &store,
-        );
+        let result = bind_to_parents(&refs, "default", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -1288,13 +1285,7 @@ mod tests {
         let store = ConfigStore::new();
 
         let refs = vec![make_parent_ref("missing-gw", None, None)];
-        let result = bind_to_parents(
-            &refs,
-            "default",
-            &std::collections::BTreeMap::new(),
-            &[],
-            &store,
-        );
+        let result = bind_to_parents(&refs, "default", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(!result[0].accepted);
@@ -1311,13 +1302,7 @@ mod tests {
         store.gateways.insert(key, gw);
 
         let refs = vec![make_parent_ref("my-gw", Some("infra"), None)];
-        let result = bind_to_parents(
-            &refs,
-            "other-ns",
-            &std::collections::BTreeMap::new(),
-            &[],
-            &store,
-        );
+        let result = bind_to_parents(&refs, "other-ns", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -1337,13 +1322,7 @@ mod tests {
         store.gateways.insert(key, gw);
 
         let refs = vec![make_parent_ref("tcp-gw", None, None)];
-        let result = bind_to_parents(
-            &refs,
-            "default",
-            &std::collections::BTreeMap::new(),
-            &[],
-            &store,
-        );
+        let result = bind_to_parents(&refs, "default", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -2974,13 +2953,7 @@ mod tests {
             section_name: None,
             port: None,
         }];
-        let result = bind_to_parents(
-            &refs,
-            "gateway-conformance-web-backend",
-            &std::collections::BTreeMap::new(),
-            &[],
-            &store,
-        );
+        let result = bind_to_parents(&refs, "gateway-conformance-web-backend", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -3026,13 +2999,7 @@ mod tests {
             section_name: Some("http1".to_string()), // doesn't match "http"
             port: None,
         }];
-        let result = bind_to_parents(
-            &refs,
-            "gateway-conformance-infra",
-            &std::collections::BTreeMap::new(),
-            &[],
-            &store,
-        );
+        let result = bind_to_parents(&refs, "gateway-conformance-infra", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -3069,13 +3036,7 @@ mod tests {
             None,
             Some(81),
         )];
-        let result = bind_to_parents(
-            &refs,
-            "gateway-conformance-infra",
-            &std::collections::BTreeMap::new(),
-            &[],
-            &store,
-        );
+        let result = bind_to_parents(&refs, "gateway-conformance-infra", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -3113,13 +3074,7 @@ mod tests {
             section_name: None,
             port: None,
         }];
-        let result = bind_to_parents(
-            &refs,
-            "gateway-conformance-infra",
-            &std::collections::BTreeMap::new(),
-            &[],
-            &store,
-        );
+        let result = bind_to_parents(&refs, "gateway-conformance-infra", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -3971,13 +3926,7 @@ mod tests {
             None,
             Some(81), // mismatched port
         )];
-        let result = bind_to_parents(
-            &refs,
-            "gateway-conformance-infra",
-            &std::collections::BTreeMap::new(),
-            &[],
-            &store,
-        );
+        let result = bind_to_parents(&refs, "gateway-conformance-infra", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -4009,13 +3958,7 @@ mod tests {
             None,
             Some(80), // matching port
         )];
-        let result = bind_to_parents(
-            &refs,
-            "gateway-conformance-infra",
-            &std::collections::BTreeMap::new(),
-            &[],
-            &store,
-        );
+        let result = bind_to_parents(&refs, "gateway-conformance-infra", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -4045,13 +3988,7 @@ mod tests {
             None,
             Some(443),
         )];
-        let result = bind_to_parents(
-            &refs,
-            "default",
-            &std::collections::BTreeMap::new(),
-            &[],
-            &store,
-        );
+        let result = bind_to_parents(&refs, "default", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(result[0].accepted);
@@ -4078,13 +4015,7 @@ mod tests {
             None,
             None, // no port filter
         )];
-        let result = bind_to_parents(
-            &refs,
-            "default",
-            &std::collections::BTreeMap::new(),
-            &[],
-            &store,
-        );
+        let result = bind_to_parents(&refs, "default", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(

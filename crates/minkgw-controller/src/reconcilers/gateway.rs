@@ -821,11 +821,7 @@ pub(crate) fn count_attached_tls_routes(
         .iter()
         .filter(|entry| {
             let route = entry.value();
-            let route_ns_labels = store
-                .namespace_labels
-                .get(&route.namespace)
-                .map(|v| v.value().clone())
-                .unwrap_or_default();
+            let route_ns_labels = store.cached_namespace_labels(&route.namespace);
             route.parent_refs.iter().any(|pr| {
                 pr.gateway_namespace == gateway_key.namespace
                     && pr.gateway_name == gateway_key.name
@@ -836,7 +832,7 @@ pub(crate) fn count_attached_tls_routes(
                         pr.port,
                         &route.namespace,
                         &gateway_key.namespace,
-                        &route_ns_labels,
+                        route_ns_labels.as_ref(),
                         &route.hostnames,
                     )
             })
@@ -1032,17 +1028,13 @@ pub async fn reconcile_gateway(
                             // case Selector rejects, which is fine: the Gateway
                             // will re-reconcile once labels land and the route is
                             // accepted upstream.
-                            let route_ns_labels = ctx
-                                .store
-                                .namespace_labels
-                                .get(&route.namespace)
-                                .map(|v| v.value().clone())
-                                .unwrap_or_default();
+                            let route_ns_labels =
+                                ctx.store.cached_namespace_labels(&route.namespace);
                             crate::reconcilers::http_route::namespace_allowed(
                                 &li.allowed_routes,
                                 &route.namespace,
                                 &gateway_key.namespace,
-                                &route_ns_labels,
+                                route_ns_labels.as_ref(),
                             )
                         } else {
                             false
@@ -1115,17 +1107,13 @@ pub async fn reconcile_gateway(
                                 if pr.port.is_some_and(|p| p != li.port) {
                                     return false;
                                 }
-                                let route_ns_labels = ctx
-                                    .store
-                                    .namespace_labels
-                                    .get(&route.namespace)
-                                    .map(|v| v.value().clone())
-                                    .unwrap_or_default();
+                                let route_ns_labels =
+                                    ctx.store.cached_namespace_labels(&route.namespace);
                                 crate::reconcilers::http_route::namespace_allowed(
                                     &li.allowed_routes,
                                     &route.namespace,
                                     &gateway_key.namespace,
-                                    &route_ns_labels,
+                                    route_ns_labels.as_ref(),
                                 )
                             })
                         })
@@ -2364,16 +2352,12 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                     ) {
                         return false;
                     }
-                    let route_ns_labels = store
-                        .namespace_labels
-                        .get(&route.namespace)
-                        .map(|v| v.value().clone())
-                        .unwrap_or_default();
+                    let route_ns_labels = store.cached_namespace_labels(&route.namespace);
                     crate::reconcilers::http_route::namespace_allowed(
                         &listener.allowed_routes,
                         &route.namespace,
                         &gateway_key.namespace,
-                        &route_ns_labels,
+                        route_ns_labels.as_ref(),
                     )
                 })
             })

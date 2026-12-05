@@ -508,16 +508,12 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                         .map(|ls| ls.namespace.as_str())
                         .unwrap_or(parent_ref.gateway_namespace.as_str()),
                 };
-                let route_ns_labels = store
-                    .namespace_labels
-                    .get(&hr.namespace)
-                    .map(|v| v.value().clone())
-                    .unwrap_or_default();
+                let route_ns_labels = store.cached_namespace_labels(&hr.namespace);
                 if !crate::reconcilers::http_route::namespace_allowed(
                     &listener.allowed_routes,
                     &hr.namespace,
                     gateway_ns,
-                    &route_ns_labels,
+                    route_ns_labels.as_ref(),
                 ) {
                     continue;
                 }
@@ -730,16 +726,12 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                         .map(|ls| ls.namespace.as_str())
                         .unwrap_or(parent_ref.gateway_namespace.as_str()),
                 };
-                let route_ns_labels = store
-                    .namespace_labels
-                    .get(&gr.namespace)
-                    .map(|v| v.value().clone())
-                    .unwrap_or_default();
+                let route_ns_labels = store.cached_namespace_labels(&gr.namespace);
                 if !crate::reconcilers::http_route::namespace_allowed(
                     &listener.allowed_routes,
                     &gr.namespace,
                     gateway_ns,
-                    &route_ns_labels,
+                    route_ns_labels.as_ref(),
                 ) {
                     continue;
                 }
@@ -1051,11 +1043,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     for (_key, tr) in &tls_routes {
         let mut seen_listeners: std::collections::HashSet<(String, String, String)> =
             std::collections::HashSet::new();
-        let route_ns_labels = store
-            .namespace_labels
-            .get(&tr.namespace)
-            .map(|v| v.value().clone())
-            .unwrap_or_default();
+        let route_ns_labels = store.cached_namespace_labels(&tr.namespace);
 
         for parent_ref in tr.parent_refs.iter().filter(|pr| pr.accepted) {
             let gw_key = NamespacedName {
@@ -1073,7 +1061,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     parent_ref.port,
                     &tr.namespace,
                     &gw.namespace,
-                    &route_ns_labels,
+                    route_ns_labels.as_ref(),
                     &tr.hostnames,
                 )
             }) {

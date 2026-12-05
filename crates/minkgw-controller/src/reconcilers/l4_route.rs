@@ -106,7 +106,7 @@ fn bind_to_parents_l4(
     protocol: &str,
     parent_refs: &[ParentReference],
     route_namespace: &str,
-    route_ns_labels: &std::collections::BTreeMap<String, String>,
+    route_ns_labels: Option<&std::collections::BTreeMap<String, String>>,
     store: &ConfigStore,
 ) -> Vec<ParentRefState> {
     let mut results = Vec::new();
@@ -210,16 +210,12 @@ pub fn reconcile_l4_route_inner<K: L4Route>(
     // Bind to parent Gateways (listeners of this kind's protocol only). Route
     // namespace labels come from the Namespace reconciler cache for
     // `namespaces.from: Selector`.
-    let route_ns_labels = store
-        .namespace_labels
-        .get(namespace)
-        .map(|v| v.value().clone())
-        .unwrap_or_default();
+    let route_ns_labels = store.cached_namespace_labels(namespace);
     let mut parent_refs = bind_to_parents_l4(
         K::PROTOCOL,
         route.parent_refs(),
         namespace,
-        &route_ns_labels,
+        route_ns_labels.as_ref(),
         store,
     );
 
@@ -528,7 +524,7 @@ mod tests {
     fn bind_to_parents_tcp(
         parent_refs: &[ParentReference],
         route_namespace: &str,
-        route_ns_labels: &std::collections::BTreeMap<String, String>,
+        route_ns_labels: Option<&std::collections::BTreeMap<String, String>>,
         store: &ConfigStore,
     ) -> Vec<ParentRefState> {
         bind_to_parents_l4("TCP", parent_refs, route_namespace, route_ns_labels, store)
@@ -559,7 +555,7 @@ mod tests {
                 ..Default::default()
             }],
             "default",
-            &std::collections::BTreeMap::new(),
+            None,
             &store,
         );
         assert_eq!(parents.len(), 1);
@@ -588,7 +584,7 @@ mod tests {
                 ..Default::default()
             }],
             "default",
-            &std::collections::BTreeMap::new(),
+            None,
             &store,
         );
         assert_eq!(parents.len(), 1);
@@ -617,7 +613,6 @@ mod tests {
                 ],
             ),
         );
-        let labels = std::collections::BTreeMap::new();
         // port only
         let p = bind_to_parents_tcp(
             &[ParentReference {
@@ -626,7 +621,7 @@ mod tests {
                 ..Default::default()
             }],
             "default",
-            &labels,
+            None,
             &store,
         );
         assert!(p[0].accepted && p[0].reject_reason.is_none(), "{:?}", p[0]);
@@ -639,7 +634,7 @@ mod tests {
                 ..Default::default()
             }],
             "default",
-            &labels,
+            None,
             &store,
         );
         assert!(p[0].accepted);
@@ -652,7 +647,7 @@ mod tests {
                 ..Default::default()
             }],
             "default",
-            &labels,
+            None,
             &store,
         );
         assert!(!p[0].accepted);
@@ -665,7 +660,7 @@ mod tests {
                 ..Default::default()
             }],
             "default",
-            &labels,
+            None,
             &store,
         );
         assert_eq!(p[0].reject_reason.as_deref(), Some("NoMatchingParent"));
@@ -695,7 +690,7 @@ mod tests {
                 ..Default::default()
             }],
             "default",
-            &std::collections::BTreeMap::new(),
+            None,
             &store,
         );
         assert!(
@@ -725,7 +720,7 @@ mod tests {
                 ..Default::default()
             }],
             "default",
-            &std::collections::BTreeMap::new(),
+            None,
             &store,
         );
         assert!(!p[0].accepted);
@@ -754,7 +749,6 @@ mod tests {
                 ],
             ),
         );
-        let labels = std::collections::BTreeMap::new();
         let p = bind_to_parents_l4(
             "UDP",
             &[ParentReference {
@@ -763,7 +757,7 @@ mod tests {
                 ..Default::default()
             }],
             "default",
-            &labels,
+            None,
             &store,
         );
         assert!(p[0].accepted);
@@ -775,7 +769,7 @@ mod tests {
                 ..Default::default()
             }],
             "default",
-            &labels,
+            None,
             &store,
         );
         assert!(!p[0].accepted);
@@ -788,7 +782,7 @@ mod tests {
                 ..Default::default()
             }],
             "default",
-            &labels,
+            None,
             &store,
         );
         assert_eq!(
@@ -804,7 +798,7 @@ mod tests {
                 ..Default::default()
             }],
             "default",
-            &labels,
+            None,
             &store,
         );
         assert!(p[0].accepted);
@@ -816,7 +810,7 @@ mod tests {
                 ..Default::default()
             }],
             "default",
-            &labels,
+            None,
             &store,
         );
         assert_eq!(p[0].reject_reason.as_deref(), Some("NotAllowedByListeners"));

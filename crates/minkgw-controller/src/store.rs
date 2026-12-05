@@ -214,6 +214,17 @@ impl ConfigStore {
         self.publish(Event::Programmed(gateway.clone()));
     }
 
+    /// Return a clone of the cached labels for `namespace`, or `None` if the
+    /// Namespace reconciler has not cached it yet (or it was deleted).
+    pub fn cached_namespace_labels(
+        &self,
+        namespace: &str,
+    ) -> Option<std::collections::BTreeMap<String, String>> {
+        self.namespace_labels
+            .get(namespace)
+            .map(|v| v.value().clone())
+    }
+
     /// Insert a value and automatically notify the compilation loop.
     /// Use this instead of directly accessing DashMap fields + manual notify_change()
     /// to prevent silent config propagation delays from missed notifications.
