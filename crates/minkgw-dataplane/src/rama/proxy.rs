@@ -1118,9 +1118,6 @@ fn reply_response_with_auth_headers(
     let mut resp = Response::new(body);
     *resp.status_mut() =
         StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    if !auth_response_headers.is_empty() {
-        apply_header_mutation_ops(auth_response_headers, &mut HeadersMut(resp.headers_mut()));
-    }
     for (name, value) in &reply.headers {
         if let (Some(n), Some(v)) = (rama_name(name), rama_value(value)) {
             if n == CONTENT_LENGTH {
@@ -1129,6 +1126,9 @@ fn reply_response_with_auth_headers(
                 resp.headers_mut().append(n, v);
             }
         }
+    }
+    if !auth_response_headers.is_empty() {
+        apply_header_mutation_ops(auth_response_headers, &mut HeadersMut(resp.headers_mut()));
     }
     if !reply.keepalive {
         resp.headers_mut()
@@ -3885,6 +3885,10 @@ mod tests {
         use minkgw_dataplane_core::outlier::{OutlierConfig, Outliers};
         use minkgw_dataplane_core::pool::Pool;
         use minkgw_dataplane_core::router::{HostRoutes, ListenerBucket, ProxySnapshot};
+        use minkgw_types::proto::envoy::config::core::v3::{
+            HeaderValue as EnvoyHeaderValue, HeaderValueOption,
+            header_value_option::HeaderAppendAction,
+        };
         use minkgw_types::proto::envoy::service::auth::v3::{
             CheckResponse, DeniedHttpResponse, OkHttpResponse, check_response::HttpResponse,
         };
@@ -3893,8 +3897,21 @@ mod tests {
         use rama::rt::Executor;
         use std::sync::atomic::Ordering;
 
-        let (auth1_addr, auth1_hits) = spawn_proxy_auth_server(Arc::new(|_| {
-            Box::pin(async {
+        #[allow(deprecated)]
+        let hv_action = |key: &str, value: &str, action: HeaderAppendAction| HeaderValueOption {
+            header: Some(EnvoyHeaderValue {
+                key: key.to_string(),
+                value: value.to_string(),
+                raw_value: Vec::new(),
+            }),
+            append: None,
+            append_action: action as i32,
+            keep_empty_value: false,
+        };
+
+        let (auth1_addr, auth1_hits) = spawn_proxy_auth_server(Arc::new(move |_| {
+            let hv_action = hv_action;
+            Box::pin(async move {
                 Ok(tonic::Response::new(CheckResponse {
                     status: Some(RpcStatus {
                         code: 0,
@@ -3902,11 +3919,16 @@ mod tests {
                         details: Vec::new(),
                     }),
                     http_response: Some(HttpResponse::OkResponse(OkHttpResponse {
-                        response_headers_to_add: vec![envoy_hv(
-                            "set-cookie",
-                            "refresh=done; Path=/",
-                            None,
-                        )],
+                        response_headers_to_add: vec![
+                            envoy_hv("set-cookie", "refresh=done; Path=/", Some(true)),
+                            hv_action("location", "/fallback", HeaderAppendAction::AddIfAbsent),
+                            hv_action(
+                                "x-stage",
+                                "refreshed",
+                                HeaderAppendAction::OverwriteIfExists,
+                            ),
+                            hv_action("x-absent", "nope", HeaderAppendAction::OverwriteIfExists),
+                        ],
                         ..Default::default()
                     })),
                 }))
@@ -3925,7 +3947,8 @@ mod tests {
                     http_response: Some(HttpResponse::DeniedResponse(DeniedHttpResponse {
                         status: Some(HttpStatus { code: 302 }),
                         headers: vec![
-                            envoy_hv("location", "https://login.example.com", None),
+                            envoy_hv("location", "/welcome", None),
+                            envoy_hv("x-stage", "denied", None),
                             envoy_hv("set-cookie", "a=1; Path=/", None),
                             envoy_hv("set-cookie", "b=2; Path=/", None),
                         ],
@@ -4005,7 +4028,8 @@ mod tests {
             Upstream::new(Executor::default()),
         );
 
-        // 1. Filter 1 allows with Set-Cookie: refresh=done; Filter 2 denies with 302 + 2 Set-Cookies.
+        // 1. Filter 1 allows with response_headers_to_add; Filter 2 denies with 302 + headers.
+        //    Terminating reply headers must exist before auth_response_headers mutations apply.
         let req_deny = Request::builder()
             .method("GET")
             .version(Version::HTTP_11)
@@ -4023,10 +4047,33 @@ mod tests {
             .collect();
         assert_eq!(
             cookies_deny,
-            vec!["refresh=done; Path=/", "a=1; Path=/", "b=2; Path=/"]
+            vec!["a=1; Path=/", "b=2; Path=/", "refresh=done; Path=/"]
+        );
+        let locations_deny: Vec<&str> = resp_deny
+            .headers()
+            .get_all("location")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(
+            locations_deny,
+            vec!["/welcome"],
+            "ADD_IF_ABSENT Location:/fallback must not append alongside terminating reply Location:/welcome"
+        );
+        assert_eq!(
+            resp_deny
+                .headers()
+                .get("x-stage")
+                .and_then(|v| v.to_str().ok()),
+            Some("refreshed"),
+            "OVERWRITE_IF_EXISTS must overwrite X-Stage present on terminating deny reply"
+        );
+        assert!(
+            resp_deny.headers().get("x-absent").is_none(),
+            "OVERWRITE_IF_EXISTS must not add X-Absent when absent from terminating deny reply"
         );
 
-        // 2. Filter 1 allows with Set-Cookie: refresh=done; Filter 2 rejects > maxSize body with 413.
+        // 2. Filter 1 allows with response_headers_to_add; Filter 2 rejects > maxSize body with 413.
         let req_big = Request::builder()
             .method("POST")
             .version(Version::HTTP_11)
@@ -4044,6 +4091,15 @@ mod tests {
             .filter_map(|v| v.to_str().ok())
             .collect();
         assert_eq!(cookies_big, vec!["refresh=done; Path=/"]);
+        assert_eq!(
+            resp_big
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok()),
+            Some("/fallback")
+        );
+        assert!(resp_big.headers().get("x-stage").is_none());
+        assert!(resp_big.headers().get("x-absent").is_none());
         assert_eq!(auth1_hits.load(Ordering::SeqCst), 2);
         assert_eq!(auth2_hits.load(Ordering::SeqCst), 1);
         assert_eq!(backend_hits.load(Ordering::SeqCst), 0);
