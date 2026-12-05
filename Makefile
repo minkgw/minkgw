@@ -38,7 +38,7 @@ DATAPLANE_TAG    ?= dev
 DATAPLANE_IMAGE  := $(DATAPLANE_REPO):$(DATAPLANE_TAG)
 
 .PHONY: all k3d-up k3d-down build-controller build-dataplane build deploy conformance-image conformance-run conformance-clean \
-       gateway-api-crds clean disk-check disk-report disk-prune
+       ext-authz-e2e gateway-api-crds clean disk-check disk-report disk-prune
 
 all: k3d-up build deploy
 
@@ -210,3 +210,6 @@ conformance-run:
 
 conformance-clean:
 	-$(MISE) kubectl delete -f deploy/conformance/job.yaml --ignore-not-found
+
+ext-authz-e2e:
+	$(PYTHON) -W error tests/e2e/ext_authz_smoke.py --verbose --cleanup

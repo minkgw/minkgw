@@ -1,4 +1,5 @@
-# Gateway API conformance suite (v1.7.0 experimental, all 5 profiles) on k3s,
+# Gateway API conformance suite (v1.7.0 experimental, all 5 profiles) and
+# ExternalAuth e2e smoke suite (using Istio's testing ext-authz server) on k3s,
 # exercising the GHCR OCI Helm chart and GHCR controller/dataplane images.
 #
 # Runs:
@@ -459,3 +460,245 @@ jobs:
           if [ -x /usr/local/bin/k3s-uninstall.sh ]; then
             sudo /usr/local/bin/k3s-uninstall.sh || true
           fi
+
+  ext-authz-e2e:
+    name: ext-authz e2e smoke
+    needs: [check, publish-images, publish-chart]
+    if: >-
+      always()
+      && !cancelled()
+      && needs.check.outputs.should_run == 'true'
+      && (github.event_name != 'workflow_dispatch' || (inputs.run_filter || 'TestConformance') == 'TestConformance')
+      && (
+        needs.check.outputs.publish == 'false'
+        || (needs.publish-images.result == 'success' && needs.publish-chart.result == 'success')
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Free runner disk space for k3s and image builds
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - uses: docker/setup-buildx-action@v4
+        if: needs.check.outputs.mode == 'local'
+      - uses: azure/setup-helm@v5
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - uses: azure/setup-kubectl@v5
+
+      - name: Build controller image (fork PR local mode)
+        if: needs.check.outputs.mode == 'local'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.controller
+          platforms: linux/amd64
+          provenance: false
+          load: true
+          tags: minkgw/controller:${{ needs.check.outputs.image_tag }}
+          cache-from: type=gha,scope=conformance-controller
+
+      - name: Build dataplane image (fork PR local mode)
+        if: needs.check.outputs.mode == 'local'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.dataplane
+          platforms: linux/amd64
+          provenance: false
+          load: true
+          tags: minkgw/dataplane:${{ needs.check.outputs.image_tag }}
+          cache-from: type=gha,scope=conformance-dataplane
+
+      - name: Install and start k3s
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://get.k3s.io | \
+            INSTALL_K3S_VERSION="${K3S_VERSION}" \
+            sh -s - \
+              --disable=traefik \
+              --disable=servicelb \
+              --disable=gateway-api-crd \
+              --write-kubeconfig-mode=644
+          echo "KUBECONFIG=/etc/rancher/k3s/k3s.yaml" >> "$GITHUB_ENV"
+          export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+          for i in $(seq 1 60); do
+            if [ -n "$(kubectl get nodes -o name 2>/dev/null || true)" ]; then
+              break
+            fi
+            sleep 2
+          done
+          kubectl wait --for=condition=Ready node --all --timeout=120s
+          for i in $(seq 1 60); do
+            if kubectl -n kube-system get deploy/coredns >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          kubectl -n kube-system rollout status deploy/coredns --timeout=120s
+          kubectl get nodes -o wide
+
+      - name: Import local images into k3s
+        if: needs.check.outputs.mode == 'local'
+        env:
+          IMAGE_TAG: ${{ needs.check.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          import_image() {
+            local ref="$1"
+            docker save "$ref" | sudo k3s ctr -n k8s.io images import -
+            docker rmi "$ref" || true
+            sudo k3s ctr -n k8s.io images ls -q | grep -Fx "docker.io/${ref}"
+          }
+          import_image "minkgw/controller:${IMAGE_TAG}"
+          import_image "minkgw/dataplane:${IMAGE_TAG}"
+
+      - name: Install Gateway API CRDs and minkgw
+        env:
+          MODE: ${{ needs.check.outputs.mode }}
+          CHART_VERSION: ${{ needs.check.outputs.chart_version }}
+          EXPECTED_IMAGE_TAG: ${{ needs.check.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          make MISE= gateway-api-crds
+
+          rm -rf /tmp/chart
+          mkdir -p /tmp/chart
+          extra_helm_args=()
+
+          if [ "$MODE" = "local" ]; then
+            helm lint deploy/helm
+            helm package deploy/helm \
+              --version "$CHART_VERSION" \
+              --app-version "$EXPECTED_IMAGE_TAG" \
+              --destination /tmp/chart
+            chart_tgz="/tmp/chart/minkgw-${CHART_VERSION}.tgz"
+            extra_helm_args=(
+              --set controller.image.repository=docker.io/minkgw/controller
+              --set controller.image.pullPolicy=Never
+              --set dataplane.image.repository=docker.io/minkgw/dataplane
+              --set dataplane.image.pullPolicy=Never
+            )
+            expected_controller_image="docker.io/minkgw/controller:${EXPECTED_IMAGE_TAG}"
+            expected_dataplane_image="docker.io/minkgw/dataplane:${EXPECTED_IMAGE_TAG}"
+            expected_pull_policy="Never"
+          else
+            for attempt in 1 2 3 4 5; do
+              if helm pull "oci://${IMAGE_NS}/charts/minkgw" --version "$CHART_VERSION" --destination /tmp/chart; then
+                break
+              fi
+              if [ "$attempt" -eq 5 ]; then
+                echo "::error::Failed to pull oci://${IMAGE_NS}/charts/minkgw:${CHART_VERSION} unauthenticated."
+                exit 1
+              fi
+              echo "helm pull attempt $attempt failed; retrying in 5s..."
+              sleep 5
+            done
+
+            shopt -s nullglob
+            tarballs=(/tmp/chart/minkgw-*.tgz)
+            shopt -u nullglob
+            [ "${#tarballs[@]}" -eq 1 ] || {
+              echo "::error::Expected 1 pulled chart tarball in /tmp/chart, found ${#tarballs[@]}"
+              exit 1
+            }
+            chart_tgz="${tarballs[0]}"
+
+            chart_yaml="$(helm show chart "$chart_tgz")"
+            printf '%s\n' "$chart_yaml"
+
+            pulled_chart_version="$(printf '%s\n' "$chart_yaml" | yq -r .version)"
+            if [ "$pulled_chart_version" != "$CHART_VERSION" ]; then
+              echo "::error::Pulled chart version (${pulled_chart_version}) != requested version (${CHART_VERSION})"
+              exit 1
+            fi
+
+            expected_app_version="$(printf '%s\n' "$chart_yaml" | yq -r .appVersion)"
+            if [ "$MODE" = "ghcr" ] && [ "$expected_app_version" != "$EXPECTED_IMAGE_TAG" ]; then
+              echo "::error::Chart appVersion (${expected_app_version}) != expected CI image tag (${EXPECTED_IMAGE_TAG})"
+              exit 1
+            fi
+
+            expected_controller_image="${IMAGE_NS}/controller:${expected_app_version}"
+            expected_dataplane_image="${IMAGE_NS}/dataplane:${expected_app_version}"
+            expected_pull_policy="IfNotPresent"
+          fi
+
+          helm upgrade --install minkgw "$chart_tgz" \
+            --namespace minkgw \
+            --create-namespace \
+            ${extra_helm_args[@]+"${extra_helm_args[@]}"} \
+            --set controller.resources.requests.cpu=50m \
+            --set controller.resources.requests.memory=64Mi \
+            --set dataplane.service.type=ClusterIP \
+            --set dataplane.replicasPerGateway=1 \
+            --set dataplane.resources.requests.cpu=10m \
+            --set dataplane.resources.requests.memory=32Mi \
+            --set dataplane.threads=1 \
+            --wait
+
+          controller_image="$(kubectl -n minkgw get deploy minkgw-controller -o jsonpath='{.spec.template.spec.containers[0].image}')"
+          controller_pull_policy="$(kubectl -n minkgw get deploy minkgw-controller -o jsonpath='{.spec.template.spec.containers[0].imagePullPolicy}')"
+          dataplane_image="$(kubectl -n minkgw get deploy minkgw-controller -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="MINKGW_DATAPLANE_IMAGE")].value}')"
+          dataplane_pull_policy="$(kubectl -n minkgw get deploy minkgw-controller -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="MINKGW_DATAPLANE_PULL_POLICY")].value}')"
+          echo "Controller image: ${controller_image} (pullPolicy=${controller_pull_policy})"
+          echo "Dataplane image:  ${dataplane_image} (pullPolicy=${dataplane_pull_policy})"
+          [ "$controller_image" = "$expected_controller_image" ] || {
+            echo "::error::Unexpected controller image: ${controller_image} (expected ${expected_controller_image})"
+            exit 1
+          }
+          [ "$controller_pull_policy" = "$expected_pull_policy" ] || {
+            echo "::error::Unexpected controller imagePullPolicy: ${controller_pull_policy} (expected ${expected_pull_policy})"
+            exit 1
+          }
+          [ "$dataplane_image" = "$expected_dataplane_image" ] || {
+            echo "::error::Unexpected dataplane image: ${dataplane_image} (expected ${expected_dataplane_image})"
+            exit 1
+          }
+          [ "$dataplane_pull_policy" = "$expected_pull_policy" ] || {
+            echo "::error::Unexpected dataplane imagePullPolicy: ${dataplane_pull_policy} (expected ${expected_pull_policy})"
+            exit 1
+          }
+
+      - name: Run ext-authz e2e smoke suite
+        run: |
+          set -euo pipefail
+          python3 -W error tests/e2e/ext_authz_smoke.py --verbose 2>&1 | tee /tmp/ext-authz-e2e.log
+
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          kubectl get pods -A || true
+          kubectl get gateways,listenersets,httproutes -n ext-authz-e2e -o yaml || true
+          kubectl get backendtlspolicies,referencegrants -n ext-authz-system -o yaml || true
+          kubectl get referencegrants -n ext-authz-denied -o yaml || true
+          kubectl get events -n minkgw --sort-by=.lastTimestamp | tail -30 || true
+          kubectl get events -n ext-authz-e2e --sort-by=.lastTimestamp | tail -40 || true
+          kubectl get events -n ext-authz-system --sort-by=.lastTimestamp | tail -30 || true
+          kubectl get events -n ext-authz-denied --sort-by=.lastTimestamp | tail -20 || true
+          kubectl logs -n minkgw -l app.kubernetes.io/component=controller --tail=200 || true
+          kubectl logs -n ext-authz-e2e -l gateway.networking.k8s.io/gateway-name=ext-authz-gw --tail=200 || true
+          kubectl logs -n ext-authz-system -l app=ext-authz --tail=200 || true
+
+      - name: Upload ext-authz e2e log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ext-authz-e2e-log
+          path: /tmp/ext-authz-e2e.log
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Clean up k3s
+        if: always()
+        run: |
+          if [ -x /usr/local/bin/k3s-uninstall.sh ]; then
+            sudo /usr/local/bin/k3s-uninstall.sh || true
+          fi
+
