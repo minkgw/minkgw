@@ -21,6 +21,7 @@ const SUPPORTED_FEATURES: &[&str] = &[
     "HTTPRoute",
     "HTTPRouteBackendRequestHeaderModifier",
     "HTTPRouteBackendTimeout",
+    "HTTPRouteBackendURLRewrite",
     "HTTPRouteDestinationPortMatching",
     "HTTPRouteHostRewrite",
     "HTTPRouteMethodMatching",

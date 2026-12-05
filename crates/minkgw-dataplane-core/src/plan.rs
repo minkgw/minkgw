@@ -446,6 +446,7 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
         request_headers,
         response_headers,
         backend_unresolved_filter,
+        backend_url_rewrite,
     ) = match select_weighted_backend(&pr.weighted_backends, pr.total_weight) {
         Some(selected) => (
             Arc::clone(&selected.service_namespace),
@@ -462,6 +463,7 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
                 remove: Arc::clone(&selected.response_headers_remove),
             }),
             selected.unresolved_filter,
+            selected.url_rewrite.as_ref(),
         ),
         None => (
             Arc::clone(&pr.service_namespace),
@@ -470,6 +472,7 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
             route_request_headers(pr),
             route_response_headers(pr),
             false,
+            None,
         ),
     };
 
@@ -562,6 +565,14 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
         },
     );
 
+    let rewrite_path = backend_url_rewrite
+        .and_then(|rw| pr.rewrite_path_with(rw, facts.path))
+        .or_else(|| pr.rewrite_path(facts.path));
+    let rewrite_hostname = backend_url_rewrite
+        .and_then(|rw| rw.hostname.as_ref())
+        .or_else(|| pr.rewrite_hostname())
+        .cloned();
+
     Plan::Forward(Box::new(Forward {
         service_name,
         port,
@@ -580,8 +591,8 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
         max_request_body_bytes,
         request_headers,
         response_headers,
-        rewrite_path: pr.rewrite_path(facts.path),
-        rewrite_hostname: pr.rewrite_hostname().cloned(),
+        rewrite_path,
+        rewrite_hostname,
         cors,
         metrics: route_metrics,
         trace,
@@ -681,21 +692,11 @@ fn redirect_location(
         Some(redir_path) => match redirect.path_type.as_str() {
             "ReplaceFullPath" => location.push_str(redir_path),
             "ReplacePrefixMatch" => {
-                let prefix = pr.path.as_ref();
-                if let Some(suffix) = path.strip_prefix(prefix) {
-                    location.push_str(redir_path);
-                    if !redir_path.ends_with('/') && !suffix.starts_with('/') && !suffix.is_empty()
-                    {
-                        location.push('/');
-                    }
-                    if redir_path.ends_with('/') && suffix.starts_with('/') {
-                        location.push_str(&suffix[1..]);
-                    } else {
-                        location.push_str(suffix);
-                    }
-                } else {
-                    location.push_str(redir_path);
-                }
+                location.push_str(&crate::router::replace_prefix_match(
+                    pr.path.as_ref(),
+                    redir_path,
+                    path,
+                ));
             }
             _ => location.push_str(path),
         },
@@ -1875,6 +1876,7 @@ mod tests {
                                 ..Default::default()
                             }),
                             unresolved_filter: false,
+                            url_rewrite: None,
                         },
                         WeightedBackend {
                             service_namespace: "ns".into(),
@@ -1887,6 +1889,7 @@ mod tests {
                             }),
                             response_headers: None,
                             unresolved_filter: false,
+                            url_rewrite: None,
                         },
                     ],
                     ..Default::default()
@@ -1914,6 +1917,7 @@ mod tests {
                             ..Default::default()
                         }),
                         unresolved_filter: false,
+                        url_rewrite: None,
                     }],
                     ..Default::default()
                 },
@@ -2291,6 +2295,7 @@ mod tests {
                             request_headers: None,
                             response_headers: None,
                             unresolved_filter: true,
+                            url_rewrite: None,
                         },
                         WeightedBackend {
                             service_namespace: "ns".into(),
@@ -2300,6 +2305,7 @@ mod tests {
                             request_headers: None,
                             response_headers: None,
                             unresolved_filter: false,
+                            url_rewrite: None,
                         },
                     ],
                     ..Default::default()
@@ -2479,6 +2485,7 @@ mod tests {
                         request_headers: None,
                         response_headers: None,
                         unresolved_filter: false,
+                        url_rewrite: None,
                     },
                     WeightedBackend {
                         service_namespace: String::new(),
@@ -2488,6 +2495,7 @@ mod tests {
                         request_headers: None,
                         response_headers: None,
                         unresolved_filter: false,
+                        url_rewrite: None,
                     },
                 ],
                 ..Default::default()
@@ -2584,6 +2592,7 @@ mod tests {
                         request_headers: None,
                         response_headers: None,
                         unresolved_filter: false,
+                        url_rewrite: None,
                     },
                     WeightedBackend {
                         service_namespace: String::new(),
@@ -2593,6 +2602,7 @@ mod tests {
                         request_headers: None,
                         response_headers: None,
                         unresolved_filter: false,
+                        url_rewrite: None,
                     },
                     WeightedBackend {
                         // Even if a backend carries an unresolved custom filter, HTTP 500 wins.
@@ -2603,6 +2613,7 @@ mod tests {
                         request_headers: None,
                         response_headers: None,
                         unresolved_filter: true,
+                        url_rewrite: None,
                     },
                 ],
                 ..Default::default()
@@ -2672,5 +2683,525 @@ mod tests {
         assert_eq!(forward_count, 1);
         assert_eq!(unavailable_count, 1);
         assert_eq!(http_500_count, 1);
+    }
+
+    #[tokio::test]
+    async fn backend_ref_url_rewrite_applies_full_prefix_hostname_split_and_fallback() {
+        use crate::config_receiver::{ProxyState, apply_config};
+        use crate::router::reset_weight_counter;
+        use minkgw_types::{
+            BackendEndpoint, BackendGroup, CompiledConfig, PathRule, RouteConfig, UrlRewriteFilter,
+            WeightedBackend,
+        };
+
+        let config = CompiledConfig {
+            routes: vec![
+                // Conformance subcase 1: /full -> ReplaceFullPath /rewritten-full
+                RouteConfig {
+                    host: "example.com".into(),
+                    paths: vec![PathRule {
+                        path: "/full".into(),
+                        match_type: "Prefix".into(),
+                    }],
+                    service_namespace: "ns".into(),
+                    service_name: "svc-v1".into(),
+                    port: 8080,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    weighted_backends: vec![WeightedBackend {
+                        service_namespace: "ns".into(),
+                        service_name: "svc-v1".into(),
+                        port: 8080,
+                        weight: 1,
+                        url_rewrite: Some(UrlRewriteFilter {
+                            hostname: String::new(),
+                            path: "/rewritten-full".into(),
+                            path_type: "ReplaceFullPath".into(),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                // Conformance subcase 2 + exact + strip "/" edge cases: /prefix -> ReplacePrefixMatch /rewritten-prefix
+                RouteConfig {
+                    host: "example.com".into(),
+                    paths: vec![PathRule {
+                        path: "/prefix".into(),
+                        match_type: "Prefix".into(),
+                    }],
+                    service_namespace: "ns".into(),
+                    service_name: "svc-v1".into(),
+                    port: 8080,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    weighted_backends: vec![WeightedBackend {
+                        service_namespace: "ns".into(),
+                        service_name: "svc-v1".into(),
+                        port: 8080,
+                        weight: 1,
+                        url_rewrite: Some(UrlRewriteFilter {
+                            hostname: "backend.internal".into(),
+                            path: "/rewritten-prefix".into(),
+                            path_type: "ReplacePrefixMatch".into(),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                // Strip prefix to "/" edge case
+                RouteConfig {
+                    host: "example.com".into(),
+                    paths: vec![PathRule {
+                        path: "/strip".into(),
+                        match_type: "Prefix".into(),
+                    }],
+                    service_namespace: "ns".into(),
+                    service_name: "svc-v1".into(),
+                    port: 8080,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    weighted_backends: vec![WeightedBackend {
+                        service_namespace: "ns".into(),
+                        service_name: "svc-v1".into(),
+                        port: 8080,
+                        weight: 1,
+                        url_rewrite: Some(UrlRewriteFilter {
+                            hostname: String::new(),
+                            path: "/".into(),
+                            path_type: "ReplacePrefixMatch".into(),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                // Empty replacePrefixMatch ("") edge case
+                RouteConfig {
+                    host: "example.com".into(),
+                    paths: vec![PathRule {
+                        path: "/strip-empty".into(),
+                        match_type: "Prefix".into(),
+                    }],
+                    service_namespace: "ns".into(),
+                    service_name: "svc-v1".into(),
+                    port: 8080,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    weighted_backends: vec![WeightedBackend {
+                        service_namespace: "ns".into(),
+                        service_name: "svc-v1".into(),
+                        port: 8080,
+                        weight: 1,
+                        url_rewrite: Some(UrlRewriteFilter {
+                            hostname: String::new(),
+                            path: String::new(),
+                            path_type: "ReplacePrefixMatch".into(),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                // Weighted split with distinct per-backend rewrites + rule-level fallback composition
+                RouteConfig {
+                    host: "example.com".into(),
+                    paths: vec![PathRule {
+                        path: "/split".into(),
+                        match_type: "Prefix".into(),
+                    }],
+                    service_namespace: "ns".into(),
+                    service_name: "svc-v1".into(),
+                    port: 8080,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    url_rewrite: Some(UrlRewriteFilter {
+                        hostname: "rule-fallback.internal".into(),
+                        path: "/rule-default".into(),
+                        path_type: "ReplaceFullPath".into(),
+                    }),
+                    weighted_backends: vec![
+                        WeightedBackend {
+                            service_namespace: "ns".into(),
+                            service_name: "svc-v1".into(),
+                            port: 8080,
+                            weight: 2,
+                            // Overrides rule path, keeps rule hostname fallback
+                            url_rewrite: Some(UrlRewriteFilter {
+                                hostname: String::new(),
+                                path: "/v1-prefix".into(),
+                                path_type: "ReplacePrefixMatch".into(),
+                            }),
+                            ..Default::default()
+                        },
+                        WeightedBackend {
+                            service_namespace: "ns".into(),
+                            service_name: "svc-v2".into(),
+                            port: 8080,
+                            weight: 1,
+                            // Overrides both hostname and path
+                            url_rewrite: Some(UrlRewriteFilter {
+                                hostname: "v2.internal".into(),
+                                path: "/v2-full".into(),
+                                path_type: "ReplaceFullPath".into(),
+                            }),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+            backends: vec![
+                BackendGroup {
+                    service_namespace: "ns".into(),
+                    service_name: "svc-v1".into(),
+                    port: 8080,
+                    endpoints: vec![BackendEndpoint {
+                        address: "10.0.0.1".into(),
+                        port: 8080,
+                    }],
+                    ..Default::default()
+                },
+                BackendGroup {
+                    service_namespace: "ns".into(),
+                    service_name: "svc-v2".into(),
+                    port: 8080,
+                    endpoints: vec![BackendEndpoint {
+                        address: "10.0.0.2".into(),
+                        port: 8080,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let state = ProxyState {
+            snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
+            lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
+            tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
+            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
+            l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::l4_proxy::L4Config::default(),
+            )),
+        };
+        apply_config(config, &state);
+        reset_weight_counter();
+        let snap = state.snapshot.load();
+        let metrics = metrics();
+        let hdrs = HeaderMap::new();
+
+        let plan_for = |path: &str| {
+            let snap = &snap;
+            let hdrs = &hdrs;
+            let p = path.to_string();
+            async move {
+                match plan_request(
+                    snap,
+                    RequestFacts {
+                        host: "example.com",
+                        path: &p,
+                        path_and_query: &p,
+                        query: None,
+                        method: "GET",
+                        headers: hdrs,
+                        local_port: 80,
+                        socket_is_tls: false,
+                        sni: None,
+                        peer_ip: None,
+                    },
+                    metrics,
+                )
+                .await
+                {
+                    Plan::Forward(fwd) => fwd,
+                    Plan::Respond(r) => panic!("expected Forward for {p}, got {}", r.status),
+                }
+            }
+        };
+
+        let fwd = plan_for("/full/original").await;
+        assert_eq!(fwd.rewrite_path.as_deref(), Some("/rewritten-full"));
+        assert!(fwd.rewrite_hostname.is_none());
+
+        let fwd = plan_for("/prefix/original").await;
+        assert_eq!(
+            fwd.rewrite_path.as_deref(),
+            Some("/rewritten-prefix/original")
+        );
+        assert_eq!(fwd.rewrite_hostname.as_deref(), Some("backend.internal"));
+
+        let fwd = plan_for("/prefix").await;
+        assert_eq!(fwd.rewrite_path.as_deref(), Some("/rewritten-prefix"));
+
+        let fwd = plan_for("/strip/original").await;
+        assert_eq!(fwd.rewrite_path.as_deref(), Some("/original"));
+
+        let fwd = plan_for("/strip").await;
+        assert_eq!(fwd.rewrite_path.as_deref(), Some("/"));
+
+        let fwd = plan_for("/strip-empty/original").await;
+        assert_eq!(fwd.rewrite_path.as_deref(), Some("/original"));
+
+        let fwd = plan_for("/strip-empty").await;
+        assert_eq!(fwd.rewrite_path.as_deref(), Some("/"));
+
+        // Weighted split over total_weight = 3 calls
+        let mut v1_hits = 0usize;
+        let mut v2_hits = 0usize;
+        for _ in 0..3 {
+            let fwd = plan_for("/split/sub").await;
+            match fwd.service_name.as_ref() {
+                "svc-v1" => {
+                    assert_eq!(fwd.rewrite_path.as_deref(), Some("/v1-prefix/sub"));
+                    assert_eq!(
+                        fwd.rewrite_hostname.as_deref(),
+                        Some("rule-fallback.internal")
+                    );
+                    v1_hits += 1;
+                }
+                "svc-v2" => {
+                    assert_eq!(fwd.rewrite_path.as_deref(), Some("/v2-full"));
+                    assert_eq!(fwd.rewrite_hostname.as_deref(), Some("v2.internal"));
+                    v2_hits += 1;
+                }
+                other => panic!("unexpected backend {other}"),
+            }
+        }
+        assert_eq!(v1_hits, 2);
+        assert_eq!(v2_hits, 1);
+    }
+
+    #[tokio::test]
+    async fn trailing_slash_path_prefix_normalization_in_matching_rewrite_and_precedence() {
+        use crate::config_receiver::{ProxyState, apply_config};
+        use minkgw_types::{
+            BackendEndpoint, BackendGroup, CompiledConfig, HeaderMatch, PathRule, RouteConfig,
+            UrlRewriteFilter, WeightedBackend,
+        };
+
+        let config = CompiledConfig {
+            routes: vec![
+                // Configured prefix with trailing '/' and empty ReplacePrefixMatch ("")
+                RouteConfig {
+                    host: "example.com".into(),
+                    paths: vec![PathRule {
+                        path: "/strip-empty/".into(),
+                        match_type: "Prefix".into(),
+                    }],
+                    service_namespace: "ns".into(),
+                    service_name: "svc-v1".into(),
+                    port: 8080,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    weighted_backends: vec![WeightedBackend {
+                        service_namespace: "ns".into(),
+                        service_name: "svc-v1".into(),
+                        port: 8080,
+                        weight: 1,
+                        url_rewrite: Some(UrlRewriteFilter {
+                            hostname: String::new(),
+                            path: String::new(),
+                            path_type: "ReplacePrefixMatch".into(),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                // Configured prefix with trailing '/' and non-empty ReplacePrefixMatch ("/xyz")
+                RouteConfig {
+                    host: "example.com".into(),
+                    paths: vec![PathRule {
+                        path: "/foo/".into(),
+                        match_type: "Prefix".into(),
+                    }],
+                    service_namespace: "ns".into(),
+                    service_name: "svc-v1".into(),
+                    port: 8080,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    weighted_backends: vec![WeightedBackend {
+                        service_namespace: "ns".into(),
+                        service_name: "svc-v1".into(),
+                        port: 8080,
+                        weight: 1,
+                        url_rewrite: Some(UrlRewriteFilter {
+                            hostname: String::new(),
+                            path: "/xyz".into(),
+                            path_type: "ReplacePrefixMatch".into(),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                // Precedence tie: "/tie" appears BEFORE "/tie/" and must not lose to "/tie/"'s trailing slash
+                RouteConfig {
+                    host: "example.com".into(),
+                    paths: vec![PathRule {
+                        path: "/tie".into(),
+                        match_type: "Prefix".into(),
+                    }],
+                    service_namespace: "ns".into(),
+                    service_name: "svc-v1".into(),
+                    port: 8080,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    ..Default::default()
+                },
+                RouteConfig {
+                    host: "example.com".into(),
+                    paths: vec![PathRule {
+                        path: "/tie/".into(),
+                        match_type: "Prefix".into(),
+                    }],
+                    service_namespace: "ns".into(),
+                    service_name: "svc-v2".into(),
+                    port: 8080,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    ..Default::default()
+                },
+                // Header specificity: "/hdr" + header must beat un-headered "/hdr/"
+                RouteConfig {
+                    host: "hdr.example.com".into(),
+                    paths: vec![PathRule {
+                        path: "/hdr/".into(),
+                        match_type: "Prefix".into(),
+                    }],
+                    service_namespace: "ns".into(),
+                    service_name: "svc-v2".into(),
+                    port: 8080,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    ..Default::default()
+                },
+                RouteConfig {
+                    host: "hdr.example.com".into(),
+                    paths: vec![PathRule {
+                        path: "/hdr".into(),
+                        match_type: "Prefix".into(),
+                    }],
+                    header_matches: vec![HeaderMatch {
+                        name: "x-env".into(),
+                        value: "canary".into(),
+                        match_type: "Exact".into(),
+                    }],
+                    service_namespace: "ns".into(),
+                    service_name: "svc-v1".into(),
+                    port: 8080,
+                    protocol: "HTTP".into(),
+                    listener_port: 80,
+                    ..Default::default()
+                },
+            ],
+            backends: vec![
+                BackendGroup {
+                    service_namespace: "ns".into(),
+                    service_name: "svc-v1".into(),
+                    port: 8080,
+                    endpoints: vec![BackendEndpoint {
+                        address: "10.0.0.1".into(),
+                        port: 8080,
+                    }],
+                    ..Default::default()
+                },
+                BackendGroup {
+                    service_namespace: "ns".into(),
+                    service_name: "svc-v2".into(),
+                    port: 8080,
+                    endpoints: vec![BackendEndpoint {
+                        address: "10.0.0.2".into(),
+                        port: 8080,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let state = ProxyState {
+            snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
+            lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
+            tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
+            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
+            l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::l4_proxy::L4Config::default(),
+            )),
+        };
+        apply_config(config, &state);
+        let snap = state.snapshot.load();
+        let metrics = metrics();
+        let empty_hdrs = HeaderMap::new();
+
+        let plan_with = |host: &str, path: &str, headers: &HeaderMap| {
+            let snap = &snap;
+            let host = host.to_string();
+            let path = path.to_string();
+            let headers = headers.clone();
+            async move {
+                plan_request(
+                    snap,
+                    RequestFacts {
+                        host: &host,
+                        path: &path,
+                        path_and_query: &path,
+                        query: None,
+                        method: "GET",
+                        headers: &headers,
+                        local_port: 80,
+                        socket_is_tls: false,
+                        sni: None,
+                        peer_ip: None,
+                    },
+                    metrics,
+                )
+                .await
+            }
+        };
+
+        // 1. /strip-empty/ with replacePrefixMatch ""
+        for (req, expected) in [
+            ("/strip-empty", "/"),
+            ("/strip-empty/", "/"),
+            ("/strip-empty/original", "/original"),
+        ] {
+            match plan_with("example.com", req, &empty_hdrs).await {
+                Plan::Forward(fwd) => {
+                    assert_eq!(fwd.rewrite_path.as_deref(), Some(expected), "req={req}")
+                }
+                Plan::Respond(r) => panic!("expected Forward for {req}, got {}", r.status),
+            }
+        }
+        match plan_with("example.com", "/strip-empty2", &empty_hdrs).await {
+            Plan::Respond(r) => assert_eq!(r.status, 404),
+            Plan::Forward(_) => panic!("expected 404 for partial segment /strip-empty2"),
+        }
+
+        // 2. /foo/ with replacePrefixMatch "/xyz"
+        for (req, expected) in [
+            ("/foo", "/xyz"),
+            ("/foo/", "/xyz/"),
+            ("/foo/bar", "/xyz/bar"),
+            ("/foo/bar/", "/xyz/bar/"),
+        ] {
+            match plan_with("example.com", req, &empty_hdrs).await {
+                Plan::Forward(fwd) => {
+                    assert_eq!(fwd.rewrite_path.as_deref(), Some(expected), "req={req}")
+                }
+                Plan::Respond(r) => panic!("expected Forward for {req}, got {}", r.status),
+            }
+        }
+
+        // 3. Normalized prefix length keeps /tie ahead of later /tie/ and preserves header precedence
+        for req in ["/tie", "/tie/", "/tie/sub"] {
+            match plan_with("example.com", req, &empty_hdrs).await {
+                Plan::Forward(fwd) => assert_eq!(fwd.service_name.as_ref(), "svc-v1", "req={req}"),
+                Plan::Respond(r) => panic!("expected Forward for {req}, got {}", r.status),
+            }
+        }
+
+        let mut canary_hdrs = HeaderMap::new();
+        canary_hdrs.insert("x-env", "canary".parse().unwrap());
+        match plan_with("hdr.example.com", "/hdr/test", &canary_hdrs).await {
+            Plan::Forward(fwd) => assert_eq!(fwd.service_name.as_ref(), "svc-v1"),
+            Plan::Respond(r) => panic!("expected Forward for /hdr/test, got {}", r.status),
+        }
     }
 }

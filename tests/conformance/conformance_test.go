@@ -59,6 +59,7 @@ func TestConformance(t *testing.T) {
 		features.SupportHTTPRouteHostRewrite,
 		features.SupportHTTPRoutePathRedirect,
 		features.SupportHTTPRoutePathRewrite,
+		features.SupportHTTPRouteBackendURLRewrite,
 		features.SupportHTTPRoutePortRedirect,
 		features.SupportHTTPRouteSchemeRedirect,
 		features.SupportHTTPRouteResponseHeaderModification,

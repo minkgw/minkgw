@@ -299,6 +299,7 @@ message WeightedBackend {
   // True when a per-backend custom filter (ExtensionRef) could not be resolved.
   // Data planes MUST fail closed with an HTTP 5xx error when this backend is selected.
   bool unresolved_filter = 7;
+  optional URLRewriteFilter url_rewrite = 8; // Per-backend URL rewrite (HTTPRouteBackendURLRewrite)
 }
 
 message GrpcRouteMatch {
