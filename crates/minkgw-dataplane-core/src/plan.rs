@@ -332,6 +332,7 @@ pub enum Plan {
         external_auth_filters: Arc<Vec<ExternalAuthFilter>>,
         request_timeout: Option<Duration>,
         max_request_body_bytes: u64,
+        cors: Option<(String, Arc<CorsConfig>, bool)>,
         reply: Reply,
     },
     Forward(Box<Forward>),
@@ -439,7 +440,11 @@ pub fn fire_mirrors<H: RequestHeaders + ?Sized>(
     }
 }
 
-fn respond_after_auth(pr: &PathRoute, reply: Reply) -> Plan {
+fn respond_after_auth(
+    pr: &PathRoute,
+    reply: Reply,
+    cors: Option<(String, Arc<CorsConfig>, bool)>,
+) -> Plan {
     if pr.external_auth_filters.is_empty() {
         Plan::Respond(reply)
     } else {
@@ -447,6 +452,7 @@ fn respond_after_auth(pr: &PathRoute, reply: Reply) -> Plan {
             external_auth_filters: Arc::clone(&pr.external_auth_filters),
             request_timeout: pr.request_timeout,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
+            cors,
             reply,
         }
     }
@@ -501,6 +507,7 @@ pub async fn plan_request_with_listener<H: RequestHeaders + ?Sized>(
             pr,
             Reply::empty(redirect.status_code)
                 .with_header(http::header::LOCATION, header_value(&location)),
+            None,
         );
     }
 
@@ -581,7 +588,7 @@ pub async fn plan_request_with_listener<H: RequestHeaders + ?Sized>(
     };
 
     if backend_unresolved_filter {
-        return respond_after_auth(pr, Reply::empty(500));
+        return respond_after_auth(pr, Reply::empty(500), cors);
     }
 
     // A route with no valid backends (e.g. invalid kind or cross-namespace ref
@@ -594,6 +601,7 @@ pub async fn plan_request_with_listener<H: RequestHeaders + ?Sized>(
                 BackendProtocol::Grpc => Reply::grpc_unavailable(),
                 _ => Reply::empty(500),
             },
+            cors,
         );
     }
 
@@ -612,7 +620,7 @@ pub async fn plan_request_with_listener<H: RequestHeaders + ?Sized>(
                 port,
                 reason
             );
-            return respond_after_auth(pr, Reply::empty(502));
+            return respond_after_auth(pr, Reply::empty(502), cors);
         }
         None => None,
     };

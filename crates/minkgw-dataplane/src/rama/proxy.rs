@@ -556,6 +556,7 @@ impl ProxyService {
                 external_auth_filters,
                 request_timeout,
                 max_request_body_bytes,
+                cors,
                 reply,
             } => {
                 let overall_deadline = request_timeout.map(|d| Instant::now() + d);
@@ -585,12 +586,20 @@ impl ProxyService {
                         status,
                         start,
                     );
-                    return reply_response_with_auth_headers(deny, &auth_response_headers);
+                    return reply_response_with_cors_and_auth_headers(
+                        deny,
+                        cors.as_ref(),
+                        &auth_response_headers,
+                    );
                 }
                 let status = reply.status;
                 self.record_direct_reply("no_route", status, start);
                 access_log(peer_ip, &ctx.method, &path_owned, "no_route", status, start);
-                return reply_response_with_auth_headers(reply, &auth_response_headers);
+                return reply_response_with_cors_and_auth_headers(
+                    reply,
+                    cors.as_ref(),
+                    &auth_response_headers,
+                );
             }
             Plan::Forward(plan) => {
                 let logged = access_log_enabled().then(|| (ctx.method.clone(), path_owned.clone()));
@@ -665,7 +674,11 @@ impl ProxyService {
                 }
                 resp
             }
-            Err(deny) => reply_response_with_auth_headers(deny, &auth_response_headers),
+            Err(deny) => reply_response_with_cors_and_auth_headers(
+                deny,
+                plan.cors.as_ref(),
+                &auth_response_headers,
+            ),
         }
     }
 
@@ -680,6 +693,15 @@ impl ProxyService {
         auth_response_headers: &mut Vec<HeaderMutationOp>,
         auth_ctx: Option<(Arc<ProxySnapshot>, AuthConnContext)>,
     ) -> Result<Response, Reply> {
+        // Seed incoming HTTP/2 `:authority` into `Host` before post-routing auth runs so
+        // `OVERWRITE_IF_EXISTS`, `ADD_IF_ABSENT`, removals, and mirrors share one host view.
+        if let Some(auth) = authority
+            && !req.headers().contains_key(HOST)
+            && let Ok(v) = HeaderValue::from_str(&auth)
+        {
+            req.headers_mut().insert(HOST, v);
+        }
+
         // Overall deadline covering post-routing ExternalAuth, body buffering,
         // and all upstream retry attempts (HTTPRoute `timeouts.request`).
         let overall_deadline = plan.request_timeout.map(|d| Instant::now() + d);
@@ -704,11 +726,21 @@ impl ProxyService {
             .await?;
 
             if !plan.deferred_mirrors.is_empty() {
+                let mirror_host = plan
+                    .rewrite_hostname
+                    .as_deref()
+                    .or_else(|| {
+                        req.headers()
+                            .get(HOST)
+                            .and_then(|v| v.to_str().ok())
+                            .filter(|h| !h.is_empty())
+                    })
+                    .unwrap_or(&ctx.raw_host);
                 minkgw_dataplane_core::plan::fire_mirrors(
                     &plan.deferred_mirrors,
                     &ctx.method,
                     &ctx.target,
-                    &ctx.host_bare,
+                    mirror_host,
                     &Headers(req.headers()),
                     snap,
                 );
@@ -749,12 +781,6 @@ impl ProxyService {
         let version = parts.version;
         let uri = parts.uri;
         let mut headers = parts.headers;
-        if let Some(authority) = authority
-            && !headers.contains_key(HOST)
-            && let Ok(v) = HeaderValue::from_str(&authority)
-        {
-            headers.insert(HOST, v);
-        }
 
         // Headers the backend sees: forwarded-for, host rewrite and the
         // route's mutations, applied once; retries reuse the result.
@@ -1252,6 +1278,14 @@ fn reply_response_with_auth_headers(
     reply: Reply,
     auth_response_headers: &[HeaderMutationOp],
 ) -> Response {
+    reply_response_with_cors_and_auth_headers(reply, None, auth_response_headers)
+}
+
+fn reply_response_with_cors_and_auth_headers(
+    reply: Reply,
+    cors: Option<&(String, Arc<minkgw_dataplane_core::router::CorsConfig>, bool)>,
+    auth_response_headers: &[HeaderMutationOp],
+) -> Response {
     let body = if reply.body.is_empty() {
         Body::empty()
     } else {
@@ -1268,6 +1302,14 @@ fn reply_response_with_auth_headers(
                 resp.headers_mut().append(n, v);
             }
         }
+    }
+    if let Some((origin, cors_cfg, has_credentials)) = cors {
+        apply_cors_response_headers(
+            &mut HeadersMut(resp.headers_mut()),
+            origin,
+            cors_cfg,
+            *has_credentials,
+        );
     }
     if !auth_response_headers.is_empty() {
         apply_header_mutation_ops(auth_response_headers, &mut HeadersMut(resp.headers_mut()));
@@ -3106,6 +3148,7 @@ mod tests {
     #[derive(Debug, Clone)]
     struct CapturedHttp {
         host: Option<String>,
+        authority: Option<String>,
         headers: HeaderMap,
         body: Vec<u8>,
     }
@@ -3141,6 +3184,7 @@ mod tests {
                             .get(HOST)
                             .and_then(|v| v.to_str().ok())
                             .map(|s| s.to_string());
+                        let authority = req.uri().authority().map(|a| a.to_string());
                         let headers = req.headers().clone();
                         let body = req
                             .into_body()
@@ -3150,6 +3194,7 @@ mod tests {
                             .unwrap_or_default();
                         captured.lock().await.push(CapturedHttp {
                             host,
+                            authority,
                             headers,
                             body,
                         });
@@ -4411,8 +4456,22 @@ mod tests {
         use rama::rt::Executor;
         use std::sync::atomic::Ordering;
 
-        let (auth_addr, auth_hits) = spawn_proxy_auth_server(Arc::new(|_| {
-            Box::pin(async {
+        let (auth_addr, auth_hits) = spawn_proxy_auth_server(Arc::new(|req| {
+            Box::pin(async move {
+                let path = req
+                    .into_inner()
+                    .attributes
+                    .and_then(|a| a.request)
+                    .and_then(|r| r.http)
+                    .map(|h| h.path)
+                    .unwrap_or_default();
+                let authority_mutation = if path.starts_with("/h2") {
+                    envoy_hv(":authority", "rewritten.h2.local:8443", None)
+                } else if path.starts_with("/h1-authority") {
+                    envoy_hv(":authority", "rewritten.authority.local", None)
+                } else {
+                    envoy_hv("Host", "rewritten.backend.local", None)
+                };
                 Ok(tonic::Response::new(CheckResponse {
                     status: Some(RpcStatus {
                         code: 0,
@@ -4420,10 +4479,7 @@ mod tests {
                         details: Vec::new(),
                     }),
                     http_response: Some(HttpResponse::OkResponse(OkHttpResponse {
-                        headers: vec![
-                            envoy_hv("x-user", "alice", None),
-                            envoy_hv("Host", "rewritten.backend.local", None),
-                        ],
+                        headers: vec![envoy_hv("x-user", "alice", None), authority_mutation],
                         headers_to_remove: vec!["x-old".to_string()],
                         response_headers_to_add: vec![
                             envoy_hv("set-cookie", "post1=v1; Path=/", Some(true)),
@@ -4438,8 +4494,7 @@ mod tests {
         .await;
         let (backend_addr, backend_hits, captured) = spawn_http_capture_backend().await;
 
-        let mut route = simple_route("default", "svc-app", backend_addr.port());
-        route.external_auth_filters = Arc::new(vec![ExternalAuthFilter {
+        let auth_filter = Arc::new(vec![ExternalAuthFilter {
             protocol: Arc::from("GRPC"),
             service_namespace: Arc::from("auth-ns"),
             service_name: Arc::from("bridge"),
@@ -4450,13 +4505,21 @@ mod tests {
             fail_closed_invalid: false,
         }]);
 
+        let mut h2_route = simple_route("default", "svc-h2", backend_addr.port());
+        h2_route.path = Arc::from("/h2");
+        h2_route.protocol = BackendProtocol::H2c;
+        h2_route.external_auth_filters = Arc::clone(&auth_filter);
+
+        let mut h1_route = simple_route("default", "svc-app", backend_addr.port());
+        h1_route.external_auth_filters = auth_filter;
+
         let bucket = ListenerBucket {
             listener_hostname: Arc::from("app.example.com"),
             exact: [(
                 "app.example.com".to_string(),
                 HostRoutes {
                     exact_map: std::iter::empty().collect(),
-                    rules: vec![route],
+                    rules: vec![h2_route, h1_route],
                     catch_all: None,
                 },
             )]
@@ -4481,6 +4544,14 @@ mod tests {
             ),
             Arc::new(Pool::new([backend_addr])),
         );
+        snap.namespaced_lbs.insert(
+            (
+                Arc::from("default"),
+                Arc::from("svc-h2"),
+                backend_addr.port(),
+            ),
+            Arc::new(Pool::new([backend_addr])),
+        );
 
         let slot = SnapshotSlot::default();
         slot.store(Arc::new(snap));
@@ -4491,6 +4562,7 @@ mod tests {
             Upstream::new(Executor::default()),
         );
 
+        // 1. `Host` spelling on HTTP/1.1 route -> rewritten Host observed at HTTP/1.1 upstream.
         let req = Request::builder()
             .method("GET")
             .version(Version::HTTP_11)
@@ -4501,8 +4573,28 @@ mod tests {
             .unwrap();
         let resp = proxy.handle(req).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(auth_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(backend_hits.load(Ordering::SeqCst), 1);
+
+        // 2. `:authority` spelling on HTTP/1.1 route -> normalized to Host at HTTP/1.1 upstream.
+        let req_auth_hdr = Request::builder()
+            .method("GET")
+            .version(Version::HTTP_11)
+            .uri("http://app.example.com/h1-authority")
+            .header("host", "app.example.com")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(proxy.handle(req_auth_hdr).await.status(), StatusCode::OK);
+
+        // 3. `:authority` spelling on HTTP/2 -> H2c upstream -> `:authority` updated in URI authority.
+        let req_h2 = Request::builder()
+            .method("GET")
+            .version(Version::HTTP_2)
+            .uri("https://app.example.com/h2")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(proxy.handle(req_h2).await.status(), StatusCode::OK);
+
+        assert_eq!(auth_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(backend_hits.load(Ordering::SeqCst), 3);
 
         let seen = captured.lock().await;
         assert_eq!(seen[0].host.as_deref(), Some("rewritten.backend.local"));
@@ -4511,6 +4603,11 @@ mod tests {
             Some("alice")
         );
         assert!(!seen[0].headers.contains_key("x-old"));
+        assert_eq!(seen[1].host.as_deref(), Some("rewritten.authority.local"));
+        assert_eq!(
+            seen[2].authority.as_deref(),
+            Some("rewritten.h2.local:8443")
+        );
 
         let cookies: Vec<&str> = resp
             .headers()
@@ -4704,7 +4801,10 @@ mod tests {
                             details: Vec::new(),
                         }),
                         http_response: Some(HttpResponse::OkResponse(OkHttpResponse {
-                            headers: vec![envoy_hv("x-post-tag", "allowed", None)],
+                            headers: vec![
+                                envoy_hv("x-post-tag", "allowed", None),
+                                envoy_hv("Host", "rewritten.mirror.internal:8443", None),
+                            ],
                             ..Default::default()
                         })),
                     }))
@@ -4726,7 +4826,7 @@ mod tests {
         }))
         .await;
 
-        let (main_addr, main_hits, _) = spawn_http_capture_backend().await;
+        let (main_addr, main_hits, main_captured) = spawn_http_capture_backend().await;
         let mirror_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mirror_addr = mirror_listener.local_addr().unwrap();
         let mirror_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -4857,16 +4957,23 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(mirror_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            main_captured.lock().await[0].host.as_deref(),
+            Some("rewritten.mirror.internal:8443")
+        );
         let mirrored = mirror_captured.lock().await;
         let raw_mirror = mirrored[0].as_str();
         assert!(
             raw_mirror.starts_with("GET /mirrored HTTP/1.1\r\n"),
             "unexpected mirror request line: {raw_mirror:?}"
         );
+        let raw_lower = raw_mirror.to_ascii_lowercase();
         assert!(
-            raw_mirror
-                .to_ascii_lowercase()
-                .contains("\r\nx-post-tag: allowed\r\n"),
+            raw_lower.contains("\r\nhost: rewritten.mirror.internal:8443\r\n"),
+            "deferred mirror must use effective host with port: {raw_mirror:?}"
+        );
+        assert!(
+            raw_lower.contains("\r\nx-post-tag: allowed\r\n"),
             "deferred mirror must carry post-routing mutated header: {raw_mirror:?}"
         );
     }
@@ -5293,5 +5400,193 @@ mod tests {
         assert_eq!(up_bodies.len(), 2);
         assert_eq!(up_bodies[0], b"retry-payload");
         assert_eq!(up_bodies[1], b"retry-payload");
+    }
+
+    #[tokio::test]
+    async fn post_routing_deny_preserves_cors_headers_only_for_allowed_origin() {
+        use minkgw_dataplane_core::ext_authz::ExternalAuthFilter;
+        use minkgw_dataplane_core::outlier::{OutlierConfig, Outliers};
+        use minkgw_dataplane_core::pool::Pool;
+        use minkgw_dataplane_core::router::{
+            BackendTlsEntry, CorsConfig, HostRoutes, ListenerBucket,
+        };
+        use minkgw_types::proto::envoy::service::auth::v3::{
+            CheckResponse, DeniedHttpResponse, check_response::HttpResponse,
+        };
+        use minkgw_types::proto::envoy::r#type::v3::HttpStatus;
+        use minkgw_types::proto::google::rpc::Status as RpcStatus;
+        use rama::rt::Executor;
+        use std::sync::atomic::Ordering;
+
+        let (auth_addr, auth_hits) = spawn_proxy_auth_server(Arc::new(|_| {
+            Box::pin(async {
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: 7,
+                        message: "denied".to_string(),
+                        details: Vec::new(),
+                    }),
+                    http_response: Some(HttpResponse::DeniedResponse(DeniedHttpResponse {
+                        status: Some(HttpStatus { code: 403 }),
+                        headers: Vec::new(),
+                        body: "denied".to_string(),
+                    })),
+                }))
+            })
+        }))
+        .await;
+        let (backend_addr, backend_hits, _) = spawn_http_capture_backend().await;
+
+        let cors_cfg = Arc::new(CorsConfig {
+            allow_origins: vec!["https://allowed.example.com".to_string()],
+            allow_methods: vec!["GET".to_string()],
+            allow_headers: vec!["authorization".to_string()],
+            expose_headers: vec!["x-exposed".to_string()],
+            allow_credentials: true,
+            max_age: 600,
+            max_age_str: Arc::from("600"),
+            allow_methods_joined: Arc::from("GET"),
+            allow_headers_joined: Arc::from("authorization"),
+            expose_headers_joined: Arc::from("x-exposed"),
+        });
+
+        let filter = Arc::new(vec![ExternalAuthFilter {
+            protocol: Arc::from("GRPC"),
+            service_namespace: Arc::from("auth-ns"),
+            service_name: Arc::from("bridge"),
+            port: 9001,
+            allow_all_request_headers: true,
+            allowed_request_headers: Vec::new(),
+            forward_body_max_size: 0,
+            fail_closed_invalid: false,
+        }]);
+
+        let mut fwd_route = simple_route("default", "svc-app", backend_addr.port());
+        fwd_route.path = Arc::from("/api");
+        fwd_route.cors = Some(Arc::clone(&cors_cfg));
+        fwd_route.external_auth_filters = Arc::clone(&filter);
+
+        let mut bad_tls_route = simple_route("default", "svc-bad-tls", 443);
+        bad_tls_route.path = Arc::from("/bad-tls");
+        bad_tls_route.cors = Some(cors_cfg);
+        bad_tls_route.external_auth_filters = filter;
+
+        let bucket = ListenerBucket {
+            listener_hostname: Arc::from("app.example.com"),
+            exact: [(
+                "app.example.com".to_string(),
+                HostRoutes {
+                    exact_map: std::iter::empty().collect(),
+                    rules: vec![fwd_route, bad_tls_route],
+                    catch_all: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            domain_wildcards: std::iter::empty().collect(),
+            catch_all: None,
+            external_auth_filters: Arc::new(Vec::new()),
+        };
+
+        let mut snap = ProxySnapshot::default();
+        snap.listeners_by_port.insert(80, vec![bucket]);
+        snap.namespaced_lbs.insert(
+            (Arc::from("auth-ns"), Arc::from("bridge"), 9001),
+            Arc::new(Pool::new([auth_addr])),
+        );
+        snap.namespaced_lbs.insert(
+            (
+                Arc::from("default"),
+                Arc::from("svc-app"),
+                backend_addr.port(),
+            ),
+            Arc::new(Pool::new([backend_addr])),
+        );
+        snap.namespaced_lbs.insert(
+            (Arc::from("default"), Arc::from("svc-bad-tls"), 443),
+            Arc::new(Pool::new([backend_addr])),
+        );
+        snap.backend_tls.insert(
+            (Arc::from("default"), Arc::from("svc-bad-tls"), 443),
+            BackendTlsEntry::Invalid(Arc::from("bad-ca")),
+        );
+
+        let slot = SnapshotSlot::default();
+        slot.store(Arc::new(snap));
+        let proxy = ProxyService::new(
+            slot,
+            test_metrics(),
+            Arc::new(Outliers::new(OutlierConfig::default())),
+            Upstream::new(Executor::default()),
+        );
+
+        // 1. Allowed origin on Plan::Forward path -> 403 preserves CORS headers + Vary.
+        let req_allowed = Request::builder()
+            .method("GET")
+            .version(Version::HTTP_11)
+            .uri("http://app.example.com/api")
+            .header("host", "app.example.com")
+            .header("origin", "https://allowed.example.com")
+            .header("authorization", "Bearer bad")
+            .body(Body::empty())
+            .unwrap();
+        let resp_allowed = proxy.handle(req_allowed).await;
+        assert_eq!(resp_allowed.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            resp_allowed
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://allowed.example.com")
+        );
+        assert_eq!(
+            resp_allowed
+                .headers()
+                .get("access-control-allow-credentials")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        assert!(resp_allowed.headers().contains_key("vary"));
+
+        // 2. Disallowed origin -> 403 omits Access-Control-Allow-Origin.
+        let req_disallowed = Request::builder()
+            .method("GET")
+            .version(Version::HTTP_11)
+            .uri("http://app.example.com/api")
+            .header("host", "app.example.com")
+            .header("origin", "https://disallowed.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp_disallowed = proxy.handle(req_disallowed).await;
+        assert_eq!(resp_disallowed.status(), StatusCode::FORBIDDEN);
+        assert!(
+            resp_disallowed
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none(),
+            "disallowed origin must not receive Access-Control-Allow-Origin on denial"
+        );
+
+        // 3. Allowed origin on Plan::PostAuthRespond path -> 403 also preserves CORS headers.
+        let req_post_auth = Request::builder()
+            .method("GET")
+            .version(Version::HTTP_11)
+            .uri("http://app.example.com/bad-tls")
+            .header("host", "app.example.com")
+            .header("origin", "https://allowed.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp_post_auth = proxy.handle(req_post_auth).await;
+        assert_eq!(resp_post_auth.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            resp_post_auth
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://allowed.example.com")
+        );
+
+        assert_eq!(auth_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(backend_hits.load(Ordering::SeqCst), 0);
     }
 }
