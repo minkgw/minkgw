@@ -14,14 +14,15 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue};
 
+use crate::ext_authz::ExternalAuthFilter;
 use crate::metrics::{ProxyMetrics, RouteMetrics};
 use crate::pool::Pool;
 use crate::router::{
     BackendTlsEntry, BackendTlsInfo, ClientIdentity, CorsConfig, DEFAULT_MAX_REQUEST_BODY_BYTES,
-    ListenerBucket, PathRoute, ProxySnapshot, RequestHeaders, cors_allow_origin_value,
-    cors_headers_value, cors_methods_value, cors_origin_matches, detect_misdirected_request,
-    header_str, listener_scheme_and_port, select_listener_bucket, select_weighted_backend,
-    spawn_mirror_request,
+    ListenerBucket, MirrorTarget, PathRoute, ProxySnapshot, RequestHeaders,
+    cors_allow_origin_value, cors_headers_value, cors_methods_value, cors_origin_matches,
+    detect_misdirected_request, header_str, listener_scheme_and_port, select_listener_bucket,
+    select_weighted_backend, spawn_mirror_request,
 };
 use crate::types::BackendProtocol;
 
@@ -281,6 +282,11 @@ pub struct Forward {
     /// The request's span when tracing is on: the stack sends its
     /// `traceparent` to the backend and ends it where the request is counted.
     pub trace: Option<crate::otel::Span>,
+    /// Post-routing `HTTPRouteRule` `ExternalAuth` filters executed before
+    /// upstream dispatch (GEP-1494).
+    pub external_auth_filters: Arc<Vec<ExternalAuthFilter>>,
+    /// Traffic mirrors deferred until post-routing `ExternalAuth` allows.
+    pub deferred_mirrors: Vec<MirrorTarget>,
 }
 
 impl Forward {
@@ -320,6 +326,14 @@ pub fn protocol_label(protocol: BackendProtocol) -> &'static str {
 
 pub enum Plan {
     Respond(Reply),
+    /// Direct response (redirect, invalid-backend 500, or invalid-TLS 502) that
+    /// is gated behind the matched route's post-routing `ExternalAuth` filters.
+    PostAuthRespond {
+        external_auth_filters: Arc<Vec<ExternalAuthFilter>>,
+        request_timeout: Option<Duration>,
+        max_request_body_bytes: u64,
+        reply: Reply,
+    },
     Forward(Box<Forward>),
 }
 
@@ -386,6 +400,58 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
     plan_request_with_listener(snap, bucket, facts, metrics).await
 }
 
+/// Fire-and-forget traffic mirrors matching the route's sampling rules.
+pub fn fire_mirrors<H: RequestHeaders + ?Sized>(
+    mirrors: &[MirrorTarget],
+    method: &str,
+    path_and_query: &str,
+    host: &str,
+    headers: &H,
+    snap: &ProxySnapshot,
+) {
+    for mirror in mirrors {
+        if !mirror.should_mirror() {
+            continue;
+        }
+        let mut mirror_headers: Vec<(String, String)> = Vec::new();
+        headers.for_each(&mut |name, value| {
+            if name.starts_with("content-")
+                || name.starts_with("x-")
+                || name == "accept"
+                || name == "user-agent"
+            {
+                mirror_headers.push((
+                    name.to_string(),
+                    std::str::from_utf8(value).unwrap_or("").to_string(),
+                ));
+            }
+        });
+        spawn_mirror_request(
+            &mirror.service_namespace,
+            &mirror.service_name,
+            mirror.port,
+            method,
+            path_and_query,
+            host,
+            &mirror_headers,
+            snap,
+        );
+    }
+}
+
+fn respond_after_auth(pr: &PathRoute, reply: Reply) -> Plan {
+    if pr.external_auth_filters.is_empty() {
+        Plan::Respond(reply)
+    } else {
+        Plan::PostAuthRespond {
+            external_auth_filters: Arc::clone(&pr.external_auth_filters),
+            request_timeout: pr.request_timeout,
+            max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
+            reply,
+        }
+    }
+}
+
 /// Match routes and plan forwarding within an already-resolved [`ListenerBucket`].
 /// Callers invoking pre-routing `ExternalAuth` filters must use [`resolve_listener`]
 /// first and pass the resulting bucket here so pre-routing mutations never re-run
@@ -431,13 +497,15 @@ pub async fn plan_request_with_listener<H: RequestHeaders + ?Sized>(
     if let Some(redirect) = &pr.redirect {
         let location =
             redirect_location(pr, redirect, host, facts.path, original_scheme, local_port);
-        return Plan::Respond(
+        return respond_after_auth(
+            pr,
             Reply::empty(redirect.status_code)
                 .with_header(http::header::LOCATION, header_value(&location)),
         );
     }
 
-    // CORS: check Origin against allow_origins.
+    // CORS: check Origin against allow_origins. Browser CORS preflight OPTIONS
+    // requests do not carry credentials and must succeed before route auth.
     let mut cors = None;
     if let Some(cors_cfg) = &pr.cors
         && let Some(origin) = header_str(facts.headers, "origin")
@@ -513,17 +581,20 @@ pub async fn plan_request_with_listener<H: RequestHeaders + ?Sized>(
     };
 
     if backend_unresolved_filter {
-        return Plan::Respond(Reply::empty(500));
+        return respond_after_auth(pr, Reply::empty(500));
     }
 
     // A route with no valid backends (e.g. invalid kind or cross-namespace ref
     // without a ReferenceGrant) compiles to an empty service name. gRPC routes
     // return UNAVAILABLE per Gateway API; HTTP routes return 500.
     if service_name.is_empty() {
-        return Plan::Respond(match pr.protocol {
-            BackendProtocol::Grpc => Reply::grpc_unavailable(),
-            _ => Reply::empty(500),
-        });
+        return respond_after_auth(
+            pr,
+            match pr.protocol {
+                BackendProtocol::Grpc => Reply::grpc_unavailable(),
+                _ => Reply::empty(500),
+            },
+        );
     }
 
     let pool = snap.lookup_pool(&service_namespace, &service_name, port);
@@ -541,7 +612,7 @@ pub async fn plan_request_with_listener<H: RequestHeaders + ?Sized>(
                 port,
                 reason
             );
-            return Plan::Respond(Reply::empty(502));
+            return respond_after_auth(pr, Reply::empty(502));
         }
         None => None,
     };
@@ -558,35 +629,20 @@ pub async fn plan_request_with_listener<H: RequestHeaders + ?Sized>(
 
     let has_timeout = pr.request_timeout.is_some() || pr.backend_request_timeout.is_some();
 
-    // Fire-and-forget mirrors: a faithful copy of the request target.
-    for mirror in &pr.mirror_backends {
-        if !mirror.should_mirror() {
-            continue;
-        }
-        let mut mirror_headers: Vec<(String, String)> = Vec::new();
-        facts.headers.for_each(&mut |name, value| {
-            if name.starts_with("content-")
-                || name.starts_with("x-")
-                || name == "accept"
-                || name == "user-agent"
-            {
-                mirror_headers.push((
-                    name.to_string(),
-                    std::str::from_utf8(value).unwrap_or("").to_string(),
-                ));
-            }
-        });
-        spawn_mirror_request(
-            &mirror.service_namespace,
-            &mirror.service_name,
-            mirror.port,
+    // Fire-and-forget mirrors: defer until post-routing ExternalAuth allows when present.
+    let deferred_mirrors = if pr.external_auth_filters.is_empty() {
+        fire_mirrors(
+            &pr.mirror_backends,
             facts.method,
             facts.path_and_query,
             host,
-            &mirror_headers,
+            facts.headers,
             snap,
         );
-    }
+        Vec::new()
+    } else {
+        pr.mirror_backends.clone()
+    };
 
     let trace = crate::otel::start_span(
         facts.headers,
@@ -632,6 +688,8 @@ pub async fn plan_request_with_listener<H: RequestHeaders + ?Sized>(
         cors,
         metrics: route_metrics,
         trace,
+        external_auth_filters: Arc::clone(&pr.external_auth_filters),
+        deferred_mirrors,
     }))
 }
 
@@ -1138,7 +1196,9 @@ mod tests {
 
         let headers = HeaderMap::new();
         match plan_request(&snap, request_facts(&headers, "/", false), metrics()).await {
-            Plan::Respond(reply) => assert_eq!(reply.status, 502),
+            Plan::Respond(reply) | Plan::PostAuthRespond { reply, .. } => {
+                assert_eq!(reply.status, 502)
+            }
             Plan::Forward(_) => panic!("invalid BackendTLSPolicy must fail closed with 502"),
         }
     }
@@ -1356,7 +1416,9 @@ mod tests {
 
         // /b -> ns-b/api:443 (gRPC): invalid policy fails closed with 502.
         match plan_request(&snap, request_facts(&headers, "/b", false), metrics()).await {
-            Plan::Respond(reply) => assert_eq!(reply.status, 502),
+            Plan::Respond(reply) | Plan::PostAuthRespond { reply, .. } => {
+                assert_eq!(reply.status, 502)
+            }
             Plan::Forward(_) => panic!("/b must fail closed with 502 due to ns-b invalid policy"),
         }
 
@@ -2396,7 +2458,9 @@ mod tests {
         )
         .await
         {
-            Plan::Respond(reply) => assert_eq!(reply.status, 500),
+            Plan::Respond(reply) | Plan::PostAuthRespond { reply, .. } => {
+                assert_eq!(reply.status, 500)
+            }
             Plan::Forward(_) => panic!("broken HTTP route must return 500"),
         }
 
@@ -2418,7 +2482,7 @@ mod tests {
         )
         .await
         {
-            Plan::Respond(reply) => {
+            Plan::Respond(reply) | Plan::PostAuthRespond { reply, .. } => {
                 assert!(
                     (400..600).contains(&reply.status),
                     "unresolved ExtensionRef must return HTTP 4xx/5xx error, got {}",
@@ -2453,7 +2517,9 @@ mod tests {
                 fwd.request_headers.apply(&mut h);
                 assert_eq!(h.get("x-ok").unwrap().as_bytes(), b"yes");
             }
-            Plan::Respond(r) => panic!("sibling healthy rule must forward, got {}", r.status),
+            Plan::Respond(r) | Plan::PostAuthRespond { reply: r, .. } => {
+                panic!("sibling healthy rule must forward, got {}", r.status)
+            }
         }
 
         let mut error_500_count = 0usize;
@@ -2477,7 +2543,7 @@ mod tests {
             )
             .await
             {
-                Plan::Respond(reply) => {
+                Plan::Respond(reply) | Plan::PostAuthRespond { reply, .. } => {
                     assert!(
                         (400..600).contains(&reply.status),
                         "backend unresolved ExtensionRef must return HTTP 4xx/5xx error, got {}",
@@ -2588,7 +2654,7 @@ mod tests {
             )
             .await
             {
-                Plan::Respond(reply) => {
+                Plan::Respond(reply) | Plan::PostAuthRespond { reply, .. } => {
                     assert_grpc_unavailable(&reply);
                     unavailable_count += 1;
                 }
@@ -2711,10 +2777,12 @@ mod tests {
                     assert_eq!(fwd.service_name.as_ref(), "grpc-ok");
                     forward_count += 1;
                 }
-                Plan::Respond(reply) if reply.status == 500 => {
+                Plan::Respond(reply) | Plan::PostAuthRespond { reply, .. }
+                    if reply.status == 500 =>
+                {
                     http_500_count += 1;
                 }
-                Plan::Respond(reply) => {
+                Plan::Respond(reply) | Plan::PostAuthRespond { reply, .. } => {
                     assert_grpc_unavailable(&reply);
                     unavailable_count += 1;
                 }
@@ -2917,7 +2985,9 @@ mod tests {
         .await
         {
             Plan::Forward(fwd) => assert_eq!(fwd.service_name.as_ref(), "svc-v2"),
-            Plan::Respond(r) => panic!("expected svc-v2, got {}", r.status),
+            Plan::Respond(r) | Plan::PostAuthRespond { reply: r, .. } => {
+                panic!("expected svc-v2, got {}", r.status)
+            }
         }
 
         // Only Header-B present: falls through within same listener to wildcard route (svc-v1)
@@ -2942,7 +3012,9 @@ mod tests {
         .await
         {
             Plan::Forward(fwd) => assert_eq!(fwd.service_name.as_ref(), "svc-v1"),
-            Plan::Respond(r) => panic!("expected svc-v1, got {}", r.status),
+            Plan::Respond(r) | Plan::PostAuthRespond { reply: r, .. } => {
+                panic!("expected svc-v1, got {}", r.status)
+            }
         }
 
         // Listener isolation: unmatched request on abc.example.com returns 404, never leaks to svc-catchall
@@ -2965,7 +3037,9 @@ mod tests {
         )
         .await
         {
-            Plan::Respond(reply) => assert_eq!(reply.status, 404),
+            Plan::Respond(reply) | Plan::PostAuthRespond { reply, .. } => {
+                assert_eq!(reply.status, 404)
+            }
             Plan::Forward(fwd) => panic!(
                 "GatewayHTTPListenerIsolation violated: leaked to {}",
                 fwd.service_name
@@ -2992,7 +3066,9 @@ mod tests {
         .await
         {
             Plan::Forward(fwd) => assert_eq!(fwd.service_name.as_ref(), "grpc-v2"),
-            Plan::Respond(r) => panic!("expected grpc-v2, got {}", r.status),
+            Plan::Respond(r) | Plan::PostAuthRespond { reply: r, .. } => {
+                panic!("expected grpc-v2, got {}", r.status)
+            }
         }
     }
 
@@ -3223,7 +3299,9 @@ mod tests {
                 .await
                 {
                     Plan::Forward(fwd) => fwd,
-                    Plan::Respond(r) => panic!("expected Forward for {p}, got {}", r.status),
+                    Plan::Respond(r) | Plan::PostAuthRespond { reply: r, .. } => {
+                        panic!("expected Forward for {p}, got {}", r.status)
+                    }
                 }
             }
         };
@@ -3477,11 +3555,13 @@ mod tests {
                 Plan::Forward(fwd) => {
                     assert_eq!(fwd.rewrite_path.as_deref(), Some(expected), "req={req}")
                 }
-                Plan::Respond(r) => panic!("expected Forward for {req}, got {}", r.status),
+                Plan::Respond(r) | Plan::PostAuthRespond { reply: r, .. } => {
+                    panic!("expected Forward for {req}, got {}", r.status)
+                }
             }
         }
         match plan_with("example.com", "/strip-empty2", &empty_hdrs).await {
-            Plan::Respond(r) => assert_eq!(r.status, 404),
+            Plan::Respond(r) | Plan::PostAuthRespond { reply: r, .. } => assert_eq!(r.status, 404),
             Plan::Forward(_) => panic!("expected 404 for partial segment /strip-empty2"),
         }
 
@@ -3496,7 +3576,9 @@ mod tests {
                 Plan::Forward(fwd) => {
                     assert_eq!(fwd.rewrite_path.as_deref(), Some(expected), "req={req}")
                 }
-                Plan::Respond(r) => panic!("expected Forward for {req}, got {}", r.status),
+                Plan::Respond(r) | Plan::PostAuthRespond { reply: r, .. } => {
+                    panic!("expected Forward for {req}, got {}", r.status)
+                }
             }
         }
 
@@ -3504,7 +3586,9 @@ mod tests {
         for req in ["/tie", "/tie/", "/tie/sub"] {
             match plan_with("example.com", req, &empty_hdrs).await {
                 Plan::Forward(fwd) => assert_eq!(fwd.service_name.as_ref(), "svc-v1", "req={req}"),
-                Plan::Respond(r) => panic!("expected Forward for {req}, got {}", r.status),
+                Plan::Respond(r) | Plan::PostAuthRespond { reply: r, .. } => {
+                    panic!("expected Forward for {req}, got {}", r.status)
+                }
             }
         }
 
@@ -3512,7 +3596,9 @@ mod tests {
         canary_hdrs.insert("x-env", "canary".parse().unwrap());
         match plan_with("hdr.example.com", "/hdr/test", &canary_hdrs).await {
             Plan::Forward(fwd) => assert_eq!(fwd.service_name.as_ref(), "svc-v1"),
-            Plan::Respond(r) => panic!("expected Forward for /hdr/test, got {}", r.status),
+            Plan::Respond(r) | Plan::PostAuthRespond { reply: r, .. } => {
+                panic!("expected Forward for /hdr/test, got {}", r.status)
+            }
         }
     }
 
@@ -3619,11 +3705,164 @@ mod tests {
         };
 
         match plan_request_with_listener(&snap, Some(bucket_a), mutated_facts, metrics()).await {
-            Plan::Respond(r) => assert_eq!(r.status, 404),
+            Plan::Respond(r) | Plan::PostAuthRespond { reply: r, .. } => assert_eq!(r.status, 404),
             Plan::Forward(f) => panic!(
                 "Host mutation must not cross listener boundary, routed to {}",
                 f.service_name
             ),
+        }
+    }
+
+    #[tokio::test]
+    async fn post_routing_external_auth_gates_redirect_empty_backend_and_invalid_tls() {
+        let auth_filter = Arc::new(vec![ExternalAuthFilter {
+            protocol: Arc::from("GRPC"),
+            service_namespace: Arc::from("auth"),
+            service_name: Arc::from("bridge"),
+            port: 9001,
+            allow_all_request_headers: true,
+            allowed_request_headers: Vec::new(),
+            forward_body_max_size: 0,
+            fail_closed_invalid: false,
+        }]);
+
+        let mut redirect_route =
+            crate::router::test_support::path_route("/redirect", PathMatchType::Prefix);
+        redirect_route.redirect = Some(crate::router::RedirectConfig {
+            scheme: Some("https".to_string()),
+            hostname: Some("other.example.com".to_string()),
+            port: None,
+            path: None,
+            path_type: String::new(),
+            status_code: 302,
+        });
+        redirect_route.external_auth_filters = Arc::clone(&auth_filter);
+
+        let mut empty_backend_route =
+            crate::router::test_support::path_route("/empty", PathMatchType::Prefix);
+        empty_backend_route.service_name = Arc::from("");
+        empty_backend_route.port = 0;
+        empty_backend_route.external_auth_filters = Arc::clone(&auth_filter);
+
+        let mut invalid_tls_route =
+            crate::router::test_support::path_route("/bad-tls", PathMatchType::Prefix);
+        invalid_tls_route.service_namespace = Arc::from("ns");
+        invalid_tls_route.service_name = Arc::from("svc-bad");
+        invalid_tls_route.port = 443;
+        invalid_tls_route.external_auth_filters = Arc::clone(&auth_filter);
+
+        let mut unresolved_route =
+            crate::router::test_support::path_route("/unresolved", PathMatchType::Prefix);
+        unresolved_route.unresolved_filter = true;
+        unresolved_route.external_auth_filters = Arc::clone(&auth_filter);
+
+        let bucket = ListenerBucket {
+            listener_hostname: Arc::from(""),
+            exact: HashMap::from([(
+                "app.example.com".to_string(),
+                HostRoutes {
+                    exact_map: HashMap::new(),
+                    rules: vec![
+                        redirect_route,
+                        empty_backend_route,
+                        invalid_tls_route,
+                        unresolved_route,
+                    ],
+                    catch_all: None,
+                },
+            )]),
+            domain_wildcards: HashMap::new(),
+            catch_all: None,
+            external_auth_filters: Arc::new(Vec::new()),
+        };
+
+        let mut snap = ProxySnapshot::default();
+        snap.listeners_by_port.insert(80, vec![bucket]);
+        snap.backend_tls.insert(
+            (Arc::from("ns"), Arc::from("svc-bad"), 443),
+            BackendTlsEntry::Invalid(Arc::from("bad ca")),
+        );
+
+        let hdrs = HeaderMap::new();
+        for (path, expected_status) in [("/redirect", 302), ("/empty", 500), ("/bad-tls", 502)] {
+            match plan_request(&snap, request_facts(&hdrs, path, false), metrics()).await {
+                Plan::PostAuthRespond {
+                    external_auth_filters,
+                    reply,
+                    ..
+                } => {
+                    assert_eq!(external_auth_filters.len(), 1);
+                    assert_eq!(reply.status, expected_status);
+                }
+                Plan::Respond(r) => panic!(
+                    "expected PostAuthRespond for {path}, got immediate Respond {}",
+                    r.status
+                ),
+                Plan::Forward(_) => panic!("expected PostAuthRespond for {path}, got Forward"),
+            }
+        }
+
+        // Unresolved ExtensionRef still returns immediate 500 before route auth.
+        match plan_request(&snap, request_facts(&hdrs, "/unresolved", false), metrics()).await {
+            Plan::Respond(reply) => assert_eq!(reply.status, 500),
+            other => panic!(
+                "expected immediate Respond(500) for unresolved filter, got forward={}",
+                matches!(other, Plan::Forward(_))
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn post_routing_external_auth_defers_mirrors_in_forward_plan() {
+        let auth_filter = Arc::new(vec![ExternalAuthFilter {
+            protocol: Arc::from("GRPC"),
+            service_namespace: Arc::from("auth"),
+            service_name: Arc::from("bridge"),
+            port: 9001,
+            allow_all_request_headers: true,
+            allowed_request_headers: Vec::new(),
+            forward_body_max_size: 0,
+            fail_closed_invalid: false,
+        }]);
+        let mut route = crate::router::test_support::path_route("/", PathMatchType::Prefix);
+        route.service_namespace = Arc::from("default");
+        route.service_name = Arc::from("svc-main");
+        route.port = 8080;
+        route.external_auth_filters = Arc::clone(&auth_filter);
+        route.mirror_backends = vec![MirrorTarget {
+            service_namespace: Arc::from("default"),
+            service_name: Arc::from("mirror-svc"),
+            port: 8080,
+            numerator: 100,
+            denominator: 100,
+        }];
+
+        let bucket = ListenerBucket {
+            listener_hostname: Arc::from(""),
+            exact: HashMap::from([(
+                "app.example.com".to_string(),
+                HostRoutes {
+                    exact_map: HashMap::new(),
+                    rules: vec![route],
+                    catch_all: None,
+                },
+            )]),
+            domain_wildcards: HashMap::new(),
+            catch_all: None,
+            external_auth_filters: Arc::new(Vec::new()),
+        };
+
+        let mut snap = ProxySnapshot::default();
+        snap.listeners_by_port.insert(80, vec![bucket]);
+
+        let hdrs = HeaderMap::new();
+        match plan_request(&snap, request_facts(&hdrs, "/mirror", false), metrics()).await {
+            Plan::Forward(fwd) => {
+                assert_eq!(fwd.external_auth_filters.len(), 1);
+                assert_eq!(fwd.deferred_mirrors.len(), 1);
+                assert_eq!(fwd.deferred_mirrors[0].service_name.as_ref(), "mirror-svc");
+            }
+            _ => panic!("expected Plan::Forward with deferred_mirrors"),
         }
     }
 }
