@@ -533,9 +533,8 @@ pub fn build_listener_buckets_from_proto(
                 })
         };
         prefix_rules.sort_by(|a, b| {
-            b.path
-                .len()
-                .cmp(&a.path.len())
+            b.precedence_path_len()
+                .cmp(&a.precedence_path_len())
                 .then_with(|| specificity_cmp(a, b))
         });
 
