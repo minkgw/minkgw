@@ -79,6 +79,9 @@ jobs:
       - name: Test docs and release metadata alignment
         run: python3 -W error .github/scripts/test_docs_and_release_drift.py -v
 
+      - name: Test ext-authz e2e smoke script
+        run: python3 -W error tests/e2e/test_ext_authz_smoke.py -v
+
       - name: Lint Helm chart
         run: helm lint deploy/helm
 

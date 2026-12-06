@@ -38,14 +38,22 @@ SHORT_SHA = SHA[:12]
 class ResolveTargetTests(unittest.TestCase):
     def test_workflow_dispatch_chart_version_table(self) -> None:
         valid_cases = [
-            # (name, input, expected_mode, expected_publish, expected_chart, expected_tag, expected_impl)
-            ("empty input triggers CI ghcr build", "", "ghcr", True, f"0.0.0-ci-{SHORT_SHA}", f"ci-{SHORT_SHA}", SHA),
-            ("exact semver", "0.4.1", "release", False, "0.4.1", "0.4.1", "0.4.1"),
-            ("v-prefixed exact semver", "v0.4.1", "release", False, "0.4.1", "0.4.1", "0.4.1"),
-            ("prerelease semver", "v0.4.1-rc.1", "release", False, "0.4.1-rc.1", "0.4.1-rc.1", "0.4.1-rc.1"),
-            ("ci prerelease semver", f"0.0.0-ci-{SHORT_SHA}", "release", False, f"0.0.0-ci-{SHORT_SHA}", f"0.0.0-ci-{SHORT_SHA}", f"0.0.0-ci-{SHORT_SHA}"),
+            # (name, input, expected_mode, expected_publish, expected_chart, expected_tag, expected_impl, expected_ext_authz)
+            ("empty input triggers CI ghcr build", "", "ghcr", True, f"0.0.0-ci-{SHORT_SHA}", f"ci-{SHORT_SHA}", SHA, True),
+            ("exact semver pre-auth 0.4.1", "0.4.1", "release", False, "0.4.1", "0.4.1", "0.4.1", False),
+            ("v-prefixed exact semver pre-auth 0.4.1", "v0.4.1", "release", False, "0.4.1", "0.4.1", "0.4.1", False),
+            ("prerelease semver pre-auth 0.4.1", "v0.4.1-rc.1", "release", False, "0.4.1-rc.1", "0.4.1-rc.1", "0.4.1-rc.1", False),
+            ("exact semver pre-auth 0.4.2", "0.4.2", "release", False, "0.4.2", "0.4.2", "0.4.2", False),
+            ("v-prefixed exact semver pre-auth 0.4.2", "v0.4.2", "release", False, "0.4.2", "0.4.2", "0.4.2", False),
+            ("prerelease semver pre-auth 0.4.2", "0.4.2-rc.1", "release", False, "0.4.2-rc.1", "0.4.2-rc.1", "0.4.2-rc.1", False),
+            ("ci prerelease semver", f"0.0.0-ci-{SHORT_SHA}", "release", False, f"0.0.0-ci-{SHORT_SHA}", f"0.0.0-ci-{SHORT_SHA}", f"0.0.0-ci-{SHORT_SHA}", False),
+            ("exact semver 0.4.3 enables ext-authz", "0.4.3", "release", False, "0.4.3", "0.4.3", "0.4.3", True),
+            ("prerelease semver 0.4.3 enables ext-authz", "0.4.3-rc.1", "release", False, "0.4.3-rc.1", "0.4.3-rc.1", "0.4.3-rc.1", True),
+            ("exact semver 0.5.0 enables ext-authz", "0.5.0", "release", False, "0.5.0", "0.5.0", "0.5.0", True),
+            ("v-prefixed prerelease 0.5.0 enables ext-authz", "v0.5.0-rc.1", "release", False, "0.5.0-rc.1", "0.5.0-rc.1", "0.5.0-rc.1", True),
+            ("major semver 1.0.0 enables ext-authz", "1.0.0", "release", False, "1.0.0", "1.0.0", "1.0.0", True),
         ]
-        for name, raw_input, mode, publish, chart_v, img_tag, impl_v in valid_cases:
+        for name, raw_input, mode, publish, chart_v, img_tag, impl_v, expected_ext_authz in valid_cases:
             with self.subTest(name=name, input=raw_input):
                 target = resolver.resolve_target(
                     event_name="workflow_dispatch",
@@ -54,6 +62,7 @@ class ResolveTargetTests(unittest.TestCase):
                     repository="minkgw/minkgw",
                 )
                 self.assertTrue(target.should_run)
+                self.assertEqual(target.run_ext_authz_e2e, expected_ext_authz)
                 self.assertEqual(target.mode, mode)
                 self.assertEqual(target.publish, publish)
                 self.assertEqual(target.chart_version, chart_v)
@@ -96,6 +105,7 @@ class ResolveTargetTests(unittest.TestCase):
         self.assertEqual(same_repo.mode, "ghcr")
         self.assertTrue(same_repo.publish)
         self.assertTrue(same_repo.should_run)
+        self.assertTrue(same_repo.run_ext_authz_e2e)
 
         fork_pr = resolver.resolve_target(
             event_name="pull_request",
@@ -107,6 +117,7 @@ class ResolveTargetTests(unittest.TestCase):
         self.assertEqual(fork_pr.mode, "local")
         self.assertFalse(fork_pr.publish)
         self.assertTrue(fork_pr.should_run)
+        self.assertTrue(fork_pr.run_ext_authz_e2e)
         self.assertEqual(fork_pr.image_tag, "ci")
         self.assertEqual(fork_pr.chart_version, f"0.0.0-ci-{SHORT_SHA}")
 
@@ -119,6 +130,7 @@ class ResolveTargetTests(unittest.TestCase):
         )
         self.assertEqual(deleted_fork_pr.mode, "local")
         self.assertFalse(deleted_fork_pr.publish)
+        self.assertTrue(deleted_fork_pr.run_ext_authz_e2e)
 
     def test_schedule_skip_and_run(self) -> None:
         unchanged = resolver.resolve_target(
@@ -129,6 +141,7 @@ class ResolveTargetTests(unittest.TestCase):
             last_full_sha=SHA,
         )
         self.assertFalse(unchanged.should_run)
+        self.assertFalse(unchanged.run_ext_authz_e2e)
         self.assertFalse(unchanged.publish)
 
         advanced = resolver.resolve_target(
@@ -139,6 +152,7 @@ class ResolveTargetTests(unittest.TestCase):
             last_full_sha="0000000000000000000000000000000000000000",
         )
         self.assertTrue(advanced.should_run)
+        self.assertTrue(advanced.run_ext_authz_e2e)
         self.assertTrue(advanced.publish)
         self.assertEqual(advanced.mode, "ghcr")
 
@@ -148,7 +162,7 @@ class ResolveTargetTests(unittest.TestCase):
             env = {
                 **os.environ,
                 "EVENT_NAME": "workflow_dispatch",
-                "CHART_VERSION_INPUT": "v0.4.1",
+                "CHART_VERSION_INPUT": "v0.4.2",
                 "GITHUB_SHA": SHA,
                 "GITHUB_REPOSITORY": "minkgw/minkgw",
                 "GITHUB_OUTPUT": out.name,
@@ -159,9 +173,43 @@ class ResolveTargetTests(unittest.TestCase):
             lines = dict(line.split("=", 1) for line in out.read().strip().splitlines())
             self.assertEqual(lines["mode"], "release")
             self.assertEqual(lines["publish"], "false")
-            self.assertEqual(lines["chart_version"], "0.4.1")
+            self.assertEqual(lines["chart_version"], "0.4.2")
+            self.assertEqual(lines["run_ext_authz_e2e"], "false")
 
-            bad_env = {**env, "CHART_VERSION_INPUT": "v"}
+        with tempfile.NamedTemporaryFile("r+", encoding="utf-8") as out:
+            env_41 = {
+                **os.environ,
+                "EVENT_NAME": "workflow_dispatch",
+                "CHART_VERSION_INPUT": "v0.4.1",
+                "GITHUB_SHA": SHA,
+                "GITHUB_REPOSITORY": "minkgw/minkgw",
+                "GITHUB_OUTPUT": out.name,
+            }
+            res_41 = subprocess.run(["python3", script], env=env_41, capture_output=True, text=True)
+            self.assertEqual(res_41.returncode, 0, res_41.stderr)
+            out.seek(0)
+            lines_41 = dict(line.split("=", 1) for line in out.read().strip().splitlines())
+            self.assertEqual(lines_41["chart_version"], "0.4.1")
+            self.assertEqual(lines_41["run_ext_authz_e2e"], "false")
+
+        with tempfile.NamedTemporaryFile("r+", encoding="utf-8") as out:
+            env_50 = {
+                **os.environ,
+                "EVENT_NAME": "workflow_dispatch",
+                "CHART_VERSION_INPUT": "0.5.0",
+                "GITHUB_SHA": SHA,
+                "GITHUB_REPOSITORY": "minkgw/minkgw",
+                "GITHUB_OUTPUT": out.name,
+            }
+            res_50 = subprocess.run(["python3", script], env=env_50, capture_output=True, text=True)
+            self.assertEqual(res_50.returncode, 0, res_50.stderr)
+            out.seek(0)
+            lines_50 = dict(line.split("=", 1) for line in out.read().strip().splitlines())
+            self.assertEqual(lines_50["mode"], "release")
+            self.assertEqual(lines_50["chart_version"], "0.5.0")
+            self.assertEqual(lines_50["run_ext_authz_e2e"], "true")
+
+            bad_env = {**env_50, "CHART_VERSION_INPUT": "v"}
             bad = subprocess.run(["python3", script], env=bad_env, capture_output=True, text=True)
             self.assertNotEqual(bad.returncode, 0)
 
