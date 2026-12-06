@@ -489,6 +489,7 @@ mod tests {
             },
             tls_cert_refs: vec![],
             tls_mode: None,
+            external_auth_filters: vec![],
         }
     }
 

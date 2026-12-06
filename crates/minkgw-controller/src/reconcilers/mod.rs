@@ -2,6 +2,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 pub mod backend_tls_policy;
 pub mod configmap;
 pub mod endpointslice;
+pub mod external_auth;
 pub mod gateway;
 pub mod gateway_class;
 pub mod grpc_route;

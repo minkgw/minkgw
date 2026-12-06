@@ -254,41 +254,39 @@ pub fn reconcile_inner(
     Ok(conditions)
 }
 
-/// Collect accepted ancestor Gateways for a single route referencing any of
-/// `target_services` (matching `sectionName` against `store.service_port_names`
-/// when specified on the policy targetRef). Resolves `ListenerSet` parents
-/// through `store.listener_sets` to their owning `Gateway`.
-fn collect_route_ancestors<R: crate::store::RouteState>(
-    route: &R,
+fn service_matches_target(
+    svc_ns: &str,
+    svc_name: &str,
+    port: u16,
     target_services: &[(String, String, Option<String>)],
+    store: &ConfigStore,
+) -> bool {
+    target_services.iter().any(|(ns, name, section_name)| {
+        if svc_ns != *ns || svc_name != *name {
+            return false;
+        }
+        match section_name {
+            None => true,
+            Some(sec) => {
+                let key = crate::store::ServiceKey {
+                    namespace: svc_ns.to_string(),
+                    name: svc_name.to_string(),
+                    port,
+                };
+                store
+                    .service_port_names
+                    .get(&key)
+                    .is_some_and(|p| p.value() == sec)
+            }
+        }
+    })
+}
+
+fn push_route_accepted_ancestors<R: crate::store::RouteState>(
+    route: &R,
     store: &ConfigStore,
     ancestors: &mut Vec<(String, String)>,
 ) {
-    let references_target = route.backend_refs().into_iter().any(|br| {
-        target_services.iter().any(|(ns, name, section_name)| {
-            if br.namespace != *ns || br.name != *name {
-                return false;
-            }
-            match section_name {
-                None => true,
-                Some(sec) => {
-                    let key = crate::store::ServiceKey {
-                        namespace: br.namespace.clone(),
-                        name: br.name.clone(),
-                        port: br.port,
-                    };
-                    store
-                        .service_port_names
-                        .get(&key)
-                        .is_some_and(|p| p.value() == sec)
-                }
-            }
-        })
-    });
-    if !references_target {
-        return;
-    }
-
     for parent in route.parent_refs() {
         if !parent.accepted {
             continue;
@@ -318,6 +316,27 @@ fn collect_route_ancestors<R: crate::store::RouteState>(
     }
 }
 
+/// Collect accepted ancestor Gateways for a single route referencing any of
+/// `target_services` (matching `sectionName` against `store.service_port_names`
+/// when specified on the policy targetRef). Resolves `ListenerSet` parents
+/// through `store.listener_sets` to their owning `Gateway`.
+fn collect_route_ancestors<R: crate::store::RouteState>(
+    route: &R,
+    target_services: &[(String, String, Option<String>)],
+    store: &ConfigStore,
+    ancestors: &mut Vec<(String, String)>,
+) {
+    let references_target = route
+        .backend_refs()
+        .into_iter()
+        .any(|br| service_matches_target(&br.namespace, &br.name, br.port, target_services, store));
+    if !references_target {
+        return;
+    }
+
+    push_route_accepted_ancestors(route, store, ancestors);
+}
+
 /// Find all Gateways that are ancestors of this BackendTLSPolicy in
 /// deterministic sorted order, without capping at [`MAX_POLICY_ANCESTORS`].
 fn collect_ancestor_gateways(
@@ -340,7 +359,18 @@ fn collect_ancestor_gateways(
 
     let mut ancestors: Vec<(String, String)> = Vec::new();
     for entry in store.http_routes.iter() {
-        collect_route_ancestors(entry.value(), &target_services, store, &mut ancestors);
+        let route = entry.value();
+        collect_route_ancestors(route, &target_services, store, &mut ancestors);
+        let uses_auth_target =
+            route
+                .external_auth_service_ports()
+                .into_iter()
+                .any(|(ns, name, port)| {
+                    service_matches_target(ns, name, port, &target_services, store)
+                });
+        if uses_auth_target {
+            push_route_accepted_ancestors(route, store, &mut ancestors);
+        }
     }
     for entry in store.grpc_routes.iter() {
         collect_route_ancestors(entry.value(), &target_services, store, &mut ancestors);
@@ -349,12 +379,68 @@ fn collect_ancestor_gateways(
         collect_route_ancestors(entry.value(), &target_services, store, &mut ancestors);
     }
 
+    for gw_entry in store.gateways.iter() {
+        let gw_key = gw_entry.key();
+        let gw_state = gw_entry.value();
+        let uses_auth_target = gw_state.listeners.iter().any(|l| {
+            l.accepted
+                && l.external_auth_filters.iter().any(|f| {
+                    !f.fail_closed_invalid
+                        && f.port > 0
+                        && service_matches_target(
+                            &f.service_namespace,
+                            &f.service_name,
+                            f.port,
+                            &target_services,
+                            store,
+                        )
+                })
+        });
+        if uses_auth_target {
+            let gw = (gw_key.namespace.clone(), gw_key.name.clone());
+            if !ancestors.contains(&gw) {
+                ancestors.push(gw);
+            }
+        }
+    }
+
+    for ls_entry in store.listener_sets.iter() {
+        let ls_state = ls_entry.value();
+        if !ls_state.accepted {
+            continue;
+        }
+        let uses_auth_target = ls_state.listeners.iter().any(|l| {
+            l.accepted
+                && l.external_auth_filters.iter().any(|f| {
+                    !f.fail_closed_invalid
+                        && f.port > 0
+                        && service_matches_target(
+                            &f.service_namespace,
+                            &f.service_name,
+                            f.port,
+                            &target_services,
+                            store,
+                        )
+                })
+        });
+        if uses_auth_target {
+            let gw = (
+                ls_state.parent_gateway.namespace.clone(),
+                ls_state.parent_gateway.name.clone(),
+            );
+            if !ancestors.contains(&gw) {
+                ancestors.push(gw);
+            }
+        }
+    }
+
     // Never fabricate ancestors from unrelated Gateways in the policy's
-    // namespace when no reconciled route matches the target Service/sectionName:
-    // route and Service watches (`triggers::backend_tls_policies_for`) re-run
-    // this reconciler as soon as matching routes or Service port names appear
-    // or are removed.
+    // namespace when no reconciled route or listener matches the target
+    // Service/sectionName: route, Gateway/ListenerSet, and Service watches
+    // (`triggers::backend_tls_policies_for`) re-run this reconciler as soon
+    // as matching routes, listeners, or Service port names appear/disappear.
     ancestors.sort();
+    ancestors.dedup();
     ancestors
 }
 
@@ -1881,6 +1967,7 @@ mod tests {
                         allowed_routes: allow_same.clone(),
                         tls_cert_refs: vec![],
                         tls_mode: Some("Terminate".to_string()),
+                        external_auth_filters: vec![],
                     },
                     ListenerState {
                         name: "tls".to_string(),
@@ -1893,6 +1980,7 @@ mod tests {
                         allowed_routes: allow_same,
                         tls_cert_refs: vec![],
                         tls_mode: Some("Terminate".to_string()),
+                        external_auth_filters: vec![],
                     },
                 ],
                 generation: 1,
@@ -2191,5 +2279,243 @@ mod tests {
         });
         assert!(find_ancestor_gateways(&scoped_policy, &store).is_empty());
         assert!(find_ancestor_gateways(&service_wide_policy, &store).is_empty());
+    }
+
+    #[test]
+    fn test_backend_tls_policy_discovers_ancestors_from_external_auth_filters() {
+        use crate::store::*;
+
+        let store = ConfigStore::new();
+        let auth_ea = |port: u16| ExternalAuthFilterState {
+            protocol: "GRPC".to_string(),
+            service_namespace: "auth".to_string(),
+            service_name: "auth-svc".to_string(),
+            port,
+            allowed_request_headers: vec![],
+            allowed_response_headers: vec![],
+            http_path_prefix: None,
+            forward_body_max_size: None,
+            fail_closed_invalid: false,
+        };
+
+        store.service_port_names.insert(
+            ServiceKey {
+                namespace: "auth".to_string(),
+                name: "auth-svc".to_string(),
+                port: 9001,
+            },
+            "grpc-auth".to_string(),
+        );
+        store.service_port_names.insert(
+            ServiceKey {
+                namespace: "auth".to_string(),
+                name: "auth-svc".to_string(),
+                port: 9002,
+            },
+            "other".to_string(),
+        );
+
+        // Accepted Gateway listener using ExternalAuth on port 9001.
+        store.gateways.insert(
+            NamespacedName {
+                namespace: "apps".to_string(),
+                name: "gw-listener".to_string(),
+            },
+            GatewayState {
+                name: "gw-listener".to_string(),
+                namespace: "apps".to_string(),
+                listeners: vec![ListenerState {
+                    name: "http".to_string(),
+                    port: 80,
+                    protocol: "HTTP".to_string(),
+                    hostname: None,
+                    accepted: true,
+                    conflicted: false,
+                    resolved_refs: true,
+                    allowed_routes: AllowedRoutesState {
+                        namespaces_from: "All".to_string(),
+                        namespace_selector: None,
+                    },
+                    tls_cert_refs: vec![],
+                    tls_mode: None,
+                    external_auth_filters: vec![auth_ea(9001)],
+                }],
+                generation: 1,
+                allowed_listener_namespaces_from: None,
+                allowed_listener_match_labels: vec![],
+            },
+        );
+        // Unaccepted Gateway listener -> ignored.
+        store.gateways.insert(
+            NamespacedName {
+                namespace: "apps".to_string(),
+                name: "gw-unaccepted".to_string(),
+            },
+            GatewayState {
+                name: "gw-unaccepted".to_string(),
+                namespace: "apps".to_string(),
+                listeners: vec![ListenerState {
+                    name: "http".to_string(),
+                    port: 80,
+                    protocol: "HTTP".to_string(),
+                    hostname: None,
+                    accepted: false,
+                    conflicted: false,
+                    resolved_refs: true,
+                    allowed_routes: AllowedRoutesState {
+                        namespaces_from: "All".to_string(),
+                        namespace_selector: None,
+                    },
+                    tls_cert_refs: vec![],
+                    tls_mode: None,
+                    external_auth_filters: vec![auth_ea(9001)],
+                }],
+                generation: 1,
+                allowed_listener_namespaces_from: None,
+                allowed_listener_match_labels: vec![],
+            },
+        );
+        // Accepted ListenerSet -> resolves to parent gw-ls.
+        store.listener_sets.insert(
+            NamespacedName {
+                namespace: "apps".to_string(),
+                name: "ls-ok".to_string(),
+            },
+            ListenerSetState {
+                name: "ls-ok".to_string(),
+                namespace: "apps".to_string(),
+                parent_gateway: NamespacedName {
+                    namespace: "apps".to_string(),
+                    name: "gw-ls".to_string(),
+                },
+                listeners: vec![ListenerState {
+                    name: "ls-http".to_string(),
+                    port: 80,
+                    protocol: "HTTP".to_string(),
+                    hostname: None,
+                    accepted: true,
+                    conflicted: false,
+                    resolved_refs: true,
+                    allowed_routes: AllowedRoutesState {
+                        namespaces_from: "All".to_string(),
+                        namespace_selector: None,
+                    },
+                    tls_cert_refs: vec![],
+                    tls_mode: None,
+                    external_auth_filters: vec![auth_ea(9001)],
+                }],
+                accepted: true,
+                generation: 1,
+                not_accepted_reason: None,
+                creation_timestamp: 0,
+            },
+        );
+        // Unaccepted ListenerSet -> excluded.
+        store.listener_sets.insert(
+            NamespacedName {
+                namespace: "apps".to_string(),
+                name: "ls-bad".to_string(),
+            },
+            ListenerSetState {
+                name: "ls-bad".to_string(),
+                namespace: "apps".to_string(),
+                parent_gateway: NamespacedName {
+                    namespace: "apps".to_string(),
+                    name: "gw-ls-ignored".to_string(),
+                },
+                listeners: vec![ListenerState {
+                    name: "ls-http".to_string(),
+                    port: 80,
+                    protocol: "HTTP".to_string(),
+                    hostname: None,
+                    accepted: true,
+                    conflicted: false,
+                    resolved_refs: true,
+                    allowed_routes: AllowedRoutesState {
+                        namespaces_from: "All".to_string(),
+                        namespace_selector: None,
+                    },
+                    tls_cert_refs: vec![],
+                    tls_mode: None,
+                    external_auth_filters: vec![auth_ea(9001)],
+                }],
+                accepted: false,
+                generation: 1,
+                not_accepted_reason: Some("ListenersNotValid".to_string()),
+                creation_timestamp: 0,
+            },
+        );
+        // HTTPRoute with accepted gw-route and rejected gw-ignored.
+        store.http_routes.insert(
+            NamespacedName {
+                namespace: "apps".to_string(),
+                name: "hr-auth".to_string(),
+            },
+            HTTPRouteState {
+                namespace: "apps".to_string(),
+                hostnames: vec![],
+                parent_refs: vec![
+                    ParentRefState {
+                        parent_kind: ParentKind::Gateway,
+                        gateway_namespace: "apps".to_string(),
+                        gateway_name: "gw-route".to_string(),
+                        section_name: None,
+                        port: None,
+                        accepted: true,
+                        resolved_refs: true,
+                        reject_reason: None,
+                    },
+                    ParentRefState {
+                        parent_kind: ParentKind::Gateway,
+                        gateway_namespace: "apps".to_string(),
+                        gateway_name: "gw-ignored".to_string(),
+                        section_name: None,
+                        port: None,
+                        accepted: false,
+                        resolved_refs: true,
+                        reject_reason: Some("NotAllowedByListeners".to_string()),
+                    },
+                ],
+                rules: vec![HTTPRouteRuleState {
+                    matches: vec![],
+                    filters: vec![HTTPFilterState::ExternalAuth(auth_ea(9001))],
+                    backend_refs: vec![],
+                    request_timeout_ms: None,
+                    backend_request_timeout_ms: None,
+                    retry: None,
+                }],
+                generation: 1,
+                creation_timestamp: None,
+            },
+        );
+
+        let expected = vec![
+            ("apps".to_string(), "gw-listener".to_string()),
+            ("apps".to_string(), "gw-ls".to_string()),
+            ("apps".to_string(), "gw-route".to_string()),
+        ];
+
+        let wide = make_policy("wide", "auth", "auth-svc", None, "ca", "auth.internal");
+        assert_eq!(find_ancestor_gateways(&wide, &store), expected);
+
+        let scoped = make_policy(
+            "scoped",
+            "auth",
+            "auth-svc",
+            Some("grpc-auth"),
+            "ca",
+            "auth.internal",
+        );
+        assert_eq!(find_ancestor_gateways(&scoped, &store), expected);
+
+        let wrong_port = make_policy(
+            "wrong-port",
+            "auth",
+            "auth-svc",
+            Some("other"),
+            "ca",
+            "auth.internal",
+        );
+        assert!(find_ancestor_gateways(&wrong_port, &store).is_empty());
     }
 }

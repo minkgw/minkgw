@@ -134,14 +134,24 @@ impl RouteRefs for HTTPRoute {
                     .backend_refs
                     .iter()
                     .map(|b| service_key(b.namespace.as_deref(), &b.name, &ns));
-                let mirrors = r.filters.iter().filter_map(|f| match f {
+                let extra = r.filters.iter().filter_map(|f| match f {
                     crate::gateway_types::HTTPRouteFilterCRD::RequestMirror { request_mirror } => {
                         let b = &request_mirror.backend_ref;
                         Some(service_key(b.namespace.as_deref(), &b.name, &ns))
                     }
+                    crate::gateway_types::HTTPRouteFilterCRD::ExternalAuth { external_auth } => {
+                        let b = &external_auth.backend_ref;
+                        let group = b.group.as_deref().unwrap_or("");
+                        let kind = b.kind.as_deref().unwrap_or("Service");
+                        if group.is_empty() && kind == "Service" {
+                            Some(service_key(b.namespace.as_deref(), &b.name, &ns))
+                        } else {
+                            None
+                        }
+                    }
                     _ => None,
                 });
-                direct.chain(mirrors)
+                direct.chain(extra)
             })
             .collect()
     }
@@ -232,7 +242,8 @@ pub fn routes_for<K: RouteRefs>(event: &Event, routes: &[Arc<K>]) -> Vec<ObjectR
             Event::GatewayClass(_)
             | Event::Route { .. }
             | Event::Policy { .. }
-            | Event::Programmed(_) => false,
+            | Event::Programmed(_)
+            | Event::AuthBackends(_) => false,
         }
     };
     routes
@@ -246,7 +257,34 @@ pub fn routes_for<K: RouteRefs>(event: &Event, routes: &[Arc<K>]) -> Vec<ObjectR
 // Gateways and ListenerSets
 // ---------------------------------------------------------------------------
 
+fn listener_auth_services(
+    listeners: &[crate::gateway_types::Listener],
+    owner_ns: &str,
+) -> Vec<NamespacedName> {
+    listeners
+        .iter()
+        .filter_map(|l| l.filters.as_ref())
+        .flat_map(|f| f.requests.iter())
+        .filter(|r| r.filter_type == "ExternalAuth")
+        .filter_map(|r| r.external_auth.as_ref())
+        .filter_map(|ea| {
+            let group = ea.backend_ref.group.as_deref().unwrap_or("");
+            let kind = ea.backend_ref.kind.as_deref().unwrap_or("Service");
+            if group.is_empty() && kind == "Service" {
+                Some(service_key(
+                    ea.backend_ref.namespace.as_deref(),
+                    &ea.backend_ref.name,
+                    owner_ns,
+                ))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 fn gateway_references_namespace(gw: &Gateway, namespace: &str) -> bool {
+    let gw_ns = gw.meta().namespace.as_deref().unwrap_or_default();
     let in_ns = |n: &Option<String>| n.as_deref() == Some(namespace);
     let listener_refs = gw
         .spec
@@ -255,6 +293,9 @@ fn gateway_references_namespace(gw: &Gateway, namespace: &str) -> bool {
         .flat_map(|l| l.tls.iter())
         .flat_map(|t| t.certificate_refs.iter())
         .any(|r| in_ns(&r.namespace));
+    let auth_refs = listener_auth_services(&gw.spec.listeners, gw_ns)
+        .iter()
+        .any(|s| s.namespace != gw_ns && s.namespace == namespace);
     let tls = gw.spec.tls.as_ref();
     let backend_ref = tls
         .and_then(|t| t.backend.as_ref())
@@ -267,7 +308,7 @@ fn gateway_references_namespace(gw: &Gateway, namespace: &str) -> bool {
         .flat_map(|c| c.validation.iter())
         .flat_map(|v| v.ca_certificate_refs.iter())
         .any(|r| in_ns(&r.namespace));
-    listener_refs || backend_ref || frontend_refs
+    listener_refs || auth_refs || backend_ref || frontend_refs
 }
 
 fn gateway_uses_selectors(gw: &Gateway) -> bool {
@@ -290,8 +331,9 @@ fn gateway_uses_selectors(gw: &Gateway) -> bool {
 
 /// Gateways whose status depends on the changed object: their class, the
 /// routes and ListenerSets attached to them (`attachedRoutes`, ports), a data
-/// plane ack (`Programmed`), ReferenceGrants in a namespace their TLS refs
-/// reach into, and Namespace labels when a listener selects by label.
+/// plane ack (`Programmed`), ReferenceGrants in a namespace their TLS or
+/// ExternalAuth refs reach into, ExternalAuth backend Services, and Namespace
+/// labels when a listener selects by label.
 /// ListenerSet parents in a route event are resolved through `store`.
 pub fn gateways_for(
     event: &Event,
@@ -331,12 +373,20 @@ pub fn gateways_for(
             .filter(|gw| gateway_references_namespace(gw, namespace))
             .map(|gw| ObjectRef::from_obj(gw.as_ref()))
             .collect(),
+        Event::Service(svc) => gateways
+            .iter()
+            .filter(|gw| {
+                let gw_ns = gw.meta().namespace.as_deref().unwrap_or_default();
+                listener_auth_services(&gw.spec.listeners, gw_ns).contains(svc)
+            })
+            .map(|gw| ObjectRef::from_obj(gw.as_ref()))
+            .collect(),
         Event::Namespace(_) => gateways
             .iter()
             .filter(|gw| gateway_uses_selectors(gw))
             .map(|gw| ObjectRef::from_obj(gw.as_ref()))
             .collect(),
-        Event::Gateway(_) | Event::Service(_) | Event::Policy { .. } => Vec::new(),
+        Event::Gateway(_) | Event::Policy { .. } | Event::AuthBackends(_) => Vec::new(),
     }
 }
 
@@ -355,9 +405,11 @@ fn listener_set_parent(ls: &ListenerSet) -> NamespacedName {
 
 /// ListenerSets whose status depends on the changed object: their parent
 /// Gateway (acceptance, `Programmed`), siblings on the same parent (listener
-/// precedence), routes attached to them and Namespace labels (selectors).
+/// precedence), routes attached to them, ExternalAuth Services/ReferenceGrants,
+/// and Namespace labels (selectors).
 pub fn listener_sets_for(event: &Event, sets: &[Arc<ListenerSet>]) -> Vec<ObjectRef<ListenerSet>> {
     let affected = |ls: &ListenerSet| -> bool {
+        let ls_ns = ls.meta().namespace.as_deref().unwrap_or_default();
         match event {
             Event::Gateway(gw) | Event::Programmed(gw) => listener_set_parent(ls) == *gw,
             Event::ListenerSet { key, parent } => {
@@ -369,11 +421,14 @@ pub fn listener_sets_for(event: &Event, sets: &[Arc<ListenerSet>]) -> Vec<Object
                     .iter()
                     .any(|(k, p)| *k == ParentKind::ListenerSet && *p == me)
             }
+            Event::Service(svc) => listener_auth_services(&ls.spec.listeners, ls_ns).contains(svc),
+            Event::ReferenceGrant { namespace } => {
+                listener_auth_services(&ls.spec.listeners, ls_ns)
+                    .iter()
+                    .any(|s| s.namespace != ls_ns && s.namespace == *namespace)
+            }
             Event::Namespace(_) => true,
-            Event::GatewayClass(_)
-            | Event::ReferenceGrant { .. }
-            | Event::Service(_)
-            | Event::Policy { .. } => false,
+            Event::GatewayClass(_) | Event::Policy { .. } | Event::AuthBackends(_) => false,
         }
     };
     sets.iter()
@@ -386,8 +441,9 @@ pub fn listener_sets_for(event: &Event, sets: &[Arc<ListenerSet>]) -> Vec<Object
 // BackendTLSPolicy
 // ---------------------------------------------------------------------------
 
-/// BackendTLSPolicy targets Services and reports ancestors from the routes that
-/// use them, so it also follows route changes naming one of its targets.
+/// BackendTLSPolicy targets Services and reports ancestors from the routes and
+/// listeners that use them, so it also follows route and listener auth changes
+/// naming one of its targets.
 pub fn backend_tls_policies_for(
     event: &Event,
     policies: &[Arc<BackendTLSPolicy>],
@@ -413,7 +469,9 @@ pub fn backend_tls_policies_for(
                         .iter()
                         .any(|t| t.namespace == target.namespace && t.name == target.name)
             }
-            Event::Route { backends, .. } => targets(p).iter().any(|t| backends.contains(t)),
+            Event::Route { backends, .. } | Event::AuthBackends(backends) => {
+                targets(p).iter().any(|t| backends.contains(t))
+            }
             Event::Service(svc) => targets(p).iter().any(|t| t == svc),
             _ => false,
         }
@@ -877,5 +935,161 @@ mod tests {
             .expect("stream open");
         assert_eq!(got.name, "r");
         assert_eq!(got.namespace.as_deref(), Some("infra"));
+    }
+
+    #[test]
+    fn external_auth_triggers_routes_gateways_listenersets_and_btls() {
+        use crate::gateway_types::{
+            BackendObjectReference, BackendTLSPolicySpec, BackendTLSPolicyTargetRef,
+            BackendTLSPolicyValidation, HTTPExternalAuthFilter, HTTPRouteFilterCRD, HTTPRouteRule,
+            Listener, ListenerFilter, ListenerFilters,
+        };
+
+        let auth_svc = nn("auth", "ext-auth");
+        let ea_filter = HTTPExternalAuthFilter {
+            protocol: "GRPC".into(),
+            backend_ref: BackendObjectReference {
+                group: None,
+                kind: Some("Service".into()),
+                name: "ext-auth".into(),
+                namespace: Some("auth".into()),
+                port: Some(9001),
+            },
+            grpc: None,
+            http: None,
+            forward_body: None,
+        };
+
+        let mut hr = route("apps", "protected", vec![parent("gw", None, None)], vec![]);
+        Arc::get_mut(&mut hr).unwrap().spec.rules = vec![HTTPRouteRule {
+            matches: vec![],
+            filters: vec![HTTPRouteFilterCRD::ExternalAuth {
+                external_auth: ea_filter.clone(),
+            }],
+            backend_refs: vec![],
+            timeouts: None,
+            retry: None,
+        }];
+        let routes = vec![
+            hr,
+            route("apps", "plain", vec![parent("gw", None, None)], vec![]),
+        ];
+        assert_eq!(
+            names(routes_for(&Event::Service(auth_svc.clone()), &routes)),
+            vec!["apps/protected"]
+        );
+        assert_eq!(
+            names(routes_for(
+                &Event::ReferenceGrant {
+                    namespace: "auth".into()
+                },
+                &routes
+            )),
+            vec!["apps/protected"]
+        );
+        assert!(routes_for(&Event::AuthBackends(vec![auth_svc.clone()]), &routes).is_empty());
+
+        let mut gw = gateway("infra", "auth-gw", "minkgw");
+        gw.spec.listeners = vec![Listener {
+            name: "http".into(),
+            port: 80,
+            protocol: "HTTP".into(),
+            filters: Some(ListenerFilters {
+                requests: vec![ListenerFilter {
+                    filter_type: "ExternalAuth".into(),
+                    external_auth: Some(ea_filter.clone()),
+                    extension_ref: None,
+                }],
+            }),
+            ..Default::default()
+        }];
+        let gws = vec![
+            Arc::new(gw),
+            Arc::new(gateway("infra", "plain-gw", "minkgw")),
+        ];
+        let store = ConfigStore::new();
+        assert_eq!(
+            names(gateways_for(
+                &Event::Service(auth_svc.clone()),
+                &gws,
+                &store
+            )),
+            vec!["infra/auth-gw"]
+        );
+        assert_eq!(
+            names(gateways_for(
+                &Event::ReferenceGrant {
+                    namespace: "auth".into()
+                },
+                &gws,
+                &store
+            )),
+            vec!["infra/auth-gw"]
+        );
+        assert!(
+            gateways_for(&Event::AuthBackends(vec![auth_svc.clone()]), &gws, &store).is_empty()
+        );
+
+        let mut ls = listener_set("apps", "auth-ls", Some("infra"), "auth-gw");
+        Arc::get_mut(&mut ls).unwrap().spec.listeners = vec![Listener {
+            name: "https".into(),
+            port: 443,
+            protocol: "HTTPS".into(),
+            filters: Some(ListenerFilters {
+                requests: vec![ListenerFilter {
+                    filter_type: "ExternalAuth".into(),
+                    external_auth: Some(ea_filter),
+                    extension_ref: None,
+                }],
+            }),
+            ..Default::default()
+        }];
+        let sets = vec![
+            ls,
+            listener_set("apps", "plain-ls", Some("infra"), "auth-gw"),
+        ];
+        assert_eq!(
+            names(listener_sets_for(&Event::Service(auth_svc.clone()), &sets)),
+            vec!["apps/auth-ls"]
+        );
+        assert_eq!(
+            names(listener_sets_for(
+                &Event::ReferenceGrant {
+                    namespace: "auth".into()
+                },
+                &sets
+            )),
+            vec!["apps/auth-ls"]
+        );
+        assert!(listener_sets_for(&Event::AuthBackends(vec![auth_svc.clone()]), &sets).is_empty());
+
+        let btls = Arc::new(BackendTLSPolicy {
+            metadata: meta("auth", "auth-tls"),
+            spec: BackendTLSPolicySpec {
+                target_refs: vec![BackendTLSPolicyTargetRef {
+                    group: String::new(),
+                    kind: "Service".into(),
+                    name: "ext-auth".into(),
+                    section_name: None,
+                }],
+                validation: BackendTLSPolicyValidation::default(),
+            },
+            status: None,
+        });
+        let policies = vec![btls];
+        assert_eq!(
+            names(backend_tls_policies_for(
+                &Event::AuthBackends(vec![auth_svc]),
+                &policies
+            )),
+            vec!["auth/auth-tls"]
+        );
+        assert!(
+            backend_tls_policies_for(
+                &Event::AuthBackends(vec![nn("other", "ext-auth")]),
+                &policies
+            )
+            .is_empty()
+        );
     }
 }
