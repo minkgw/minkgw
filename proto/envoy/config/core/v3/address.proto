@@ -1,0 +1,40 @@
+syntax = "proto3";
+
+package envoy.config.core.v3;
+
+message Pipe {
+  // Unix Domain Socket path.
+  string path = 1;
+
+  // The mode for the Pipe.
+  uint32 mode = 2;
+}
+
+message SocketAddress {
+  enum Protocol {
+    TCP = 0;
+    UDP = 1;
+  }
+
+  Protocol protocol = 1;
+
+  // The address for this socket.
+  string address = 2;
+
+  oneof port_specifier {
+    uint32 port_value = 3;
+    string named_port = 4;
+  }
+
+  string resolver_name = 5;
+  bool ipv4_compat = 6;
+  string network_namespace_filepath = 7;
+}
+
+// Addresses specify either a logical or physical address and port.
+message Address {
+  oneof address {
+    SocketAddress socket_address = 1;
+    Pipe pipe = 2;
+  }
+}

@@ -8,10 +8,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{}/opentelemetry/proto/collector/trace/v1/trace_service.proto",
         proto_dir
     )];
-    for f in proto_files.iter().chain(&otlp_files) {
+    // Envoy ext_authz v3 (vendored minimal subset). The server half is used by
+    // in-process mock authorization server tests.
+    let envoy_files = [format!(
+        "{}/envoy/service/auth/v3/external_auth.proto",
+        proto_dir
+    )];
+    for f in proto_files.iter().chain(&otlp_files).chain(&envoy_files) {
         println!("cargo:rerun-if-changed={}", f);
     }
     println!("cargo:rerun-if-changed={}/opentelemetry", proto_dir);
+    println!("cargo:rerun-if-changed={}/envoy", proto_dir);
+    println!("cargo:rerun-if-changed={}/google", proto_dir);
     println!("cargo:rerun-if-changed=build.rs");
     tonic_prost_build::configure()
         .build_server(true)
@@ -20,6 +28,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
-        .compile_protos(&otlp_files, &[proto_dir])?;
+        .compile_protos(&otlp_files, std::slice::from_ref(&proto_dir))?;
+    tonic_prost_build::configure()
+        .build_server(true)
+        .build_client(true)
+        .compile_protos(&envoy_files, &[proto_dir])?;
     Ok(())
 }

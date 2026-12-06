@@ -2328,6 +2328,7 @@ name = "minkgw-types"
 version = "0.4.2"
 dependencies = [
  "prost",
+ "prost-types",
  "tonic",
  "tonic-build",
  "tonic-prost",

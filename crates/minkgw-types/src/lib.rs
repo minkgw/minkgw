@@ -34,21 +34,51 @@ pub mod proto {
             }
         }
     }
+
+    /// Google RPC status (vendored for Envoy `ext_authz` v3 CheckResponse).
+    pub mod google {
+        pub mod rpc {
+            tonic::include_proto!("google.rpc");
+        }
+    }
+
+    /// Envoy `ext_authz` v3 (vendored minimal subset).
+    pub mod envoy {
+        pub mod config {
+            pub mod core {
+                pub mod v3 {
+                    tonic::include_proto!("envoy.config.core.v3");
+                }
+            }
+        }
+        pub mod r#type {
+            pub mod v3 {
+                tonic::include_proto!("envoy.r#type.v3");
+            }
+        }
+        pub mod service {
+            pub mod auth {
+                pub mod v3 {
+                    tonic::include_proto!("envoy.service.auth.v3");
+                }
+            }
+        }
+    }
 }
+
+pub use prost_types;
 
 // Re-export for convenience
 pub use proto::minkgw::config::v1::*;
 
 /// Current controller <-> dataplane config stream schema version.
 ///
-/// Major version 2 adds security-critical `BackendTlsConfig.invalid` and
-/// namespaced backend identity (`BackendGroup.service_namespace`,
-/// `RouteConfig.service_namespace`, `WeightedBackend.service_namespace`,
-/// `MirrorBackend.service_namespace`, `TlsPassthroughRoute.backend_namespace`),
-/// so `1.x` dataplanes must reject `2.0.0` snapshots and `2.0.0` controllers
-/// must reject `1.x` dataplanes.
-pub const SCHEMA_VERSION: &str = "2.0.0";
-pub const SCHEMA_MAJOR: &str = "2";
+/// Major version 3 adds fail-closed `ExternalAuthConfig` on `Listener` (GEP-5224)
+/// and `RouteConfig` (GEP-1494) on top of major version 2's `BackendTlsConfig.invalid`
+/// and namespaced backend identity, so `1.x` and `2.x` dataplanes must reject `3.0.0`
+/// snapshots and `3.0.0` controllers must reject `1.x` and `2.x` dataplanes.
+pub const SCHEMA_VERSION: &str = "3.0.0";
+pub const SCHEMA_MAJOR: &str = "3";
 
 /// Hostname specificity score used by `GatewayRouteHostnameIntersectionPrecedence`
 /// across the controller and dataplane:
@@ -60,5 +90,332 @@ pub fn route_hostname_specificity(hostname: &str) -> u32 {
         1000 + suffix.len() as u32
     } else {
         10_000 + hostname.len() as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prost::Message;
+
+    #[test]
+    fn schema_version_is_3_0_0() {
+        assert_eq!(SCHEMA_VERSION, "3.0.0");
+        assert_eq!(SCHEMA_MAJOR, "3");
+    }
+
+    #[test]
+    fn external_auth_config_round_trips_on_listener_and_route_config() {
+        let auth = ExternalAuthConfig {
+            protocol: "GRPC".to_string(),
+            service_name: "identity-bridge".to_string(),
+            port: 9001,
+            allowed_request_headers: vec!["cookie".to_string(), "authorization".to_string()],
+            allowed_response_headers: vec![],
+            http_path_prefix: String::new(),
+            forward_body_max_size: 4096,
+            fail_closed_invalid: false,
+            service_namespace: "auth-system".to_string(),
+        };
+        let cfg = CompiledConfig {
+            schema_version: SCHEMA_VERSION.to_string(),
+            listeners: vec![Listener {
+                name: "apps".to_string(),
+                port: 443,
+                protocol: "HTTPS".to_string(),
+                external_auth_filters: vec![auth.clone()],
+                ..Default::default()
+            }],
+            routes: vec![RouteConfig {
+                host: "app.example.com".to_string(),
+                service_name: "app".to_string(),
+                port: 8080,
+                external_auth_filters: vec![auth],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let encoded = cfg.encode_to_vec();
+        let decoded = CompiledConfig::decode(encoded.as_slice()).unwrap();
+        assert_eq!(decoded.listeners.len(), 1);
+        assert_eq!(decoded.listeners[0].external_auth_filters.len(), 1);
+        assert_eq!(
+            decoded.listeners[0].external_auth_filters[0].service_namespace,
+            "auth-system"
+        );
+        assert_eq!(decoded.routes.len(), 1);
+        assert_eq!(decoded.routes[0].external_auth_filters.len(), 1);
+        assert_eq!(
+            decoded.routes[0].external_auth_filters[0].forward_body_max_size,
+            4096
+        );
+    }
+
+    #[test]
+    fn envoy_ext_authz_v3_check_request_and_responses_round_trip() {
+        use proto::envoy::config::core::v3::header_value_option::HeaderAppendAction;
+        use proto::envoy::config::core::v3::{
+            Address, HeaderValue, HeaderValueOption, SocketAddress, address, socket_address,
+        };
+        use proto::envoy::service::auth::v3::attribute_context::{
+            HttpRequest, Peer, Request, TlsSession,
+        };
+        use proto::envoy::service::auth::v3::check_response::HttpResponse;
+        use proto::envoy::service::auth::v3::{
+            AttributeContext, CheckRequest, CheckResponse, DeniedHttpResponse, OkHttpResponse,
+        };
+        use proto::envoy::r#type::v3::{HttpStatus, StatusCode};
+        use proto::google::rpc::Status;
+
+        let req = CheckRequest {
+            attributes: Some(AttributeContext {
+                source: Some(Peer {
+                    address: Some(Address {
+                        address: Some(address::Address::SocketAddress(SocketAddress {
+                            protocol: socket_address::Protocol::Tcp as i32,
+                            address: "10.0.0.5".to_string(),
+                            port_specifier: Some(socket_address::PortSpecifier::PortValue(43210)),
+                            ..Default::default()
+                        })),
+                    }),
+                    ..Default::default()
+                }),
+                request: Some(Request {
+                    time: Some(prost_types::Timestamp {
+                        seconds: 1_700_000_000,
+                        nanos: 123,
+                    }),
+                    http: Some(HttpRequest {
+                        method: "POST".to_string(),
+                        path: "/api?x=1".to_string(),
+                        host: "app.example.com".to_string(),
+                        scheme: "https".to_string(),
+                        protocol: "HTTP/2".to_string(),
+                        raw_body: b"hello".to_vec(),
+                        ..Default::default()
+                    }),
+                }),
+                tls_session: Some(TlsSession {
+                    sni: "app.example.com".to_string(),
+                }),
+                ..Default::default()
+            }),
+        };
+        let decoded_req = CheckRequest::decode(req.encode_to_vec().as_slice()).unwrap();
+        let attrs = decoded_req.attributes.unwrap();
+        assert_eq!(attrs.tls_session.unwrap().sni, "app.example.com");
+        assert_eq!(attrs.request.unwrap().http.unwrap().raw_body, b"hello");
+
+        let ok_resp = CheckResponse {
+            status: Some(Status {
+                code: 0,
+                ..Default::default()
+            }),
+            http_response: Some(HttpResponse::OkResponse(OkHttpResponse {
+                headers: vec![HeaderValueOption {
+                    header: Some(HeaderValue {
+                        key: "x-auth-user".to_string(),
+                        value: "alice".to_string(),
+                        ..Default::default()
+                    }),
+                    append_action: HeaderAppendAction::OverwriteIfExistsOrAdd as i32,
+                    ..Default::default()
+                }],
+                headers_to_remove: vec!["cookie".to_string()],
+                response_headers_to_add: vec![HeaderValueOption {
+                    header: Some(HeaderValue {
+                        key: "set-cookie".to_string(),
+                        value: "sid=fresh; Path=/".to_string(),
+                        ..Default::default()
+                    }),
+                    append_action: HeaderAppendAction::AppendIfExistsOrAdd as i32,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+        };
+        let decoded_ok = CheckResponse::decode(ok_resp.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded_ok.status.unwrap().code, 0);
+        match decoded_ok.http_response.unwrap() {
+            HttpResponse::OkResponse(ok) => {
+                assert_eq!(ok.headers_to_remove, vec!["cookie"]);
+                assert_eq!(ok.response_headers_to_add.len(), 1);
+            }
+            other => panic!("expected OkResponse, got {other:?}"),
+        }
+
+        let denied_resp = CheckResponse {
+            status: Some(Status {
+                code: 7,
+                message: "permission denied".to_string(),
+                ..Default::default()
+            }),
+            http_response: Some(HttpResponse::DeniedResponse(DeniedHttpResponse {
+                status: Some(HttpStatus {
+                    code: StatusCode::Found as i32,
+                }),
+                headers: vec![
+                    HeaderValueOption {
+                        header: Some(HeaderValue {
+                            key: "location".to_string(),
+                            value: "https://auth.example.com/login".to_string(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    HeaderValueOption {
+                        header: Some(HeaderValue {
+                            key: "set-cookie".to_string(),
+                            value: "csrf=abc; HttpOnly".to_string(),
+                            ..Default::default()
+                        }),
+                        append_action: HeaderAppendAction::AppendIfExistsOrAdd as i32,
+                        ..Default::default()
+                    },
+                    HeaderValueOption {
+                        header: Some(HeaderValue {
+                            key: "set-cookie".to_string(),
+                            value: "state=xyz; HttpOnly".to_string(),
+                            ..Default::default()
+                        }),
+                        append_action: HeaderAppendAction::AppendIfExistsOrAdd as i32,
+                        ..Default::default()
+                    },
+                ],
+                body: "redirecting".to_string(),
+            })),
+        };
+        let decoded_denied = CheckResponse::decode(denied_resp.encode_to_vec().as_slice()).unwrap();
+        match decoded_denied.http_response.unwrap() {
+            HttpResponse::DeniedResponse(d) => {
+                assert_eq!(d.status.unwrap().code, StatusCode::Found as i32);
+                assert_eq!(d.headers.len(), 3);
+                assert_eq!(d.body, "redirecting");
+            }
+            other => panic!("expected DeniedResponse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn envoy_ext_authz_v3_decodes_upstream_wire_fixtures() {
+        use proto::envoy::config::core::v3::address::Address as AddrOneof;
+        use proto::envoy::config::core::v3::header_value_option::HeaderAppendAction;
+        use proto::envoy::config::core::v3::socket_address::PortSpecifier;
+        use proto::envoy::service::auth::v3::check_response::HttpResponse;
+        use proto::envoy::service::auth::v3::{CheckRequest, CheckResponse};
+        use proto::envoy::r#type::v3::StatusCode;
+
+        // Wire-format bytes constructed directly from the field numbers of
+        // envoyproxy/data-plane-api@a132ef48594d0b5242d5c0edb13e3c6ba7f42e2f (not generated
+        // via prost's encoder), so accidental field renumbering fails decoding.
+        #[rustfmt::skip]
+        const CHECK_REQ: &[u8] = &[
+            0x0a, 0x82, 0x01, 0x0a, 0x12, 0x0a, 0x10, 0x0a, 0x0e, 0x12, 0x08, 0x31, 0x30, 0x2e,
+            0x30, 0x2e, 0x30, 0x2e, 0x35, 0x18, 0xca, 0xd1, 0x02, 0x22, 0x59, 0x0a, 0x08, 0x08,
+            0x80, 0xe2, 0xcf, 0xaa, 0x06, 0x10, 0x7b, 0x12, 0x4d, 0x12, 0x04, 0x50, 0x4f, 0x53,
+            0x54, 0x1a, 0x1b, 0x0a, 0x0d, 0x61, 0x75, 0x74, 0x68, 0x6f, 0x72, 0x69, 0x7a, 0x61,
+            0x74, 0x69, 0x6f, 0x6e, 0x12, 0x0a, 0x42, 0x65, 0x61, 0x72, 0x65, 0x72, 0x20, 0x74,
+            0x6f, 0x6b, 0x22, 0x04, 0x2f, 0x61, 0x70, 0x69, 0x2a, 0x0f, 0x61, 0x70, 0x70, 0x2e,
+            0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x63, 0x6f, 0x6d, 0x32, 0x05, 0x68,
+            0x74, 0x74, 0x70, 0x73, 0x52, 0x06, 0x48, 0x54, 0x54, 0x50, 0x2f, 0x32, 0x62, 0x02,
+            0x68, 0x69, 0x62, 0x11, 0x0a, 0x0f, 0x61, 0x70, 0x70, 0x2e, 0x65, 0x78, 0x61, 0x6d,
+            0x70, 0x6c, 0x65, 0x2e, 0x63, 0x6f, 0x6d,
+        ];
+        #[rustfmt::skip]
+        const OK_RESP: &[u8] = &[
+            0x0a, 0x00, 0x1a, 0x41, 0x12, 0x18, 0x0a, 0x14, 0x0a, 0x0b, 0x78, 0x2d, 0x61, 0x75,
+            0x74, 0x68, 0x2d, 0x75, 0x73, 0x65, 0x72, 0x12, 0x05, 0x61, 0x6c, 0x69, 0x63, 0x65,
+            0x18, 0x02, 0x2a, 0x06, 0x63, 0x6f, 0x6f, 0x6b, 0x69, 0x65, 0x32, 0x1d, 0x0a, 0x17,
+            0x0a, 0x0a, 0x73, 0x65, 0x74, 0x2d, 0x63, 0x6f, 0x6f, 0x6b, 0x69, 0x65, 0x12, 0x09,
+            0x73, 0x69, 0x64, 0x3d, 0x66, 0x72, 0x65, 0x73, 0x68, 0x12, 0x02, 0x08, 0x01,
+        ];
+        #[rustfmt::skip]
+        const DENIED_RESP: &[u8] = &[
+            0x0a, 0x0a, 0x08, 0x07, 0x12, 0x06, 0x64, 0x65, 0x6e, 0x69, 0x65, 0x64, 0x12, 0x54,
+            0x0a, 0x03, 0x08, 0xae, 0x02, 0x12, 0x2c, 0x0a, 0x2a, 0x0a, 0x08, 0x6c, 0x6f, 0x63,
+            0x61, 0x74, 0x69, 0x6f, 0x6e, 0x12, 0x1e, 0x68, 0x74, 0x74, 0x70, 0x73, 0x3a, 0x2f,
+            0x2f, 0x61, 0x75, 0x74, 0x68, 0x2e, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e,
+            0x63, 0x6f, 0x6d, 0x2f, 0x6c, 0x6f, 0x67, 0x69, 0x6e, 0x12, 0x18, 0x0a, 0x14, 0x0a,
+            0x0a, 0x73, 0x65, 0x74, 0x2d, 0x63, 0x6f, 0x6f, 0x6b, 0x69, 0x65, 0x12, 0x06, 0x63,
+            0x73, 0x72, 0x66, 0x3d, 0x31, 0x18, 0x00, 0x1a, 0x05, 0x6c, 0x6f, 0x67, 0x69, 0x6e,
+        ];
+
+        let req = CheckRequest::decode(CHECK_REQ).unwrap();
+        let attrs = req.attributes.unwrap();
+        match attrs.source.unwrap().address.unwrap().address.unwrap() {
+            AddrOneof::SocketAddress(sa) => {
+                assert_eq!(sa.address, "10.0.0.5");
+                assert_eq!(sa.port_specifier, Some(PortSpecifier::PortValue(43210)));
+            }
+            other => panic!("expected SocketAddress, got {other:?}"),
+        }
+        let req_meta = attrs.request.unwrap();
+        let ts = req_meta.time.unwrap();
+        assert_eq!(ts.seconds, 1_700_000_000);
+        assert_eq!(ts.nanos, 123);
+        let http = req_meta.http.unwrap();
+        assert_eq!(http.method, "POST");
+        assert_eq!(
+            http.headers.get("authorization").map(String::as_str),
+            Some("Bearer tok")
+        );
+        assert_eq!(http.path, "/api");
+        assert_eq!(http.host, "app.example.com");
+        assert_eq!(http.scheme, "https");
+        assert_eq!(http.protocol, "HTTP/2");
+        assert_eq!(http.raw_body, b"hi");
+        assert_eq!(attrs.tls_session.unwrap().sni, "app.example.com");
+
+        let ok = CheckResponse::decode(OK_RESP).unwrap();
+        assert_eq!(ok.status.unwrap().code, 0);
+        match ok.http_response.unwrap() {
+            HttpResponse::OkResponse(r) => {
+                assert_eq!(r.headers.len(), 1);
+                assert_eq!(
+                    r.headers[0].append_action,
+                    HeaderAppendAction::OverwriteIfExistsOrAdd as i32
+                );
+                assert_eq!(r.headers[0].header.as_ref().unwrap().key, "x-auth-user");
+                assert_eq!(r.headers[0].header.as_ref().unwrap().value, "alice");
+                assert_eq!(r.headers_to_remove, vec!["cookie"]);
+                assert_eq!(r.response_headers_to_add.len(), 1);
+                assert_eq!(r.response_headers_to_add[0].append, Some(true));
+                assert_eq!(
+                    r.response_headers_to_add[0].header.as_ref().unwrap().key,
+                    "set-cookie"
+                );
+                assert_eq!(
+                    r.response_headers_to_add[0].header.as_ref().unwrap().value,
+                    "sid=fresh"
+                );
+            }
+            other => panic!("expected OkResponse, got {other:?}"),
+        }
+
+        let denied = CheckResponse::decode(DENIED_RESP).unwrap();
+        let st = denied.status.unwrap();
+        assert_eq!(st.code, 7);
+        assert_eq!(st.message, "denied");
+        match denied.http_response.unwrap() {
+            HttpResponse::DeniedResponse(d) => {
+                assert_eq!(d.status.unwrap().code, StatusCode::Found as i32);
+                assert_eq!(d.headers.len(), 2);
+                assert_eq!(d.headers[0].header.as_ref().unwrap().key, "location");
+                assert_eq!(
+                    d.headers[0].header.as_ref().unwrap().value,
+                    "https://auth.example.com/login"
+                );
+                assert_eq!(d.headers[1].header.as_ref().unwrap().key, "set-cookie");
+                assert_eq!(d.headers[1].header.as_ref().unwrap().value, "csrf=1");
+                assert_eq!(
+                    d.headers[1].append_action,
+                    HeaderAppendAction::AppendIfExistsOrAdd as i32
+                );
+                assert_eq!(d.body, "login");
+            }
+            other => panic!("expected DeniedResponse, got {other:?}"),
+        }
     }
 }
