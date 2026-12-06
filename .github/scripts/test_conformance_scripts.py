@@ -335,7 +335,7 @@ class ExtractReportV17Tests(unittest.TestCase):
 
     def test_v170_full_run_passes_validator_and_cli(self) -> None:
         self.assertEqual(self.extract_report.EXPECTED_GATEWAY_API_VERSION, "v1.7.0")
-        self.assertEqual(len(self.extract_report.EXPECTED_CASES), 140)
+        self.assertEqual(len(self.extract_report.EXPECTED_CASES), 146)
         self.assertIn("GatewayInfrastructureMetadata", self.extract_report.EXPECTED_CASES)
         self.assertNotIn("GatewayInfrastructure", self.extract_report.EXPECTED_CASES)
 
@@ -355,17 +355,22 @@ class ExtractReportV17Tests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertIn("PASS=140 FAIL=0 exit=0", res.stdout)
+            self.assertIn("PASS=146 FAIL=0 exit=0", res.stdout)
             self.assertTrue(os.path.exists(out_report))
 
     def test_v170_full_run_rejects_missing_newly_required_case(self) -> None:
         report_yaml = self._build_report_yaml()
-        for omitted in ("HTTPRouteRuleOrder", "BackendTLSPolicyTLSRouteTerminate"):
+        for omitted in (
+            "HTTPRouteRuleOrder",
+            "BackendTLSPolicyTLSRouteTerminate",
+            "HTTPRouteBackendURLRewrite",
+            "GRPCRouteRequestHeaderModifier",
+        ):
             with self.subTest(omitted=omitted):
                 passed = set(self.extract_report.EXPECTED_CASES) - {omitted}
                 errors = self.extract_report.validate_full_run(report_yaml, passed)
                 self.assertTrue(
-                    any(omitted in err and "missing 1/140" in err for err in errors),
+                    any(omitted in err and "missing 1/146" in err for err in errors),
                     f"expected missing-case error for {omitted}, got {errors}",
                 )
 

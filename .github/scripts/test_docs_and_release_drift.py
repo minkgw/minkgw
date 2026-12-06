@@ -565,13 +565,104 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             extractor.extract_release_notes("## [1.0.0]\nBody.\n", "v 1.0.0")
 
-        # Verify release.yml uses extract-release-notes.py in both verify and release jobs.
+        # Verify release.yml validates the changelog section in `verify` and writes it to `--notes-file` in `release`.
         release_wf = self._read(".github", "workflows", "release.yml")
-        invocations = re.findall(r"\.github/scripts/extract-release-notes\.py\b", release_wf)
-        self.assertGreaterEqual(
-            len(invocations),
-            2,
-            f"expected release.yml to invoke extract-release-notes.py in verify and release jobs, found {len(invocations)}",
+        self._validate_release_workflow_notes_wiring(release_wf)
+
+        # Negative cases: two calls only in `verify`, writing to the wrong file, or omitting `verify`.
+        only_verify_wf = (
+            "jobs:\n"
+            "  verify:\n"
+            "    steps:\n"
+            "      - run: |\n"
+            '          python3 -W error .github/scripts/extract-release-notes.py "$VERSION" >/dev/null\n'
+            '          python3 -W error .github/scripts/extract-release-notes.py "$VERSION" >/dev/null\n'
+            "  release:\n"
+            "    steps:\n"
+            "      - run: |\n"
+            '          gh release create "$GITHUB_REF_NAME" --notes-file /tmp/notes.md\n'
+        )
+        with self.assertRaises(AssertionError):
+            self._validate_release_workflow_notes_wiring(only_verify_wf)
+
+        wrong_target_wf = (
+            "jobs:\n"
+            "  verify:\n"
+            "    steps:\n"
+            "      - run: |\n"
+            '          python3 -W error .github/scripts/extract-release-notes.py "$VERSION" >/dev/null\n'
+            "  release:\n"
+            "    steps:\n"
+            "      - run: |\n"
+            '          python3 -W error .github/scripts/extract-release-notes.py "$VERSION" > /tmp/other.md\n'
+            '          gh release create "$GITHUB_REF_NAME" --notes-file /tmp/notes.md\n'
+        )
+        with self.assertRaises(AssertionError):
+            self._validate_release_workflow_notes_wiring(wrong_target_wf)
+
+        missing_verify_wf = (
+            "jobs:\n"
+            "  verify:\n"
+            "    steps:\n"
+            "      - run: helm lint deploy/helm\n"
+            "  release:\n"
+            "    steps:\n"
+            "      - run: |\n"
+            '          python3 -W error .github/scripts/extract-release-notes.py "$VERSION" > /tmp/notes.md\n'
+            '          gh release create "$GITHUB_REF_NAME" --notes-file /tmp/notes.md\n'
+        )
+        with self.assertRaises(AssertionError):
+            self._validate_release_workflow_notes_wiring(missing_verify_wf)
+
+    def _validate_release_workflow_notes_wiring(self, release_wf: str) -> None:
+        jobs_section_match = re.search(r"^jobs:\s*\n(.*)$", release_wf, re.M | re.S)
+        self.assertIsNotNone(jobs_section_match, "release.yml missing top-level `jobs:` section")
+        jobs_text = jobs_section_match.group(1)
+
+        job_headers = list(re.finditer(r"^  ([A-Za-z0-9_-]+):\s*$", jobs_text, re.M))
+        jobs: dict[str, str] = {}
+        for idx, hdr in enumerate(job_headers):
+            start = hdr.end()
+            end = job_headers[idx + 1].start() if idx + 1 < len(job_headers) else len(jobs_text)
+            jobs[hdr.group(1)] = jobs_text[start:end]
+
+        self.assertIn("verify", jobs, "release.yml missing `verify` job")
+        self.assertIn("release", jobs, "release.yml missing `release` job")
+
+        verify_cmd_re = re.compile(
+            r'python3\s+(?:-W\s+error\s+)?\.github/scripts/extract-release-notes\.py\s+"\$VERSION"'
+        )
+        self.assertIsNotNone(
+            verify_cmd_re.search(jobs["verify"]),
+            "release.yml `verify` job must run extract-release-notes.py on $VERSION",
+        )
+
+        release_block = jobs["release"]
+        create_match = re.search(
+            r'gh\s+release\s+create\b[^\n]*--notes-file\s+([^\s\'"]+|\'[^\']+\'|"[^"]+")',
+            release_block,
+        )
+        self.assertIsNotNone(
+            create_match,
+            "release.yml `release` job must invoke `gh release create ... --notes-file <path>`",
+        )
+        notes_file = create_match.group(1).strip("'\"")
+        escaped_notes_file = re.escape(notes_file)
+
+        # Match either `{ ... extract-release-notes.py "$VERSION" ... } > /tmp/notes.md`
+        # or direct `extract-release-notes.py "$VERSION" > /tmp/notes.md` before `gh release create`.
+        pre_create_block = release_block[: create_match.start()]
+        direct_redirect_re = re.compile(
+            rf'python3\s+(?:-W\s+error\s+)?\.github/scripts/extract-release-notes\.py\s+"\$VERSION"[^\n]*>>?\s*{escaped_notes_file}\b'
+        )
+        group_redirect_re = re.compile(
+            rf'\{{[^{{}}]*python3\s+(?:-W\s+error\s+)?\.github/scripts/extract-release-notes\.py\s+"\$VERSION"[^{{}}]*\}}\s*>>?\s*{escaped_notes_file}\b',
+            re.S,
+        )
+        self.assertTrue(
+            direct_redirect_re.search(pre_create_block) or group_redirect_re.search(pre_create_block),
+            f"release.yml `release` job must write extract-release-notes.py output to {notes_file!r} "
+            "before calling `gh release create --notes-file`",
         )
 
 

@@ -1,6 +1,6 @@
 # minkgw Compliance and Feature Matrix
 
-**Living document.** Last verified against conformance suite: 2026-12-02 (Gateway API v1.7.0 experimental channel; 140/140 tests, 0 failures, 0 skips, in-cluster run, one dataplane per Gateway).
+**Living document.** Last verified against conformance suite: 2026-12-06 (Gateway API v1.7.0 experimental channel; 146/146 tests, 0 failures, 0 skips, in-cluster run, one dataplane per Gateway).
 
 This document captures what minkgw supports today, what we plan to build, and what we've decided not to build. If something is marked "Supported" here, it means we have both an implementation and passing conformance tests (where applicable). If it's marked "Planned," there's a realistic path to implementation but no code yet.
 
@@ -8,11 +8,11 @@ This document captures what minkgw supports today, what we plan to build, and wh
 
 ## 1. Gateway API Conformance
 
-minkgw passes **140 of 140** Gateway API **v1.7.0** conformance tests across the HTTP, GRPC, TLS, TCP and UDP profiles with **0 failures and 0 skips**, covering mTLS (features `GatewayFrontendClientCertificateValidation`, `...InsecureFallback`, and `GatewayBackendClientCertificate`, tested by `GatewayTLSBackendClientCertificate`), `ListenerSet`, `GatewayHTTPListenerIsolation`, `GatewayHTTPSListenerDetectMisdirectedRequests` (test `HTTPRouteHTTPSListenerDetectMisdirectedRequests`), `BackendTLSPolicy` across `HTTPRoute` (including `RequestMirror`), `GRPCRoute` (test `BackendTLSPolicyGRPCRoute`), and `TLSRoute` Terminate (test `BackendTLSPolicyTLSRouteTerminate`), `BackendTLSPolicySANValidation`, `TCPRoute`, `UDPRoute`, plus tests `GatewayNameMaximumLength`, foreign condition/status preservation (`GatewayPreserveForeignConditions`, `HTTPRoutePreserveForeignStatus`, `BackendTLSPolicyPreserveForeignStatus`), `HTTPRouteMultipleGateways`, and `GRPCRouteMultipleGateways` (each Gateway gets its own dataplane and address). The conformance report lives at `tests/conformance/conformance-report.yaml`; it is produced by the in-cluster runner (`make conformance-run`).
+minkgw passes **146 of 146** Gateway API **v1.7.0** conformance tests across the HTTP, GRPC, TLS, TCP and UDP profiles with **0 failures and 0 skips** among claimed profile tests (with 24 optional/Mesh Go harness tests skipped outside our claimed feature set), covering mTLS (features `GatewayFrontendClientCertificateValidation`, `...InsecureFallback`, and `GatewayBackendClientCertificate`, tested by `GatewayTLSBackendClientCertificate`), `ListenerSet`, `GatewayHTTPListenerIsolation`, `GatewayHTTPSListenerDetectMisdirectedRequests` (test `HTTPRouteHTTPSListenerDetectMisdirectedRequests`), `BackendTLSPolicy` across `HTTPRoute` (including `RequestMirror`), `GRPCRoute` (test `BackendTLSPolicyGRPCRoute`), and `TLSRoute` Terminate (test `BackendTLSPolicyTLSRouteTerminate`), `BackendTLSPolicySANValidation`, `HTTPRouteBackendURLRewrite`, `HTTPRouteRetryConnectionError`, `GRPCRouteRequestHeaderModifier`, `GatewayRouteHostnameIntersectionPrecedence`, `TCPRoute`, `UDPRoute`, plus tests `GatewayNameMaximumLength`, foreign condition/status preservation (`GatewayPreserveForeignConditions`, `HTTPRoutePreserveForeignStatus`, `BackendTLSPolicyPreserveForeignStatus`), `HTTPRouteMultipleGateways`, and `GRPCRouteMultipleGateways` (each Gateway gets its own dataplane and address). The conformance report lives at `tests/conformance/conformance-report.yaml`; it is produced by the in-cluster runner (`make conformance-run`).
 
-> **Roadmap:** Tier 1 **Gateway API v1.7.0** conformance parity (**140/140**) is complete; optional Tier 2 Standard extended features (+6 tests) are tracked in [`conformance-1.7-task-plan.md`](./conformance-1.7-task-plan.md). Envoy `ext_authz` v3 authentication via **GEP-5224** + **GEP-1494** (`protocol: GRPC`; optional `protocol: HTTP` deferred) is implemented per [`auth-design.md`](./auth-design.md) and [`auth-task-plan.md`](./auth-task-plan.md).
+> **Roadmap:** Tier 1 and Tier 2 **Gateway API v1.7.0** conformance targets (**146/146**) are complete; details are tracked in [`conformance-1.7-task-plan.md`](./conformance-1.7-task-plan.md). Envoy `ext_authz` v3 authentication via **GEP-5224** + **GEP-1494** (`protocol: GRPC`; optional `protocol: HTTP` deferred) is implemented per [`auth-design.md`](./auth-design.md) and [`auth-task-plan.md`](./auth-task-plan.md).
 
-### Core HTTP Features (40/40 core, 60/60 extended)
+### Core HTTP Features (40/40 core, 63/63 extended)
 
 These are the request routing and traffic management features defined in the Gateway API HTTPRoute spec. Every core feature is required for conformance; extended features are opt-in declarations.
 
@@ -34,7 +34,7 @@ These are the request routing and traffic management features defined in the Gat
 | Port redirect | Supported | Extended (`HTTPRoutePortRedirect`). |
 | URL rewrite (path) | Supported | Extended (`HTTPRoutePathRewrite`). Both ReplaceFullPath and ReplacePrefixMatch. |
 | URL rewrite (hostname) | Supported | Extended (`HTTPRouteHostRewrite`). Rewrites Host header before proxying. |
-| Backend-level URL rewrite | Planned | Extended (`HTTPRouteBackendURLRewrite`, provisional in v1.7.0). Per-`backendRef` `URLRewrite` filter. See [`conformance-1.7-task-plan.md`](./conformance-1.7-task-plan.md). |
+| Backend-level URL rewrite | Supported | Extended (`HTTPRouteBackendURLRewrite`, provisional in v1.7.0). Per-`backendRef` `URLRewrite` filter. |
 | Request header modification (add/set/remove) | Supported | Core. Applied before proxying to backend. |
 | Response header modification (add/set/remove) | Supported | Extended (`HTTPRouteResponseHeaderModification`). Applied on the response path. |
 | Backend request header modification | Supported | Extended (`HTTPRouteBackendRequestHeaderModification`). Per-backend header mutations in weighted splits. |
@@ -48,7 +48,7 @@ These are the request routing and traffic management features defined in the Gat
 | Backend protocol WebSocket | Supported | Extended (`HTTPRouteBackendProtocolWebSocket`). Native WebSocket upgrade via `appProtocol: kubernetes.io/ws`. |
 | CORS | Supported | Extended (`HTTPRouteCORS`). Preflight and simple request handling. Configurable origins, methods, headers, credentials, max-age. |
 | Retry (`rules[].retry`, status codes) | Supported | Extended (feature `HTTPRouteRetryCodes`, graduated to Standard in v1.7.0; also tested by `HTTPRouteRetryWithRequestTimeout` and `HTTPRouteRetryWithBackendTimeout`). Upstream responses with a listed status are retried up to `attempts` more times before the last response is passed through; `backoff` is accepted but not applied. |
-| Retry (`rules[].retry`, connection errors) | Planned | Extended (`HTTPRouteRetryConnectionError`, graduated to Standard in v1.7.0). Safe retry on TCP connection reset. See [`conformance-1.7-task-plan.md`](./conformance-1.7-task-plan.md). |
+| Retry (`rules[].retry`, connection errors) | Supported | Extended (`HTTPRouteRetryConnectionError`, graduated to Standard in v1.7.0). Safe retry for idempotent methods on TCP connection reset. |
 | ExternalAuth filter (GEP-1494) | Supported | Experimental (`HTTPRouteRule.filters[].externalAuth`). Envoy `ext_authz` v3 gRPC callout (`protocol: GRPC`); optional HTTP mode deferred. See [`auth-design.md`](./auth-design.md). |
 | Named route rules | Supported | Extended (`HTTPRouteNamedRouteRule`). |
 | Destination port matching | Supported | Extended (`HTTPRouteDestinationPortMatching`). Routes keyed by `host:listener_port` for port-specific routing. |
@@ -82,25 +82,25 @@ These are the request routing and traffic management features defined in the Gat
 | Gateway preserve foreign conditions | Supported | Core provisional (`GatewayPreserveForeignConditions`, `HTTPRoutePreserveForeignStatus`) and Extended provisional (`BackendTLSPolicyPreserveForeignStatus`, requiring `BackendTLSPolicy`) in v1.7.0. Atomic status patches merge owned condition types/entries while preserving foreign controller conditions without reconcile loops. |
 | ListenerSet | Supported | Extended (`ListenerSet`). Listeners contributed by ListenerSet resources, with allowedListeners namespace policy, sibling precedence and ReferenceGrant for cross-namespace cert refs. |
 | Pre-routing listener filters (`GatewayListenerFilters`, GEP-5224) | Supported | Experimental in v1.7.0 (`Gateway.spec.listeners[].filters.requests` / `ListenerSet`). Pre-routing `ExternalAuth` via Envoy `ext_authz` v3 gRPC covering both `HTTPRoute` and `GRPCRoute`. See [`auth-design.md`](./auth-design.md). |
-| Route hostname intersection precedence | Planned | Extended in v1.7.0 (`GatewayRouteHostnameIntersectionPrecedence`, expected to move to Core). Resolve route precedence by original route hostname specificity. See [`conformance-1.7-task-plan.md`](./conformance-1.7-task-plan.md). |
+| Route hostname intersection precedence | Supported | Extended in v1.7.0 (`GatewayRouteHostnameIntersectionPrecedence`, expected to move to Core). Resolve route precedence by original route hostname specificity. |
 | Listener isolation | Supported | Extended (`GatewayHTTPListenerIsolation`). Per-listener route tables; the most-specific listener claims a request with no cross-listener fallback. |
 | HTTPS misdirected request detection | Supported | Extended (`GatewayHTTPSListenerDetectMisdirectedRequests`). 421 when the SNI-selected listener differs from the Host-selected listener. |
 | Frontend client cert validation | Supported | Extended (`GatewayFrontendClientCertificateValidation`, `...InsecureFallback`). `spec.tls.frontend.default` / `perPort` CA ConfigMaps; per-port rustls client verifier, strict or insecure-fallback mode. |
 | Backend client certificate | Supported | Extended (`GatewayBackendClientCertificate`). `spec.tls.backend.clientCertificateRef` TLS Secret presented to TLS backends. |
 
-### GRPC Features (17/17 core, 11/11 extended)
+### GRPC Features (17/17 core, 12/12 extended)
 
 | Feature | Status | Notes |
 |---------|--------|-------|
 | GRPCRoute (service + method matching) | Supported | Core. Exact match on gRPC service and method names, including multi-Gateway scoping (`GRPCRouteMultipleGateways`). |
 | GRPCRoute header matching | Supported | Core. Same header match semantics as HTTPRoute. |
-| GRPCRoute request header modification | Planned | Extended in v1.7.0 (`GRPCRouteRequestHeaderModifier`). Dataplane supports header mutations; controller wiring in `reconcilers/grpc_route.rs` and `compiler.rs` is pending. See [`conformance-1.7-task-plan.md`](./conformance-1.7-task-plan.md). |
-| GRPCRoute response header modification | Planned | Controller filter wiring pending alongside request header modification. |
+| GRPCRoute request header modification | Supported | Extended in v1.7.0 (`GRPCRouteRequestHeaderModifier`). Controller wiring (`reconcilers/grpc_route.rs`, `compiler.rs`) and dataplane execution. |
+| GRPCRoute response header modification | Supported | Implemented and unit-tested in controller (`reconcilers/grpc_route.rs`, `compiler.rs`) and dataplane; no separate Gateway API v1.7.0 conformance feature. |
 | GRPCRoute BackendTLSPolicy | Supported | Extended in v1.7.0 (feature `BackendTLSPolicy`; test `BackendTLSPolicyGRPCRoute`). Controller discovers `GRPCRoute` ancestors for `BackendTLSPolicy`; dataplane originates HTTP/2 over TLS with CA/hostname/SAN verification and fails closed on invalid policies. |
 | GRPCRoute named rules | Supported | Extended (`GRPCRouteNamedRouteRule`), passing. |
 | GRPCRoute backend protocol | Supported | Forces HTTP/2 for gRPC backends automatically. |
 
-### TLS Features (21/21 core, 16/16 extended)
+### TLS Features (21/21 core, 17/17 extended)
 
 | Feature | Status | Notes |
 |---------|--------|-------|
@@ -174,7 +174,7 @@ These are proxy-level features in the dataplane, independent of Gateway API spec
 | HTTP redirects | Supported | Full control over scheme, host, port, path, status code (301/302/303/307/308). |
 | Request timeout | Supported | Per-rule request lifecycle timeout. |
 | Backend request timeout | Supported | Per-rule backend connection timeout. |
-| Retries | Supported | HTTPRoute `rules[].retry` (status codes and attempts). |
+| Retries | Supported | HTTPRoute `rules[].retry` (status codes, idempotent connection-reset retries, and attempts). |
 | CORS | Supported | HTTPRoute `CORS` filter: preflight and simple requests. |
 | External authorization (Envoy `ext_authz` v3 gRPC) | Supported | Pre-routing (GEP-5224) and post-routing (GEP-1494) `ExternalAuth` (`protocol: GRPC`): fail-closed gRPC client, `BackendTLSPolicy` enforcement, verified frontend mTLS leaf cert forwarding, `forwardBody`, and multi-`Set-Cookie` pass-through. |
 
