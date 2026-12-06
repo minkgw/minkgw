@@ -27,13 +27,12 @@ A minimalist Kubernetes Gateway API implementation in Rust, serving traffic on [
 Prerequisites: a Kubernetes 1.32+ cluster, `kubectl`, Helm 3.8+.
 
 ```bash
-# Gateway API v1.7.0 CRDs (standard-install.yaml covers every feature minkgw
-# currently implements, though only experimental-install.yaml is CI-tested)
+# Gateway API v1.7.0 CRDs (experimental-install.yaml is required for ExternalAuth filters and is CI-tested)
 kubectl apply --server-side --force-conflicts \
   -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
 
 # minkgw: controller, GatewayClass `minkgw`, mTLS material for the config stream
-helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.4.2 \
+helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.5.0 \
   --namespace minkgw --create-namespace
 ```
 
@@ -154,7 +153,7 @@ dataplane: listeners, routes, backends, filters, and TLS material.
 ### Helm Values
 
 ```bash
-helm upgrade --install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.4.2 \
+helm upgrade --install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.5.0 \
   --namespace minkgw --create-namespace \
   --set dataplane.replicasPerGateway=3
 ```
