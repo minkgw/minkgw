@@ -571,12 +571,8 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
         self._validate_release_workflow_notes_wiring(release_wf, chart_version, current_notes)
 
         # Negative cases: two calls only in `verify`, writing extracted notes to `.bak` while
-        # passing `/tmp/notes.md` to `gh`, commenting out the extractor in `release`, or omitting `verify`.
-        only_verify_wf = release_wf.replace(
-            'python3 -W error .github/scripts/extract-release-notes.py "$VERSION"',
-            "",
-        )
-        # Keep the extractor call in `verify` only (restore on verify block via split on `release:`).
+        # passing `$NOTES_FILE` to `gh`, commenting out the extractor in `release`, or omitting `verify`.
+        # Keep the extractor call in `verify` only (split on `release:` job).
         head_wf, release_tail = release_wf.split("\n  release:\n", 1)
         head_with_two_verify = head_wf.replace(
             'python3 -W error .github/scripts/extract-release-notes.py "$VERSION" >/dev/null',
@@ -588,14 +584,14 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
             + "\n  release:\n"
             + release_tail.replace(
                 'python3 -W error .github/scripts/extract-release-notes.py "$VERSION"',
-                'true',
+                "true",
             )
         )
         with self.assertRaises(AssertionError):
             self._validate_release_workflow_notes_wiring(only_verify_wf, chart_version, current_notes)
 
         wrong_target_wf = head_wf + "\n  release:\n" + release_tail.replace(
-            "} > /tmp/notes.md", "} > /tmp/notes.md.bak", 1
+            '} > "$NOTES_FILE"', '} > "${NOTES_FILE}.bak"', 1
         )
         with self.assertRaises(AssertionError):
             self._validate_release_workflow_notes_wiring(wrong_target_wf, chart_version, current_notes)
@@ -675,7 +671,9 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             stub_bin = os.path.join(tmp, "bin")
+            runner_temp = os.path.join(tmp, "runner_temp")
             os.makedirs(stub_bin)
+            os.makedirs(runner_temp)
             captured_path = os.path.join(tmp, "captured_notes.md")
             captured_args = os.path.join(tmp, "captured_args.txt")
             gh_stub = os.path.join(stub_bin, "gh")
@@ -706,6 +704,10 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
                     "    esac\n"
                     "  done\n"
                     '  [ -n "$notes_file" ] || { echo "missing --notes-file" >&2; exit 2; }\n'
+                    '  case "$notes_file" in\n'
+                    '    "${RUNNER_TEMP:?}"/*) ;;\n'
+                    '    *) echo "notes file not isolated under RUNNER_TEMP: $notes_file" >&2; exit 3 ;;\n'
+                    "  esac\n"
                     '  cp "$notes_file" "${GH_CAPTURE_NOTES:?}"\n'
                     "  exit 0\n"
                     "fi\n"
@@ -717,29 +719,22 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
             env = {
                 **os.environ,
                 "PATH": f"{stub_bin}:{os.environ['PATH']}",
+                "RUNNER_TEMP": runner_temp,
                 "GITHUB_REF_NAME": f"v{chart_version}",
                 "IMAGE_NS": "ghcr.io/minkgw",
                 "GH_TOKEN": "test-token",
                 "GH_CAPTURE_NOTES": captured_path,
                 "GH_CAPTURE_ARGS": captured_args,
             }
-            for stray in ("/tmp/notes.md", "/tmp/notes.md.bak"):
-                if os.path.exists(stray):
-                    os.unlink(stray)
-            try:
-                proc = subprocess.run(
-                    ["bash", "-e"],
-                    input=script,
-                    cwd=REPO_ROOT,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-            finally:
-                for stray in ("/tmp/notes.md", "/tmp/notes.md.bak"):
-                    if os.path.exists(stray):
-                        os.unlink(stray)
+            proc = subprocess.run(
+                ["bash", "-e"],
+                input=script,
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
 
             self.assertEqual(
                 proc.returncode,
