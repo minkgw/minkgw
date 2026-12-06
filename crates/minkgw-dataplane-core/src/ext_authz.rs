@@ -80,6 +80,65 @@ pub struct ExternalAuthFilter {
     pub fail_closed_invalid: bool,
 }
 
+/// Returns true when this dataplane build enforces the given `ExternalAuth`
+/// wire protocol (Envoy `ext_authz` v3 `GRPC`; `HTTP` mode is not implemented).
+pub fn is_supported_external_auth_protocol(protocol: &str) -> bool {
+    protocol.eq_ignore_ascii_case("GRPC")
+}
+
+/// Encode a DER X.509 certificate as URL-escaped PEM matching Envoy's
+/// `attributes.source.certificate` contract. Returns an empty string for an
+/// empty DER slice.
+pub fn url_encode_cert_der_as_pem(der: &[u8]) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    if der.is_empty() {
+        return String::new();
+    }
+
+    let mut b64 = Vec::with_capacity(der.len().div_ceil(3) * 4);
+    for chunk in der.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
+        let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        b64.push(B64[((n >> 18) & 0x3f) as usize]);
+        b64.push(B64[((n >> 12) & 0x3f) as usize]);
+        b64.push(if chunk.len() > 1 {
+            B64[((n >> 6) & 0x3f) as usize]
+        } else {
+            b'='
+        });
+        b64.push(if chunk.len() > 2 {
+            B64[(n & 0x3f) as usize]
+        } else {
+            b'='
+        });
+    }
+
+    let mut pem = Vec::with_capacity(b64.len() + b64.len() / 64 + 64);
+    pem.extend_from_slice(b"-----BEGIN CERTIFICATE-----\n");
+    for (idx, line) in b64.chunks(64).enumerate() {
+        if idx > 0 {
+            pem.push(b'\n');
+        }
+        pem.extend_from_slice(line);
+    }
+    pem.extend_from_slice(b"\n-----END CERTIFICATE-----\n");
+
+    let mut escaped = String::with_capacity(pem.len() * 2);
+    for &byte in &pem {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            escaped.push(byte as char);
+        } else {
+            escaped.push('%');
+            escaped.push(HEX[(byte >> 4) as usize] as char);
+            escaped.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    escaped
+}
+
 impl ExternalAuthFilter {
     pub fn from_proto(cfg: &minkgw_types::ExternalAuthConfig) -> Self {
         let allow_all_request_headers = cfg.allowed_request_headers.is_empty();
@@ -99,7 +158,7 @@ impl ExternalAuthFilter {
             .collect();
         let port = u16::try_from(cfg.port).ok().filter(|&p| p > 0);
         let fail_closed_invalid = cfg.fail_closed_invalid
-            || !cfg.protocol.eq_ignore_ascii_case("GRPC")
+            || !is_supported_external_auth_protocol(&cfg.protocol)
             || cfg.service_name.is_empty()
             || port.is_none();
 
@@ -1866,5 +1925,35 @@ mod tests {
                 .get(),
             deny_before_err
         );
+    }
+
+    #[test]
+    fn url_encode_cert_der_as_pem_encodes_pem_and_percent_escapes() {
+        assert_eq!(url_encode_cert_der_as_pem(&[]), "");
+
+        // Bytes chosen to exercise '+', '/', '=', spaces, and newlines.
+        let encoded = url_encode_cert_der_as_pem(b"\xfb\xef\xff?");
+        assert!(encoded.starts_with("-----BEGIN%20CERTIFICATE-----%0A"));
+        assert!(encoded.ends_with("%0A-----END%20CERTIFICATE-----%0A"));
+        assert!(encoded.contains("%2B"));
+        assert!(encoded.contains("%2F"));
+        assert!(encoded.contains("%3D"));
+
+        // Verify a real self-signed certificate wraps cleanly at 64 chars and only
+        // retains RFC 3986 unreserved + %XX sequences.
+        let (pem, _) = crate::tls::generate_self_signed_cert().unwrap();
+        let mut reader = pem.as_bytes();
+        let der = rustls_pemfile::certs(&mut reader)
+            .next()
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        let cert_escaped = url_encode_cert_der_as_pem(&der);
+        assert!(cert_escaped.starts_with("-----BEGIN%20CERTIFICATE-----%0A"));
+        assert!(!cert_escaped.contains('\n'));
+        assert!(!cert_escaped.contains(' '));
+        assert!(!cert_escaped.contains('+'));
+        assert!(!cert_escaped.contains('/'));
+        assert!(!cert_escaped.contains('='));
     }
 }
