@@ -2,13 +2,17 @@
 """Offline unit tests for tests/e2e/ext_authz_smoke.py."""
 from __future__ import annotations
 
+import os
 import pathlib
 import socket
+import ssl
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 
 E2E_DIR = pathlib.Path(__file__).resolve().parent
 if str(E2E_DIR) not in sys.path:
@@ -84,13 +88,22 @@ class ExtAuthzSmokeUnitTests(unittest.TestCase):
 
     def test_render_manifests_satisfies_cel_and_topology_requirements(self) -> None:
         self.assertEqual(smoke.CONTROLLER_NAME, "github.com/minkgw/minkgw")
+        self.assertTrue(
+            smoke.DEFAULT_EXT_AUTHZ_IMAGE.startswith("registry.istio.io/testing/ext-authz@sha256:"),
+            smoke.DEFAULT_EXT_AUTHZ_IMAGE,
+        )
         with tempfile.TemporaryDirectory() as tmp:
             tls = smoke.generate_tls_material(pathlib.Path(tmp))
             manifest = smoke.render_manifests(tls=tls)
+            custom_manifest = smoke.render_manifests(
+                ext_authz_image="example.com/custom-ext-authz:v1",
+                tls=tls,
+            )
 
         self.assertEqual(manifest["apiVersion"], "v1")
         self.assertEqual(manifest["kind"], "List")
         items = manifest["items"]
+        self.assertEqual([i for i in items if i.get("kind") == "Namespace"], [])
 
         # Every GRPC ExternalAuth filter across Gateway, ListenerSet, and HTTPRoutes
         # must include the `grpc` key to satisfy Gateway API v1.7.0 CEL rules.
@@ -108,7 +121,15 @@ class ExtAuthzSmokeUnitTests(unittest.TestCase):
         ext_dep = by_key[("Deployment", smoke.AUTH_NS, "ext-authz")]
         self.assertEqual(
             ext_dep["spec"]["template"]["spec"]["containers"][0]["image"],
-            "registry.istio.io/testing/ext-authz:latest",
+            smoke.DEFAULT_EXT_AUTHZ_IMAGE,
+        )
+        custom_by_key = {
+            (i["kind"], i["metadata"].get("namespace"), i["metadata"]["name"]): i
+            for i in custom_manifest["items"]
+        }
+        self.assertEqual(
+            custom_by_key[("Deployment", smoke.AUTH_NS, "ext-authz")]["spec"]["template"]["spec"]["containers"][0]["image"],
+            "example.com/custom-ext-authz:v1",
         )
 
         for echo_name in ("echo-v1", "echo-v2"):
@@ -240,6 +261,93 @@ class ExtAuthzSmokeUnitTests(unittest.TestCase):
                 timeout=0.05,
                 interval=0.01,
             )
+
+    def test_existing_namespace_aborts_before_apply_and_never_deletes_preexisting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = pathlib.Path(tmp)
+            log_path = tmp_dir / "kubectl.log"
+            fake_kubectl = tmp_dir / "kubectl"
+            fake_kubectl.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, pathlib, sys\n"
+                "log_path = pathlib.Path(os.environ['KUBECTL_LOG'])\n"
+                "with log_path.open('a', encoding='utf-8') as fh:\n"
+                "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['create', 'namespace'] and args[2] == 'ext-authz-system':\n"
+                "    sys.stderr.write('Error from server (AlreadyExists): namespaces \"ext-authz-system\" already exists\\n')\n"
+                "    raise SystemExit(1)\n"
+                "raise SystemExit(0)\n",
+                encoding="utf-8",
+            )
+            fake_kubectl.chmod(fake_kubectl.stat().st_mode | stat.S_IXUSR)
+
+            env = dict(os.environ)
+            env["PATH"] = f"{tmp_dir}:{env['PATH']}"
+            env["KUBECTL_LOG"] = str(log_path)
+
+            proc = subprocess.run(
+                [sys.executable, "-W", "error", str(E2E_DIR / "ext_authz_smoke.py"), "--cleanup"],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("AlreadyExists", proc.stdout + proc.stderr)
+
+            calls = log_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                calls,
+                [
+                    "create namespace ext-authz-e2e",
+                    "create namespace ext-authz-system",
+                    "delete namespace ext-authz-e2e --ignore-not-found --wait=true",
+                ],
+            )
+            self.assertFalse(any(line.startswith("apply") for line in calls), calls)
+            self.assertFalse(
+                any(
+                    line.startswith("delete")
+                    and ("ext-authz-system" in line or "ext-authz-denied" in line)
+                    for line in calls
+                ),
+                calls,
+            )
+
+    def test_extract_forwarded_cert_der_matches_leaf_and_rejects_other_certs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tls = smoke.generate_tls_material(pathlib.Path(tmp))
+
+        def mk_dump(pem: str) -> str:
+            escaped = urllib.parse.quote(pem, safe="")
+            return (
+                'source:{address:{socket_address:{address:"127.0.0.1" port_value:443}} '
+                f'certificate:"{escaped}"}}'
+            )
+
+        expected_der = ssl.PEM_cert_to_DER_cert(tls.client_cert_pem)
+        forwarded_der = smoke.extract_forwarded_cert_der(mk_dump(tls.client_cert_pem))
+        self.assertEqual(forwarded_der, expected_der)
+        self.assertEqual(
+            smoke.cert_sha256_hex(forwarded_der),
+            smoke.cert_sha256_hex(expected_der),
+        )
+
+        # CA cert and server cert must decode cleanly but fail exact leaf DER/SHA-256 comparison.
+        for wrong_pem in (tls.ca_cert_pem, tls.server_cert_pem):
+            wrong_der = smoke.extract_forwarded_cert_der(mk_dump(wrong_pem))
+            self.assertIsNotNone(wrong_der)
+            self.assertNotEqual(wrong_der, expected_der)
+            self.assertNotEqual(
+                smoke.cert_sha256_hex(wrong_der),
+                smoke.cert_sha256_hex(expected_der),
+            )
+
+        # Absent certificate attribute -> None
+        self.assertIsNone(
+            smoke.extract_forwarded_cert_der('source:{address:{socket_address:{address:"127.0.0.1"}}}')
+        )
 
 
 if __name__ == "__main__":

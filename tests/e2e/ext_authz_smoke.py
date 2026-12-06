@@ -24,24 +24,31 @@ import argparse
 import base64
 import contextlib
 import dataclasses
+import hashlib
 import http.client
 import json
 import os
 import pathlib
+import re
 import socket
 import ssl
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from typing import Any, Callable, TypeVar
 
-DEFAULT_EXT_AUTHZ_IMAGE = "registry.istio.io/testing/ext-authz:latest"
+DEFAULT_EXT_AUTHZ_IMAGE = (
+    "registry.istio.io/testing/ext-authz"
+    "@sha256:0069ec02cc33deee0d1b955fd364a6f9932d223f9d98d74b05111ceb6cdea0a2"
+)
 DEFAULT_ECHO_IMAGE = "registry.k8s.io/gateway-api/conformance/echo-basic:v0.2.0"
 
 APP_NS = "ext-authz-e2e"
 AUTH_NS = "ext-authz-system"
 DENIED_NS = "ext-authz-denied"
+E2E_NAMESPACES = (APP_NS, AUTH_NS, DENIED_NS)
 
 GATEWAY_NAME = "ext-authz-gw"
 GATEWAY_CLASS = "minkgw"
@@ -105,6 +112,20 @@ def get_header_ci(headers: dict[str, list[str]], name: str) -> list[str]:
         if k.lower() == target:
             values.extend(v)
     return values
+
+
+def extract_forwarded_cert_der(received_dump: str) -> bytes | None:
+    """Decode `attributes.source.certificate` URL-escaped PEM from ext-authz dump into DER bytes."""
+    match = re.search(r'certificate:\s*"([^"]+)"', received_dump)
+    if match is None:
+        return None
+    pem = urllib.parse.unquote(match.group(1))
+    return ssl.PEM_cert_to_DER_cert(pem)
+
+
+def cert_sha256_hex(der_bytes: bytes) -> str:
+    """Return lowercase SHA-256 hex digest of a DER-encoded X.509 certificate."""
+    return hashlib.sha256(der_bytes).hexdigest()
 
 
 def assert_eventually(
@@ -393,9 +414,6 @@ def render_manifests(
     b64 = lambda s: base64.b64encode(s.encode("utf-8")).decode("ascii")
 
     items: list[dict[str, Any]] = [
-        {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": APP_NS}},
-        {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": AUTH_NS}},
-        {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": DENIED_NS}},
         # Istio testing ext-authz Deployment + Services in AUTH_NS
         {
             "apiVersion": "apps/v1",
@@ -1361,6 +1379,7 @@ def _run_smoke_scenarios(pf: PortForwarder, tls: TlsMaterial, verbose: bool) -> 
         payload = json.loads(raw)
         received = "\n".join(get_header_ci(payload["headers"], "x-ext-authz-check-received"))
         assert "-----BEGIN%20CERTIFICATE-----" not in received, received
+        assert extract_forwarded_cert_der(received) is None, received
 
     def s8_https_with_client_cert() -> None:
         status, _, raw = _https_request(
@@ -1376,7 +1395,14 @@ def _run_smoke_scenarios(pf: PortForwarder, tls: TlsMaterial, verbose: bool) -> 
         assert status == 200, f"expected 200, got {status}: {raw!r}"
         payload = json.loads(raw)
         received = "\n".join(get_header_ci(payload["headers"], "x-ext-authz-check-received"))
-        assert "-----BEGIN%20CERTIFICATE-----" in received, received
+        expected_der = ssl.PEM_cert_to_DER_cert(tls.client_cert_pem)
+        forwarded_der = extract_forwarded_cert_der(received)
+        assert forwarded_der is not None, f"missing forwarded client certificate in {received!r}"
+        assert forwarded_der == expected_der, (
+            f"forwarded client cert SHA-256 mismatch: got {cert_sha256_hex(forwarded_der)}, "
+            f"expected {cert_sha256_hex(expected_der)}"
+        )
+        assert cert_sha256_hex(forwarded_der) == cert_sha256_hex(expected_der)
 
     assert_eventually("Scenario 8 (HTTPS unprotected)", s8_https_auth_unprotected, timeout=45.0, interval=1.0)
     assert_eventually("Scenario 8 (SNI/Host 421)", s8_sni_host_mismatch_421, timeout=30.0, interval=0.5)
@@ -1386,22 +1412,39 @@ def _run_smoke_scenarios(pf: PortForwarder, tls: TlsMaterial, verbose: bool) -> 
     log("[PASS] Scenario 8: HTTPS SNI/421 protection & frontend mTLS leaf cert forwarding")
 
 
-def _cleanup_namespaces(verbose: bool) -> None:
+def _delete_namespaces(namespaces: list[str], verbose: bool) -> None:
+    if not namespaces:
+        return
     if verbose:
-        print(f"==> Cleaning up namespaces {APP_NS}, {AUTH_NS}, {DENIED_NS}...", flush=True)
+        print(f"==> Deleting created namespaces {', '.join(namespaces)}...", flush=True)
     _run_cmd(
         [
             "kubectl",
             "delete",
             "namespace",
-            APP_NS,
-            AUTH_NS,
-            DENIED_NS,
+            *namespaces,
             "--ignore-not-found",
             "--wait=true",
         ],
         check=False,
     )
+
+
+def create_exclusive_namespaces(
+    namespaces: tuple[str, ...] = E2E_NAMESPACES,
+    *,
+    verbose: bool = False,
+) -> list[str]:
+    """Create fresh e2e namespaces exclusively; roll back only newly created ones on error."""
+    created: list[str] = []
+    for ns in namespaces:
+        try:
+            _run_cmd(["kubectl", "create", "namespace", ns])
+        except Exception:
+            _delete_namespaces(created, verbose=verbose)
+            raise
+        created.append(ns)
+    return created
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1419,7 +1462,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--cleanup",
         action="store_true",
-        help="Delete test namespaces on success (left intact on failure for diagnostics)",
+        help="Delete newly created test namespaces on success (left intact on failure for diagnostics)",
     )
     parser.add_argument("--verbose", action="store_true", help="Print step progress")
     return parser.parse_args(argv)
@@ -1435,6 +1478,7 @@ def main(argv: list[str] | None = None) -> int:
             echo_image=args.echo_image,
             tls=tls,
         )
+        created_namespaces = create_exclusive_namespaces(verbose=args.verbose)
         if args.verbose:
             print("==> Applying ext-authz e2e smoke manifests...", flush=True)
         _run_cmd(["kubectl", "apply", "-f", "-"], input_text=json.dumps(manifest))
@@ -1444,7 +1488,7 @@ def main(argv: list[str] | None = None) -> int:
             _run_smoke_scenarios(pf, tls, args.verbose)
 
         if args.cleanup:
-            _cleanup_namespaces(args.verbose)
+            _delete_namespaces(created_namespaces, verbose=args.verbose)
 
     print("All 8 ext-authz k3s e2e smoke scenarios passed!", flush=True)
     return 0

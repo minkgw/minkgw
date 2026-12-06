@@ -70,6 +70,7 @@ jobs:
       actions: read
     outputs:
       should_run: ${{ steps.decide.outputs.should_run }}
+      run_ext_authz_e2e: ${{ steps.decide.outputs.run_ext_authz_e2e }}
       mode: ${{ steps.decide.outputs.mode }}
       publish: ${{ steps.decide.outputs.publish }}
       chart_version: ${{ steps.decide.outputs.chart_version }}
@@ -468,6 +469,7 @@ jobs:
       always()
       && !cancelled()
       && needs.check.outputs.should_run == 'true'
+      && needs.check.outputs.run_ext_authz_e2e == 'true'
       && (github.event_name != 'workflow_dispatch' || (inputs.run_filter || 'TestConformance') == 'TestConformance')
       && (
         needs.check.outputs.publish == 'false'
