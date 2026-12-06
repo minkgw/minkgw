@@ -234,6 +234,25 @@ impl Span {
     }
 }
 
+/// Returns the W3C `traceparent` value to attach to an outgoing `ext_authz`
+/// gRPC callout: the active request `Span`'s `traceparent` when tracing is enabled,
+/// or the validated incoming `traceparent` header otherwise.
+pub fn traceparent_for_callout(
+    active_span: Option<&Span>,
+    incoming_headers: &(impl RequestHeaders + ?Sized),
+) -> Option<String> {
+    if let Some(span) = active_span {
+        return span
+            .traceparent()
+            .to_str()
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    let raw = header_str(incoming_headers, TRACEPARENT)?.trim();
+    parse_traceparent(raw.as_bytes()).map(|_| raw.to_string())
+}
+
 fn finished(record: &SpanProto, status: u16, elapsed: Duration) -> SpanProto {
     let mut span = record.clone();
     span.end_time_unix_nano = span.start_time_unix_nano + elapsed.as_nanos() as u64;
@@ -1003,6 +1022,30 @@ mod tests {
     fn metadata_rejects_invalid_header_names() {
         assert!(metadata(&[("Authorization".into(), "Bearer x".into())]).is_ok());
         assert!(metadata(&[("bad header".into(), "x".into())]).is_err());
+    }
+
+    #[test]
+    fn traceparent_for_callout_prefers_active_span_then_valid_incoming() {
+        let tracer = Tracer::new(sampler("parentbased_always_on", None));
+        let span = tracer.start(&headers(Some(PARENT)), &info());
+        let expected_span_tp = span.traceparent().to_str().unwrap().to_string();
+
+        // Active span takes precedence over incoming header.
+        let from_span = traceparent_for_callout(Some(&span), &headers(Some(PARENT)));
+        assert_eq!(from_span.as_deref(), Some(expected_span_tp.as_str()));
+
+        // Without active span, valid incoming traceparent is propagated.
+        let from_hdr = traceparent_for_callout(None, &headers(Some(PARENT)));
+        assert_eq!(from_hdr.as_deref(), Some(PARENT));
+
+        // Malformed incoming traceparent is rejected.
+        assert_eq!(
+            traceparent_for_callout(None, &headers(Some("not-valid"))),
+            None
+        );
+
+        // Absent traceparent yields None.
+        assert_eq!(traceparent_for_callout(None, &headers(None)), None);
     }
 
     mod collector {

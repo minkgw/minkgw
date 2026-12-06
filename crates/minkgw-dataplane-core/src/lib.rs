@@ -13,6 +13,7 @@
 
 pub mod bootstrap;
 pub mod config_receiver;
+pub mod ext_authz;
 pub mod h2;
 pub mod l4_proxy;
 pub mod metrics;

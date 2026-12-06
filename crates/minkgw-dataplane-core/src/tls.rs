@@ -875,6 +875,18 @@ pub fn build_mirror_tls_client_config(
     Ok(Arc::new(cfg))
 }
 
+/// Build an HTTP/2 (`h2`) `rustls::ClientConfig` for gRPC `ext_authz` connections
+/// governed by a valid `BackendTLSPolicy` (`info`) and optional Gateway backend
+/// mTLS `client_identity`.
+pub fn build_grpc_tls_client_config(
+    info: &crate::router::BackendTlsInfo,
+    client_identity: Option<&crate::router::ClientIdentity>,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    let mut cfg = Arc::unwrap_or_clone(build_backend_tls_client_config(info, client_identity)?);
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1673,5 +1685,35 @@ mod fingerprint_tests {
             config.alpn_protocols,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]
         );
+    }
+
+    #[test]
+    fn grpc_tls_client_config_sets_h2_alpn() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let pem_to_der = |pem: &str| -> Vec<Vec<u8>> {
+            rustls_pemfile::certs(&mut pem.as_bytes())
+                .map(|r| r.unwrap().to_vec())
+                .collect()
+        };
+        let (ca_pem, _) = generate_self_signed_cert().unwrap();
+        let ca = pem_to_der(&ca_pem);
+        let info = crate::router::BackendTlsInfo {
+            ca_certs_der: Arc::new(ca),
+            hostname: Arc::from("auth.example.com"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        };
+        let cfg = build_grpc_tls_client_config(&info, None).unwrap();
+        assert_eq!(cfg.alpn_protocols, vec![b"h2".to_vec()]);
+
+        let (cert_pem, key_pem) = generate_self_signed_cert().unwrap();
+        let cert_der = pem_to_der(&cert_pem);
+        let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
+        let key = rustls_pemfile::private_key(&mut key_reader)
+            .unwrap()
+            .unwrap();
+        let identity = crate::router::ClientIdentity::new(cert_der, key.secret_der().to_vec());
+        let cfg_mtls = build_grpc_tls_client_config(&info, Some(&identity)).unwrap();
+        assert_eq!(cfg_mtls.alpn_protocols, vec![b"h2".to_vec()]);
     }
 }

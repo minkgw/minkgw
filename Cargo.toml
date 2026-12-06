@@ -50,6 +50,8 @@ crossbeam-queue = "0.3"
 arrayvec = "0.7"
 regex = "1"
 hashbrown = "0.17"
+tower = { version = "0.5", features = ["util"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 
 [profile.release]
 opt-level = 3

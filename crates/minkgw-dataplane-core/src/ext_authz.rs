@@ -1,0 +1,1870 @@
+//! Envoy `ext_authz` v3 gRPC client for pre-routing (GEP-5224) and
+//! post-routing (GEP-1494) `ExternalAuth` filters.
+//!
+//! Keeps gRPC request/response translation, channel caching, TLS policy
+//! enforcement, fail-closed status mapping, Prometheus metrics, and W3C
+//! `traceparent` propagation independent of the HTTP server stack.
+
+use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use bytes::Bytes;
+use dashmap::DashMap;
+use http::{HeaderName, HeaderValue};
+use hyper_util::rt::TokioIo;
+use log::{debug, warn};
+use minkgw_types::proto::envoy::config::core::v3::header_value_option::HeaderAppendAction;
+use minkgw_types::proto::envoy::config::core::v3::{
+    Address, HeaderValue as EnvoyHeaderValue, HeaderValueOption, SocketAddress, address,
+    socket_address,
+};
+use minkgw_types::proto::envoy::service::auth::v3::attribute_context::{
+    HttpRequest, Peer, Request as AttrRequest, TlsSession,
+};
+use minkgw_types::proto::envoy::service::auth::v3::authorization_client::AuthorizationClient;
+use minkgw_types::proto::envoy::service::auth::v3::check_response::HttpResponse;
+use minkgw_types::proto::envoy::service::auth::v3::{
+    AttributeContext, CheckRequest, CheckResponse, DeniedHttpResponse, OkHttpResponse,
+};
+use rustls_pki_types::ServerName;
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tonic::metadata::MetadataValue;
+use tonic::transport::{Channel, Endpoint};
+
+use crate::metrics::ProxyMetrics;
+use crate::plan::{HeaderSink, Reply};
+use crate::router::{
+    BackendTlsEntry, BackendTlsInfo, ClientIdentity, ProxySnapshot, RequestHeaders,
+};
+use crate::tls::build_grpc_tls_client_config;
+
+/// Default gRPC `ext_authz` timeout when `MINKGW_EXT_AUTHZ_TIMEOUT_MS` is unset.
+const DEFAULT_EXT_AUTHZ_TIMEOUT_MS: u64 = 5000;
+const CHANNEL_IDLE_TTL: Duration = Duration::from_secs(300);
+const CHANNEL_PRUNE_THRESHOLD: usize = 64;
+
+/// Evaluation phase for an `ExternalAuth` filter chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthPhase {
+    PreRouting,
+    PostRouting,
+}
+
+impl AuthPhase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PreRouting => "pre_routing",
+            Self::PostRouting => "post_routing",
+        }
+    }
+}
+
+/// Runtime representation of one compiled [`minkgw_types::ExternalAuthConfig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalAuthFilter {
+    pub protocol: Arc<str>,
+    pub service_namespace: Arc<str>,
+    pub service_name: Arc<str>,
+    pub port: u16,
+    /// Computed before filtering invalid header names so an empty configured
+    /// list means "forward all headers", while a non-empty list containing
+    /// only invalid header names forwards none.
+    pub allow_all_request_headers: bool,
+    pub allowed_request_headers: Vec<HeaderName>,
+    pub forward_body_max_size: u32,
+    pub fail_closed_invalid: bool,
+}
+
+impl ExternalAuthFilter {
+    pub fn from_proto(cfg: &minkgw_types::ExternalAuthConfig) -> Self {
+        let allow_all_request_headers = cfg.allowed_request_headers.is_empty();
+        let allowed_request_headers = cfg
+            .allowed_request_headers
+            .iter()
+            .filter_map(|raw| {
+                let lower = raw.trim().to_ascii_lowercase();
+                match HeaderName::from_bytes(lower.as_bytes()) {
+                    Ok(name) => Some(name),
+                    Err(e) => {
+                        warn!("ignoring invalid ExternalAuth allowedHeader {raw:?}: {e}");
+                        None
+                    }
+                }
+            })
+            .collect();
+        let port = u16::try_from(cfg.port).ok().filter(|&p| p > 0);
+        let fail_closed_invalid = cfg.fail_closed_invalid
+            || !cfg.protocol.eq_ignore_ascii_case("GRPC")
+            || cfg.service_name.is_empty()
+            || port.is_none();
+
+        Self {
+            protocol: Arc::from(cfg.protocol.as_str()),
+            service_namespace: Arc::from(cfg.service_namespace.as_str()),
+            service_name: Arc::from(cfg.service_name.as_str()),
+            port: port.unwrap_or(0),
+            allow_all_request_headers,
+            allowed_request_headers,
+            forward_body_max_size: cfg.forward_body_max_size,
+            fail_closed_invalid,
+        }
+    }
+}
+
+/// Envoy `HeaderValueOption.append_action` semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderAppendOp {
+    AppendIfExistsOrAdd,
+    AddIfAbsent,
+    OverwriteIfExistsOrAdd,
+    OverwriteIfExists,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderMutationOp {
+    pub name: HeaderName,
+    pub value: HeaderValue,
+    pub action: HeaderAppendOp,
+}
+
+/// Apply ordered [`HeaderMutationOp`] operations onto any [`HeaderSink`].
+pub fn apply_header_mutation_ops<H: HeaderSink>(ops: &[HeaderMutationOp], headers: &mut H) {
+    for op in ops {
+        match op.action {
+            HeaderAppendOp::AppendIfExistsOrAdd => {
+                headers.append(op.name.clone(), op.value.clone());
+            }
+            HeaderAppendOp::AddIfAbsent => {
+                if headers.get(&op.name).is_none() {
+                    headers.insert(op.name.clone(), op.value.clone());
+                }
+            }
+            HeaderAppendOp::OverwriteIfExistsOrAdd => {
+                headers.insert(op.name.clone(), op.value.clone());
+            }
+            HeaderAppendOp::OverwriteIfExists => {
+                if headers.get(&op.name).is_some() {
+                    headers.insert(op.name.clone(), op.value.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Upstream request header mutations returned on an allowed auth decision.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuthRequestMutations {
+    pub headers_to_remove: Vec<HeaderName>,
+    pub headers: Vec<HeaderMutationOp>,
+}
+
+impl AuthRequestMutations {
+    pub fn apply<H: HeaderSink>(&self, headers: &mut H) {
+        for name in &self.headers_to_remove {
+            headers.remove(name);
+        }
+        apply_header_mutation_ops(&self.headers, headers);
+    }
+}
+
+/// Outcome of one `Authorization/Check` callout.
+#[derive(Debug)]
+pub enum AuthDecision {
+    Allow {
+        request_mutations: AuthRequestMutations,
+        response_headers_to_add: Vec<HeaderMutationOp>,
+    },
+    Deny(Reply),
+}
+
+/// Request and connection attributes passed into [`ExtAuthzClient::check`].
+pub struct AuthCheckInput<'a, H: RequestHeaders + ?Sized> {
+    pub method: &'a str,
+    pub path_and_query: &'a str,
+    /// Original `Host` / `:authority` including port when present.
+    pub host: &'a str,
+    pub socket_is_tls: bool,
+    pub protocol: &'a str,
+    pub headers: &'a H,
+    pub body: Option<&'a [u8]>,
+    pub peer_addr: Option<SocketAddr>,
+    pub local_addr: Option<SocketAddr>,
+    pub local_port: u16,
+    pub sni: Option<&'a str>,
+    pub client_cert: Option<&'a str>,
+    pub traceparent: Option<&'a str>,
+}
+
+/// Increment `minkgw_ext_authz_requests_total` when a request body exceeds
+/// `forwardBody.maxSize` prior to issuing a gRPC callout.
+pub fn record_body_too_large(metrics: &ProxyMetrics, phase: AuthPhase) {
+    metrics
+        .ext_authz_requests_total
+        .with_label_values(&[phase.as_str(), "grpc", "body_too_large"])
+        .inc();
+}
+
+struct CachedChannel {
+    channel: Channel,
+    last_used: Instant,
+}
+
+/// Persistent, TLS-aware gRPC client for Envoy `ext_authz` v3 `Authorization`.
+pub struct ExtAuthzClient {
+    channels: DashMap<(SocketAddr, u64), CachedChannel>,
+    default_timeout: Duration,
+}
+
+impl Default for ExtAuthzClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExtAuthzClient {
+    pub fn new() -> Self {
+        let timeout_ms = std::env::var("MINKGW_EXT_AUTHZ_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .unwrap_or(DEFAULT_EXT_AUTHZ_TIMEOUT_MS);
+        Self::with_timeout(Duration::from_millis(timeout_ms))
+    }
+
+    pub fn with_timeout(default_timeout: Duration) -> Self {
+        Self {
+            channels: DashMap::new(),
+            default_timeout: default_timeout.max(Duration::from_millis(1)),
+        }
+    }
+
+    pub async fn check<H: RequestHeaders + ?Sized>(
+        &self,
+        filter: &ExternalAuthFilter,
+        phase: AuthPhase,
+        input: &AuthCheckInput<'_, H>,
+        snap: &ProxySnapshot,
+        metrics: &ProxyMetrics,
+    ) -> AuthDecision {
+        self.check_with_deadline(filter, phase, input, snap, metrics, None)
+            .await
+    }
+
+    pub async fn check_with_deadline<H: RequestHeaders + ?Sized>(
+        &self,
+        filter: &ExternalAuthFilter,
+        phase: AuthPhase,
+        input: &AuthCheckInput<'_, H>,
+        snap: &ProxySnapshot,
+        metrics: &ProxyMetrics,
+        overall_deadline: Option<Instant>,
+    ) -> AuthDecision {
+        let start = Instant::now();
+        let (decision_label, decision) = self
+            .check_inner(filter, phase, input, snap, overall_deadline)
+            .await;
+        metrics
+            .ext_authz_requests_total
+            .with_label_values(&[phase.as_str(), "grpc", decision_label])
+            .inc();
+        metrics
+            .ext_authz_duration_seconds
+            .with_label_values(&[phase.as_str(), "grpc"])
+            .observe(start.elapsed().as_secs_f64());
+        decision
+    }
+
+    async fn check_inner<H: RequestHeaders + ?Sized>(
+        &self,
+        filter: &ExternalAuthFilter,
+        phase: AuthPhase,
+        input: &AuthCheckInput<'_, H>,
+        snap: &ProxySnapshot,
+        overall_deadline: Option<Instant>,
+    ) -> (&'static str, AuthDecision) {
+        if filter.fail_closed_invalid {
+            warn!(
+                "ext_authz filter fail_closed_invalid=true in phase {}; rejecting with 500",
+                phase.as_str()
+            );
+            return ("error", AuthDecision::Deny(Reply::empty(500)));
+        }
+
+        let Some(pool) =
+            snap.lookup_pool(&filter.service_namespace, &filter.service_name, filter.port)
+        else {
+            warn!(
+                "ext_authz backend pool missing for {}/{}:{}; failing closed with 500",
+                filter.service_namespace, filter.service_name, filter.port
+            );
+            return ("error", AuthDecision::Deny(Reply::empty(500)));
+        };
+        let Some(addr) = pool.select() else {
+            warn!(
+                "ext_authz backend {}/{}:{} has no ready endpoints; failing closed with 500",
+                filter.service_namespace, filter.service_name, filter.port
+            );
+            return ("error", AuthDecision::Deny(Reply::empty(500)));
+        };
+
+        let tls_entry = if !filter.service_namespace.is_empty() {
+            snap.lookup_backend_tls(&filter.service_namespace, &filter.service_name, filter.port)
+        } else {
+            snap.lookup_backend_tls_by_name(&filter.service_name, filter.port)
+        };
+        let tls_info = match tls_entry {
+            Some(BackendTlsEntry::Valid(info)) => Some(Arc::clone(info)),
+            Some(BackendTlsEntry::Invalid(reason)) => {
+                warn!(
+                    "BackendTLSPolicy for ext_authz backend {}/{}:{} is invalid ({reason}); failing closed with 502",
+                    filter.service_namespace, filter.service_name, filter.port
+                );
+                return ("error", AuthDecision::Deny(Reply::empty(502)));
+            }
+            None => None,
+        };
+        let client_identity = if tls_info.is_some() {
+            snap.backend_client_cert.as_deref()
+        } else {
+            None
+        };
+
+        let now = Instant::now();
+        if let Some(dl) = overall_deadline
+            && dl <= now
+        {
+            warn!(
+                "ext_authz overall request deadline already expired before calling {}/{}:{}",
+                filter.service_namespace, filter.service_name, filter.port
+            );
+            return ("timeout", AuthDecision::Deny(Reply::empty(504)));
+        }
+        let default_dl = now + self.default_timeout;
+        let deadline = match overall_deadline {
+            Some(dl) => dl.min(default_dl),
+            None => default_dl,
+        };
+        let remaining = deadline.saturating_duration_since(now);
+        let tokio_deadline = tokio::time::Instant::from_std(deadline);
+
+        let cache_key = (addr, tls_fingerprint(tls_info.as_deref(), client_identity));
+        let channel = match tokio::time::timeout_at(
+            tokio_deadline,
+            self.get_or_connect_channel(addr, cache_key, tls_info.as_deref(), client_identity),
+        )
+        .await
+        {
+            Ok(Ok(ch)) => ch,
+            Ok(Err(why)) => {
+                warn!(
+                    "ext_authz connect/TLS setup failed for {}/{}:{} ({addr}): {why}",
+                    filter.service_namespace, filter.service_name, filter.port
+                );
+                self.channels.remove(&cache_key);
+                return ("error", AuthDecision::Deny(Reply::empty(502)));
+            }
+            Err(_) => {
+                warn!(
+                    "ext_authz connect timed out after {:?} for {}/{}:{} ({addr})",
+                    remaining, filter.service_namespace, filter.service_name, filter.port
+                );
+                self.channels.remove(&cache_key);
+                return ("timeout", AuthDecision::Deny(Reply::empty(504)));
+            }
+        };
+
+        let rpc_remaining = deadline.saturating_duration_since(Instant::now());
+        if rpc_remaining.is_zero() {
+            warn!(
+                "ext_authz deadline expired right after connect for {}/{}:{} ({addr})",
+                filter.service_namespace, filter.service_name, filter.port
+            );
+            return ("timeout", AuthDecision::Deny(Reply::empty(504)));
+        }
+
+        let check_req = build_check_request(filter, input);
+        let mut tonic_req = tonic::Request::new(check_req);
+        tonic_req.set_timeout(rpc_remaining);
+        if let Some(tp) = input.traceparent {
+            match MetadataValue::try_from(tp) {
+                Ok(val) => {
+                    tonic_req.metadata_mut().insert("traceparent", val);
+                }
+                Err(e) => {
+                    debug!("skipping invalid outgoing traceparent metadata {tp:?}: {e}");
+                }
+            }
+        }
+
+        let mut client = AuthorizationClient::new(channel);
+        let rpc_res = match tokio::time::timeout_at(tokio_deadline, client.check(tonic_req)).await {
+            Ok(res) => res,
+            Err(_) => {
+                warn!(
+                    "ext_authz Check RPC timed out for {}/{}:{} ({addr})",
+                    filter.service_namespace, filter.service_name, filter.port
+                );
+                self.channels.remove(&cache_key);
+                return ("timeout", AuthDecision::Deny(Reply::empty(504)));
+            }
+        };
+
+        match rpc_res {
+            Ok(resp) => translate_check_response(resp.into_inner(), phase),
+            Err(status) => {
+                self.channels.remove(&cache_key);
+                let is_timeout = status.code() == tonic::Code::DeadlineExceeded
+                    || (status.code() == tonic::Code::Cancelled
+                        && (status.message().eq_ignore_ascii_case("timeout expired")
+                            || Instant::now() >= deadline));
+                if is_timeout {
+                    warn!(
+                        "ext_authz Check RPC timed out ({:?}) from {}/{}:{} ({addr}): {}",
+                        status.code(),
+                        filter.service_namespace,
+                        filter.service_name,
+                        filter.port,
+                        status.message()
+                    );
+                    ("timeout", AuthDecision::Deny(Reply::empty(504)))
+                } else {
+                    warn!(
+                        "ext_authz Check RPC failed from {}/{}:{} ({addr}) [{:?}]: {}",
+                        filter.service_namespace,
+                        filter.service_name,
+                        filter.port,
+                        status.code(),
+                        status.message()
+                    );
+                    ("error", AuthDecision::Deny(Reply::empty(502)))
+                }
+            }
+        }
+    }
+
+    async fn get_or_connect_channel(
+        &self,
+        addr: SocketAddr,
+        cache_key: (SocketAddr, u64),
+        tls_info: Option<&BackendTlsInfo>,
+        client_identity: Option<&ClientIdentity>,
+    ) -> Result<Channel, String> {
+        let now = Instant::now();
+        if let Some(mut cached) = self.channels.get_mut(&cache_key) {
+            cached.last_used = now;
+            return Ok(cached.channel.clone());
+        }
+        if self.channels.len() > CHANNEL_PRUNE_THRESHOLD {
+            self.channels
+                .retain(|_, v| now.saturating_duration_since(v.last_used) <= CHANNEL_IDLE_TTL);
+        }
+
+        let channel = match tls_info {
+            Some(info) => {
+                let client_cfg = build_grpc_tls_client_config(info, client_identity)?;
+                let sni_str = info.hostname.to_string();
+                let server_name = ServerName::try_from(sni_str.clone()).map_err(|e| {
+                    format!("invalid BackendTLSPolicy hostname {:?}: {e}", info.hostname)
+                })?;
+                // Use `http://` scheme so tonic's Connector does not reject the
+                // absence of tonic's own TLS config; our custom connector wraps
+                // the TCP socket directly in tokio_rustls::TlsConnector.
+                let origin = format!("http://{}:{}", info.hostname, addr.port());
+                let endpoint = Endpoint::from_shared(origin)
+                    .or_else(|_| Endpoint::from_shared(format!("http://{addr}")))
+                    .map_err(|e| format!("invalid gRPC TLS endpoint URI: {e}"))?;
+                let connector = TlsConnector::from(client_cfg);
+                endpoint
+                    .connect_with_connector(tower::service_fn(
+                        move |_uri: tonic::transport::Uri| {
+                            let connector = connector.clone();
+                            let server_name = server_name.clone();
+                            async move {
+                                let tcp = TcpStream::connect(addr).await?;
+                                let tls_stream = connector.connect(server_name, tcp).await?;
+                                Ok::<_, std::io::Error>(TokioIo::new(tls_stream))
+                            }
+                        },
+                    ))
+                    .await
+                    .map_err(|e| format!("gRPC TLS connect error: {e}"))?
+            }
+            None => Endpoint::from_shared(format!("http://{addr}"))
+                .map_err(|e| format!("invalid gRPC plaintext URI: {e}"))?
+                .connect()
+                .await
+                .map_err(|e| format!("gRPC plaintext connect error: {e}"))?,
+        };
+
+        self.channels.insert(
+            cache_key,
+            CachedChannel {
+                channel: channel.clone(),
+                last_used: Instant::now(),
+            },
+        );
+        Ok(channel)
+    }
+}
+
+fn tls_fingerprint(tls: Option<&BackendTlsInfo>, client_id: Option<&ClientIdentity>) -> u64 {
+    let Some(info) = tls else {
+        return 0;
+    };
+    let mut hasher = DefaultHasher::new();
+    info.hostname.as_ref().hash(&mut hasher);
+    info.ca_certs_der.hash(&mut hasher);
+    info.subject_alt_names.hash(&mut hasher);
+    if let Some(id) = client_id {
+        true.hash(&mut hasher);
+        id.cert_chain_der.hash(&mut hasher);
+        id.key_der.hash(&mut hasher);
+    } else {
+        false.hash(&mut hasher);
+    }
+    hasher.finish() | (1u64 << 63)
+}
+
+fn socket_address_proto(addr: SocketAddr) -> Address {
+    Address {
+        address: Some(address::Address::SocketAddress(SocketAddress {
+            protocol: socket_address::Protocol::Tcp as i32,
+            address: addr.ip().to_string(),
+            port_specifier: Some(socket_address::PortSpecifier::PortValue(u32::from(
+                addr.port(),
+            ))),
+            resolver_name: String::new(),
+            ipv4_compat: false,
+            network_namespace_filepath: String::new(),
+        })),
+    }
+}
+
+fn build_check_request<H: RequestHeaders + ?Sized>(
+    filter: &ExternalAuthFilter,
+    input: &AuthCheckInput<'_, H>,
+) -> CheckRequest {
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    input.headers.for_each(&mut |raw_name, raw_value| {
+        let lower = raw_name.to_ascii_lowercase();
+        let allowed = if filter.allow_all_request_headers {
+            true
+        } else {
+            filter
+                .allowed_request_headers
+                .iter()
+                .any(|h| h.as_str() == lower)
+        };
+        if allowed {
+            grouped
+                .entry(lower)
+                .or_default()
+                .push(String::from_utf8_lossy(raw_value).into_owned());
+        }
+    });
+
+    let headers = grouped
+        .into_iter()
+        .map(|(k, vals)| {
+            let joined = if k == "cookie" {
+                vals.join("; ")
+            } else {
+                vals.join(",")
+            };
+            (k, joined)
+        })
+        .collect();
+
+    let (body, raw_body, size) = match input.body {
+        Some(bytes) if filter.forward_body_max_size > 0 => (
+            std::str::from_utf8(bytes).unwrap_or("").to_string(),
+            bytes.to_vec(),
+            i64::try_from(bytes.len()).unwrap_or(i64::MAX),
+        ),
+        _ => {
+            let content_len = crate::router::header_str(input.headers, "content-length")
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(0);
+            (String::new(), Vec::new(), content_len)
+        }
+    };
+
+    let source = (input.peer_addr.is_some() || input.client_cert.is_some()).then(|| Peer {
+        address: input.peer_addr.map(socket_address_proto),
+        service: String::new(),
+        labels: Default::default(),
+        principal: String::new(),
+        certificate: input.client_cert.unwrap_or("").to_string(),
+    });
+
+    let dest_addr = input
+        .local_addr
+        .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), input.local_port));
+
+    CheckRequest {
+        attributes: Some(AttributeContext {
+            source,
+            destination: Some(Peer {
+                address: Some(socket_address_proto(dest_addr)),
+                service: String::new(),
+                labels: Default::default(),
+                principal: String::new(),
+                certificate: String::new(),
+            }),
+            request: Some(AttrRequest {
+                time: Some(minkgw_types::prost_types::Timestamp::from(SystemTime::now())),
+                http: Some(HttpRequest {
+                    id: String::new(),
+                    method: input.method.to_string(),
+                    headers,
+                    path: input.path_and_query.to_string(),
+                    host: input.host.to_string(),
+                    scheme: if input.socket_is_tls {
+                        "https".to_string()
+                    } else {
+                        "http".to_string()
+                    },
+                    query: String::new(),
+                    fragment: String::new(),
+                    size,
+                    protocol: input.protocol.to_string(),
+                    body,
+                    raw_body,
+                    header_map: None,
+                }),
+            }),
+            context_extensions: Default::default(),
+            tls_session: input.sni.map(|sni| TlsSession {
+                sni: sni.to_string(),
+            }),
+        }),
+    }
+}
+
+fn translate_check_response(resp: CheckResponse, phase: AuthPhase) -> (&'static str, AuthDecision) {
+    let status_code = resp.status.as_ref().map(|s| s.code);
+    match (status_code, resp.http_response) {
+        (Some(0), None) => (
+            "allow",
+            AuthDecision::Allow {
+                request_mutations: AuthRequestMutations::default(),
+                response_headers_to_add: Vec::new(),
+            },
+        ),
+        (Some(0), Some(HttpResponse::OkResponse(ok))) => {
+            ("allow", translate_ok_response(ok, phase))
+        }
+        (Some(0), Some(HttpResponse::DeniedResponse(_) | HttpResponse::ErrorResponse(_))) => {
+            warn!(
+                "ext_authz returned status OK with denied/error http_response in phase {}; failing closed with 502",
+                phase.as_str()
+            );
+            ("error", AuthDecision::Deny(Reply::empty(502)))
+        }
+        (Some(_), Some(HttpResponse::DeniedResponse(denied)))
+        | (None, Some(HttpResponse::DeniedResponse(denied))) => {
+            let label = if status_code.is_some() {
+                "deny"
+            } else {
+                "error"
+            };
+            (label, AuthDecision::Deny(denied_reply(denied, 403)))
+        }
+        (Some(_), Some(HttpResponse::ErrorResponse(err_resp)))
+        | (None, Some(HttpResponse::ErrorResponse(err_resp))) => {
+            ("error", AuthDecision::Deny(denied_reply(err_resp, 500)))
+        }
+        (Some(_), _) => ("deny", AuthDecision::Deny(Reply::empty(403))),
+        (None, _) => {
+            warn!(
+                "ext_authz CheckResponse omitted status without http_response in phase {}; failing closed with 502",
+                phase.as_str()
+            );
+            ("error", AuthDecision::Deny(Reply::empty(502)))
+        }
+    }
+}
+
+fn parse_header_name(raw: &str) -> Option<HeaderName> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    HeaderName::from_bytes(lower.as_bytes()).ok()
+}
+
+fn parse_header_value(hv: &EnvoyHeaderValue, keep_empty: bool) -> Option<HeaderValue> {
+    if !hv.value.is_empty() {
+        HeaderValue::from_str(&hv.value).ok()
+    } else if !hv.raw_value.is_empty() {
+        HeaderValue::from_bytes(&hv.raw_value).ok()
+    } else if keep_empty {
+        Some(HeaderValue::from_static(""))
+    } else {
+        None
+    }
+}
+
+#[allow(deprecated)]
+fn resolve_append_action(opt: &HeaderValueOption) -> HeaderAppendOp {
+    match HeaderAppendAction::try_from(opt.append_action) {
+        Ok(HeaderAppendAction::AddIfAbsent) => HeaderAppendOp::AddIfAbsent,
+        Ok(HeaderAppendAction::OverwriteIfExistsOrAdd) => HeaderAppendOp::OverwriteIfExistsOrAdd,
+        Ok(HeaderAppendAction::OverwriteIfExists) => HeaderAppendOp::OverwriteIfExists,
+        Ok(HeaderAppendAction::AppendIfExistsOrAdd) | Err(_) => match opt.append {
+            Some(true) => HeaderAppendOp::AppendIfExistsOrAdd,
+            Some(false) | None => HeaderAppendOp::OverwriteIfExistsOrAdd,
+        },
+    }
+}
+
+fn parse_header_mutation_ops(opts: &[HeaderValueOption]) -> Vec<HeaderMutationOp> {
+    opts.iter()
+        .filter_map(|opt| {
+            let hv = opt.header.as_ref()?;
+            let name = parse_header_name(&hv.key)?;
+            let value = parse_header_value(hv, opt.keep_empty_value)?;
+            let action = resolve_append_action(opt);
+            Some(HeaderMutationOp {
+                name,
+                value,
+                action,
+            })
+        })
+        .collect()
+}
+
+fn is_authority_header_name(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.eq_ignore_ascii_case("host") || trimmed.eq_ignore_ascii_case(":authority")
+}
+
+fn translate_ok_response(ok: OkHttpResponse, phase: AuthPhase) -> AuthDecision {
+    let mut headers_to_remove = Vec::with_capacity(ok.headers_to_remove.len());
+    for raw in &ok.headers_to_remove {
+        if phase == AuthPhase::PreRouting && is_authority_header_name(raw) {
+            warn!(
+                "ignoring pre-routing ExternalAuth headers_to_remove for {raw:?} (GEP-5224 Listener Match Invariance)"
+            );
+            continue;
+        }
+        if let Some(name) = parse_header_name(raw) {
+            headers_to_remove.push(name);
+        }
+    }
+
+    let mut headers = Vec::with_capacity(ok.headers.len());
+    for opt in &ok.headers {
+        let Some(hv) = opt.header.as_ref() else {
+            continue;
+        };
+        if phase == AuthPhase::PreRouting && is_authority_header_name(&hv.key) {
+            warn!(
+                "ignoring pre-routing ExternalAuth header mutation for {:?} (GEP-5224 Listener Match Invariance)",
+                hv.key
+            );
+            continue;
+        }
+        let Some(name) = parse_header_name(&hv.key) else {
+            continue;
+        };
+        let Some(value) = parse_header_value(hv, opt.keep_empty_value) else {
+            continue;
+        };
+        headers.push(HeaderMutationOp {
+            name,
+            value,
+            action: resolve_append_action(opt),
+        });
+    }
+
+    let response_headers_to_add = parse_header_mutation_ops(&ok.response_headers_to_add);
+    AuthDecision::Allow {
+        request_mutations: AuthRequestMutations {
+            headers_to_remove,
+            headers,
+        },
+        response_headers_to_add,
+    }
+}
+
+fn denied_reply(denied: DeniedHttpResponse, default_status: u16) -> Reply {
+    let status = denied
+        .status
+        .as_ref()
+        .and_then(|s| u16::try_from(s.code).ok())
+        .filter(|&c| (100..=599).contains(&c))
+        .unwrap_or(default_status);
+
+    let body = Bytes::from(denied.body);
+    let mut headers = Vec::with_capacity(denied.headers.len() + 1);
+    let mut has_content_length = false;
+
+    for opt in &denied.headers {
+        let Some(hv) = opt.header.as_ref() else {
+            continue;
+        };
+        let Some(name) = parse_header_name(&hv.key) else {
+            continue;
+        };
+        let Some(value) = parse_header_value(hv, opt.keep_empty_value) else {
+            continue;
+        };
+        if name == http::header::CONTENT_LENGTH {
+            has_content_length = true;
+        }
+        headers.push((name, value));
+    }
+
+    let bodyless_status = (100..=199).contains(&status) || status == 204 || status == 304;
+    if !has_content_length && !bodyless_status {
+        headers.push((http::header::CONTENT_LENGTH, HeaderValue::from(body.len())));
+    }
+
+    Reply {
+        status,
+        headers,
+        body,
+        keepalive: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hashbrown::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use minkgw_types::proto::envoy::service::auth::v3::authorization_server::{
+        Authorization, AuthorizationServer,
+    };
+    use minkgw_types::proto::envoy::r#type::v3::HttpStatus;
+    use minkgw_types::proto::google::rpc::Status as RpcStatus;
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+    use tokio_stream::wrappers::TcpListenerStream;
+
+    struct TestHeaders(Vec<(String, Vec<u8>)>);
+
+    impl RequestHeaders for TestHeaders {
+        fn get(&self, name: &str) -> Option<&[u8]> {
+            self.0
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_slice())
+        }
+
+        fn for_each(&self, f: &mut dyn FnMut(&str, &[u8])) {
+            for (k, v) in &self.0 {
+                f(k, v);
+            }
+        }
+    }
+
+    fn base_input(headers: &TestHeaders) -> AuthCheckInput<'_, TestHeaders> {
+        AuthCheckInput {
+            method: "POST",
+            path_and_query: "/api/v1/items?limit=10",
+            host: "api.example.com:8443",
+            socket_is_tls: true,
+            protocol: "HTTP/2",
+            headers,
+            body: None,
+            peer_addr: Some("10.1.2.3:51234".parse().unwrap()),
+            local_addr: Some("0.0.0.0:8443".parse().unwrap()),
+            local_port: 8443,
+            sni: Some("api.example.com"),
+            client_cert: Some("CN=client.example.com"),
+            traceparent: None,
+        }
+    }
+
+    fn snapshot_with_backend(
+        ns: &str,
+        name: &str,
+        port: u16,
+        addr: Option<SocketAddr>,
+        tls_entry: Option<BackendTlsEntry>,
+    ) -> ProxySnapshot {
+        let mut namespaced_lbs = HashMap::new();
+        if let Some(a) = addr {
+            let pool = Arc::new(crate::pool::Pool::new(vec![a]));
+            namespaced_lbs.insert((Arc::from(ns), Arc::from(name), port), pool);
+        } else {
+            let empty_pool = Arc::new(crate::pool::Pool::new(Vec::new()));
+            namespaced_lbs.insert((Arc::from(ns), Arc::from(name), port), empty_pool);
+        }
+        let mut backend_tls = HashMap::new();
+        if let Some(entry) = tls_entry {
+            backend_tls.insert((Arc::from(ns), Arc::from(name), port), entry);
+        }
+        ProxySnapshot {
+            listeners_by_port: HashMap::new(),
+            any_port_listeners: Vec::new(),
+            lbs: HashMap::new(),
+            namespaced_lbs,
+            backend_tls,
+            mirror_tls_configs: HashMap::new(),
+            backend_client_cert: None,
+            lb_signatures: HashMap::new(),
+            namespaced_lb_signatures: HashMap::new(),
+        }
+    }
+
+    type CheckFn = Arc<
+        dyn Fn(
+                tonic::Request<CheckRequest>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<tonic::Response<CheckResponse>, tonic::Status>,
+                        > + Send,
+                >,
+            > + Send
+            + Sync,
+    >;
+
+    struct MockAuthServer {
+        handler: CheckFn,
+    }
+
+    #[tonic::async_trait]
+    impl Authorization for MockAuthServer {
+        async fn check(
+            &self,
+            request: tonic::Request<CheckRequest>,
+        ) -> Result<tonic::Response<CheckResponse>, tonic::Status> {
+            (self.handler)(request).await
+        }
+    }
+
+    async fn spawn_plaintext_auth_server(handler: CheckFn) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let svc = AuthorizationServer::new(MockAuthServer { handler });
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(svc)
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+        addr
+    }
+
+    fn test_metrics() -> &'static ProxyMetrics {
+        crate::metrics::shared_metrics()
+    }
+
+    fn grpc_filter(ns: &str, name: &str, port: u16, allowed: &[&str]) -> ExternalAuthFilter {
+        ExternalAuthFilter::from_proto(&minkgw_types::ExternalAuthConfig {
+            protocol: "GRPC".to_string(),
+            service_namespace: ns.to_string(),
+            service_name: name.to_string(),
+            port: u32::from(port),
+            allowed_request_headers: allowed.iter().map(|s| s.to_string()).collect(),
+            allowed_response_headers: Vec::new(),
+            http_path_prefix: String::new(),
+            forward_body_max_size: 0,
+            fail_closed_invalid: false,
+        })
+    }
+
+    #[allow(deprecated)]
+    fn hv_opt(
+        key: &str,
+        value: &str,
+        raw_value: Vec<u8>,
+        append_action: i32,
+        append: Option<bool>,
+        keep_empty_value: bool,
+    ) -> HeaderValueOption {
+        HeaderValueOption {
+            header: Some(EnvoyHeaderValue {
+                key: key.to_string(),
+                value: value.to_string(),
+                raw_value,
+            }),
+            append,
+            append_action,
+            keep_empty_value,
+        }
+    }
+
+    #[tokio::test]
+    async fn ok_response_applies_all_append_actions_removes_and_response_set_cookie() {
+        let seen_attrs = Arc::new(Mutex::new(None::<CheckRequest>));
+        let seen_bg = Arc::clone(&seen_attrs);
+        let addr = spawn_plaintext_auth_server(Arc::new(move |req| {
+            let seen_bg = Arc::clone(&seen_bg);
+            Box::pin(async move {
+                *seen_bg.lock().await = Some(req.into_inner());
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: 0,
+                        message: String::new(),
+                        details: Vec::new(),
+                    }),
+                    http_response: Some(HttpResponse::OkResponse(OkHttpResponse {
+                        headers: vec![
+                            // append_action = 0 + append = None -> Envoy defaults to OverwriteIfExistsOrAdd
+                            hv_opt("x-team", "platform", Vec::new(), 0, None, false),
+                            // append_action = 0 + append = Some(false) -> OverwriteIfExistsOrAdd
+                            hv_opt("x-user", "alice", Vec::new(), 0, Some(false), false),
+                            // append_action = 0 + append = Some(true) -> AppendIfExistsOrAdd
+                            hv_opt("x-roles", "admin", Vec::new(), 0, Some(true), false),
+                            // AddIfAbsent = 1 (x-existing already present -> no-op; x-new -> added)
+                            hv_opt("x-existing", "override", Vec::new(), 1, None, false),
+                            hv_opt("x-new", "fresh", Vec::new(), 1, None, false),
+                            // OverwriteIfExists = 3 (present -> replaced; missing -> no-op)
+                            hv_opt("x-replace-me", "after", Vec::new(), 3, None, false),
+                            hv_opt("x-missing", "ignored", Vec::new(), 3, None, false),
+                            // raw_value + keep_empty_value
+                            hv_opt("x-raw", "", b"raw-bytes".to_vec(), 2, None, false),
+                            hv_opt("x-empty", "", Vec::new(), 2, None, true),
+                            hv_opt("x-drop-empty", "", Vec::new(), 2, None, false),
+                        ],
+                        headers_to_remove: vec!["x-spoofed".to_string()],
+                        response_headers_to_add: vec![
+                            hv_opt(
+                                "set-cookie",
+                                "sid=new1; HttpOnly",
+                                Vec::new(),
+                                0,
+                                Some(true),
+                                false,
+                            ),
+                            hv_opt(
+                                "set-cookie",
+                                "csrf=tok2; Path=/",
+                                Vec::new(),
+                                0,
+                                Some(true),
+                                false,
+                            ),
+                        ],
+                        query_parameters_to_set: Vec::new(),
+                        query_parameters_to_remove: Vec::new(),
+                    })),
+                }))
+            })
+        }))
+        .await;
+
+        let hdrs = TestHeaders(vec![
+            ("x-team".to_string(), b"stale".to_vec()),
+            ("x-user".to_string(), b"spoofed-user".to_vec()),
+            ("x-roles".to_string(), b"reader".to_vec()),
+            ("x-existing".to_string(), b"keep-me".to_vec()),
+            ("x-replace-me".to_string(), b"before".to_vec()),
+            ("x-spoofed".to_string(), b"secret".to_vec()),
+        ]);
+        let filter = grpc_filter("auth", "bridge", 9001, &[]);
+        let snap = snapshot_with_backend("auth", "bridge", 9001, Some(addr), None);
+        let client = ExtAuthzClient::new();
+        let input = base_input(&hdrs);
+
+        let AuthDecision::Allow {
+            request_mutations,
+            response_headers_to_add,
+        } = client
+            .check(
+                &filter,
+                AuthPhase::PostRouting,
+                &input,
+                &snap,
+                test_metrics(),
+            )
+            .await
+        else {
+            panic!("expected Allow");
+        };
+
+        let mut upstream = http::HeaderMap::new();
+        upstream.insert("x-team", HeaderValue::from_static("stale"));
+        upstream.insert("x-user", HeaderValue::from_static("spoofed-user"));
+        upstream.insert("x-roles", HeaderValue::from_static("reader"));
+        upstream.insert("x-existing", HeaderValue::from_static("keep-me"));
+        upstream.insert("x-replace-me", HeaderValue::from_static("before"));
+        upstream.insert("x-spoofed", HeaderValue::from_static("secret"));
+        request_mutations.apply(&mut upstream);
+
+        let teams: Vec<&str> = upstream
+            .get_all("x-team")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(teams, vec!["platform"]);
+        assert_eq!(upstream.get("x-user").unwrap(), "alice");
+        let roles: Vec<&str> = upstream
+            .get_all("x-roles")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(roles, vec!["reader", "admin"]);
+        assert_eq!(upstream.get("x-existing").unwrap(), "keep-me");
+        assert_eq!(upstream.get("x-new").unwrap(), "fresh");
+        assert_eq!(upstream.get("x-replace-me").unwrap(), "after");
+        assert!(upstream.get("x-missing").is_none());
+        assert_eq!(upstream.get("x-raw").unwrap(), "raw-bytes");
+        assert_eq!(upstream.get("x-empty").unwrap(), "");
+        assert!(upstream.get("x-drop-empty").is_none());
+        assert!(upstream.get("x-spoofed").is_none());
+
+        let mut resp = http::HeaderMap::new();
+        apply_header_mutation_ops(&response_headers_to_add, &mut resp);
+        let cookies: Vec<&str> = resp
+            .get_all("set-cookie")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(cookies, vec!["sid=new1; HttpOnly", "csrf=tok2; Path=/"]);
+
+        let req = seen_attrs.lock().await.clone().unwrap();
+        let attrs = req.attributes.unwrap();
+        assert!(attrs.request.as_ref().unwrap().time.is_some());
+        let http_req = attrs.request.unwrap().http.unwrap();
+        assert_eq!(http_req.method, "POST");
+        assert_eq!(http_req.path, "/api/v1/items?limit=10");
+        assert_eq!(http_req.host, "api.example.com:8443");
+        assert_eq!(http_req.scheme, "https");
+        assert_eq!(http_req.protocol, "HTTP/2");
+        assert_eq!(attrs.tls_session.unwrap().sni, "api.example.com");
+        assert_eq!(attrs.source.unwrap().certificate, "CN=client.example.com");
+    }
+
+    #[tokio::test]
+    async fn denied_response_preserves_status_multi_set_cookie_grpc_status_and_defaults_403() {
+        let addr_custom = spawn_plaintext_auth_server(Arc::new(|_| {
+            Box::pin(async {
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: tonic::Code::Unauthenticated as i32,
+                        message: "login required".to_string(),
+                        details: Vec::new(),
+                    }),
+                    http_response: Some(HttpResponse::DeniedResponse(DeniedHttpResponse {
+                        status: Some(HttpStatus { code: 302 }),
+                        headers: vec![
+                            hv_opt(
+                                "Location",
+                                "https://idp.example.com/auth",
+                                Vec::new(),
+                                0,
+                                None,
+                                false,
+                            ),
+                            hv_opt(
+                                "Set-Cookie",
+                                "state=abc; HttpOnly",
+                                Vec::new(),
+                                0,
+                                None,
+                                false,
+                            ),
+                            hv_opt(
+                                "Set-Cookie",
+                                "nonce=xyz; HttpOnly",
+                                Vec::new(),
+                                0,
+                                None,
+                                false,
+                            ),
+                            hv_opt(
+                                "WWW-Authenticate",
+                                "Bearer realm=\"example\"",
+                                Vec::new(),
+                                0,
+                                None,
+                                false,
+                            ),
+                            hv_opt("grpc-status", "16", Vec::new(), 0, None, false),
+                        ],
+                        body: "redirecting".to_string(),
+                    })),
+                }))
+            })
+        }))
+        .await;
+
+        let hdrs = TestHeaders(Vec::new());
+        let input = base_input(&hdrs);
+        let filter = grpc_filter("auth", "bridge", 9001, &[]);
+        let snap = snapshot_with_backend("auth", "bridge", 9001, Some(addr_custom), None);
+        let client = ExtAuthzClient::new();
+
+        let AuthDecision::Deny(reply) = client
+            .check(
+                &filter,
+                AuthPhase::PreRouting,
+                &input,
+                &snap,
+                test_metrics(),
+            )
+            .await
+        else {
+            panic!("expected Deny");
+        };
+        assert_eq!(reply.status, 302);
+        assert_eq!(reply.body, Bytes::from_static(b"redirecting"));
+        let cookies: Vec<&str> = reply
+            .headers
+            .iter()
+            .filter(|(k, _)| k == http::header::SET_COOKIE)
+            .map(|(_, v)| v.to_str().unwrap())
+            .collect();
+        assert_eq!(cookies, vec!["state=abc; HttpOnly", "nonce=xyz; HttpOnly"]);
+        assert!(
+            reply
+                .headers
+                .iter()
+                .any(|(k, v)| k == "location" && v == "https://idp.example.com/auth")
+        );
+        assert!(
+            reply
+                .headers
+                .iter()
+                .any(|(k, v)| k == "grpc-status" && v == "16")
+        );
+
+        // Omitted HttpStatus -> default 403
+        let addr_default = spawn_plaintext_auth_server(Arc::new(|_| {
+            Box::pin(async {
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: tonic::Code::PermissionDenied as i32,
+                        message: "forbidden".to_string(),
+                        details: Vec::new(),
+                    }),
+                    http_response: Some(HttpResponse::DeniedResponse(DeniedHttpResponse {
+                        status: None,
+                        headers: Vec::new(),
+                        body: "nope".to_string(),
+                    })),
+                }))
+            })
+        }))
+        .await;
+        let snap2 = snapshot_with_backend("auth", "bridge", 9001, Some(addr_default), None);
+        let AuthDecision::Deny(reply2) = client
+            .check(
+                &filter,
+                AuthPhase::PreRouting,
+                &input,
+                &snap2,
+                test_metrics(),
+            )
+            .await
+        else {
+            panic!("expected Deny");
+        };
+        assert_eq!(reply2.status, 403);
+        assert_eq!(reply2.body, Bytes::from_static(b"nope"));
+    }
+
+    #[tokio::test]
+    async fn allowed_headers_empty_vs_subset_vs_all_invalid_and_cookie_joining() {
+        let recorded: Arc<Mutex<Vec<std::collections::HashMap<String, String>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let rec_bg = Arc::clone(&recorded);
+        let addr = spawn_plaintext_auth_server(Arc::new(move |req| {
+            let rec_bg = Arc::clone(&rec_bg);
+            Box::pin(async move {
+                let hdrs = req
+                    .into_inner()
+                    .attributes
+                    .unwrap()
+                    .request
+                    .unwrap()
+                    .http
+                    .unwrap()
+                    .headers;
+                rec_bg.lock().await.push(hdrs);
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: 0,
+                        message: String::new(),
+                        details: Vec::new(),
+                    }),
+                    http_response: None,
+                }))
+            })
+        }))
+        .await;
+
+        let hdrs = TestHeaders(vec![
+            ("Cookie".to_string(), b"a=1".to_vec()),
+            ("cookie".to_string(), b"b=2".to_vec()),
+            ("X-Multi".to_string(), b"v1".to_vec()),
+            ("x-multi".to_string(), b"v2".to_vec()),
+            ("Authorization".to_string(), b"Bearer tok".to_vec()),
+        ]);
+        let input = base_input(&hdrs);
+        let snap = snapshot_with_backend("auth", "bridge", 9001, Some(addr), None);
+        let client = ExtAuthzClient::new();
+
+        // 1. Empty allowlist -> forward all headers; cookie joined with "; ", others with ",".
+        let f_all = grpc_filter("auth", "bridge", 9001, &[]);
+        assert!(matches!(
+            client
+                .check(&f_all, AuthPhase::PreRouting, &input, &snap, test_metrics())
+                .await,
+            AuthDecision::Allow { .. }
+        ));
+
+        // 2. Specific subset -> only listed headers.
+        let f_sub = grpc_filter("auth", "bridge", 9001, &["Authorization"]);
+        assert!(matches!(
+            client
+                .check(&f_sub, AuthPhase::PreRouting, &input, &snap, test_metrics())
+                .await,
+            AuthDecision::Allow { .. }
+        ));
+
+        // 3. Non-empty allowlist where every entry is invalid -> forwards ZERO headers (not all!).
+        let f_bad = grpc_filter("auth", "bridge", 9001, &["invalid header name"]);
+        assert!(!f_bad.allow_all_request_headers);
+        assert!(matches!(
+            client
+                .check(&f_bad, AuthPhase::PreRouting, &input, &snap, test_metrics())
+                .await,
+            AuthDecision::Allow { .. }
+        ));
+
+        let guard = recorded.lock().await;
+        assert_eq!(guard[0].get("cookie").map(String::as_str), Some("a=1; b=2"));
+        assert_eq!(guard[0].get("x-multi").map(String::as_str), Some("v1,v2"));
+        assert_eq!(
+            guard[0].get("authorization").map(String::as_str),
+            Some("Bearer tok")
+        );
+
+        assert_eq!(guard[1].len(), 1);
+        assert_eq!(
+            guard[1].get("authorization").map(String::as_str),
+            Some("Bearer tok")
+        );
+
+        assert!(
+            guard[2].is_empty(),
+            "all-invalid non-empty allowlist must forward no headers"
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_body_binary_populates_raw_body_only_and_utf8_populates_both() {
+        type RecordedBody = (String, Vec<u8>, i64);
+        let recorded: Arc<Mutex<Vec<RecordedBody>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_bg = Arc::clone(&recorded);
+        let addr = spawn_plaintext_auth_server(Arc::new(move |req| {
+            let rec_bg = Arc::clone(&rec_bg);
+            Box::pin(async move {
+                let http = req
+                    .into_inner()
+                    .attributes
+                    .unwrap()
+                    .request
+                    .unwrap()
+                    .http
+                    .unwrap();
+                rec_bg
+                    .lock()
+                    .await
+                    .push((http.body, http.raw_body, http.size));
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: 0,
+                        message: String::new(),
+                        details: Vec::new(),
+                    }),
+                    http_response: None,
+                }))
+            })
+        }))
+        .await;
+
+        let hdrs = TestHeaders(Vec::new());
+        let snap = snapshot_with_backend("auth", "bridge", 9001, Some(addr), None);
+        let client = ExtAuthzClient::new();
+        let filter = ExternalAuthFilter::from_proto(&minkgw_types::ExternalAuthConfig {
+            protocol: "GRPC".to_string(),
+            service_namespace: "auth".to_string(),
+            service_name: "bridge".to_string(),
+            port: 9001,
+            forward_body_max_size: 1024,
+            ..Default::default()
+        });
+
+        let binary = [0xffu8, 0x00, 0xfe, 0x42];
+        let mut input = base_input(&hdrs);
+        input.body = Some(&binary);
+        assert!(matches!(
+            client
+                .check(
+                    &filter,
+                    AuthPhase::PreRouting,
+                    &input,
+                    &snap,
+                    test_metrics()
+                )
+                .await,
+            AuthDecision::Allow { .. }
+        ));
+
+        let utf8 = b"hello world";
+        input.body = Some(utf8);
+        assert!(matches!(
+            client
+                .check(
+                    &filter,
+                    AuthPhase::PreRouting,
+                    &input,
+                    &snap,
+                    test_metrics()
+                )
+                .await,
+            AuthDecision::Allow { .. }
+        ));
+
+        let guard = recorded.lock().await;
+        assert_eq!(guard[0].0, "");
+        assert_eq!(guard[0].1, binary);
+        assert_eq!(guard[0].2, 4);
+        assert_eq!(guard[1].0, "hello world");
+        assert_eq!(guard[1].1, utf8);
+        assert_eq!(guard[1].2, 11);
+    }
+
+    #[tokio::test]
+    async fn pre_routing_strips_host_and_authority_while_post_routing_permits_host() {
+        let addr = spawn_plaintext_auth_server(Arc::new(|_| {
+            Box::pin(async {
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: 0,
+                        message: String::new(),
+                        details: Vec::new(),
+                    }),
+                    http_response: Some(HttpResponse::OkResponse(OkHttpResponse {
+                        headers: vec![
+                            hv_opt("Host", "evil.example.com", Vec::new(), 2, None, false),
+                            hv_opt(
+                                ":authority",
+                                "evil2.example.com",
+                                Vec::new(),
+                                2,
+                                None,
+                                false,
+                            ),
+                            hv_opt("x-auth-user", "bob", Vec::new(), 2, None, false),
+                        ],
+                        headers_to_remove: vec![
+                            "host".to_string(),
+                            ":authority".to_string(),
+                            "x-spoof".to_string(),
+                        ],
+                        response_headers_to_add: Vec::new(),
+                        query_parameters_to_set: Vec::new(),
+                        query_parameters_to_remove: Vec::new(),
+                    })),
+                }))
+            })
+        }))
+        .await;
+
+        let hdrs = TestHeaders(Vec::new());
+        let input = base_input(&hdrs);
+        let filter = grpc_filter("auth", "bridge", 9001, &[]);
+        let snap = snapshot_with_backend("auth", "bridge", 9001, Some(addr), None);
+        let client = ExtAuthzClient::new();
+
+        let AuthDecision::Allow {
+            request_mutations: pre_muts,
+            ..
+        } = client
+            .check(
+                &filter,
+                AuthPhase::PreRouting,
+                &input,
+                &snap,
+                test_metrics(),
+            )
+            .await
+        else {
+            panic!("expected Allow");
+        };
+        assert_eq!(
+            pre_muts.headers_to_remove,
+            vec![HeaderName::from_static("x-spoof")]
+        );
+        assert_eq!(pre_muts.headers.len(), 1);
+        assert_eq!(pre_muts.headers[0].name, "x-auth-user");
+
+        let AuthDecision::Allow {
+            request_mutations: post_muts,
+            ..
+        } = client
+            .check(
+                &filter,
+                AuthPhase::PostRouting,
+                &input,
+                &snap,
+                test_metrics(),
+            )
+            .await
+        else {
+            panic!("expected Allow");
+        };
+        assert!(
+            post_muts
+                .headers
+                .iter()
+                .any(|op| op.name == http::header::HOST)
+        );
+    }
+
+    #[tokio::test]
+    async fn fail_closed_outcomes_and_channel_eviction() {
+        let client = ExtAuthzClient::with_timeout(Duration::from_millis(80));
+        let hdrs = TestHeaders(Vec::new());
+        let input = base_input(&hdrs);
+
+        // 1. fail_closed_invalid -> 500
+        let invalid_filter = ExternalAuthFilter::from_proto(&minkgw_types::ExternalAuthConfig {
+            fail_closed_invalid: true,
+            ..Default::default()
+        });
+        let snap_empty = snapshot_with_backend("auth", "bridge", 9001, None, None);
+        assert!(matches!(
+            client.check(&invalid_filter, AuthPhase::PreRouting, &input, &snap_empty, test_metrics()).await,
+            AuthDecision::Deny(r) if r.status == 500
+        ));
+
+        // 2. Empty endpoint pool -> 500
+        let valid_filter = grpc_filter("auth", "bridge", 9001, &[]);
+        assert!(matches!(
+            client.check(&valid_filter, AuthPhase::PreRouting, &input, &snap_empty, test_metrics()).await,
+            AuthDecision::Deny(r) if r.status == 500
+        ));
+
+        // 3. BackendTlsEntry::Invalid -> 502 (must NEVER dial plaintext server!)
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let addr_plain = spawn_plaintext_auth_server(Arc::new(move |_| {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: 0,
+                        message: String::new(),
+                        details: Vec::new(),
+                    }),
+                    http_response: None,
+                }))
+            })
+        }))
+        .await;
+        let snap_invalid_tls = snapshot_with_backend(
+            "auth",
+            "bridge",
+            9001,
+            Some(addr_plain),
+            Some(BackendTlsEntry::Invalid(Arc::from("missing CA"))),
+        );
+        assert!(matches!(
+            client.check(&valid_filter, AuthPhase::PreRouting, &input, &snap_invalid_tls, test_metrics()).await,
+            AuthDecision::Deny(r) if r.status == 502
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 4. Slow server exceeding timeout -> 504 + evicts cached channel
+        let addr_slow = spawn_plaintext_auth_server(Arc::new(|_| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: 0,
+                        message: String::new(),
+                        details: Vec::new(),
+                    }),
+                    http_response: None,
+                }))
+            })
+        }))
+        .await;
+        let snap_slow = snapshot_with_backend("auth", "bridge", 9001, Some(addr_slow), None);
+        assert!(matches!(
+            client.check(&valid_filter, AuthPhase::PreRouting, &input, &snap_slow, test_metrics()).await,
+            AuthDecision::Deny(r) if r.status == 504
+        ));
+        assert!(!client.channels.contains_key(&(addr_slow, 0)));
+
+        // 5. Unreachable server -> 502 + evicts cached channel
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let snap_closed = snapshot_with_backend("auth", "bridge", 9001, Some(closed_addr), None);
+        assert!(matches!(
+            client.check(&valid_filter, AuthPhase::PreRouting, &input, &snap_closed, test_metrics()).await,
+            AuthDecision::Deny(r) if r.status == 502
+        ));
+        assert!(!client.channels.contains_key(&(closed_addr, 0)));
+    }
+
+    #[tokio::test]
+    async fn tls_callout_verifies_ca_and_sni_and_propagation_sends_traceparent() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        // Generate CA + leaf cert for bridge.auth.local
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.clone().self_signed(&ca_key).unwrap();
+        let ca_issuer = rcgen::Issuer::new(ca_params, &ca_key);
+
+        let mut leaf_params =
+            rcgen::CertificateParams::new(vec!["bridge.auth.local".to_string()]).unwrap();
+        leaf_params.is_ca = rcgen::IsCa::ExplicitNoCa;
+        leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_issuer).unwrap();
+
+        // Also generate an untrusted CA to verify mismatch fails closed with 502.
+        let mut other_ca_params = rcgen::CertificateParams::default();
+        other_ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let other_ca_key = rcgen::KeyPair::generate().unwrap();
+        let other_ca_cert = other_ca_params.self_signed(&other_ca_key).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let seen_tp = Arc::new(Mutex::new(None::<String>));
+        let seen_tp_bg = Arc::clone(&seen_tp);
+        let svc = AuthorizationServer::new(MockAuthServer {
+            handler: Arc::new(move |req| {
+                let seen_tp_bg = Arc::clone(&seen_tp_bg);
+                Box::pin(async move {
+                    *seen_tp_bg.lock().await = req
+                        .metadata()
+                        .get("traceparent")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    Ok(tonic::Response::new(CheckResponse {
+                        status: Some(RpcStatus {
+                            code: 0,
+                            message: String::new(),
+                            details: Vec::new(),
+                        }),
+                        http_response: None,
+                    }))
+                })
+            }),
+        });
+        tokio::spawn(async move {
+            let tls_cfg = tonic::transport::ServerTlsConfig::new().identity(
+                tonic::transport::Identity::from_pem(leaf_cert.pem(), leaf_key.serialize_pem()),
+            );
+            let _ = tonic::transport::Server::builder()
+                .tls_config(tls_cfg)
+                .unwrap()
+                .add_service(svc)
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+
+        let client = ExtAuthzClient::new();
+        let filter = grpc_filter("auth", "bridge", 9001, &[]);
+        let hdrs = TestHeaders(Vec::new());
+        let mut input = base_input(&hdrs);
+        let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        input.traceparent = Some(tp);
+
+        // 1. Valid CA + matching SNI -> Allow + traceparent metadata forwarded.
+        let valid_tls = BackendTlsEntry::Valid(Arc::new(BackendTlsInfo {
+            ca_certs_der: Arc::new(vec![ca_cert.der().to_vec()]),
+            hostname: Arc::from("bridge.auth.local"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        }));
+        let snap_ok = snapshot_with_backend("auth", "bridge", 9001, Some(addr), Some(valid_tls));
+        assert!(matches!(
+            client
+                .check(
+                    &filter,
+                    AuthPhase::PreRouting,
+                    &input,
+                    &snap_ok,
+                    test_metrics()
+                )
+                .await,
+            AuthDecision::Allow { .. }
+        ));
+        assert_eq!(seen_tp.lock().await.as_deref(), Some(tp));
+
+        // 2. SNI hostname mismatch -> 502 fail closed.
+        let bad_sni = BackendTlsEntry::Valid(Arc::new(BackendTlsInfo {
+            ca_certs_der: Arc::new(vec![ca_cert.der().to_vec()]),
+            hostname: Arc::from("wrong.auth.local"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        }));
+        let snap_bad_sni = snapshot_with_backend("auth", "bridge", 9001, Some(addr), Some(bad_sni));
+        assert!(matches!(
+            client.check(&filter, AuthPhase::PreRouting, &input, &snap_bad_sni, test_metrics()).await,
+            AuthDecision::Deny(r) if r.status == 502
+        ));
+
+        // 3. Untrusted CA -> 502 fail closed.
+        let bad_ca = BackendTlsEntry::Valid(Arc::new(BackendTlsInfo {
+            ca_certs_der: Arc::new(vec![other_ca_cert.der().to_vec()]),
+            hostname: Arc::from("bridge.auth.local"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        }));
+        let snap_bad_ca = snapshot_with_backend("auth", "bridge", 9001, Some(addr), Some(bad_ca));
+        assert!(matches!(
+            client.check(&filter, AuthPhase::PreRouting, &input, &snap_bad_ca, test_metrics()).await,
+            AuthDecision::Deny(r) if r.status == 502
+        ));
+    }
+
+    #[tokio::test]
+    async fn bare_denial_falls_back_to_403_and_error_response_increments_error_metric() {
+        let m = test_metrics();
+        let client = ExtAuthzClient::new();
+        let hdrs = TestHeaders(Vec::new());
+        let input = base_input(&hdrs);
+        let filter = grpc_filter("auth", "bridge", 9001, &[]);
+
+        // 1. Bare UNAUTHENTICATED without http_response -> 403 fallback + decision="deny"
+        let addr_bare = spawn_plaintext_auth_server(Arc::new(|_| {
+            Box::pin(async {
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: tonic::Code::Unauthenticated as i32,
+                        message: "missing token".to_string(),
+                        details: Vec::new(),
+                    }),
+                    http_response: None,
+                }))
+            })
+        }))
+        .await;
+        let snap_bare = snapshot_with_backend("auth", "bridge", 9001, Some(addr_bare), None);
+        let deny_before = m
+            .ext_authz_requests_total
+            .with_label_values(&["post_routing", "grpc", "deny"])
+            .get();
+        let AuthDecision::Deny(reply_bare) = client
+            .check(&filter, AuthPhase::PostRouting, &input, &snap_bare, m)
+            .await
+        else {
+            panic!("expected Deny");
+        };
+        assert_eq!(reply_bare.status, 403);
+        assert_eq!(
+            m.ext_authz_requests_total
+                .with_label_values(&["post_routing", "grpc", "deny"])
+                .get(),
+            deny_before + 1
+        );
+
+        // 2. Explicit DeniedHttpResponse 401 with WWW-Authenticate -> 401 + challenge preserved + decision="deny"
+        let addr_401 = spawn_plaintext_auth_server(Arc::new(|_| {
+            Box::pin(async {
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: tonic::Code::Unauthenticated as i32,
+                        message: "invalid token".to_string(),
+                        details: Vec::new(),
+                    }),
+                    http_response: Some(HttpResponse::DeniedResponse(DeniedHttpResponse {
+                        status: Some(HttpStatus { code: 401 }),
+                        headers: vec![hv_opt(
+                            "WWW-Authenticate",
+                            "Bearer realm=\"example\"",
+                            Vec::new(),
+                            0,
+                            None,
+                            false,
+                        )],
+                        body: "unauthorized".to_string(),
+                    })),
+                }))
+            })
+        }))
+        .await;
+        let snap_401 = snapshot_with_backend("auth", "bridge", 9001, Some(addr_401), None);
+        let AuthDecision::Deny(reply_401) = client
+            .check(&filter, AuthPhase::PostRouting, &input, &snap_401, m)
+            .await
+        else {
+            panic!("expected Deny");
+        };
+        assert_eq!(reply_401.status, 401);
+        assert!(reply_401.headers.iter().any(|(k, v)| {
+            k == http::header::WWW_AUTHENTICATE && v == "Bearer realm=\"example\""
+        }));
+
+        // 3. Top-level INTERNAL + ErrorResponse (503) -> preserves 503 reply AND increments decision="error" (not "deny")
+        let addr_err = spawn_plaintext_auth_server(Arc::new(|_| {
+            Box::pin(async {
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: tonic::Code::Internal as i32,
+                        message: "idp upstream down".to_string(),
+                        details: Vec::new(),
+                    }),
+                    http_response: Some(HttpResponse::ErrorResponse(DeniedHttpResponse {
+                        status: Some(HttpStatus { code: 503 }),
+                        headers: vec![hv_opt("x-err", "bridge-down", Vec::new(), 0, None, false)],
+                        body: "auth backend unavailable".to_string(),
+                    })),
+                }))
+            })
+        }))
+        .await;
+        let snap_err = snapshot_with_backend("auth", "bridge", 9001, Some(addr_err), None);
+        let deny_before_err = m
+            .ext_authz_requests_total
+            .with_label_values(&["post_routing", "grpc", "deny"])
+            .get();
+        let error_before = m
+            .ext_authz_requests_total
+            .with_label_values(&["post_routing", "grpc", "error"])
+            .get();
+        let AuthDecision::Deny(reply_err) = client
+            .check(&filter, AuthPhase::PostRouting, &input, &snap_err, m)
+            .await
+        else {
+            panic!("expected Deny");
+        };
+        assert_eq!(reply_err.status, 503);
+        assert_eq!(
+            reply_err.body,
+            Bytes::from_static(b"auth backend unavailable")
+        );
+        assert!(
+            reply_err
+                .headers
+                .iter()
+                .any(|(k, v)| k == "x-err" && v == "bridge-down")
+        );
+        assert_eq!(
+            m.ext_authz_requests_total
+                .with_label_values(&["post_routing", "grpc", "error"])
+                .get(),
+            error_before + 1
+        );
+        assert_eq!(
+            m.ext_authz_requests_total
+                .with_label_values(&["post_routing", "grpc", "deny"])
+                .get(),
+            deny_before_err
+        );
+    }
+}
