@@ -4,6 +4,24 @@ All notable changes to minkgw are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.0] - 2026-12-06
+
+> **Upgrade notes (`0.4.2` → `0.5.0`):** Config stream `SCHEMA_VERSION` bumped from `2.0.0` to `3.0.0`. During an upgrade from `0.4.2`, the `0.5.0` controller rejects `1.x` and `2.x` dataplanes with `FailedPrecondition`; existing dataplanes keep serving their last known configuration until each per-Gateway dataplane `Deployment` rolls over to `0.5.0`. Before enabling `ExternalAuth` filters, confirm every per-Gateway dataplane `Deployment` rollout has finished and verify every Ready `EndpointSlice` pod runs `0.5.0`. Do not roll back to `0.4.2` or earlier while any `ExternalAuth` filter is active.
+
+### Added
+
+- **Pre-routing (GEP-5224) and post-routing (GEP-1494) `ExternalAuth` (`protocol: GRPC` via Envoy `ext_authz` v3):**
+  - Pre-routing listener `filters.requests` (`Gateway` and `ListenerSet`) executed before route matching with Listener Match Invariance (`Host`/`:authority` mutations ignored) and HTTP/2 `SNI`/`Host` `421 Misdirected Request` enforcement before auth.
+  - Post-routing `HTTPRouteRule.filters` `ExternalAuth` executed under the shared `timeouts.request` deadline, supporting `Host`/`:authority` rewrite, deferred `RequestMirror` execution strictly on allow, and `RequestRedirect` / invalid-TLS / CORS integration.
+  - Cross-namespace `ReferenceGrant` validation (`Gateway`, `ListenerSet`, and `HTTPRoute` to core `Service`), namespace-scoped `BackendTLSPolicy` three-state enforcement (valid TLS, plaintext fallback when absent, fail-closed `502` on invalid policy), verified frontend mTLS leaf certificate forwarding (`url_encode_cert_der_as_pem` into `attributes.source.certificate`), `forwardBody.maxSize` buffering and streaming `413` enforcement, `grpc.allowedHeaders` filtering, repeated `Set-Cookie` pass-through, `ADD_IF_ABSENT` / `OVERWRITE_IF_EXISTS` header actions, Prometheus metrics, and OpenTelemetry spans.
+  - Live k3s `ext-authz e2e smoke` suite (`tests/e2e/ext_authz_smoke.py`) against digest-pinned `registry.istio.io/testing/ext-authz` exercised in `conformance.yml` (gated to releases `>= 0.4.3`).
+- **Additional Gateway API v1.7.0 extended features:** `GRPCRouteRequestHeaderModifier`, `HTTPRouteRetryConnectionError`, `HTTPRouteBackendURLRewrite`, and `GatewayRouteHostnameIntersectionPrecedence`.
+- **CI and observability improvements:** Tests and coverage badges on the `badges` branch, Rust `1.100.1` toolchain/MSRV, pinned Node 24 GitHub Actions, and pinned Helm `v3.22.1`.
+
+### Changed
+
+- **Config stream `SCHEMA_VERSION` bumped from `2.0.0` to `3.0.0`:** adds `ExternalAuthConfig` on `Listener` and `RouteConfig` alongside vendored Envoy `ext_authz` v3 protobufs.
+
 ## [0.4.2] - 2026-12-02
 
 > **Upgrade notes (`0.4.1` → `0.4.2`):** Config stream `SCHEMA_VERSION` bumped from `1.0.0` to `2.0.0`. During an upgrade from `0.4.1`, the `0.4.2` controller rejects `1.x` dataplanes with `FailedPrecondition`; existing `0.4.1` dataplanes keep serving their last known config until their per-Gateway dataplane `Deployment` rolls over to `0.4.2`. `Gateway` `Programmed=True` alone does not prove every dataplane replica has rolled — wait for every Gateway dataplane `Deployment` rollout to finish and verify all Ready `EndpointSlice` pods run `0.4.2` before relying on invalid-`BackendTLSPolicy` fail-closed enforcement. Do not roll back to `0.4.1` while an invalid `BackendTLSPolicy` is active.

@@ -2244,7 +2244,7 @@ dependencies = [
 
 [[package]]
 name = "minkgw-controller"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "criterion",
  "dashmap",
@@ -2272,7 +2272,7 @@ dependencies = [
 
 [[package]]
 name = "minkgw-dataplane"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -2299,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "minkgw-dataplane-core"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "arc-swap",
  "arrayvec",
@@ -2330,7 +2330,7 @@ dependencies = [
 
 [[package]]
 name = "minkgw-types"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "prost",
  "prost-types",
