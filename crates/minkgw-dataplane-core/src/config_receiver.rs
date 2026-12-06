@@ -212,18 +212,19 @@ fn parse_url_rewrite_from_proto(
 /// first), so a request resolves to the single most-specific listener.
 ///
 /// Returns true when the config carries non-empty `external_auth_filters`
-/// that this Phase 3b build does not yet enforce (non-gRPC listener protocols
-/// or route-level `external_auth_filters`).
+/// with a protocol not supported by this dataplane build (e.g. non-gRPC).
 pub fn has_unsupported_external_auth(config: &minkgw_types::CompiledConfig) -> bool {
     config.listeners.iter().any(|l| {
         l.external_auth_filters.iter().any(|f| {
             !f.fail_closed_invalid
                 && !crate::ext_authz::is_supported_external_auth_protocol(&f.protocol)
         })
-    }) || config
-        .routes
-        .iter()
-        .any(|r| !r.external_auth_filters.is_empty())
+    }) || config.routes.iter().any(|r| {
+        r.external_auth_filters.iter().any(|f| {
+            !f.fail_closed_invalid
+                && !crate::ext_authz::is_supported_external_auth_protocol(&f.protocol)
+        })
+    })
 }
 
 pub fn build_listener_buckets_from_proto(
@@ -514,8 +515,7 @@ pub fn build_listener_buckets_from_proto_with_listeners(
                     ),
                     // PERF-10: Pre-compute total weight to avoid per-request summation
                     total_weight: spec.weighted_backends.iter().map(|wb| wb.weight).sum(),
-                    unresolved_filter: spec.unresolved_filter
-                        || !spec.external_auth_filters.is_empty(),
+                    unresolved_filter: spec.unresolved_filter,
                     external_auth_filters: Arc::new(
                         spec.external_auth_filters
                             .iter()
@@ -7627,7 +7627,8 @@ mod tests {
             crate::plan::Plan::Forward(_)
         ));
         match check_plan("app.example.com", "/ok", Some("auth.example.com")).await {
-            crate::plan::Plan::Respond(reply) => assert_eq!(reply.status, 421),
+            crate::plan::Plan::Respond(reply)
+            | crate::plan::Plan::PostAuthRespond { reply, .. } => assert_eq!(reply.status, 421),
             crate::plan::Plan::Forward(_) => panic!("SNI mismatch must still return 421"),
         }
 
@@ -7687,7 +7688,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_receiver_cold_start_route_external_auth_fails_closed_without_readiness() {
+    async fn test_receiver_cold_start_route_external_auth_applies_and_acks() {
         use minkgw_types::proto::minkgw::config::v1::config_distribution_client::ConfigDistributionClient;
         use minkgw_types::proto::minkgw::config::v1::config_distribution_server::{
             ConfigDistribution, ConfigDistributionServer,
@@ -7759,7 +7760,7 @@ mod tests {
             stream_from_client(
                 &mut client,
                 &addr.to_string(),
-                "dp-phase1",
+                "dp-phase4",
                 "apps",
                 "gw",
                 &state_bg,
@@ -7808,47 +7809,122 @@ mod tests {
             }],
             ..Default::default()
         };
-        cfg_tx.send(Ok(cfg)).await.unwrap();
-        drop(cfg_tx);
+        let mut cfg_http = cfg.clone();
+        cfg_http.version = 2;
+        cfg_http.fingerprint = 0x3334;
+        cfg_http.routes[0].external_auth_filters[0].protocol = "HTTP".to_string();
+        assert!(has_unsupported_external_auth(&cfg_http));
 
-        let applied = recv_task.await.unwrap();
-        assert_eq!(applied.fingerprint, 0, "acked fingerprint must stay 0");
+        cfg_tx.send(Ok(cfg.clone())).await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if reported.lock().await.as_slice() == [0x3333] {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Phase 4 receiver must apply and ACK cold-start route external_auth_filters"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert!(
-            reported.lock().await.is_empty(),
-            "ReportApplied must not be called"
-        );
-        assert!(
-            !readiness
+            readiness
                 .config_received
                 .load(std::sync::atomic::Ordering::Acquire),
-            "readiness must stay unready when initial config has unsupported external_auth_filters"
+            "readiness must flip ready once Phase 4 route external_auth_filters are applied"
         );
 
-        let snap = state.snapshot.load();
-        let hdrs = http::HeaderMap::new();
-        match crate::plan::plan_request(
-            &snap,
-            crate::plan::RequestFacts {
-                host: "api.example.com",
-                path: "/secure",
-                path_and_query: "/secure",
-                query: None,
-                method: "GET",
-                headers: &hdrs,
-                local_port: 80,
-                socket_is_tls: false,
-                sni: None,
-                peer_ip: None,
-            },
-            metrics,
-        )
-        .await
-        {
-            crate::plan::Plan::Respond(reply) => assert_eq!(reply.status, 500),
-            crate::plan::Plan::Forward(_) => {
-                panic!("route with unsupported external_auth_filters must fail closed (500)")
+        let check_route_auth = || async {
+            let snap = state.snapshot.load();
+            let hdrs = http::HeaderMap::new();
+            match crate::plan::plan_request(
+                &snap,
+                crate::plan::RequestFacts {
+                    host: "api.example.com",
+                    path: "/secure",
+                    path_and_query: "/secure",
+                    query: None,
+                    method: "GET",
+                    headers: &hdrs,
+                    local_port: 80,
+                    socket_is_tls: false,
+                    sni: None,
+                    peer_ip: None,
+                },
+                metrics,
+            )
+            .await
+            {
+                crate::plan::Plan::Forward(fwd) => fwd,
+                crate::plan::Plan::Respond(reply)
+                | crate::plan::Plan::PostAuthRespond { reply, .. } => {
+                    panic!(
+                        "expected Plan::Forward for route with external_auth_filters, got {}",
+                        reply.status
+                    )
+                }
             }
+        };
+
+        let fwd_v1 = check_route_auth().await;
+        assert_eq!(fwd_v1.external_auth_filters.len(), 1);
+        assert!(!fwd_v1.external_auth_filters[0].fail_closed_invalid);
+        assert_eq!(
+            fwd_v1.external_auth_filters[0].service_namespace.as_ref(),
+            "auth"
+        );
+        assert_eq!(
+            fwd_v1.external_auth_filters[0].service_name.as_ref(),
+            "bridge"
+        );
+        assert_eq!(fwd_v1.external_auth_filters[0].port, 9001);
+
+        // v2: unsupported HTTP-mode route filter applies fail-closed sentinel and withholds ACK.
+        cfg_tx.send(Ok(cfg_http)).await.unwrap();
+        let deadline_http = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let fwd_v2 = check_route_auth().await;
+            if fwd_v2.external_auth_filters.len() == 1
+                && fwd_v2.external_auth_filters[0].fail_closed_invalid
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline_http,
+                "unsupported HTTP route filter should apply fail_closed_invalid sentinel"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        assert_eq!(
+            reported.lock().await.as_slice(),
+            &[0x3333],
+            "Programmed ACK must be withheld when route uses unsupported HTTP protocol"
+        );
+
+        // v3: rollback to the supported gRPC route snapshot (fingerprint 0x3333) applies and ACKs.
+        let mut cfg_rollback = cfg;
+        cfg_rollback.version = 3;
+        cfg_tx.send(Ok(cfg_rollback)).await.unwrap();
+
+        let deadline_rollback = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if reported.lock().await.as_slice() == [0x3333, 0x3333] {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline_rollback,
+                "rolling back from unsupported HTTP route filter to gRPC snapshot must apply and ack"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let fwd_v3 = check_route_auth().await;
+        assert_eq!(fwd_v3.external_auth_filters.len(), 1);
+        assert!(!fwd_v3.external_auth_filters[0].fail_closed_invalid);
+
+        drop(cfg_tx);
+        let applied = recv_task.await.unwrap();
+        assert_eq!(applied.fingerprint, 0x3333);
 
         server_task.abort();
     }

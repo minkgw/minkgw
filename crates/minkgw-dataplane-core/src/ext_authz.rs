@@ -803,6 +803,14 @@ fn is_authority_header_name(raw: &str) -> bool {
     trimmed.eq_ignore_ascii_case("host") || trimmed.eq_ignore_ascii_case(":authority")
 }
 
+fn parse_request_header_name(raw: &str, phase: AuthPhase) -> Option<HeaderName> {
+    let trimmed = raw.trim();
+    if phase == AuthPhase::PostRouting && trimmed.eq_ignore_ascii_case(":authority") {
+        return Some(http::header::HOST);
+    }
+    parse_header_name(trimmed)
+}
+
 fn translate_ok_response(ok: OkHttpResponse, phase: AuthPhase) -> AuthDecision {
     let mut headers_to_remove = Vec::with_capacity(ok.headers_to_remove.len());
     for raw in &ok.headers_to_remove {
@@ -812,7 +820,7 @@ fn translate_ok_response(ok: OkHttpResponse, phase: AuthPhase) -> AuthDecision {
             );
             continue;
         }
-        if let Some(name) = parse_header_name(raw) {
+        if let Some(name) = parse_request_header_name(raw, phase) {
             headers_to_remove.push(name);
         }
     }
@@ -829,7 +837,7 @@ fn translate_ok_response(ok: OkHttpResponse, phase: AuthPhase) -> AuthDecision {
             );
             continue;
         }
-        let Some(name) = parse_header_name(&hv.key) else {
+        let Some(name) = parse_request_header_name(&hv.key, phase) else {
             continue;
         };
         let Some(value) = parse_header_value(hv, opt.keep_empty_value) else {
@@ -1582,7 +1590,21 @@ mod tests {
             post_muts
                 .headers
                 .iter()
-                .any(|op| op.name == http::header::HOST)
+                .any(|op| op.name == http::header::HOST && op.value == "evil.example.com")
+        );
+        assert!(
+            post_muts
+                .headers
+                .iter()
+                .any(|op| op.name == http::header::HOST && op.value == "evil2.example.com")
+        );
+        assert_eq!(
+            post_muts
+                .headers_to_remove
+                .iter()
+                .filter(|h| **h == http::header::HOST)
+                .count(),
+            2
         );
     }
 
