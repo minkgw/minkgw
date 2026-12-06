@@ -565,56 +565,63 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             extractor.extract_release_notes("## [1.0.0]\nBody.\n", "v 1.0.0")
 
-        # Verify release.yml validates the changelog section in `verify` and writes it to `--notes-file` in `release`.
+        # Verify release.yml validates the changelog section in `verify` and passes the extracted
+        # section to `gh release create --notes-file` when executing the `release` job step.
         release_wf = self._read(".github", "workflows", "release.yml")
-        self._validate_release_workflow_notes_wiring(release_wf)
+        self._validate_release_workflow_notes_wiring(release_wf, chart_version, current_notes)
 
-        # Negative cases: two calls only in `verify`, writing to the wrong file, or omitting `verify`.
+        # Negative cases: two calls only in `verify`, writing extracted notes to `.bak` while
+        # passing `/tmp/notes.md` to `gh`, commenting out the extractor in `release`, or omitting `verify`.
+        only_verify_wf = release_wf.replace(
+            'python3 -W error .github/scripts/extract-release-notes.py "$VERSION"',
+            "",
+        )
+        # Keep the extractor call in `verify` only (restore on verify block via split on `release:`).
+        head_wf, release_tail = release_wf.split("\n  release:\n", 1)
+        head_with_two_verify = head_wf.replace(
+            'python3 -W error .github/scripts/extract-release-notes.py "$VERSION" >/dev/null',
+            'python3 -W error .github/scripts/extract-release-notes.py "$VERSION" >/dev/null\n'
+            '          python3 -W error .github/scripts/extract-release-notes.py "$VERSION" >/dev/null',
+        )
         only_verify_wf = (
-            "jobs:\n"
-            "  verify:\n"
-            "    steps:\n"
-            "      - run: |\n"
-            '          python3 -W error .github/scripts/extract-release-notes.py "$VERSION" >/dev/null\n'
-            '          python3 -W error .github/scripts/extract-release-notes.py "$VERSION" >/dev/null\n'
-            "  release:\n"
-            "    steps:\n"
-            "      - run: |\n"
-            '          gh release create "$GITHUB_REF_NAME" --notes-file /tmp/notes.md\n'
+            head_with_two_verify
+            + "\n  release:\n"
+            + release_tail.replace(
+                'python3 -W error .github/scripts/extract-release-notes.py "$VERSION"',
+                'true',
+            )
         )
         with self.assertRaises(AssertionError):
-            self._validate_release_workflow_notes_wiring(only_verify_wf)
+            self._validate_release_workflow_notes_wiring(only_verify_wf, chart_version, current_notes)
 
-        wrong_target_wf = (
-            "jobs:\n"
-            "  verify:\n"
-            "    steps:\n"
-            "      - run: |\n"
-            '          python3 -W error .github/scripts/extract-release-notes.py "$VERSION" >/dev/null\n'
-            "  release:\n"
-            "    steps:\n"
-            "      - run: |\n"
-            '          python3 -W error .github/scripts/extract-release-notes.py "$VERSION" > /tmp/other.md\n'
-            '          gh release create "$GITHUB_REF_NAME" --notes-file /tmp/notes.md\n'
+        wrong_target_wf = head_wf + "\n  release:\n" + release_tail.replace(
+            "} > /tmp/notes.md", "} > /tmp/notes.md.bak", 1
         )
         with self.assertRaises(AssertionError):
-            self._validate_release_workflow_notes_wiring(wrong_target_wf)
+            self._validate_release_workflow_notes_wiring(wrong_target_wf, chart_version, current_notes)
 
-        missing_verify_wf = (
-            "jobs:\n"
-            "  verify:\n"
-            "    steps:\n"
-            "      - run: helm lint deploy/helm\n"
-            "  release:\n"
-            "    steps:\n"
-            "      - run: |\n"
-            '          python3 -W error .github/scripts/extract-release-notes.py "$VERSION" > /tmp/notes.md\n'
-            '          gh release create "$GITHUB_REF_NAME" --notes-file /tmp/notes.md\n'
+        commented_extractor_wf = head_wf + "\n  release:\n" + release_tail.replace(
+            'python3 -W error .github/scripts/extract-release-notes.py "$VERSION"',
+            '# python3 -W error .github/scripts/extract-release-notes.py "$VERSION"',
+            1,
         )
         with self.assertRaises(AssertionError):
-            self._validate_release_workflow_notes_wiring(missing_verify_wf)
+            self._validate_release_workflow_notes_wiring(commented_extractor_wf, chart_version, current_notes)
 
-    def _validate_release_workflow_notes_wiring(self, release_wf: str) -> None:
+        missing_verify_wf = head_wf.replace(
+            'python3 -W error .github/scripts/extract-release-notes.py "$VERSION" >/dev/null',
+            "true",
+        ) + "\n  release:\n" + release_tail
+        with self.assertRaises(AssertionError):
+            self._validate_release_workflow_notes_wiring(missing_verify_wf, chart_version, current_notes)
+
+    def _validate_release_workflow_notes_wiring(
+        self, release_wf: str, chart_version: str, expected_notes: str
+    ) -> None:
+        import stat
+        import subprocess
+        import tempfile
+
         jobs_section_match = re.search(r"^jobs:\s*\n(.*)$", release_wf, re.M | re.S)
         self.assertIsNotNone(jobs_section_match, "release.yml missing top-level `jobs:` section")
         jobs_text = jobs_section_match.group(1)
@@ -630,40 +637,123 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
         self.assertIn("release", jobs, "release.yml missing `release` job")
 
         verify_cmd_re = re.compile(
-            r'python3\s+(?:-W\s+error\s+)?\.github/scripts/extract-release-notes\.py\s+"\$VERSION"'
+            r'^\s*python3\s+(?:-W\s+error\s+)?\.github/scripts/extract-release-notes\.py\s+"\$VERSION"',
+            re.M,
         )
         self.assertIsNotNone(
             verify_cmd_re.search(jobs["verify"]),
             "release.yml `verify` job must run extract-release-notes.py on $VERSION",
         )
 
-        release_block = jobs["release"]
-        create_match = re.search(
-            r'gh\s+release\s+create\b[^\n]*--notes-file\s+([^\s\'"]+|\'[^\']+\'|"[^"]+")',
-            release_block,
-        )
-        self.assertIsNotNone(
-            create_match,
-            "release.yml `release` job must invoke `gh release create ... --notes-file <path>`",
-        )
-        notes_file = create_match.group(1).strip("'\"")
-        escaped_notes_file = re.escape(notes_file)
+        # Extract the exact bash script of the `Create the release` step and execute it offline with a `gh` stub.
+        step_match = re.search(r"^[ \t]*-\s*name:\s*Create the release\s*\n(.*)$", jobs["release"], re.M | re.S)
+        self.assertIsNotNone(step_match, "release.yml `release` job missing `Create the release` step")
+        run_match = re.search(r"^([ \t]*)run:\s*\|\s*\n(.*)$", step_match.group(1), re.M | re.S)
+        self.assertIsNotNone(run_match, "release.yml `Create the release` step missing `run: |` block")
 
-        # Match either `{ ... extract-release-notes.py "$VERSION" ... } > /tmp/notes.md`
-        # or direct `extract-release-notes.py "$VERSION" > /tmp/notes.md` before `gh release create`.
-        pre_create_block = release_block[: create_match.start()]
-        direct_redirect_re = re.compile(
-            rf'python3\s+(?:-W\s+error\s+)?\.github/scripts/extract-release-notes\.py\s+"\$VERSION"[^\n]*>>?\s*{escaped_notes_file}\b'
-        )
-        group_redirect_re = re.compile(
-            rf'\{{[^{{}}]*python3\s+(?:-W\s+error\s+)?\.github/scripts/extract-release-notes\.py\s+"\$VERSION"[^{{}}]*\}}\s*>>?\s*{escaped_notes_file}\b',
-            re.S,
-        )
-        self.assertTrue(
-            direct_redirect_re.search(pre_create_block) or group_redirect_re.search(pre_create_block),
-            f"release.yml `release` job must write extract-release-notes.py output to {notes_file!r} "
-            "before calling `gh release create --notes-file`",
-        )
+        raw_lines = run_match.group(2).splitlines()
+        block_indent: int | None = None
+        script_lines: list[str] = []
+        for line in raw_lines:
+            if not line.strip():
+                if block_indent is not None:
+                    script_lines.append("")
+                continue
+            leading = len(line) - len(line.lstrip(" "))
+            if block_indent is None:
+                self.assertGreater(
+                    leading, len(run_match.group(1)), "run block scalar must be indented deeper than `run:`"
+                )
+                block_indent = leading
+            elif leading < block_indent:
+                break
+            script_lines.append(line[block_indent:])
+
+        script = "\n".join(script_lines) + "\n"
+        script = script.replace("${{ github.repository }}", "minkgw/minkgw")
+        self.assertNotIn("${{", script, "unhandled GitHub Actions expression in Create the release script")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stub_bin = os.path.join(tmp, "bin")
+            os.makedirs(stub_bin)
+            captured_path = os.path.join(tmp, "captured_notes.md")
+            captured_args = os.path.join(tmp, "captured_args.txt")
+            gh_stub = os.path.join(stub_bin, "gh")
+            with open(gh_stub, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    'if [ "${1:-}" = "release" ] && [ "${2:-}" = "view" ]; then\n'
+                    "  exit 1\n"
+                    "fi\n"
+                    'if [ "${1:-}" = "release" ] && [ "${2:-}" = "create" ]; then\n'
+                    '  printf "%s\\n" "$@" > "${GH_CAPTURE_ARGS:?}"\n'
+                    "  shift 2\n"
+                    "  notes_file=''\n"
+                    "  while [ $# -gt 0 ]; do\n"
+                    '    case "$1" in\n'
+                    '      --notes-file)\n'
+                    '        notes_file="${2:-}"\n'
+                    "        shift 2\n"
+                    "        ;;\n"
+                    '      --notes-file=*)\n'
+                    '        notes_file="${1#--notes-file=}"\n'
+                    "        shift\n"
+                    "        ;;\n"
+                    "      *)\n"
+                    "        shift\n"
+                    "        ;;\n"
+                    "    esac\n"
+                    "  done\n"
+                    '  [ -n "$notes_file" ] || { echo "missing --notes-file" >&2; exit 2; }\n'
+                    '  cp "$notes_file" "${GH_CAPTURE_NOTES:?}"\n'
+                    "  exit 0\n"
+                    "fi\n"
+                    'echo "unexpected gh invocation: $*" >&2\n'
+                    "exit 99\n"
+                )
+            os.chmod(gh_stub, stat.S_IRWXU)
+
+            env = {
+                **os.environ,
+                "PATH": f"{stub_bin}:{os.environ['PATH']}",
+                "GITHUB_REF_NAME": f"v{chart_version}",
+                "IMAGE_NS": "ghcr.io/minkgw",
+                "GH_TOKEN": "test-token",
+                "GH_CAPTURE_NOTES": captured_path,
+                "GH_CAPTURE_ARGS": captured_args,
+            }
+            for stray in ("/tmp/notes.md", "/tmp/notes.md.bak"):
+                if os.path.exists(stray):
+                    os.unlink(stray)
+            try:
+                proc = subprocess.run(
+                    ["bash", "-e"],
+                    input=script,
+                    cwd=REPO_ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            finally:
+                for stray in ("/tmp/notes.md", "/tmp/notes.md.bak"):
+                    if os.path.exists(stray):
+                        os.unlink(stray)
+
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"`Create the release` script failed under gh stub: {proc.stderr or proc.stdout}",
+            )
+            self.assertTrue(
+                os.path.exists(captured_path),
+                "`Create the release` step did not invoke `gh release create --notes-file`",
+            )
+            captured_notes = pathlib.Path(captured_path).read_text(encoding="utf-8")
+            self.assertIn("## Release Notes\n\n" + expected_notes, captured_notes)
+            self.assertIn("## Install", captured_notes)
+            self.assertIn(f"--version {chart_version}", captured_notes)
 
 
 if __name__ == "__main__":
