@@ -112,41 +112,14 @@ chart and images (PRs labelled `run-conformance`, manual `workflow_dispatch` wit
 `chart_version` to test a published release, and nightly when `main` advances) or locally via
 `make conformance-run`.
 
-## Architecture
+## Documentation
 
-```mermaid
-flowchart TD
-    subgraph K8s["Kubernetes API"]
-        L7["Gateway · ListenerSet · HTTPRoute · GRPCRoute"]
-        L4["TLSRoute · TCPRoute · UDPRoute · BackendTLSPolicy"]
-    end
+See [`docs/`](docs/) for detailed design and operational guides:
 
-    subgraph Controller["minkgw-controller"]
-        Reconcilers["Reconcilers"] --> Store["ConfigStore"] --> Compiler["compile_config()"]
-    end
-
-    K8s -- "watch" --> Controller
-    Controller -- "CompiledConfig over mTLS gRPC" --> DP1["dataplane (Rama)"]
-    Controller -- "CompiledConfig over mTLS gRPC" --> DP2["dataplane (Rama)"]
-    Controller -- "CompiledConfig over mTLS gRPC" --> DP3["dataplane (Rama)"]
-```
-
-The **controller** watches Gateway API CRDs via the kube-rs runtime and provisions a dataplane
-Deployment, Service, and PodDisruptionBudget per Gateway. Each resource type has a dedicated
-reconciler that updates a shared `ConfigStore`; reconcilers publish store events to each other
-instead of polling. On any change the store is compiled into a `CompiledConfig` protobuf message;
-each dataplane receives only its own Gateway's slice over gRPC and acknowledges the content
-fingerprint it applied, which drives the Gateway's `Programmed` condition.
-
-The **dataplane** builds per-listener route tables, binds every listener port, and serves traffic on
-Rama. Failing endpoints are ejected from load balancing passively (a connect failure or five
-consecutive 5xx) and readmitted after a growing back-off. Route matching follows Gateway API
-precedence: exact paths before prefix paths, longest prefix first, method, header, and query matches
-as tiebreakers. Config updates swap atomically via `ArcSwap`. On SIGTERM a pod stops accepting,
-reports not ready, lets requests in flight finish, and exits.
-
-The **proto schema** (`proto/minkgw/v1/config.proto`) is the contract between controller and
-dataplane: listeners, routes, backends, filters, and TLS material.
+- **Architecture:** [`docs/architecture.md`](docs/architecture.md) — controller/dataplane split, config stream, routing, TLS, and `ExternalAuth` design
+- **Deployment & Operations:** [`docs/deployment.md`](docs/deployment.md) — Helm values, upgrades, observability, mTLS, and local k3d setup
+- **Compliance & Feature Matrix:** [`docs/compliance-matrix.md`](docs/compliance-matrix.md) — Gateway API v1.7.0 profile coverage, extended features, and `ExternalAuth` support
+- **ExternalAuth Design:** [`docs/auth-design.md`](docs/auth-design.md) — pre-routing (GEP-5224) and post-routing (GEP-1494) Envoy `ext_authz` v3 architecture
 
 ## Configuration
 
@@ -177,11 +150,6 @@ helm upgrade --install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.5.0
 | `dataplane.logLevel` | `info` | `RUST_LOG` |
 | `grpcTls.enabled` | `true` | mTLS on the config stream. The chart generates a CA and controller certificate on first install and keeps them across upgrades; the controller copies the Secret into each Gateway's namespace |
 | `grpcTls.secretName` | `""` | Bring your own Secret (`ca.crt`, `tls.crt`, `tls.key`) instead of the generated one |
-
-Documentation:
-- Architecture: [`docs/architecture.md`](docs/architecture.md)
-- Deployment & Operations: [`docs/deployment.md`](docs/deployment.md)
-- Compliance & Feature Matrix: [`docs/compliance-matrix.md`](docs/compliance-matrix.md)
 
 ## Building from Source
 
