@@ -1526,4 +1526,147 @@ mod address_tests {
             other => panic!("expected ExternalAuth filter, got {other:?}"),
         }
     }
+
+    #[test]
+    fn gateway_and_listenerset_external_auth_yaml_and_crd_schema_validate() {
+        let gw_yaml = r#"
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: prod-gw
+  namespace: gateway-system
+spec:
+  gatewayClassName: minkgw
+  listeners:
+    - name: auth
+      protocol: HTTPS
+      port: 443
+      hostname: auth.example.com
+    - name: protected-apps
+      protocol: HTTPS
+      port: 443
+      hostname: "*.example.com"
+      filters:
+        requests:
+          - type: ExternalAuth
+            externalAuth:
+              protocol: GRPC
+              backendRef:
+                group: ""
+                kind: Service
+                name: identity-bridge
+                namespace: auth-system
+                port: 9001
+              grpc:
+                allowedHeaders:
+                  - authorization
+                  - cookie
+              forwardBody:
+                maxSize: 4096
+"#;
+        let gw: Gateway =
+            serde_yaml_ng::from_str(gw_yaml).expect("Gateway ExternalAuth YAML must deserialize");
+        assert_eq!(gw.spec.listeners.len(), 2);
+        assert!(gw.spec.listeners[0].filters.is_none());
+        let gw_filter = &gw.spec.listeners[1]
+            .filters
+            .as_ref()
+            .expect("Gateway listener filters")
+            .requests[0];
+        assert_eq!(gw_filter.filter_type, "ExternalAuth");
+        let gw_auth = gw_filter
+            .external_auth
+            .as_ref()
+            .expect("Gateway externalAuth");
+        assert_eq!(gw_auth.protocol, "GRPC");
+        assert_eq!(gw_auth.backend_ref.name, "identity-bridge");
+        assert_eq!(
+            gw_auth.forward_body.as_ref().expect("forwardBody").max_size,
+            Some(4096)
+        );
+
+        let ls_yaml = r#"
+apiVersion: gateway.networking.k8s.io/v1
+kind: ListenerSet
+metadata:
+  name: team-listeners
+  namespace: apps
+spec:
+  parentRef:
+    name: prod-gw
+    namespace: gateway-system
+  listeners:
+    - name: team-https
+      port: 8443
+      protocol: HTTPS
+      hostname: team.example.com
+      filters:
+        requests:
+          - type: ExternalAuth
+            externalAuth:
+              protocol: GRPC
+              backendRef:
+                kind: Service
+                name: team-bridge
+                port: 9002
+              grpc:
+                allowedHeaders:
+                  - x-api-key
+              forwardBody:
+                maxSize: 8192
+"#;
+        let ls: ListenerSet = serde_yaml_ng::from_str(ls_yaml)
+            .expect("ListenerSet ExternalAuth YAML must deserialize");
+        let ls_auth = ls.spec.listeners[0]
+            .filters
+            .as_ref()
+            .expect("ListenerSet listener filters")
+            .requests[0]
+            .external_auth
+            .as_ref()
+            .expect("ListenerSet externalAuth");
+        assert_eq!(ls_auth.backend_ref.port, Some(9002));
+        assert_eq!(
+            ls_auth.grpc.as_ref().expect("grpc").allowed_headers,
+            vec!["x-api-key"]
+        );
+
+        let crd_raw = include_str!("../../../deploy/helm/crds/listenerset.yaml");
+        let crd: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(crd_raw).expect("deploy/helm/crds/listenerset.yaml valid YAML");
+        let versions = crd["spec"]["versions"]
+            .as_sequence()
+            .expect("CRD spec.versions sequence");
+        let v1 = versions
+            .iter()
+            .find(|v| v["name"].as_str() == Some("v1"))
+            .expect("ListenerSet CRD v1 schema");
+        let req_item = &v1["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["listeners"]
+            ["items"]["properties"]["filters"]["properties"]["requests"]["items"];
+
+        let enum_vals = req_item["properties"]["type"]["enum"]
+            .as_sequence()
+            .expect("filters.requests.items.properties.type.enum");
+        assert!(
+            enum_vals.iter().any(|v| v.as_str() == Some("ExternalAuth")),
+            "ListenerSet CRD enum must contain ExternalAuth"
+        );
+        let ext_auth_props = &req_item["properties"]["externalAuth"]["properties"];
+        assert!(ext_auth_props["backendRef"].is_mapping());
+        assert!(ext_auth_props["protocol"].is_mapping());
+        assert!(ext_auth_props["grpc"]["properties"]["allowedHeaders"].is_mapping());
+        assert!(ext_auth_props["forwardBody"]["properties"]["maxSize"].is_mapping());
+
+        let validations = req_item["x-kubernetes-validations"]
+            .as_sequence()
+            .expect("filters.requests CEL x-kubernetes-validations");
+        assert!(
+            validations.iter().any(|v| {
+                v["rule"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("ExternalAuth") && r.contains("externalAuth"))
+            }),
+            "ListenerSet CRD must enforce ExternalAuth CEL validation rules"
+        );
+    }
 }

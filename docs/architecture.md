@@ -78,9 +78,9 @@ The compilation loop (`compiler::compilation_loop`) runs on its own OS thread. I
 
 - Resolving effective hostnames by intersecting route hostnames with listener hostnames (the `compute_effective_hostnames` function). A route with hostnames `[foo.example.com]` bound to a listener with hostname `*.example.com` produces an effective hostname of `foo.example.com`. A route with no hostnames on a listener with no hostname produces `*`.
 - Resolving listener ports from parentRef sectionName/port fields.
-- Compiling each rule's matches (path, headers, method, query params), filters (redirect, rewrite, header modification, CORS, mirrors), timeouts, retries, and backend references into `RouteConfig` proto messages.
-- Re-checking ReferenceGrants at compile time for cross-namespace backends, not just at reconcile time. This ensures that a deleted grant takes effect on the next compilation cycle.
-- Resolving backend endpoints through the service port map (service port -> target port translation populated by the Service reconciler), then looking up actual pod IPs from the EndpointSlice reconciler's data, along with any matching `BackendTLSPolicy`.
+- Compiling each listener and rule's matches (path, headers, method, query params), filters (redirect, rewrite, header modification, CORS, mirrors, GEP-5224 / GEP-1494 `ExternalAuth` filters), timeouts, retries, and backend references into schema `3.0.0` `CompiledConfig` (`Listener` and `RouteConfig`) proto messages.
+- Re-checking ReferenceGrants at compile time for cross-namespace backends, secrets, and `ExternalAuth.backendRef` targets, not just at reconcile time. This ensures that a deleted grant takes effect on the next compilation cycle.
+- Resolving backend endpoints through the service port map (service port -> target port translation populated by the Service reconciler), then looking up actual pod IPs from the EndpointSlice reconciler's data, along with any matching `BackendTLSPolicy` (including valid, absent, and invalid states).
 
 ### 4. Fingerprint-based change detection
 
@@ -110,7 +110,7 @@ When the dataplane receives a new `CompiledConfig`, `apply_config()` builds new 
 - `build_lb_map_from_proto` creates per-(service, port) `Pool` instances from backend endpoints, reusing existing pools whose endpoint set is unchanged so round-robin position and passive outlier state survive unrelated config updates.
 - `build_l4_config_from_proto` constructs the `L4Config` with TLS listener routing tables and TCP/UDP proxy mappings (UDPRoute datagrams are served by `udp_proxy.rs`: one socket per UDP listener port, per-client sessions to weighted backends).
 
-All of this happens in the config receiver thread. Once the new snapshot is built, it is swapped into the shared `ArcSwap` slots atomically:
+All of this happens in the config receiver thread (with `has_unsupported_external_auth` withholding `ReportApplied` ACKs if an unsupported auth protocol appears). Once the new snapshot is built, it is swapped into the shared `ArcSwap` slots atomically:
 
 ```rust
 state.lbs.store(Arc::new(new_lbs.clone()));
@@ -118,9 +118,11 @@ state.snapshot.store(Arc::new(ProxySnapshot {
     listeners_by_port: new_listeners_by_port,
     any_port_listeners: new_any_port_listeners,
     lbs: new_lbs,
+    namespaced_lbs: new_namespaced_lbs,
     backend_tls: new_backend_tls,
     backend_client_cert: new_backend_client_cert,
     lb_signatures: new_lb_signatures,
+    ..
 }));
 state.l4_config.store(Arc::new(new_l4));
 ```
@@ -200,11 +202,13 @@ The Rama stack runs on one multi-thread tokio runtime with `runtime::worker_thre
 
 The network stack is a thin adapter; every decision is the core's.
 
-**Plan** — `ProxyService` extracts the request's facts (host, path, method, headers, listener port, TLS, peer) and calls `plan::plan_request`, which answers one of two ways. `Respond` is a reply the gateway sends itself: 404 no route, 421 misdirected request, redirects, CORS preflights, and 413 body-limit refusals. `Forward` carries everything needed to proxy: the chosen backend and its endpoint pool (weighted backends chosen by `select_weighted_backend`), upstream TLS and `BackendTLSPolicy`, timeouts, retries, header mutations, URL rewrites, CORS response headers, the route's metrics, and the request's OpenTelemetry trace span.
+**Pre-Routing Auth & Listener Binding** — `ProxyService::handle` first calls `plan::resolve_listener` on the port, SNI, and HTTP `Host`/`:authority`, short-circuiting mismatched coalesced HTTP/2 connections with `421 Misdirected Request` before any auth filter runs. If the bound listener carries GEP-5224 `ExternalAuth` filters, `ExtAuthzClient` evaluates them in list order over Envoy `ext_authz` v3 gRPC (`protocol: GRPC`, using `namespaced_lbs` and the three-state `BackendTLSPolicy` map — valid TLS, absent plaintext, or fail-closed `502` on invalid policy), passing verified frontend mTLS leaf certs as URL-escaped PEM in `attributes.source.certificate`, buffering `forwardBody` (with HTTP/2 trailers) up to `maxSize` (`413` on overflow), forbidding `Host`/`:authority` mutations, and accumulating `response_headers_to_add`.
 
-**Forward** — `proxy.rs` applies the request header mutations and `traceparent`, rewrites path and host, and sends through `client::Upstream`: minkgw's own connector over Rama's TCP and TLS connectors, with idle connections sharded per target (address, HTTP version, and TLS fingerprint, so a connection verified under one `BackendTLSPolicy` never serves another). Retries replay buffered bodies on the configured status codes and connection errors. Upstream errors map to Gateway API statuses: 502 for a refused or reset backend, 504 for a configured timeout, 500 for no valid endpoints.
+**Plan & Post-Routing Auth** — `plan::plan_request_with_listener` routes within the already-bound listener (preserving Listener Match Invariance) and answers one of three ways: `Respond` (404, CORS preflight, 413, unresolved filter 500), `PostAuthRespond` (redirects, invalid-backend 500/gRPC UNAVAILABLE, or invalid-TLS 502 gated behind route auth), or `Forward` (carrying the backend pool, `BackendTLSPolicy`, timeouts, retries, mutations, URL rewrites, CORS headers, post-routing GEP-1494 `ExternalAuth` filters, `deferred_mirrors`, and the OpenTelemetry span). Post-routing `ExternalAuth` runs before upstream dispatch under the shared `timeouts.request` deadline, permits `Host`/`:authority` mutations, triggers `deferred_mirrors` only on allow, and applies `reply.headers` / upstream headers before accumulated `response_headers_to_add` (preserving repeated `Set-Cookie` headers and `ADD_IF_ABSENT`/`OVERWRITE_IF_EXISTS` semantics).
 
-**Finish** — Response header mutations and CORS headers are applied, and the request is counted (`Forward::finish`, which also ends the span).
+**Forward** — `proxy.rs` applies the request header mutations and `traceparent`, rewrites path and host, and sends through `client::Upstream`: minkgw's own connector over Rama's TCP and TLS connectors, with idle connections sharded per target (address, HTTP version, and TLS fingerprint, so a connection verified under one `BackendTLSPolicy` never serves another). Retries replay buffered bodies (and trailers) on the configured status codes and connection errors. Upstream errors map to Gateway API statuses: 502 for a refused or reset backend, 504 for a configured timeout, 500 for no valid endpoints.
+
+**Finish** — Response header mutations, CORS headers, and accumulated `ExternalAuth` `response_headers_to_add` (skipped on `101 Switching Protocols`) are applied, and the request is counted (`Forward::finish`, which also ends the span).
 
 ### ArcSwap for Zero-Lock Config Reads
 

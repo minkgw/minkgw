@@ -1,0 +1,1815 @@
+//! Integration tests covering all 12 Envoy `ext_authz` v3 scenarios from
+//! `docs/auth-task-plan.md` (Task 6.1) through `ProxyService::handle` and the
+//! Rama TLS/HTTP2 stack against in-process mock `AuthorizationServer` instances.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use tokio::net::TcpListener;
+use tokio_stream::wrappers::TcpListenerStream;
+
+use minkgw_dataplane_core::bootstrap::FrontendTls;
+use minkgw_dataplane_core::config_receiver::{
+    has_unsupported_external_auth, is_schema_compatible, is_schema_compatible_for_major,
+};
+use minkgw_dataplane_core::ext_authz::{
+    ExtAuthzClient, ExternalAuthFilter, url_encode_cert_der_as_pem,
+};
+use minkgw_dataplane_core::outlier::{OutlierConfig, Outliers};
+use minkgw_dataplane_core::pool::Pool;
+use minkgw_dataplane_core::router::{
+    BackendTlsEntry, BackendTlsInfo, HeaderMatchEntry, HeaderMatchType, HostRoutes, ListenerBucket,
+    PathRoute, ProxySnapshot, SnapshotSlot,
+};
+use minkgw_dataplane_core::tls::{PortServerConfigs, ReloadableCertResolver};
+use minkgw_dataplane_core::types::{BackendProtocol, PathMatchType};
+use minkgw_types::proto::envoy::config::core::v3::{
+    HeaderValue as EnvoyHeaderValue, HeaderValueOption, header_value_option::HeaderAppendAction,
+};
+use minkgw_types::proto::envoy::service::auth::v3::{
+    CheckRequest, CheckResponse, DeniedHttpResponse, OkHttpResponse,
+    authorization_server::{Authorization, AuthorizationServer},
+    check_response::HttpResponse,
+};
+use minkgw_types::proto::envoy::r#type::v3::HttpStatus;
+use minkgw_types::proto::google::rpc::Status as RpcStatus;
+use minkgw_types::{CompiledConfig, ExternalAuthConfig, Listener, RouteConfig};
+
+use rama::Service;
+use rama::extensions::ExtensionsRef;
+use rama::http::body::util::BodyExt;
+use rama::http::server::HttpServer;
+use rama::http::{Body, HeaderMap, HeaderValue, Request, Response, StatusCode, Version};
+use rama::net::address::{Domain, SocketAddress};
+use rama::rt::Executor;
+use rama::service::service_fn;
+use rama::tcp::TcpStream;
+use rama::tls::client::{ClientHello, ClientHelloExtension};
+use rama::tls::{ProtocolVersion, SecureTransport};
+
+use super::client::Upstream;
+use super::proxy::{ProxyService, ext_authz_test_metrics};
+use super::tls::PortTlsAcceptor;
+
+type AuthFuture = Pin<
+    Box<
+        dyn std::future::Future<Output = Result<tonic::Response<CheckResponse>, tonic::Status>>
+            + Send,
+    >,
+>;
+type AuthHandler = Arc<dyn Fn(tonic::Request<CheckRequest>) -> AuthFuture + Send + Sync>;
+
+struct MockAuthorization {
+    hits: Arc<AtomicUsize>,
+    handler: AuthHandler,
+}
+
+#[tonic::async_trait]
+impl Authorization for MockAuthorization {
+    async fn check(
+        &self,
+        request: tonic::Request<CheckRequest>,
+    ) -> Result<tonic::Response<CheckResponse>, tonic::Status> {
+        self.hits.fetch_add(1, Ordering::SeqCst);
+        (self.handler)(request).await
+    }
+}
+
+async fn spawn_auth_grpc(handler: AuthHandler) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let svc = AuthorizationServer::new(MockAuthorization {
+        hits: Arc::clone(&hits),
+        handler,
+    });
+    tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(svc)
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+    (addr, hits)
+}
+
+async fn spawn_auth_tls_grpc(
+    cert_pem: String,
+    key_pem: String,
+    handler: AuthHandler,
+) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let svc = AuthorizationServer::new(MockAuthorization {
+        hits: Arc::clone(&hits),
+        handler,
+    });
+    let tls_cfg = tonic::transport::ServerTlsConfig::new()
+        .identity(tonic::transport::Identity::from_pem(cert_pem, key_pem));
+    tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .tls_config(tls_cfg)
+            .unwrap()
+            .add_service(svc)
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+    (addr, hits)
+}
+
+#[derive(Debug, Clone)]
+struct CapturedUpstream {
+    headers: HeaderMap,
+    body: Vec<u8>,
+    trailers: HeaderMap,
+}
+
+async fn spawn_upstream_backend() -> (
+    SocketAddr,
+    Arc<AtomicUsize>,
+    Arc<tokio::sync::Mutex<Vec<CapturedUpstream>>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let captured_bg = Arc::clone(&captured);
+
+    tokio::spawn(async move {
+        let server =
+            HttpServer::auto(Executor::default()).service(service_fn(move |req: Request| {
+                let hits = Arc::clone(&hits_bg);
+                let captured = Arc::clone(&captured_bg);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let headers = req.headers().clone();
+                    let collected = req.into_body().collect().await.unwrap();
+                    let trailers = collected.trailers().cloned().unwrap_or_default();
+                    let body = collected.to_bytes().to_vec();
+                    captured.lock().await.push(CapturedUpstream {
+                        headers,
+                        body,
+                        trailers,
+                    });
+                    Ok::<_, std::convert::Infallible>(Response::new(Body::from("upstream-ok")))
+                }
+            }));
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let svc = server.clone();
+            tokio::spawn(async move {
+                let _ = svc.serve(TcpStream::new(stream)).await;
+            });
+        }
+    });
+    (addr, hits, captured)
+}
+
+#[allow(deprecated)]
+fn envoy_hv(key: &str, value: &str, append: Option<bool>) -> HeaderValueOption {
+    HeaderValueOption {
+        header: Some(EnvoyHeaderValue {
+            key: key.to_string(),
+            value: value.to_string(),
+            raw_value: Vec::new(),
+        }),
+        append,
+        append_action: 0,
+        keep_empty_value: false,
+    }
+}
+
+#[allow(deprecated)]
+fn envoy_hv_action(key: &str, value: &str, action: HeaderAppendAction) -> HeaderValueOption {
+    HeaderValueOption {
+        header: Some(EnvoyHeaderValue {
+            key: key.to_string(),
+            value: value.to_string(),
+            raw_value: Vec::new(),
+        }),
+        append: None,
+        append_action: action as i32,
+        keep_empty_value: false,
+    }
+}
+
+fn ok_response(ok: OkHttpResponse) -> CheckResponse {
+    CheckResponse {
+        status: Some(RpcStatus {
+            code: 0,
+            message: String::new(),
+            details: Vec::new(),
+        }),
+        http_response: Some(HttpResponse::OkResponse(ok)),
+    }
+}
+
+fn denied_response(
+    rpc_code: i32,
+    http_status: u16,
+    headers: Vec<HeaderValueOption>,
+    body: &str,
+) -> CheckResponse {
+    CheckResponse {
+        status: Some(RpcStatus {
+            code: rpc_code,
+            message: "denied".to_string(),
+            details: Vec::new(),
+        }),
+        http_response: Some(HttpResponse::DeniedResponse(DeniedHttpResponse {
+            status: Some(HttpStatus {
+                code: i32::from(http_status),
+            }),
+            headers,
+            body: body.to_string(),
+        })),
+    }
+}
+
+fn base_route(ns: &str, svc: &str, port: u16) -> PathRoute {
+    PathRoute {
+        path: Arc::from("/"),
+        match_type: PathMatchType::Prefix,
+        service_namespace: Arc::from(ns),
+        service_name: Arc::from(svc),
+        port,
+        max_retries: 0,
+        upstream_tls: false,
+        upstream_sni: Arc::from(""),
+        upstream_verify: false,
+        protocol: BackendProtocol::Http,
+        request_headers_add: Arc::new(Vec::new()),
+        request_headers_set: Arc::new(Vec::new()),
+        request_headers_remove: Arc::new(Vec::new()),
+        response_headers_add: Arc::new(Vec::new()),
+        response_headers_set: Arc::new(Vec::new()),
+        response_headers_remove: Arc::new(Vec::new()),
+        header_matches: Vec::new(),
+        method_match: None,
+        query_param_matches: Vec::new(),
+        redirect: None,
+        url_rewrite: None,
+        listener_name: Arc::from("default"),
+        mirror_backends: Vec::new(),
+        weighted_backends: Vec::new(),
+        request_timeout: None,
+        backend_request_timeout: None,
+        cors: None,
+        retry_codes: Arc::new(Vec::new()),
+        total_weight: 0,
+        unresolved_filter: false,
+        route_hostname_specificity: 0,
+        external_auth_filters: Arc::new(Vec::new()),
+    }
+}
+
+fn grpc_filter(ns: &str, name: &str, port: u16, forward_body_max_size: u32) -> ExternalAuthFilter {
+    ExternalAuthFilter {
+        protocol: Arc::from("GRPC"),
+        service_namespace: Arc::from(ns),
+        service_name: Arc::from(name),
+        port,
+        allow_all_request_headers: true,
+        allowed_request_headers: Vec::new(),
+        forward_body_max_size,
+        fail_closed_invalid: false,
+    }
+}
+
+fn proxy_with_snapshot(snap: ProxySnapshot) -> ProxyService {
+    let slot = SnapshotSlot::default();
+    slot.store(Arc::new(snap));
+    ProxyService::new(
+        slot,
+        ext_authz_test_metrics(),
+        Arc::new(Outliers::new(OutlierConfig::default())),
+        Upstream::new(Executor::default()),
+    )
+}
+
+#[tokio::test]
+async fn scenario_01_oidc_browser_redirect() {
+    let (auth_addr, auth_hits) = spawn_auth_grpc(Arc::new(|_| {
+        Box::pin(async {
+            Ok(tonic::Response::new(denied_response(
+                16,
+                302,
+                vec![
+                    envoy_hv("location", "https://auth.example.com/login?rd=%2Fapp", None),
+                    envoy_hv("set-cookie", "oidc_state=abc; Path=/; HttpOnly", None),
+                    envoy_hv("set-cookie", "oidc_nonce=xyz; Path=/; Secure", None),
+                ],
+                "redirecting to login",
+            )))
+        })
+    }))
+    .await;
+    let (backend_addr, backend_hits, _) = spawn_upstream_backend().await;
+
+    let bucket = ListenerBucket {
+        listener_hostname: Arc::from("app.example.com"),
+        exact: [(
+            "app.example.com".to_string(),
+            HostRoutes {
+                exact_map: std::iter::empty().collect(),
+                rules: vec![base_route("default", "web-app", backend_addr.port())],
+                catch_all: None,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        domain_wildcards: std::iter::empty().collect(),
+        catch_all: None,
+        external_auth_filters: Arc::new(vec![grpc_filter("auth", "oidc-bridge", 9001, 0)]),
+    };
+
+    let mut snap = ProxySnapshot::default();
+    snap.listeners_by_port.insert(80, vec![bucket]);
+    snap.namespaced_lbs.insert(
+        (Arc::from("auth"), Arc::from("oidc-bridge"), 9001),
+        Arc::new(Pool::new([auth_addr])),
+    );
+    snap.namespaced_lbs.insert(
+        (
+            Arc::from("default"),
+            Arc::from("web-app"),
+            backend_addr.port(),
+        ),
+        Arc::new(Pool::new([backend_addr])),
+    );
+
+    let proxy = proxy_with_snapshot(snap);
+    let req = Request::builder()
+        .method("GET")
+        .version(Version::HTTP_11)
+        .uri("http://app.example.com/dashboard")
+        .header("host", "app.example.com")
+        .body(Body::empty())
+        .unwrap();
+    let resp = proxy.handle(req).await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        resp.headers().get("location").and_then(|v| v.to_str().ok()),
+        Some("https://auth.example.com/login?rd=%2Fapp")
+    );
+    let cookies: Vec<&str> = resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    assert_eq!(
+        cookies,
+        vec![
+            "oidc_state=abc; Path=/; HttpOnly",
+            "oidc_nonce=xyz; Path=/; Secure",
+        ]
+    );
+    assert_eq!(auth_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(backend_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn scenario_02_oidc_silent_refresh_on_200_ok() {
+    let (auth_addr, auth_hits) = spawn_auth_grpc(Arc::new(|_| {
+        Box::pin(async {
+            Ok(tonic::Response::new(ok_response(OkHttpResponse {
+                headers: vec![
+                    envoy_hv("x-auth-user", "alice@example.com", None),
+                    envoy_hv("x-auth-groups", "admins,sre", None),
+                ],
+                headers_to_remove: vec!["x-spoofed-user".to_string(), "cookie".to_string()],
+                response_headers_to_add: vec![
+                    envoy_hv(
+                        "set-cookie",
+                        "session=rotated-1; Path=/; HttpOnly",
+                        Some(true),
+                    ),
+                    envoy_hv(
+                        "set-cookie",
+                        "csrf=rotated-2; Path=/; SameSite=Lax",
+                        Some(true),
+                    ),
+                ],
+                query_parameters_to_set: Vec::new(),
+                query_parameters_to_remove: Vec::new(),
+            })))
+        })
+    }))
+    .await;
+    let (backend_addr, backend_hits, captured) = spawn_upstream_backend().await;
+
+    let bucket = ListenerBucket {
+        listener_hostname: Arc::from("app.example.com"),
+        exact: [(
+            "app.example.com".to_string(),
+            HostRoutes {
+                exact_map: std::iter::empty().collect(),
+                rules: vec![base_route("default", "web-app", backend_addr.port())],
+                catch_all: None,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        domain_wildcards: std::iter::empty().collect(),
+        catch_all: None,
+        external_auth_filters: Arc::new(vec![grpc_filter("auth", "oidc-bridge", 9001, 0)]),
+    };
+
+    let mut snap = ProxySnapshot::default();
+    snap.listeners_by_port.insert(80, vec![bucket]);
+    snap.namespaced_lbs.insert(
+        (Arc::from("auth"), Arc::from("oidc-bridge"), 9001),
+        Arc::new(Pool::new([auth_addr])),
+    );
+    snap.namespaced_lbs.insert(
+        (
+            Arc::from("default"),
+            Arc::from("web-app"),
+            backend_addr.port(),
+        ),
+        Arc::new(Pool::new([backend_addr])),
+    );
+
+    let proxy = proxy_with_snapshot(snap);
+    let req = Request::builder()
+        .method("GET")
+        .version(Version::HTTP_11)
+        .uri("http://app.example.com/profile")
+        .header("host", "app.example.com")
+        .header("cookie", "session=old-token")
+        .header("x-spoofed-user", "mallory")
+        .body(Body::empty())
+        .unwrap();
+    let resp = proxy.handle(req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cookies: Vec<&str> = resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    assert_eq!(
+        cookies,
+        vec![
+            "session=rotated-1; Path=/; HttpOnly",
+            "csrf=rotated-2; Path=/; SameSite=Lax",
+        ]
+    );
+    assert_eq!(auth_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(backend_hits.load(Ordering::SeqCst), 1);
+    let up = &captured.lock().await[0];
+    assert_eq!(
+        up.headers.get("x-auth-user").and_then(|v| v.to_str().ok()),
+        Some("alice@example.com")
+    );
+    assert_eq!(
+        up.headers
+            .get("x-auth-groups")
+            .and_then(|v| v.to_str().ok()),
+        Some("admins,sre")
+    );
+    assert!(up.headers.get("x-spoofed-user").is_none());
+    assert!(up.headers.get("cookie").is_none());
+}
+
+#[tokio::test]
+async fn scenario_03_wif_api_http_and_grpc() {
+    use minkgw_types::proto::envoy::service::auth::v3::authorization_client::AuthorizationClient;
+
+    let (auth_addr, auth_hits) = spawn_auth_grpc(Arc::new(|req| {
+        Box::pin(async move {
+            let headers = req
+                .into_inner()
+                .attributes
+                .and_then(|a| a.request)
+                .and_then(|r| r.http)
+                .map(|h| h.headers)
+                .unwrap_or_default();
+            let authz = headers
+                .get("authorization")
+                .map(String::as_str)
+                .unwrap_or("");
+            let is_grpc = headers
+                .get("content-type")
+                .is_some_and(|ct| ct.starts_with("application/grpc"));
+            if authz == "Bearer valid-wif-jwt" {
+                Ok(tonic::Response::new(ok_response(OkHttpResponse {
+                    headers: vec![envoy_hv(
+                        "x-wif-subject",
+                        "spiffe://cluster/sa/worker",
+                        None,
+                    )],
+                    ..Default::default()
+                })))
+            } else if authz == "Bearer forbidden-jwt" {
+                if is_grpc {
+                    Ok(tonic::Response::new(denied_response(
+                        7,
+                        200,
+                        vec![
+                            envoy_hv("content-type", "application/grpc", None),
+                            envoy_hv("grpc-status", "7", None),
+                            envoy_hv("grpc-message", "forbidden", None),
+                        ],
+                        "",
+                    )))
+                } else {
+                    Ok(tonic::Response::new(denied_response(
+                        7,
+                        403,
+                        Vec::new(),
+                        "forbidden",
+                    )))
+                }
+            } else if is_grpc {
+                Ok(tonic::Response::new(denied_response(
+                    16,
+                    200,
+                    vec![
+                        envoy_hv("content-type", "application/grpc", None),
+                        envoy_hv("grpc-status", "16", None),
+                        envoy_hv("grpc-message", "unauthenticated", None),
+                    ],
+                    "",
+                )))
+            } else {
+                Ok(tonic::Response::new(denied_response(
+                    16,
+                    401,
+                    vec![envoy_hv("www-authenticate", "Bearer realm=\"wif\"", None)],
+                    "unauthorized",
+                )))
+            }
+        })
+    }))
+    .await;
+    let (http_backend_addr, http_backend_hits, http_captured) = spawn_upstream_backend().await;
+
+    let grpc_seen_subjects = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let grpc_seen_bg = Arc::clone(&grpc_seen_subjects);
+    let (grpc_backend_addr, grpc_backend_hits) = spawn_auth_grpc(Arc::new(move |req| {
+        let seen = Arc::clone(&grpc_seen_bg);
+        Box::pin(async move {
+            let subj = req
+                .metadata()
+                .get("x-wif-subject")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            seen.lock().await.push(subj);
+            Ok(tonic::Response::new(ok_response(OkHttpResponse::default())))
+        })
+    }))
+    .await;
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    let wif_filter = Arc::new(vec![grpc_filter("auth", "wif-bridge", 9001, 0)]);
+    let make_bucket = || {
+        let mut grpc_route = base_route("api", "wif-grpc-svc", grpc_backend_addr.port());
+        grpc_route.path = Arc::from("/envoy.service.auth.v3.Authorization");
+        grpc_route.protocol = BackendProtocol::Grpc;
+        grpc_route.external_auth_filters = Arc::clone(&wif_filter);
+
+        let mut http_route = base_route("api", "wif-svc", http_backend_addr.port());
+        http_route.external_auth_filters = Arc::clone(&wif_filter);
+
+        ListenerBucket {
+            listener_hostname: Arc::from("api.example.com"),
+            exact: [(
+                "api.example.com".to_string(),
+                HostRoutes {
+                    exact_map: std::iter::empty().collect(),
+                    rules: vec![grpc_route, http_route],
+                    catch_all: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            domain_wildcards: std::iter::empty().collect(),
+            catch_all: None,
+            external_auth_filters: Arc::new(Vec::new()),
+        }
+    };
+
+    let mut snap = ProxySnapshot::default();
+    snap.listeners_by_port.insert(80, vec![make_bucket()]);
+    snap.listeners_by_port
+        .insert(proxy_addr.port(), vec![make_bucket()]);
+    snap.namespaced_lbs.insert(
+        (Arc::from("auth"), Arc::from("wif-bridge"), 9001),
+        Arc::new(Pool::new([auth_addr])),
+    );
+    snap.namespaced_lbs.insert(
+        (
+            Arc::from("api"),
+            Arc::from("wif-svc"),
+            http_backend_addr.port(),
+        ),
+        Arc::new(Pool::new([http_backend_addr])),
+    );
+    snap.namespaced_lbs.insert(
+        (
+            Arc::from("api"),
+            Arc::from("wif-grpc-svc"),
+            grpc_backend_addr.port(),
+        ),
+        Arc::new(Pool::new([grpc_backend_addr])),
+    );
+    let proxy = Arc::new(proxy_with_snapshot(snap));
+
+    let http_server = HttpServer::auto(Executor::default()).service(Arc::clone(&proxy));
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let svc = http_server.clone();
+            tokio::spawn(async move {
+                let _ = svc.serve(TcpStream::new(stream)).await;
+            });
+        }
+    });
+
+    // HTTP unauthenticated -> 401 + WWW-Authenticate
+    let req_http_unauth = Request::builder()
+        .method("GET")
+        .version(Version::HTTP_11)
+        .uri("http://api.example.com/v1/jobs")
+        .header("host", "api.example.com")
+        .body(Body::empty())
+        .unwrap();
+    let resp_401 = proxy.handle(req_http_unauth).await;
+    assert_eq!(resp_401.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        resp_401
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer realm=\"wif\"")
+    );
+
+    // Direct proxy response preserves both content-type: application/grpc and grpc-status
+    let req_grpc_unauth = Request::builder()
+        .method("POST")
+        .version(Version::HTTP_2)
+        .uri("http://api.example.com/envoy.service.auth.v3.Authorization/Check")
+        .header("content-type", "application/grpc")
+        .body(Body::empty())
+        .unwrap();
+    let resp_grpc_16 = proxy.handle(req_grpc_unauth).await;
+    assert_eq!(resp_grpc_16.status(), StatusCode::OK);
+    assert_eq!(
+        resp_grpc_16
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/grpc")
+    );
+    assert_eq!(
+        resp_grpc_16
+            .headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("16")
+    );
+
+    // Valid HTTP Bearer -> 200 forwarded with x-wif-subject
+    let req_valid = Request::builder()
+        .method("GET")
+        .version(Version::HTTP_11)
+        .uri("http://api.example.com/v1/jobs")
+        .header("host", "api.example.com")
+        .header("authorization", "Bearer valid-wif-jwt")
+        .body(Body::empty())
+        .unwrap();
+    let resp_ok = proxy.handle(req_valid).await;
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+    assert_eq!(http_backend_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        http_captured.lock().await[0]
+            .headers
+            .get("x-wif-subject")
+            .and_then(|v| v.to_str().ok()),
+        Some("spiffe://cluster/sa/worker")
+    );
+
+    // Real downstream HTTP/2 tonic gRPC client over loopback
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{proxy_addr}"))
+        .unwrap()
+        .origin(http::Uri::from_static("http://api.example.com"))
+        .connect()
+        .await
+        .unwrap();
+    let mut grpc_client = AuthorizationClient::new(channel);
+
+    // 1. Unauthenticated gRPC -> Unauthenticated (code 16)
+    let err_unauth = grpc_client
+        .check(tonic::Request::new(CheckRequest::default()))
+        .await
+        .unwrap_err();
+    assert_eq!(err_unauth.code(), tonic::Code::Unauthenticated);
+    assert_eq!(err_unauth.message(), "unauthenticated");
+
+    // 2. Forbidden gRPC Bearer -> PermissionDenied (code 7)
+    let mut req_forbid = tonic::Request::new(CheckRequest::default());
+    req_forbid
+        .metadata_mut()
+        .insert("authorization", "Bearer forbidden-jwt".parse().unwrap());
+    let err_forbid = grpc_client.check(req_forbid).await.unwrap_err();
+    assert_eq!(err_forbid.code(), tonic::Code::PermissionDenied);
+    assert_eq!(err_forbid.message(), "forbidden");
+
+    // 3. Valid gRPC Bearer -> Allowed and forwarded with x-wif-subject to upstream gRPC backend
+    let mut req_grpc_ok = tonic::Request::new(CheckRequest::default());
+    req_grpc_ok
+        .metadata_mut()
+        .insert("authorization", "Bearer valid-wif-jwt".parse().unwrap());
+    grpc_client
+        .check(req_grpc_ok)
+        .await
+        .expect("valid WIF Bearer must succeed over loopback HTTP/2 gRPC");
+
+    assert_eq!(auth_hits.load(Ordering::SeqCst), 6);
+    assert_eq!(grpc_backend_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        grpc_seen_subjects.lock().await.as_slice(),
+        &["spiffe://cluster/sa/worker".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn scenario_04_pre_routing_identity_based_routing() {
+    let (auth_addr, _) = spawn_auth_grpc(Arc::new(|_| {
+        Box::pin(async {
+            Ok(tonic::Response::new(ok_response(OkHttpResponse {
+                headers: vec![envoy_hv("x-tenant", "beta", None)],
+                ..Default::default()
+            })))
+        })
+    }))
+    .await;
+    let (alpha_addr, alpha_hits, _) = spawn_upstream_backend().await;
+    let (beta_addr, beta_hits, _) = spawn_upstream_backend().await;
+
+    let mut beta_route = base_route("apps", "beta-svc", beta_addr.port());
+    beta_route.header_matches = vec![HeaderMatchEntry {
+        name: http::HeaderName::from_static("x-tenant"),
+        value: "beta".to_string(),
+        match_type: HeaderMatchType::Exact,
+    }];
+    let alpha_route = base_route("apps", "alpha-svc", alpha_addr.port());
+
+    let bucket = ListenerBucket {
+        listener_hostname: Arc::from("tenants.example.com"),
+        exact: [(
+            "tenants.example.com".to_string(),
+            HostRoutes {
+                exact_map: std::iter::empty().collect(),
+                rules: vec![beta_route, alpha_route],
+                catch_all: None,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        domain_wildcards: std::iter::empty().collect(),
+        catch_all: None,
+        external_auth_filters: Arc::new(vec![grpc_filter("auth", "tenant-bridge", 9001, 0)]),
+    };
+
+    let mut snap = ProxySnapshot::default();
+    snap.listeners_by_port.insert(80, vec![bucket]);
+    snap.namespaced_lbs.insert(
+        (Arc::from("auth"), Arc::from("tenant-bridge"), 9001),
+        Arc::new(Pool::new([auth_addr])),
+    );
+    snap.namespaced_lbs.insert(
+        (Arc::from("apps"), Arc::from("alpha-svc"), alpha_addr.port()),
+        Arc::new(Pool::new([alpha_addr])),
+    );
+    snap.namespaced_lbs.insert(
+        (Arc::from("apps"), Arc::from("beta-svc"), beta_addr.port()),
+        Arc::new(Pool::new([beta_addr])),
+    );
+
+    let proxy = proxy_with_snapshot(snap);
+    let req = Request::builder()
+        .method("GET")
+        .version(Version::HTTP_11)
+        .uri("http://tenants.example.com/resource")
+        .header("host", "tenants.example.com")
+        .body(Body::empty())
+        .unwrap();
+    let resp = proxy.handle(req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(beta_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(alpha_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn scenario_05_sni_421_bypass_prevention() {
+    let (auth_addr, auth_hits) = spawn_auth_grpc(Arc::new(|_| {
+        Box::pin(async { Ok(tonic::Response::new(ok_response(OkHttpResponse::default()))) })
+    }))
+    .await;
+    let (backend_addr, backend_hits, _) = spawn_upstream_backend().await;
+
+    let auth_bucket = ListenerBucket {
+        listener_hostname: Arc::from("auth.example.com"),
+        exact: [(
+            "auth.example.com".to_string(),
+            HostRoutes {
+                exact_map: std::iter::empty().collect(),
+                rules: vec![base_route("default", "auth-svc", backend_addr.port())],
+                catch_all: None,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        domain_wildcards: std::iter::empty().collect(),
+        catch_all: None,
+        external_auth_filters: Arc::new(Vec::new()),
+    };
+    let protected_bucket = ListenerBucket {
+        listener_hostname: Arc::from("api.example.com"),
+        exact: [(
+            "api.example.com".to_string(),
+            HostRoutes {
+                exact_map: std::iter::empty().collect(),
+                rules: vec![base_route("default", "api-svc", backend_addr.port())],
+                catch_all: None,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        domain_wildcards: std::iter::empty().collect(),
+        catch_all: None,
+        external_auth_filters: Arc::new(vec![grpc_filter("auth", "bridge", 9001, 0)]),
+    };
+
+    let mut snap = ProxySnapshot::default();
+    snap.listeners_by_port
+        .insert(443, vec![auth_bucket, protected_bucket]);
+    snap.namespaced_lbs.insert(
+        (Arc::from("auth"), Arc::from("bridge"), 9001),
+        Arc::new(Pool::new([auth_addr])),
+    );
+    snap.namespaced_lbs.insert(
+        (
+            Arc::from("default"),
+            Arc::from("auth-svc"),
+            backend_addr.port(),
+        ),
+        Arc::new(Pool::new([backend_addr])),
+    );
+    snap.namespaced_lbs.insert(
+        (
+            Arc::from("default"),
+            Arc::from("api-svc"),
+            backend_addr.port(),
+        ),
+        Arc::new(Pool::new([backend_addr])),
+    );
+
+    let proxy = proxy_with_snapshot(snap);
+    let req = Request::builder()
+        .method("GET")
+        .version(Version::HTTP_2)
+        .uri("https://api.example.com/secret")
+        .body(Body::empty())
+        .unwrap();
+    let ch = ClientHello::new(
+        ProtocolVersion::TLSv1_3,
+        Vec::new(),
+        Vec::new(),
+        vec![ClientHelloExtension::ServerName(Some(Domain::from_static(
+            "auth.example.com",
+        )))],
+    );
+    req.extensions()
+        .insert(SecureTransport::with_client_hello(ch));
+    req.extensions().insert(rama::net::stream::SocketInfo::new(
+        Some(SocketAddress::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443)),
+        SocketAddress::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321),
+    ));
+
+    let resp = proxy.handle(req).await;
+    assert_eq!(resp.status(), StatusCode::MISDIRECTED_REQUEST);
+    assert_eq!(auth_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(backend_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn scenario_06_listener_match_invariance() {
+    let (auth_addr, auth_hits) = spawn_auth_grpc(Arc::new(|_| {
+        Box::pin(async {
+            Ok(tonic::Response::new(ok_response(OkHttpResponse {
+                headers: vec![
+                    envoy_hv("host", "other.example.com", None),
+                    envoy_hv(":authority", "other.example.com", None),
+                    envoy_hv("x-pre-ok", "yes", None),
+                ],
+                headers_to_remove: vec!["host".to_string()],
+                ..Default::default()
+            })))
+        })
+    }))
+    .await;
+    let (app_addr, app_hits, app_captured) = spawn_upstream_backend().await;
+    let (other_addr, other_hits, _) = spawn_upstream_backend().await;
+
+    let app_bucket = ListenerBucket {
+        listener_hostname: Arc::from("app.example.com"),
+        exact: [(
+            "app.example.com".to_string(),
+            HostRoutes {
+                exact_map: std::iter::empty().collect(),
+                rules: vec![base_route("default", "app-svc", app_addr.port())],
+                catch_all: None,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        domain_wildcards: std::iter::empty().collect(),
+        catch_all: None,
+        external_auth_filters: Arc::new(vec![grpc_filter("auth", "bridge", 9001, 0)]),
+    };
+    let other_bucket = ListenerBucket {
+        listener_hostname: Arc::from("other.example.com"),
+        exact: [(
+            "other.example.com".to_string(),
+            HostRoutes {
+                exact_map: std::iter::empty().collect(),
+                rules: vec![base_route("default", "other-svc", other_addr.port())],
+                catch_all: None,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        domain_wildcards: std::iter::empty().collect(),
+        catch_all: None,
+        external_auth_filters: Arc::new(Vec::new()),
+    };
+
+    let mut snap = ProxySnapshot::default();
+    snap.listeners_by_port
+        .insert(80, vec![app_bucket, other_bucket]);
+    snap.namespaced_lbs.insert(
+        (Arc::from("auth"), Arc::from("bridge"), 9001),
+        Arc::new(Pool::new([auth_addr])),
+    );
+    snap.namespaced_lbs.insert(
+        (Arc::from("default"), Arc::from("app-svc"), app_addr.port()),
+        Arc::new(Pool::new([app_addr])),
+    );
+    snap.namespaced_lbs.insert(
+        (
+            Arc::from("default"),
+            Arc::from("other-svc"),
+            other_addr.port(),
+        ),
+        Arc::new(Pool::new([other_addr])),
+    );
+
+    let proxy = proxy_with_snapshot(snap);
+    let req = Request::builder()
+        .method("GET")
+        .version(Version::HTTP_11)
+        .uri("http://app.example.com/item")
+        .header("host", "app.example.com")
+        .body(Body::empty())
+        .unwrap();
+    let resp = proxy.handle(req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(auth_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(app_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        app_captured.lock().await[0]
+            .headers
+            .get("host")
+            .and_then(|v| v.to_str().ok()),
+        Some("app.example.com")
+    );
+    assert_eq!(
+        app_captured.lock().await[0]
+            .headers
+            .get("x-pre-ok")
+            .and_then(|v| v.to_str().ok()),
+        Some("yes")
+    );
+}
+
+#[tokio::test]
+async fn scenario_07_fail_closed_guarantees() {
+    let (backend_addr, backend_hits, _) = spawn_upstream_backend().await;
+
+    // 1. Unreachable bridge port -> 502 Bad Gateway
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+
+    // 2. Slow bridge exceeding short client timeout -> 504 Gateway Timeout
+    let (slow_addr, _) = spawn_auth_grpc(Arc::new(|_| {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            Ok(tonic::Response::new(ok_response(OkHttpResponse::default())))
+        })
+    }))
+    .await;
+
+    let run_with_filter =
+        |filter: ExternalAuthFilter, pool_addr: Option<SocketAddr>, client: ExtAuthzClient| {
+            let mut snap = ProxySnapshot::default();
+            let bucket = ListenerBucket {
+                listener_hostname: Arc::from("app.example.com"),
+                exact: [(
+                    "app.example.com".to_string(),
+                    HostRoutes {
+                        exact_map: std::iter::empty().collect(),
+                        rules: vec![base_route("default", "app-svc", backend_addr.port())],
+                        catch_all: None,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                domain_wildcards: std::iter::empty().collect(),
+                catch_all: None,
+                external_auth_filters: Arc::new(vec![filter.clone()]),
+            };
+            snap.listeners_by_port.insert(80, vec![bucket]);
+            snap.namespaced_lbs.insert(
+                (
+                    Arc::from("default"),
+                    Arc::from("app-svc"),
+                    backend_addr.port(),
+                ),
+                Arc::new(Pool::new([backend_addr])),
+            );
+            if let Some(addr) = pool_addr {
+                snap.namespaced_lbs.insert(
+                    (filter.service_namespace, filter.service_name, filter.port),
+                    Arc::new(Pool::new([addr])),
+                );
+            }
+            let slot = SnapshotSlot::default();
+            slot.store(Arc::new(snap));
+            ProxyService::new(
+                slot,
+                ext_authz_test_metrics(),
+                Arc::new(Outliers::new(OutlierConfig::default())),
+                Upstream::new(Executor::default()),
+            )
+            .with_ext_authz(Arc::new(client))
+        };
+
+    let make_req = || {
+        Request::builder()
+            .method("GET")
+            .version(Version::HTTP_11)
+            .uri("http://app.example.com/safe")
+            .header("host", "app.example.com")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    // Unreachable -> 502
+    let p_unreach = run_with_filter(
+        grpc_filter("auth", "unreachable", 9001, 0),
+        Some(closed_addr),
+        ExtAuthzClient::new(),
+    );
+    assert_eq!(
+        p_unreach.handle(make_req()).await.status(),
+        StatusCode::BAD_GATEWAY
+    );
+
+    // Slow -> 504
+    let p_slow = run_with_filter(
+        grpc_filter("auth", "slow", 9001, 0),
+        Some(slow_addr),
+        ExtAuthzClient::with_timeout(Duration::from_millis(80)),
+    );
+    assert_eq!(
+        p_slow.handle(make_req()).await.status(),
+        StatusCode::GATEWAY_TIMEOUT
+    );
+
+    // Missing endpoints -> 500
+    let p_missing = run_with_filter(
+        grpc_filter("auth", "missing-ep", 9001, 0),
+        None,
+        ExtAuthzClient::new(),
+    );
+    assert_eq!(
+        p_missing.handle(make_req()).await.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+
+    // Fail-closed sentinel -> 500
+    let mut sentinel = grpc_filter("", "", 0, 0);
+    sentinel.fail_closed_invalid = true;
+    let p_sentinel = run_with_filter(sentinel, None, ExtAuthzClient::new());
+    assert_eq!(
+        p_sentinel.handle(make_req()).await.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+
+    assert_eq!(backend_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn scenario_08_forward_body_cap_replay_and_h2_trailers() {
+    let seen_raw_bodies = Arc::new(tokio::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let seen_raw_bg = Arc::clone(&seen_raw_bodies);
+    let (auth_addr, auth_hits) = spawn_auth_grpc(Arc::new(move |req| {
+        let seen = Arc::clone(&seen_raw_bg);
+        Box::pin(async move {
+            let raw = req
+                .into_inner()
+                .attributes
+                .and_then(|a| a.request)
+                .and_then(|r| r.http)
+                .map(|h| h.raw_body)
+                .unwrap_or_default();
+            seen.lock().await.push(raw);
+            Ok(tonic::Response::new(ok_response(OkHttpResponse::default())))
+        })
+    }))
+    .await;
+    let (backend_addr, backend_hits, captured) = spawn_upstream_backend().await;
+
+    let mut route = base_route("default", "upload-svc", backend_addr.port());
+    route.protocol = BackendProtocol::H2c;
+    route.external_auth_filters = Arc::new(vec![grpc_filter("auth", "inspector", 9001, 16)]);
+
+    let bucket = ListenerBucket {
+        listener_hostname: Arc::from("upload.example.com"),
+        exact: [(
+            "upload.example.com".to_string(),
+            HostRoutes {
+                exact_map: std::iter::empty().collect(),
+                rules: vec![route],
+                catch_all: None,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        domain_wildcards: std::iter::empty().collect(),
+        catch_all: None,
+        external_auth_filters: Arc::new(Vec::new()),
+    };
+
+    let mut snap = ProxySnapshot::default();
+    snap.listeners_by_port.insert(80, vec![bucket]);
+    snap.namespaced_lbs.insert(
+        (Arc::from("auth"), Arc::from("inspector"), 9001),
+        Arc::new(Pool::new([auth_addr])),
+    );
+    snap.namespaced_lbs.insert(
+        (
+            Arc::from("default"),
+            Arc::from("upload-svc"),
+            backend_addr.port(),
+        ),
+        Arc::new(Pool::new([backend_addr])),
+    );
+    let proxy = proxy_with_snapshot(snap);
+
+    // 1. Body <= maxSize (11 <= 16) with HTTP/2 trailers forwarded to auth AND replayed to upstream.
+    let mut trailers = HeaderMap::new();
+    trailers.insert("x-checksum", HeaderValue::from_static("sha256=cafe"));
+    let req_ok = Request::builder()
+        .method("POST")
+        .version(Version::HTTP_2)
+        .uri("http://upload.example.com/ingest")
+        .body(Body::from("small-chunk").with_trailer_headers(trailers))
+        .unwrap();
+    let resp_ok = proxy.handle(req_ok).await;
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+    assert_eq!(seen_raw_bodies.lock().await[0], b"small-chunk");
+    {
+        let up = &captured.lock().await[0];
+        assert_eq!(up.body, b"small-chunk");
+        assert_eq!(
+            up.trailers.get("x-checksum").and_then(|v| v.to_str().ok()),
+            Some("sha256=cafe")
+        );
+    }
+
+    // 2. Body > maxSize with Content-Length (21 > 16) rejected before buffering.
+    let req_big = Request::builder()
+        .method("POST")
+        .version(Version::HTTP_11)
+        .uri("http://upload.example.com/ingest")
+        .header("host", "upload.example.com")
+        .header("content-length", "21")
+        .body(Body::from("012345678901234567890"))
+        .unwrap();
+    let resp_big = proxy.handle(req_big).await;
+    assert_eq!(resp_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 3. Unknown-length streamed body (> 16 across two chunks, no Content-Length) rejected during collection.
+    let streamed = Body::from_stream(tokio_stream::iter([
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"0123456789")),
+        Ok(bytes::Bytes::from_static(b"01234567890")),
+    ]));
+    let req_stream_big = Request::builder()
+        .method("POST")
+        .version(Version::HTTP_11)
+        .uri("http://upload.example.com/ingest")
+        .header("host", "upload.example.com")
+        .body(streamed)
+        .unwrap();
+    let resp_stream_big = proxy.handle(req_stream_big).await;
+    assert_eq!(resp_stream_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    assert_eq!(auth_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(backend_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn scenario_09_namespaced_backend_disambiguation() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.clone().self_signed(&ca_key).unwrap();
+    let ca_issuer = rcgen::Issuer::new(ca_params, &ca_key);
+
+    let mut leaf_params =
+        rcgen::CertificateParams::new(vec!["bridge-a.auth.local".to_string()]).unwrap();
+    leaf_params.is_ca = rcgen::IsCa::ExplicitNoCa;
+    leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_issuer).unwrap();
+
+    // ns-a speaks verified TLS; ns-b uses plaintext — proves policy lookup is namespaced too.
+    let (auth_a_addr, hits_a) = spawn_auth_tls_grpc(
+        leaf_cert.pem(),
+        leaf_key.serialize_pem(),
+        Arc::new(|_| {
+            Box::pin(async {
+                Ok(tonic::Response::new(ok_response(OkHttpResponse {
+                    headers: vec![envoy_hv("x-auth-ns", "ns-a", None)],
+                    ..Default::default()
+                })))
+            })
+        }),
+    )
+    .await;
+    let (auth_b_addr, hits_b) = spawn_auth_grpc(Arc::new(|_| {
+        Box::pin(async {
+            Ok(tonic::Response::new(ok_response(OkHttpResponse {
+                headers: vec![envoy_hv("x-auth-ns", "ns-b", None)],
+                ..Default::default()
+            })))
+        })
+    }))
+    .await;
+    let (backend_addr, _, captured) = spawn_upstream_backend().await;
+
+    let bucket_a = ListenerBucket {
+        listener_hostname: Arc::from("a.example.com"),
+        exact: [(
+            "a.example.com".to_string(),
+            HostRoutes {
+                exact_map: std::iter::empty().collect(),
+                rules: vec![base_route("default", "app", backend_addr.port())],
+                catch_all: None,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        domain_wildcards: std::iter::empty().collect(),
+        catch_all: None,
+        external_auth_filters: Arc::new(vec![grpc_filter("ns-a", "identity-bridge", 9001, 0)]),
+    };
+    let bucket_b = ListenerBucket {
+        listener_hostname: Arc::from("b.example.com"),
+        exact: [(
+            "b.example.com".to_string(),
+            HostRoutes {
+                exact_map: std::iter::empty().collect(),
+                rules: vec![base_route("default", "app", backend_addr.port())],
+                catch_all: None,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        domain_wildcards: std::iter::empty().collect(),
+        catch_all: None,
+        external_auth_filters: Arc::new(vec![grpc_filter("ns-b", "identity-bridge", 9001, 0)]),
+    };
+
+    let mut snap = ProxySnapshot::default();
+    snap.listeners_by_port.insert(80, vec![bucket_a, bucket_b]);
+    snap.namespaced_lbs.insert(
+        (Arc::from("ns-a"), Arc::from("identity-bridge"), 9001),
+        Arc::new(Pool::new([auth_a_addr])),
+    );
+    snap.namespaced_lbs.insert(
+        (Arc::from("ns-b"), Arc::from("identity-bridge"), 9001),
+        Arc::new(Pool::new([auth_b_addr])),
+    );
+    snap.backend_tls.insert(
+        (Arc::from("ns-a"), Arc::from("identity-bridge"), 9001),
+        BackendTlsEntry::Valid(Arc::new(BackendTlsInfo {
+            ca_certs_der: Arc::new(vec![ca_cert.der().to_vec()]),
+            hostname: Arc::from("bridge-a.auth.local"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        })),
+    );
+    snap.namespaced_lbs.insert(
+        (Arc::from("default"), Arc::from("app"), backend_addr.port()),
+        Arc::new(Pool::new([backend_addr])),
+    );
+
+    let proxy = proxy_with_snapshot(snap);
+    for (host, expected_ns) in [("a.example.com", "ns-a"), ("b.example.com", "ns-b")] {
+        let req = Request::builder()
+            .method("GET")
+            .version(Version::HTTP_11)
+            .uri(format!("http://{host}/whoami"))
+            .header("host", host)
+            .body(Body::empty())
+            .unwrap();
+        let resp = proxy.handle(req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let up = captured.lock().await.last().unwrap().clone();
+        assert_eq!(
+            up.headers.get("x-auth-ns").and_then(|v| v.to_str().ok()),
+            Some(expected_ns)
+        );
+    }
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn scenario_10_backend_tls_policy_three_state_matrix() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.clone().self_signed(&ca_key).unwrap();
+    let ca_issuer = rcgen::Issuer::new(ca_params, &ca_key);
+
+    let mut leaf_params =
+        rcgen::CertificateParams::new(vec!["bridge.auth.local".to_string()]).unwrap();
+    leaf_params.is_ca = rcgen::IsCa::ExplicitNoCa;
+    leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_issuer).unwrap();
+
+    let (plain_addr, plain_hits) = spawn_auth_grpc(Arc::new(|_| {
+        Box::pin(async { Ok(tonic::Response::new(ok_response(OkHttpResponse::default()))) })
+    }))
+    .await;
+    let (tls_addr, tls_hits) = spawn_auth_tls_grpc(
+        leaf_cert.pem(),
+        leaf_key.serialize_pem(),
+        Arc::new(|_| {
+            Box::pin(async { Ok(tonic::Response::new(ok_response(OkHttpResponse::default()))) })
+        }),
+    )
+    .await;
+    let (backend_addr, backend_hits, _) = spawn_upstream_backend().await;
+
+    let make_host = |host: &str, ns: &str, name: &str, port: u16| ListenerBucket {
+        listener_hostname: Arc::from(host),
+        exact: [(
+            host.to_string(),
+            HostRoutes {
+                exact_map: std::iter::empty().collect(),
+                rules: vec![base_route("default", "app", backend_addr.port())],
+                catch_all: None,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        domain_wildcards: std::iter::empty().collect(),
+        catch_all: None,
+        external_auth_filters: Arc::new(vec![grpc_filter(ns, name, port, 0)]),
+    };
+
+    let mut snap = ProxySnapshot::default();
+    snap.listeners_by_port.insert(
+        80,
+        vec![
+            make_host("plain.example.com", "auth-plain", "bridge", 9001),
+            make_host("tls-ok.example.com", "auth-tls", "bridge", 9001),
+            make_host("tls-mismatch.example.com", "auth-mismatch", "bridge", 9001),
+            make_host("tls-invalid.example.com", "auth-invalid", "bridge", 9001),
+        ],
+    );
+    snap.namespaced_lbs.insert(
+        (Arc::from("default"), Arc::from("app"), backend_addr.port()),
+        Arc::new(Pool::new([backend_addr])),
+    );
+    snap.namespaced_lbs.insert(
+        (Arc::from("auth-plain"), Arc::from("bridge"), 9001),
+        Arc::new(Pool::new([plain_addr])),
+    );
+    snap.namespaced_lbs.insert(
+        (Arc::from("auth-tls"), Arc::from("bridge"), 9001),
+        Arc::new(Pool::new([tls_addr])),
+    );
+    snap.namespaced_lbs.insert(
+        (Arc::from("auth-mismatch"), Arc::from("bridge"), 9001),
+        Arc::new(Pool::new([tls_addr])),
+    );
+    // Point invalid-policy service to a listening plaintext address to prove it NEVER falls back to plaintext.
+    snap.namespaced_lbs.insert(
+        (Arc::from("auth-invalid"), Arc::from("bridge"), 9001),
+        Arc::new(Pool::new([plain_addr])),
+    );
+
+    snap.backend_tls.insert(
+        (Arc::from("auth-tls"), Arc::from("bridge"), 9001),
+        BackendTlsEntry::Valid(Arc::new(BackendTlsInfo {
+            ca_certs_der: Arc::new(vec![ca_cert.der().to_vec()]),
+            hostname: Arc::from("bridge.auth.local"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        })),
+    );
+    snap.backend_tls.insert(
+        (Arc::from("auth-mismatch"), Arc::from("bridge"), 9001),
+        BackendTlsEntry::Valid(Arc::new(BackendTlsInfo {
+            ca_certs_der: Arc::new(vec![ca_cert.der().to_vec()]),
+            hostname: Arc::from("wrong.auth.local"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        })),
+    );
+    snap.backend_tls.insert(
+        (Arc::from("auth-invalid"), Arc::from("bridge"), 9001),
+        BackendTlsEntry::Invalid(Arc::from("unparseable CA bundle")),
+    );
+
+    let proxy = proxy_with_snapshot(snap);
+    let call_host = |host: &str| {
+        let req = Request::builder()
+            .method("GET")
+            .version(Version::HTTP_11)
+            .uri(format!("http://{host}/check"))
+            .header("host", host)
+            .body(Body::empty())
+            .unwrap();
+        proxy.handle(req)
+    };
+
+    // State 1: Absent BackendTLSPolicy -> plaintext callout succeeds.
+    assert_eq!(
+        call_host("plain.example.com").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(plain_hits.load(Ordering::SeqCst), 1);
+
+    // State 2a: Valid BackendTLSPolicy -> TLS callout succeeds.
+    assert_eq!(
+        call_host("tls-ok.example.com").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(tls_hits.load(Ordering::SeqCst), 1);
+
+    // State 2b: SAN/hostname mismatch -> fails closed with 502.
+    assert_eq!(
+        call_host("tls-mismatch.example.com").await.status(),
+        StatusCode::BAD_GATEWAY
+    );
+
+    // State 3: Invalid BackendTLSPolicy -> fails closed 502 without dialing plaintext.
+    assert_eq!(
+        call_host("tls-invalid.example.com").await.status(),
+        StatusCode::BAD_GATEWAY
+    );
+    assert_eq!(plain_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(backend_hits.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn scenario_11_multi_version_schema_compatibility() {
+    // 1.0.0 and TLS-only 2.0.0 dataplanes reject 3.0.0 configs carrying ExternalAuth.
+    assert!(!is_schema_compatible_for_major("3.0.0", "1"));
+    assert!(!is_schema_compatible_for_major("3.0.0", "2"));
+    // 3.0.0 dataplane rejects pre-auth 1.0.0/2.0.0 and accepts 3.0.0+.
+    assert!(!is_schema_compatible("1.0.0"));
+    assert!(!is_schema_compatible("2.0.0"));
+    assert!(is_schema_compatible("3.0.0"));
+
+    // Unsupported HTTP-mode filters flag both listener and route checks, while gRPC passes.
+    let grpc_cfg = CompiledConfig {
+        listeners: vec![Listener {
+            external_auth_filters: vec![ExternalAuthConfig {
+                protocol: "GRPC".to_string(),
+                service_namespace: "auth".to_string(),
+                service_name: "bridge".to_string(),
+                port: 9001,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        routes: vec![RouteConfig {
+            external_auth_filters: vec![ExternalAuthConfig {
+                protocol: "GRPC".to_string(),
+                service_namespace: "auth".to_string(),
+                service_name: "bridge".to_string(),
+                port: 9001,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(!has_unsupported_external_auth(&grpc_cfg));
+
+    let mut http_listener_cfg = grpc_cfg.clone();
+    http_listener_cfg.listeners[0].external_auth_filters[0].protocol = "HTTP".to_string();
+    assert!(has_unsupported_external_auth(&http_listener_cfg));
+
+    let mut http_route_cfg = grpc_cfg;
+    http_route_cfg.routes[0].external_auth_filters[0].protocol = "HTTP".to_string();
+    assert!(has_unsupported_external_auth(&http_route_cfg));
+}
+
+#[tokio::test]
+async fn scenario_12_combined_pre_and_post_routing_with_mtls_and_header_actions() {
+    use rustls::RootCertStore;
+    use rustls::pki_types::PrivateKeyDer;
+    use rustls::server::WebPkiClientVerifier;
+    use rustls::sign::CertifiedKey;
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    // Server cert for localhost
+    let srv_cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let srv_chain = vec![srv_cert.cert.der().clone()];
+    let srv_key = PrivateKeyDer::Pkcs8(srv_cert.signing_key.serialize_der().into());
+    let srv_root = {
+        let mut store = RootCertStore::empty();
+        store.add(srv_cert.cert.der().clone()).unwrap();
+        store
+    };
+
+    // Client CA & leaf cert for mTLS
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_kp = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.clone().self_signed(&ca_kp).unwrap();
+    let ca_issuer = rcgen::Issuer::new(ca_params, ca_kp);
+
+    let mut client_params =
+        rcgen::CertificateParams::new(vec!["client.example.com".to_string()]).unwrap();
+    client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    let client_kp = rcgen::KeyPair::generate().unwrap();
+    let client_cert = client_params.signed_by(&client_kp, &ca_issuer).unwrap();
+    let client_cert_der = client_cert.der().clone();
+    let client_key_der = PrivateKeyDer::Pkcs8(client_kp.serialize_der().into());
+    let expected_encoded_cert = url_encode_cert_der_as_pem(client_cert_der.as_ref());
+
+    let pre_certs = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let pre_certs_bg = Arc::clone(&pre_certs);
+    let (pre_addr, _) = spawn_auth_grpc(Arc::new(move |req| {
+        let seen = Arc::clone(&pre_certs_bg);
+        Box::pin(async move {
+            let cert = req
+                .into_inner()
+                .attributes
+                .and_then(|a| a.source)
+                .map(|s| s.certificate)
+                .unwrap_or_default();
+            seen.lock().await.push(cert);
+            Ok(tonic::Response::new(ok_response(OkHttpResponse {
+                headers: vec![envoy_hv("x-pre-verified", "1", None)],
+                response_headers_to_add: vec![
+                    envoy_hv("set-cookie", "pre=refreshed; Path=/", Some(true)),
+                    envoy_hv_action("location", "/fallback", HeaderAppendAction::AddIfAbsent),
+                    envoy_hv_action(
+                        "x-stage",
+                        "pre-updated",
+                        HeaderAppendAction::OverwriteIfExists,
+                    ),
+                ],
+                ..Default::default()
+            })))
+        })
+    }))
+    .await;
+
+    let post_deny = Arc::new(AtomicBool::new(false));
+    let post_deny_bg = Arc::clone(&post_deny);
+    let post_certs = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let post_certs_bg = Arc::clone(&post_certs);
+    let (post_addr, _) = spawn_auth_grpc(Arc::new(move |req| {
+        let deny = post_deny_bg.load(Ordering::SeqCst);
+        let seen = Arc::clone(&post_certs_bg);
+        Box::pin(async move {
+            let inner = req.into_inner();
+            let cert = inner
+                .attributes
+                .as_ref()
+                .and_then(|a| a.source.as_ref())
+                .map(|s| s.certificate.clone())
+                .unwrap_or_default();
+            seen.lock().await.push(cert);
+            let x_pre = inner
+                .attributes
+                .and_then(|a| a.request)
+                .and_then(|r| r.http)
+                .and_then(|h| h.headers.get("x-pre-verified").cloned());
+            assert_eq!(x_pre.as_deref(), Some("1"));
+
+            if deny {
+                Ok(tonic::Response::new(denied_response(
+                    7,
+                    302,
+                    vec![
+                        envoy_hv("location", "/post-login", None),
+                        envoy_hv("x-stage", "post-deny", None),
+                        envoy_hv("set-cookie", "deny=1; Path=/", None),
+                    ],
+                    "post-denied",
+                )))
+            } else {
+                Ok(tonic::Response::new(ok_response(OkHttpResponse {
+                    headers: vec![envoy_hv("x-post-verified", "1", None)],
+                    response_headers_to_add: vec![envoy_hv(
+                        "set-cookie",
+                        "post=ok; Path=/",
+                        Some(true),
+                    )],
+                    ..Default::default()
+                })))
+            }
+        })
+    }))
+    .await;
+
+    let (backend_addr, backend_hits, captured) = spawn_upstream_backend().await;
+
+    let make_bucket = || {
+        let mut route = base_route("default", "svc-app", backend_addr.port());
+        route.external_auth_filters = Arc::new(vec![grpc_filter("auth", "post-bridge", 9002, 0)]);
+        ListenerBucket {
+            listener_hostname: Arc::from("localhost"),
+            exact: [(
+                "localhost".to_string(),
+                HostRoutes {
+                    exact_map: std::iter::empty().collect(),
+                    rules: vec![route],
+                    catch_all: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            domain_wildcards: std::iter::empty().collect(),
+            catch_all: None,
+            external_auth_filters: Arc::new(vec![grpc_filter("auth", "pre-bridge", 9001, 0)]),
+        }
+    };
+
+    let mut snap = ProxySnapshot::default();
+    snap.listeners_by_port.insert(80, vec![make_bucket()]);
+    snap.listeners_by_port.insert(443, vec![make_bucket()]);
+    snap.namespaced_lbs.insert(
+        (Arc::from("auth"), Arc::from("pre-bridge"), 9001),
+        Arc::new(Pool::new([pre_addr])),
+    );
+    snap.namespaced_lbs.insert(
+        (Arc::from("auth"), Arc::from("post-bridge"), 9002),
+        Arc::new(Pool::new([post_addr])),
+    );
+    snap.namespaced_lbs.insert(
+        (
+            Arc::from("default"),
+            Arc::from("svc-app"),
+            backend_addr.port(),
+        ),
+        Arc::new(Pool::new([backend_addr])),
+    );
+
+    let mut client_ca_roots = RootCertStore::empty();
+    client_ca_roots.add(ca_cert.der().clone()).unwrap();
+    let verifier = WebPkiClientVerifier::builder(Arc::new(client_ca_roots))
+        .build()
+        .unwrap();
+    let mtls_cfg = Arc::new(
+        rustls::ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                srv_chain.clone(),
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    srv_cert.signing_key.serialize_der().into(),
+                ),
+            )
+            .unwrap(),
+    );
+    let resolver_key = CertifiedKey::new(
+        srv_chain,
+        rustls::crypto::ring::sign::any_supported_type(&srv_key).unwrap(),
+    );
+    let frontend_tls = Arc::new(FrontendTls {
+        resolver: Arc::new(ReloadableCertResolver::new(resolver_key)),
+        server_config: mtls_cfg,
+        port_configs: Arc::new(PortServerConfigs::default()),
+    });
+    let slot = SnapshotSlot::default();
+    slot.store(Arc::new(snap));
+    let proxy = Arc::new(ProxyService::new(
+        slot,
+        ext_authz_test_metrics(),
+        Arc::new(Outliers::new(OutlierConfig::default())),
+        Upstream::new(Executor::default()),
+    ));
+    let http = HttpServer::auto(Executor::default()).service(proxy);
+    let acceptor = Arc::new(PortTlsAcceptor::new(frontend_tls, http));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mtls_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let svc = Arc::clone(&acceptor);
+            tokio::spawn(async move {
+                let _ = svc.serve(TcpStream::new(stream)).await;
+            });
+        }
+    });
+
+    let send_mtls_get = || {
+        let srv_root = srv_root.clone();
+        let client_cert_der = client_cert_der.clone();
+        let client_key_der = client_key_der.clone_key();
+        async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let client_cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(srv_root)
+                .with_client_auth_cert(vec![client_cert_der], client_key_der)
+                .unwrap();
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+            let tcp = tokio::net::TcpStream::connect(mtls_addr).await.unwrap();
+            let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let mut tls = connector.connect(server_name, tcp).await.unwrap();
+            tls.write_all(
+                b"GET /combined HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            tls.flush().await.unwrap();
+            let mut raw = Vec::new();
+            let _ = tls.read_to_end(&mut raw).await;
+            String::from_utf8_lossy(&raw).into_owned()
+        }
+    };
+
+    // 1. Both pre-routing and post-routing allow -> both receive verified mTLS client cert and refresh cookies.
+    let resp_allow = send_mtls_get().await;
+    assert!(
+        resp_allow.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK on mTLS combined allow, got:\n{resp_allow}"
+    );
+    let resp_allow_lower = resp_allow.to_ascii_lowercase();
+    assert!(resp_allow_lower.contains("set-cookie: pre=refreshed; path=/"));
+    assert!(resp_allow_lower.contains("set-cookie: post=ok; path=/"));
+    assert_eq!(backend_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        captured.lock().await[0]
+            .headers
+            .get("x-post-verified")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+
+    // 2. Post-routing denies with 302 -> pre-routing headers still respect ADD_IF_ABSENT / OVERWRITE_IF_EXISTS / APPEND.
+    post_deny.store(true, Ordering::SeqCst);
+    let resp_deny = send_mtls_get().await;
+    assert!(
+        resp_deny.starts_with("HTTP/1.1 302 Found"),
+        "expected 302 Found on post-routing deny, got:\n{resp_deny}"
+    );
+    let resp_deny_lower = resp_deny.to_ascii_lowercase();
+    assert!(resp_deny_lower.contains("location: /post-login"));
+    assert!(!resp_deny_lower.contains("location: /fallback"));
+    assert!(resp_deny_lower.contains("x-stage: pre-updated"));
+    assert!(resp_deny_lower.contains("set-cookie: deny=1; path=/"));
+    assert!(resp_deny_lower.contains("set-cookie: pre=refreshed; path=/"));
+    assert_eq!(backend_hits.load(Ordering::SeqCst), 1);
+
+    assert_eq!(pre_certs.lock().await[0], expected_encoded_cert);
+    assert_eq!(post_certs.lock().await[0], expected_encoded_cert);
+}

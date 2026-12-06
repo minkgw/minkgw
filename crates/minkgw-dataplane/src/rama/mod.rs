@@ -2,6 +2,8 @@
 //! multi-thread tokio runtime.
 
 mod client;
+#[cfg(test)]
+mod ext_authz_tests;
 mod health;
 mod proxy;
 mod serve;
