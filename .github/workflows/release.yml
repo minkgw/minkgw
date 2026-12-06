@@ -43,6 +43,7 @@ jobs:
           [ "$chart" = "$VERSION" ] || { echo "Chart.yaml version $chart != tag $VERSION"; exit 1; }
           [ "$app" = "$VERSION" ] || { echo "Chart.yaml appVersion $app != tag $VERSION"; exit 1; }
           python3 -W error .github/scripts/test_docs_and_release_drift.py -v
+          python3 -W error .github/scripts/extract-release-notes.py "$VERSION" >/dev/null
           helm lint deploy/helm
 
   images:
@@ -163,7 +164,12 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
-          cat > /tmp/notes.md <<NOTES
+          {
+            printf '## Release Notes\n\n'
+            python3 -W error .github/scripts/extract-release-notes.py "$VERSION"
+            printf '\n'
+          } > /tmp/notes.md
+          cat >> /tmp/notes.md <<NOTES
           ## Install
 
           \`\`\`bash
@@ -175,7 +181,7 @@ jobs:
 
           Images: \`$IMAGE_NS/controller:$VERSION\`, \`$IMAGE_NS/dataplane:$VERSION\` (linux/amd64, linux/arm64).
 
-          See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/$GITHUB_REF_NAME/CHANGELOG.md) for what changed and any upgrade notes.
+          Full changelog: [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/$GITHUB_REF_NAME/CHANGELOG.md)
           NOTES
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             echo "Release $GITHUB_REF_NAME already exists; skipping creation."

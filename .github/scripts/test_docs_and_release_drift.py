@@ -486,6 +486,94 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
             "ci-checks.yml publish-badges queue: max concurrency block",
         )
 
+    def test_release_notes_extractor_and_workflow_wiring(self) -> None:
+        import subprocess
+        import sys
+        import tempfile
+
+        extractor_path = os.path.join(REPO_ROOT, ".github", "scripts", "extract-release-notes.py")
+        extractor = _load_module("extract_release_notes_drift", extractor_path)
+
+        chart_yaml = self._read("deploy", "helm", "Chart.yaml")
+        chart_version = self._require_match(
+            r"^version:\s*['\"]?([^'\"\s]+)['\"]?\s*$", chart_yaml, "Chart.yaml version", re.M
+        ).group(1)
+        changelog = self._read("CHANGELOG.md")
+
+        # Current Chart.yaml version extracts cleanly with and without a 'v' prefix.
+        current_notes = extractor.extract_release_notes(changelog, chart_version)
+        self.assertEqual(current_notes, extractor.extract_release_notes(changelog, f"v{chart_version}"))
+        self.assertTrue(current_notes.strip())
+
+        # Historical releases extract their own highlights without bleeding into neighbors.
+        notes_050 = extractor.extract_release_notes(changelog, "v0.5.0")
+        self.assertIn("GEP-5224", notes_050)
+        self.assertIn("GEP-1494", notes_050)
+        self.assertNotIn("## [0.4.2]", notes_050)
+        self.assertNotIn("Gateway API v1.7.0 conformance (140/140", notes_050)
+
+        notes_042 = extractor.extract_release_notes(changelog, "0.4.2")
+        self.assertIn("Gateway API v1.7.0 conformance", notes_042)
+        self.assertNotIn("## [0.4.1]", notes_042)
+        self.assertNotIn("Renamed project from Portus", notes_042)
+
+        notes_041 = extractor.extract_release_notes(changelog, "0.4.1")
+        self.assertIn("Renamed project from Portus", notes_041)
+        self.assertNotIn("## [0.4.0]", notes_041)
+
+        # CLI succeeds on valid version and fails closed on invalid inputs.
+        proc = subprocess.run(
+            [sys.executable, "-W", "error", extractor_path, f"v{chart_version}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, current_notes + "\n")
+
+        missing_proc = subprocess.run(
+            [sys.executable, "-W", "error", extractor_path, "99.99.99"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(missing_proc.returncode, 0)
+
+        with tempfile.NamedTemporaryFile("w", suffix=".md", encoding="utf-8", delete=False) as tf:
+            tf.write(
+                "# Changelog\n\n"
+                "## [1.2.3] - 2026-01-02\n\n"
+                "```markdown\n"
+                "## [0.9.9] - example inside fence\n"
+                "```\n\n"
+                "After fence.\n\n"
+                "## [1.2.2] - 2026-01-01\n\nPrev.\n"
+            )
+            fence_path = tf.name
+        try:
+            fence_notes = extractor.extract_release_notes(pathlib.Path(fence_path).read_text(encoding="utf-8"), "v1.2.3")
+            self.assertIn("After fence.", fence_notes)
+            self.assertIn("## [0.9.9] - example inside fence", fence_notes)
+            self.assertNotIn("Prev.", fence_notes)
+        finally:
+            os.unlink(fence_path)
+
+        with self.assertRaises(ValueError):
+            extractor.extract_release_notes("## [1.0.0] - 2026-01-01\n\n## [0.9.0] - 2025-12-31\nBody.\n", "1.0.0")
+        with self.assertRaises(ValueError):
+            extractor.extract_release_notes("## [1.0.0] - 2026-01-01\nFirst.\n## [1.0.0] - 2026-01-02\nSecond.\n", "1.0.0")
+        with self.assertRaises(ValueError):
+            extractor.extract_release_notes("## [1.0.0]\nBody.\n", "v 1.0.0")
+
+        # Verify release.yml uses extract-release-notes.py in both verify and release jobs.
+        release_wf = self._read(".github", "workflows", "release.yml")
+        invocations = re.findall(r"\.github/scripts/extract-release-notes\.py\b", release_wf)
+        self.assertGreaterEqual(
+            len(invocations),
+            2,
+            f"expected release.yml to invoke extract-release-notes.py in verify and release jobs, found {len(invocations)}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
