@@ -46,6 +46,57 @@ impl ShutdownToken {
     }
 }
 
+/// Two-mode shutdown signal for active leader tasks (reconcilers and promotion):
+///
+/// - `cancel_graceful()` (voluntary shutdown): stops watches and new work while
+///   allowing already in-flight Kubernetes writes to drain to completion.
+/// - `cancel_forceful()` (involuntary lease loss or post-timeout escalation):
+///   cancels both graceful and forceful signals so tasks abort immediately.
+#[derive(Clone, Debug, Default)]
+pub struct LeaderShutdown {
+    graceful: ShutdownToken,
+    forceful: ShutdownToken,
+}
+
+impl LeaderShutdown {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel_graceful(&self) {
+        self.graceful.cancel();
+    }
+
+    pub fn cancel_forceful(&self) {
+        self.graceful.cancel();
+        self.forceful.cancel();
+    }
+
+    pub fn is_graceful_cancelled(&self) -> bool {
+        self.graceful.is_cancelled()
+    }
+
+    pub fn is_forceful_cancelled(&self) -> bool {
+        self.forceful.is_cancelled()
+    }
+
+    pub fn graceful_token(&self) -> ShutdownToken {
+        self.graceful.clone()
+    }
+
+    pub fn forceful_token(&self) -> ShutdownToken {
+        self.forceful.clone()
+    }
+
+    pub async fn graceful_cancelled(&self) {
+        self.graceful.cancelled().await;
+    }
+
+    pub async fn forceful_cancelled(&self) {
+        self.forceful.cancelled().await;
+    }
+}
+
 /// Shared probe state reported by `:8082/healthz` and `:8082/readyz`.
 ///
 /// - Before Lease acquisition (`acquired_lease == false`), standby pods report
@@ -429,5 +480,27 @@ mod tests {
         );
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn leader_shutdown_separates_graceful_and_forceful_cancellation() {
+        let shutdown = LeaderShutdown::new();
+        assert!(!shutdown.is_graceful_cancelled());
+        assert!(!shutdown.is_forceful_cancelled());
+        assert!(!shutdown.graceful_token().is_cancelled());
+        assert!(!shutdown.forceful_token().is_cancelled());
+
+        shutdown.cancel_graceful();
+        assert!(shutdown.is_graceful_cancelled());
+        assert!(shutdown.graceful_token().is_cancelled());
+        assert!(!shutdown.is_forceful_cancelled());
+        assert!(!shutdown.forceful_token().is_cancelled());
+
+        let escalated = LeaderShutdown::new();
+        escalated.cancel_forceful();
+        assert!(escalated.is_graceful_cancelled());
+        assert!(escalated.is_forceful_cancelled());
+        assert!(escalated.graceful_token().is_cancelled());
+        assert!(escalated.forceful_token().is_cancelled());
     }
 }

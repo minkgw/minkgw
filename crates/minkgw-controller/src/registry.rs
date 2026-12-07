@@ -17,7 +17,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use kube::runtime::controller::{Action, Controller};
 use kube::runtime::reflector::store::WriterDropped;
 use kube::runtime::reflector::{self, ObjectRef, Store};
@@ -664,7 +664,7 @@ where
         ctx,
         gone,
         sync,
-        crate::health::ShutdownToken::new(),
+        crate::health::LeaderShutdown::new(),
     )
     .0
 }
@@ -678,7 +678,7 @@ pub fn spawn_with_sync_shutdown<K, R, Fut>(
     ctx: Arc<ReconcileContext>,
     gone: Option<Gone>,
     sync: ControllerSync,
-    shutdown: crate::health::ShutdownToken,
+    shutdown: crate::health::LeaderShutdown,
 ) -> (Store<K>, tokio::task::JoinHandle<()>)
 where
     K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
@@ -686,6 +686,11 @@ where
     Fut: Future<Output = Result<Action, ReconcileError>> + Send + 'static,
 {
     let reader = ctrl.store();
+    let reader_for_shutdown = reader.clone();
+    let graceful_trigger = shutdown.graceful_token();
+    let ctrl = ctrl.graceful_shutdown_on(async move {
+        graceful_trigger.cancelled().await;
+    });
 
     let sync_for_timed = sync.clone();
     let timed = move |obj: Arc<K>, ctx: Arc<ReconcileContext>| {
@@ -743,7 +748,7 @@ where
         let _closed_guard = ControllerTaskDropGuard {
             sync: sync_for_stream.clone(),
         };
-        let run_fut = ctrl.run(timed, error_policy, ctx).for_each(move |res| {
+        let mut run_fut = std::pin::pin!(ctrl.run(timed, error_policy, ctx).for_each(move |res| {
             let store = Arc::clone(&store);
             let gone = gone.clone();
             let sync = sync_for_stream.clone();
@@ -768,13 +773,31 @@ where
                     Err(e) => log::warn!("{kind} controller error: {e:?}"),
                 }
             }
-        });
+        }));
         tokio::select! {
             biased;
-            _ = shutdown.cancelled() => {
-                log::info!("{kind} controller stopping (leadership shutdown)");
+            _ = shutdown.forceful_cancelled() => {
+                log::info!("{kind} controller aborting (involuntary leadership shutdown)");
             }
-            _ = run_fut => {}
+            _ = &mut run_fut => {
+                log::info!("{kind} controller stopped cleanly");
+            }
+            _ = async {
+                shutdown.graceful_cancelled().await;
+                // If the reflector store never completed initial sync (e.g. an
+                // uninstalled optional CRD or SIGTERM during startup), kube-runtime's
+                // Runner remains blocked on `store.wait_until_ready()` because
+                // `TakeUntil` keeps the reflector Writer alive. Since this runs in
+                // the same task as `run_fut` and `TakeUntil` checks the trigger
+                // before polling the inner stream, an unready store here guarantees
+                // zero reconciliations were started or can start.
+                if reader_for_shutdown.wait_until_ready().now_or_never().is_none() {
+                    return;
+                }
+                std::future::pending::<()>().await;
+            } => {
+                log::info!("{kind} controller stopped cleanly before initial store sync");
+            }
         }
     });
 
@@ -808,7 +831,7 @@ pub fn spawn_shutdown<K, R, Fut>(
     reconcile: R,
     ctx: Arc<ReconcileContext>,
     gone: Option<Gone>,
-    shutdown: crate::health::ShutdownToken,
+    shutdown: crate::health::LeaderShutdown,
 ) -> (Store<K>, ControllerSync, tokio::task::JoinHandle<()>)
 where
     K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
