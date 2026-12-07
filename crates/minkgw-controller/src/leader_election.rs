@@ -12,8 +12,15 @@ const MAX_RENEWAL_FAILURES: u32 = 3;
 
 pub const LEADER_LABEL_KEY: &str = "minkgw.dev/leader";
 pub const FIELD_MANAGER: &str = "minkgw-leader-election";
-const DEFAULT_CONTROLLER_POD_SELECTOR: &str = "app.kubernetes.io/component=controller";
 const LABEL_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Debug, thiserror::Error)]
+#[error("leader pod {namespace}/{pod} does not match selector '{selector}'")]
+struct SelectorMismatchError {
+    namespace: String,
+    pod: String,
+    selector: String,
+}
 
 /// Configuration for leader election.
 #[derive(Clone)]
@@ -32,7 +39,7 @@ impl LeaderElectionConfig {
     /// - `LEASE_NAMESPACE` overrides the namespace (default: read from service account token)
     /// - `HOSTNAME` (falling back to `POD_NAME`) provides the holder identity (default: `unknown`)
     /// - `POD_NAME` provides the Kubernetes Pod name for leader pod label management
-    /// - `CONTROLLER_POD_SELECTOR` provides the label selector for sibling controller Pods
+    /// - `CONTROLLER_POD_SELECTOR` provides the release-scoped label selector for sibling controller Pods
     pub fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
         let non_empty = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
 
@@ -62,23 +69,47 @@ impl LeaderElectionConfig {
         })
     }
 
-    /// Pod name to label/unlabel with `minkgw.dev/leader`, or `None` when running without pod identity.
-    pub fn effective_pod_name(&self) -> Option<&str> {
-        if let Some(name) = self.pod_name.as_deref().filter(|s| !s.trim().is_empty()) {
-            return Some(name);
-        }
-        let id = self.identity.trim();
-        (!id.is_empty() && id != "unknown").then_some(id)
-    }
-
-    /// Label selector identifying all controller Pods in the release namespace.
-    pub fn effective_pod_selector(&self) -> &str {
-        self.pod_selector
+    /// Pod name and release-scoped label selector required before reading or mutating
+    /// controller Pod labels. Returns `None` if either is unset (e.g., local runs).
+    pub fn leader_label_target(&self) -> Option<(&str, &str)> {
+        let pod = self
+            .pod_name
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_CONTROLLER_POD_SELECTOR)
+            .filter(|s| !s.is_empty())?;
+        let selector = self
+            .pod_selector
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some((pod, selector))
     }
+}
+
+fn pod_matches_equality_selector(pod: &Pod, selector: &str) -> bool {
+    let Some(labels) = pod.metadata.labels.as_ref() else {
+        return false;
+    };
+    let mut terms = 0usize;
+    for raw_term in selector.split(',') {
+        let term = raw_term.trim();
+        if term.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = term.split_once('=') else {
+            return false;
+        };
+        let key = k.trim();
+        let val = v
+            .trim()
+            .strip_prefix('=')
+            .map_or_else(|| v.trim(), str::trim);
+        if key.is_empty() || labels.get(key).map(String::as_str) != Some(val) {
+            return false;
+        }
+        terms += 1;
+    }
+    terms > 0
 }
 
 fn now_micro_time() -> MicroTime {
@@ -268,22 +299,29 @@ pub async fn sync_leader_pod_label(
     client: &kube::Client,
     config: &LeaderElectionConfig,
 ) -> Result<(), kube::Error> {
-    let Some(pod_name) = config.effective_pod_name() else {
-        log::debug!("leader election: no pod identity set, skipping leader pod label sync");
+    let Some((pod_name, pod_selector)) = config.leader_label_target() else {
+        log::debug!(
+            "leader election: POD_NAME or CONTROLLER_POD_SELECTOR unset, skipping leader pod label sync"
+        );
         return Ok(());
     };
 
     let pods: Api<Pod> = Api::namespaced(client.clone(), &config.namespace);
+    let self_pod = with_write_timeout("get leader pod", pods.get(pod_name)).await?;
+    if !pod_matches_equality_selector(&self_pod, pod_selector) {
+        return Err(kube::Error::Service(Box::new(SelectorMismatchError {
+            namespace: config.namespace.clone(),
+            pod: pod_name.to_string(),
+            selector: pod_selector.to_string(),
+        })));
+    }
+
     let pp = PatchParams {
         field_manager: Some(FIELD_MANAGER.to_string()),
         ..Default::default()
     };
 
-    let selector = format!(
-        "{},{}=true",
-        config.effective_pod_selector(),
-        LEADER_LABEL_KEY
-    );
+    let selector = format!("{},{}=true", pod_selector, LEADER_LABEL_KEY);
     let labeled = with_write_timeout(
         "list stale leader pods",
         pods.list(&ListParams::default().labels(&selector)),
@@ -332,6 +370,10 @@ pub async fn sync_leader_pod_label(
         }
     }
 
+    if let Some(err) = first_stale_err {
+        return Err(err);
+    }
+
     let set_patch = serde_json::json!({
         "metadata": {
             "labels": {
@@ -351,15 +393,12 @@ pub async fn sync_leader_pod_label(
         pod_name
     );
 
-    if let Some(err) = first_stale_err {
-        return Err(err);
-    }
     Ok(())
 }
 
 /// Remove `minkgw.dev/leader` from the active Pod during shutdown or leadership loss.
 pub async fn clear_leader_pod_label(client: &kube::Client, config: &LeaderElectionConfig) {
-    let Some(pod_name) = config.effective_pod_name() else {
+    let Some((pod_name, _)) = config.leader_label_target() else {
         return;
     };
     let pods: Api<Pod> = Api::namespaced(client.clone(), &config.namespace);
@@ -556,11 +595,7 @@ mod tests {
         assert_eq!(config.lease_name, "minkgw-controller");
         assert_eq!(config.namespace, "default");
         assert_eq!(config.identity, "unknown");
-        assert_eq!(config.effective_pod_name(), None);
-        assert_eq!(
-            config.effective_pod_selector(),
-            DEFAULT_CONTROLLER_POD_SELECTOR
-        );
+        assert_eq!(config.leader_label_target(), None);
     }
 
     #[test]
@@ -577,32 +612,91 @@ mod tests {
         assert_eq!(config.lease_name, "my-lease");
         assert_eq!(config.namespace, "kube-system");
         assert_eq!(config.identity, "controller-pod-abc123");
-        assert_eq!(config.effective_pod_name(), Some("explicit-pod"));
         assert_eq!(
-            config.effective_pod_selector(),
-            "app.kubernetes.io/name=minkgw,app.kubernetes.io/component=controller"
+            config.leader_label_target(),
+            Some((
+                "explicit-pod",
+                "app.kubernetes.io/name=minkgw,app.kubernetes.io/component=controller"
+            ))
         );
     }
 
     #[test]
-    fn test_effective_pod_name_falls_back_to_identity_only_when_known() {
-        let with_host = LeaderElectionConfig {
+    fn test_leader_label_target_requires_both_pod_name_and_selector() {
+        let make = |pod_name: Option<&str>, pod_selector: Option<&str>| LeaderElectionConfig {
             lease_name: "l".into(),
             namespace: "ns".into(),
             identity: "ctrl-0".into(),
-            pod_name: None,
-            pod_selector: None,
+            pod_name: pod_name.map(str::to_string),
+            pod_selector: pod_selector.map(str::to_string),
         };
-        assert_eq!(with_host.effective_pod_name(), Some("ctrl-0"));
 
-        let unknown = LeaderElectionConfig {
-            lease_name: "l".into(),
-            namespace: "ns".into(),
-            identity: "unknown".into(),
-            pod_name: None,
-            pod_selector: None,
+        assert_eq!(make(None, None).leader_label_target(), None);
+        assert_eq!(make(Some("ctrl-0"), None).leader_label_target(), None);
+        assert_eq!(
+            make(None, Some("app.kubernetes.io/component=controller")).leader_label_target(),
+            None
+        );
+        assert_eq!(
+            make(Some("  "), Some("app.kubernetes.io/component=controller")).leader_label_target(),
+            None
+        );
+        assert_eq!(make(Some("ctrl-0"), Some("  ")).leader_label_target(), None);
+        assert_eq!(
+            make(
+                Some(" ctrl-0 "),
+                Some(" app.kubernetes.io/component=controller ")
+            )
+            .leader_label_target(),
+            Some(("ctrl-0", "app.kubernetes.io/component=controller"))
+        );
+    }
+
+    #[test]
+    fn test_pod_matches_equality_selector() {
+        use std::collections::BTreeMap;
+
+        let mut labels = BTreeMap::new();
+        labels.insert("app.kubernetes.io/name".to_string(), "minkgw".to_string());
+        labels.insert(
+            "app.kubernetes.io/component".to_string(),
+            "controller".to_string(),
+        );
+        labels.insert(
+            "app.kubernetes.io/instance".to_string(),
+            "release-a".to_string(),
+        );
+
+        let pod_with_labels = Pod {
+            metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                labels: Some(labels),
+                ..Default::default()
+            },
+            ..Default::default()
         };
-        assert_eq!(unknown.effective_pod_name(), None);
+        let pod_without_labels = Pod::default();
+
+        assert!(pod_matches_equality_selector(
+            &pod_with_labels,
+            "app.kubernetes.io/name=minkgw,app.kubernetes.io/component=controller"
+        ));
+        assert!(pod_matches_equality_selector(
+            &pod_with_labels,
+            "app.kubernetes.io/instance==release-a, app.kubernetes.io/component=controller"
+        ));
+        assert!(!pod_matches_equality_selector(
+            &pod_with_labels,
+            "app.kubernetes.io/instance=release-b,app.kubernetes.io/component=controller"
+        ));
+        assert!(!pod_matches_equality_selector(
+            &pod_with_labels,
+            "app.kubernetes.io/instance!=release-b"
+        ));
+        assert!(!pod_matches_equality_selector(&pod_with_labels, " , "));
+        assert!(!pod_matches_equality_selector(
+            &pod_without_labels,
+            "app.kubernetes.io/component=controller"
+        ));
     }
 
     #[test]
@@ -709,6 +803,30 @@ mod tests {
                 let path = req.uri().path().to_string();
                 let query = req.uri().query().unwrap_or("").to_string();
 
+                if method == http::Method::GET
+                    && path == "/api/v1/namespaces/minkgw-system/pods/ctrl-self"
+                {
+                    let self_pod = serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "Pod",
+                        "metadata": {
+                            "name": "ctrl-self",
+                            "namespace": "minkgw-system",
+                            "labels": {
+                                "app.kubernetes.io/name": "minkgw",
+                                "app.kubernetes.io/component": "controller"
+                            }
+                        }
+                    });
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                        http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&self_pod).unwrap()))
+                            .unwrap(),
+                    );
+                }
+
                 if method == http::Method::GET && path == "/api/v1/namespaces/minkgw-system/pods" {
                     queries_srv.lock().unwrap().push(query);
                     let list = serde_json::json!({
@@ -723,6 +841,7 @@ mod tests {
                                     "name": "ctrl-stale",
                                     "namespace": "minkgw-system",
                                     "labels": {
+                                        "app.kubernetes.io/name": "minkgw",
                                         "app.kubernetes.io/component": "controller",
                                         "minkgw.dev/leader": "true"
                                     }
@@ -735,6 +854,7 @@ mod tests {
                                     "name": "ctrl-self",
                                     "namespace": "minkgw-system",
                                     "labels": {
+                                        "app.kubernetes.io/name": "minkgw",
                                         "app.kubernetes.io/component": "controller",
                                         "minkgw.dev/leader": "true"
                                     }
@@ -742,13 +862,11 @@ mod tests {
                             }
                         ]
                     });
-                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                        http::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/json")
-                            .body(Body::from(serde_json::to_vec(&list).unwrap()))
-                            .unwrap(),
-                    );
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&list).unwrap()))
+                        .unwrap());
                 }
 
                 if method == http::Method::PATCH {
@@ -848,6 +966,263 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_leader_pod_label_aborts_before_labeling_self_on_sibling_patch_error() {
+        use kube::client::Body;
+        use std::sync::{Arc, Mutex};
+
+        let patch_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let patch_paths_srv = Arc::clone(&patch_paths);
+
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let patch_paths_srv = Arc::clone(&patch_paths_srv);
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+
+                if method == http::Method::GET
+                    && path == "/api/v1/namespaces/minkgw-system/pods/ctrl-self"
+                {
+                    let self_pod = serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "Pod",
+                        "metadata": {
+                            "name": "ctrl-self",
+                            "namespace": "minkgw-system",
+                            "labels": {
+                                "app.kubernetes.io/component": "controller"
+                            }
+                        }
+                    });
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                        http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&self_pod).unwrap()))
+                            .unwrap(),
+                    );
+                }
+
+                if method == http::Method::GET && path == "/api/v1/namespaces/minkgw-system/pods" {
+                    let list = serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "PodList",
+                        "metadata": { "resourceVersion": "1" },
+                        "items": [
+                            {
+                                "apiVersion": "v1",
+                                "kind": "Pod",
+                                "metadata": {
+                                    "name": "ctrl-stale",
+                                    "namespace": "minkgw-system",
+                                    "labels": {
+                                        "app.kubernetes.io/component": "controller",
+                                        "minkgw.dev/leader": "true"
+                                    }
+                                }
+                            }
+                        ]
+                    });
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&list).unwrap()))
+                        .unwrap());
+                }
+
+                if method == http::Method::PATCH {
+                    patch_paths_srv.lock().unwrap().push(path.clone());
+                    let err_status = serde_json::json!({
+                        "kind": "Status",
+                        "apiVersion": "v1",
+                        "status": "Failure",
+                        "reason": "InternalError",
+                        "message": "simulated sibling patch failure",
+                        "code": 500
+                    });
+                    return Ok(http::Response::builder()
+                        .status(500)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&err_status).unwrap()))
+                        .unwrap());
+                }
+
+                panic!("unexpected API request: {method} {path}");
+            }
+        });
+
+        let client = kube::Client::new(svc, "minkgw-system");
+        let cfg = LeaderElectionConfig {
+            lease_name: DEFAULT_LEASE_NAME.into(),
+            namespace: "minkgw-system".into(),
+            identity: "ctrl-self".into(),
+            pod_name: Some("ctrl-self".into()),
+            pod_selector: Some("app.kubernetes.io/component=controller".into()),
+        };
+
+        let err = sync_leader_pod_label(&client, &cfg)
+            .await
+            .expect_err("sibling patch failure must fail sync");
+        assert!(
+            matches!(err, kube::Error::Api(ref ae) if ae.code == 500),
+            "expected API 500 error, got {err:?}"
+        );
+        let paths = patch_paths.lock().unwrap();
+        assert_eq!(
+            paths.as_slice(),
+            ["/api/v1/namespaces/minkgw-system/pods/ctrl-stale"],
+            "must NOT patch self after sibling cleanup error"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_run_without_pod_name_or_selector_makes_zero_pod_api_calls() {
+        use kube::client::Body;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let calls_srv = Arc::clone(&calls_srv);
+            async move {
+                calls_srv.fetch_add(1, Ordering::SeqCst);
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                Err::<http::Response<Body>, Box<dyn std::error::Error + Send + Sync>>(
+                    format!("unexpected API call in local run: {method} {path}").into(),
+                )
+            }
+        });
+
+        let client = kube::Client::new(svc, "minkgw-system");
+        for (pod_name, pod_selector) in [
+            (None, None),
+            (Some("ctrl-0".to_string()), None),
+            (
+                None,
+                Some("app.kubernetes.io/component=controller".to_string()),
+            ),
+            (
+                Some("  ".to_string()),
+                Some("app.kubernetes.io/component=controller".to_string()),
+            ),
+        ] {
+            let cfg = LeaderElectionConfig {
+                lease_name: DEFAULT_LEASE_NAME.into(),
+                namespace: "minkgw-system".into(),
+                identity: "dev-host".into(),
+                pod_name,
+                pod_selector,
+            };
+            sync_leader_pod_label(&client, &cfg).await.unwrap();
+            clear_leader_pod_label(&client, &cfg).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn sync_leader_pod_label_aborts_before_touching_siblings_when_self_pod_missing_or_mismatched()
+     {
+        use kube::client::Body;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Copy)]
+        enum Mode {
+            MissingSelf,
+            MismatchedSelf,
+        }
+
+        for mode in [Mode::MissingSelf, Mode::MismatchedSelf] {
+            let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let reqs_srv = Arc::clone(&requests);
+
+            let svc = tower::service_fn(move |req: http::Request<Body>| {
+                let reqs_srv = Arc::clone(&reqs_srv);
+                async move {
+                    let method = req.method().clone();
+                    let path = req.uri().path().to_string();
+                    reqs_srv.lock().unwrap().push(format!("{method} {path}"));
+
+                    if method == http::Method::GET
+                        && path == "/api/v1/namespaces/minkgw-system/pods/ctrl-self"
+                    {
+                        match mode {
+                            Mode::MissingSelf => {
+                                let status = serde_json::json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Failure",
+                                    "reason": "NotFound",
+                                    "code": 404
+                                });
+                                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                                    http::Response::builder()
+                                        .status(404)
+                                        .header("content-type", "application/json")
+                                        .body(Body::from(serde_json::to_vec(&status).unwrap()))
+                                        .unwrap(),
+                                );
+                            }
+                            Mode::MismatchedSelf => {
+                                let pod = serde_json::json!({
+                                    "apiVersion": "v1",
+                                    "kind": "Pod",
+                                    "metadata": {
+                                        "name": "ctrl-self",
+                                        "namespace": "minkgw-system",
+                                        "labels": {
+                                            "app.kubernetes.io/component": "controller",
+                                            "app.kubernetes.io/instance": "other-release"
+                                        }
+                                    }
+                                });
+                                return Ok(http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/json")
+                                    .body(Body::from(serde_json::to_vec(&pod).unwrap()))
+                                    .unwrap());
+                            }
+                        }
+                    }
+
+                    panic!("must not list or patch siblings: {method} {path}");
+                }
+            });
+
+            let client = kube::Client::new(svc, "minkgw-system");
+            let cfg = LeaderElectionConfig {
+                lease_name: DEFAULT_LEASE_NAME.into(),
+                namespace: "minkgw-system".into(),
+                identity: "ctrl-self".into(),
+                pod_name: Some("ctrl-self".into()),
+                pod_selector: Some(
+                    "app.kubernetes.io/instance=minkgw,app.kubernetes.io/component=controller"
+                        .into(),
+                ),
+            };
+
+            let err = sync_leader_pod_label(&client, &cfg)
+                .await
+                .expect_err("missing or mismatched self pod must fail before touching siblings");
+            match mode {
+                Mode::MissingSelf => {
+                    assert!(matches!(err, kube::Error::Api(ae) if ae.code == 404));
+                }
+                Mode::MismatchedSelf => {
+                    assert!(matches!(err, kube::Error::Service(_)));
+                }
+            }
+            assert_eq!(
+                requests.lock().unwrap().as_slice(),
+                ["GET /api/v1/namespaces/minkgw-system/pods/ctrl-self"]
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn clear_leader_pod_label_removes_label_and_ignores_404() {
         use kube::client::Body;
         use std::sync::{
@@ -913,7 +1288,7 @@ mod tests {
             namespace: "minkgw-system".into(),
             identity: "ctrl-0".into(),
             pod_name: Some("ctrl-0".into()),
-            pod_selector: None,
+            pod_selector: Some("app.kubernetes.io/component=controller".into()),
         };
 
         // Call 1: 200 OK

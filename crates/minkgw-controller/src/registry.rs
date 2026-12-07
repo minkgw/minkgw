@@ -8,22 +8,235 @@
 //! behaviour is limited to the reconcile function, the watches a caller adds
 //! to the `Controller` before passing it in, and the [`Gone`] eviction hook.
 
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use futures::StreamExt;
 use kube::runtime::controller::{Action, Controller};
+use kube::runtime::reflector::store::WriterDropped;
 use kube::runtime::reflector::{self, ObjectRef, Store};
 use kube::runtime::{WatchStreamExt, watcher};
 use kube::{Api, Resource, ResourceExt};
 use serde::de::DeserializeOwned;
+use tokio::sync::Notify;
 
 use crate::reconcilers::{ReconcileContext, ReconcileError};
 use crate::store::{ConfigStore, NamespacedName};
+
+/// Error surfaced when waiting for a controller's initial cache and reconciles.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SyncError {
+    #[error("{0} reflector store closed before completing initial list")]
+    ReflectorClosed(&'static str),
+    #[error("{0} controller task stopped before initial reconciles settled")]
+    ControllerClosed(&'static str),
+}
+
+trait ErasedStore: Send + Sync {
+    fn wait_until_ready<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), WriterDropped>> + Send + 'a>>;
+    fn live_keys(&self) -> HashSet<(Option<String>, String)>;
+}
+
+impl<K> ErasedStore for Store<K>
+where
+    K: Resource<DynamicType = ()> + Clone + Send + Sync + 'static,
+{
+    fn wait_until_ready<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), WriterDropped>> + Send + 'a>> {
+        Box::pin(self.wait_until_ready())
+    }
+
+    fn live_keys(&self) -> HashSet<(Option<String>, String)> {
+        self.state()
+            .iter()
+            .map(|obj| (obj.namespace(), obj.name_any()))
+            .collect()
+    }
+}
+
+struct ControllerSyncInner {
+    kind: &'static str,
+    store: Box<dyn ErasedStore>,
+    has_event_stream: bool,
+    clock: AtomicU64,
+    in_flight: AtomicUsize,
+    settled_at: DashMap<(Option<String>, String), u64>,
+    needed_after: DashMap<(Option<String>, String), u64>,
+    last_event_seq: AtomicU64,
+    closed: AtomicBool,
+    notify: Notify,
+}
+
+/// Tracks reflector sync and initial + triggered reconcile convergence for one controller kind.
+#[derive(Clone)]
+pub struct ControllerSync {
+    inner: Arc<ControllerSyncInner>,
+}
+
+impl ControllerSync {
+    pub fn new<K>(kind: &'static str, store: Store<K>, has_event_stream: bool) -> Self
+    where
+        K: Resource<DynamicType = ()> + Clone + Send + Sync + 'static,
+    {
+        Self {
+            inner: Arc::new(ControllerSyncInner {
+                kind,
+                store: Box::new(store),
+                has_event_stream,
+                clock: AtomicU64::new(1),
+                in_flight: AtomicUsize::new(0),
+                settled_at: DashMap::new(),
+                needed_after: DashMap::new(),
+                last_event_seq: AtomicU64::new(0),
+                closed: AtomicBool::new(false),
+                notify: Notify::new(),
+            }),
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        self.inner.kind
+    }
+
+    pub fn next_tick(&self) -> u64 {
+        self.inner.clock.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn mark_needed(&self, ns: Option<String>, name: String) {
+        let tick = self.next_tick();
+        self.inner
+            .needed_after
+            .entry((ns, name))
+            .and_modify(|v| {
+                if tick > *v {
+                    *v = tick;
+                }
+            })
+            .or_insert(tick);
+        self.inner.notify.notify_waiters();
+    }
+
+    pub fn mark_event_seq(&self, seq: u64) {
+        self.inner.last_event_seq.fetch_max(seq, Ordering::AcqRel);
+        self.inner.notify.notify_waiters();
+    }
+
+    pub fn record_settled(&self, key: (Option<String>, String), tick: u64) {
+        self.inner
+            .settled_at
+            .entry(key)
+            .and_modify(|v| {
+                if tick > *v {
+                    *v = tick;
+                }
+            })
+            .or_insert(tick);
+        self.inner.notify.notify_waiters();
+    }
+
+    pub fn mark_closed(&self) {
+        self.inner.closed.store(true, Ordering::Release);
+        self.inner.notify.notify_waiters();
+    }
+
+    /// Wait until the reflector completes its initial LIST (`InitDone`) and return
+    /// the live object keys present in the reflector store at that moment.
+    pub async fn wait_reflector_ready(
+        &self,
+    ) -> Result<HashSet<(Option<String>, String)>, SyncError> {
+        self.inner
+            .store
+            .wait_until_ready()
+            .await
+            .map_err(|_| SyncError::ReflectorClosed(self.inner.kind))?;
+        Ok(self.inner.store.live_keys())
+    }
+
+    /// Wait until every live key in `initial_keys` (and any live key marked needed by
+    /// dependency events up to `min_event_seq`) has finished reconciling and no
+    /// reconciles for this kind remain in flight.
+    pub async fn wait_settled(
+        &self,
+        initial_keys: &HashSet<(Option<String>, String)>,
+        min_event_seq: u64,
+    ) -> Result<(), SyncError> {
+        loop {
+            let notified = self.inner.notify.notified();
+            if self.inner.closed.load(Ordering::Acquire) {
+                return Err(SyncError::ControllerClosed(self.inner.kind));
+            }
+            let event_caught_up = !self.inner.has_event_stream
+                || self.inner.last_event_seq.load(Ordering::Acquire) >= min_event_seq;
+            if event_caught_up && self.inner.in_flight.load(Ordering::Acquire) == 0 {
+                let live = self.inner.store.live_keys();
+                let mut all_settled = initial_keys.iter().all(|k| {
+                    if !live.contains(k) {
+                        return true;
+                    }
+                    let req = self.inner.needed_after.get(k).map_or(1, |v| (*v).max(1));
+                    self.inner.settled_at.get(k).is_some_and(|s| *s >= req)
+                });
+                if all_settled {
+                    for entry in self.inner.needed_after.iter() {
+                        let k = entry.key();
+                        if !live.contains(k) {
+                            continue;
+                        }
+                        let req = (*entry.value()).max(1);
+                        if !self.inner.settled_at.get(k).is_some_and(|s| *s >= req) {
+                            all_settled = false;
+                            break;
+                        }
+                    }
+                }
+                if all_settled {
+                    return Ok(());
+                }
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+    }
+}
+
+struct InFlightGuard {
+    sync: ControllerSync,
+}
+
+impl InFlightGuard {
+    fn enter(sync: ControllerSync) -> Self {
+        sync.inner.in_flight.fetch_add(1, Ordering::AcqRel);
+        Self { sync }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.sync.inner.in_flight.fetch_sub(1, Ordering::AcqRel);
+        self.sync.inner.notify.notify_waiters();
+    }
+}
+
+struct ControllerTaskDropGuard {
+    sync: ControllerSync,
+}
+
+impl Drop for ControllerTaskDropGuard {
+    fn drop(&mut self) {
+        self.sync.mark_closed();
+    }
+}
 
 /// Requeue after a failed reconcile. One value for every kind: the API server
 /// or a dependency was unavailable, and thirty seconds is long enough not to
@@ -264,16 +477,15 @@ where
     })
 }
 
-/// Run `ctrl` for `kind` with the shared policies and return its reflector
-/// store. `ctrl` arrives with its watches already attached; `gone` says how to
-/// evict a deleted object from the [`ConfigStore`] (None: nothing cached by
-/// key, or eviction handled elsewhere).
-pub fn spawn<K, R, Fut>(
+/// Run `ctrl` for `kind` with the shared policies using a pre-constructed
+/// [`ControllerSync`] handle and return its reflector store.
+pub fn spawn_with_sync<K, R, Fut>(
     kind: &'static str,
     ctrl: Controller<K>,
     reconcile: R,
     ctx: Arc<ReconcileContext>,
     gone: Option<Gone>,
+    sync: ControllerSync,
 ) -> Store<K>
 where
     K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
@@ -282,17 +494,27 @@ where
 {
     let reader = ctrl.store();
 
+    let sync_for_timed = sync.clone();
     let timed = move |obj: Arc<K>, ctx: Arc<ReconcileContext>| {
+        let sync = sync_for_timed.clone();
+        let guard = InFlightGuard::enter(sync.clone());
+        let key = (obj.namespace(), obj.name_any());
+        let started_tick = sync.next_tick();
         let started = Instant::now();
         let label = format!("{}/{}", obj.namespace().unwrap_or_default(), obj.name_any());
         let fut = reconcile(obj, ctx);
         async move {
+            let _guard = guard;
             let result = fut.await;
             let took = started.elapsed();
             STATS.record(kind, took, result.is_err());
             if took > SLOW_RECONCILE {
                 log::warn!("{kind} {label}: reconcile took {took:?}");
             }
+            if result.is_ok() || result.as_ref().is_err_and(is_not_found) {
+                sync.record_settled(key, started_tick);
+            }
+            drop(_guard);
             result
         }
     };
@@ -321,29 +543,59 @@ where
         };
 
     let store = Arc::clone(&ctx.store);
-    tokio::spawn(ctrl.run(timed, error_policy, ctx).for_each(move |res| {
-        let store = Arc::clone(&store);
-        let gone = gone.clone();
-        async move {
-            match res {
-                Ok(o) => log::debug!("reconciled {kind}: {:?}", o),
-                Err(kube::runtime::controller::Error::ObjectNotFound(obj_ref)) => {
-                    if let Some(evict) = gone.as_ref()
-                        && evict(&store, obj_ref.namespace.as_deref(), &obj_ref.name)
-                    {
-                        log::info!(
-                            "{kind} {}/{}: removed from store (object deleted)",
-                            obj_ref.namespace.unwrap_or_default(),
-                            obj_ref.name
-                        );
+    let sync_for_stream = sync.clone();
+    tokio::spawn(async move {
+        let _closed_guard = ControllerTaskDropGuard {
+            sync: sync_for_stream.clone(),
+        };
+        ctrl.run(timed, error_policy, ctx)
+            .for_each(move |res| {
+                let store = Arc::clone(&store);
+                let gone = gone.clone();
+                let sync = sync_for_stream.clone();
+                async move {
+                    match res {
+                        Ok(o) => log::debug!("reconciled {kind}: {:?}", o),
+                        Err(kube::runtime::controller::Error::ObjectNotFound(obj_ref)) => {
+                            let tick = sync.next_tick();
+                            if let Some(evict) = gone.as_ref()
+                                && evict(&store, obj_ref.namespace.as_deref(), &obj_ref.name)
+                            {
+                                log::info!(
+                                    "{kind} {}/{}: removed from store (object deleted)",
+                                    obj_ref.namespace.as_deref().unwrap_or_default(),
+                                    obj_ref.name
+                                );
+                            }
+                            sync.record_settled((obj_ref.namespace, obj_ref.name), tick);
+                        }
+                        Err(e) => log::warn!("{kind} controller error: {e:?}"),
                     }
                 }
-                Err(e) => log::warn!("{kind} controller error: {e:?}"),
-            }
-        }
-    }));
+            })
+            .await;
+    });
 
     reader
+}
+
+/// Run `ctrl` for `kind` with the shared policies and return its reflector
+/// store plus its [`ControllerSync`] readiness handle.
+pub fn spawn<K, R, Fut>(
+    kind: &'static str,
+    ctrl: Controller<K>,
+    reconcile: R,
+    ctx: Arc<ReconcileContext>,
+    gone: Option<Gone>,
+) -> (Store<K>, ControllerSync)
+where
+    K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
+    R: Fn(Arc<K>, Arc<ReconcileContext>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Action, ReconcileError>> + Send + 'static,
+{
+    let sync = ControllerSync::new(kind, ctrl.store(), false);
+    let reader = spawn_with_sync(kind, ctrl, reconcile, ctx, gone, sync.clone());
+    (reader, sync)
 }
 
 #[cfg(test)]

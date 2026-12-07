@@ -11,8 +11,8 @@
 //! what replaced the timed requeues.
 //!
 //! The mapping functions are pure (event + the controller's reflector contents
-//! → object refs) so they are unit-tested here; [`on_events`] adapts one of
-//! them to the stream `Controller::reconcile_on` wants.
+//! → object refs) so they are unit-tested here; [`on_events_tracked`] adapts
+//! one of them to the stream `Controller::reconcile_on` wants.
 
 use std::sync::Arc;
 
@@ -27,44 +27,70 @@ use crate::gateway_types::{
 };
 use crate::store::{ConfigStore, Event, NamespacedName, ParentKind};
 
-/// Subscribe a controller to the store's events. `map` names the objects an
-/// event affects (given the controller's own reflector, so no API calls); a
-/// subscriber that lagged behind the bus re-reconciles everything it owns.
-pub fn on_events<K, F>(
-    store: &ConfigStore,
+/// Subscribe a controller to the store's events, marking affected object keys in
+/// `sync` and advancing `sync`'s processed event sequence so startup promotion
+/// waits for dependent reconciles to converge before publishing readiness.
+pub fn on_events_tracked<K, F>(
+    store: &Arc<ConfigStore>,
     reader: Store<K>,
+    sync: crate::registry::ControllerSync,
     map: F,
 ) -> impl Stream<Item = ObjectRef<K>> + Send + 'static
 where
     K: Resource<DynamicType = ()> + Clone + Send + Sync + 'static,
     F: Fn(&Event, &Store<K>) -> Vec<ObjectRef<K>> + Send + Sync + 'static,
 {
-    let rx = store.events.subscribe();
-    futures::stream::unfold((rx, reader, map), |(mut rx, reader, map)| async move {
-        loop {
-            let refs = match rx.recv().await {
-                Ok(event) => map(&event, &reader),
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    log::warn!(
-                        "{}: {n} store events missed; re-reconciling every object",
-                        std::any::type_name::<K>()
-                            .rsplit("::")
-                            .next()
-                            .unwrap_or("controller")
-                    );
-                    reader
-                        .state()
-                        .iter()
-                        .map(|o| ObjectRef::from_obj(o.as_ref()))
-                        .collect()
+    let (initial_seq, rx) = store.subscribe_sequenced_events();
+    sync.mark_event_seq(initial_seq);
+    let store = Arc::clone(store);
+    futures::stream::unfold(
+        (rx, store, reader, sync, map),
+        |(mut rx, store, reader, sync, map)| async move {
+            loop {
+                match rx.recv().await {
+                    Ok((seq, event)) => {
+                        let refs = map(&event, &reader);
+                        for r in &refs {
+                            sync.mark_needed(r.namespace.clone(), r.name.clone());
+                        }
+                        sync.mark_event_seq(seq);
+                        if !refs.is_empty() {
+                            return Some((
+                                futures::stream::iter(refs),
+                                (rx, store, reader, sync, map),
+                            ));
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        log::warn!(
+                            "{}: {n} store events missed; re-reconciling every object",
+                            std::any::type_name::<K>()
+                                .rsplit("::")
+                                .next()
+                                .unwrap_or("controller")
+                        );
+                        let seq = store.event_seq();
+                        let refs: Vec<ObjectRef<K>> = reader
+                            .state()
+                            .iter()
+                            .map(|o| ObjectRef::from_obj(o.as_ref()))
+                            .collect();
+                        for r in &refs {
+                            sync.mark_needed(r.namespace.clone(), r.name.clone());
+                        }
+                        sync.mark_event_seq(seq);
+                        if !refs.is_empty() {
+                            return Some((
+                                futures::stream::iter(refs),
+                                (rx, store, reader, sync, map),
+                            ));
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
                 }
-                Err(broadcast::error::RecvError::Closed) => return None,
-            };
-            if !refs.is_empty() {
-                return Some((futures::stream::iter(refs), (rx, reader, map)));
             }
-        }
-    })
+        },
+    )
     .flatten()
 }
 
@@ -919,13 +945,44 @@ mod tests {
 
     #[tokio::test]
     async fn on_events_maps_events_and_skips_empty_results() {
-        use kube::runtime::reflector::store;
+        use kube::runtime::reflector::store::Writer;
+        use kube::runtime::watcher;
+        use std::collections::HashSet;
+
         let store_ = Arc::new(ConfigStore::new());
-        let (reader, _writer) = store::store::<HTTPRoute>();
-        let stream = on_events(&store_, reader, |event, _| match event {
+        // Simulate an event published by an already-running controller before
+        // this dependent controller subscribes during startup.
+        store_.publish(Event::Namespace("pre-subscription".into()));
+        assert_eq!(store_.event_seq(), 1);
+
+        let mut writer = Writer::<HTTPRoute>::default();
+        let route: HTTPRoute = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": { "namespace": "infra", "name": "r" },
+            "spec": {}
+        }))
+        .unwrap();
+        writer.apply_watcher_event(&watcher::Event::Init);
+        writer.apply_watcher_event(&watcher::Event::InitApply(route));
+        writer.apply_watcher_event(&watcher::Event::InitDone);
+        let reader = writer.as_reader();
+
+        let sync = crate::registry::ControllerSync::new("HTTPRoute", reader.clone(), true);
+        let stream = on_events_tracked(&store_, reader, sync.clone(), |event, _| match event {
             Event::Gateway(gw) => vec![ObjectRef::<HTTPRoute>::new("r").within(&gw.namespace)],
             _ => Vec::new(),
         });
+
+        // Pre-subscription event_seq=1 must not block wait_settled for an empty initial set.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            sync.wait_settled(&HashSet::new(), 1),
+        )
+        .await
+        .expect("initial_seq must prevent startup deadlock")
+        .unwrap();
+
         let mut stream = Box::pin(stream);
         store_.publish(Event::Namespace("ignored".into()));
         store_.publish(Event::Gateway(nn("infra", "gw")));
@@ -935,6 +992,27 @@ mod tests {
             .expect("stream open");
         assert_eq!(got.name, "r");
         assert_eq!(got.namespace.as_deref(), Some("infra"));
+
+        let cur_seq = store_.event_seq();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(80),
+                sync.wait_settled(&HashSet::new(), cur_seq),
+            )
+            .await
+            .is_err(),
+            "wait_settled must block until triggered object r settles"
+        );
+
+        let tick = sync.next_tick();
+        sync.record_settled((Some("infra".to_string()), "r".to_string()), tick);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            sync.wait_settled(&HashSet::new(), cur_seq),
+        )
+        .await
+        .expect("wait_settled must finish once r settles")
+        .unwrap();
     }
 
     #[test]

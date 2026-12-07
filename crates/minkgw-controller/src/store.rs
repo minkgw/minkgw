@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, watch};
 
 use minkgw_types::BackendEndpoint;
 
@@ -55,6 +55,11 @@ pub struct ConfigStore {
     /// Content fingerprint of the last compiled config. Stable across
     /// controller restarts and instances: identical content => identical value.
     pub compiled_fingerprint: AtomicU64,
+    /// Monotonic compile barrier counter bumped by [`ConfigStore::request_compile`].
+    pub compile_requested: AtomicU64,
+    /// Broadcasts the highest `compile_requested` sequence observed before a
+    /// completed compilation pass (even when fingerprint is unchanged).
+    compile_completed_tx: watch::Sender<u64>,
     /// Fingerprint of each Gateway's slice of the last compiled config
     /// (`compiler::scope_config`), for per-Gateway Programmed decisions.
     pub compiled_gateway_fingerprints: DashMap<NamespacedName, u64>,
@@ -74,6 +79,13 @@ pub struct ConfigStore {
     /// nothing has changed since the last one. Starts `true` so the first tick
     /// always produces a config.
     pub dirty: AtomicBool,
+    /// Monotonic counter of store dependency events published via [`ConfigStore::publish`].
+    pub event_seq: AtomicU64,
+    /// Serializes `event_seq` allocation with `sequenced_events` broadcast and
+    /// subscription creation so delivery order matches sequence order.
+    event_publish_lock: std::sync::Mutex<()>,
+    /// Sequenced copy of `events` for convergence tracking (`registry`/`triggers`).
+    sequenced_events: broadcast::Sender<(u64, Event)>,
     /// Dependency events: published by a reconciler right after it has written
     /// the store, consumed by the controllers whose objects derive status from
     /// that state (see `triggers`). Publishing after the write is what makes a
@@ -183,11 +195,16 @@ impl ConfigStore {
             namespace_labels: DashMap::new(),
             compiled_version: AtomicU64::new(0),
             compiled_fingerprint: AtomicU64::new(0),
+            compile_requested: AtomicU64::new(0),
+            compile_completed_tx: watch::channel(0).0,
             compiled_gateway_fingerprints: DashMap::new(),
             superseded_slices: DashMap::new(),
             data_plane_applied: DashMap::new(),
             change_notify: Notify::new(),
             dirty: AtomicBool::new(true),
+            event_seq: AtomicU64::new(0),
+            event_publish_lock: std::sync::Mutex::new(()),
+            sequenced_events: broadcast::channel(EVENT_CAPACITY).0,
             events: broadcast::channel(EVENT_CAPACITY).0,
         }
     }
@@ -198,6 +215,31 @@ impl ConfigStore {
         self.change_notify.notify_one();
     }
 
+    /// Request a fresh compilation pass after prior store writes and return the
+    /// barrier sequence number acknowledged once that compile finishes.
+    pub fn request_compile(&self) -> u64 {
+        let seq = self.compile_requested.fetch_add(1, Ordering::AcqRel) + 1;
+        self.notify_change();
+        seq
+    }
+
+    /// Publish completion of any compile request up through `seq`.
+    pub fn mark_compile_completed(&self, seq: u64) {
+        self.compile_completed_tx.send_if_modified(|cur| {
+            if seq > *cur {
+                *cur = seq;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Subscribe to compilation pass completion sequence numbers.
+    pub fn subscribe_compile_completed(&self) -> watch::Receiver<u64> {
+        self.compile_completed_tx.subscribe()
+    }
+
     /// Clear the dirty flag, returning whether it was set. Called by the
     /// compilation loop immediately before compiling, so any write that lands
     /// during compilation re-marks the store dirty.
@@ -205,9 +247,34 @@ impl ConfigStore {
         self.dirty.swap(false, Ordering::AcqRel)
     }
 
+    /// Current monotonic event sequence number (number of events published so far).
+    pub fn event_seq(&self) -> u64 {
+        self.event_seq.load(Ordering::Acquire)
+    }
+
+    /// Subscribe to sequenced dependency events (`(seq, Event)`), returning the
+    /// latest published sequence number observed atomically at subscription time.
+    pub fn subscribe_sequenced_events(&self) -> (u64, broadcast::Receiver<(u64, Event)>) {
+        let _guard = self
+            .event_publish_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let current_seq = self.event_seq.load(Ordering::Acquire);
+        let rx = self.sequenced_events.subscribe();
+        (current_seq, rx)
+    }
+
     /// Publish an [`Event`] to every dependent controller. A send with no
     /// subscriber (unit tests, startup) is not an error.
     pub fn publish(&self, event: Event) {
+        {
+            let _guard = self
+                .event_publish_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let seq = self.event_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let _ = self.sequenced_events.send((seq, event.clone()));
+        }
         let _ = self.events.send(event);
     }
 
