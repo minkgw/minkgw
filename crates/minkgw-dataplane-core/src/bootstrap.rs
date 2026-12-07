@@ -78,7 +78,7 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
     let snapshot: SnapshotSlot = Arc::new(ArcSwap::from_pointee(ProxySnapshot::default()));
     let lbs: ServiceLbMap = Arc::new(ArcSwap::from_pointee(HashMap::new()));
     let l4_config: L4ConfigSlot = Arc::new(ArcSwap::from_pointee(L4Config::default()));
-    let readiness = Arc::new(Readiness::default());
+    let readiness = Arc::new(Readiness::from_env());
     let metrics = Arc::new(ProxyMetrics::new());
     let tls_cert: TlsCertSlot = Arc::new(ArcSwap::from_pointee(None));
     let tls_cert_notify = Arc::new(tokio::sync::Notify::new());

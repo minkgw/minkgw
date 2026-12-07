@@ -71,7 +71,7 @@ pub fn run(boot: Bootstrap) -> ! {
             server
         };
 
-        let proxy = Arc::new(ProxyService::new(snapshot, metrics, outliers, client::Upstream::new(plain.clone())));
+        let proxy = Arc::new(ProxyService::new(snapshot, metrics.clone(), outliers, client::Upstream::new(plain.clone())));
 
         let http = http_server(exec.clone()).service(proxy.clone());
         let https = PortTlsAcceptor::new(Arc::new(tls), http_server(exec.clone()).service(proxy));
@@ -84,17 +84,22 @@ pub fn run(boot: Bootstrap) -> ! {
         // Health and metrics on their own ports, bound here like every stack.
         // They answer until the process exits; readiness flips to false the
         // moment the drain starts so the Service stops sending new connections.
+        let health_svc = HealthService(readiness.clone());
+        let metrics_svc = MetricsService {
+            readiness: readiness.clone(),
+            metrics: metrics.clone(),
+        };
         for (addr, what) in [("0.0.0.0:8081", "health"), ("0.0.0.0:9090", "metrics")] {
             let listener = TcpListener::bind_address(addr, plain.clone())
                 .await
                 .unwrap_or_else(|e| fatal(&format!("rama: bind {what} on {addr}: {e}")));
             match what {
                 "health" => {
-                    let svc = HttpServer::auto(plain.clone()).service(HealthService(readiness.clone()));
+                    let svc = HttpServer::auto(plain.clone()).service(health_svc.clone());
                     plain.spawn_task(listener.serve(svc));
                 }
                 _ => {
-                    let svc = HttpServer::auto(plain.clone()).service(MetricsService);
+                    let svc = HttpServer::auto(plain.clone()).service(metrics_svc.clone());
                     plain.spawn_task(listener.serve(svc));
                 }
             }

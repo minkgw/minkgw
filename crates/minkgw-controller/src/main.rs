@@ -297,7 +297,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Caches the routes, Gateways and ListenerSets read from: each publishes
     // its own event on change.
-    spawn(
+    let ns_reader = spawn(
         "Namespace",
         controller::<k8s_openapi::api::core::v1::Namespace>(&client),
         reconcile_namespace,
@@ -334,14 +334,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // slice name, so deleted slices are reconciled away by the periodic prune of
     // `store.endpoints` against live Services (below) and by the reconciler
     // storing an empty set when the slice reports none.
-    spawn(
+    let eps_reader = spawn(
         "EndpointSlice",
         controller::<EndpointSlice>(&client),
         reconcile_endpointslice,
         ctx.clone(),
         None,
     );
-    spawn(
+    let svc_reader = spawn(
         "Service",
         controller::<Service>(&client),
         reconcile_service,
@@ -423,6 +423,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(gone_map(|s| &s.secrets)),
     );
 
+    let promo_gc = gc_reader.clone();
+    let promo_gw = gw_reader.clone();
+    let promo_hr = hr_reader.clone();
+    let promo_ns = ns_reader.clone();
+    let promo_svc = svc_reader.clone();
+    let promo_eps = eps_reader.clone();
+    let promo_secret = secret_reader.clone();
+    let promo_cm = cm_reader.clone();
+    let promo_ls = ls_reader.clone();
+    let promo_rg = rg_reader.clone();
+    let promo_grpc = grpc_reader.clone();
+    let promo_tls = tls_reader.clone();
+    let promo_tcp = tcp_reader.clone();
+    let promo_udp = udp_reader.clone();
+    let promo_btls = btls_reader.clone();
+
     // Periodic store pruning. kube-rs doesn't always emit ObjectNotFound for
     // deleted objects (e.g. deleted with no requeue pending), so every two
     // minutes each ConfigStore map is checked against the controllers' own
@@ -461,6 +477,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    let (grpc_ready_tx, grpc_ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut compiled_rx = tx.subscribe();
+
     // Start gRPC server on a dedicated tokio runtime so reconciler bursts
     // cannot starve h2 keepalive processing (which caused KeepAliveTimedOut
     // errors and broken-pipe disconnects under heavy resource churn).
@@ -475,6 +494,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .expect("failed to build gRPC runtime");
         rt.block_on(async move {
             let addr: std::net::SocketAddr = "[::]:50051".parse().unwrap();
+            let listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .expect("failed to bind controller gRPC listener");
+
             let server = grpc_server::ConfigServer {
                 tx,
                 store: grpc_store,
@@ -517,16 +540,114 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             log::info!("controller gRPC server listening on {} (dedicated runtime)", addr);
+            let incoming = Box::pin(futures::stream::unfold(listener, |l| async move {
+                Some((l.accept().await.map(|(s, _)| s), l))
+            }));
+            let _ = grpc_ready_tx.send(());
             builder
                 .add_service(
                     ConfigDistributionServer::new(server)
                         .max_encoding_message_size(64 * 1024 * 1024) // 64MB — compiled config can include TLS certs
                 )
-                .serve(addr)
+                .serve_with_incoming(incoming)
                 .await
                 .expect("gRPC server failed");
         });
     });
+
+    // Delayed leader promotion: publish minkgw.dev/leader=true on the active Pod
+    // only after core informers finish syncing, the initial config snapshot compiles
+    // (version > 0), and the gRPC listener has bound :50051.
+    let (promote_cancel_tx, mut promote_cancel_rx) = tokio::sync::watch::channel(false);
+    let promo_task = {
+        let promo_client = client.clone();
+        let promo_store = Arc::clone(&store);
+        let promo_leader = leader_config.clone();
+        tokio::spawn(async move {
+            let cancel_check = promote_cancel_rx.clone();
+            let cancelled = async move {
+                let _ = promote_cancel_rx.wait_for(|v| *v).await;
+            };
+            tokio::pin!(cancelled);
+
+            let ready_fut = async {
+                let _ = tokio::join!(
+                    promo_gc.wait_until_ready(),
+                    promo_gw.wait_until_ready(),
+                    promo_hr.wait_until_ready(),
+                    promo_ns.wait_until_ready(),
+                    promo_svc.wait_until_ready(),
+                    promo_eps.wait_until_ready(),
+                    promo_secret.wait_until_ready(),
+                    promo_cm.wait_until_ready(),
+                );
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    let _ = tokio::join!(
+                        promo_ls.wait_until_ready(),
+                        promo_rg.wait_until_ready(),
+                        promo_grpc.wait_until_ready(),
+                        promo_tls.wait_until_ready(),
+                        promo_tcp.wait_until_ready(),
+                        promo_udp.wait_until_ready(),
+                        promo_btls.wait_until_ready(),
+                    );
+                })
+                .await;
+                // Ensure compilation_loop produces version > 0 even on an empty cluster.
+                promo_store.notify_change();
+                if compiled_rx.wait_for(|c| c.version > 0).await.is_err() {
+                    log::error!("leader election: compilation watch closed before first snapshot");
+                    return false;
+                }
+                if grpc_ready_rx.await.is_err() {
+                    log::error!(
+                        "leader election: gRPC readiness signal closed before server startup"
+                    );
+                    return false;
+                }
+                true
+            };
+
+            let ready = tokio::select! {
+                _ = &mut cancelled => return,
+                ready = ready_fut => ready,
+            };
+            if !ready {
+                return;
+            }
+
+            loop {
+                if *cancel_check.borrow() {
+                    return;
+                }
+                let sync_res = tokio::select! {
+                    _ = &mut cancelled => return,
+                    res = leader_election::sync_leader_pod_label(&promo_client, &promo_leader) => res,
+                };
+                match sync_res {
+                    Ok(()) => return,
+                    Err(kube::Error::Api(ae))
+                        if ae.code == 404 && promo_leader.pod_name.is_none() =>
+                    {
+                        log::warn!(
+                            "leader election: pod {:?} not found (out-of-cluster run); skipping leader pod label sync",
+                            promo_leader.effective_pod_name()
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "leader election: leader pod label sync failed: {e}; retrying in 1s"
+                        );
+                    }
+                }
+                tokio::select! {
+                    _ = &mut cancelled => return,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                }
+            }
+        })
+    };
 
     // Minimal HTTP health endpoint for liveness/readiness probes.
     // /healthz: always 200 (process is alive)
@@ -594,6 +715,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             log::error!("leadership lost, shutting down to allow new leader to take over");
         }
     }
+    let _ = promote_cancel_tx.send(true);
+    let promo_abort = promo_task.abort_handle();
+    if tokio::time::timeout(std::time::Duration::from_secs(2), promo_task)
+        .await
+        .is_err()
+    {
+        promo_abort.abort();
+    }
+    leader_election::clear_leader_pod_label(&client, &leader_config).await;
     if still_leader {
         // Hand the lease over now rather than making the successor wait for expiry.
         leader_election::release_lease(client.clone(), &leader_config).await;
