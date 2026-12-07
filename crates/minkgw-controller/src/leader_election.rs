@@ -374,13 +374,15 @@ pub async fn sync_leader_pod_label(
         return Err(err);
     }
 
-    let set_patch = serde_json::json!({
-        "metadata": {
-            "labels": {
-                LEADER_LABEL_KEY: "true"
-            }
+    let mut metadata = serde_json::json!({
+        "labels": {
+            LEADER_LABEL_KEY: "true"
         }
     });
+    if let Some(rv) = self_pod.metadata.resource_version.as_deref() {
+        metadata["resourceVersion"] = serde_json::json!(rv);
+    }
+    let set_patch = serde_json::json!({ "metadata": metadata });
     with_write_timeout(
         "set leader pod label",
         pods.patch(pod_name, &pp, &Patch::Strategic(&set_patch)),
@@ -398,7 +400,7 @@ pub async fn sync_leader_pod_label(
 
 /// Remove `minkgw.dev/leader` from the active Pod during shutdown or leadership loss.
 pub async fn clear_leader_pod_label(client: &kube::Client, config: &LeaderElectionConfig) {
-    let Some((pod_name, _)) = config.leader_label_target() else {
+    let Some((pod_name, pod_selector)) = config.leader_label_target() else {
         return;
     };
     let pods: Api<Pod> = Api::namespaced(client.clone(), &config.namespace);
@@ -406,46 +408,117 @@ pub async fn clear_leader_pod_label(client: &kube::Client, config: &LeaderElecti
         field_manager: Some(FIELD_MANAGER.to_string()),
         ..Default::default()
     };
-    let clear_patch = serde_json::json!({
-        "metadata": {
-            "labels": {
-                LEADER_LABEL_KEY: serde_json::Value::Null
+
+    let cleanup = async {
+        for attempt in 0..2 {
+            let self_pod = match pods.get(pod_name).await {
+                Ok(pod) => pod,
+                Err(kube::Error::Api(ae)) if ae.code == 404 => {
+                    log::debug!(
+                        "leader election: pod {}/{} already absent while clearing {} label",
+                        config.namespace,
+                        pod_name,
+                        LEADER_LABEL_KEY
+                    );
+                    return;
+                }
+                Err(e) => {
+                    log::warn!(
+                        "leader election: failed to inspect pod {}/{} before clearing {} label: {}",
+                        config.namespace,
+                        pod_name,
+                        LEADER_LABEL_KEY,
+                        e
+                    );
+                    return;
+                }
+            };
+
+            if !pod_matches_equality_selector(&self_pod, pod_selector) {
+                log::warn!(
+                    "leader election: pod {}/{} does not match selector '{}'; skipping {} cleanup",
+                    config.namespace,
+                    pod_name,
+                    pod_selector,
+                    LEADER_LABEL_KEY
+                );
+                return;
+            }
+
+            let has_leader_label = self_pod
+                .metadata
+                .labels
+                .as_ref()
+                .is_some_and(|l| l.contains_key(LEADER_LABEL_KEY));
+            if !has_leader_label {
+                return;
+            }
+
+            let mut metadata = serde_json::json!({
+                "labels": {
+                    LEADER_LABEL_KEY: serde_json::Value::Null
+                }
+            });
+            if let Some(rv) = self_pod.metadata.resource_version.as_deref() {
+                metadata["resourceVersion"] = serde_json::json!(rv);
+            }
+            let clear_patch = serde_json::json!({ "metadata": metadata });
+
+            match pods
+                .patch(pod_name, &pp, &Patch::Strategic(&clear_patch))
+                .await
+            {
+                Ok(_) => {
+                    log::info!(
+                        "leader election: cleared {} label from pod {}/{}",
+                        LEADER_LABEL_KEY,
+                        config.namespace,
+                        pod_name
+                    );
+                    return;
+                }
+                Err(kube::Error::Api(ae)) if ae.code == 404 => {
+                    log::debug!(
+                        "leader election: pod {}/{} already absent while clearing {} label",
+                        config.namespace,
+                        pod_name,
+                        LEADER_LABEL_KEY
+                    );
+                    return;
+                }
+                Err(kube::Error::Api(ae)) if ae.code == 409 && attempt == 0 => {
+                    log::debug!(
+                        "leader election: conflict clearing {} label on pod {}/{}; retrying once",
+                        LEADER_LABEL_KEY,
+                        config.namespace,
+                        pod_name
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    log::warn!(
+                        "leader election: failed to clear {} label from pod {}/{}: {}",
+                        LEADER_LABEL_KEY,
+                        config.namespace,
+                        pod_name,
+                        e
+                    );
+                    return;
+                }
             }
         }
-    });
-    match tokio::time::timeout(
-        LABEL_CLEANUP_TIMEOUT,
-        pods.patch(pod_name, &pp, &Patch::Strategic(&clear_patch)),
-    )
-    .await
+    };
+
+    if tokio::time::timeout(LABEL_CLEANUP_TIMEOUT, cleanup)
+        .await
+        .is_err()
     {
-        Ok(Ok(_)) => log::info!(
-            "leader election: cleared {} label from pod {}/{}",
-            LEADER_LABEL_KEY,
-            config.namespace,
-            pod_name
-        ),
-        Ok(Err(kube::Error::Api(ae))) if ae.code == 404 => {
-            log::debug!(
-                "leader election: pod {}/{} already absent while clearing {} label",
-                config.namespace,
-                pod_name,
-                LEADER_LABEL_KEY
-            );
-        }
-        Ok(Err(e)) => log::warn!(
-            "leader election: failed to clear {} label from pod {}/{}: {}",
-            LEADER_LABEL_KEY,
-            config.namespace,
-            pod_name,
-            e
-        ),
-        Err(_) => log::warn!(
+        log::warn!(
             "leader election: timed out clearing {} label from pod {}/{}",
             LEADER_LABEL_KEY,
             config.namespace,
             pod_name
-        ),
+        );
     }
 }
 
@@ -812,6 +885,7 @@ mod tests {
                         "metadata": {
                             "name": "ctrl-self",
                             "namespace": "minkgw-system",
+                            "resourceVersion": "42",
                             "labels": {
                                 "app.kubernetes.io/name": "minkgw",
                                 "app.kubernetes.io/component": "controller"
@@ -956,6 +1030,10 @@ mod tests {
         assert_eq!(
             recorded[1].content_type,
             "application/strategic-merge-patch+json"
+        );
+        assert_eq!(
+            recorded[1].body.pointer("/metadata/resourceVersion"),
+            Some(&serde_json::json!("42"))
         );
         assert_eq!(
             recorded[1]
@@ -1173,9 +1251,11 @@ mod tests {
                                     "metadata": {
                                         "name": "ctrl-self",
                                         "namespace": "minkgw-system",
+                                        "resourceVersion": "99",
                                         "labels": {
                                             "app.kubernetes.io/component": "controller",
-                                            "app.kubernetes.io/instance": "other-release"
+                                            "app.kubernetes.io/instance": "other-release",
+                                            "minkgw.dev/leader": "true"
                                         }
                                     }
                                 });
@@ -1188,7 +1268,7 @@ mod tests {
                         }
                     }
 
-                    panic!("must not list or patch siblings: {method} {path}");
+                    panic!("must not list or patch siblings or mismatched self: {method} {path}");
                 }
             });
 
@@ -1215,9 +1295,16 @@ mod tests {
                     assert!(matches!(err, kube::Error::Service(_)));
                 }
             }
+
+            // Shutdown cleanup must apply the same identity/selector check and record zero PATCHes.
+            clear_leader_pod_label(&client, &cfg).await;
+
             assert_eq!(
                 requests.lock().unwrap().as_slice(),
-                ["GET /api/v1/namespaces/minkgw-system/pods/ctrl-self"]
+                [
+                    "GET /api/v1/namespaces/minkgw-system/pods/ctrl-self",
+                    "GET /api/v1/namespaces/minkgw-system/pods/ctrl-self",
+                ]
             );
         }
     }
@@ -1230,39 +1317,87 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         };
 
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_srv = Arc::clone(&calls);
+        let patch_calls = Arc::new(AtomicUsize::new(0));
+        let get_calls = Arc::new(AtomicUsize::new(0));
+        let patch_calls_srv = Arc::clone(&patch_calls);
+        let get_calls_srv = Arc::clone(&get_calls);
 
         let svc = tower::service_fn(move |req: http::Request<Body>| {
-            let calls_srv = Arc::clone(&calls_srv);
+            let patch_calls_srv = Arc::clone(&patch_calls_srv);
+            let get_calls_srv = Arc::clone(&get_calls_srv);
             async move {
-                let n = calls_srv.fetch_add(1, Ordering::SeqCst);
+                let method = req.method().clone();
                 let path = req.uri().path().to_string();
                 let query = req.uri().query().unwrap_or("").to_string();
+                assert_eq!(path, "/api/v1/namespaces/minkgw-system/pods/ctrl-0");
+
+                if method == http::Method::GET {
+                    let g = get_calls_srv.fetch_add(1, Ordering::SeqCst);
+                    if g < 2 {
+                        let pod = serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Pod",
+                            "metadata": {
+                                "name": "ctrl-0",
+                                "namespace": "minkgw-system",
+                                "resourceVersion": "7",
+                                "labels": {
+                                    "app.kubernetes.io/component": "controller",
+                                    "minkgw.dev/leader": "true"
+                                }
+                            }
+                        });
+                        return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                            http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Body::from(serde_json::to_vec(&pod).unwrap()))
+                                .unwrap(),
+                        );
+                    } else {
+                        return Ok(http::Response::builder()
+                            .status(404)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Failure",
+                                    "reason": "NotFound",
+                                    "code": 404
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap());
+                    }
+                }
+
+                let n = patch_calls_srv.fetch_add(1, Ordering::SeqCst);
                 let bytes = req.into_body().collect_bytes().await.unwrap();
                 let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(path, "/api/v1/namespaces/minkgw-system/pods/ctrl-0");
                 assert!(query.contains("fieldManager=minkgw-leader-election"));
+                assert_eq!(
+                    body.pointer("/metadata/resourceVersion"),
+                    Some(&serde_json::json!("7"))
+                );
                 assert_eq!(
                     body.pointer("/metadata/labels/minkgw.dev~1leader"),
                     Some(&serde_json::Value::Null)
                 );
 
                 if n == 0 {
-                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                        http::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/json")
-                            .body(Body::from(
-                                serde_json::to_vec(&serde_json::json!({
-                                    "apiVersion": "v1",
-                                    "kind": "Pod",
-                                    "metadata": { "name": "ctrl-0", "namespace": "minkgw-system" }
-                                }))
-                                .unwrap(),
-                            ))
+                    Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&serde_json::json!({
+                                "apiVersion": "v1",
+                                "kind": "Pod",
+                                "metadata": { "name": "ctrl-0", "namespace": "minkgw-system" }
+                            }))
                             .unwrap(),
-                    )
+                        ))
+                        .unwrap())
                 } else {
                     Ok(http::Response::builder()
                         .status(404)
@@ -1291,10 +1426,13 @@ mod tests {
             pod_selector: Some("app.kubernetes.io/component=controller".into()),
         };
 
-        // Call 1: 200 OK
+        // Call 1: GET 200 + PATCH 200 OK
         clear_leader_pod_label(&client, &cfg).await;
-        // Call 2: 404 NotFound handled cleanly
+        // Call 2: GET 200 + PATCH 404 NotFound handled cleanly
         clear_leader_pod_label(&client, &cfg).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // Call 3: GET 404 NotFound exits before sending any PATCH
+        clear_leader_pod_label(&client, &cfg).await;
+        assert_eq!(get_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(patch_calls.load(Ordering::SeqCst), 2);
     }
 }

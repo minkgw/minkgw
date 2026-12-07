@@ -631,7 +631,7 @@ mod tests {
         reconcile_grpc_route_inner(&route, &store).unwrap();
         assert_eq!(store.grpc_routes.len(), 1);
         assert!(store.take_dirty());
-        match events.try_recv().unwrap() {
+        match events.try_recv().unwrap().1 {
             Event::Route {
                 kind: RouteKind::Grpc,
                 key,
@@ -665,7 +665,7 @@ mod tests {
         reconcile_grpc_route_inner(&route, &store).unwrap();
         assert!(store.grpc_routes.is_empty());
         assert!(
-            matches!(events.try_recv().unwrap(), Event::Route { parents, .. } if parents.len() == 1)
+            matches!(events.try_recv().unwrap().1, Event::Route { parents, .. } if parents.len() == 1)
         );
     }
 

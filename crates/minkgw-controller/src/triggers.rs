@@ -50,10 +50,12 @@ where
                 match rx.recv().await {
                     Ok((seq, event)) => {
                         let refs = map(&event, &reader);
-                        for r in &refs {
-                            sync.mark_needed(r.namespace.clone(), r.name.clone());
+                        if sync.is_tracking() {
+                            for r in &refs {
+                                sync.mark_needed(r.namespace.clone(), r.name.clone());
+                            }
+                            sync.mark_event_seq(seq);
                         }
-                        sync.mark_event_seq(seq);
                         if !refs.is_empty() {
                             return Some((
                                 futures::stream::iter(refs),
@@ -69,16 +71,18 @@ where
                                 .next()
                                 .unwrap_or("controller")
                         );
-                        let seq = store.event_seq();
+                        let seq = sync.is_tracking().then(|| store.event_seq());
                         let refs: Vec<ObjectRef<K>> = reader
                             .state()
                             .iter()
                             .map(|o| ObjectRef::from_obj(o.as_ref()))
                             .collect();
-                        for r in &refs {
-                            sync.mark_needed(r.namespace.clone(), r.name.clone());
+                        if let Some(seq) = seq {
+                            for r in &refs {
+                                sync.mark_needed(r.namespace.clone(), r.name.clone());
+                            }
+                            sync.mark_event_seq(seq);
                         }
-                        sync.mark_event_seq(seq);
                         if !refs.is_empty() {
                             return Some((
                                 futures::stream::iter(refs),
@@ -974,10 +978,12 @@ mod tests {
             _ => Vec::new(),
         });
 
-        // Pre-subscription event_seq=1 must not block wait_settled for an empty initial set.
+        let initial_keys = HashSet::from([(Some("infra".to_string()), "r".to_string())]);
+
+        // Pre-subscription event_seq=1 must not block wait_initial_settled for an empty initial set.
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            sync.wait_settled(&HashSet::new(), 1),
+            sync.wait_initial_settled(&HashSet::new(), 1),
         )
         .await
         .expect("initial_seq must prevent startup deadlock")
@@ -997,22 +1003,37 @@ mod tests {
         assert!(
             tokio::time::timeout(
                 std::time::Duration::from_millis(80),
-                sync.wait_settled(&HashSet::new(), cur_seq),
+                sync.wait_initial_settled(&initial_keys, cur_seq),
             )
             .await
             .is_err(),
-            "wait_settled must block until triggered object r settles"
+            "wait_initial_settled must block until triggered object r settles"
         );
 
         let tick = sync.next_tick();
         sync.record_settled((Some("infra".to_string()), "r".to_string()), tick);
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            sync.wait_settled(&HashSet::new(), cur_seq),
+            sync.wait_initial_settled(&initial_keys, cur_seq),
         )
         .await
-        .expect("wait_settled must finish once r settles")
+        .expect("wait_initial_settled must finish once r settles")
         .unwrap();
+
+        sync.finish_tracking();
+        assert!(!sync.is_tracking());
+        assert_eq!(sync.tracked_counts(), None);
+
+        store_.publish(Event::Gateway(nn("infra", "gw")));
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
+            .await
+            .expect("stream still forwards runtime events after finish_tracking")
+            .expect("stream open");
+        assert_eq!(
+            sync.tracked_counts(),
+            None,
+            "runtime events after finish_tracking must not repopulate tracking maps"
+        );
     }
 
     #[test]

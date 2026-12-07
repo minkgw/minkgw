@@ -81,16 +81,14 @@ pub struct ConfigStore {
     pub dirty: AtomicBool,
     /// Monotonic counter of store dependency events published via [`ConfigStore::publish`].
     pub event_seq: AtomicU64,
-    /// Serializes `event_seq` allocation with `sequenced_events` broadcast and
+    /// Serializes `event_seq` allocation with `events` broadcast and
     /// subscription creation so delivery order matches sequence order.
     event_publish_lock: std::sync::Mutex<()>,
-    /// Sequenced copy of `events` for convergence tracking (`registry`/`triggers`).
-    sequenced_events: broadcast::Sender<(u64, Event)>,
-    /// Dependency events: published by a reconciler right after it has written
-    /// the store, consumed by the controllers whose objects derive status from
-    /// that state (see `triggers`). Publishing after the write is what makes a
-    /// dependent reconcile see the new state; there are no timed requeues.
-    pub events: broadcast::Sender<Event>,
+    /// Sequenced dependency events: published by a reconciler right after it
+    /// has written the store, consumed by the controllers whose objects derive
+    /// status from that state (see `triggers`). Publishing after the write is
+    /// what makes a dependent reconcile see the new state; there are no timed requeues.
+    pub events: broadcast::Sender<(u64, Event)>,
 }
 
 /// How many events a slow subscriber may fall behind before it is told it
@@ -204,7 +202,6 @@ impl ConfigStore {
             dirty: AtomicBool::new(true),
             event_seq: AtomicU64::new(0),
             event_publish_lock: std::sync::Mutex::new(()),
-            sequenced_events: broadcast::channel(EVENT_CAPACITY).0,
             events: broadcast::channel(EVENT_CAPACITY).0,
         }
     }
@@ -260,22 +257,19 @@ impl ConfigStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let current_seq = self.event_seq.load(Ordering::Acquire);
-        let rx = self.sequenced_events.subscribe();
+        let rx = self.events.subscribe();
         (current_seq, rx)
     }
 
     /// Publish an [`Event`] to every dependent controller. A send with no
     /// subscriber (unit tests, startup) is not an error.
     pub fn publish(&self, event: Event) {
-        {
-            let _guard = self
-                .event_publish_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let seq = self.event_seq.fetch_add(1, Ordering::AcqRel) + 1;
-            let _ = self.sequenced_events.send((seq, event.clone()));
-        }
-        let _ = self.events.send(event);
+        let _guard = self
+            .event_publish_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let seq = self.event_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.events.send((seq, event));
     }
 
     /// `gateway`'s Programmed state may have moved: a data plane acked or
@@ -1183,8 +1177,8 @@ mod tests {
             name: "gw".into(),
         };
         store.notify_programmed(&gw);
-        assert_eq!(one.try_recv().unwrap(), Event::Programmed(gw.clone()));
-        assert_eq!(two.try_recv().unwrap(), Event::Programmed(gw));
+        assert_eq!(one.try_recv().unwrap().1, Event::Programmed(gw.clone()));
+        assert_eq!(two.try_recv().unwrap().1, Event::Programmed(gw));
     }
 
     #[test]
@@ -1203,16 +1197,16 @@ mod tests {
         store.set_compiled_slice(&b, 1);
         let mut rx = store.events.subscribe();
         assert!(store.record_applied("node", a.clone(), 1));
-        assert_eq!(rx.try_recv().unwrap(), Event::Programmed(a.clone()));
+        assert_eq!(rx.try_recv().unwrap().1, Event::Programmed(a.clone()));
         // Same content again: silence.
         assert!(store.record_applied("node", a.clone(), 1));
         assert!(rx.try_recv().is_err());
         // Node moves to another Gateway: `a` loses its data plane, `b` gains one.
         assert!(store.record_applied("node", b.clone(), 1));
-        assert_eq!(rx.try_recv().unwrap(), Event::Programmed(a));
-        assert_eq!(rx.try_recv().unwrap(), Event::Programmed(b.clone()));
+        assert_eq!(rx.try_recv().unwrap().1, Event::Programmed(a));
+        assert_eq!(rx.try_recv().unwrap().1, Event::Programmed(b.clone()));
         store.forget_data_plane("node");
-        assert_eq!(rx.try_recv().unwrap(), Event::Programmed(b));
+        assert_eq!(rx.try_recv().unwrap().1, Event::Programmed(b));
     }
 
     #[test]
@@ -1510,7 +1504,7 @@ mod tests {
         let mut rx = store.events.subscribe();
         store.expire_programmed_grace(&gw("ns", "gw"));
         assert_eq!(
-            rx.try_recv().unwrap(),
+            rx.try_recv().unwrap().1,
             Event::Programmed(gw("ns", "gw")),
             "the lapse is announced"
         );
@@ -1535,7 +1529,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
         // Data plane runs it: False -> True.
         store.record_applied("dp", gw("ns", "gw"), 0xa);
-        assert_eq!(rx.try_recv().unwrap(), Event::Programmed(gw("ns", "gw")));
+        assert_eq!(rx.try_recv().unwrap().1, Event::Programmed(gw("ns", "gw")));
         // Recompile: still True through the grace window -> silence.
         store.set_compiled_slice(&gw("ns", "gw"), 0xb);
         assert!(rx.try_recv().is_err());
@@ -1544,7 +1538,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
         // Only data plane leaves: True -> False.
         store.forget_data_plane("dp");
-        assert_eq!(rx.try_recv().unwrap(), Event::Programmed(gw("ns", "gw")));
+        assert_eq!(rx.try_recv().unwrap().1, Event::Programmed(gw("ns", "gw")));
         // Slice removed for a departed Gateway that was not programmed -> silence.
         store.remove_compiled_slice(&gw("ns", "gw"));
         assert!(rx.try_recv().is_err());
@@ -1589,7 +1583,7 @@ mod tests {
         store.compiled_fingerprint.store(7, Ordering::Release);
         let mut events = store.events.subscribe();
         let waiter = tokio::spawn(async move {
-            matches!(events.recv().await, Ok(Event::Programmed(g)) if g == gw("ns", "gw"))
+            matches!(events.recv().await, Ok((_, Event::Programmed(g))) if g == gw("ns", "gw"))
         });
         store
             .compiled_gateway_fingerprints

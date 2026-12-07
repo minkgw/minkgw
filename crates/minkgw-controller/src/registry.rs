@@ -8,12 +8,12 @@
 //! behaviour is limited to the reconcile function, the watches a caller adds
 //! to the `Controller` before passing it in, and the [`Gone`] eviction hook.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -63,20 +63,28 @@ where
     }
 }
 
+#[derive(Default)]
+struct StartupTracking {
+    settled_at: HashMap<(Option<String>, String), u64>,
+    needed_after: HashMap<(Option<String>, String), u64>,
+}
+
 struct ControllerSyncInner {
     kind: &'static str,
     store: Box<dyn ErasedStore>,
     has_event_stream: bool,
+    tracking: AtomicBool,
     clock: AtomicU64,
-    in_flight: AtomicUsize,
-    settled_at: DashMap<(Option<String>, String), u64>,
-    needed_after: DashMap<(Option<String>, String), u64>,
+    maps: Mutex<Option<StartupTracking>>,
     last_event_seq: AtomicU64,
     closed: AtomicBool,
     notify: Notify,
 }
 
-/// Tracks reflector sync and initial + triggered reconcile convergence for one controller kind.
+/// Tracks reflector sync and startup initial-object reconcile convergence for one controller kind.
+///
+/// Once startup promotion completes (or is skipped), [`ControllerSync::finish_tracking`]
+/// clears and releases the per-key maps so long-lived controllers never accumulate keys.
 #[derive(Clone)]
 pub struct ControllerSync {
     inner: Arc<ControllerSyncInner>,
@@ -92,10 +100,9 @@ impl ControllerSync {
                 kind,
                 store: Box::new(store),
                 has_event_stream,
+                tracking: AtomicBool::new(true),
                 clock: AtomicU64::new(1),
-                in_flight: AtomicUsize::new(0),
-                settled_at: DashMap::new(),
-                needed_after: DashMap::new(),
+                maps: Mutex::new(Some(StartupTracking::default())),
                 last_event_seq: AtomicU64::new(0),
                 closed: AtomicBool::new(false),
                 notify: Notify::new(),
@@ -107,39 +114,82 @@ impl ControllerSync {
         self.inner.kind
     }
 
+    pub fn is_tracking(&self) -> bool {
+        self.inner.tracking.load(Ordering::Acquire)
+    }
+
+    /// Release startup tracking maps and stop recording future reconciles/events.
+    pub fn finish_tracking(&self) {
+        self.inner.tracking.store(false, Ordering::Release);
+        {
+            let mut guard = self.inner.maps.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
+        self.inner.notify.notify_waiters();
+    }
+
+    #[cfg(test)]
+    pub fn tracked_counts(&self) -> Option<(usize, usize)> {
+        self.inner
+            .maps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|m| (m.settled_at.len(), m.needed_after.len()))
+    }
+
     pub fn next_tick(&self) -> u64 {
         self.inner.clock.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub fn mark_needed(&self, ns: Option<String>, name: String) {
+        if !self.is_tracking() {
+            return;
+        }
         let tick = self.next_tick();
-        self.inner
-            .needed_after
-            .entry((ns, name))
-            .and_modify(|v| {
-                if tick > *v {
-                    *v = tick;
-                }
-            })
-            .or_insert(tick);
+        {
+            let mut guard = self.inner.maps.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(maps) = guard.as_mut() else {
+                return;
+            };
+            maps.needed_after
+                .entry((ns, name))
+                .and_modify(|v| {
+                    if tick > *v {
+                        *v = tick;
+                    }
+                })
+                .or_insert(tick);
+        }
         self.inner.notify.notify_waiters();
     }
 
     pub fn mark_event_seq(&self, seq: u64) {
+        if !self.is_tracking() {
+            return;
+        }
         self.inner.last_event_seq.fetch_max(seq, Ordering::AcqRel);
         self.inner.notify.notify_waiters();
     }
 
     pub fn record_settled(&self, key: (Option<String>, String), tick: u64) {
-        self.inner
-            .settled_at
-            .entry(key)
-            .and_modify(|v| {
-                if tick > *v {
-                    *v = tick;
-                }
-            })
-            .or_insert(tick);
+        if !self.is_tracking() {
+            return;
+        }
+        {
+            let mut guard = self.inner.maps.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(maps) = guard.as_mut() else {
+                return;
+            };
+            maps.settled_at
+                .entry(key)
+                .and_modify(|v| {
+                    if tick > *v {
+                        *v = tick;
+                    }
+                })
+                .or_insert(tick);
+        }
         self.inner.notify.notify_waiters();
     }
 
@@ -161,70 +211,104 @@ impl ControllerSync {
         Ok(self.inner.store.live_keys())
     }
 
-    /// Wait until every live key in `initial_keys` (and any live key marked needed by
-    /// dependency events up to `min_event_seq`) has finished reconciling and no
-    /// reconciles for this kind remain in flight.
-    pub async fn wait_settled(
-        &self,
-        initial_keys: &HashSet<(Option<String>, String)>,
-        min_event_seq: u64,
-    ) -> Result<(), SyncError> {
+    /// Wait until `on_events_tracked` has processed store events up to `min_event_seq`.
+    pub async fn wait_event_seq(&self, min_event_seq: u64) -> Result<(), SyncError> {
+        if !self.inner.has_event_stream {
+            return Ok(());
+        }
         loop {
             let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.inner.closed.load(Ordering::Acquire) {
                 return Err(SyncError::ControllerClosed(self.inner.kind));
             }
-            let event_caught_up = !self.inner.has_event_stream
-                || self.inner.last_event_seq.load(Ordering::Acquire) >= min_event_seq;
-            if event_caught_up && self.inner.in_flight.load(Ordering::Acquire) == 0 {
-                let live = self.inner.store.live_keys();
-                let mut all_settled = initial_keys.iter().all(|k| {
-                    if !live.contains(k) {
-                        return true;
-                    }
-                    let req = self.inner.needed_after.get(k).map_or(1, |v| (*v).max(1));
-                    self.inner.settled_at.get(k).is_some_and(|s| *s >= req)
-                });
-                if all_settled {
-                    for entry in self.inner.needed_after.iter() {
-                        let k = entry.key();
-                        if !live.contains(k) {
-                            continue;
-                        }
-                        let req = (*entry.value()).max(1);
-                        if !self.inner.settled_at.get(k).is_some_and(|s| *s >= req) {
-                            all_settled = false;
-                            break;
-                        }
-                    }
-                }
-                if all_settled {
-                    return Ok(());
-                }
+            if self.inner.last_event_seq.load(Ordering::Acquire) >= min_event_seq
+                || !self.is_tracking()
+            {
+                return Ok(());
             }
             tokio::select! {
-                _ = notified => {}
+                _ = &mut notified => {}
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {}
             }
         }
     }
-}
 
-struct InFlightGuard {
-    sync: ControllerSync,
-}
-
-impl InFlightGuard {
-    fn enter(sync: ControllerSync) -> Self {
-        sync.inner.in_flight.fetch_add(1, Ordering::AcqRel);
-        Self { sync }
+    /// Capture fixed per-key tick requirements for `initial_keys`, ignoring any
+    /// newly arriving keys added after reflector initialization.
+    pub fn snapshot_requirements(
+        &self,
+        initial_keys: &HashSet<(Option<String>, String)>,
+    ) -> Vec<((Option<String>, String), u64)> {
+        let guard = self.inner.maps.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(maps) = guard.as_ref() else {
+            return Vec::new();
+        };
+        initial_keys
+            .iter()
+            .map(|k| {
+                let req = maps.needed_after.get(k).copied().unwrap_or(1).max(1);
+                (k.clone(), req)
+            })
+            .collect()
     }
-}
 
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        self.sync.inner.in_flight.fetch_sub(1, Ordering::AcqRel);
-        self.sync.inner.notify.notify_waiters();
+    /// Wait until every still-live key in `requirements` has settled at or after
+    /// its captured requirement tick, regardless of unrelated ongoing churn.
+    pub async fn wait_requirements(
+        &self,
+        requirements: &[((Option<String>, String), u64)],
+    ) -> Result<(), SyncError> {
+        if requirements.is_empty() {
+            return Ok(());
+        }
+        loop {
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.inner.closed.load(Ordering::Acquire) {
+                return Err(SyncError::ControllerClosed(self.inner.kind));
+            }
+            let live = self.inner.store.live_keys();
+            let all_settled = {
+                let guard = self.inner.maps.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.as_ref() {
+                    None => true,
+                    Some(maps) => requirements.iter().all(|(k, req)| {
+                        if !live.contains(k) {
+                            return true;
+                        }
+                        maps.settled_at.get(k).is_some_and(|s| *s >= *req)
+                    }),
+                }
+            };
+            if all_settled {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+    }
+
+    /// Wait for event processing through `min_event_seq`, then wait for the
+    /// resulting fixed requirements on `initial_keys` to settle.
+    pub async fn wait_initial_settled(
+        &self,
+        initial_keys: &HashSet<(Option<String>, String)>,
+        min_event_seq: u64,
+    ) -> Result<(), SyncError> {
+        if initial_keys.is_empty() {
+            if self.inner.closed.load(Ordering::Acquire) {
+                return Err(SyncError::ControllerClosed(self.inner.kind));
+            }
+            return Ok(());
+        }
+        self.wait_event_seq(min_event_seq).await?;
+        let reqs = self.snapshot_requirements(initial_keys);
+        self.wait_requirements(&reqs).await
     }
 }
 
@@ -497,24 +581,26 @@ where
     let sync_for_timed = sync.clone();
     let timed = move |obj: Arc<K>, ctx: Arc<ReconcileContext>| {
         let sync = sync_for_timed.clone();
-        let guard = InFlightGuard::enter(sync.clone());
-        let key = (obj.namespace(), obj.name_any());
-        let started_tick = sync.next_tick();
+        let tracked = if sync.is_tracking() {
+            Some(((obj.namespace(), obj.name_any()), sync.next_tick()))
+        } else {
+            None
+        };
         let started = Instant::now();
         let label = format!("{}/{}", obj.namespace().unwrap_or_default(), obj.name_any());
         let fut = reconcile(obj, ctx);
         async move {
-            let _guard = guard;
             let result = fut.await;
             let took = started.elapsed();
             STATS.record(kind, took, result.is_err());
             if took > SLOW_RECONCILE {
                 log::warn!("{kind} {label}: reconcile took {took:?}");
             }
-            if result.is_ok() || result.as_ref().is_err_and(is_not_found) {
+            if let Some((key, started_tick)) = tracked
+                && (result.is_ok() || result.as_ref().is_err_and(is_not_found))
+            {
                 sync.record_settled(key, started_tick);
             }
-            drop(_guard);
             result
         }
     };
@@ -557,7 +643,7 @@ where
                     match res {
                         Ok(o) => log::debug!("reconciled {kind}: {:?}", o),
                         Err(kube::runtime::controller::Error::ObjectNotFound(obj_ref)) => {
-                            let tick = sync.next_tick();
+                            let tick = sync.is_tracking().then(|| sync.next_tick());
                             if let Some(evict) = gone.as_ref()
                                 && evict(&store, obj_ref.namespace.as_deref(), &obj_ref.name)
                             {
@@ -567,7 +653,9 @@ where
                                     obj_ref.name
                                 );
                             }
-                            sync.record_settled((obj_ref.namespace, obj_ref.name), tick);
+                            if let Some(tick) = tick {
+                                sync.record_settled((obj_ref.namespace, obj_ref.name), tick);
+                            }
                         }
                         Err(e) => log::warn!("{kind} controller error: {e:?}"),
                     }

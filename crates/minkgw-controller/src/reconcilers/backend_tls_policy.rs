@@ -2036,7 +2036,7 @@ mod tests {
             status: None,
         };
         crate::reconcilers::grpc_route::reconcile_grpc_route_inner(&grpc_route, &store).unwrap();
-        let ev = rx
+        let (_, ev) = rx
             .try_recv()
             .expect("GRPCRoute reconcile must publish Event::Route");
         let triggered = crate::triggers::backend_tls_policies_for(&ev, &policies);
@@ -2068,7 +2068,7 @@ mod tests {
             status: None,
         };
         crate::reconcilers::tls_route::reconcile_tls_route_inner(&tls_route, &store).unwrap();
-        let ev = rx
+        let (_, ev) = rx
             .try_recv()
             .expect("TLSRoute reconcile must publish Event::Route");
         let triggered = crate::triggers::backend_tls_policies_for(&ev, &policies);

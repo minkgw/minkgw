@@ -142,7 +142,7 @@ mod parent_known_tests {
             state("a")
         ));
         assert!(
-            matches!(events.try_recv().unwrap(), Event::Route { parents, .. } if parents == vec![(ParentKind::Gateway, NamespacedName { namespace: "infra".into(), name: "a".into() })])
+            matches!(events.try_recv().unwrap().1, Event::Route { parents, .. } if parents == vec![(ParentKind::Gateway, NamespacedName { namespace: "infra".into(), name: "a".into() })])
         );
         assert!(
             !super::store_route(
@@ -163,7 +163,7 @@ mod parent_known_tests {
             key.clone(),
             state("b")
         ));
-        match events.try_recv().unwrap() {
+        match events.try_recv().unwrap().1 {
             Event::Route { parents, .. } => {
                 let names: Vec<&str> = parents.iter().map(|(_, k)| k.name.as_str()).collect();
                 assert_eq!(names, vec!["a", "b"]);
@@ -177,7 +177,7 @@ mod parent_known_tests {
             &key
         ));
         assert!(
-            matches!(events.try_recv().unwrap(), Event::Route { parents, .. } if parents.len() == 1)
+            matches!(events.try_recv().unwrap().1, Event::Route { parents, .. } if parents.len() == 1)
         );
         assert!(!super::remove_route(
             &store,
@@ -283,7 +283,7 @@ mod parent_known_tests {
             key.clone(),
             route_with_mirror.clone()
         ));
-        let add_ev = events.try_recv().unwrap();
+        let (_, add_ev) = events.try_recv().unwrap();
         assert!(matches!(
             &add_ev,
             Event::Route { backends, .. }
@@ -317,7 +317,7 @@ mod parent_known_tests {
             key,
             route_without_mirror
         ));
-        let remove_ev = events.try_recv().unwrap();
+        let (_, remove_ev) = events.try_recv().unwrap();
         assert!(matches!(
             &remove_ev,
             Event::Route { backends, .. }

@@ -507,7 +507,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let (grpc_ready_tx, grpc_ready_rx) = tokio::sync::oneshot::channel::<()>();
-    let mut compiled_rx = tx.subscribe();
+    let compiled_rx = tx.subscribe();
 
     // Start gRPC server on a dedicated tokio runtime so reconciler bursts
     // cannot starve h2 keepalive processing (which caused KeepAliveTimedOut
@@ -587,64 +587,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // only after core and installed optional informers finish syncing and settling,
     // a post-reconcile config snapshot compiles (version > 0), and the gRPC
     // listener has bound :50051.
-    let (promote_cancel_tx, mut promote_cancel_rx) = tokio::sync::watch::channel(false);
-    let promo_task = {
-        let promo_client = client.clone();
-        let promo_store = Arc::clone(&store);
-        let promo_leader = leader_config.clone();
-        tokio::spawn(async move {
-            if promo_leader.leader_label_target().is_none() {
-                log::debug!(
-                    "leader election: POD_NAME or CONTROLLER_POD_SELECTOR unset; skipping leader pod label promotion"
-                );
-                return;
-            }
-            let cancel_check = promote_cancel_rx.clone();
-            match wait_for_promotion_ready(
-                &promo_client,
-                &promo_store,
-                &promo_syncs,
-                &mut compiled_rx,
-                grpc_ready_rx,
-                &mut promote_cancel_rx,
-            )
-            .await
-            {
-                Ok(true) => {}
-                Ok(false) => return,
-                Err(e) => {
-                    log::error!(
-                        "leader election: promotion gate failed ({e}); aborting without labeling leader pod"
-                    );
-                    return;
-                }
-            }
-
-            loop {
-                if *cancel_check.borrow() {
-                    return;
-                }
-                let mut loop_cancel = cancel_check.clone();
-                let sync_res = tokio::select! {
-                    _ = loop_cancel.wait_for(|v| *v) => return,
-                    res = leader_election::sync_leader_pod_label(&promo_client, &promo_leader) => res,
-                };
-                match sync_res {
-                    Ok(()) => return,
-                    Err(e) => {
-                        log::warn!(
-                            "leader election: leader pod label sync failed: {e}; retrying in 1s"
-                        );
-                    }
-                }
-                let mut sleep_cancel = cancel_check.clone();
-                tokio::select! {
-                    _ = sleep_cancel.wait_for(|v| *v) => return,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
-                }
-            }
-        })
-    };
+    let (promote_cancel_tx, promote_cancel_rx) = tokio::sync::watch::channel(false);
+    let (promo_failed_tx, promo_failed_rx) = tokio::sync::oneshot::channel::<String>();
+    let mut promo_failed_rx = Some(promo_failed_rx);
+    let promo_task = tokio::spawn(run_promotion_task(
+        client.clone(),
+        Arc::clone(&store),
+        leader_config.clone(),
+        promo_syncs,
+        compiled_rx,
+        grpc_ready_rx,
+        promote_cancel_rx,
+        promo_failed_tx,
+    ));
 
     // Minimal HTTP health endpoint for liveness/readiness probes.
     // /healthz: always 200 (process is alive)
@@ -686,18 +641,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // Wait for shutdown signal OR leadership loss.
+    // Wait for shutdown signal, terminal promotion failure, OR leadership loss.
     // grpc_handle.join() is a blocking call that would steal a tokio worker thread,
     // starving the compilation loop and reconcilers under heavy load.
     // Kubernetes stops pods with SIGTERM; SIGINT covers local runs.
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut still_leader = true;
+    let mut promo_failure: Option<String> = None;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             log::info!("received SIGINT, exiting");
         }
         _ = sigterm.recv() => {
             log::info!("received SIGTERM, exiting");
+        }
+        reason = wait_for_promo_failure(&mut promo_failed_rx) => {
+            log::error!("leader promotion failed ({reason}); shutting down to release Lease");
+            promo_failure = Some(reason);
         }
         _ = async {
             // Wait until the leader_lost_rx flips to false
@@ -724,6 +684,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if still_leader {
         // Hand the lease over now rather than making the successor wait for expiry.
         leader_election::release_lease(client.clone(), &leader_config).await;
+    }
+    if let Some(reason) = promo_failure {
+        return Err(format!("leader promotion failed: {reason}").into());
     }
     Ok(())
 }
@@ -982,6 +945,32 @@ impl PromotionSyncs {
         }
         active
     }
+
+    fn all(&self) -> [&ControllerSync; 15] {
+        [
+            &self.gateway_class,
+            &self.gateway,
+            &self.http_route,
+            &self.namespace,
+            &self.service,
+            &self.endpoint_slice,
+            &self.secret,
+            &self.config_map,
+            &self.listener_set,
+            &self.reference_grant,
+            &self.grpc_route,
+            &self.tls_route,
+            &self.tcp_route,
+            &self.udp_route,
+            &self.backend_tls_policy,
+        ]
+    }
+
+    fn finish_tracking(&self) {
+        for sync in self.all() {
+            sync.finish_tracking();
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1069,24 +1058,112 @@ async fn wait_for_promotion_ready(
         res = futures::future::try_join_all(ready_futs) => res?,
     };
 
-    let mut target_seq = store.event_seq();
-    loop {
-        let settle_futs = initial_pairs.iter().map(|(sync, keys)| async move {
-            sync.wait_settled(keys, target_seq)
+    let keys_for = |kind: &str| {
+        initial_pairs
+            .iter()
+            .find(|(s, _)| s.kind() == kind)
+            .map(|(_, k)| k)
+    };
+
+    // Stage 0: leaf/cache kinds settle their initial snapshots in parallel.
+    let leaf_futs = initial_pairs
+        .iter()
+        .filter(|(s, _)| {
+            matches!(
+                s.kind(),
+                "GatewayClass"
+                    | "Namespace"
+                    | "Service"
+                    | "EndpointSlice"
+                    | "Secret"
+                    | "ConfigMap"
+                    | "ReferenceGrant"
+            )
+        })
+        .map(|(sync, keys)| async move {
+            sync.wait_initial_settled(keys, 0)
                 .await
                 .map_err(|e| PromotionError::Reflector(sync.kind(), e))
         });
+    tokio::select! {
+        _ = cancel_rx.wait_for(|v| *v) => return Ok(false),
+        res = futures::future::try_join_all(leaf_futs) => res?,
+    };
+    let seq_0 = store.event_seq();
+
+    // Stage 1: Gateways process Stage 0 events and settle initial Gateways.
+    if let Some(gw_keys) = keys_for("Gateway") {
         tokio::select! {
             _ = cancel_rx.wait_for(|v| *v) => return Ok(false),
-            res = futures::future::try_join_all(settle_futs) => res?,
-        };
-        let after_seq = store.event_seq();
-        if after_seq == target_seq {
-            break;
+            res = syncs.gateway.wait_initial_settled(gw_keys, seq_0) => {
+                res.map_err(|e| PromotionError::Reflector(syncs.gateway.kind(), e))?;
+            }
         }
-        target_seq = after_seq;
+    }
+    let seq_1 = store.event_seq();
+
+    // Stage 2: ListenerSets (when installed) settle Stage 1 events, plus one pass
+    // for sibling ListenerSet precedence when initial ListenerSets exist.
+    if let Some(ls_keys) = keys_for("ListenerSet") {
+        tokio::select! {
+            _ = cancel_rx.wait_for(|v| *v) => return Ok(false),
+            res = syncs.listener_set.wait_initial_settled(ls_keys, seq_1) => {
+                res.map_err(|e| PromotionError::Reflector(syncs.listener_set.kind(), e))?;
+            }
+        }
+        if !ls_keys.is_empty() {
+            let seq_2a = store.event_seq();
+            tokio::select! {
+                _ = cancel_rx.wait_for(|v| *v) => return Ok(false),
+                res = syncs.listener_set.wait_initial_settled(ls_keys, seq_2a) => {
+                    res.map_err(|e| PromotionError::Reflector(syncs.listener_set.kind(), e))?;
+                }
+            }
+        }
+    }
+    let seq_2 = store.event_seq();
+
+    // Stage 3: Active route kinds process Stage 0-2 parent/service/grant/ns events in parallel.
+    let route_futs = initial_pairs
+        .iter()
+        .filter(|(s, _)| {
+            matches!(
+                s.kind(),
+                "HTTPRoute" | "GRPCRoute" | "TLSRoute" | "TCPRoute" | "UDPRoute"
+            )
+        })
+        .map(|(sync, keys)| async move {
+            sync.wait_initial_settled(keys, seq_2)
+                .await
+                .map_err(|e| PromotionError::Reflector(sync.kind(), e))
+        });
+    tokio::select! {
+        _ = cancel_rx.wait_for(|v| *v) => return Ok(false),
+        res = futures::future::try_join_all(route_futs) => res?,
+    };
+    let seq_3 = store.event_seq();
+
+    // Stage 4: BackendTLSPolicies (when installed) process Stage 0-3 route/service
+    // events, plus one pass for sibling policy precedence when initial policies exist.
+    if let Some(btls_keys) = keys_for("BackendTLSPolicy") {
+        tokio::select! {
+            _ = cancel_rx.wait_for(|v| *v) => return Ok(false),
+            res = syncs.backend_tls_policy.wait_initial_settled(btls_keys, seq_3) => {
+                res.map_err(|e| PromotionError::Reflector(syncs.backend_tls_policy.kind(), e))?;
+            }
+        }
+        if !btls_keys.is_empty() {
+            let seq_4a = store.event_seq();
+            tokio::select! {
+                _ = cancel_rx.wait_for(|v| *v) => return Ok(false),
+                res = syncs.backend_tls_policy.wait_initial_settled(btls_keys, seq_4a) => {
+                    res.map_err(|e| PromotionError::Reflector(syncs.backend_tls_policy.kind(), e))?;
+                }
+            }
+        }
     }
 
+    // Stage 5: Post-reconcile compile barrier, initial snapshot (version > 0), and gRPC bind.
     let mut compile_completed_rx = store.subscribe_compile_completed();
     let compile_target = store.request_compile();
     tokio::select! {
@@ -1117,6 +1194,82 @@ async fn wait_for_promotion_ready(
     }
 
     Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_promotion_task(
+    client: kube::Client,
+    store: Arc<ConfigStore>,
+    leader: leader_election::LeaderElectionConfig,
+    syncs: PromotionSyncs,
+    mut compiled_rx: watch::Receiver<CompiledConfig>,
+    grpc_ready_rx: tokio::sync::oneshot::Receiver<()>,
+    mut cancel_rx: watch::Receiver<bool>,
+    promo_failed_tx: tokio::sync::oneshot::Sender<String>,
+) {
+    if leader.leader_label_target().is_none() {
+        log::debug!(
+            "leader election: POD_NAME or CONTROLLER_POD_SELECTOR unset; skipping leader pod label promotion"
+        );
+        syncs.finish_tracking();
+        return;
+    }
+
+    let cancel_check = cancel_rx.clone();
+    let ready_res = wait_for_promotion_ready(
+        &client,
+        &store,
+        &syncs,
+        &mut compiled_rx,
+        grpc_ready_rx,
+        &mut cancel_rx,
+    )
+    .await;
+    syncs.finish_tracking();
+
+    match ready_res {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            log::error!(
+                "leader election: promotion gate failed ({e}); shutting down to release Lease"
+            );
+            let _ = promo_failed_tx.send(e.to_string());
+            return;
+        }
+    }
+
+    loop {
+        if *cancel_check.borrow() {
+            return;
+        }
+        let mut loop_cancel = cancel_check.clone();
+        let sync_res = tokio::select! {
+            _ = loop_cancel.wait_for(|v| *v) => return,
+            res = leader_election::sync_leader_pod_label(&client, &leader) => res,
+        };
+        match sync_res {
+            Ok(()) => return,
+            Err(e) => {
+                log::warn!("leader election: leader pod label sync failed: {e}; retrying in 1s");
+            }
+        }
+        let mut sleep_cancel = cancel_check.clone();
+        tokio::select! {
+            _ = sleep_cancel.wait_for(|v| *v) => return,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+        }
+    }
+}
+
+async fn wait_for_promo_failure(rx: &mut Option<tokio::sync::oneshot::Receiver<String>>) -> String {
+    match rx.take() {
+        Some(receiver) => match receiver.await {
+            Ok(reason) => reason,
+            Err(_) => std::future::pending().await,
+        },
+        None => std::future::pending().await,
+    }
 }
 
 /// The controller shape shared by every route kind: its own watch plus the
@@ -1506,6 +1659,8 @@ mod tests {
 
     #[tokio::test]
     async fn promotion_waits_for_delayed_initial_route_even_with_preexisting_version() {
+        use futures::StreamExt;
+
         let store = Arc::new(ConfigStore::new());
         let (tx, mut compiled_rx) = watch::channel(CompiledConfig {
             schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
@@ -1516,8 +1671,7 @@ mod tests {
             compiler::compilation_loop(comp_store, tx).await;
         });
 
-        // Pre-populate a Gateway so compilation_loop produces version 1 BEFORE
-        // the initial HTTPRoute finishes reconciling.
+        // Pre-populate compilation so version >= 1 BEFORE initial HTTPRoute hr-1 settles.
         store.notify_change();
         compiled_rx
             .wait_for(|c| c.version >= 1)
@@ -1525,6 +1679,92 @@ mod tests {
             .expect("initial snapshot compiled");
 
         let (mut writers, syncs) = TestWriters::new();
+
+        // Attach real on_events_tracked consumers so continuous dependency churn flows through.
+        let mut drainers = Vec::new();
+        {
+            let s = Arc::clone(&store);
+            let r = writers.gateway.as_reader();
+            let stream = on_events_tracked(&store, r, syncs.gateway.clone(), move |ev, rdr| {
+                gateways_for(ev, &rdr.state(), &s)
+            });
+            drainers.push(tokio::spawn(async move {
+                tokio::pin!(stream);
+                while stream.next().await.is_some() {}
+            }));
+        }
+        {
+            let r = writers.listener_set.as_reader();
+            let stream = on_events_tracked(&store, r, syncs.listener_set.clone(), |ev, rdr| {
+                listener_sets_for(ev, &rdr.state())
+            });
+            drainers.push(tokio::spawn(async move {
+                tokio::pin!(stream);
+                while stream.next().await.is_some() {}
+            }));
+        }
+        {
+            let r = writers.http_route.as_reader();
+            let stream = on_events_tracked(&store, r, syncs.http_route.clone(), |ev, rdr| {
+                routes_for(ev, &rdr.state())
+            });
+            drainers.push(tokio::spawn(async move {
+                tokio::pin!(stream);
+                while stream.next().await.is_some() {}
+            }));
+        }
+        {
+            let r = writers.grpc_route.as_reader();
+            let stream = on_events_tracked(&store, r, syncs.grpc_route.clone(), |ev, rdr| {
+                routes_for(ev, &rdr.state())
+            });
+            drainers.push(tokio::spawn(async move {
+                tokio::pin!(stream);
+                while stream.next().await.is_some() {}
+            }));
+        }
+        {
+            let r = writers.tls_route.as_reader();
+            let stream = on_events_tracked(&store, r, syncs.tls_route.clone(), |ev, rdr| {
+                routes_for(ev, &rdr.state())
+            });
+            drainers.push(tokio::spawn(async move {
+                tokio::pin!(stream);
+                while stream.next().await.is_some() {}
+            }));
+        }
+        {
+            let r = writers.tcp_route.as_reader();
+            let stream = on_events_tracked(&store, r, syncs.tcp_route.clone(), |ev, rdr| {
+                routes_for(ev, &rdr.state())
+            });
+            drainers.push(tokio::spawn(async move {
+                tokio::pin!(stream);
+                while stream.next().await.is_some() {}
+            }));
+        }
+        {
+            let r = writers.udp_route.as_reader();
+            let stream = on_events_tracked(&store, r, syncs.udp_route.clone(), |ev, rdr| {
+                routes_for(ev, &rdr.state())
+            });
+            drainers.push(tokio::spawn(async move {
+                tokio::pin!(stream);
+                while stream.next().await.is_some() {}
+            }));
+        }
+        {
+            let r = writers.backend_tls_policy.as_reader();
+            let stream =
+                on_events_tracked(&store, r, syncs.backend_tls_policy.clone(), |ev, rdr| {
+                    backend_tls_policies_for(ev, &rdr.state())
+                });
+            drainers.push(tokio::spawn(async move {
+                tokio::pin!(stream);
+                while stream.next().await.is_some() {}
+            }));
+        }
+
         writers.mark_core_ready();
         mark_writer_ready(&mut writers.listener_set, &[]);
         mark_writer_ready(&mut writers.reference_grant, &[]);
@@ -1534,14 +1774,27 @@ mod tests {
         mark_writer_ready(&mut writers.udp_route, &[]);
         mark_writer_ready(&mut writers.backend_tls_policy, &[]);
 
+        let initial_gw = (*make_gw("default", "gw-1")).clone();
+        mark_writer_ready(&mut writers.gateway, &[initial_gw]);
+
         let initial_hr: HTTPRoute = serde_json::from_value(serde_json::json!({
             "apiVersion": "gateway.networking.k8s.io/v1",
             "kind": "HTTPRoute",
             "metadata": { "namespace": "default", "name": "hr-1" },
-            "spec": {}
+            "spec": {
+                "parentRefs": [{ "name": "gw-1" }]
+            }
         }))
         .unwrap();
         mark_writer_ready(&mut writers.http_route, &[initial_hr]);
+
+        // Pre-settle hr-1 early (before gw-1 settles and emits Event::Gateway) to prove
+        // causal Stage 1 -> Stage 3 dependency tracking still forces hr-1 to re-settle.
+        let early_hr_tick = syncs.http_route.next_tick();
+        syncs.http_route.record_settled(
+            (Some("default".to_string()), "hr-1".to_string()),
+            early_hr_tick,
+        );
 
         let client = mock_discovery_client(
             &[
@@ -1561,10 +1814,12 @@ mod tests {
         grpc_ready_tx.send(()).unwrap();
         let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
 
+        // Spawn promotion BEFORE churn starts so wait_reflector_ready snapshots only
+        // initial_keys = {gw-1} and {hr-1}, parking in Stage 1 waiting on gw-1.
         let promo_store = Arc::clone(&store);
         let promo_syncs = syncs.clone();
         let mut promo_handle = tokio::spawn(async move {
-            wait_for_promotion_ready(
+            let res = wait_for_promotion_ready(
                 &client,
                 &promo_store,
                 &promo_syncs,
@@ -1572,54 +1827,111 @@ mod tests {
                 grpc_ready_rx,
                 &mut cancel_rx,
             )
-            .await
+            .await;
+            promo_syncs.finish_tracking();
+            res
         });
 
-        // Must stay blocked while hr-1 is unsettled even though version >= 1.
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(80), &mut promo_handle)
                 .await
                 .is_err(),
-            "promotion must not complete while initial HTTPRoute hr-1 is still reconciling"
+            "promotion must stay parked in Stage 1 until initial Gateway gw-1 settles"
         );
 
-        // Settle hr-1 AND emit an Event so the dependency convergence loop must also
-        // observe event_seq == 1 across tracked controllers before promoting.
-        let tick = syncs.http_route.next_tick();
+        // Now start a continuous background stream of unrelated EndpointSlice / post-init
+        // HTTPRoute / Service-event churn whose newly created keys never settle.
+        let churn_store = Arc::clone(&store);
+        let churn_eps_sync = syncs.endpoint_slice.clone();
+        let churn_hr_sync = syncs.http_route.clone();
+        let mut churn_hr_writer = writers.http_route;
+        let churn_task = tokio::spawn(async move {
+            let mut idx: u64 = 0;
+            loop {
+                idx += 1;
+                let route_name = format!("churn-rt-{idx}");
+                let route: HTTPRoute = serde_json::from_value(serde_json::json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "HTTPRoute",
+                    "metadata": { "namespace": "default", "name": route_name },
+                    "spec": {
+                        "rules": [{
+                            "backendRefs": [{ "name": "churn-svc", "port": 80 }]
+                        }]
+                    }
+                }))
+                .unwrap();
+                churn_hr_writer.apply_watcher_event(&kube::runtime::watcher::Event::Apply(route));
+                let _ = churn_eps_sync.next_tick();
+                churn_hr_sync.mark_needed(Some("default".to_string()), route_name);
+                churn_store.publish(Event::Service(crate::store::NamespacedName {
+                    namespace: "default".to_string(),
+                    name: "churn-svc".to_string(),
+                }));
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+
+        // Publish Event::Gateway(gw-1) and settle gw-1 in Stage 1 while churn runs.
+        let gw_tick = syncs.gateway.next_tick();
         store.publish(Event::Gateway(crate::store::NamespacedName {
             namespace: "default".to_string(),
             name: "gw-1".to_string(),
         }));
         syncs
-            .http_route
-            .record_settled((Some("default".to_string()), "hr-1".to_string()), tick);
+            .gateway
+            .record_settled((Some("default".to_string()), "gw-1".to_string()), gw_tick);
 
+        // Stage 3 must STILL block waiting for hr-1 to settle *after* Event::Gateway,
+        // even though hr-1 settled early and compiled_rx.version >= 1.
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(80), &mut promo_handle)
                 .await
                 .is_err(),
-            "promotion must wait for dependent tracked controllers to process event_seq 1"
+            "promotion must block until hr-1 settles after Stage 1 Event::Gateway"
         );
 
-        for tracked in [
-            &syncs.gateway,
-            &syncs.listener_set,
-            &syncs.http_route,
-            &syncs.grpc_route,
-            &syncs.tls_route,
-            &syncs.tcp_route,
-            &syncs.udp_route,
-            &syncs.backend_tls_policy,
-        ] {
-            tracked.mark_event_seq(1);
-        }
+        // Now settle hr-1 with a new tick while the unrelated churn stream continues at full speed.
+        let tick = syncs.http_route.next_tick();
+        syncs
+            .http_route
+            .record_settled((Some("default".to_string()), "hr-1".to_string()), tick);
 
         let res = tokio::time::timeout(std::time::Duration::from_secs(2), promo_handle)
             .await
-            .expect("promotion must finish once initial route and dependency events settle")
+            .expect("promotion must complete promptly despite ongoing unrelated churn")
             .unwrap()
             .unwrap();
         assert!(res);
+
+        // Startup tracking maps must be dropped and remain unpopulated while churn continues.
+        for s in syncs.all() {
+            assert!(
+                !s.is_tracking(),
+                "{} must stop tracking after promotion",
+                s.kind()
+            );
+            assert_eq!(
+                s.tracked_counts(),
+                None,
+                "{} must release startup tracking maps after promotion",
+                s.kind()
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let post_tick = syncs.http_route.next_tick();
+        syncs.http_route.record_settled(
+            (Some("default".to_string()), "after-promo".to_string()),
+            post_tick,
+        );
+        for s in syncs.all() {
+            assert_eq!(s.tracked_counts(), None);
+        }
+
+        churn_task.abort();
+        for d in drainers {
+            d.abort();
+        }
         comp_task.abort();
     }
 
@@ -1682,8 +1994,11 @@ mod tests {
 
     #[tokio::test]
     async fn promotion_fails_when_core_reflector_writer_drops() {
+        use kube::client::Body;
+        use std::sync::atomic::AtomicBool;
+
         let store = Arc::new(ConfigStore::new());
-        let (_tx, mut compiled_rx) = watch::channel(CompiledConfig {
+        let (_tx, compiled_rx) = watch::channel(CompiledConfig {
             schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
             ..Default::default()
         });
@@ -1706,41 +2021,211 @@ mod tests {
         // Drop the core Gateway reflector writer before InitDone.
         drop(writers.gateway);
 
-        let client = mock_discovery_client(
-            &[
-                "gatewayclasses",
-                "gateways",
-                "httproutes",
-                "listenersets",
-                "grpcroutes",
-                "tlsroutes",
-                "tcproutes",
-                "udproutes",
-                "backendtlspolicies",
-            ],
-            Some(&["referencegrants"]),
-        );
-        let (_grpc_ready_tx, grpc_ready_rx) = tokio::sync::oneshot::channel::<()>();
-        let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let pod_patches = Arc::new(AtomicUsize::new(0));
+        let lease_released = Arc::new(AtomicBool::new(false));
+        let pod_patches_srv = Arc::clone(&pod_patches);
+        let lease_released_srv = Arc::clone(&lease_released);
 
-        let err = tokio::time::timeout(
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let pod_patches_srv = Arc::clone(&pod_patches_srv);
+            let lease_released_srv = Arc::clone(&lease_released_srv);
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+
+                if path == "/apis/gateway.networking.k8s.io/v1" {
+                    let list = serde_json::json!({
+                        "kind": "APIResourceList",
+                        "apiVersion": "v1",
+                        "groupVersion": "gateway.networking.k8s.io/v1",
+                        "resources": [
+                            {"name": "gatewayclasses", "singularName": "", "namespaced": false, "kind": "GatewayClass", "verbs": ["list"]},
+                            {"name": "gateways", "singularName": "", "namespaced": true, "kind": "Gateway", "verbs": ["list"]},
+                            {"name": "httproutes", "singularName": "", "namespaced": true, "kind": "HTTPRoute", "verbs": ["list"]},
+                        ]
+                    });
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                        http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&list).unwrap()))
+                            .unwrap(),
+                    );
+                }
+
+                if path == "/apis/gateway.networking.k8s.io/v1beta1" {
+                    let status = serde_json::json!({
+                        "kind": "Status",
+                        "apiVersion": "v1",
+                        "status": "Failure",
+                        "reason": "NotFound",
+                        "code": 404
+                    });
+                    return Ok(http::Response::builder()
+                        .status(404)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&status).unwrap()))
+                        .unwrap());
+                }
+
+                if path == "/api/v1/namespaces/minkgw-system/pods/ctrl-self" {
+                    if method == http::Method::GET {
+                        let pod = serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Pod",
+                            "metadata": {
+                                "name": "ctrl-self",
+                                "namespace": "minkgw-system",
+                                "resourceVersion": "5",
+                                "labels": { "app.kubernetes.io/component": "controller" }
+                            }
+                        });
+                        return Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&pod).unwrap()))
+                            .unwrap());
+                    }
+                    pod_patches_srv.fetch_add(1, Ordering::SeqCst);
+                }
+
+                if path
+                    == "/apis/coordination.k8s.io/v1/namespaces/minkgw-system/leases/minkgw-controller"
+                {
+                    if method == http::Method::GET {
+                        let lease = serde_json::json!({
+                            "apiVersion": "coordination.k8s.io/v1",
+                            "kind": "Lease",
+                            "metadata": {
+                                "name": "minkgw-controller",
+                                "namespace": "minkgw-system",
+                                "resourceVersion": "11"
+                            },
+                            "spec": {
+                                "holderIdentity": "ctrl-self",
+                                "leaseDurationSeconds": 15,
+                                "leaseTransitions": 1
+                            }
+                        });
+                        return Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&lease).unwrap()))
+                            .unwrap());
+                    }
+                    if method == http::Method::PATCH {
+                        let bytes = req.into_body().collect_bytes().await.unwrap();
+                        let patch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        if patch.pointer("/spec/holderIdentity") == Some(&serde_json::json!("")) {
+                            lease_released_srv.store(true, Ordering::SeqCst);
+                        }
+                        return Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&patch).unwrap()))
+                            .unwrap());
+                    }
+                }
+
+                panic!("unexpected API request during failure handoff: {method} {path}");
+            }
+        });
+
+        let client = kube::Client::new(svc, "minkgw-system");
+        let leader_cfg = leader_election::LeaderElectionConfig {
+            lease_name: "minkgw-controller".to_string(),
+            namespace: "minkgw-system".to_string(),
+            identity: "ctrl-self".to_string(),
+            pod_name: Some("ctrl-self".to_string()),
+            pod_selector: Some("app.kubernetes.io/component=controller".to_string()),
+        };
+        let (_grpc_ready_tx, grpc_ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (promo_failed_tx, promo_failed_rx) = tokio::sync::oneshot::channel::<String>();
+        let mut promo_failed_rx = Some(promo_failed_rx);
+
+        let promo_handle = tokio::spawn(run_promotion_task(
+            client.clone(),
+            Arc::clone(&store),
+            leader_cfg.clone(),
+            syncs.clone(),
+            compiled_rx,
+            grpc_ready_rx,
+            cancel_rx,
+            promo_failed_tx,
+        ));
+
+        let reason = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            wait_for_promotion_ready(
-                &client,
-                &store,
-                &syncs,
-                &mut compiled_rx,
-                grpc_ready_rx,
-                &mut cancel_rx,
-            ),
+            wait_for_promo_failure(&mut promo_failed_rx),
         )
         .await
-        .expect("dropped reflector must fail immediately")
-        .expect_err("dropped core reflector writer must return Err");
+        .expect("dropped core reflector must trigger main shutdown handoff");
         assert!(
-            matches!(err, PromotionError::Reflector("Gateway", _)),
-            "expected Gateway reflector error, got {err:?}"
+            reason.contains("Gateway"),
+            "expected Gateway reflector error, got: {reason}"
         );
+
+        let _ = cancel_tx.send(true);
+        let _ = promo_handle.await;
+        leader_election::clear_leader_pod_label(&client, &leader_cfg).await;
+        leader_election::release_lease(client, &leader_cfg).await;
+
+        assert_eq!(pod_patches.load(Ordering::SeqCst), 0);
+        assert!(
+            lease_released.load(Ordering::SeqCst),
+            "terminal promotion failure handoff must release the Lease"
+        );
+        for s in syncs.all() {
+            assert_eq!(s.tracked_counts(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn promotion_releases_tracking_maps_when_pod_labeling_is_disabled() {
+        let store = Arc::new(ConfigStore::new());
+        let (_tx, compiled_rx) = watch::channel(CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            ..Default::default()
+        });
+        let (_writers, syncs) = TestWriters::new();
+        for s in syncs.all() {
+            assert!(s.is_tracking());
+            assert!(s.tracked_counts().is_some());
+        }
+
+        let client = mock_discovery_client(&[], None);
+        let leader_cfg = leader_election::LeaderElectionConfig {
+            lease_name: "minkgw-controller".to_string(),
+            namespace: "minkgw-system".to_string(),
+            identity: "dev-host".to_string(),
+            pod_name: None,
+            pod_selector: None,
+        };
+        let (_grpc_ready_tx, grpc_ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (promo_failed_tx, promo_failed_rx) = tokio::sync::oneshot::channel::<String>();
+
+        run_promotion_task(
+            client,
+            store,
+            leader_cfg,
+            syncs.clone(),
+            compiled_rx,
+            grpc_ready_rx,
+            cancel_rx,
+            promo_failed_tx,
+        )
+        .await;
+
+        assert!(
+            promo_failed_rx.await.is_err(),
+            "disabled pod labeling must exit cleanly without triggering failure"
+        );
+        for s in syncs.all() {
+            assert!(!s.is_tracking());
+            assert_eq!(s.tracked_counts(), None);
+        }
     }
 
     #[tokio::test]
