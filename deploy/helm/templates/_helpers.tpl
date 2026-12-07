@@ -157,6 +157,10 @@ Validate and resolve controller Deployment strategy:
 */}}
 {{- define "minkgw.controllerUpdateStrategy" -}}
 {{- $leaderSelector := eq (include "minkgw.controllerLeaderSelectorEnabled" .) "true" -}}
+{{- $replicas := int64 (ternary 1 .Values.controller.replicas (kindIs "invalid" .Values.controller.replicas)) -}}
+{{- if and (not $leaderSelector) (gt $replicas (int64 1)) -}}
+{{- fail "controller.replicas > 1 requires controller.leaderSelector.enabled=true so standby pods do not receive gRPC Service traffic" -}}
+{{- end -}}
 {{- $raw := .Values.controller.updateStrategy -}}
 {{- $strategy := "" -}}
 {{- if not (kindIs "invalid" $raw) -}}

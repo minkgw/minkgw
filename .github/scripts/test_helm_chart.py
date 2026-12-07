@@ -638,6 +638,18 @@ class HelmTemplateMatrixTests(unittest.TestCase):
                 "--set",
                 "controller.updateStrategy=RollingUpdate",
             ),
+            (
+                "--set",
+                "controller.replicas=2",
+                "--set",
+                "controller.leaderSelector.enabled=false",
+            ),
+            (
+                "--set-string",
+                "controller.replicas=2",
+                "--set",
+                "controller.leaderSelector.enabled=false",
+            ),
             ("--set", "controller.pdb.enabled=yes"),
             ("--set", "controller.pdb.minAvailable=0"),
             ("--set", "controller.pdb.minAvailable=-1"),

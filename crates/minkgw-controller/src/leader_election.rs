@@ -225,7 +225,7 @@ impl LeaseObservation {
         lease_duration_secs: i32,
         now: tokio::time::Instant,
     ) -> bool {
-        if holder.is_empty() || renew_time.is_none() {
+        if holder.is_empty() {
             *observation = None;
             return true;
         }
@@ -291,7 +291,7 @@ async fn try_acquire(
 
                 return match leases.replace(lease_name, &pp, &updated).await {
                     Ok(_) => Ok(true),
-                    Err(kube::Error::Api(ae)) if ae.code == 409 => Ok(false),
+                    Err(kube::Error::Api(ae)) if ae.code == 404 || ae.code == 409 => Ok(false),
                     Err(e) => Err(e),
                 };
             }
@@ -322,7 +322,7 @@ async fn try_acquire(
                     *observation = None;
                     Ok(true)
                 }
-                Err(kube::Error::Api(ae)) if ae.code == 409 => Ok(false),
+                Err(kube::Error::Api(ae)) if ae.code == 404 || ae.code == 409 => Ok(false),
                 Err(e) => Err(e),
             }
         }
@@ -393,7 +393,7 @@ async fn try_renew(
 
     match leases.replace(lease_name, &pp, &updated).await {
         Ok(_) => Ok(true),
-        Err(kube::Error::Api(ae)) if ae.code == 409 => Ok(false),
+        Err(kube::Error::Api(ae)) if ae.code == 404 || ae.code == 409 => Ok(false),
         Err(e) => Err(e),
     }
 }
@@ -801,9 +801,11 @@ pub async fn acquire_lease_with_options(
                 );
             }
             Ok(Err(e)) => {
+                health.set_standby_ready(false);
                 log::warn!("leader election: lease acquisition error: {e}, retrying...");
             }
             Err(_elapsed) => {
+                health.set_standby_ready(false);
                 log::warn!(
                     "leader election: lease acquisition attempt timed out after {:?}, retrying...",
                     timing.renew_deadline
@@ -1381,7 +1383,7 @@ mod tests {
         let ts1 = Timestamp::now();
         let ts2 = ts1 + Duration::from_secs(2);
 
-        // Released (empty holder) or never renewed -> immediately available.
+        // Released (empty holder) -> immediately available.
         assert!(LeaseObservation::can_take_over(
             &mut obs,
             "",
@@ -1390,18 +1392,39 @@ mod tests {
             15,
             t0
         ));
-        assert!(LeaseObservation::can_take_over(
+
+        // Non-empty holder with missing renewTime still requires a full local lease_duration.
+        assert!(!LeaseObservation::can_take_over(
             &mut obs, "leader-a", None, 1, 15, t0
         ));
+        tokio::time::advance(Duration::from_secs(14)).await;
+        assert!(!LeaseObservation::can_take_over(
+            &mut obs,
+            "leader-a",
+            None,
+            1,
+            15,
+            tokio::time::Instant::now()
+        ));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(LeaseObservation::can_take_over(
+            &mut obs,
+            "leader-a",
+            None,
+            1,
+            15,
+            tokio::time::Instant::now()
+        ));
 
-        // First observation of active holder -> records observed_at, returns false.
+        // First observation of active holder with renewTime -> resets observed_at, returns false.
+        let t1 = tokio::time::Instant::now();
         assert!(!LeaseObservation::can_take_over(
             &mut obs,
             "leader-a",
             Some(ts1),
             1,
             15,
-            t0
+            t1
         ));
 
         // Still before 15s -> false.
@@ -2518,5 +2541,285 @@ mod tests {
         clear_leader_pod_label(&client, &cfg).await;
         assert_eq!(get_calls.load(Ordering::SeqCst), 3);
         assert_eq!(patch_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn try_renew_put_404_fences_immediately_without_wait() {
+        use kube::client::Body;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let put_count = Arc::new(AtomicUsize::new(0));
+        let created = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let put_count_srv = Arc::clone(&put_count);
+        let created_srv = Arc::clone(&created);
+
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let put_count = Arc::clone(&put_count_srv);
+            let created = Arc::clone(&created_srv);
+            async move {
+                let method = req.method().clone();
+                if method == http::Method::POST {
+                    created.store(true, Ordering::SeqCst);
+                    let lease = make_lease("leader-a", Timestamp::now(), 0, "10");
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                        http::Response::builder()
+                            .status(201)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&lease).unwrap()))
+                            .unwrap(),
+                    );
+                }
+
+                if method == http::Method::GET {
+                    if !created.load(Ordering::SeqCst) {
+                        return Ok(http::Response::builder()
+                            .status(404)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Failure",
+                                    "reason": "NotFound",
+                                    "code": 404
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap());
+                    }
+                    let lease = make_lease("leader-a", Timestamp::now(), 0, "10");
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&lease).unwrap()))
+                        .unwrap());
+                }
+
+                if method == http::Method::PUT {
+                    put_count.fetch_add(1, Ordering::SeqCst);
+                    return Ok(http::Response::builder()
+                        .status(404)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&serde_json::json!({
+                                "kind": "Status",
+                                "apiVersion": "v1",
+                                "status": "Failure",
+                                "reason": "NotFound",
+                                "code": 404
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap());
+                }
+
+                panic!("unexpected method {method}");
+            }
+        });
+
+        let client = kube::Client::new(svc, "minkgw-system");
+        let cfg = test_cfg("leader-a");
+        let health = Arc::new(ControllerHealth::new());
+        let shutdown = ShutdownToken::new();
+        let metrics = Arc::new(LeaderMetrics::default());
+
+        let acquired_at = acquire_lease_with_options(
+            client.clone(),
+            &cfg,
+            Arc::clone(&health),
+            shutdown.clone(),
+            None,
+            LeaseTiming::default(),
+            &metrics,
+        )
+        .await
+        .unwrap()
+        .expect("should acquire initially");
+        assert!(metrics.is_leader());
+
+        let (mut leader_lost_rx, renewal_handle) = spawn_renewal_task_with_options(
+            client,
+            &cfg,
+            acquired_at,
+            shutdown.clone(),
+            LeaseTiming::default(),
+            Arc::clone(&metrics),
+        );
+
+        tokio::time::advance(Duration::from_millis(1_900)).await;
+        tokio::task::yield_now().await;
+        assert!(*leader_lost_rx.borrow());
+        assert_eq!(put_count.load(Ordering::SeqCst), 0);
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        leader_lost_rx.changed().await.unwrap();
+        assert!(!*leader_lost_rx.borrow());
+        assert_eq!(put_count.load(Ordering::SeqCst), 1);
+        assert!(!metrics.is_leader());
+        assert_eq!(metrics.lease_transitions(), 2);
+        assert_eq!(metrics.renew_errors(), 0);
+
+        renewal_handle.await.unwrap();
+    }
+
+    async fn read_http_status_line(addr: std::net::SocketAddr, path: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = String::new();
+        stream.read_to_string(&mut buf).await.unwrap();
+        buf.lines().next().unwrap_or("").to_string()
+    }
+
+    async fn wait_http_status(addr: std::net::SocketAddr, path: &str, expected_code: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let line = read_http_status_line(addr, path).await;
+            if line.contains(expected_code) {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for {path} to return {expected_code}, last status: {line}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn standby_health_probes_reflect_lease_observation_errors_and_timeouts() {
+        use kube::client::Body;
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        // 0 = held lease 200, 1 = API 500 error, 2 = stalled GET timeout
+        let mode = Arc::new(AtomicU8::new(0));
+        let mode_srv = Arc::clone(&mode);
+
+        let svc = tower::service_fn(move |_req: http::Request<Body>| {
+            let mode = Arc::clone(&mode_srv);
+            async move {
+                match mode.load(Ordering::SeqCst) {
+                    0 => {
+                        let lease = make_lease("other-leader", Timestamp::now(), 1, "10");
+                        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                            http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Body::from(serde_json::to_vec(&lease).unwrap()))
+                                .unwrap(),
+                        )
+                    }
+                    1 => Ok(http::Response::builder()
+                        .status(500)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&serde_json::json!({
+                                "kind": "Status",
+                                "apiVersion": "v1",
+                                "status": "Failure",
+                                "reason": "InternalError",
+                                "code": 500
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap()),
+                    _ => {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        let lease = make_lease("other-leader", Timestamp::now(), 1, "10");
+                        Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&lease).unwrap()))
+                            .unwrap())
+                    }
+                }
+            }
+        });
+
+        let client = kube::Client::new(svc, "minkgw-system");
+        let cfg = test_cfg("standby-pod");
+        let health = Arc::new(ControllerHealth::new());
+        let shutdown = ShutdownToken::new();
+        let metrics = Arc::new(LeaderMetrics::default());
+        let timing = LeaseTiming {
+            renew_deadline: Duration::from_millis(120),
+            retry_period: Duration::from_millis(30),
+            ..LeaseTiming::default()
+        };
+
+        let (health_addr, health_handle) =
+            crate::health::spawn_health_server("127.0.0.1:0", Arc::clone(&health))
+                .await
+                .unwrap();
+
+        let acq_client = client.clone();
+        let acq_health = Arc::clone(&health);
+        let acq_shutdown = shutdown.clone();
+        let acq_metrics = Arc::clone(&metrics);
+        let acq_handle = tokio::spawn(async move {
+            acquire_lease_with_options(
+                acq_client,
+                &cfg,
+                acq_health,
+                acq_shutdown,
+                None,
+                timing,
+                &acq_metrics,
+            )
+            .await
+        });
+
+        // 1. Held lease -> /readyz 200 and /healthz 200.
+        wait_http_status(health_addr, "/readyz", "200").await;
+        assert!(
+            read_http_status_line(health_addr, "/healthz")
+                .await
+                .contains("200")
+        );
+
+        // 2. API 500 -> /readyz 503 while /healthz stays 200.
+        mode.store(1, Ordering::SeqCst);
+        wait_http_status(health_addr, "/readyz", "503").await;
+        assert!(
+            read_http_status_line(health_addr, "/healthz")
+                .await
+                .contains("200")
+        );
+
+        // 3. Recovery -> /readyz 200.
+        mode.store(0, Ordering::SeqCst);
+        wait_http_status(health_addr, "/readyz", "200").await;
+        assert!(
+            read_http_status_line(health_addr, "/healthz")
+                .await
+                .contains("200")
+        );
+
+        // 4. Stalled GET timeout -> /readyz 503 while /healthz stays 200.
+        mode.store(2, Ordering::SeqCst);
+        wait_http_status(health_addr, "/readyz", "503").await;
+        assert!(
+            read_http_status_line(health_addr, "/healthz")
+                .await
+                .contains("200")
+        );
+
+        // 5. Recovery -> /readyz 200.
+        mode.store(0, Ordering::SeqCst);
+        wait_http_status(health_addr, "/readyz", "200").await;
+        assert!(
+            read_http_status_line(health_addr, "/healthz")
+                .await
+                .contains("200")
+        );
+
+        shutdown.cancel();
+        let res = acq_handle.await.unwrap().unwrap();
+        assert!(res.is_none());
+        health_handle.abort();
+        let _ = health_handle.await;
     }
 }
