@@ -7,6 +7,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
@@ -80,16 +81,11 @@ class HelmStaticContractTests(unittest.TestCase):
         self.assertNotIn("additionalProperties", schema)
         self.assertNotIn("required", schema)
 
-        ctrl_props = schema["properties"]["controller"]["properties"]
-        self.assertEqual(ctrl_props["replicas"], {"type": "integer", "minimum": 0})
-        self.assertEqual(
-            ctrl_props["leaderSelector"]["properties"]["enabled"],
-            {"type": "boolean"},
-        )
+        self.assertNotIn("controller", schema["properties"])
 
         dp_props = schema["properties"]["dataplane"]["properties"]
-        self.assertEqual(dp_props["replicasPerGateway"], {"type": "integer", "minimum": 1})
-        self.assertEqual(dp_props["staleConfigGraceSeconds"], {"type": "integer", "minimum": 0})
+        self.assertNotIn("replicasPerGateway", dp_props)
+        self.assertNotIn("staleConfigGraceSeconds", dp_props)
         self.assertEqual(dp_props["preStopSeconds"], {"type": "integer", "minimum": 0})
         self.assertEqual(dp_props["drainSeconds"], {"type": "integer", "minimum": 0})
 
@@ -142,7 +138,6 @@ class HelmStaticContractTests(unittest.TestCase):
 
         # Never use Sprig `| default` on non-zero / boolean-true defaults because 0 and false are falsy.
         for pattern in (
-            r"staleConfigGraceSeconds\s*\|\s*default",
             r"preStopSeconds\s*\|\s*default",
             r"drainSeconds\s*\|\s*default",
             r"\$pdb\.enabled\s*\|\s*default",
@@ -164,7 +159,7 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             self.skipTest("helm binary not installed locally")
         return helm
 
-    def _template_controller_env(self, *helm_args: str) -> dict[str, str]:
+    def _template_controller_raw(self, *helm_args: str) -> str:
         helm = self._require_helm()
         proc = subprocess.run(
             [
@@ -186,7 +181,10 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             0,
             f"helm template failed for {helm_args}: {proc.stderr}",
         )
-        return _parse_controller_env(proc.stdout)
+        return proc.stdout
+
+    def _template_controller_env(self, *helm_args: str) -> dict[str, str]:
+        return _parse_controller_env(self._template_controller_raw(*helm_args))
 
     def _assert_template_fails(self, *helm_args: str) -> str:
         helm = self._require_helm()
@@ -284,6 +282,46 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         )
         self.assertEqual(conformance_env["MINKGW_DATAPLANE_REPLICAS"], "1")
 
+    def test_legacy_quoted_upgrade_values_file_renders(self) -> None:
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", encoding="utf-8", delete=False) as tf:
+            tf.write(
+                'controller:\n'
+                '  replicas: "2"\n'
+                'dataplane:\n'
+                '  replicasPerGateway: "3"\n'
+                '  staleConfigGraceSeconds: "180"\n'
+            )
+            values_path = tf.name
+        try:
+            rendered = self._template_controller_raw("-f", values_path)
+            self.assertIsNotNone(re.search(r"^\s*replicas:\s*2\s*$", rendered, re.M))
+            envs = _parse_controller_env(rendered)
+            self.assertEqual(envs["MINKGW_DATAPLANE_REPLICAS"], "3")
+            self.assertEqual(envs["MINKGW_DATAPLANE_STALE_CONFIG_GRACE_SECS"], "180")
+            self.assertEqual(envs["MINKGW_DATAPLANE_PRE_STOP_SECONDS"], "5")
+            self.assertEqual(envs["MINKGW_DATAPLANE_DRAIN_SECONDS"], "25")
+            self.assertEqual(envs["MINKGW_DATAPLANE_PDB_ENABLED"], "true")
+            self.assertEqual(envs["MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE"], "1")
+        finally:
+            os.unlink(values_path)
+
+        cli_rendered = self._template_controller_raw(
+            "--set-string",
+            "controller.replicas=2",
+            "--set-string",
+            "dataplane.replicasPerGateway=3",
+            "--set-string",
+            "dataplane.staleConfigGraceSeconds=180",
+        )
+        self.assertIsNotNone(re.search(r"^\s*replicas:\s*2\s*$", cli_rendered, re.M))
+        cli_envs = _parse_controller_env(cli_rendered)
+        self.assertEqual(cli_envs["MINKGW_DATAPLANE_REPLICAS"], "3")
+        self.assertEqual(cli_envs["MINKGW_DATAPLANE_STALE_CONFIG_GRACE_SECS"], "180")
+        self.assertEqual(cli_envs["MINKGW_DATAPLANE_PRE_STOP_SECONDS"], "5")
+        self.assertEqual(cli_envs["MINKGW_DATAPLANE_DRAIN_SECONDS"], "25")
+        self.assertEqual(cli_envs["MINKGW_DATAPLANE_PDB_ENABLED"], "true")
+        self.assertEqual(cli_envs["MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE"], "1")
+
     def test_custom_overrides_and_json_serialization(self) -> None:
         custom = self._template_controller_env(
             "--set",
@@ -362,12 +400,10 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         bad_cases = (
             ("--set-string", "dataplane.drainSeconds=25s"),
             ("--set-string", "dataplane.preStopSeconds=5s"),
-            ("--set-string", "dataplane.staleConfigGraceSeconds=10s"),
             ("--set", "dataplane.preStopSeconds=1.5"),
             ("--set", "dataplane.drainSeconds=25.5"),
             ("--set", "dataplane.preStopSeconds=-1"),
             ("--set", "dataplane.drainSeconds=-1"),
-            ("--set", "dataplane.staleConfigGraceSeconds=-1"),
             ("--set", "dataplane.preStopSeconds=true"),
             ("--set", "dataplane.pdb.maxUnavailable=1.9"),
             ("--set", "dataplane.pdb.maxUnavailable=0"),

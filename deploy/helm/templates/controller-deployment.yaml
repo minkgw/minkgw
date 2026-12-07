@@ -63,11 +63,7 @@ spec:
             - name: MINKGW_DATAPLANE_PULL_POLICY
               value: {{ .Values.dataplane.image.pullPolicy | quote }}
             - name: MINKGW_DATAPLANE_STALE_CONFIG_GRACE_SECS
-              {{- if kindIs "invalid" .Values.dataplane.staleConfigGraceSeconds }}
-              value: "0"
-              {{- else }}
-              value: {{ include "minkgw.wholeNumber" (list "dataplane.staleConfigGraceSeconds" .Values.dataplane.staleConfigGraceSeconds 0) | quote }}
-              {{- end }}
+              value: {{ .Values.dataplane.staleConfigGraceSeconds | default 0 | quote }}
             - name: MINKGW_DATAPLANE_PRE_STOP_SECONDS
               {{- if kindIs "invalid" .Values.dataplane.preStopSeconds }}
               value: "5"

@@ -1,36 +1,11 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "minkgw Helm chart values",
+  "title": "minkgw Helm chart Phase 2 values",
   "type": "object",
   "properties": {
-    "controller": {
-      "type": "object",
-      "properties": {
-        "replicas": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "leaderSelector": {
-          "type": "object",
-          "properties": {
-            "enabled": {
-              "type": "boolean"
-            }
-          }
-        }
-      }
-    },
     "dataplane": {
       "type": "object",
       "properties": {
-        "replicasPerGateway": {
-          "type": "integer",
-          "minimum": 1
-        },
-        "staleConfigGraceSeconds": {
-          "type": "integer",
-          "minimum": 0
-        },
         "preStopSeconds": {
           "type": "integer",
           "minimum": 0
