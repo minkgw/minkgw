@@ -35,6 +35,7 @@ pub fn reconcile_configmap_inner(
     if cm.metadata.deletion_timestamp.is_some() {
         if store.config_maps.remove(&key).is_some() {
             store.notify_change();
+            store.publish(crate::store::Event::ConfigMap(key));
         }
         return Ok(());
     }
@@ -54,11 +55,12 @@ pub fn reconcile_configmap_inner(
         .get(&key)
         .map(|existing| existing.data != data)
         .unwrap_or(true);
-    store.config_maps.insert(key, SecretState { data });
+    store.config_maps.insert(key.clone(), SecretState { data });
     // Only notify when data actually changed to avoid flooding the compilation loop
     // with irrelevant ConfigMap updates (kube-system, helm releases, etc.)
     if is_new_or_changed {
         store.notify_change();
+        store.publish(crate::store::Event::ConfigMap(key));
     }
     Ok(())
 }

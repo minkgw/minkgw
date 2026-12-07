@@ -63,10 +63,13 @@ where
     }
 }
 
+pub type ObjKey = (Option<String>, String);
+
 #[derive(Default)]
 struct StartupTracking {
-    settled_at: HashMap<(Option<String>, String), u64>,
-    needed_after: HashMap<(Option<String>, String), u64>,
+    settled_at: HashMap<ObjKey, u64>,
+    needed_after: HashMap<ObjKey, u64>,
+    sibling_needed: HashMap<(ObjKey, ObjKey), u64>,
 }
 
 struct ControllerSyncInner {
@@ -154,6 +157,30 @@ impl ControllerSync {
             };
             maps.needed_after
                 .entry((ns, name))
+                .and_modify(|v| {
+                    if tick > *v {
+                        *v = tick;
+                    }
+                })
+                .or_insert(tick);
+        }
+        self.inner.notify.notify_waiters();
+    }
+
+    /// Record that `target` must settle at or after a fresh tick because sibling
+    /// object `source` of the same controller kind changed.
+    pub fn mark_sibling_needed(&self, source: ObjKey, target: ObjKey) {
+        if !self.is_tracking() {
+            return;
+        }
+        let tick = self.next_tick();
+        {
+            let mut guard = self.inner.maps.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(maps) = guard.as_mut() else {
+                return;
+            };
+            maps.sibling_needed
+                .entry((source, target))
                 .and_modify(|v| {
                     if tick > *v {
                         *v = tick;
@@ -297,7 +324,7 @@ impl ControllerSync {
     /// resulting fixed requirements on `initial_keys` to settle.
     pub async fn wait_initial_settled(
         &self,
-        initial_keys: &HashSet<(Option<String>, String)>,
+        initial_keys: &HashSet<ObjKey>,
         min_event_seq: u64,
     ) -> Result<(), SyncError> {
         if initial_keys.is_empty() {
@@ -309,6 +336,59 @@ impl ControllerSync {
         self.wait_event_seq(min_event_seq).await?;
         let reqs = self.snapshot_requirements(initial_keys);
         self.wait_requirements(&reqs).await
+    }
+
+    /// Snapshot sibling-driven requirements among `initial_keys` whose recorded
+    /// tick has not yet been settled.
+    pub fn snapshot_sibling_requirements(
+        &self,
+        initial_keys: &HashSet<ObjKey>,
+    ) -> Vec<(ObjKey, u64)> {
+        let guard = self.inner.maps.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(maps) = guard.as_ref() else {
+            return Vec::new();
+        };
+        let mut by_target: HashMap<ObjKey, u64> = HashMap::new();
+        for ((src, target), &tick) in &maps.sibling_needed {
+            if !initial_keys.contains(src) || !initial_keys.contains(target) {
+                continue;
+            }
+            let settled = maps.settled_at.get(target).copied().unwrap_or(0);
+            if tick > settled {
+                by_target
+                    .entry(target.clone())
+                    .and_modify(|cur| {
+                        if tick > *cur {
+                            *cur = tick;
+                        }
+                    })
+                    .or_insert(tick);
+            }
+        }
+        by_target.into_iter().collect()
+    }
+
+    /// Wait for `initial_keys` to settle after `min_event_seq`, then run up to
+    /// `initial_keys.len()` bounded sibling-convergence passes so any multi-hop
+    /// sibling precedence cascade within `initial_keys` converges.
+    pub async fn wait_initial_siblings_settled(
+        &self,
+        store: &ConfigStore,
+        initial_keys: &HashSet<ObjKey>,
+        min_event_seq: u64,
+    ) -> Result<(), SyncError> {
+        self.wait_initial_settled(initial_keys, min_event_seq)
+            .await?;
+        for _ in 0..initial_keys.len() {
+            let seq = store.event_seq();
+            self.wait_event_seq(seq).await?;
+            let reqs = self.snapshot_sibling_requirements(initial_keys);
+            if reqs.is_empty() {
+                break;
+            }
+            self.wait_requirements(&reqs).await?;
+        }
+        Ok(())
     }
 }
 
@@ -338,6 +418,7 @@ pub type Gone = Arc<dyn Fn(&ConfigStore, Option<&str>, &str) -> bool + Send + Sy
 
 /// [`Gone`] for kinds stored in a `DashMap<NamespacedName, _>`: remove the key
 /// and wake the compiler.
+#[allow(dead_code)]
 pub fn gone_map<V>(map: fn(&ConfigStore) -> &DashMap<NamespacedName, V>) -> Gone
 where
     V: Send + Sync + 'static,

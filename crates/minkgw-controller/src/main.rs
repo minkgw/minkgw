@@ -44,12 +44,13 @@ use crate::reconcilers::secret::{reconcile_inner as reconcile_secret_inner, reco
 use crate::reconcilers::service::reconcile_service;
 use crate::reconcilers::tls_route::reconcile_tls_route;
 use crate::registry::{
-    ControllerSync, SyncError, cache_then, controller, gone_map, spawn, spawn_with_sync,
-    spec_controller,
+    ControllerSync, SyncError, cache_then, controller, spawn, spawn_with_sync, spec_controller,
 };
 use crate::store::{ConfigStore, Event, RouteKind};
 use crate::triggers::{
-    RouteRefs, backend_tls_policies_for, gateways_for, listener_sets_for, on_events_tracked,
+    RouteRefs, backend_tls_policies_for, backend_tls_policy_references_ca_config_map,
+    gateway_references_ca_config_map, gateway_references_client_cert_secret,
+    gateway_references_listener_cert_secret, gateways_for, listener_sets_for, on_events_tracked,
     routes_for,
 };
 
@@ -182,7 +183,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 gw_reader_for_secret
                     .state()
                     .iter()
-                    .filter(|gw| tls_source || gateway_references_client_cert_secret(gw, ns, name))
+                    .filter(|gw| {
+                        tls_source
+                            || gateway_references_client_cert_secret(gw, ns, name)
+                            || gateway_references_listener_cert_secret(gw, ns, name)
+                    })
                     .map(|gw| ObjectRef::from_obj(gw.as_ref()))
                     .collect::<Vec<_>>()
             }),
@@ -396,14 +401,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 btls_cm_reader
                     .state()
                     .iter()
-                    .filter(|p| {
-                        p.metadata.namespace.as_deref() == Some(ns)
-                            && p.spec.validation.ca_certificate_refs.iter().any(|r| {
-                                r.name == name
-                                    && (r.kind.is_empty() || r.kind == "ConfigMap")
-                                    && r.group.is_empty()
-                            })
-                    })
+                    .filter(|p| backend_tls_policy_references_ca_config_map(p, ns, name))
                     .map(|p| ObjectRef::from_obj(p.as_ref()))
                     .collect::<Vec<_>>()
             }),
@@ -437,6 +435,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let removed = store.config_maps.remove(&key).is_some();
                 if removed {
                     store.notify_change();
+                    store.publish(Event::ConfigMap(key));
                 }
                 removed
             },
@@ -447,7 +446,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         controller::<Secret>(&client),
         reconcile_secret,
         ctx.clone(),
-        Some(gone_map(|s| &s.secrets)),
+        Some(Arc::new(
+            |store: &ConfigStore, ns: Option<&str>, name: &str| {
+                let key = crate::store::NamespacedName {
+                    namespace: ns.unwrap_or_default().to_string(),
+                    name: name.to_string(),
+                };
+                let removed = store.remove_and_notify(&store.secrets, &key).is_some();
+                if removed {
+                    store.publish(Event::Secret(key));
+                }
+                removed
+            },
+        )),
     );
 
     let promo_syncs = PromotionSyncs {
@@ -842,44 +853,6 @@ impl PruneReaders {
     }
 }
 
-/// True when `gw.spec.tls.frontend` names ConfigMap `ns/name` as a CA source
-/// (default or any per-port block; refs without a namespace are in the
-/// Gateway's namespace).
-fn gateway_references_ca_config_map(gw: &Gateway, ns: &str, name: &str) -> bool {
-    let Some(frontend) = gw.spec.tls.as_ref().and_then(|t| t.frontend.as_ref()) else {
-        return false;
-    };
-    let gw_ns = gw.metadata.namespace.as_deref().unwrap_or("default");
-    std::iter::once(&frontend.default)
-        .chain(frontend.per_port.iter().map(|pp| &pp.tls))
-        .filter_map(|cfg| cfg.validation.as_ref())
-        .flat_map(|v| v.ca_certificate_refs.iter())
-        .any(|r| {
-            r.name == name
-                && r.group.is_empty()
-                && (r.kind.is_empty() || r.kind == "ConfigMap")
-                && r.namespace.as_deref().unwrap_or(gw_ns) == ns
-        })
-}
-
-/// True when `gw.spec.tls.backend.clientCertificateRef` names Secret `ns/name`.
-fn gateway_references_client_cert_secret(gw: &Gateway, ns: &str, name: &str) -> bool {
-    let Some(r) = gw
-        .spec
-        .tls
-        .as_ref()
-        .and_then(|t| t.backend.as_ref())
-        .and_then(|b| b.client_certificate_ref.as_ref())
-    else {
-        return false;
-    };
-    let gw_ns = gw.metadata.namespace.as_deref().unwrap_or("default");
-    r.name == name
-        && r.group.as_deref().unwrap_or("").is_empty()
-        && r.kind.as_deref().unwrap_or("Secret") == "Secret"
-        && r.namespace.as_deref().unwrap_or(gw_ns) == ns
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct InstalledOptionalApis {
     listener_sets: bool,
@@ -1102,22 +1075,15 @@ async fn wait_for_promotion_ready(
     }
     let seq_1 = store.event_seq();
 
-    // Stage 2: ListenerSets (when installed) settle Stage 1 events, plus one pass
-    // for sibling ListenerSet precedence when initial ListenerSets exist.
+    // Stage 2: ListenerSets (when installed) settle Stage 1 events and
+    // converge any multi-hop sibling precedence cascade.
     if let Some(ls_keys) = keys_for("ListenerSet") {
         tokio::select! {
             _ = cancel_rx.wait_for(|v| *v) => return Ok(false),
-            res = syncs.listener_set.wait_initial_settled(ls_keys, seq_1) => {
+            res = syncs
+                .listener_set
+                .wait_initial_siblings_settled(store, ls_keys, seq_1) => {
                 res.map_err(|e| PromotionError::Reflector(syncs.listener_set.kind(), e))?;
-            }
-        }
-        if !ls_keys.is_empty() {
-            let seq_2a = store.event_seq();
-            tokio::select! {
-                _ = cancel_rx.wait_for(|v| *v) => return Ok(false),
-                res = syncs.listener_set.wait_initial_settled(ls_keys, seq_2a) => {
-                    res.map_err(|e| PromotionError::Reflector(syncs.listener_set.kind(), e))?;
-                }
             }
         }
     }
@@ -1144,21 +1110,14 @@ async fn wait_for_promotion_ready(
     let seq_3 = store.event_seq();
 
     // Stage 4: BackendTLSPolicies (when installed) process Stage 0-3 route/service
-    // events, plus one pass for sibling policy precedence when initial policies exist.
+    // events and converge any multi-hop sibling precedence cascade.
     if let Some(btls_keys) = keys_for("BackendTLSPolicy") {
         tokio::select! {
             _ = cancel_rx.wait_for(|v| *v) => return Ok(false),
-            res = syncs.backend_tls_policy.wait_initial_settled(btls_keys, seq_3) => {
+            res = syncs
+                .backend_tls_policy
+                .wait_initial_siblings_settled(store, btls_keys, seq_3) => {
                 res.map_err(|e| PromotionError::Reflector(syncs.backend_tls_policy.kind(), e))?;
-            }
-        }
-        if !btls_keys.is_empty() {
-            let seq_4a = store.event_seq();
-            tokio::select! {
-                _ = cancel_rx.wait_for(|v| *v) => return Ok(false),
-                res = syncs.backend_tls_policy.wait_initial_settled(btls_keys, seq_4a) => {
-                    res.map_err(|e| PromotionError::Reflector(syncs.backend_tls_policy.kind(), e))?;
-                }
             }
         }
     }
@@ -2291,6 +2250,777 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(res);
+        comp_task.abort();
+    }
+
+    #[tokio::test]
+    async fn promotion_reconciles_backend_tls_policy_and_gateway_tls_after_leaf_caches_settle() {
+        use futures::StreamExt;
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        let store = Arc::new(ConfigStore::new());
+        let (tx, mut compiled_rx) = watch::channel(CompiledConfig {
+            version: 0,
+            ..Default::default()
+        });
+        let compiled_check_rx = tx.subscribe();
+        let comp_store = Arc::clone(&store);
+        let comp_task = tokio::spawn(async move {
+            compiler::compilation_loop(comp_store, tx).await;
+        });
+
+        store.gateway_classes.insert(
+            "minkgw".to_string(),
+            crate::store::GatewayClassState {
+                accepted: true,
+                generation: 1,
+            },
+        );
+
+        let cm = k8s_openapi::api::core::v1::ConfigMap {
+            metadata: ObjectMeta {
+                namespace: Some("default".into()),
+                name: Some("ca-cm".into()),
+                ..Default::default()
+            },
+            data: Some(BTreeMap::from([(
+                "ca.crt".into(),
+                reconcilers::gateway::tests::TEST_CERT_PEM.into(),
+            )])),
+            ..Default::default()
+        };
+        let sec = Secret {
+            metadata: ObjectMeta {
+                namespace: Some("default".into()),
+                name: Some("tls-sec".into()),
+                ..Default::default()
+            },
+            data: Some(BTreeMap::from([
+                (
+                    "tls.crt".into(),
+                    k8s_openapi::ByteString(
+                        reconcilers::gateway::tests::TEST_CERT_PEM
+                            .as_bytes()
+                            .to_vec(),
+                    ),
+                ),
+                (
+                    "tls.key".into(),
+                    k8s_openapi::ByteString(
+                        reconcilers::gateway::tests::TEST_KEY_PEM
+                            .as_bytes()
+                            .to_vec(),
+                    ),
+                ),
+            ])),
+            ..Default::default()
+        };
+        let gw: Gateway = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": { "namespace": "default", "name": "gw-tls", "generation": 1 },
+            "spec": {
+                "gatewayClassName": "minkgw",
+                "listeners": [{
+                    "name": "https",
+                    "port": 443,
+                    "protocol": "HTTPS",
+                    "tls": {
+                        "mode": "Terminate",
+                        "certificateRefs": [{ "name": "tls-sec" }]
+                    }
+                }],
+                "tls": {
+                    "frontend": {
+                        "default": {
+                            "validation": {
+                                "caCertificateRefs": [{ "group": "", "kind": "ConfigMap", "name": "ca-cm" }]
+                            }
+                        }
+                    },
+                    "backend": {
+                        "clientCertificateRef": { "name": "tls-sec" }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let btls: BackendTLSPolicy = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1alpha3",
+            "kind": "BackendTLSPolicy",
+            "metadata": { "namespace": "default", "name": "btls-1", "generation": 1 },
+            "spec": {
+                "targetRefs": [{ "group": "", "kind": "Service", "name": "svc-1" }],
+                "validation": {
+                    "caCertificateRefs": [{ "group": "", "kind": "ConfigMap", "name": "ca-cm" }],
+                    "hostname": "svc-1.default.svc.cluster.local"
+                }
+            }
+        }))
+        .unwrap();
+
+        let (mut writers, syncs) = TestWriters::new();
+
+        // Forward real on_events_tracked notifications into mpsc queues for Gateway and BackendTLSPolicy.
+        // Do NOT wire `.watches(ConfigMap/Secret)` to simulate independent watches being held.
+        let (gw_trig_tx, mut gw_trig_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (btls_trig_tx, mut btls_trig_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let mut drainers = Vec::new();
+        {
+            let r = writers.gateway.as_reader();
+            let s = Arc::clone(&store);
+            let stream = on_events_tracked(&store, r, syncs.gateway.clone(), move |ev, rdr| {
+                gateways_for(ev, &rdr.state(), &s)
+            });
+            drainers.push(tokio::spawn(async move {
+                tokio::pin!(stream);
+                while stream.next().await.is_some() {
+                    let _ = gw_trig_tx.send(());
+                }
+            }));
+        }
+        {
+            let r = writers.backend_tls_policy.as_reader();
+            let stream =
+                on_events_tracked(&store, r, syncs.backend_tls_policy.clone(), |ev, rdr| {
+                    backend_tls_policies_for(ev, &rdr.state())
+                });
+            drainers.push(tokio::spawn(async move {
+                tokio::pin!(stream);
+                while stream.next().await.is_some() {
+                    let _ = btls_trig_tx.send(());
+                }
+            }));
+        }
+
+        // Mark everything ready EXCEPT ConfigMap and Secret (which still block in Stage 0).
+        mark_writer_ready(&mut writers.gateway_class, &[]);
+        mark_writer_ready(&mut writers.namespace, &[]);
+        mark_writer_ready(&mut writers.service, &[]);
+        mark_writer_ready(&mut writers.endpoint_slice, &[]);
+        mark_writer_ready(&mut writers.http_route, &[]);
+        mark_writer_ready(&mut writers.listener_set, &[]);
+        mark_writer_ready(&mut writers.reference_grant, &[]);
+        mark_writer_ready(&mut writers.grpc_route, &[]);
+        mark_writer_ready(&mut writers.tls_route, &[]);
+        mark_writer_ready(&mut writers.tcp_route, &[]);
+        mark_writer_ready(&mut writers.udp_route, &[]);
+        mark_writer_ready(&mut writers.gateway, std::slice::from_ref(&gw));
+        mark_writer_ready(&mut writers.backend_tls_policy, std::slice::from_ref(&btls));
+
+        let reconcile_gw = |gw: &Gateway, store: &ConfigStore, gw_sync: &ControllerSync| {
+            let started_tick = gw_sync.next_tick();
+            let ns = gw.metadata.namespace.as_deref().unwrap_or("default");
+            let name = gw.metadata.name.as_deref().unwrap_or_default();
+            let generation = gw.metadata.generation.unwrap_or(1);
+            let (gateway_tls, backend_resolved_refs) =
+                reconcilers::gateway::resolve_gateway_tls(gw.spec.tls.as_ref(), ns, store);
+            let (state, _, _) = reconcilers::gateway::evaluate_gateway(
+                name,
+                ns,
+                generation,
+                &gw.spec.gateway_class_name,
+                &gw.spec.listeners,
+                &gateway_tls,
+                None,
+                Vec::new(),
+                store,
+            );
+            let key = crate::store::NamespacedName {
+                namespace: ns.to_string(),
+                name: name.to_string(),
+            };
+            let tls_changed = if gateway_tls == crate::store::GatewayTlsState::default() {
+                store.gateway_tls.remove(&key).is_some()
+            } else {
+                store.gateway_tls.insert(key.clone(), gateway_tls.clone())
+                    != Some(gateway_tls.clone())
+            };
+            let state_changed =
+                store.insert_and_notify(&store.gateways, key.clone(), state.clone());
+            if tls_changed && !state_changed {
+                store.notify_change();
+            }
+            if state_changed || tls_changed {
+                store.publish(Event::Gateway(key));
+            }
+            gw_sync.record_settled((Some(ns.to_string()), name.to_string()), started_tick);
+            (backend_resolved_refs, gateway_tls, state)
+        };
+
+        let last_btls_conds: Arc<
+            Mutex<Vec<k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition>>,
+        > = Arc::new(Mutex::new(Vec::new()));
+        let reconcile_btls = |btls: &BackendTLSPolicy,
+                              store: &ConfigStore,
+                              btls_sync: &ControllerSync,
+                              conds_out: &Mutex<
+            Vec<k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition>,
+        >| {
+            let started_tick = btls_sync.next_tick();
+            let conds = reconcilers::policy_common::reconcile_publishing(
+                store,
+                &store.backend_tls_policies,
+                "BackendTLSPolicy",
+                &btls.metadata,
+                || reconcilers::backend_tls_policy::reconcile_inner(btls, store),
+            )
+            .unwrap();
+            *conds_out.lock().unwrap() = conds.clone();
+            let ns = btls.metadata.namespace.clone();
+            let name = btls.metadata.name.clone().unwrap_or_default();
+            btls_sync.record_settled((ns, name), started_tick);
+            conds
+        };
+
+        // Initial reconciles run BEFORE leaf ConfigMap/Secret caches are populated and
+        // record initial settlement ticks that would have allowed promotion to skip re-reconcile
+        // if ConfigMap/Secret did not emit sequenced dependency events.
+        let (backend_cond, initial_gw_tls, initial_gw_state) =
+            reconcile_gw(&gw, &store, &syncs.gateway);
+        assert!(!initial_gw_state.listeners[0].resolved_refs);
+        assert!(initial_gw_tls.backend_client_cert_ref.is_none());
+        assert!(matches!(
+            initial_gw_tls.frontend_default,
+            Some(crate::store::ClientValidationOutcome::Invalid { .. })
+        ));
+        assert!(matches!(backend_cond, Some((false, _, _))));
+
+        let initial_btls_conds =
+            reconcile_btls(&btls, &store, &syncs.backend_tls_policy, &last_btls_conds);
+        assert!(
+            initial_btls_conds
+                .iter()
+                .any(|c| c.type_ == "Accepted" && c.status == "False")
+        );
+        assert!(
+            initial_btls_conds
+                .iter()
+                .any(|c| c.type_ == "ResolvedRefs" && c.status == "False")
+        );
+
+        // Spawn reactive Gateway & BackendTLSPolicy workers driven solely by `on_events_tracked`.
+        let gw_worker_store = Arc::clone(&store);
+        let gw_worker_sync = syncs.gateway.clone();
+        let gw_worker_obj = gw.clone();
+        let gw_worker = tokio::spawn(async move {
+            while gw_trig_rx.recv().await.is_some() {
+                reconcile_gw(&gw_worker_obj, &gw_worker_store, &gw_worker_sync);
+            }
+        });
+        let btls_worker_store = Arc::clone(&store);
+        let btls_worker_sync = syncs.backend_tls_policy.clone();
+        let btls_worker_obj = btls.clone();
+        let btls_worker_conds = Arc::clone(&last_btls_conds);
+        let btls_worker = tokio::spawn(async move {
+            while btls_trig_rx.recv().await.is_some() {
+                reconcile_btls(
+                    &btls_worker_obj,
+                    &btls_worker_store,
+                    &btls_worker_sync,
+                    &btls_worker_conds,
+                );
+            }
+        });
+
+        let client = mock_discovery_client(
+            &[
+                "gatewayclasses",
+                "gateways",
+                "httproutes",
+                "listenersets",
+                "grpcroutes",
+                "tlsroutes",
+                "tcproutes",
+                "udproutes",
+                "backendtlspolicies",
+            ],
+            Some(&["referencegrants"]),
+        );
+        let (grpc_ready_tx, grpc_ready_rx) = tokio::sync::oneshot::channel::<()>();
+        grpc_ready_tx.send(()).unwrap();
+        let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+
+        let promo_store = Arc::clone(&store);
+        let promo_syncs = syncs.clone();
+        let mut promo_handle = tokio::spawn(async move {
+            wait_for_promotion_ready(
+                &client,
+                &promo_store,
+                &promo_syncs,
+                &mut compiled_rx,
+                grpc_ready_rx,
+                &mut cancel_rx,
+            )
+            .await
+        });
+
+        // Still blocked in Stage 0 because ConfigMap and Secret have not settled yet.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), &mut promo_handle)
+                .await
+                .is_err(),
+            "promotion must stay blocked until ConfigMap and Secret settle in Stage 0"
+        );
+
+        // Now populate and settle Stage 0 ConfigMap and Secret.
+        mark_writer_ready(&mut writers.config_map, std::slice::from_ref(&cm));
+        reconcilers::configmap::reconcile_configmap_inner(&cm, &store).unwrap();
+        let cm_tick = syncs.config_map.next_tick();
+        syncs
+            .config_map
+            .record_settled((Some("default".into()), "ca-cm".into()), cm_tick);
+
+        mark_writer_ready(&mut writers.secret, std::slice::from_ref(&sec));
+        reconcilers::secret::reconcile_inner(&sec, &store).unwrap();
+        let sec_tick = syncs.secret.next_tick();
+        syncs
+            .secret
+            .record_settled((Some("default".into()), "tls-sec".into()), sec_tick);
+
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), promo_handle)
+            .await
+            .expect(
+                "promotion must finish promptly after ConfigMap/Secret events trigger re-reconcile",
+            )
+            .unwrap()
+            .unwrap();
+        assert!(res);
+
+        let gw_key = crate::store::NamespacedName {
+            namespace: "default".into(),
+            name: "gw-tls".into(),
+        };
+        let tls_state = store
+            .gateway_tls
+            .get(&gw_key)
+            .expect("gateway_tls must be populated");
+        assert_eq!(
+            tls_state.backend_client_cert_ref,
+            Some(crate::store::NamespacedName {
+                namespace: "default".into(),
+                name: "tls-sec".into(),
+            })
+        );
+        assert!(matches!(
+            tls_state.frontend_default,
+            Some(crate::store::ClientValidationOutcome::Valid(_))
+        ));
+
+        let gw_state = store
+            .gateways
+            .get(&gw_key)
+            .expect("gateway state must be populated");
+        assert!(gw_state.listeners[0].resolved_refs);
+
+        let btls_key = crate::store::NamespacedName {
+            namespace: "default".into(),
+            name: "btls-1".into(),
+        };
+        assert!(
+            store
+                .backend_tls_policies
+                .get(&btls_key)
+                .expect("btls policy must be populated")
+                .accepted
+        );
+        let final_btls_conds = last_btls_conds.lock().unwrap().clone();
+        assert!(
+            final_btls_conds
+                .iter()
+                .any(|c| c.type_ == "Accepted" && c.status == "True")
+        );
+        assert!(
+            final_btls_conds
+                .iter()
+                .any(|c| c.type_ == "ResolvedRefs" && c.status == "True")
+        );
+
+        let compiled = compiled_check_rx.borrow().clone();
+        assert!(compiled.version >= 1);
+        assert!(compiled.gateway_backend_tls.iter().any(|entry| {
+            entry.gateway_namespace == "default"
+                && entry.gateway_name == "gw-tls"
+                && entry.cert_pem == reconcilers::gateway::tests::TEST_CERT_PEM
+                && entry.key_pem == reconcilers::gateway::tests::TEST_KEY_PEM
+        }));
+        assert!(compiled.listeners.iter().any(|l| {
+            l.gateway_namespace == "default"
+                && l.gateway_name == "gw-tls"
+                && l.port == 443
+                && l.protocol == "HTTPS"
+                && l.tls_cert_ref.is_some()
+                && l.client_validation.is_some()
+        }));
+
+        gw_worker.abort();
+        btls_worker.abort();
+        for d in drainers {
+            d.abort();
+        }
+        comp_task.abort();
+    }
+
+    #[tokio::test]
+    async fn promotion_converges_three_sibling_listener_sets_in_adversarial_order() {
+        use futures::StreamExt;
+        use std::collections::{BTreeMap, HashMap};
+
+        let store = Arc::new(ConfigStore::new());
+        let (tx, mut compiled_rx) = watch::channel(CompiledConfig {
+            version: 0,
+            ..Default::default()
+        });
+        let compiled_check_rx = tx.subscribe();
+        let comp_store = Arc::clone(&store);
+        let comp_task = tokio::spawn(async move {
+            compiler::compilation_loop(comp_store, tx).await;
+        });
+
+        store.gateway_classes.insert(
+            "minkgw".to_string(),
+            crate::store::GatewayClassState {
+                accepted: true,
+                generation: 1,
+            },
+        );
+        let parent_gw: Gateway = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": { "namespace": "default", "name": "gw", "generation": 1 },
+            "spec": {
+                "gatewayClassName": "minkgw",
+                "allowedListeners": {
+                    "namespaces": { "from": "All" }
+                }
+            }
+        }))
+        .unwrap();
+        let gw_key = crate::store::NamespacedName {
+            namespace: "default".into(),
+            name: "gw".into(),
+        };
+        store.insert_and_notify(
+            &store.gateways,
+            gw_key.clone(),
+            crate::store::GatewayState {
+                name: "gw".into(),
+                namespace: "default".into(),
+                listeners: Vec::new(),
+                generation: 1,
+                allowed_listener_namespaces_from: Some("All".into()),
+                allowed_listener_match_labels: Vec::new(),
+            },
+        );
+
+        let ls_a: ListenerSet = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "ListenerSet",
+            "metadata": {
+                "namespace": "default",
+                "name": "ls-a",
+                "generation": 1,
+                "creationTimestamp": "2026-01-01T00:00:01Z"
+            },
+            "spec": {
+                "parentRef": { "name": "gw" },
+                "listeners": [{
+                    "name": "http-a",
+                    "port": 80,
+                    "protocol": "HTTP",
+                    "hostname": "a.example.test"
+                }]
+            }
+        }))
+        .unwrap();
+        let ls_b: ListenerSet = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "ListenerSet",
+            "metadata": {
+                "namespace": "default",
+                "name": "ls-b",
+                "generation": 1,
+                "creationTimestamp": "2026-01-01T00:00:02Z"
+            },
+            "spec": {
+                "parentRef": { "name": "gw" },
+                "listeners": [{
+                    "name": "tls-b",
+                    "port": 80,
+                    "protocol": "TLS",
+                    "hostname": "c.example.test",
+                    "tls": { "mode": "Passthrough" }
+                }]
+            }
+        }))
+        .unwrap();
+        let ls_c: ListenerSet = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "ListenerSet",
+            "metadata": {
+                "namespace": "default",
+                "name": "ls-c",
+                "generation": 1,
+                "creationTimestamp": "2026-01-01T00:00:03Z"
+            },
+            "spec": {
+                "parentRef": { "name": "gw" },
+                "listeners": [{
+                    "name": "http-c",
+                    "port": 80,
+                    "protocol": "HTTP",
+                    "hostname": "c.example.test"
+                }]
+            }
+        }))
+        .unwrap();
+
+        let ls_map: Arc<HashMap<String, ListenerSet>> = Arc::new(HashMap::from([
+            ("ls-a".to_string(), ls_a.clone()),
+            ("ls-b".to_string(), ls_b.clone()),
+            ("ls-c".to_string(), ls_c.clone()),
+        ]));
+
+        let (mut writers, syncs) = TestWriters::new();
+        let (gw_trig_tx, mut gw_trig_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let gw_reader = writers.gateway.as_reader();
+        let gw_store = Arc::clone(&store);
+        let gw_stream =
+            on_events_tracked(&store, gw_reader, syncs.gateway.clone(), move |ev, rdr| {
+                gateways_for(ev, &rdr.state(), &gw_store)
+            });
+        let gw_drainer = tokio::spawn(async move {
+            tokio::pin!(gw_stream);
+            while gw_stream.next().await.is_some() {
+                let _ = gw_trig_tx.send(());
+            }
+        });
+        let gw_worker_sync = syncs.gateway.clone();
+        let gw_worker = tokio::spawn(async move {
+            while gw_trig_rx.recv().await.is_some() {
+                let tick = gw_worker_sync.next_tick();
+                gw_worker_sync.record_settled((Some("default".into()), "gw".into()), tick);
+            }
+        });
+
+        let (ls_trig_tx, mut ls_trig_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let ls_reader = writers.listener_set.as_reader();
+        let ls_stream =
+            on_events_tracked(&store, ls_reader, syncs.listener_set.clone(), |ev, rdr| {
+                listener_sets_for(ev, &rdr.state())
+            });
+        let ls_drainer = tokio::spawn(async move {
+            tokio::pin!(ls_stream);
+            while let Some(r) = ls_stream.next().await {
+                let _ = ls_trig_tx.send(r.name);
+            }
+        });
+
+        mark_writer_ready(&mut writers.gateway_class, &[]);
+        mark_writer_ready(&mut writers.namespace, &[]);
+        mark_writer_ready(&mut writers.service, &[]);
+        mark_writer_ready(&mut writers.endpoint_slice, &[]);
+        mark_writer_ready(&mut writers.secret, &[]);
+        mark_writer_ready(&mut writers.config_map, &[]);
+        mark_writer_ready(&mut writers.http_route, &[]);
+        mark_writer_ready(&mut writers.reference_grant, &[]);
+        mark_writer_ready(&mut writers.grpc_route, &[]);
+        mark_writer_ready(&mut writers.tls_route, &[]);
+        mark_writer_ready(&mut writers.tcp_route, &[]);
+        mark_writer_ready(&mut writers.udp_route, &[]);
+        mark_writer_ready(&mut writers.backend_tls_policy, &[]);
+        mark_writer_ready(&mut writers.gateway, &[parent_gw]);
+        mark_writer_ready(&mut writers.listener_set, &[ls_a, ls_b, ls_c]);
+
+        fn reconcile_ls(
+            ls_map: &HashMap<String, ListenerSet>,
+            name: &str,
+            store: &ConfigStore,
+            ls_sync: &ControllerSync,
+        ) {
+            let ls = ls_map.get(name).unwrap();
+            let started_tick = ls_sync.next_tick();
+            let (state, _, _) =
+                reconcilers::listener_set::evaluate_listener_set(ls, store, &BTreeMap::new());
+            let key = crate::store::NamespacedName {
+                namespace: "default".into(),
+                name: name.to_string(),
+            };
+            let parent = state.parent_gateway.clone();
+            if store.insert_and_notify(&store.listener_sets, key.clone(), state) {
+                store.publish(Event::ListenerSet { key, parent });
+            }
+            ls_sync.record_settled((Some("default".into()), name.to_string()), started_tick);
+        }
+
+        let client = mock_discovery_client(
+            &[
+                "gatewayclasses",
+                "gateways",
+                "httproutes",
+                "listenersets",
+                "grpcroutes",
+                "tlsroutes",
+                "tcproutes",
+                "udproutes",
+                "backendtlspolicies",
+            ],
+            Some(&["referencegrants"]),
+        );
+        let (grpc_ready_tx, grpc_ready_rx) = tokio::sync::oneshot::channel::<()>();
+        grpc_ready_tx.send(()).unwrap();
+        let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+
+        // Start promotion parked in Stage 1 waiting for parent Gateway gw to settle.
+        let promo_store = Arc::clone(&store);
+        let promo_syncs = syncs.clone();
+        let mut promo_handle = tokio::spawn(async move {
+            wait_for_promotion_ready(
+                &client,
+                &promo_store,
+                &promo_syncs,
+                &mut compiled_rx,
+                grpc_ready_rx,
+                &mut cancel_rx,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+
+        // Pass 1 in adversarial order: ls-b (accepted), ls-c (rejected), ls-a (accepted, emits event).
+        reconcile_ls(&ls_map, "ls-b", &store, &syncs.listener_set);
+        reconcile_ls(&ls_map, "ls-c", &store, &syncs.listener_set);
+        reconcile_ls(&ls_map, "ls-a", &store, &syncs.listener_set);
+
+        let key_of = |name: &str| crate::store::NamespacedName {
+            namespace: "default".into(),
+            name: name.to_string(),
+        };
+        assert!(store.listener_sets.get(&key_of("ls-b")).unwrap().listeners[0].accepted);
+        assert!(!store.listener_sets.get(&key_of("ls-c")).unwrap().listeners[0].accepted);
+        assert!(store.listener_sets.get(&key_of("ls-a")).unwrap().listeners[0].accepted);
+
+        // Unblock Stage 1 so promotion enters Stage 2 ListenerSet convergence.
+        syncs
+            .gateway
+            .wait_event_seq(store.event_seq())
+            .await
+            .unwrap();
+        let gw_tick = syncs.gateway.next_tick();
+        syncs
+            .gateway
+            .record_settled((Some("default".into()), "gw".into()), gw_tick);
+
+        // Wait until Pass 1 triggers from Event::ListenerSet(ls-a) reach on_events_tracked.
+        syncs
+            .listener_set
+            .wait_event_seq(store.event_seq())
+            .await
+            .unwrap();
+        while ls_trig_rx.try_recv().is_ok() {}
+
+        // Pass 2 in adversarial order: ls-c runs BEFORE ls-b releases its port-80 claim.
+        reconcile_ls(&ls_map, "ls-c", &store, &syncs.listener_set);
+        reconcile_ls(&ls_map, "ls-b", &store, &syncs.listener_set);
+        reconcile_ls(&ls_map, "ls-a", &store, &syncs.listener_set);
+
+        // After Pass 2, ls-b has yielded to ls-a, but ls-c is STILL rejected because ls-c ran first!
+        assert!(!store.listener_sets.get(&key_of("ls-b")).unwrap().listeners[0].accepted);
+        assert!(!store.listener_sets.get(&key_of("ls-c")).unwrap().listeners[0].accepted);
+
+        // Promotion MUST remain blocked after Pass 2 (proving >2 passes are waited when needed).
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), &mut promo_handle)
+                .await
+                .is_err(),
+            "promotion must stay blocked until Pass 3 converges ls-c after ls-b yielded in Pass 2"
+        );
+
+        // Start continuous non-sibling Event::Namespace churn to verify wait_initial_siblings_settled
+        // is immune to generic needed_after churn and still terminates cleanly once siblings converge.
+        let churn_store = Arc::clone(&store);
+        let ns_churn = tokio::spawn(async move {
+            loop {
+                churn_store.publish(Event::Namespace("churn-ns".into()));
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+
+        // Drive Pass 3+ from on_events_tracked triggers until promotion finishes.
+        let worker_ls_map = Arc::clone(&ls_map);
+        let worker_store = Arc::clone(&store);
+        let worker_sync = syncs.listener_set.clone();
+        let ls_worker = tokio::spawn(async move {
+            while let Some(first) = ls_trig_rx.recv().await {
+                let mut batch = std::collections::BTreeSet::from([first]);
+                while let Ok(more) = ls_trig_rx.try_recv() {
+                    batch.insert(more);
+                }
+                for name in batch {
+                    reconcile_ls(&worker_ls_map, &name, &worker_store, &worker_sync);
+                }
+            }
+        });
+
+        let res = match tokio::time::timeout(std::time::Duration::from_secs(2), promo_handle).await
+        {
+            Ok(inner) => inner.unwrap().unwrap(),
+            Err(_) => {
+                let ls_states: Vec<_> = ["ls-a", "ls-b", "ls-c"]
+                    .iter()
+                    .map(|n| {
+                        let s = store.listener_sets.get(&key_of(n));
+                        (
+                            *n,
+                            s.as_ref().map(|v| {
+                                v.listeners.iter().map(|l| l.accepted).collect::<Vec<_>>()
+                            }),
+                        )
+                    })
+                    .collect();
+                let sync_counts = syncs.listener_set.tracked_counts();
+                let compile_seq = *store.subscribe_compile_completed().borrow();
+                let ev_seq = store.event_seq();
+                let ver = compiled_check_rx.borrow().version;
+                panic!(
+                    "promotion must converge all 3 siblings despite Namespace churn; ls_states={ls_states:?}, sync_counts={sync_counts:?}, ev_seq={ev_seq}, compile_seq={compile_seq}, ver={ver}"
+                );
+            }
+        };
+        assert!(res);
+
+        ns_churn.abort();
+        ls_worker.abort();
+        ls_drainer.abort();
+        gw_worker.abort();
+        gw_drainer.abort();
+
+        // Final ListenerSet state: ls-a and ls-c both accepted, ls-b rejected.
+        assert!(store.listener_sets.get(&key_of("ls-a")).unwrap().listeners[0].accepted);
+        assert!(!store.listener_sets.get(&key_of("ls-b")).unwrap().listeners[0].accepted);
+        assert!(store.listener_sets.get(&key_of("ls-c")).unwrap().listeners[0].accepted);
+
+        // Published CompiledConfig snapshot contains both ls-a and ls-c HTTP listeners and excludes ls-b.
+        let compiled = compiled_check_rx.borrow().clone();
+        assert!(compiled.version >= 1);
+        let listener_hosts: std::collections::BTreeSet<&str> = compiled
+            .listeners
+            .iter()
+            .filter(|l| l.gateway_name == "gw")
+            .map(|l| l.hostname.as_str())
+            .collect();
+        assert!(listener_hosts.contains("a.example.test"));
+        assert!(listener_hosts.contains("c.example.test"));
+        assert_eq!(
+            compiled
+                .listeners
+                .iter()
+                .filter(|l| l.gateway_name == "gw" && l.protocol == "TLS")
+                .count(),
+            0
+        );
+
         comp_task.abort();
     }
 }

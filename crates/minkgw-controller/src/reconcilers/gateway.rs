@@ -1584,7 +1584,7 @@ fn owned_gateway_condition_diff_lists(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::store::ConfigStore;
     use crate::store::GatewayClassState;
@@ -1655,7 +1655,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     /// Valid self-signed test certificate PEM for gateway reconciler tests.
-    const TEST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
+    pub(crate) const TEST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
 MIIC/zCCAeegAwIBAgIUO6iOI0P6T4JEa3FQbF3xvHBRaaswDQYJKoZIhvcNAQEL
 BQAwDzENMAsGA1UEAwwEdGVzdDAeFw0yNjAzMTgxNDUwMTlaFw0yNzAzMTgxNDUw
 MTlaMA8xDTALBgNVBAMMBHRlc3QwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEK
@@ -1677,7 +1677,7 @@ HkQ2
 ";
 
     /// Valid test private key PEM for gateway reconciler tests.
-    const TEST_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
+    pub(crate) const TEST_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
 MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC1ZLq3y+22Bhwk
 m9oK8LnsWVeGrKpoxILfB569DkJ7FITvTsRn18WZZh4PEgl5crq/o87aYfM2Qx9O
 w+iMt+HxOw9j/mpya7cLh2m8zXspv28xKYHbWEDYjjahJb1V4ucumfA6hEv+h99k

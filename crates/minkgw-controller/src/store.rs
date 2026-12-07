@@ -137,6 +137,10 @@ pub enum Event {
     /// One or more `ExternalAuth` backend services attached to a Gateway or
     /// ListenerSet were added, modified, or removed.
     AuthBackends(Vec<NamespacedName>),
+    /// A `ConfigMap` in the store was added, modified, or removed.
+    ConfigMap(NamespacedName),
+    /// A `Secret` in the store was added, modified, or removed.
+    Secret(NamespacedName),
 }
 
 /// How long a Gateway stays Programmed after its slice was recompiled while
