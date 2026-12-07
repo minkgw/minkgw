@@ -12,7 +12,9 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 CHART_DIR = REPO_ROOT / "deploy" / "helm"
 VALUES_YAML = CHART_DIR / "values.yaml"
+VALUES_SCHEMA = CHART_DIR / "values.schema.json"
 CONTROLLER_DEPLOY_YAML = CHART_DIR / "templates" / "controller-deployment.yaml"
+HELPERS_TPL = CHART_DIR / "templates" / "_helpers.tpl"
 
 
 def _parse_controller_env(rendered_yaml: str) -> dict[str, str]:
@@ -71,9 +73,60 @@ class HelmStaticContractTests(unittest.TestCase):
         ):
             self.assertIn(expected, text, f"missing {expected!r} in deploy/helm/values.yaml")
 
+    def test_values_schema_validates_phase2_types(self) -> None:
+        self.assertTrue(VALUES_SCHEMA.is_file(), "missing deploy/helm/values.schema.json")
+        schema = json.loads(VALUES_SCHEMA.read_text(encoding="utf-8"))
+        self.assertEqual(schema.get("type"), "object")
+        self.assertNotIn("additionalProperties", schema)
+        self.assertNotIn("required", schema)
+
+        ctrl_props = schema["properties"]["controller"]["properties"]
+        self.assertEqual(ctrl_props["replicas"], {"type": "integer", "minimum": 0})
+        self.assertEqual(
+            ctrl_props["leaderSelector"]["properties"]["enabled"],
+            {"type": "boolean"},
+        )
+
+        dp_props = schema["properties"]["dataplane"]["properties"]
+        self.assertEqual(dp_props["replicasPerGateway"], {"type": "integer", "minimum": 1})
+        self.assertEqual(dp_props["staleConfigGraceSeconds"], {"type": "integer", "minimum": 0})
+        self.assertEqual(dp_props["preStopSeconds"], {"type": "integer", "minimum": 0})
+        self.assertEqual(dp_props["drainSeconds"], {"type": "integer", "minimum": 0})
+
+        pdb_props = dp_props["pdb"]["properties"]
+        self.assertEqual(pdb_props["enabled"], {"type": "boolean"})
+        self.assertEqual(
+            pdb_props["maxUnavailable"],
+            {
+                "oneOf": [
+                    {"type": "integer", "minimum": 1},
+                    {"type": "string", "pattern": "^([1-9][0-9]?|100)%$"},
+                ]
+            },
+        )
+
+        ts_props = dp_props["topologySpread"]["properties"]
+        self.assertEqual(ts_props["enabled"], {"type": "boolean"})
+        self.assertEqual(
+            ts_props["whenUnsatisfiable"],
+            {"type": "string", "enum": ["ScheduleAnyway", "DoNotSchedule"]},
+        )
+        self.assertEqual(ts_props["constraints"], {"type": "array", "items": {"type": "object"}})
+        self.assertEqual(
+            dp_props["nodeSelector"],
+            {"type": "object", "additionalProperties": {"type": "string"}},
+        )
+        self.assertEqual(dp_props["tolerations"], {"type": "array", "items": {"type": "object"}})
+        self.assertEqual(dp_props["priorityClassName"], {"type": "string"})
+
     def test_controller_deployment_preserves_zero_and_false_overrides(self) -> None:
         text = CONTROLLER_DEPLOY_YAML.read_text(encoding="utf-8")
+        helpers = HELPERS_TPL.read_text(encoding="utf-8")
+        self.assertIn('define "minkgw.wholeNumber"', helpers)
+        self.assertIn('define "minkgw.boolValue"', helpers)
+
         for env_name in (
+            "MINKGW_DATAPLANE_STALE_CONFIG_GRACE_SECS",
             "MINKGW_DATAPLANE_PRE_STOP_SECONDS",
             "MINKGW_DATAPLANE_DRAIN_SECONDS",
             "MINKGW_DATAPLANE_PDB_ENABLED",
@@ -89,6 +142,7 @@ class HelmStaticContractTests(unittest.TestCase):
 
         # Never use Sprig `| default` on non-zero / boolean-true defaults because 0 and false are falsy.
         for pattern in (
+            r"staleConfigGraceSeconds\s*\|\s*default",
             r"preStopSeconds\s*\|\s*default",
             r"drainSeconds\s*\|\s*default",
             r"\$pdb\.enabled\s*\|\s*default",
@@ -171,6 +225,7 @@ class HelmTemplateMatrixTests(unittest.TestCase):
 
     def test_defaults_and_zero_false_overrides(self) -> None:
         defaults = self._template_controller_env()
+        self.assertEqual(defaults["MINKGW_DATAPLANE_STALE_CONFIG_GRACE_SECS"], "0")
         self.assertEqual(defaults["MINKGW_DATAPLANE_PRE_STOP_SECONDS"], "5")
         self.assertEqual(defaults["MINKGW_DATAPLANE_DRAIN_SECONDS"], "25")
         self.assertEqual(defaults["MINKGW_DATAPLANE_PDB_ENABLED"], "true")
@@ -190,6 +245,8 @@ class HelmTemplateMatrixTests(unittest.TestCase):
 
         zero_false = self._template_controller_env(
             "--set",
+            "dataplane.staleConfigGraceSeconds=0",
+            "--set",
             "dataplane.preStopSeconds=0",
             "--set",
             "dataplane.drainSeconds=0",
@@ -198,13 +255,43 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             "--set",
             "dataplane.topologySpread.enabled=false",
         )
+        self.assertEqual(zero_false["MINKGW_DATAPLANE_STALE_CONFIG_GRACE_SECS"], "0")
         self.assertEqual(zero_false["MINKGW_DATAPLANE_PRE_STOP_SECONDS"], "0")
         self.assertEqual(zero_false["MINKGW_DATAPLANE_DRAIN_SECONDS"], "0")
         self.assertEqual(zero_false["MINKGW_DATAPLANE_PDB_ENABLED"], "false")
         self.assertEqual(zero_false["MINKGW_DATAPLANE_TOPOLOGY_SPREAD_ENABLED"], "false")
 
+        # Nullifying a key deletes it from .Values and falls back to the chart default.
+        null_fallback = self._template_controller_env("--set", "dataplane.preStopSeconds=null")
+        self.assertEqual(null_fallback["MINKGW_DATAPLANE_PRE_STOP_SECONDS"], "5")
+
+        # Existing conformance workflow overrides remain schema-valid.
+        conformance_env = self._template_controller_env(
+            "--set",
+            "controller.resources.requests.cpu=50m",
+            "--set",
+            "controller.resources.requests.memory=64Mi",
+            "--set",
+            "dataplane.service.type=ClusterIP",
+            "--set",
+            "dataplane.replicasPerGateway=1",
+            "--set",
+            "dataplane.resources.requests.cpu=10m",
+            "--set",
+            "dataplane.resources.requests.memory=32Mi",
+            "--set",
+            "dataplane.threads=1",
+        )
+        self.assertEqual(conformance_env["MINKGW_DATAPLANE_REPLICAS"], "1")
+
     def test_custom_overrides_and_json_serialization(self) -> None:
         custom = self._template_controller_env(
+            "--set",
+            "dataplane.staleConfigGraceSeconds=45",
+            "--set",
+            "dataplane.preStopSeconds=8",
+            "--set",
+            "dataplane.drainSeconds=30",
             "--set",
             "dataplane.pdb.maxUnavailable=25%",
             "--set",
@@ -228,6 +315,9 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             "--set",
             "dataplane.priorityClassName=system-cluster-critical",
         )
+        self.assertEqual(custom["MINKGW_DATAPLANE_STALE_CONFIG_GRACE_SECS"], "45")
+        self.assertEqual(custom["MINKGW_DATAPLANE_PRE_STOP_SECONDS"], "8")
+        self.assertEqual(custom["MINKGW_DATAPLANE_DRAIN_SECONDS"], "30")
         self.assertEqual(custom["MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE"], "25%")
         self.assertEqual(
             custom["MINKGW_DATAPLANE_TOPOLOGY_SPREAD_WHEN_UNSATISFIABLE"],
@@ -263,16 +353,38 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             "system-cluster-critical",
         )
 
+        for max_unavail, expected in (("2", "2"), ("1%", "1%"), ("100%", "100%")):
+            with self.subTest(maxUnavailable=max_unavail):
+                env = self._template_controller_env("--set", f"dataplane.pdb.maxUnavailable={max_unavail}")
+                self.assertEqual(env["MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE"], expected)
+
     def test_invalid_values_fail_template_validation(self) -> None:
-        for bad_args in (
+        bad_cases = (
+            ("--set-string", "dataplane.drainSeconds=25s"),
+            ("--set-string", "dataplane.preStopSeconds=5s"),
+            ("--set-string", "dataplane.staleConfigGraceSeconds=10s"),
+            ("--set", "dataplane.preStopSeconds=1.5"),
+            ("--set", "dataplane.drainSeconds=25.5"),
             ("--set", "dataplane.preStopSeconds=-1"),
             ("--set", "dataplane.drainSeconds=-1"),
+            ("--set", "dataplane.staleConfigGraceSeconds=-1"),
+            ("--set", "dataplane.preStopSeconds=true"),
+            ("--set", "dataplane.pdb.maxUnavailable=1.9"),
             ("--set", "dataplane.pdb.maxUnavailable=0"),
+            ("--set", "dataplane.pdb.maxUnavailable=-1"),
             ("--set", "dataplane.pdb.maxUnavailable=0%"),
             ("--set", "dataplane.pdb.maxUnavailable=101%"),
+            ("--set-string", "dataplane.pdb.maxUnavailable=25s"),
+            ("--set-string", "dataplane.pdb.maxUnavailable=2"),
+            ("--set", "dataplane.pdb.enabled=yes"),
+            ("--set", "dataplane.topologySpread.enabled=yes"),
             ("--set", "dataplane.topologySpread.whenUnsatisfiable=Invalid"),
-        ):
-            self._assert_template_fails(*bad_args)
+        )
+        for bad_args in bad_cases:
+            with self.subTest(args=bad_args, schema_validation=True):
+                self._assert_template_fails(*bad_args)
+            with self.subTest(args=bad_args, schema_validation=False):
+                self._assert_template_fails("--skip-schema-validation", *bad_args)
 
 
 if __name__ == "__main__":

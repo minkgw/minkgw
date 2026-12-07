@@ -83,3 +83,41 @@ generates (templates/grpc-tls-secret.yaml).
 {{- define "minkgw.grpcTlsSecretName" -}}
 {{- default (printf "%s-grpc-tls" (include "minkgw.fullname" .)) .Values.grpcTls.secretName }}
 {{- end }}
+
+{{/*
+Validate and render a whole integer >= min without coerced string or
+fractional truncation (`int64 "25s"` or `int64 1.9`).
+Accepts (list "<field>" <val> <min>).
+*/}}
+{{- define "minkgw.wholeNumber" -}}
+{{- $name := index . 0 -}}
+{{- $val := index . 1 -}}
+{{- $min := int64 (index . 2) -}}
+{{- if not (or (kindIs "int" $val) (kindIs "int64" $val) (kindIs "float64" $val)) -}}
+{{- fail (printf "%s must be an integer >= %d, got %s (%v)" $name $min (kindOf $val) $val) -}}
+{{- end -}}
+{{- $i := int64 $val -}}
+{{- if kindIs "float64" $val -}}
+{{- if ne (float64 $i) $val -}}
+{{- fail (printf "%s must be a whole integer >= %d, got %v" $name $min $val) -}}
+{{- end -}}
+{{- end -}}
+{{- if lt $i $min -}}
+{{- fail (printf "%s must be >= %d, got %d" $name $min $i) -}}
+{{- end -}}
+{{- printf "%d" $i -}}
+{{- end }}
+
+{{/*
+Validate and render a boolean value without coercing non-bool strings.
+Accepts (list "<field>" <val>).
+*/}}
+{{- define "minkgw.boolValue" -}}
+{{- $name := index . 0 -}}
+{{- $val := index . 1 -}}
+{{- if not (kindIs "bool" $val) -}}
+{{- fail (printf "%s must be a boolean, got %s (%v)" $name (kindOf $val) $val) -}}
+{{- end -}}
+{{- printf "%t" $val -}}
+{{- end }}
+

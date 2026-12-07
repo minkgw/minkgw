@@ -29,7 +29,7 @@ use k8s_openapi::api::policy::v1::{PodDisruptionBudget, PodDisruptionBudgetSpec}
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta, OwnerReference};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-use kube::api::{Api, DeleteParams, Patch, PatchParams};
+use kube::api::{Api, DeleteParams, Patch, PatchParams, Preconditions};
 
 use crate::gateway_types::{Gateway, GatewayAddress};
 use crate::status::with_write_timeout;
@@ -402,6 +402,8 @@ pub enum ProvisionError {
         name: String,
         key: &'static str,
     },
+    #[error("dataplane PDB {namespace}/{name} is missing uid or resourceVersion preconditions")]
+    MissingPdbPreconditions { namespace: String, name: String },
 }
 
 /// The Gateway-owned copy of the controller's gRPC TLS Secret: only the three
@@ -1193,26 +1195,8 @@ pub async fn apply(
             pdbs.patch(&name, &pp, &Patch::Apply(pdb)),
         )
         .await?;
-    } else if let Some(existing) =
-        with_write_timeout("dataplane PDB get", pdbs.get_opt(&name)).await?
-    {
-        let owned = existing
-            .metadata
-            .owner_references
-            .as_ref()
-            .is_some_and(|refs| refs.iter().any(|o| o.uid == gw.uid && o.kind == "Gateway"));
-        if owned {
-            match with_write_timeout(
-                "dataplane PDB delete",
-                pdbs.delete(&name, &DeleteParams::default()),
-            )
-            .await
-            {
-                Ok(_) => {}
-                Err(kube::Error::Api(err)) if err.code == 404 => {}
-                Err(err) => return Err(err.into()),
-            }
-        }
+    } else {
+        cleanup_owned_pdb(&pdbs, ns, &name, gw).await?;
     }
 
     let svc_name = service_object_name(&gw.name, &gw.uid);
@@ -1222,6 +1206,67 @@ pub async fn apply(
         services.patch(&svc_name, &pp, &Patch::Apply(desired_service(gw, tpl))),
     )
     .await?)
+}
+
+const MAX_PDB_CLEANUP_ATTEMPTS: usize = 3;
+
+fn is_controlled_by_gateway(meta: &ObjectMeta, gw: &GatewayRef) -> bool {
+    meta.owner_references.as_ref().is_some_and(|refs| {
+        refs.iter().any(|o| {
+            o.controller == Some(true)
+                && o.uid == gw.uid
+                && o.kind == "Gateway"
+                && o.api_version == "gateway.networking.k8s.io/v1"
+        })
+    })
+}
+
+async fn cleanup_owned_pdb(
+    pdbs: &Api<PodDisruptionBudget>,
+    ns: &str,
+    name: &str,
+    gw: &GatewayRef,
+) -> Result<(), ProvisionError> {
+    for attempt in 0..MAX_PDB_CLEANUP_ATTEMPTS {
+        let Some(existing) = with_write_timeout("dataplane PDB get", pdbs.get_opt(name)).await?
+        else {
+            return Ok(());
+        };
+        if !is_controlled_by_gateway(&existing.metadata, gw) {
+            return Ok(());
+        }
+        let uid = existing
+            .metadata
+            .uid
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| ProvisionError::MissingPdbPreconditions {
+                namespace: ns.to_string(),
+                name: name.to_string(),
+            })?;
+        let resource_version = existing
+            .metadata
+            .resource_version
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| ProvisionError::MissingPdbPreconditions {
+                namespace: ns.to_string(),
+                name: name.to_string(),
+            })?;
+        let dp = DeleteParams::default().preconditions(Preconditions {
+            uid: Some(uid),
+            resource_version: Some(resource_version),
+        });
+        match with_write_timeout("dataplane PDB delete", pdbs.delete(name, &dp)).await {
+            Ok(_) => return Ok(()),
+            Err(kube::Error::Api(err)) if err.code == 404 => return Ok(()),
+            Err(kube::Error::Api(err)) if matches!(err.code, 409 | 412) => {
+                if attempt + 1 == MAX_PDB_CLEANUP_ATTEMPTS {
+                    return Err(kube::Error::Api(err).into());
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
 }
 
 /// `GatewayRef` from a live Gateway object plus the ports the store knows
@@ -2500,24 +2545,59 @@ mod tests {
         let pdb_name = object_name(&g.name, &g.uid);
         let svc_obj = desired_service(&g, &t);
 
+        let controlled_pdb = |uid: &str, rv: &str| {
+            let mut val = serde_json::to_value(desired_pdb(&g, &tpl()).unwrap()).unwrap();
+            val["metadata"]["uid"] = serde_json::json!(uid);
+            val["metadata"]["resourceVersion"] = serde_json::json!(rv);
+            val
+        };
+        let foreign_pdb = |uid: &str, rv: &str| {
+            serde_json::json!({
+                "apiVersion": "policy/v1",
+                "kind": "PodDisruptionBudget",
+                "metadata": {
+                    "name": pdb_name,
+                    "namespace": "infra",
+                    "uid": uid,
+                    "resourceVersion": rv,
+                    "ownerReferences": [{
+                        "apiVersion": "v1",
+                        "kind": "ConfigMap",
+                        "name": "other",
+                        "uid": "foreign-uid",
+                        "controller": true
+                    }]
+                }
+            })
+        };
+
         #[derive(Clone, Debug)]
         enum PdbAction {
             Patch(serde_json::Value),
             Get,
-            Delete,
+            Delete(serde_json::Value),
+        }
+
+        #[derive(Clone, Debug, Default)]
+        struct MockPdbState {
+            live: Option<serde_json::Value>,
+            next_delete_404: bool,
+            mutate_after_next_get: Option<Option<serde_json::Value>>,
+            bump_rv_on_every_get: bool,
+            next_rv_counter: u64,
         }
 
         let actions = Arc::new(Mutex::new(Vec::<PdbAction>::new()));
-        let existing_pdb: Arc<Mutex<Option<(u16, serde_json::Value)>>> = Arc::new(Mutex::new(None));
+        let state = Arc::new(Mutex::new(MockPdbState::default()));
 
         let actions_cb = Arc::clone(&actions);
-        let existing_cb = Arc::clone(&existing_pdb);
+        let state_cb = Arc::clone(&state);
         let expected_pdb_name = pdb_name.clone();
         let svc_json = serde_json::to_vec(&svc_obj).unwrap();
 
         let svc = tower::service_fn(move |req: http::Request<Body>| {
             let actions_cb = Arc::clone(&actions_cb);
-            let existing_cb = Arc::clone(&existing_cb);
+            let state_cb = Arc::clone(&state_cb);
             let expected_pdb_name = expected_pdb_name.clone();
             let svc_json = svc_json.clone();
             async move {
@@ -2532,6 +2612,7 @@ mod tests {
                             .lock()
                             .unwrap()
                             .push(PdbAction::Patch(val.clone()));
+                        state_cb.lock().unwrap().live = Some(val);
                         return Ok::<_, std::convert::Infallible>(
                             http::Response::builder()
                                 .status(200)
@@ -2542,12 +2623,23 @@ mod tests {
                     }
                     if method == http::Method::GET && path.ends_with(&expected_pdb_name) {
                         actions_cb.lock().unwrap().push(PdbAction::Get);
-                        let guard = existing_cb.lock().unwrap();
-                        return match &*guard {
-                            Some((_, obj)) => Ok(http::Response::builder()
+                        let mut guard = state_cb.lock().unwrap();
+                        let current = guard.live.clone();
+                        if let Some(replacement) = guard.mutate_after_next_get.take() {
+                            guard.live = replacement;
+                        } else if guard.bump_rv_on_every_get && guard.live.is_some() {
+                            guard.next_rv_counter += 1;
+                            let next_rv = format!("conflict-rv-{}", guard.next_rv_counter);
+                            if let Some(ref mut live_obj) = guard.live {
+                                live_obj["metadata"]["resourceVersion"] =
+                                    serde_json::json!(next_rv);
+                            }
+                        }
+                        return match current {
+                            Some(obj) => Ok(http::Response::builder()
                                 .status(200)
                                 .header("content-type", "application/json")
-                                .body(Body::from(serde_json::to_vec(obj).unwrap()))
+                                .body(Body::from(serde_json::to_vec(&obj).unwrap()))
                                 .unwrap()),
                             None => Ok(http::Response::builder()
                                 .status(404)
@@ -2566,9 +2658,20 @@ mod tests {
                         };
                     }
                     if method == http::Method::DELETE && path.ends_with(&expected_pdb_name) {
-                        actions_cb.lock().unwrap().push(PdbAction::Delete);
-                        let guard = existing_cb.lock().unwrap();
-                        if let Some((404, _)) = *guard {
+                        let dp_val: serde_json::Value = if body_bytes.is_empty() {
+                            serde_json::json!({})
+                        } else {
+                            serde_json::from_slice(&body_bytes).unwrap()
+                        };
+                        actions_cb
+                            .lock()
+                            .unwrap()
+                            .push(PdbAction::Delete(dp_val.clone()));
+
+                        let mut guard = state_cb.lock().unwrap();
+                        if guard.next_delete_404 {
+                            guard.next_delete_404 = false;
+                            guard.live = None;
                             return Ok(http::Response::builder()
                                 .status(404)
                                 .header("content-type", "application/json")
@@ -2584,6 +2687,54 @@ mod tests {
                                 ))
                                 .unwrap());
                         }
+                        let Some(ref live) = guard.live else {
+                            return Ok(http::Response::builder()
+                                .status(404)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "NotFound",
+                                        "code": 404
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap());
+                        };
+                        let req_uid = dp_val
+                            .pointer("/preconditions/uid")
+                            .and_then(|v| v.as_str());
+                        let req_rv = dp_val
+                            .pointer("/preconditions/resourceVersion")
+                            .and_then(|v| v.as_str());
+                        let live_uid = live.pointer("/metadata/uid").and_then(|v| v.as_str());
+                        let live_rv = live
+                            .pointer("/metadata/resourceVersion")
+                            .and_then(|v| v.as_str());
+                        if req_uid.is_none()
+                            || req_rv.is_none()
+                            || req_uid != live_uid
+                            || req_rv != live_rv
+                        {
+                            return Ok(http::Response::builder()
+                                .status(409)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "message": "precondition mismatch on PDB delete",
+                                        "reason": "Conflict",
+                                        "code": 409
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap());
+                        }
+                        guard.live = None;
                         return Ok(http::Response::builder()
                             .status(200)
                             .header("content-type", "application/json")
@@ -2633,56 +2784,193 @@ mod tests {
         }
         actions.lock().unwrap().clear();
 
-        // 2. pdb_enabled = false with owned PDB deletes it.
+        // 2. pdb_enabled = false with controlled PDB deletes it with UID + RV preconditions.
         t.pdb_enabled = false;
-        let owned_pdb = serde_json::to_value(desired_pdb(&g, &tpl()).unwrap()).unwrap();
-        *existing_pdb.lock().unwrap() = Some((200, owned_pdb));
+        state.lock().unwrap().live = Some(controlled_pdb("pdb-uid-1", "10"));
         apply(&client, &g, &t).await.unwrap();
         {
             let recorded = actions.lock().unwrap();
-            assert!(matches!(
-                recorded.as_slice(),
-                [PdbAction::Get, PdbAction::Delete]
-            ));
-        }
-        actions.lock().unwrap().clear();
-
-        // 3. pdb_enabled = false when DELETE races 404 still succeeds cleanly.
-        let mut owned_raced = serde_json::to_value(desired_pdb(&g, &tpl()).unwrap()).unwrap();
-        owned_raced["metadata"]["name"] = serde_json::json!(pdb_name);
-        *existing_pdb.lock().unwrap() = Some((404, owned_raced));
-        apply(&client, &g, &t).await.unwrap();
-        {
-            let recorded = actions.lock().unwrap();
-            assert!(matches!(
-                recorded.as_slice(),
-                [PdbAction::Get, PdbAction::Delete]
-            ));
-        }
-        actions.lock().unwrap().clear();
-
-        // 4. pdb_enabled = false with foreign/unowned PDB does NOT delete it.
-        *existing_pdb.lock().unwrap() = Some((
-            200,
-            serde_json::json!({
-                "apiVersion": "policy/v1",
-                "kind": "PodDisruptionBudget",
-                "metadata": {
-                    "name": pdb_name,
-                    "namespace": "infra",
-                    "ownerReferences": [{
-                        "apiVersion": "v1",
-                        "kind": "ConfigMap",
-                        "name": "other",
-                        "uid": "foreign-uid"
-                    }]
+            assert_eq!(recorded.len(), 2);
+            assert!(matches!(recorded[0], PdbAction::Get));
+            match &recorded[1] {
+                PdbAction::Delete(dp) => {
+                    assert_eq!(
+                        dp["preconditions"],
+                        serde_json::json!({"uid": "pdb-uid-1", "resourceVersion": "10"})
+                    );
                 }
-            }),
-        ));
+                other => panic!("expected PDB delete, got {other:?}"),
+            }
+            assert!(state.lock().unwrap().live.is_none());
+        }
+        actions.lock().unwrap().clear();
+
+        // 3. pdb_enabled = false when DELETE races 404 still sends preconditions and succeeds.
+        {
+            let mut st = state.lock().unwrap();
+            st.live = Some(controlled_pdb("pdb-uid-1", "10"));
+            st.next_delete_404 = true;
+        }
         apply(&client, &g, &t).await.unwrap();
         {
             let recorded = actions.lock().unwrap();
-            assert!(matches!(recorded.as_slice(), [PdbAction::Get]));
+            assert_eq!(recorded.len(), 2);
+            assert!(matches!(recorded[0], PdbAction::Get));
+            match &recorded[1] {
+                PdbAction::Delete(dp) => {
+                    assert_eq!(
+                        dp["preconditions"],
+                        serde_json::json!({"uid": "pdb-uid-1", "resourceVersion": "10"})
+                    );
+                }
+                other => panic!("expected PDB delete, got {other:?}"),
+            }
+        }
+        actions.lock().unwrap().clear();
+
+        // 4. Foreign owner and non-controlling / mismatched-apiVersion Gateway refs are not deleted.
+        let non_ctrl_false = {
+            let mut obj = controlled_pdb("pdb-uid-nonctrl-1", "1");
+            obj["metadata"]["ownerReferences"][0]["controller"] = serde_json::json!(false);
+            obj
+        };
+        let non_ctrl_omitted = {
+            let mut obj = controlled_pdb("pdb-uid-nonctrl-2", "2");
+            obj["metadata"]["ownerReferences"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("controller");
+            obj
+        };
+        let wrong_api_version = {
+            let mut obj = controlled_pdb("pdb-uid-wrongapi", "3");
+            obj["metadata"]["ownerReferences"][0]["apiVersion"] =
+                serde_json::json!("example.com/v1");
+            obj
+        };
+        for preserved in [
+            foreign_pdb("pdb-uid-foreign", "9"),
+            non_ctrl_false,
+            non_ctrl_omitted,
+            wrong_api_version,
+        ] {
+            state.lock().unwrap().live = Some(preserved.clone());
+            apply(&client, &g, &t).await.unwrap();
+            let recorded = actions.lock().unwrap();
+            assert!(
+                matches!(recorded.as_slice(), [PdbAction::Get]),
+                "unexpected actions for unowned/non-controlled PDB: {recorded:?}"
+            );
+            drop(recorded);
+            assert_eq!(state.lock().unwrap().live.as_ref(), Some(&preserved));
+            actions.lock().unwrap().clear();
+        }
+
+        // 5. Replacement race: controlled PDB is replaced by a foreign PDB between GET and DELETE.
+        //    First DELETE carries original UID+RV, fails 409, re-reads foreign owner, and stops.
+        let replacement = foreign_pdb("pdb-uid-2", "11");
+        {
+            let mut st = state.lock().unwrap();
+            st.live = Some(controlled_pdb("pdb-uid-1", "10"));
+            st.mutate_after_next_get = Some(Some(replacement.clone()));
+        }
+        apply(&client, &g, &t).await.unwrap();
+        {
+            let recorded = actions.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                3,
+                "expected Get, Delete(409), Get: {recorded:?}"
+            );
+            assert!(matches!(recorded[0], PdbAction::Get));
+            match &recorded[1] {
+                PdbAction::Delete(dp) => assert_eq!(
+                    dp["preconditions"],
+                    serde_json::json!({"uid": "pdb-uid-1", "resourceVersion": "10"})
+                ),
+                other => panic!("expected first Delete, got {other:?}"),
+            }
+            assert!(matches!(recorded[2], PdbAction::Get));
+            assert_eq!(state.lock().unwrap().live.as_ref(), Some(&replacement));
+        }
+        actions.lock().unwrap().clear();
+
+        // 6. Same-owner RV conflict race: first DELETE gets 409, re-reads updated RV, second DELETE succeeds.
+        {
+            let mut st = state.lock().unwrap();
+            st.live = Some(controlled_pdb("pdb-uid-3", "20"));
+            st.mutate_after_next_get = Some(Some(controlled_pdb("pdb-uid-3", "21")));
+        }
+        apply(&client, &g, &t).await.unwrap();
+        {
+            let recorded = actions.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                4,
+                "expected Get, Delete(rv20->409), Get, Delete(rv21->200): {recorded:?}"
+            );
+            assert!(matches!(recorded[0], PdbAction::Get));
+            match &recorded[1] {
+                PdbAction::Delete(dp) => assert_eq!(
+                    dp["preconditions"],
+                    serde_json::json!({"uid": "pdb-uid-3", "resourceVersion": "20"})
+                ),
+                other => panic!("expected first Delete, got {other:?}"),
+            }
+            assert!(matches!(recorded[2], PdbAction::Get));
+            match &recorded[3] {
+                PdbAction::Delete(dp) => assert_eq!(
+                    dp["preconditions"],
+                    serde_json::json!({"uid": "pdb-uid-3", "resourceVersion": "21"})
+                ),
+                other => panic!("expected retry Delete, got {other:?}"),
+            }
+            assert!(state.lock().unwrap().live.is_none());
+        }
+        actions.lock().unwrap().clear();
+
+        // 7. Missing uid or resourceVersion refuses unconditional delete with MissingPdbPreconditions.
+        let mut missing_uid = controlled_pdb("temp", "30");
+        missing_uid["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("uid");
+        let mut missing_rv = controlled_pdb("pdb-uid-4", "temp");
+        missing_rv["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("resourceVersion");
+        for incomplete in [missing_uid, missing_rv] {
+            state.lock().unwrap().live = Some(incomplete.clone());
+            let err = apply(&client, &g, &t).await.unwrap_err();
+            assert!(
+                matches!(err, ProvisionError::MissingPdbPreconditions { .. }),
+                "expected MissingPdbPreconditions, got {err:?}"
+            );
+            assert!(matches!(
+                actions.lock().unwrap().as_slice(),
+                [PdbAction::Get]
+            ));
+            assert_eq!(state.lock().unwrap().live.as_ref(), Some(&incomplete));
+            actions.lock().unwrap().clear();
+        }
+
+        // 8. Repeated 409 conflict exhaustion fails closed after MAX_PDB_CLEANUP_ATTEMPTS.
+        {
+            let mut st = state.lock().unwrap();
+            st.live = Some(controlled_pdb("pdb-uid-5", "40"));
+            st.bump_rv_on_every_get = true;
+            st.next_rv_counter = 0;
+        }
+        let err = apply(&client, &g, &t).await.unwrap_err();
+        match err {
+            ProvisionError::Kube(kube::Error::Api(api_err)) => assert_eq!(api_err.code, 409),
+            other => panic!("expected 409 API error on retry exhaustion, got {other:?}"),
+        }
+        {
+            let recorded = actions.lock().unwrap();
+            assert_eq!(recorded.len(), MAX_PDB_CLEANUP_ATTEMPTS * 2);
+            assert!(state.lock().unwrap().live.is_some());
         }
     }
 }

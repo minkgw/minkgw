@@ -63,71 +63,52 @@ spec:
             - name: MINKGW_DATAPLANE_PULL_POLICY
               value: {{ .Values.dataplane.image.pullPolicy | quote }}
             - name: MINKGW_DATAPLANE_STALE_CONFIG_GRACE_SECS
-              value: {{ .Values.dataplane.staleConfigGraceSeconds | default 0 | quote }}
-            {{- if kindIs "invalid" .Values.dataplane.preStopSeconds }}
+              {{- if kindIs "invalid" .Values.dataplane.staleConfigGraceSeconds }}
+              value: "0"
+              {{- else }}
+              value: {{ include "minkgw.wholeNumber" (list "dataplane.staleConfigGraceSeconds" .Values.dataplane.staleConfigGraceSeconds 0) | quote }}
+              {{- end }}
             - name: MINKGW_DATAPLANE_PRE_STOP_SECONDS
+              {{- if kindIs "invalid" .Values.dataplane.preStopSeconds }}
               value: "5"
-            {{- else }}
-            {{- $preStop := int64 .Values.dataplane.preStopSeconds }}
-            {{- if lt $preStop 0 }}
-            {{- fail "dataplane.preStopSeconds must be >= 0" }}
-            {{- end }}
-            - name: MINKGW_DATAPLANE_PRE_STOP_SECONDS
-              value: {{ $preStop | quote }}
-            {{- end }}
-            {{- if kindIs "invalid" .Values.dataplane.drainSeconds }}
+              {{- else }}
+              value: {{ include "minkgw.wholeNumber" (list "dataplane.preStopSeconds" .Values.dataplane.preStopSeconds 0) | quote }}
+              {{- end }}
             - name: MINKGW_DATAPLANE_DRAIN_SECONDS
+              {{- if kindIs "invalid" .Values.dataplane.drainSeconds }}
               value: "25"
-            {{- else }}
-            {{- $drain := int64 .Values.dataplane.drainSeconds }}
-            {{- if lt $drain 0 }}
-            {{- fail "dataplane.drainSeconds must be >= 0" }}
-            {{- end }}
-            - name: MINKGW_DATAPLANE_DRAIN_SECONDS
-              value: {{ $drain | quote }}
-            {{- end }}
+              {{- else }}
+              value: {{ include "minkgw.wholeNumber" (list "dataplane.drainSeconds" .Values.dataplane.drainSeconds 0) | quote }}
+              {{- end }}
             {{- $pdb := .Values.dataplane.pdb | default dict }}
             - name: MINKGW_DATAPLANE_PDB_ENABLED
               {{- if kindIs "invalid" $pdb.enabled }}
               value: "true"
               {{- else }}
-              value: {{ $pdb.enabled | quote }}
+              value: {{ include "minkgw.boolValue" (list "dataplane.pdb.enabled" $pdb.enabled) | quote }}
               {{- end }}
-            {{- if kindIs "invalid" $pdb.maxUnavailable }}
             - name: MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE
+              {{- if kindIs "invalid" $pdb.maxUnavailable }}
               value: "1"
-            {{- else if kindIs "string" $pdb.maxUnavailable }}
-            {{- $maxUnavail := $pdb.maxUnavailable }}
-            {{- if regexMatch "^[1-9][0-9]*%$" $maxUnavail }}
-            {{- $pct := int64 (trimSuffix "%" $maxUnavail) }}
-            {{- if gt $pct 100 }}
-            {{- fail (printf "invalid dataplane.pdb.maxUnavailable percentage %q: must be between 1%% and 100%%" $maxUnavail) }}
-            {{- end }}
-            - name: MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE
-              value: {{ $maxUnavail | quote }}
-            {{- else if regexMatch "^[1-9][0-9]*$" $maxUnavail }}
-            - name: MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE
-              value: {{ $maxUnavail | quote }}
-            {{- else }}
-            {{- fail (printf "invalid dataplane.pdb.maxUnavailable %q: must be integer >= 1 or 1%%-100%%" $maxUnavail) }}
-            {{- end }}
-            {{- else }}
-            {{- $maxUnavailInt := int64 $pdb.maxUnavailable }}
-            {{- if le $maxUnavailInt 0 }}
-            {{- fail (printf "invalid dataplane.pdb.maxUnavailable %d: must be >= 1" $maxUnavailInt) }}
-            {{- end }}
-            - name: MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE
-              value: {{ $maxUnavailInt | quote }}
-            {{- end }}
+              {{- else if kindIs "string" $pdb.maxUnavailable }}
+              {{- if not (regexMatch "^([1-9][0-9]?|100)%$" $pdb.maxUnavailable) }}
+              {{- fail (printf "invalid dataplane.pdb.maxUnavailable %q: string value must be a percentage between 1%% and 100%%" $pdb.maxUnavailable) }}
+              {{- end }}
+              value: {{ $pdb.maxUnavailable | quote }}
+              {{- else }}
+              value: {{ include "minkgw.wholeNumber" (list "dataplane.pdb.maxUnavailable" $pdb.maxUnavailable 1) | quote }}
+              {{- end }}
             {{- $ts := .Values.dataplane.topologySpread | default dict }}
             - name: MINKGW_DATAPLANE_TOPOLOGY_SPREAD_ENABLED
               {{- if kindIs "invalid" $ts.enabled }}
               value: "true"
               {{- else }}
-              value: {{ $ts.enabled | quote }}
+              value: {{ include "minkgw.boolValue" (list "dataplane.topologySpread.enabled" $ts.enabled) | quote }}
               {{- end }}
             {{- $when := $ts.whenUnsatisfiable | default "ScheduleAnyway" }}
-            {{- if and (ne $when "ScheduleAnyway") (ne $when "DoNotSchedule") }}
+            {{- if not (kindIs "string" $when) }}
+            {{- fail (printf "dataplane.topologySpread.whenUnsatisfiable must be a string (ScheduleAnyway or DoNotSchedule), got %s (%v)" (kindOf $when) $when) }}
+            {{- else if and (ne $when "ScheduleAnyway") (ne $when "DoNotSchedule") }}
             {{- fail (printf "dataplane.topologySpread.whenUnsatisfiable must be ScheduleAnyway or DoNotSchedule, got %q" $when) }}
             {{- end }}
             - name: MINKGW_DATAPLANE_TOPOLOGY_SPREAD_WHEN_UNSATISFIABLE
