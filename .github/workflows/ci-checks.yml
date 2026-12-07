@@ -82,6 +82,12 @@ jobs:
       - name: Test ext-authz e2e smoke script
         run: python3 -W error tests/e2e/test_ext_authz_smoke.py -v
 
+      - name: Test HA dataplane e2e smoke script
+        run: python3 -W error tests/e2e/test_ha_dataplane_smoke.py -v
+
+      - name: Test Helm chart rendering and validation
+        run: python3 -W error .github/scripts/test_helm_chart.py -v
+
       - name: Lint Helm chart
         run: helm lint deploy/helm
 

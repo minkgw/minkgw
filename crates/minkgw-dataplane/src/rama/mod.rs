@@ -112,7 +112,7 @@ pub fn run(boot: Bootstrap) -> ! {
         });
 
         // The pod's terminationGracePeriodSeconds must exceed this.
-        let drain = std::env::var("MINKGW_DRAIN_SECONDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(DRAIN_SECONDS);
+        let drain = parse_drain_seconds(std::env::var("MINKGW_DRAIN_SECONDS").ok().as_deref());
         match shutdown.shutdown_with_limit(std::time::Duration::from_secs(drain)).await {
             Ok(elapsed) => {
                 info!("rama: drained in {elapsed:?}, exiting");
@@ -130,3 +130,35 @@ pub fn run(boot: Bootstrap) -> ! {
 /// Seconds to wait for in-flight requests after SIGTERM. Override with
 /// `MINKGW_DRAIN_SECONDS`.
 const DRAIN_SECONDS: u64 = 25;
+
+pub(crate) fn parse_drain_seconds(raw: Option<&str>) -> u64 {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => DRAIN_SECONDS,
+        Some(v) => match v.parse::<u64>() {
+            Ok(secs) => secs,
+            Err(e) => {
+                log::warn!(
+                    "invalid MINKGW_DRAIN_SECONDS={v:?} ({e}); falling back to {DRAIN_SECONDS}"
+                );
+                DRAIN_SECONDS
+            }
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_drain_seconds_accepts_zero_and_falls_back_on_invalid() {
+        assert_eq!(parse_drain_seconds(None), DRAIN_SECONDS);
+        assert_eq!(parse_drain_seconds(Some("")), DRAIN_SECONDS);
+        assert_eq!(parse_drain_seconds(Some("   ")), DRAIN_SECONDS);
+        assert_eq!(parse_drain_seconds(Some("0")), 0);
+        assert_eq!(parse_drain_seconds(Some("10")), 10);
+        assert_eq!(parse_drain_seconds(Some(" 45 ")), 45);
+        assert_eq!(parse_drain_seconds(Some("-1")), DRAIN_SECONDS);
+        assert_eq!(parse_drain_seconds(Some("invalid")), DRAIN_SECONDS);
+    }
+}

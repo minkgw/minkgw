@@ -20,15 +20,16 @@ use k8s_openapi::api::apps::v1::{
     Deployment, DeploymentSpec, DeploymentStrategy, RollingUpdateDeployment,
 };
 use k8s_openapi::api::core::v1::{
-    Capabilities, Container, ContainerPort, EnvVar, HTTPGetAction, PodSecurityContext, PodSpec,
-    PodTemplateSpec, Probe, ResourceRequirements, Secret, SecretVolumeSource, SecurityContext,
-    Service, ServicePort, ServiceSpec, Volume, VolumeMount,
+    Capabilities, Container, ContainerPort, EnvVar, HTTPGetAction, Lifecycle, LifecycleHandler,
+    PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ResourceRequirements, Secret,
+    SecretVolumeSource, SecurityContext, Service, ServicePort, ServiceSpec, SleepAction,
+    Toleration, TopologySpreadConstraint, Volume, VolumeMount,
 };
 use k8s_openapi::api::policy::v1::{PodDisruptionBudget, PodDisruptionBudgetSpec};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta, OwnerReference};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-use kube::api::{Api, Patch, PatchParams};
+use kube::api::{Api, DeleteParams, Patch, PatchParams, Preconditions};
 
 use crate::gateway_types::{Gateway, GatewayAddress};
 use crate::status::with_write_timeout;
@@ -47,10 +48,23 @@ pub const LABEL_COMPONENT: &str = "app.kubernetes.io/component";
 const HEALTH_PORT: i32 = 8081;
 const METRICS_PORT: i32 = 9090;
 
+/// How per-Gateway dataplane Pods are spread across failure domains.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TopologySpreadMode {
+    /// Emit no `topologySpreadConstraints`.
+    Disabled,
+    /// Emit default zone + hostname constraints with the given
+    /// `whenUnsatisfiable` policy (`"ScheduleAnyway"` or `"DoNotSchedule"`).
+    Default { when_unsatisfiable: String },
+    /// Emit explicit user-supplied constraints; any constraint omitting
+    /// `label_selector` gets the Gateway's `pod_selector(gw)`.
+    Custom(Vec<TopologySpreadConstraint>),
+}
+
 /// Everything the provisioner needs to know that does not come from the
 /// Gateway itself. Populated from the controller's environment (rendered by
 /// the Helm chart) so a bare `GatewayClass` with no `parametersRef` works.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DataplaneTemplate {
     pub image: String,
     pub image_pull_policy: String,
@@ -83,6 +97,22 @@ pub struct DataplaneTemplate {
     pub memory_limit: String,
     /// Seconds a dataplane pod remains Ready while disconnected from the controller (`0` = unbounded).
     pub stale_config_grace_secs: u64,
+    /// Seconds kubelet sleeps before sending SIGTERM (`0` omits `lifecycle.preStop`).
+    pub pre_stop_seconds: u64,
+    /// Seconds the dataplane drains in-flight connections after SIGTERM.
+    pub drain_seconds: u64,
+    /// Whether to provision/keep a per-Gateway `PodDisruptionBudget`.
+    pub pdb_enabled: bool,
+    /// `maxUnavailable` used by the PDB when `replicas >= 2` (integer >= 1 or percentage).
+    pub pdb_max_unavailable: IntOrString,
+    /// Fault-domain spreading policy for per-Gateway dataplane Pods.
+    pub topology_spread: TopologySpreadMode,
+    /// Optional `PodSpec.nodeSelector` labels for dataplane Pods.
+    pub node_selector: BTreeMap<String, String>,
+    /// Optional `PodSpec.tolerations` for dataplane Pods.
+    pub tolerations: Vec<Toleration>,
+    /// Optional `PodSpec.priorityClassName` for dataplane Pods.
+    pub priority_class_name: Option<String>,
 }
 
 pub(crate) fn parse_stale_config_grace_secs(raw: Option<&str>) -> u64 {
@@ -97,6 +127,141 @@ pub(crate) fn parse_stale_config_grace_secs(raw: Option<&str>) -> u64 {
                 0
             }
         },
+    }
+}
+
+pub(crate) fn parse_u64_with_default(name: &str, raw: Option<&str>, default: u64) -> u64 {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => default,
+        Some(v) => match v.parse::<u64>() {
+            Ok(secs) => secs,
+            Err(e) => {
+                log::warn!("invalid {name}={v:?} ({e}); falling back to {default}");
+                default
+            }
+        },
+    }
+}
+
+pub(crate) fn parse_bool_with_default(name: &str, raw: Option<&str>, default: bool) -> bool {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => default,
+        Some(v) => match v.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => true,
+            "false" | "0" | "no" | "off" => false,
+            _ => {
+                log::warn!("invalid {name}={v:?}; falling back to {default}");
+                default
+            }
+        },
+    }
+}
+
+pub(crate) fn parse_pdb_max_unavailable(raw: Option<&str>) -> IntOrString {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return IntOrString::Int(1);
+    };
+    if let Some(pct_str) = v.strip_suffix('%') {
+        match pct_str.trim().parse::<u32>() {
+            Ok(pct) if (1..=100).contains(&pct) => IntOrString::String(format!("{pct}%")),
+            _ => {
+                log::warn!(
+                    "invalid MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE={v:?}: percentage must be 1%-100%; falling back to 1"
+                );
+                IntOrString::Int(1)
+            }
+        }
+    } else {
+        match v.parse::<i32>() {
+            Ok(n) if n >= 1 => IntOrString::Int(n),
+            _ => {
+                log::warn!(
+                    "invalid MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE={v:?}: integer must be >= 1; falling back to 1"
+                );
+                IntOrString::Int(1)
+            }
+        }
+    }
+}
+
+pub(crate) fn parse_topology_spread(
+    enabled_raw: Option<&str>,
+    when_unsatisfiable_raw: Option<&str>,
+    constraints_raw: Option<&str>,
+) -> TopologySpreadMode {
+    if !parse_bool_with_default(
+        "MINKGW_DATAPLANE_TOPOLOGY_SPREAD_ENABLED",
+        enabled_raw,
+        true,
+    ) {
+        return TopologySpreadMode::Disabled;
+    }
+    let when_unsatisfiable = match when_unsatisfiable_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => "ScheduleAnyway".to_string(),
+        Some("ScheduleAnyway") => "ScheduleAnyway".to_string(),
+        Some("DoNotSchedule") => "DoNotSchedule".to_string(),
+        Some(other) => {
+            log::warn!(
+                "invalid MINKGW_DATAPLANE_TOPOLOGY_SPREAD_WHEN_UNSATISFIABLE={other:?}; falling back to ScheduleAnyway"
+            );
+            "ScheduleAnyway".to_string()
+        }
+    };
+    if let Some(raw) = constraints_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        match serde_json::from_str::<Vec<TopologySpreadConstraint>>(raw) {
+            Ok(list) if !list.is_empty() => {
+                let valid = list.iter().all(|c| {
+                    c.max_skew >= 1
+                        && !c.topology_key.trim().is_empty()
+                        && matches!(
+                            c.when_unsatisfiable.as_str(),
+                            "ScheduleAnyway" | "DoNotSchedule"
+                        )
+                });
+                if valid {
+                    return TopologySpreadMode::Custom(list);
+                }
+                log::warn!(
+                    "invalid MINKGW_DATAPLANE_TOPOLOGY_SPREAD_CONSTRAINTS entries (maxSkew >= 1, non-empty topologyKey, ScheduleAnyway|DoNotSchedule required); falling back to defaults"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::warn!(
+                    "invalid MINKGW_DATAPLANE_TOPOLOGY_SPREAD_CONSTRAINTS JSON ({e}); falling back to defaults"
+                );
+            }
+        }
+    }
+    TopologySpreadMode::Default { when_unsatisfiable }
+}
+
+pub(crate) fn parse_node_selector(raw: Option<&str>) -> BTreeMap<String, String> {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return BTreeMap::new();
+    };
+    match serde_json::from_str::<BTreeMap<String, String>>(v) {
+        Ok(map) => map,
+        Err(e) => {
+            log::warn!("invalid MINKGW_DATAPLANE_NODE_SELECTOR JSON ({e}); ignoring");
+            BTreeMap::new()
+        }
+    }
+}
+
+pub(crate) fn parse_tolerations(raw: Option<&str>) -> Vec<Toleration> {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    match serde_json::from_str::<Vec<Toleration>>(v) {
+        Ok(list) => list,
+        Err(e) => {
+            log::warn!("invalid MINKGW_DATAPLANE_TOLERATIONS JSON ({e}); ignoring");
+            Vec::new()
+        }
     }
 }
 
@@ -165,6 +330,54 @@ impl DataplaneTemplate {
                     .ok()
                     .as_deref(),
             ),
+            pre_stop_seconds: parse_u64_with_default(
+                "MINKGW_DATAPLANE_PRE_STOP_SECONDS",
+                std::env::var("MINKGW_DATAPLANE_PRE_STOP_SECONDS")
+                    .ok()
+                    .as_deref(),
+                5,
+            ),
+            drain_seconds: parse_u64_with_default(
+                "MINKGW_DATAPLANE_DRAIN_SECONDS",
+                std::env::var("MINKGW_DATAPLANE_DRAIN_SECONDS")
+                    .ok()
+                    .as_deref(),
+                25,
+            ),
+            pdb_enabled: parse_bool_with_default(
+                "MINKGW_DATAPLANE_PDB_ENABLED",
+                std::env::var("MINKGW_DATAPLANE_PDB_ENABLED")
+                    .ok()
+                    .as_deref(),
+                true,
+            ),
+            pdb_max_unavailable: parse_pdb_max_unavailable(
+                std::env::var("MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE")
+                    .ok()
+                    .as_deref(),
+            ),
+            topology_spread: parse_topology_spread(
+                std::env::var("MINKGW_DATAPLANE_TOPOLOGY_SPREAD_ENABLED")
+                    .ok()
+                    .as_deref(),
+                std::env::var("MINKGW_DATAPLANE_TOPOLOGY_SPREAD_WHEN_UNSATISFIABLE")
+                    .ok()
+                    .as_deref(),
+                std::env::var("MINKGW_DATAPLANE_TOPOLOGY_SPREAD_CONSTRAINTS")
+                    .ok()
+                    .as_deref(),
+            ),
+            node_selector: parse_node_selector(
+                std::env::var("MINKGW_DATAPLANE_NODE_SELECTOR")
+                    .ok()
+                    .as_deref(),
+            ),
+            tolerations: parse_tolerations(
+                std::env::var("MINKGW_DATAPLANE_TOLERATIONS")
+                    .ok()
+                    .as_deref(),
+            ),
+            priority_class_name: var("MINKGW_DATAPLANE_PRIORITY_CLASS_NAME"),
         }
     }
 
@@ -189,6 +402,8 @@ pub enum ProvisionError {
         name: String,
         key: &'static str,
     },
+    #[error("dataplane PDB {namespace}/{name} is missing uid or resourceVersion preconditions")]
+    MissingPdbPreconditions { namespace: String, name: String },
 }
 
 /// The Gateway-owned copy of the controller's gRPC TLS Secret: only the three
@@ -547,6 +762,7 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
             "MINKGW_STALE_CONFIG_GRACE_SECS",
             &tpl.stale_config_grace_secs.to_string(),
         ),
+        env("MINKGW_DRAIN_SECONDS", &tpl.drain_seconds.to_string()),
         env("CONTROLLER_ADDR", &tpl.controller_addr),
         env("GATEWAY_NAMESPACE", &gw.namespace),
         env("GATEWAY_NAME", &gw.name),
@@ -658,12 +874,69 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
             }),
             ..Default::default()
         }),
+        lifecycle: (tpl.pre_stop_seconds > 0).then(|| Lifecycle {
+            pre_stop: Some(LifecycleHandler {
+                sleep: Some(SleepAction {
+                    seconds: i64::try_from(tpl.pre_stop_seconds).unwrap_or(i64::MAX),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
     let mut pod_annotations = gw.infra_annotations.clone();
     pod_annotations.insert("prometheus.io/scrape".into(), "true".into());
     pod_annotations.insert("prometheus.io/port".into(), METRICS_PORT.to_string());
+
+    let default_selector = LabelSelector {
+        match_labels: Some(selector.clone()),
+        ..Default::default()
+    };
+    let topology_spread_constraints = match &tpl.topology_spread {
+        TopologySpreadMode::Disabled => None,
+        TopologySpreadMode::Default { when_unsatisfiable } => Some(vec![
+            TopologySpreadConstraint {
+                max_skew: 1,
+                topology_key: "topology.kubernetes.io/zone".into(),
+                when_unsatisfiable: when_unsatisfiable.clone(),
+                label_selector: Some(default_selector.clone()),
+                ..Default::default()
+            },
+            TopologySpreadConstraint {
+                max_skew: 1,
+                topology_key: "kubernetes.io/hostname".into(),
+                when_unsatisfiable: when_unsatisfiable.clone(),
+                label_selector: Some(default_selector),
+                ..Default::default()
+            },
+        ]),
+        TopologySpreadMode::Custom(constraints) => {
+            if constraints.is_empty() {
+                None
+            } else {
+                Some(
+                    constraints
+                        .iter()
+                        .cloned()
+                        .map(|mut c| {
+                            if c.label_selector.is_none() {
+                                c.label_selector = Some(default_selector.clone());
+                            }
+                            c
+                        })
+                        .collect(),
+                )
+            }
+        }
+    };
+
+    let grace = tpl
+        .pre_stop_seconds
+        .saturating_add(tpl.drain_seconds)
+        .saturating_add(5);
+    let termination_grace_period_seconds = Some(i64::try_from(grace).unwrap_or(i64::MAX));
 
     Deployment {
         metadata: metadata(gw, gw.infra_annotations.clone()),
@@ -687,10 +960,8 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
                     ..Default::default()
                 }),
                 spec: Some(PodSpec {
-                    // Long enough for the dataplane to drain in-flight
-                    // requests (it stops accepting at once and waits up to
-                    // 25 s for responses, LLM streams included).
-                    termination_grace_period_seconds: Some(30),
+                    // Long enough for preStop.sleep + in-flight request drain + buffer.
+                    termination_grace_period_seconds,
                     service_account_name: tpl.service_account.clone(),
                     automount_service_account_token: Some(false),
                     security_context: Some(PodSecurityContext {
@@ -699,6 +970,11 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
                         fs_group: Some(1000),
                         ..Default::default()
                     }),
+                    topology_spread_constraints,
+                    node_selector: (!tpl.node_selector.is_empty())
+                        .then(|| tpl.node_selector.clone()),
+                    tolerations: (!tpl.tolerations.is_empty()).then(|| tpl.tolerations.clone()),
+                    priority_class_name: tpl.priority_class_name.clone(),
                     containers: vec![container],
                     volumes: if volumes.is_empty() {
                         None
@@ -714,20 +990,39 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
     }
 }
 
-/// Keep at least one dataplane pod up during voluntary disruption.
-pub fn desired_pdb(gw: &GatewayRef, tpl: &DataplaneTemplate) -> PodDisruptionBudget {
-    PodDisruptionBudget {
-        metadata: metadata(gw, BTreeMap::new()),
-        spec: Some(PodDisruptionBudgetSpec {
-            min_available: Some(IntOrString::Int(if tpl.replicas > 1 { 1 } else { 0 })),
+/// Protect replicated Gateways with `maxUnavailable` during voluntary disruption,
+/// keeping single-replica Gateways non-blocking (`minAvailable: 0`), or `None`
+/// when PDB management is disabled.
+pub fn desired_pdb(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Option<PodDisruptionBudget> {
+    if !tpl.pdb_enabled {
+        return None;
+    }
+    let spec = if tpl.replicas >= 2 {
+        PodDisruptionBudgetSpec {
+            max_unavailable: Some(tpl.pdb_max_unavailable.clone()),
+            min_available: None,
             selector: Some(LabelSelector {
                 match_labels: Some(pod_selector(gw)),
                 ..Default::default()
             }),
             ..Default::default()
-        }),
+        }
+    } else {
+        PodDisruptionBudgetSpec {
+            min_available: Some(IntOrString::Int(0)),
+            max_unavailable: None,
+            selector: Some(LabelSelector {
+                match_labels: Some(pod_selector(gw)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    };
+    Some(PodDisruptionBudget {
+        metadata: metadata(gw, BTreeMap::new()),
+        spec: Some(spec),
         status: None,
-    }
+    })
 }
 
 /// Addresses to report for a Gateway from its Service: LoadBalancer ingress
@@ -894,11 +1189,15 @@ pub async fn apply(
     )
     .await?;
     let pdbs: Api<PodDisruptionBudget> = Api::namespaced(client.clone(), ns);
-    with_write_timeout(
-        "dataplane PDB apply",
-        pdbs.patch(&name, &pp, &Patch::Apply(desired_pdb(gw, tpl))),
-    )
-    .await?;
+    if let Some(pdb) = desired_pdb(gw, tpl) {
+        with_write_timeout(
+            "dataplane PDB apply",
+            pdbs.patch(&name, &pp, &Patch::Apply(pdb)),
+        )
+        .await?;
+    } else {
+        cleanup_owned_pdb(&pdbs, ns, &name, gw).await?;
+    }
 
     let svc_name = service_object_name(&gw.name, &gw.uid);
     let services: Api<Service> = Api::namespaced(client.clone(), ns);
@@ -907,6 +1206,67 @@ pub async fn apply(
         services.patch(&svc_name, &pp, &Patch::Apply(desired_service(gw, tpl))),
     )
     .await?)
+}
+
+const MAX_PDB_CLEANUP_ATTEMPTS: usize = 3;
+
+fn is_controlled_by_gateway(meta: &ObjectMeta, gw: &GatewayRef) -> bool {
+    meta.owner_references.as_ref().is_some_and(|refs| {
+        refs.iter().any(|o| {
+            o.controller == Some(true)
+                && o.uid == gw.uid
+                && o.kind == "Gateway"
+                && o.api_version == "gateway.networking.k8s.io/v1"
+        })
+    })
+}
+
+async fn cleanup_owned_pdb(
+    pdbs: &Api<PodDisruptionBudget>,
+    ns: &str,
+    name: &str,
+    gw: &GatewayRef,
+) -> Result<(), ProvisionError> {
+    for attempt in 0..MAX_PDB_CLEANUP_ATTEMPTS {
+        let Some(existing) = with_write_timeout("dataplane PDB get", pdbs.get_opt(name)).await?
+        else {
+            return Ok(());
+        };
+        if !is_controlled_by_gateway(&existing.metadata, gw) {
+            return Ok(());
+        }
+        let uid = existing
+            .metadata
+            .uid
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| ProvisionError::MissingPdbPreconditions {
+                namespace: ns.to_string(),
+                name: name.to_string(),
+            })?;
+        let resource_version = existing
+            .metadata
+            .resource_version
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| ProvisionError::MissingPdbPreconditions {
+                namespace: ns.to_string(),
+                name: name.to_string(),
+            })?;
+        let dp = DeleteParams::default().preconditions(Preconditions {
+            uid: Some(uid),
+            resource_version: Some(resource_version),
+        });
+        match with_write_timeout("dataplane PDB delete", pdbs.delete(name, &dp)).await {
+            Ok(_) => return Ok(()),
+            Err(kube::Error::Api(err)) if err.code == 404 => return Ok(()),
+            Err(kube::Error::Api(err)) if matches!(err.code, 409 | 412) => {
+                if attempt + 1 == MAX_PDB_CLEANUP_ATTEMPTS {
+                    return Err(kube::Error::Api(err).into());
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
 }
 
 /// `GatewayRef` from a live Gateway object plus the ports the store knows
@@ -948,6 +1308,16 @@ mod tests {
             memory_request: "256Mi".into(),
             memory_limit: "512Mi".into(),
             stale_config_grace_secs: 0,
+            pre_stop_seconds: 5,
+            drain_seconds: 25,
+            pdb_enabled: true,
+            pdb_max_unavailable: IntOrString::Int(1),
+            topology_spread: TopologySpreadMode::Default {
+                when_unsatisfiable: "ScheduleAnyway".into(),
+            },
+            node_selector: BTreeMap::new(),
+            tolerations: Vec::new(),
+            priority_class_name: None,
         }
     }
 
@@ -1098,7 +1468,7 @@ mod tests {
         assert_eq!(ru.max_unavailable, Some(IntOrString::Int(0)));
         let pod = spec.template.spec.unwrap();
         assert_eq!(pod.automount_service_account_token, Some(false));
-        assert_eq!(pod.termination_grace_period_seconds, Some(30));
+        assert_eq!(pod.termination_grace_period_seconds, Some(35));
         assert_eq!(
             pod.service_account_name.as_deref(),
             Some("minkgw-dataplane")
@@ -1266,12 +1636,17 @@ mod tests {
 
     #[test]
     fn pdb_keeps_one_pod_when_replicated() {
-        let pdb = desired_pdb(&gw(), &tpl());
-        assert_eq!(pdb.spec.unwrap().min_available, Some(IntOrString::Int(1)));
+        let pdb = desired_pdb(&gw(), &tpl()).unwrap();
+        let spec = pdb.spec.unwrap();
+        assert_eq!(spec.max_unavailable, Some(IntOrString::Int(1)));
+        assert_eq!(spec.min_available, None);
+
         let mut t = tpl();
         t.replicas = 1;
-        let pdb = desired_pdb(&gw(), &t);
-        assert_eq!(pdb.spec.unwrap().min_available, Some(IntOrString::Int(0)));
+        let pdb = desired_pdb(&gw(), &t).unwrap();
+        let spec = pdb.spec.unwrap();
+        assert_eq!(spec.min_available, Some(IntOrString::Int(0)));
+        assert_eq!(spec.max_unavailable, None);
     }
 
     #[test]
@@ -1660,7 +2035,7 @@ mod tests {
 
         let svc = desired_service(&g, &t);
         let dep = desired_deployment(&g, &t);
-        let pdb = desired_pdb(&g, &t);
+        let pdb = desired_pdb(&g, &t).unwrap();
         let src = source_secret(&[("ca.crt", "CA"), ("tls.crt", "CERT"), ("tls.key", "KEY")]);
         let secret = desired_tls_secret(&g, &src).unwrap();
 
@@ -1765,7 +2140,7 @@ mod tests {
         let t = tpl();
 
         let dep = desired_deployment(&g, &t);
-        let pdb = desired_pdb(&g, &t);
+        let pdb = desired_pdb(&g, &t).unwrap();
         let src = source_secret(&[("ca.crt", "CA"), ("tls.crt", "CERT"), ("tls.key", "KEY")]);
         let secret = desired_tls_secret(&g, &src).unwrap();
         let svc = desired_service(&g, &t);
@@ -1832,5 +2207,770 @@ mod tests {
         assert_eq!(parse_stale_config_grace_secs(Some("")), 0);
         assert_eq!(parse_stale_config_grace_secs(Some("180")), 180);
         assert_eq!(parse_stale_config_grace_secs(Some("bad")), 0);
+    }
+
+    #[test]
+    fn desired_deployment_sets_prestop_sleep_drain_and_grace_period() {
+        let dep = desired_deployment(&gw(), &tpl());
+        let envs = pod_env(dep.clone());
+        assert_eq!(
+            envs.get("MINKGW_DRAIN_SECONDS").map(String::as_str),
+            Some("25")
+        );
+
+        let pod = dep.spec.unwrap().template.spec.unwrap();
+        assert_eq!(pod.termination_grace_period_seconds, Some(35));
+        let pre_stop = pod.containers[0]
+            .lifecycle
+            .as_ref()
+            .and_then(|l| l.pre_stop.as_ref())
+            .and_then(|h| h.sleep.as_ref());
+        assert_eq!(pre_stop.map(|s| s.seconds), Some(5));
+
+        let mut custom = tpl();
+        custom.pre_stop_seconds = 12;
+        custom.drain_seconds = 40;
+        let custom_dep = desired_deployment(&gw(), &custom);
+        let custom_envs = pod_env(custom_dep.clone());
+        assert_eq!(
+            custom_envs.get("MINKGW_DRAIN_SECONDS").map(String::as_str),
+            Some("40")
+        );
+        let custom_pod = custom_dep.spec.unwrap().template.spec.unwrap();
+        assert_eq!(custom_pod.termination_grace_period_seconds, Some(57));
+        assert_eq!(
+            custom_pod.containers[0]
+                .lifecycle
+                .as_ref()
+                .and_then(|l| l.pre_stop.as_ref())
+                .and_then(|h| h.sleep.as_ref())
+                .map(|s| s.seconds),
+            Some(12)
+        );
+
+        let mut no_hook = tpl();
+        no_hook.pre_stop_seconds = 0;
+        no_hook.drain_seconds = 15;
+        let no_hook_dep = desired_deployment(&gw(), &no_hook);
+        let no_hook_pod = no_hook_dep.spec.clone().unwrap().template.spec.unwrap();
+        assert_eq!(no_hook_pod.termination_grace_period_seconds, Some(20));
+        assert!(no_hook_pod.containers[0].lifecycle.is_none());
+        let rendered = serde_json::to_value(&no_hook_dep).unwrap();
+        assert!(
+            rendered["spec"]["template"]["spec"]["containers"][0]
+                .get("lifecycle")
+                .is_none(),
+            "preStopSeconds=0 must omit lifecycle completely from serialized JSON"
+        );
+
+        let mut clamped = tpl();
+        clamped.pre_stop_seconds = u64::MAX;
+        clamped.drain_seconds = 10;
+        let clamped_dep = desired_deployment(&gw(), &clamped);
+        let clamped_pod = clamped_dep.spec.unwrap().template.spec.unwrap();
+        assert_eq!(clamped_pod.termination_grace_period_seconds, Some(i64::MAX));
+        assert_eq!(
+            clamped_pod.containers[0]
+                .lifecycle
+                .as_ref()
+                .and_then(|l| l.pre_stop.as_ref())
+                .and_then(|h| h.sleep.as_ref())
+                .map(|s| s.seconds),
+            Some(i64::MAX)
+        );
+    }
+
+    #[test]
+    fn desired_pdb_uses_max_unavailable_when_replicated_and_respects_disable() {
+        let pdb = desired_pdb(&gw(), &tpl()).unwrap();
+        let spec = pdb.spec.unwrap();
+        assert_eq!(spec.max_unavailable, Some(IntOrString::Int(1)));
+        assert_eq!(spec.min_available, None);
+
+        let mut pct = tpl();
+        pct.replicas = 4;
+        pct.pdb_max_unavailable = IntOrString::String("25%".into());
+        let pdb_pct = desired_pdb(&gw(), &pct).unwrap().spec.unwrap();
+        assert_eq!(
+            pdb_pct.max_unavailable,
+            Some(IntOrString::String("25%".into()))
+        );
+        assert_eq!(pdb_pct.min_available, None);
+
+        let mut two = tpl();
+        two.replicas = 5;
+        two.pdb_max_unavailable = IntOrString::Int(2);
+        let pdb_two = desired_pdb(&gw(), &two).unwrap().spec.unwrap();
+        assert_eq!(pdb_two.max_unavailable, Some(IntOrString::Int(2)));
+        assert_eq!(pdb_two.min_available, None);
+
+        let mut single = tpl();
+        single.replicas = 1;
+        let pdb_single = desired_pdb(&gw(), &single).unwrap().spec.unwrap();
+        assert_eq!(pdb_single.min_available, Some(IntOrString::Int(0)));
+        assert_eq!(pdb_single.max_unavailable, None);
+
+        let mut disabled = tpl();
+        disabled.pdb_enabled = false;
+        assert!(desired_pdb(&gw(), &disabled).is_none());
+    }
+
+    #[test]
+    fn desired_deployment_sets_topology_spread_and_placement_knobs() {
+        let g = gw();
+        let expected_selector = LabelSelector {
+            match_labels: Some(pod_selector(&g)),
+            ..Default::default()
+        };
+
+        let def_pod = desired_deployment(&g, &tpl())
+            .spec
+            .unwrap()
+            .template
+            .spec
+            .unwrap();
+        let spread = def_pod.topology_spread_constraints.unwrap();
+        assert_eq!(spread.len(), 2);
+        assert_eq!(spread[0].topology_key, "topology.kubernetes.io/zone");
+        assert_eq!(spread[0].max_skew, 1);
+        assert_eq!(spread[0].when_unsatisfiable, "ScheduleAnyway");
+        assert_eq!(spread[0].label_selector, Some(expected_selector.clone()));
+        assert_eq!(spread[1].topology_key, "kubernetes.io/hostname");
+        assert_eq!(spread[1].max_skew, 1);
+        assert_eq!(spread[1].when_unsatisfiable, "ScheduleAnyway");
+        assert_eq!(spread[1].label_selector, Some(expected_selector.clone()));
+        assert!(def_pod.node_selector.is_none());
+        assert!(def_pod.tolerations.is_none());
+        assert!(def_pod.priority_class_name.is_none());
+
+        let mut strict = tpl();
+        strict.topology_spread = TopologySpreadMode::Default {
+            when_unsatisfiable: "DoNotSchedule".into(),
+        };
+        let strict_spread = desired_deployment(&g, &strict)
+            .spec
+            .unwrap()
+            .template
+            .spec
+            .unwrap()
+            .topology_spread_constraints
+            .unwrap();
+        assert!(
+            strict_spread
+                .iter()
+                .all(|c| c.when_unsatisfiable == "DoNotSchedule")
+        );
+
+        let mut disabled = tpl();
+        disabled.topology_spread = TopologySpreadMode::Disabled;
+        let disabled_pod = desired_deployment(&g, &disabled)
+            .spec
+            .unwrap()
+            .template
+            .spec
+            .unwrap();
+        assert!(disabled_pod.topology_spread_constraints.is_none());
+
+        let custom_sel = LabelSelector {
+            match_labels: Some(BTreeMap::from([("custom".into(), "true".into())])),
+            ..Default::default()
+        };
+        let mut custom = tpl();
+        custom.topology_spread = TopologySpreadMode::Custom(vec![
+            TopologySpreadConstraint {
+                max_skew: 2,
+                topology_key: "topology.kubernetes.io/zone".into(),
+                when_unsatisfiable: "DoNotSchedule".into(),
+                label_selector: None,
+                ..Default::default()
+            },
+            TopologySpreadConstraint {
+                max_skew: 1,
+                topology_key: "rack".into(),
+                when_unsatisfiable: "ScheduleAnyway".into(),
+                label_selector: Some(custom_sel.clone()),
+                ..Default::default()
+            },
+        ]);
+        custom.node_selector = BTreeMap::from([("workload".into(), "ingress".into())]);
+        custom.tolerations = vec![Toleration {
+            key: Some("dedicated".into()),
+            operator: Some("Equal".into()),
+            value: Some("ingress".into()),
+            effect: Some("NoSchedule".into()),
+            ..Default::default()
+        }];
+        custom.priority_class_name = Some("system-cluster-critical".into());
+
+        let custom_pod = desired_deployment(&g, &custom)
+            .spec
+            .unwrap()
+            .template
+            .spec
+            .unwrap();
+        let custom_spread = custom_pod.topology_spread_constraints.unwrap();
+        assert_eq!(custom_spread.len(), 2);
+        assert_eq!(custom_spread[0].label_selector, Some(expected_selector));
+        assert_eq!(custom_spread[1].label_selector, Some(custom_sel));
+        assert_eq!(
+            custom_pod.node_selector,
+            Some(BTreeMap::from([("workload".into(), "ingress".into())]))
+        );
+        assert_eq!(custom_pod.tolerations.as_ref().map(Vec::len), Some(1));
+        assert_eq!(
+            custom_pod.priority_class_name.as_deref(),
+            Some("system-cluster-critical")
+        );
+    }
+
+    #[test]
+    fn phase2_env_parsers_validate_and_fall_back_safely() {
+        assert_eq!(
+            parse_u64_with_default("MINKGW_DATAPLANE_PRE_STOP_SECONDS", None, 5),
+            5
+        );
+        assert_eq!(
+            parse_u64_with_default("MINKGW_DATAPLANE_PRE_STOP_SECONDS", Some("0"), 5),
+            0
+        );
+        assert_eq!(
+            parse_u64_with_default("MINKGW_DATAPLANE_PRE_STOP_SECONDS", Some("bad"), 5),
+            5
+        );
+        assert_eq!(
+            parse_u64_with_default("MINKGW_DATAPLANE_DRAIN_SECONDS", Some(" 30 "), 25),
+            30
+        );
+
+        assert!(parse_bool_with_default("FLAG", None, true));
+        assert!(!parse_bool_with_default("FLAG", Some("false"), true));
+        assert!(!parse_bool_with_default("FLAG", Some("0"), true));
+        assert!(parse_bool_with_default("FLAG", Some("yes"), false));
+        assert!(parse_bool_with_default("FLAG", Some("bogus"), true));
+
+        assert_eq!(parse_pdb_max_unavailable(None), IntOrString::Int(1));
+        assert_eq!(parse_pdb_max_unavailable(Some("")), IntOrString::Int(1));
+        assert_eq!(parse_pdb_max_unavailable(Some("2")), IntOrString::Int(2));
+        assert_eq!(
+            parse_pdb_max_unavailable(Some("25%")),
+            IntOrString::String("25%".into())
+        );
+        assert_eq!(
+            parse_pdb_max_unavailable(Some("100%")),
+            IntOrString::String("100%".into())
+        );
+        assert_eq!(parse_pdb_max_unavailable(Some("0")), IntOrString::Int(1));
+        assert_eq!(parse_pdb_max_unavailable(Some("-1")), IntOrString::Int(1));
+        assert_eq!(parse_pdb_max_unavailable(Some("0%")), IntOrString::Int(1));
+        assert_eq!(parse_pdb_max_unavailable(Some("101%")), IntOrString::Int(1));
+        assert_eq!(parse_pdb_max_unavailable(Some("abc%")), IntOrString::Int(1));
+
+        assert_eq!(
+            parse_topology_spread(Some("false"), Some("DoNotSchedule"), Some("[{}]")),
+            TopologySpreadMode::Disabled
+        );
+        assert_eq!(
+            parse_topology_spread(None, Some("DoNotSchedule"), None),
+            TopologySpreadMode::Default {
+                when_unsatisfiable: "DoNotSchedule".into(),
+            }
+        );
+        assert_eq!(
+            parse_topology_spread(None, Some("BadPolicy"), None),
+            TopologySpreadMode::Default {
+                when_unsatisfiable: "ScheduleAnyway".into(),
+            }
+        );
+        assert_eq!(
+            parse_topology_spread(None, None, Some("not json")),
+            TopologySpreadMode::Default {
+                when_unsatisfiable: "ScheduleAnyway".into(),
+            }
+        );
+        assert_eq!(
+            parse_topology_spread(
+                None,
+                None,
+                Some(r#"[{"maxSkew":0,"topologyKey":"k","whenUnsatisfiable":"ScheduleAnyway"}]"#)
+            ),
+            TopologySpreadMode::Default {
+                when_unsatisfiable: "ScheduleAnyway".into(),
+            }
+        );
+        assert_eq!(
+            parse_topology_spread(
+                None,
+                None,
+                Some(r#"[{"maxSkew":1,"topologyKey":"k","whenUnsatisfiable":"Invalid"}]"#)
+            ),
+            TopologySpreadMode::Default {
+                when_unsatisfiable: "ScheduleAnyway".into(),
+            }
+        );
+        match parse_topology_spread(
+            None,
+            None,
+            Some(
+                r#"[{"maxSkew":1,"topologyKey":"topology.kubernetes.io/zone","whenUnsatisfiable":"DoNotSchedule"}]"#,
+            ),
+        ) {
+            TopologySpreadMode::Custom(v) => {
+                assert_eq!(v.len(), 1);
+                assert_eq!(v[0].topology_key, "topology.kubernetes.io/zone");
+            }
+            other => panic!("expected Custom topology spread, got {other:?}"),
+        }
+
+        assert_eq!(
+            parse_node_selector(Some(r#"{"disk":"nvme"}"#)),
+            BTreeMap::from([("disk".into(), "nvme".into())])
+        );
+        assert!(parse_node_selector(Some("not json")).is_empty());
+
+        assert_eq!(
+            parse_tolerations(Some(r#"[{"key":"dedicated","effect":"NoSchedule"}]"#)).len(),
+            1
+        );
+        assert!(parse_tolerations(Some("not json")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn apply_manages_and_cleans_up_owned_pdb_when_disabled() {
+        use kube::client::Body;
+        use std::sync::{Arc, Mutex};
+
+        let mut t = tpl();
+        t.grpc_tls_secret = None;
+        let g = gw();
+        let pdb_name = object_name(&g.name, &g.uid);
+        let svc_obj = desired_service(&g, &t);
+
+        let controlled_pdb = |uid: &str, rv: &str| {
+            let mut val = serde_json::to_value(desired_pdb(&g, &tpl()).unwrap()).unwrap();
+            val["metadata"]["uid"] = serde_json::json!(uid);
+            val["metadata"]["resourceVersion"] = serde_json::json!(rv);
+            val
+        };
+        let foreign_pdb = |uid: &str, rv: &str| {
+            serde_json::json!({
+                "apiVersion": "policy/v1",
+                "kind": "PodDisruptionBudget",
+                "metadata": {
+                    "name": pdb_name,
+                    "namespace": "infra",
+                    "uid": uid,
+                    "resourceVersion": rv,
+                    "ownerReferences": [{
+                        "apiVersion": "v1",
+                        "kind": "ConfigMap",
+                        "name": "other",
+                        "uid": "foreign-uid",
+                        "controller": true
+                    }]
+                }
+            })
+        };
+
+        #[derive(Clone, Debug)]
+        enum PdbAction {
+            Patch(serde_json::Value),
+            Get,
+            Delete(serde_json::Value),
+        }
+
+        #[derive(Clone, Debug, Default)]
+        struct MockPdbState {
+            live: Option<serde_json::Value>,
+            next_delete_404: bool,
+            mutate_after_next_get: Option<Option<serde_json::Value>>,
+            bump_rv_on_every_get: bool,
+            next_rv_counter: u64,
+        }
+
+        let actions = Arc::new(Mutex::new(Vec::<PdbAction>::new()));
+        let state = Arc::new(Mutex::new(MockPdbState::default()));
+
+        let actions_cb = Arc::clone(&actions);
+        let state_cb = Arc::clone(&state);
+        let expected_pdb_name = pdb_name.clone();
+        let svc_json = serde_json::to_vec(&svc_obj).unwrap();
+
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let actions_cb = Arc::clone(&actions_cb);
+            let state_cb = Arc::clone(&state_cb);
+            let expected_pdb_name = expected_pdb_name.clone();
+            let svc_json = svc_json.clone();
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                let body_bytes = req.into_body().collect_bytes().await.unwrap();
+
+                if path.contains("/poddisruptionbudgets") {
+                    if method == http::Method::PATCH {
+                        let val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                        actions_cb
+                            .lock()
+                            .unwrap()
+                            .push(PdbAction::Patch(val.clone()));
+                        state_cb.lock().unwrap().live = Some(val);
+                        return Ok::<_, std::convert::Infallible>(
+                            http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Body::from(body_bytes))
+                                .unwrap(),
+                        );
+                    }
+                    if method == http::Method::GET && path.ends_with(&expected_pdb_name) {
+                        actions_cb.lock().unwrap().push(PdbAction::Get);
+                        let mut guard = state_cb.lock().unwrap();
+                        let current = guard.live.clone();
+                        if let Some(replacement) = guard.mutate_after_next_get.take() {
+                            guard.live = replacement;
+                        } else if guard.bump_rv_on_every_get && guard.live.is_some() {
+                            guard.next_rv_counter += 1;
+                            let next_rv = format!("conflict-rv-{}", guard.next_rv_counter);
+                            if let Some(ref mut live_obj) = guard.live {
+                                live_obj["metadata"]["resourceVersion"] =
+                                    serde_json::json!(next_rv);
+                            }
+                        }
+                        return match current {
+                            Some(obj) => Ok(http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Body::from(serde_json::to_vec(&obj).unwrap()))
+                                .unwrap()),
+                            None => Ok(http::Response::builder()
+                                .status(404)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "NotFound",
+                                        "code": 404
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap()),
+                        };
+                    }
+                    if method == http::Method::DELETE && path.ends_with(&expected_pdb_name) {
+                        let dp_val: serde_json::Value = if body_bytes.is_empty() {
+                            serde_json::json!({})
+                        } else {
+                            serde_json::from_slice(&body_bytes).unwrap()
+                        };
+                        actions_cb
+                            .lock()
+                            .unwrap()
+                            .push(PdbAction::Delete(dp_val.clone()));
+
+                        let mut guard = state_cb.lock().unwrap();
+                        if guard.next_delete_404 {
+                            guard.next_delete_404 = false;
+                            guard.live = None;
+                            return Ok(http::Response::builder()
+                                .status(404)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "NotFound",
+                                        "code": 404
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap());
+                        }
+                        let Some(ref live) = guard.live else {
+                            return Ok(http::Response::builder()
+                                .status(404)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "NotFound",
+                                        "code": 404
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap());
+                        };
+                        let req_uid = dp_val
+                            .pointer("/preconditions/uid")
+                            .and_then(|v| v.as_str());
+                        let req_rv = dp_val
+                            .pointer("/preconditions/resourceVersion")
+                            .and_then(|v| v.as_str());
+                        let live_uid = live.pointer("/metadata/uid").and_then(|v| v.as_str());
+                        let live_rv = live
+                            .pointer("/metadata/resourceVersion")
+                            .and_then(|v| v.as_str());
+                        if req_uid.is_none()
+                            || req_rv.is_none()
+                            || req_uid != live_uid
+                            || req_rv != live_rv
+                        {
+                            return Ok(http::Response::builder()
+                                .status(409)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "message": "precondition mismatch on PDB delete",
+                                        "reason": "Conflict",
+                                        "code": 409
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap());
+                        }
+                        guard.live = None;
+                        return Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Success"
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap());
+                    }
+                }
+
+                if path.contains("/services") {
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(svc_json))
+                        .unwrap());
+                }
+
+                // Deployments PATCH
+                Ok(http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body_bytes.to_vec()))
+                    .unwrap())
+            }
+        });
+
+        let client = kube::Client::new(svc, "infra");
+
+        // 1. pdb_enabled = true patches maxUnavailable: 1 and no minAvailable.
+        apply(&client, &g, &t).await.unwrap();
+        {
+            let recorded = actions.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            match &recorded[0] {
+                PdbAction::Patch(val) => {
+                    assert_eq!(val["spec"]["maxUnavailable"], serde_json::json!(1));
+                    assert!(val["spec"].get("minAvailable").is_none());
+                }
+                other => panic!("expected PDB patch, got {other:?}"),
+            }
+        }
+        actions.lock().unwrap().clear();
+
+        // 2. pdb_enabled = false with controlled PDB deletes it with UID + RV preconditions.
+        t.pdb_enabled = false;
+        state.lock().unwrap().live = Some(controlled_pdb("pdb-uid-1", "10"));
+        apply(&client, &g, &t).await.unwrap();
+        {
+            let recorded = actions.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert!(matches!(recorded[0], PdbAction::Get));
+            match &recorded[1] {
+                PdbAction::Delete(dp) => {
+                    assert_eq!(
+                        dp["preconditions"],
+                        serde_json::json!({"uid": "pdb-uid-1", "resourceVersion": "10"})
+                    );
+                }
+                other => panic!("expected PDB delete, got {other:?}"),
+            }
+            assert!(state.lock().unwrap().live.is_none());
+        }
+        actions.lock().unwrap().clear();
+
+        // 3. pdb_enabled = false when DELETE races 404 still sends preconditions and succeeds.
+        {
+            let mut st = state.lock().unwrap();
+            st.live = Some(controlled_pdb("pdb-uid-1", "10"));
+            st.next_delete_404 = true;
+        }
+        apply(&client, &g, &t).await.unwrap();
+        {
+            let recorded = actions.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert!(matches!(recorded[0], PdbAction::Get));
+            match &recorded[1] {
+                PdbAction::Delete(dp) => {
+                    assert_eq!(
+                        dp["preconditions"],
+                        serde_json::json!({"uid": "pdb-uid-1", "resourceVersion": "10"})
+                    );
+                }
+                other => panic!("expected PDB delete, got {other:?}"),
+            }
+        }
+        actions.lock().unwrap().clear();
+
+        // 4. Foreign owner and non-controlling / mismatched-apiVersion Gateway refs are not deleted.
+        let non_ctrl_false = {
+            let mut obj = controlled_pdb("pdb-uid-nonctrl-1", "1");
+            obj["metadata"]["ownerReferences"][0]["controller"] = serde_json::json!(false);
+            obj
+        };
+        let non_ctrl_omitted = {
+            let mut obj = controlled_pdb("pdb-uid-nonctrl-2", "2");
+            obj["metadata"]["ownerReferences"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("controller");
+            obj
+        };
+        let wrong_api_version = {
+            let mut obj = controlled_pdb("pdb-uid-wrongapi", "3");
+            obj["metadata"]["ownerReferences"][0]["apiVersion"] =
+                serde_json::json!("example.com/v1");
+            obj
+        };
+        for preserved in [
+            foreign_pdb("pdb-uid-foreign", "9"),
+            non_ctrl_false,
+            non_ctrl_omitted,
+            wrong_api_version,
+        ] {
+            state.lock().unwrap().live = Some(preserved.clone());
+            apply(&client, &g, &t).await.unwrap();
+            let recorded = actions.lock().unwrap();
+            assert!(
+                matches!(recorded.as_slice(), [PdbAction::Get]),
+                "unexpected actions for unowned/non-controlled PDB: {recorded:?}"
+            );
+            drop(recorded);
+            assert_eq!(state.lock().unwrap().live.as_ref(), Some(&preserved));
+            actions.lock().unwrap().clear();
+        }
+
+        // 5. Replacement race: controlled PDB is replaced by a foreign PDB between GET and DELETE.
+        //    First DELETE carries original UID+RV, fails 409, re-reads foreign owner, and stops.
+        let replacement = foreign_pdb("pdb-uid-2", "11");
+        {
+            let mut st = state.lock().unwrap();
+            st.live = Some(controlled_pdb("pdb-uid-1", "10"));
+            st.mutate_after_next_get = Some(Some(replacement.clone()));
+        }
+        apply(&client, &g, &t).await.unwrap();
+        {
+            let recorded = actions.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                3,
+                "expected Get, Delete(409), Get: {recorded:?}"
+            );
+            assert!(matches!(recorded[0], PdbAction::Get));
+            match &recorded[1] {
+                PdbAction::Delete(dp) => assert_eq!(
+                    dp["preconditions"],
+                    serde_json::json!({"uid": "pdb-uid-1", "resourceVersion": "10"})
+                ),
+                other => panic!("expected first Delete, got {other:?}"),
+            }
+            assert!(matches!(recorded[2], PdbAction::Get));
+            assert_eq!(state.lock().unwrap().live.as_ref(), Some(&replacement));
+        }
+        actions.lock().unwrap().clear();
+
+        // 6. Same-owner RV conflict race: first DELETE gets 409, re-reads updated RV, second DELETE succeeds.
+        {
+            let mut st = state.lock().unwrap();
+            st.live = Some(controlled_pdb("pdb-uid-3", "20"));
+            st.mutate_after_next_get = Some(Some(controlled_pdb("pdb-uid-3", "21")));
+        }
+        apply(&client, &g, &t).await.unwrap();
+        {
+            let recorded = actions.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                4,
+                "expected Get, Delete(rv20->409), Get, Delete(rv21->200): {recorded:?}"
+            );
+            assert!(matches!(recorded[0], PdbAction::Get));
+            match &recorded[1] {
+                PdbAction::Delete(dp) => assert_eq!(
+                    dp["preconditions"],
+                    serde_json::json!({"uid": "pdb-uid-3", "resourceVersion": "20"})
+                ),
+                other => panic!("expected first Delete, got {other:?}"),
+            }
+            assert!(matches!(recorded[2], PdbAction::Get));
+            match &recorded[3] {
+                PdbAction::Delete(dp) => assert_eq!(
+                    dp["preconditions"],
+                    serde_json::json!({"uid": "pdb-uid-3", "resourceVersion": "21"})
+                ),
+                other => panic!("expected retry Delete, got {other:?}"),
+            }
+            assert!(state.lock().unwrap().live.is_none());
+        }
+        actions.lock().unwrap().clear();
+
+        // 7. Missing uid or resourceVersion refuses unconditional delete with MissingPdbPreconditions.
+        let mut missing_uid = controlled_pdb("temp", "30");
+        missing_uid["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("uid");
+        let mut missing_rv = controlled_pdb("pdb-uid-4", "temp");
+        missing_rv["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("resourceVersion");
+        for incomplete in [missing_uid, missing_rv] {
+            state.lock().unwrap().live = Some(incomplete.clone());
+            let err = apply(&client, &g, &t).await.unwrap_err();
+            assert!(
+                matches!(err, ProvisionError::MissingPdbPreconditions { .. }),
+                "expected MissingPdbPreconditions, got {err:?}"
+            );
+            assert!(matches!(
+                actions.lock().unwrap().as_slice(),
+                [PdbAction::Get]
+            ));
+            assert_eq!(state.lock().unwrap().live.as_ref(), Some(&incomplete));
+            actions.lock().unwrap().clear();
+        }
+
+        // 8. Repeated 409 conflict exhaustion fails closed after MAX_PDB_CLEANUP_ATTEMPTS.
+        {
+            let mut st = state.lock().unwrap();
+            st.live = Some(controlled_pdb("pdb-uid-5", "40"));
+            st.bump_rv_on_every_get = true;
+            st.next_rv_counter = 0;
+        }
+        let err = apply(&client, &g, &t).await.unwrap_err();
+        match err {
+            ProvisionError::Kube(kube::Error::Api(api_err)) => assert_eq!(api_err.code, 409),
+            other => panic!("expected 409 API error on retry exhaustion, got {other:?}"),
+        }
+        {
+            let recorded = actions.lock().unwrap();
+            assert_eq!(recorded.len(), MAX_PDB_CLEANUP_ATTEMPTS * 2);
+            assert!(state.lock().unwrap().live.is_some());
+        }
     }
 }

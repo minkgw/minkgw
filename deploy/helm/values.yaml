@@ -57,6 +57,28 @@ dataplane:
   # Seconds a dataplane pod remains Ready after losing the controller gRPC
   # config stream (0 = unbounded, keeping last-known-good config serving).
   staleConfigGraceSeconds: 0
+  # Seconds kubelet sleeps before sending SIGTERM (PodLifecycleSleepAction),
+  # allowing EndpointSlice removal to propagate before accepting stops.
+  # Set to 0 to omit lifecycle.preStop completely.
+  preStopSeconds: 5
+  # Seconds to wait for in-flight requests after SIGTERM before exiting.
+  # Pod terminationGracePeriodSeconds is sized as preStopSeconds + drainSeconds + 5.
+  drainSeconds: 25
+  pdb:
+    enabled: true
+    # Max unavailable dataplane pods during voluntary disruptions when
+    # replicasPerGateway >= 2 (integer >= 1 or percentage string like "25%").
+    maxUnavailable: 1
+  topologySpread:
+    enabled: true
+    # ScheduleAnyway (default, safe on single-node/CI) or DoNotSchedule.
+    whenUnsatisfiable: ScheduleAnyway
+    # Optional custom topologySpreadConstraints list (empty = default zone + host).
+    constraints: []
+  # Optional node placement constraints for per-Gateway dataplane pods.
+  nodeSelector: {}
+  tolerations: []
+  priorityClassName: ""
   # Proxy worker threads per dataplane pod. Empty: sized from the pod's cgroup
   # CPU limit if one is set, else the node's CPU count (the pods have no CPU
   # limit by default, so they can use spare cores under load).
