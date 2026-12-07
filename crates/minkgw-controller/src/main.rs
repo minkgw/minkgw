@@ -432,12 +432,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     namespace: ns.unwrap_or_default().to_string(),
                     name: name.to_string(),
                 };
-                let removed = store.config_maps.remove(&key).is_some();
-                if removed {
-                    store.notify_change();
-                    store.publish(Event::ConfigMap(key));
-                }
-                removed
+                store.evict_config_map(&key)
             },
         )),
     );
@@ -452,11 +447,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     namespace: ns.unwrap_or_default().to_string(),
                     name: name.to_string(),
                 };
-                let removed = store.remove_and_notify(&store.secrets, &key).is_some();
-                if removed {
-                    store.publish(Event::Secret(key));
-                }
-                removed
+                store.evict_secret(&key)
             },
         )),
     );
@@ -733,12 +724,17 @@ where
         .collect()
 }
 
-/// Remove entries from `map` whose (namespace, name) is no longer in the live set.
-fn prune_map<V>(
+/// Remove entries from `map` whose (namespace, name) is no longer in the live
+/// set using `evict`, returning how many entries were actually removed.
+fn prune_map_with<V, F>(
     map: &dashmap::DashMap<crate::store::NamespacedName, V>,
     live: &std::collections::HashSet<(String, String)>,
     label: &str,
-) -> usize {
+    mut evict: F,
+) -> usize
+where
+    F: FnMut(&crate::store::NamespacedName) -> bool,
+{
     let stale: Vec<_> = map
         .iter()
         .filter(|entry| {
@@ -747,11 +743,23 @@ fn prune_map<V>(
         })
         .map(|entry| entry.key().clone())
         .collect();
+    let mut removed = 0;
     for key in &stale {
-        map.remove(key);
-        log::info!("pruned stale {label} {key} from store");
+        if evict(key) {
+            removed += 1;
+            log::info!("pruned stale {label} {key} from store");
+        }
     }
-    stale.len()
+    removed
+}
+
+/// Remove entries from `map` whose (namespace, name) is no longer in the live set.
+fn prune_map<V>(
+    map: &dashmap::DashMap<crate::store::NamespacedName, V>,
+    live: &std::collections::HashSet<(String, String)>,
+    label: &str,
+) -> usize {
+    prune_map_with(map, live, label, |key| map.remove(key).is_some())
 }
 
 impl PruneReaders {
@@ -822,12 +830,20 @@ impl PruneReaders {
             &live_names(&self.backend_tls_policies),
             "BackendTLSPolicy",
         );
-        // Secrets/ConfigMaps deleted from Kubernetes must not linger in memory.
-        pruned += prune_map(&store.secrets, &live_names(&self.secrets), "Secret");
-        pruned += prune_map(
+        // Secrets/ConfigMaps deleted from Kubernetes must not linger in memory,
+        // and pruning must emit the same dependency events as normal eviction so
+        // Gateway and BackendTLSPolicy reconcilers recompute derived state.
+        pruned += prune_map_with(
+            &store.secrets,
+            &live_names(&self.secrets),
+            "Secret",
+            |key| store.evict_secret(key),
+        );
+        pruned += prune_map_with(
             &store.config_maps,
             &live_names(&self.config_maps),
             "ConfigMap",
+            |key| store.evict_config_map(key),
         );
 
         // GatewayClass is cluster-scoped and keyed by name.
@@ -3022,5 +3038,118 @@ mod tests {
         );
 
         comp_task.abort();
+    }
+
+    #[test]
+    fn prune_emits_configmap_and_secret_events_once_per_removed_key() {
+        let store = ConfigStore::new();
+        let (_, mut events) = store.subscribe_sequenced_events();
+        let (mut writers, _syncs) = TestWriters::new();
+        let readers = PruneReaders {
+            http_routes: writers.http_route.as_reader(),
+            gateways: writers.gateway.as_reader(),
+            listener_sets: writers.listener_set.as_reader(),
+            reference_grants: writers.reference_grant.as_reader(),
+            grpc_routes: writers.grpc_route.as_reader(),
+            tls_routes: writers.tls_route.as_reader(),
+            tcp_routes: writers.tcp_route.as_reader(),
+            udp_routes: writers.udp_route.as_reader(),
+            backend_tls_policies: writers.backend_tls_policy.as_reader(),
+            secrets: writers.secret.as_reader(),
+            config_maps: writers.config_map.as_reader(),
+            gateway_classes: writers.gateway_class.as_reader(),
+        };
+        writers.mark_all_ready();
+
+        let live_cm = k8s_openapi::api::core::v1::ConfigMap {
+            metadata: ObjectMeta {
+                namespace: Some("default".into()),
+                name: Some("live-cm".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let live_sec = Secret {
+            metadata: ObjectMeta {
+                namespace: Some("default".into()),
+                name: Some("live-sec".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        mark_writer_ready(&mut writers.config_map, std::slice::from_ref(&live_cm));
+        mark_writer_ready(&mut writers.secret, std::slice::from_ref(&live_sec));
+
+        let nn = |name: &str| crate::store::NamespacedName {
+            namespace: "default".into(),
+            name: name.into(),
+        };
+        let empty_data = || crate::store::SecretState {
+            data: std::collections::HashMap::new(),
+        };
+
+        store.config_maps.insert(nn("live-cm"), empty_data());
+        store.config_maps.insert(nn("settings"), empty_data());
+        store.config_maps.insert(nn("ca-cm"), empty_data());
+        store.secrets.insert(nn("live-sec"), empty_data());
+        store.secrets.insert(nn("tls-sec"), empty_data());
+
+        let removed = readers.prune(&store);
+        assert_eq!(removed, 3);
+        assert_eq!(store.config_maps.len(), 1);
+        assert!(store.config_maps.contains_key(&nn("live-cm")));
+        assert_eq!(store.secrets.len(), 1);
+        assert!(store.secrets.contains_key(&nn("live-sec")));
+
+        let mut emitted = Vec::new();
+        while let Ok((_, ev)) = events.try_recv() {
+            emitted.push(ev);
+        }
+        assert_eq!(emitted.len(), 3);
+        assert_eq!(
+            emitted
+                .iter()
+                .filter(|ev| **ev == Event::ConfigMap(nn("settings")))
+                .count(),
+            1
+        );
+        assert_eq!(
+            emitted
+                .iter()
+                .filter(|ev| **ev == Event::ConfigMap(nn("ca-cm")))
+                .count(),
+            1
+        );
+        assert_eq!(
+            emitted
+                .iter()
+                .filter(|ev| **ev == Event::Secret(nn("tls-sec")))
+                .count(),
+            1
+        );
+
+        let repeat = readers.prune(&store);
+        assert_eq!(repeat, 0);
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+
+        assert!(store.evict_config_map(&nn("live-cm")));
+        assert!(!store.evict_config_map(&nn("live-cm")));
+        assert!(store.evict_secret(&nn("live-sec")));
+        assert!(!store.evict_secret(&nn("live-sec")));
+
+        let mut evicted = Vec::new();
+        while let Ok((_, ev)) = events.try_recv() {
+            evicted.push(ev);
+        }
+        assert_eq!(
+            evicted,
+            vec![
+                Event::ConfigMap(nn("live-cm")),
+                Event::Secret(nn("live-sec")),
+            ]
+        );
     }
 }

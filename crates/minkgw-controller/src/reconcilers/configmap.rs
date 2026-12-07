@@ -33,10 +33,7 @@ pub fn reconcile_configmap_inner(
 
     // Handle deletion
     if cm.metadata.deletion_timestamp.is_some() {
-        if store.config_maps.remove(&key).is_some() {
-            store.notify_change();
-            store.publish(crate::store::Event::ConfigMap(key));
-        }
+        store.evict_config_map(&key);
         return Ok(());
     }
 

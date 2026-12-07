@@ -326,6 +326,28 @@ impl ConfigStore {
         removed
     }
 
+    /// Remove `key` from `config_maps`, waking the compiler and publishing
+    /// [`Event::ConfigMap`] if an entry was removed.
+    pub fn evict_config_map(&self, key: &NamespacedName) -> bool {
+        if self.remove_and_notify(&self.config_maps, key).is_some() {
+            self.publish(Event::ConfigMap(key.clone()));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Remove `key` from `secrets`, waking the compiler and publishing
+    /// [`Event::Secret`] if an entry was removed.
+    pub fn evict_secret(&self, key: &NamespacedName) -> bool {
+        if self.remove_and_notify(&self.secrets, key).is_some() {
+            self.publish(Event::Secret(key.clone()));
+            true
+        } else {
+            false
+        }
+    }
+
     /// Upper bound on distinct data plane node ids tracked, so a flood of fake
     /// node ids cannot grow the maps without bound.
     pub const MAX_DATA_PLANE_NODES: usize = 1000;
