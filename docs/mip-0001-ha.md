@@ -41,7 +41,7 @@ However, an audit of the control-plane lifecycle, gRPC config stream resilience,
 ### Gap 5: No Fault-Domain Spreading & `SIGTERM` Endpoint-Deregistration Race
 - Neither `controller-deployment.yaml` nor `provisioner::desired_deployment()` configures `topologySpreadConstraints` or `podAntiAffinity`. Even with `replicasPerGateway >= 2`, all replicas of a Gateway can be co-located on a single node or availability zone.
 - For `replicas >= 3`, `desired_pdb()` uses `minAvailable: 1`, which permits kube-drain to evict `N - 1` pods at once instead of bounding concurrent disruptions (`maxUnavailable: 1`).
-- On `SIGTERM`, `minkgw-dataplane` flips `readiness.start_draining()` and **immediately** stops accepting new connections while kube-proxy, Cilium, or cloud load-balancer endpoint removal (`EndpointSlice` `ready: false` propagation) is still asynchronous. Because [`Dockerfile.dataplane`](../deploy/docker/Dockerfile.dataplane) uses `FROM scratch`, a shell `preStop` sleep hook cannot be used.
+- On `SIGTERM`, `minkgw-dataplane` flips `readiness.start_draining()` and **immediately** stops accepting new connections while kube-proxy, Cilium, or cloud load-balancer endpoint removal (`EndpointSlice` `ready: false` propagation) is still asynchronous. Because [`Dockerfile.dataplane`](../deploy/docker/Dockerfile.dataplane) uses `FROM scratch`, a shell `preStop` sleep hook cannot be used; native `lifecycle.preStop.sleep` (`PodLifecycleSleepAction`, Beta and enabled by default since Kubernetes 1.30 including 1.32) fills this gap when enabled on the cluster, though it remains optional/tunable (`preStopSeconds: 0` omits it) for clusters where the feature gate is disabled.
 
 ### Gap 6: Forced SSA `spec.replicas` Prevents HPA & External Scaling
 - `provisioner::apply()` patches per-Gateway `Deployment` objects with `.force()` Server-Side Apply and unconditionally writes `spec.replicas: Some(tpl.replicas)`. Any manual `kubectl scale` or `HorizontalPodAutoscaler` scaling is reverted on the next `Gateway` reconcile.
@@ -54,7 +54,7 @@ However, an audit of the control-plane lifecycle, gRPC config stream resilience,
 1. Zero-downtime controller upgrades and node drains for both `controller.replicas: 1` (using `RollingUpdate` surge + Lease handoff) and warm-standby `controller.replicas >= 2` HA.
 2. Atomic `Lease` ownership (optimistic CAS) with immediate split-brain fencing (`< LEASE_DURATION_SECONDS`).
 3. Strict control-plane isolation so dataplane pods continue serving and stay `Ready` across controller restarts regardless of idle duration.
-4. Default soft zone/node spreading across per-Gateway dataplanes, zero-dropped-SYN `preStop.sleep` draining on `FROM scratch`, and full `HorizontalPodAutoscaler` compatibility.
+4. Default soft zone/node spreading across per-Gateway dataplanes, configurable `preStop.sleep` draining on `FROM scratch` (zero drops on verified in-cluster topologies), and full `HorizontalPodAutoscaler` compatibility.
 5. Zero new custom CRDs and zero breaking config-stream wire changes (`SCHEMA_VERSION` remains `3.0.0`).
 
 #### Non-Goals
@@ -92,16 +92,26 @@ pub struct ControllerHealth {
 Replace forced SSA mutations in [`crates/minkgw-controller/src/leader_election.rs`](../crates/minkgw-controller/src/leader_election.rs) with optimistic Concurrency Control (`metadata.resourceVersion`) and `create` / `replace`:
 
 1. **Create when missing (`404`):** Build the `Lease` with `holderIdentity: self.identity`, `acquireTime`, `renewTime`, `leaseDurationSeconds: 15`, `leaseTransitions: 0`, and call `leases.create()`. Treat `409 Conflict` / `AlreadyExists` as a lost race (`Ok(false)`), not a fatal error.
-2. **Renew or Takeover (`200`):** Copy `existing.metadata.resource_version` onto the updated `Lease` and call `leases.replace()`.
-   - If the Lease already holds another non-empty `holderIdentity` whose `renewTime + leaseDurationSeconds > now`: return `Ok(false)` without touching the API object.
-   - If expired or released (`""`), increment `leaseTransitions` and call `leases.replace()`. A concurrent `409 Conflict` proves another candidate won the election and cleanly yields `Ok(false)`.
+2. **Renew or Takeover (`200`) with local monotonic observation:** Copy `existing.metadata.resource_version` onto the updated `Lease` and call `leases.replace()`.
+   - Do **not** compare cross-node wall-clock `renewTime` against local `Utc::now()`: clock skew across nodes can let a candidate with a fast wall clock hijack a healthy leader's Lease early or wait too long.
+   - Instead, track Kubernetes `client-go`-style local monotonic observation state across polls: `(observed_holder, observed_renew_time, observed_transitions, observed_at: Instant)`. Whenever the fetched Lease shows a different `holderIdentity`, `renewTime`, or `leaseTransitions`, reset `observed_at = Instant::now()`.
+   - If `holderIdentity` is non-empty and belongs to another pod, only treat the Lease as expired once `observed_at.elapsed() >= Duration::from_secs(lease_duration_seconds)`. Before that local monotonic duration elapses, return `Ok(false)` without mutating the Lease.
+   - If expired (`observed_at.elapsed() >= lease_duration_seconds`) or voluntarily released (`holderIdentity == ""`), increment `leaseTransitions` and call `leases.replace()`. A concurrent `409 Conflict` proves another candidate won the election and cleanly yields `Ok(false)`.
 3. **Standby retry cadence:** Poll every `2s` (optionally woken earlier by a `Lease` watch event in future polish) so failover completes promptly on both graceful handoff (`release_lease`) and hard crash (`15s` expiry).
-4. **Strict fencing in `spawn_renewal_task()`:**
-   - Track `last_renewed_ok: Instant`.
+4. **Enforceable `10s` renewal deadline (`status::API_WRITE_TIMEOUT` interaction):**
+   - [`crates/minkgw-controller/src/status.rs`](../crates/minkgw-controller/src/status.rs) defines `API_WRITE_TIMEOUT = 15s` per Kubernetes API call. Applying `15s` independently inside both `leases.get()` and `leases.replace()` lets a single stalled renewal attempt block for up to `30s`, blowing right past `RENEW_DEADLINE_SECS` (`10s`) before the renewal loop even checks `last_renewed_ok`.
    - Maintain constants: `LEASE_DURATION_SECONDS = 15`, `RENEW_DEADLINE_SECS = 10`, `RETRY_PERIOD_SECS = 2`.
-   - If `try_acquire_or_renew()` returns `Ok(false)` (another pod holds the Lease), **step down immediately** (`leader_tx.send(false)` and initiate exit) — never wait 60s.
-   - If transient API errors prevent a successful renew past `RENEW_DEADLINE_SECS` (`10s` < `15s` lease duration), step down cleanly (`leader_tx.send(false)`) **5 seconds before** any standby pod can legally take over the Lease, preventing dual-leader status/Provisioner writes.
-5. **Shutdown handoff:** Keep `release_lease()` clearing `holderIdentity: ""` with `leaseDurationSeconds: 1` (also using `replace` + `resourceVersion` when still held by `self.identity`). On graceful `RollingUpdate`, standby takeover takes `<2s`.
+   - Track `last_renewed_ok: Instant` and compute `deadline = last_renewed_ok + Duration::from_secs(RENEW_DEADLINE_SECS)`. Wrap the **entire** renewal attempt (`get()` + `replace()`, and any `status::with_timeout` wrapper) in `tokio::time::timeout_at(deadline, ...)` — or fail fast immediately if `Instant::now() >= deadline` — so transient API stalls cannot delay fencing past `10s`, preserving at least a `5s` safety margin before any standby can legally acquire the `15s` Lease.
+   - If `try_acquire_or_renew()` returns `Ok(false)` (another pod holds the Lease) or `deadline` expires, initiate immediate fencing / step-down — never wait 60s.
+5. **Ordered shutdown & fencing before `release_lease()`:**
+   - Share a root `leader_shutdown: CancellationToken` across all leader-owned subsystems.
+   - On involuntary Lease loss, `RENEW_DEADLINE_SECS` expiration, or `SIGTERM`:
+     1. Cancel `leader_shutdown` and set `active_leader = false` (`leader_tx.send(false)`).
+     2. Stop leader-only reconcilers and `compilation_loop` (await bounded completion).
+     3. Remove `minkgw.dev/leader` from the pod label (within a short bounded timeout).
+     4. Close the gRPC listener and cancel all active `StreamConfig` streams (`stream.take_until(leader_shutdown.cancelled())`).
+   - **Voluntary shutdown (`SIGTERM`):** Only **after** steps 1–4 complete, call `release_lease()` clearing `holderIdentity: ""` with `leaseDurationSeconds: 1` (using `replace` + `resourceVersion` when still held by `self.identity`) so no standby can become leader while old controller status writes or config pushes are still in flight. On graceful `RollingUpdate`, standby takeover still completes in `<2s`.
+   - **Involuntary loss or renewal deadline expiry:** Complete steps 1–4 and **exit immediately without calling `release_lease()`**, avoiding any race where an evicted leader deletes the new leader's Lease.
 
 ### 2.3 Routing Dataplanes Strictly to the Active Leader
 
@@ -119,7 +129,7 @@ With `controller.replicas >= 2` (or `controller.replicas: 1` during a `RollingUp
 
 1. **Pod identity & RBAC:** In [`controller-rbac.yaml`](../deploy/helm/templates/controller-rbac.yaml), extend the namespaced Role (`{{ include "minkgw.fullname" . }}-leader-election`, already scoped to `.Release.Namespace`) with `resources: ["pods"]`, `verbs: ["get", "list", "patch"]` (no cluster-wide Pod write access).
 2. **Delayed promotion (after initial sync & gRPC bind):** After acquiring the Lease, the new leader initializes informers, waits for the first `CompiledConfig` (`version > 0`) and binds `:50051`, **then** strips stale `minkgw.dev/leader` labels from any other pods matching the controller label selector (handles hard crashes/evictions where the old pod never cleared its label) and sets `minkgw.dev/leader: "true"` on its own pod (`$HOSTNAME`, using Strategic Merge Patch with field manager `minkgw-leader-election`).
-3. **Pre-release cleanup on graceful shutdown:** On `SIGTERM`, the leader **first** removes `minkgw.dev/leader` from its own pod (removing it from `EndpointSlice` and gently closing/draining `StreamConfig`), **then** releases the `Lease` so the surging/standby pod immediately takes over, builds its initial `CompiledConfig`, and publishes itself into `controller-service.yaml`.
+3. **Pre-release teardown on graceful shutdown:** On `SIGTERM`, the leader **first** stops leader-only reconcilers and `compilation_loop`, removes `minkgw.dev/leader` from its own pod (removing it from `EndpointSlice`), and closes its gRPC listener plus all active `StreamConfig` streams (`leader_shutdown.cancelled()`), and **only then** calls `release_lease()` so the surging/standby pod takes over cleanly with zero overlapping leader activity, builds its initial `CompiledConfig`, and publishes itself into `controller-service.yaml`.
 
 ```mermaid
 sequenceDiagram
@@ -131,16 +141,30 @@ sequenceDiagram
     Note over New: Starts :8082 (/healthz=200, /readyz=200)
     New->>K8s: Watch/Poll Lease (held by Old) -> standby waits (2s)
     Note over Old,K8s: Deployment RollingUpdate sends SIGTERM to Old
+    Old->>Old: Cancel leader_shutdown -> stop reconcilers & compilation_loop
     Old->>K8s: Remove minkgw.dev/leader label from self
+    Old-->>DP: Close gRPC listener & active StreamConfig streams
     Old->>K8s: release_lease() (holderIdentity="", duration=1s)
     New->>K8s: CAS replace() Lease -> Acquired!
     New->>K8s: Sync informers + compile first snapshot (version > 0)
     New->>K8s: Clear stale leader labels + set minkgw.dev/leader=true on self
-    Old-->>DP: Close gRPC stream cleanly
     DP->>New: Reconnect via controller-service (ClusterIP -> New)
 ```
 
-> **Chart upgrade path (`0.5.0` → future controller HA release):** Because pre-HA controller pods (`0.5.0`) do not set `minkgw.dev/leader: "true"`, a `controller-service.yaml` upgrade must be rolled out cleanly: either ship a Helm `pre-upgrade` hook/strategy migration or note that during the brief window where `controller-deployment.yaml` rolls the controller pod under `Recreate -> RollingUpdate`, dataplanes stay `Ready` and continue serving traffic uninterrupted thanks to §3 (`MINKGW_STALE_CONFIG_GRACE_SECS`). Once the new controller pod binds and labels itself, dataplanes reconnect automatically.
+#### Two-Stage Upgrade Path from Shipped `0.5.0` Dataplanes
+
+Why changing `controller-service.yaml` to select `minkgw.dev/leader: "true"` in a single step cannot be disruption-free for existing `0.5.0` Gateways:
+- Shipped `0.5.0` dataplane pods run the old `crates/minkgw-dataplane/src/readiness.rs` rule (`last_config_time < 120` when disconnected). On any Gateway that has had no config push for `>120s`, closing the `0.5.0` controller's `StreamConfig` connection immediately flips `0.5.0` dataplane `/readyz` to `503`.
+- That `503` window spans the full controller handoff: Lease acquisition, informer sync, initial `CompiledConfig`, gRPC bind, `minkgw.dev/leader: "true"` pod label patch, `EndpointSlice` propagation, and dataplane reconnect backoff. Even though data-plane proxy traffic continues, kube-proxy / external load balancers observe unready endpoints during that gap.
+
+To keep upgrades zero-downtime for idle `0.5.0` clusters, roll out HA across two chart stages gated by `controller.leaderSelector.enabled`:
+
+1. **Stage 1 (`controller.leaderSelector.enabled: false`, default on initial HA upgrade):**
+   - `controller-service.yaml` keeps matching all controller pods (default `controller.replicas: 1` avoids standby `StreamConfig` misrouting while upgrading from `0.5.0`), while the new controller image runs §2.2 CAS Lease election, still publishes `minkgw.dev/leader: "true"` on promotion, and provisioner rolls existing Gateway `Deployment` objects onto the updated dataplane binary (§3 `disconnected_since` + `MINKGW_STALE_CONFIG_GRACE_SECS=0` + §4 defaults).
+   - **Stage 1 → Stage 2 completion check:** Verify all `minkgw-gateway` pods across all namespaces have rolled off `0.5.0` (e.g., `kubectl get pods -A -l app.kubernetes.io/managed-by=minkgw-provisioner` shows the updated dataplane image tag everywhere).
+2. **Stage 2 (`controller.leaderSelector.enabled: true` + `controller.replicas >= 2` / `RollingUpdate`):**
+   - Once every Gateway dataplane uses `disconnected_since` readiness, enable `controller.leaderSelector.enabled: true` (switching `controller-service.yaml` to require `minkgw.dev/leader: "true"` and unlocking `controller.replicas >= 2` with `RollingUpdate`). Because updated dataplanes stay `Ready` across arbitrary controller disconnects when `MINKGW_STALE_CONFIG_GRACE_SECS=0`, subsequent controller upgrades and failovers have zero `/readyz` dips.
+   - **Direct one-shot upgrade tradeoff:** Operators who opt into `controller.leaderSelector.enabled: true` in a single upgrade from `0.5.0` without Stage 1 accept a brief `/readyz = 503` window on any `0.5.0` Gateways idle `>120s` until those dataplane pods roll onto the updated image.
 
 ### 2.4 Controller Deployment Strategy, PDB & Topology Spreading
 
@@ -205,40 +229,46 @@ In `provisioner::desired_pdb()`:
   - When `tpl.replicas >= 2` (or when `manage_replicas == false` and HPA `minReplicas >= 2`): set `spec.maxUnavailable = Some(IntOrString::Int(1))` and `spec.minAvailable = None` (configurable via `dataplane.pdb.maxUnavailable`).
   - When `tpl.replicas == 1` (dev/CI): keep `minAvailable: 0` (or omit PDB when `dataplane.pdb.enabled == false`) so voluntary drains are never blocked.
 
-### 4.3 Zero-Dropped-SYN Graceful Termination (`FROM scratch` Compatible)
+### 4.3 Reduced-Drop Graceful Termination (`FROM scratch` Compatible)
 
 Because `minkgw-dataplane` runs `FROM scratch` with no `/bin/sh` binary, traditional `preStop: { exec: ["sh", "-c", "sleep 5"] }` hooks fail with container runtime errors.
 
-Because `minkgw` already requires **Kubernetes 1.32+** ([`README.md`](../README.md)), Kubernetes' native **`lifecycle.preStop.sleep`** action (GA since Kubernetes 1.30) is guaranteed available with zero image bloat:
+On Kubernetes 1.32+ (our documented minimum in [`README.md`](../README.md)), the native **`lifecycle.preStop.sleep`** action is **Beta and enabled by default** (`PodLifecycleSleepAction`, graduating to GA in Kubernetes 1.34) and requires zero image bloat:
 
 ```yaml
 lifecycle:
   preStop:
     sleep:
-      seconds: 5   # from MINKGW_DATAPLANE_PRE_STOP_SECONDS (default 5)
+      seconds: 5   # omitted completely when MINKGW_DATAPLANE_PRE_STOP_SECONDS=0
 ```
 
 Timeline on pod deletion (`replicas >= 2`):
-1. `t = 0s`: Kubernetes marks pod terminating and updates `EndpointSlice` to `ready: false, serving: true` asynchronously while starting `lifecycle.preStop.sleep` (`5s`). The dataplane process **has not received `SIGTERM` yet**, `/readyz` continues cleanly until either kube-proxy/NLB stops routing new SYNs, and **no new SYNs are rejected during controller/NLB propagation**.
-2. `t = 5s`: Kubelet sends `SIGTERM` to `/dataplane`. [`crates/minkgw-dataplane/src/rama/mod.rs`](../crates/minkgw-dataplane/src/rama/mod.rs) cancels `shutdown` -> sets `readiness.start_draining()` -> stops accepting new connections and waits up to `MINKGW_DRAIN_SECONDS` (`25s`) for in-flight HTTP/1.1, HTTP/2, gRPC, and L4 proxy sessions to finish.
+1. `t = 0s`: Kubernetes marks the pod terminating and updates `EndpointSlice` to `ready: false, serving: true` asynchronously while starting `lifecycle.preStop.sleep` (`5s` default). The dataplane process **has not received `SIGTERM` yet**, `/readyz` continues cleanly until the Service endpoint propagation catches up, reducing dropped SYNs on new connections.
+2. `t = preStopSeconds`: Kubelet sends `SIGTERM` to `/dataplane`. [`crates/minkgw-dataplane/src/rama/mod.rs`](../crates/minkgw-dataplane/src/rama/mod.rs) cancels `shutdown` -> sets `readiness.start_draining()` -> stops accepting new connections and waits up to `MINKGW_DRAIN_SECONDS` (`25s`) for in-flight HTTP/1.1, HTTP/2, gRPC, and L4 proxy sessions to finish.
 3. Size `terminationGracePeriodSeconds` dynamically:
-   `pre_stop_seconds + drain_seconds + 5` (default `5 + 25 + 5 = 35s`), preventing `SIGKILL` from cutting short active connections when `preStop.sleep` is active.
-4. Expose `dataplane.preStopSeconds` (default `5`; set `0` for `replicas == 1` or CI speedups if desired) and `dataplane.drainSeconds` (default `25`) in Helm values.
+   `pre_stop_seconds + drain_seconds + 5` (default `5 + 25 + 5 = 35s`), preventing `SIGKILL` from cutting short active connections while `preStop.sleep` is active.
+4. Expose `dataplane.preStopSeconds` (default `5`) and `dataplane.drainSeconds` (default `25`) in Helm values:
+   - Setting `dataplane.preStopSeconds: 0` (`MINKGW_DATAPLANE_PRE_STOP_SECONDS=0`) **omits `lifecycle.preStop` completely** from the container spec (never emitting `sleep: { seconds: 0 }`) so clusters on Kubernetes 1.32–1.33 that explicitly disabled `PodLifecycleSleepAction` still schedule and run cleanly (with an optional in-process pre-drain delay before shutting down acceptors as a future fallback if needed for `PodLifecycleSleepAction=false` clusters).
+   - `5s` targets in-cluster `kube-proxy`/CNI propagation; external cloud LoadBalancers (NLB/GLB/ALB) often take longer than `5s` to deregister endpoints based on health-check intervals and thresholds, so operators behind external LBs should raise `dataplane.preStopSeconds` to cover their LB deregistration window.
+   - Zero dropped requests during termination is treated as a **measured acceptance criterion on a specified topology** (in-cluster k3s `ClusterIP` with `preStopSeconds: 5` under continuous request load during rolling upgrade and eviction), rather than an unconditional guarantee across external cloud load balancers.
 
-> **Rollout gate note:** `crates/minkgw-controller/src/rollout.rs` already treats endpoints with `ready: false, serving: true` as active during image/schema rollouts (`ExternalAuth` / `BackendTLSPolicy` safety), so adding `preStop.sleep` composes cleanly without weakening rollout safety gates.
+> **Rollout gate note:** `crates/minkgw-controller/src/rollout.rs` already treats endpoints as active whenever `conditions.ready` is not explicitly `false` or `conditions.serving` is `true` (so `ready: false, serving: true` counts as active during image/schema rollouts), meaning `preStop.sleep` composes cleanly without weakening rollout safety gates.
 
 ### 4.4 HorizontalPodAutoscaler & External Scaling Compatibility
 
 Today `provisioner::apply()` uses forced SSA with `Deployment.spec.replicas = Some(tpl.replicas)`, overwriting external scaling. However, naively changing `spec.replicas` to `None` inside an SSA apply after previously owning `spec.replicas` causes Kubernetes Server-Side Apply to **delete `.spec.replicas` from the Deployment**, silently scaling existing Gateways down to `1` replica (the API server default when `spec.replicas` is omitted).
 
-Design two explicit modes plus clean SSA field-ownership migration:
+Design two explicit modes plus Kubernetes' documented [temporary field-manager ownership transfer](https://kubernetes.io/docs/reference/using-api/server-side-apply/#transferring-ownership-between-managers):
 
 1. **`dataplane.manageReplicas` (default `true`, opt-in `false` for manual `kubectl scale` / user-managed HPA):**
-   - When `false`, the controller creates the `Deployment` via `create()` with `spec.replicas: Some(tpl.replicas)` if it does not yet exist (`404`), and excludes `.spec.replicas` from subsequent SSA patches (never stripping the field if an earlier controller version owned it via `minkgw-provisioner` `managedFields`).
-   - Safe field-ownership handoff: if `existing.metadata.managed_fields` shows `minkgw-provisioner` currently owns `f:spec.f:replicas`, strip `f:spec.f:replicas` from `managedFields` (or preserve the live `existing.spec.replicas` during the transition patch) before omitting `.spec.replicas` on future applies.
+   - **New Deployments (`404`):** When `manageReplicas == false`, create the `Deployment` once via `deployments.create()` with initial `spec.replicas: Some(tpl.replicas)`, and omit `spec.replicas` from all subsequent `minkgw-provisioner` SSA applies so `minkgw-provisioner` never claims `f:spec.f:replicas`.
+   - **Existing Deployments owned by `minkgw-provisioner`:** Inspect `existing.metadata.managed_fields`. Whenever `minkgw-provisioner` owns `f:spec.f:replicas`:
+     1. **Step A (Co-own live count safely):** Send a **non-forced** SSA patch as temporary manager `minkgw-provisioner-replicas-handoff` containing only `metadata.name`, `metadata.resourceVersion = existing.resource_version`, and `spec.replicas = existing.spec.replicas`. Because it is non-forced and matches the live value, the API server records shared ownership without altering `spec.replicas`. If a concurrent HPA/`kubectl scale` updates `spec.replicas` in the meantime, `409 Conflict` prevents writing a stale count back (re-read and retry; if the scaler already took exclusive ownership, skip Step A).
+     2. **Step B (Drop `minkgw-provisioner` ownership):** Immediately apply `desired_deployment` as `minkgw-provisioner` with `spec.replicas: None`. Because `minkgw-provisioner-replicas-handoff` (or an external scaler) now co-owns `f:spec.f:replicas`, omitting it in `minkgw-provisioner`'s apply drops `minkgw-provisioner` ownership without deleting `.spec.replicas` or resetting replicas to `1`.
+     3. **Step C (Steady state):** External scalers (`kubectl scale`, HPA) modify `spec.replicas` freely; repeated reconciles and controller restarts never overwrite it.
 2. **Built-in optional `autoscaling/v2` `HorizontalPodAutoscaler` (`dataplane.autoscaling.*`):**
    - Under `values.yaml` (`dataplane.autoscaling.enabled: false` by default), allow operators to specify `minReplicas`, `maxReplicas`, and CPU/memory target utilization (`targetCPUUtilizationPercentage`, `targetMemoryUtilizationPercentage`), propagating to `controller-deployment.yaml` + `DataplaneTemplate` + `controller-rbac.yaml` (`autoscaling` `horizontalpodautoscalers`).
-   - When enabled, the controller provisions an owned `HorizontalPodAutoscaler` targeting the per-Gateway `Deployment`, sets `manageReplicas` behavior automatically (initial seed replicas = `max(tpl.replicas, minReplicas)`), sets `PDB` `maxUnavailable: 1`, and cleans up the HPA when `enabled` flips back to `false`.
+   - When enabled, the controller provisions an owned `HorizontalPodAutoscaler` targeting the per-Gateway `Deployment`, omits `spec.replicas` from `minkgw-provisioner` SSA (using the same temporary-manager ownership handoff if migrating an existing Deployment), sets `PDB` `maxUnavailable: 1`, and cleans up the HPA when `enabled` flips back to `false`.
 
 ---
 
@@ -247,13 +277,13 @@ Design two explicit modes plus clean SSA field-ownership migration:
 | Failure Scenario | Current Behavior | Proposed Behavior (MIP-0001) |
 |---|---|---|
 | **Single dataplane pod crash / OOMKill** | Healthy peer pods keep serving (`replicas >= 2`); crash restarts pod; Readiness probes `1s`. | Same, plus peers spread across nodes/zones when cluster has multiple nodes/zones. |
-| **Worker node drain (`kubectl drain`)** | `PDB minAvailable: 1` may evict `N - 1` pods on `replicas >= 3`; immediate `SIGTERM` can drop SYNs arriving before kube-proxy/LB removes pod; co-located replicas may all sit on one node. | `PDB maxUnavailable: 1` evicts 1 pod at a time; `preStop.sleep` (`5s`) prevents dropped SYNs; `topologySpreadConstraints` spreads pods across hosts & AZs. |
-| **Dataplane rolling upgrade** | `RollingUpdate (1 surge, 0 unavail)`; `preStop` absent -> brief SYN drops on old pod deletion. | `RollingUpdate (1 surge, 0 unavail)` + `preStop.sleep (5s)` + `25s` drain (`terminationGracePeriodSeconds: 35`). |
-| **Controller crash / pod eviction (`replicas: 1`)** | New pod recreated (~2s + up to `15s` Lease expiry if crash ungraceful); idle dataplanes >120s flip `NotReady`. | `RollingUpdate` surge minimizes downtime on upgrades; hard crash recovers within `<= 15s` Lease TTL; dataplanes stay `Ready` and keep serving (`grace = 0`). |
-| **Controller rolling upgrade (`replicas >= 2`)** | **Broken today:** standby pods crash-loop on `/healthz`; `Recreate` tears down leader first. | Warm standbys answer `/healthz: 200` and `/readyz: 200`; `RollingUpdate` + atomic CAS Lease + leader label handoff achieves `< 2s` failover and zero data-plane impact. |
+| **Worker node drain (`kubectl drain`)** | `PDB minAvailable: 1` may evict `N - 1` pods on `replicas >= 3`; immediate `SIGTERM` can drop SYNs arriving before kube-proxy/LB removes pod; co-located replicas may all sit on one node. | `PDB maxUnavailable: 1` evicts 1 pod at a time; configurable `preStop.sleep` (`5s` default) prevents dropped SYNs in tested in-cluster topologies; `topologySpreadConstraints` spreads pods across hosts & AZs. |
+| **Dataplane rolling upgrade** | `RollingUpdate (1 surge, 0 unavail)`; `preStop` absent -> brief SYN drops on old pod deletion. | `RollingUpdate (1 surge, 0 unavail)` + `preStop.sleep` (default `5s`) + `25s` drain (`terminationGracePeriodSeconds: 35`). |
+| **Controller crash / pod eviction (`replicas: 1`)** | New pod recreated (~2s + up to `15s` Lease expiry if crash ungraceful); idle dataplanes >120s flip `NotReady`. | `RollingUpdate` surge minimizes downtime on upgrades; hard crash recovers within `<= 15s` local observation TTL; dataplanes with Phase 1 stay `Ready` and keep serving (`grace = 0`). |
+| **Controller rolling upgrade (`replicas >= 2`)** | **Broken today:** standby pods crash-loop on `/healthz`; `Recreate` tears down leader first. | Warm standbys answer `/healthz: 200` and `/readyz: 200`; `RollingUpdate` + atomic CAS Lease + leader label handoff achieves `< 2s` Lease acquisition and fast reconnect with zero data-plane interruption after Stage 1 rollout. |
 | **Controller outage >120s when routes idle** | **Full data-plane outage:** `/readyz` returns `503` on all dataplanes simultaneously, removing all Service endpoints. | Dataplanes remain `Ready` and keep serving last-known-good `ArcSwap` config indefinitely (`MINKGW_STALE_CONFIG_GRACE_SECS=0` default). |
-| **Transient kube-apiserver blip (>15s)** | Active leader retries `3 * (5s + 15s) = 60s` (`Ok(false)` branch) or keeps serving after another node takes the Lease. | Active leader self-fences at `RENEW_DEADLINE_SECS = 10s` (< `15s` TTL) before another replica can take over. |
-| **Dual standby race on expired Lease** | Forced SSA skips `resourceVersion`; two candidates can overwrite each other and both run. | CAS `leases.replace()` with `metadata.resourceVersion` (`409 Conflict` loser yields cleanly). |
+| **Transient kube-apiserver blip (>10s)** | Active leader hangs up to `15s` per write timeout and retries `3 * (5s + 15s) = 60s` while another node can take the Lease. | Bounded total renewal budget enforces `RENEW_DEADLINE_SECS = 10s` (< `15s` TTL); controller cancels leader tasks/gRPC streams and exits before standby takeover. |
+| **Dual standby race or clock skew on Lease** | Forced SSA skips `resourceVersion`; wall-clock `renewTime` comparison breaks under clock skew. | CAS `leases.replace()` with `metadata.resourceVersion` (`409` yields) + Kubernetes-style local monotonic observation duration (`observed_at.elapsed() >= leaseDurationSeconds`). |
 | **Single AZ failure** | All replicas of a Gateway can schedule into one AZ. | Default zone `topologySpreadConstraints` distributes replicas across zones automatically. |
 
 ---
@@ -278,10 +308,10 @@ Deliver as four small, independently testable PRs with zero `SCHEMA_VERSION` bum
 
 | Phase | Scope | Key Verification |
 |---|---|---|
-| **Phase 1: Data Plane Control-Plane Isolation** | `disconnected_since` + `MINKGW_STALE_CONFIG_GRACE_SECS` (`0` default) in `readiness.rs` / `config_receiver.rs`, `proxy_grpc_disconnected_seconds` metric, Helm `dataplane.staleConfigGraceSeconds`. | Unit tests for idle-then-disconnect >120s remaining `Ready`, finite grace expiration after `disconnected_since`, cold-start `NotReady`, `SIGTERM` immediate `NotReady`, and `0 -> 1 -> 0` reconnect reset. |
-| **Phase 2: Dataplane Spreading, `preStop.sleep` & `maxUnavailable` PDB** | Default soft zone/host `topologySpreadConstraints`, `preStop.sleep` (`5s`) + computed `terminationGracePeriodSeconds`, `PDB maxUnavailable: 1` (`replicas >= 2`), placement knobs (`nodeSelector`, `tolerations`, `priorityClassName`). | Unit tests in `provisioner.rs` covering `desired_deployment`, `desired_pdb`, and `helm lint` / `helm template` checks across single-replica, multi-replica, and custom placement configs. |
-| **Phase 3: Control Plane HA (`minkgw-controller` & Chart)** | Health server before `acquire_lease`, interruptible acquisition, atomic CAS Lease renew/takeover + `10s` fencing deadline, leader pod label + `controller-service.yaml` selector + namespaced Pod RBAC, `RollingUpdate` default, `controller-pdb.yaml`, controller metrics. | Unit & mock-apiserver CAS conflict tests (`409` loss, immediate exit on `Ok(false)` / `10s` deadline), standby `/healthz` + `/readyz` startup tests, Helm template tests (`replicas: 1` vs. `replicas: 2`). |
-| **Phase 4: HPA & External Scaling Support + Live k3s HA E2E** | `dataplane.manageReplicas` + SSA `managedFields` transition, optional controller-managed `autoscaling/v2` HPA, plus live k3s chaos/failover e2e test suite (2-replica controller failover + controller kill after idle >2m + dataplane pod eviction under load with zero 5xx/dropped connections). | Unit tests for SSA ownership transition & HPA rendering/cleanup; k3s e2e smoke gate verifying 0 dropped requests across controller failover and dataplane rollout. |
+| **Phase 1: Data Plane Control-Plane Isolation** | `disconnected_since` + `MINKGW_STALE_CONFIG_GRACE_SECS` (`0` default) in `readiness.rs` / `config_receiver.rs`, `proxy_grpc_disconnected_seconds` metric, Helm `dataplane.staleConfigGraceSeconds`, plus controller leader pod label publishing (with `controller.leaderSelector.enabled: false` default in Stage 1). | Unit tests for idle-then-disconnect >120s remaining `Ready`, finite grace expiration after `disconnected_since`, cold-start `NotReady`, `SIGTERM` immediate `NotReady`, and `0 -> 1 -> 0` reconnect reset. |
+| **Phase 2: Dataplane Spreading, `preStop.sleep` & `maxUnavailable` PDB** | Default soft zone/host `topologySpreadConstraints`, conditional `preStop.sleep` (`5s` default; omitted when `0`) + computed `terminationGracePeriodSeconds`, `PDB maxUnavailable: 1` (`replicas >= 2`), placement knobs (`nodeSelector`, `tolerations`, `priorityClassName`). | Unit tests in `provisioner.rs` covering `desired_deployment`, `desired_pdb`, `preStopSeconds == 0` hook omission; `helm lint` / `helm template` checks; live k3s `ClusterIP` rolling/eviction load test measuring 0 dropped requests on `preStopSeconds: 5`. |
+| **Phase 3: Control Plane HA (`minkgw-controller` & Chart)** | Health server before `acquire_lease`, interruptible acquisition, monotonic `10s` deadline bounding full `get()`+`replace()`, local-observation Lease expiry + CAS `replace`, ordered loss/shutdown closing active gRPC streams before `release_lease()`, Stage 2 `controller.leaderSelector.enabled: true` + `RollingUpdate` + `controller-pdb.yaml`, controller metrics. | Unit & mock-apiserver tests verifying: (a) stalled renewal >`10s` aborts mid-attempt, stops reconcilers, and drops active gRPC streams; (b) two candidates with offset wall clocks (`+10s`) do not take over an active Lease; (c) standby `/healthz` + `/readyz` + `409` CAS conflicts; (d) Helm template tests. |
+| **Phase 4: HPA / Ownership Transfer & Live `v0.5.0` Upgrade / HA E2E** | `dataplane.manageReplicas` + `minkgw-provisioner-replicas-handoff` non-forced SSA ownership transfer, optional controller-managed `autoscaling/v2` HPA, plus live k3s upgrade & chaos e2e tests. | Live API-server tests verifying a 5-replica Deployment retains `5` on `manageReplicas: true -> false`, handles concurrent scaler `409` cleanly, and keeps `kubectl scale --replicas=7` across repeated reconciles + controller restart; published `v0.5.0` upgrade test (Gateway idle >120s) measuring data-plane success rate and total time until a new `HTTPRoute` becomes `Programmed=True` and serves. |
 
 ---
 
@@ -290,4 +320,4 @@ Deliver as four small, independently testable PRs with zero `SCHEMA_VERSION` bum
 1. **Default `controller.replicas` (`1` vs. `2`):** Keep `controller.replicas: 1` by default (fixing `RollingUpdate` + fast recovery while supporting zero-downtime `controller.replicas: 2` opt-in), or bump default chart `controller.replicas` to `2` in a subsequent minor release? (Note CI/k3d test overrides already pin resources tightly.)
 2. **Stale grace default (`0` vs. finite failsafe):** Is infinite stale-config serving (`MINKGW_STALE_CONFIG_GRACE_SECS=0`) strictly preferred as default, matching Envoy/NGINX Gateways, with security-sensitive clusters setting an explicit positive seconds limit?
 3. **Leader Pod label vs. dedicated Kubernetes `Endpoints` management:** Updating a label on `$HOSTNAME` (`pods: [get, list, patch]` in `.Release.Namespace`) keeps standard `controller-service.yaml` selector mechanics intact; any objection compared to disabling Service selector and manually patching `EndpointSlice`?
-4. **Upgrade transition from `0.5.0` `controller-service.yaml` selector:** Should the chart bump to `RollingUpdate` + `minkgw.dev/leader: "true"` selector in one release (with dataplanes continuing to serve thanks to Phase 1, and reconnecting as soon as the new controller pod acquires the Lease), or stage controller labeling one release before adding the selector?
+4. **Two-release vs. documented single-step selector cutover from `0.5.0`:** Stage `controller.leaderSelector.enabled: false` in Stage 1 (Phase 1 release) and flip default to `true` in Stage 2 after `0.5.0` dataplanes roll off their 120s idle rule, or enable by default sooner with an explicit `/readyz` interruption note for direct upgrades from `0.5.0`?
