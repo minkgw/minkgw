@@ -164,12 +164,13 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
+          NOTES_FILE="${RUNNER_TEMP:-/tmp}/notes.md"
           {
             printf '## Release Notes\n\n'
             python3 -W error .github/scripts/extract-release-notes.py "$VERSION"
             printf '\n'
-          } > /tmp/notes.md
-          cat >> /tmp/notes.md <<NOTES
+          } > "$NOTES_FILE"
+          cat >> "$NOTES_FILE" <<NOTES
           ## Install
 
           \`\`\`bash
@@ -186,5 +187,5 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             echo "Release $GITHUB_REF_NAME already exists; skipping creation."
           else
-            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file /tmp/notes.md --verify-tag
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$NOTES_FILE" --verify-tag
           fi

@@ -11,9 +11,9 @@ EXPECTED_GATEWAY_API_CHANNEL = "experimental"
 
 # Pinned Gateway API v1.7.0 profile expectations: (min_core_passed, min_extended_passed).
 EXPECTED_PROFILES = {
-    "GATEWAY-HTTP": (40, 60),
-    "GATEWAY-GRPC": (17, 11),
-    "GATEWAY-TLS": (21, 16),
+    "GATEWAY-HTTP": (40, 63),
+    "GATEWAY-GRPC": (17, 12),
+    "GATEWAY-TLS": (21, 17),
     "GATEWAY-TCP": (20, 10),
     "GATEWAY-UDP": (21, 10),
 }
@@ -33,7 +33,9 @@ EXPECTED_CASES = frozenset({
     "GRPCRouteHeaderMatching",
     "GRPCRouteListenerHostnameMatching",
     "GRPCRouteMultipleGateways",
+    "GRPCRouteMultipleRoutesAttachmentSameHostnameIntersection",
     "GRPCRouteNamedRule",
+    "GRPCRouteRequestHeaderModifier",
     "GRPCRouteWeight",
     "GatewayClassObservedGenerationBump",
     "GatewayFrontendClientCertificateValidation",
@@ -65,6 +67,7 @@ EXPECTED_CASES = frozenset({
     "HTTPRouteBackendProtocolH2C",
     "HTTPRouteBackendProtocolWebSocket",
     "HTTPRouteBackendRequestHeaderModifier",
+    "HTTPRouteBackendURLRewrite",
     "HTTPRouteCORS",
     "HTTPRouteCrossNamespace",
     "HTTPRouteDisallowedKind",
@@ -87,6 +90,7 @@ EXPECTED_CASES = frozenset({
     "HTTPRouteMatchingAcrossRoutes",
     "HTTPRouteMethodMatching",
     "HTTPRouteMultipleGateways",
+    "HTTPRouteMultipleRoutesAttachmentSameHostnameIntersection",
     "HTTPRouteNamedRule",
     "HTTPRouteNoBackendRefs",
     "HTTPRouteObservedGenerationBump",
@@ -107,6 +111,7 @@ EXPECTED_CASES = frozenset({
     "HTTPRouteRequestPercentageMirror",
     "HTTPRouteResponseHeaderModifier",
     "HTTPRouteRetry",
+    "HTTPRouteRetryConnectionError",
     "HTTPRouteRetryWithBackendTimeout",
     "HTTPRouteRetryWithRequestTimeout",
     "HTTPRouteRewriteHost",
@@ -149,6 +154,7 @@ EXPECTED_CASES = frozenset({
     "TLSRouteListenerTerminateNotSupported",
     "TLSRouteListenerTerminateSupportedKinds",
     "TLSRouteMixedTerminationSameNamespace",
+    "TLSRouteMultipleRoutesAttachmentSameHostnameIntersection",
     "TLSRouteSimpleSameNamespace",
     "TLSRouteTerminateSimpleSameNamespace",
     "UDPRoute",
@@ -205,7 +211,7 @@ def _stat(stats: dict, key: str) -> int:
 
 
 def validate_full_run(report_yaml: str | None, passed_cases: set[str]) -> list[str]:
-    """Verify full v1.7.0 coverage across all 140 cases and all 5 profiles."""
+    """Verify full v1.7.0 coverage across all 146 cases and all 5 profiles."""
     errors: list[str] = []
 
     missing_cases = sorted(EXPECTED_CASES - passed_cases)
@@ -313,7 +319,7 @@ def main() -> int:
     parser.add_argument(
         "--require-full",
         action="store_true",
-        help="Require full v1.7.0 coverage across all 140 cases and all 5 profiles with 0 failures and 0 skips.",
+        help="Require full v1.7.0 coverage across all 146 cases and all 5 profiles with 0 failures and 0 skips.",
     )
     parser.add_argument("log_path")
     parser.add_argument("report_path")
