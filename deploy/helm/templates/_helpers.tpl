@@ -121,3 +121,62 @@ Accepts (list "<field>" <val>).
 {{- printf "%t" $val -}}
 {{- end }}
 
+{{/*
+Validate and render a PDB bound (positive whole integer >= 1 or 1%-100%).
+Accepts (list "<field>" <val>).
+*/}}
+{{- define "minkgw.pdbBound" -}}
+{{- $name := index . 0 -}}
+{{- $val := index . 1 -}}
+{{- if kindIs "string" $val -}}
+{{- if not (regexMatch "^([1-9][0-9]?|100)%$" $val) -}}
+{{- fail (printf "invalid %s %q: string value must be a percentage between 1%% and 100%%" $name $val) -}}
+{{- end -}}
+{{- $val | quote -}}
+{{- else -}}
+{{- include "minkgw.wholeNumber" (list $name $val 1) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Resolve whether controller leader-only Service selection is enabled (defaults to true).
+*/}}
+{{- define "minkgw.controllerLeaderSelectorEnabled" -}}
+{{- $ls := .Values.controller.leaderSelector | default dict -}}
+{{- if kindIs "invalid" $ls.enabled -}}
+{{- "true" -}}
+{{- else -}}
+{{- include "minkgw.boolValue" (list "controller.leaderSelector.enabled" $ls.enabled) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Validate and resolve controller Deployment strategy:
+- empty/null defaults to RollingUpdate when leaderSelector.enabled=true, else Recreate
+- explicit RollingUpdate requires leaderSelector.enabled=true
+*/}}
+{{- define "minkgw.controllerUpdateStrategy" -}}
+{{- $leaderSelector := eq (include "minkgw.controllerLeaderSelectorEnabled" .) "true" -}}
+{{- $raw := .Values.controller.updateStrategy -}}
+{{- $strategy := "" -}}
+{{- if not (kindIs "invalid" $raw) -}}
+{{- if not (kindIs "string" $raw) -}}
+{{- fail (printf "controller.updateStrategy must be empty, RollingUpdate, or Recreate, got %s (%v)" (kindOf $raw) $raw) -}}
+{{- end -}}
+{{- $strategy = $raw -}}
+{{- end -}}
+{{- if eq $strategy "" -}}
+{{- if $leaderSelector -}}
+{{- "RollingUpdate" -}}
+{{- else -}}
+{{- "Recreate" -}}
+{{- end -}}
+{{- else if and (ne $strategy "RollingUpdate") (ne $strategy "Recreate") -}}
+{{- fail (printf "controller.updateStrategy must be empty, RollingUpdate, or Recreate, got %q" $strategy) -}}
+{{- else if and (eq $strategy "RollingUpdate") (not $leaderSelector) -}}
+{{- fail "controller.updateStrategy=RollingUpdate requires controller.leaderSelector.enabled=true so standby pods do not receive gRPC Service traffic" -}}
+{{- else -}}
+{{- $strategy -}}
+{{- end -}}
+{{- end }}
+

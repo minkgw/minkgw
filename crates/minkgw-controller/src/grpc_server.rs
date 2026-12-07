@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use tokio_stream::wrappers::WatchStream;
 use tonic::{Request, Response, Status};
 
+use crate::health::ShutdownToken;
 use crate::store::{ConfigStore, NamespacedName};
 
 /// Gateway a data plane says it is dedicated to; None for a shared data plane.
@@ -25,6 +26,7 @@ fn gateway_ref(namespace: &str, name: &str) -> Option<NamespacedName> {
 pub struct ConfigServer {
     pub tx: watch::Sender<CompiledConfig>,
     pub store: Arc<ConfigStore>,
+    pub shutdown: ShutdownToken,
 }
 
 /// Removes the data plane from the store when its config stream ends (pod
@@ -42,15 +44,31 @@ impl Drop for DataPlaneSession {
     }
 }
 
-/// Attach a [`DataPlaneSession`] to a stream so it is dropped with it.
-fn with_session<S>(stream: S, session: DataPlaneSession) -> impl Stream<Item = S::Item>
+/// Attach a [`DataPlaneSession`] to a stream so it terminates promptly when
+/// `shutdown_rx` becomes `true`, dropping `session` with the stream.
+fn with_session_until<S>(
+    stream: S,
+    session: DataPlaneSession,
+    shutdown_rx: watch::Receiver<bool>,
+) -> impl Stream<Item = S::Item>
 where
     S: Stream + Unpin,
 {
-    futures::stream::unfold((stream, session), |(mut stream, session)| async move {
-        let item = stream.next().await?;
-        Some((item, (stream, session)))
-    })
+    futures::stream::unfold(
+        (stream, session, shutdown_rx),
+        |(mut stream, session, mut shutdown_rx)| async move {
+            if *shutdown_rx.borrow() {
+                return None;
+            }
+            let next = tokio::select! {
+                biased;
+                _ = shutdown_rx.wait_for(|&v| v) => None,
+                item = stream.next() => Some(item),
+            };
+            let item = next??;
+            Some((item, (stream, session, shutdown_rx)))
+        },
+    )
 }
 
 #[tonic::async_trait]
@@ -61,6 +79,10 @@ impl ConfigDistribution for ConfigServer {
         &self,
         request: Request<ConfigRequest>,
     ) -> Result<Response<Self::StreamConfigStream>, Status> {
+        if self.shutdown.is_cancelled() {
+            return Err(Status::unavailable("controller is no longer leader"));
+        }
+
         let req = request.into_inner();
         let Some(gateway) = gateway_ref(&req.gateway_namespace, &req.gateway_name) else {
             return Err(Status::invalid_argument(
@@ -112,9 +134,10 @@ impl ConfigDistribution for ConfigServer {
             store: Arc::clone(&self.store),
             node_id: req.node_id.clone(),
         };
+        let shutdown_rx = self.shutdown.subscribe();
         // Stream only this Gateway's slice, with the slice's own fingerprint so
         // unrelated Gateways never churn it.
-        let stream: Self::StreamConfigStream = Box::pin(with_session(
+        let stream: Self::StreamConfigStream = Box::pin(with_session_until(
             Box::pin(WatchStream::new(rx).map(move |cfg| {
                 if cfg.version == 0 {
                     return Ok(cfg); // sentinel "no config yet"
@@ -126,6 +149,7 @@ impl ConfigDistribution for ConfigServer {
                 ))
             })),
             session,
+            shutdown_rx,
         ));
 
         Ok(Response::new(stream))
@@ -135,6 +159,10 @@ impl ConfigDistribution for ConfigServer {
         &self,
         request: Request<AppliedReport>,
     ) -> Result<Response<AppliedAck>, Status> {
+        if self.shutdown.is_cancelled() {
+            return Err(Status::unavailable("controller is no longer leader"));
+        }
+
         let report = request.into_inner();
         if report.fingerprint == 0 {
             return Err(Status::invalid_argument("fingerprint must be non-zero"));
@@ -175,6 +203,7 @@ mod tests {
         let server = ConfigServer {
             tx: tx.clone(),
             store: Arc::clone(&store),
+            shutdown: ShutdownToken::new(),
         };
 
         let request = Request::new(ConfigRequest {
@@ -232,6 +261,7 @@ mod tests {
         let server = ConfigServer {
             tx: tx.clone(),
             store: Arc::clone(&store),
+            shutdown: ShutdownToken::new(),
         };
 
         let request = Request::new(ConfigRequest {
@@ -266,6 +296,7 @@ mod tests {
         let server = ConfigServer {
             tx: tx.clone(),
             store: Arc::clone(&store),
+            shutdown: ShutdownToken::new(),
         };
         let request = Request::new(ConfigRequest {
             node_id: "dp-a".to_string(),
@@ -340,6 +371,7 @@ mod tests {
         let server = ConfigServer {
             tx: tx.clone(),
             store: Arc::clone(&store),
+            shutdown: ShutdownToken::new(),
         };
         let request = Request::new(ConfigRequest {
             node_id: "dp-gone".to_string(),
@@ -382,6 +414,7 @@ mod tests {
         let server = ConfigServer {
             tx,
             store: Arc::clone(&store),
+            shutdown: ShutdownToken::new(),
         };
 
         // Stale content: recorded, not programmed.
@@ -444,6 +477,7 @@ mod tests {
         let server = ConfigServer {
             tx,
             store: Arc::clone(&store),
+            shutdown: ShutdownToken::new(),
         };
         let request = Request::new(ConfigRequest {
             node_id: "anon".to_string(),
@@ -470,6 +504,7 @@ mod tests {
         let server = ConfigServer {
             tx,
             store: Arc::clone(&store),
+            shutdown: ShutdownToken::new(),
         };
 
         for bad_version in ["1.0.0", "1.9.0", "2.0.0", "2.1.0", "", "4.0.0"] {
@@ -510,5 +545,74 @@ mod tests {
                 "schema_version '{ok_version}' should be accepted"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_token_terminates_active_stream_and_rejects_new_requests() {
+        let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
+        let store = Arc::new(ConfigStore::new());
+        let shutdown = ShutdownToken::new();
+        let server = ConfigServer {
+            tx: tx.clone(),
+            store: Arc::clone(&store),
+            shutdown: shutdown.clone(),
+        };
+
+        let request = Request::new(ConfigRequest {
+            node_id: "dp-active".to_string(),
+            last_known_version: 0,
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            last_applied_version: 0,
+            last_applied_fingerprint: 0x5150,
+            gateway_namespace: "ns".to_string(),
+            gateway_name: "gw".to_string(),
+        });
+        let mut stream = server.stream_config(request).await.unwrap().into_inner();
+        let _ = futures::StreamExt::next(&mut stream)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store.data_plane_applied.contains_key("dp-active"));
+
+        shutdown.cancel();
+
+        // Active stream must terminate immediately without emitting further updates.
+        assert!(
+            futures::StreamExt::next(&mut stream).await.is_none(),
+            "stream_config must close on shutdown cancellation"
+        );
+        drop(stream);
+        assert!(
+            !store.data_plane_applied.contains_key("dp-active"),
+            "session dropped cleanly on stream end"
+        );
+
+        // Subsequent RPCs must be rejected with Unavailable.
+        let stream_err = server
+            .stream_config(Request::new(ConfigRequest {
+                node_id: "dp-new".to_string(),
+                last_known_version: 0,
+                schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+                last_applied_version: 0,
+                last_applied_fingerprint: 0,
+                gateway_namespace: "ns".to_string(),
+                gateway_name: "gw".to_string(),
+            }))
+            .await
+            .err()
+            .expect("post-shutdown stream_config must fail");
+        assert_eq!(stream_err.code(), tonic::Code::Unavailable);
+
+        let report_err = server
+            .report_applied(Request::new(AppliedReport {
+                node_id: "dp-new".into(),
+                fingerprint: 1,
+                version: 1,
+                gateway_namespace: "ns".into(),
+                gateway_name: "gw".into(),
+            }))
+            .await
+            .expect_err("post-shutdown report_applied must fail");
+        assert_eq!(report_err.code(), tonic::Code::Unavailable);
     }
 }

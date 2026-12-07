@@ -1,8 +1,76 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "minkgw Helm chart Phase 2 values",
+  "title": "minkgw Helm chart values",
   "type": "object",
   "properties": {
+    "controller": {
+      "type": "object",
+      "properties": {
+        "leaderSelector": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "updateStrategy": {
+          "type": "string",
+          "enum": [
+            "",
+            "RollingUpdate",
+            "Recreate"
+          ]
+        },
+        "pdb": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "minAvailable": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "string",
+                  "pattern": "^([1-9][0-9]?|100)%$"
+                }
+              ]
+            }
+          }
+        },
+        "topologySpreadConstraints": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "affinity": {
+          "type": "object"
+        },
+        "nodeSelector": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "tolerations": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "priorityClassName": {
+          "type": "string"
+        }
+      }
+    },
     "dataplane": {
       "type": "object",
       "properties": {

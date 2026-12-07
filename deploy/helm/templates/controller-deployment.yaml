@@ -1,3 +1,5 @@
+{{- $strategy := include "minkgw.controllerUpdateStrategy" . -}}
+{{- $replicas := int64 (ternary 1 .Values.controller.replicas (kindIs "invalid" .Values.controller.replicas)) -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,11 +9,15 @@ metadata:
     app.kubernetes.io/component: controller
 spec:
   replicas: {{ .Values.controller.replicas }}
-  # The controller is a leader-elected singleton. RollingUpdate would start the
-  # new pod while the old one still holds the Lease: the new pod blocks on
-  # acquisition, never becomes Ready, and the old one is never terminated.
   strategy:
+    {{- if eq $strategy "RollingUpdate" }}
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+    {{- else }}
     type: Recreate
+    {{- end }}
   selector:
     matchLabels:
       {{- include "minkgw.selectorLabels" . | nindent 6 }}
@@ -182,8 +188,8 @@ spec:
             httpGet:
               path: /readyz
               port: health
-            initialDelaySeconds: 5
-            periodSeconds: 10
+            initialDelaySeconds: 2
+            periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /healthz
@@ -198,6 +204,34 @@ spec:
           {{- end }}
           resources:
             {{- toYaml .Values.controller.resources | nindent 12 }}
+      {{- with .Values.controller.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.controller.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.controller.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.controller.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.controller.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml .Values.controller.topologySpreadConstraints | nindent 8 }}
+      {{- else if ge $replicas (int64 2) }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "minkgw.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: controller
+      {{- end }}
       {{- if .Values.grpcTls.enabled }}
       volumes:
         - name: grpc-tls

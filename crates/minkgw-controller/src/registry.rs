@@ -657,6 +657,34 @@ where
     R: Fn(Arc<K>, Arc<ReconcileContext>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Action, ReconcileError>> + Send + 'static,
 {
+    spawn_with_sync_shutdown(
+        kind,
+        ctrl,
+        reconcile,
+        ctx,
+        gone,
+        sync,
+        crate::health::ShutdownToken::new(),
+    )
+    .0
+}
+
+/// Run `ctrl` for `kind` with explicit shutdown cancellation and return both
+/// its reflector store and task [`tokio::task::JoinHandle`].
+pub fn spawn_with_sync_shutdown<K, R, Fut>(
+    kind: &'static str,
+    ctrl: Controller<K>,
+    reconcile: R,
+    ctx: Arc<ReconcileContext>,
+    gone: Option<Gone>,
+    sync: ControllerSync,
+    shutdown: crate::health::ShutdownToken,
+) -> (Store<K>, tokio::task::JoinHandle<()>)
+where
+    K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
+    R: Fn(Arc<K>, Arc<ReconcileContext>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Action, ReconcileError>> + Send + 'static,
+{
     let reader = ctrl.store();
 
     let sync_for_timed = sync.clone();
@@ -711,41 +739,46 @@ where
 
     let store = Arc::clone(&ctx.store);
     let sync_for_stream = sync.clone();
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let _closed_guard = ControllerTaskDropGuard {
             sync: sync_for_stream.clone(),
         };
-        ctrl.run(timed, error_policy, ctx)
-            .for_each(move |res| {
-                let store = Arc::clone(&store);
-                let gone = gone.clone();
-                let sync = sync_for_stream.clone();
-                async move {
-                    match res {
-                        Ok(o) => log::debug!("reconciled {kind}: {:?}", o),
-                        Err(kube::runtime::controller::Error::ObjectNotFound(obj_ref)) => {
-                            let tick = sync.is_tracking().then(|| sync.next_tick());
-                            if let Some(evict) = gone.as_ref()
-                                && evict(&store, obj_ref.namespace.as_deref(), &obj_ref.name)
-                            {
-                                log::info!(
-                                    "{kind} {}/{}: removed from store (object deleted)",
-                                    obj_ref.namespace.as_deref().unwrap_or_default(),
-                                    obj_ref.name
-                                );
-                            }
-                            if let Some(tick) = tick {
-                                sync.record_settled((obj_ref.namespace, obj_ref.name), tick);
-                            }
+        let run_fut = ctrl.run(timed, error_policy, ctx).for_each(move |res| {
+            let store = Arc::clone(&store);
+            let gone = gone.clone();
+            let sync = sync_for_stream.clone();
+            async move {
+                match res {
+                    Ok(o) => log::debug!("reconciled {kind}: {:?}", o),
+                    Err(kube::runtime::controller::Error::ObjectNotFound(obj_ref)) => {
+                        let tick = sync.is_tracking().then(|| sync.next_tick());
+                        if let Some(evict) = gone.as_ref()
+                            && evict(&store, obj_ref.namespace.as_deref(), &obj_ref.name)
+                        {
+                            log::info!(
+                                "{kind} {}/{}: removed from store (object deleted)",
+                                obj_ref.namespace.as_deref().unwrap_or_default(),
+                                obj_ref.name
+                            );
                         }
-                        Err(e) => log::warn!("{kind} controller error: {e:?}"),
+                        if let Some(tick) = tick {
+                            sync.record_settled((obj_ref.namespace, obj_ref.name), tick);
+                        }
                     }
+                    Err(e) => log::warn!("{kind} controller error: {e:?}"),
                 }
-            })
-            .await;
+            }
+        });
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                log::info!("{kind} controller stopping (leadership shutdown)");
+            }
+            _ = run_fut => {}
+        }
     });
 
-    reader
+    (reader, handle)
 }
 
 /// Run `ctrl` for `kind` with the shared policies and return its reflector
@@ -765,6 +798,27 @@ where
     let sync = ControllerSync::new(kind, ctrl.store(), false);
     let reader = spawn_with_sync(kind, ctrl, reconcile, ctx, gone, sync.clone());
     (reader, sync)
+}
+
+/// Run `ctrl` for `kind` with explicit shutdown cancellation and return its
+/// reflector store, [`ControllerSync`], and task [`tokio::task::JoinHandle`].
+pub fn spawn_shutdown<K, R, Fut>(
+    kind: &'static str,
+    ctrl: Controller<K>,
+    reconcile: R,
+    ctx: Arc<ReconcileContext>,
+    gone: Option<Gone>,
+    shutdown: crate::health::ShutdownToken,
+) -> (Store<K>, ControllerSync, tokio::task::JoinHandle<()>)
+where
+    K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
+    R: Fn(Arc<K>, Arc<ReconcileContext>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Action, ReconcileError>> + Send + 'static,
+{
+    let sync = ControllerSync::new(kind, ctrl.store(), false);
+    let (reader, handle) =
+        spawn_with_sync_shutdown(kind, ctrl, reconcile, ctx, gone, sync.clone(), shutdown);
+    (reader, sync, handle)
 }
 
 #[cfg(test)]

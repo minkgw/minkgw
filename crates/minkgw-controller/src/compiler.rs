@@ -2205,16 +2205,37 @@ pub const COMPILE_DEBOUNCE: Duration = Duration::from_millis(100);
 /// is no timer. Panics inside compile_config are caught and logged — the loop
 /// never dies silently.
 pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<CompiledConfig>) {
+    compilation_loop_until(store, tx, std::future::pending()).await;
+}
+
+/// Interruptible compilation loop for controlled leadership shutdown/fencing.
+pub async fn compilation_loop_until<F>(
+    store: Arc<ConfigStore>,
+    tx: watch::Sender<CompiledConfig>,
+    shutdown: F,
+) where
+    F: std::future::Future<Output = ()> + Send,
+{
+    tokio::pin!(shutdown);
     let mut version: u64 = 0;
     let mut last_fingerprint: u64 = 0;
     let mut iterations: u64 = 0;
     loop {
-        store.change_notify.notified().await;
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => return,
+            _ = store.change_notify.notified() => {}
+        }
         let deadline = Instant::now() + COMPILE_DEBOUNCE;
-        while let Ok(()) = tokio::time::timeout(COMPILE_QUIET, store.change_notify.notified()).await
-        {
-            if Instant::now() >= deadline {
-                break;
+        loop {
+            let quiet_sleep = tokio::time::timeout(COMPILE_QUIET, store.change_notify.notified());
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => return,
+                res = quiet_sleep => match res {
+                    Ok(()) if Instant::now() < deadline => continue,
+                    _ => break,
+                }
             }
         }
         // Clear the dirty flag *before* compiling so writes that race with this
