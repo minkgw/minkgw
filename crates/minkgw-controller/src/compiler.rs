@@ -2222,6 +2222,9 @@ pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<Compile
         if !store.take_dirty() {
             continue;
         }
+        let ack_seq = store
+            .compile_requested
+            .load(std::sync::atomic::Ordering::Acquire);
         iterations += 1;
 
         // Catch panics in compile_config so the loop never dies silently
@@ -2287,6 +2290,7 @@ pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<Compile
         }
 
         if fp == last_fingerprint && version > 0 {
+            store.mark_compile_completed(ack_seq);
             continue;
         }
 
@@ -2317,6 +2321,7 @@ pub async fn compilation_loop(store: Arc<ConfigStore>, tx: watch::Sender<Compile
         broadcast.version = version;
         broadcast.fingerprint = fp;
         let _ = tx.send(broadcast);
+        store.mark_compile_completed(ack_seq);
     }
 }
 

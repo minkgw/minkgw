@@ -28,6 +28,11 @@ controller:
   logLevel: info
   gatewayClassName: minkgw
   controllerName: "github.com/minkgw/minkgw"
+  # Route controller Service traffic strictly to the active leader Pod once
+  # all Gateways run Phase 1+ dataplanes. Stage 1 defaults to false while
+  # still publishing the minkgw.dev/leader=true label on promoted leaders.
+  leaderSelector:
+    enabled: false
 
 # The controller provisions a dedicated dataplane Deployment, Service and
 # PodDisruptionBudget for every Gateway (owned by the Gateway, garbage-collected
@@ -49,6 +54,9 @@ dataplane:
   # Per-request access log (one line per request on stderr). Off by default:
   # at 100k+ requests/s it costs measurable CPU and floods the log pipeline.
   accessLog: false
+  # Seconds a dataplane pod remains Ready after losing the controller gRPC
+  # config stream (0 = unbounded, keeping last-known-good config serving).
+  staleConfigGraceSeconds: 0
   # Proxy worker threads per dataplane pod. Empty: sized from the pod's cgroup
   # CPU limit if one is set, else the node's CPU count (the pods have no CPU
   # limit by default, so they can use spare cores under load).

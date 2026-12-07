@@ -81,6 +81,23 @@ pub struct DataplaneTemplate {
     pub cpu_request: String,
     pub memory_request: String,
     pub memory_limit: String,
+    /// Seconds a dataplane pod remains Ready while disconnected from the controller (`0` = unbounded).
+    pub stale_config_grace_secs: u64,
+}
+
+pub(crate) fn parse_stale_config_grace_secs(raw: Option<&str>) -> u64 {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => 0,
+        Some(v) => match v.parse::<u64>() {
+            Ok(secs) => secs,
+            Err(e) => {
+                log::warn!(
+                    "invalid MINKGW_DATAPLANE_STALE_CONFIG_GRACE_SECS={v:?} ({e}); falling back to 0"
+                );
+                0
+            }
+        },
+    }
 }
 
 /// Where the dataplane pods export spans and how they sample, passed to them
@@ -143,6 +160,11 @@ impl DataplaneTemplate {
             memory_request: var("MINKGW_DATAPLANE_MEMORY_REQUEST")
                 .unwrap_or_else(|| "256Mi".into()),
             memory_limit: var("MINKGW_DATAPLANE_MEMORY_LIMIT").unwrap_or_else(|| "512Mi".into()),
+            stale_config_grace_secs: parse_stale_config_grace_secs(
+                std::env::var("MINKGW_DATAPLANE_STALE_CONFIG_GRACE_SECS")
+                    .ok()
+                    .as_deref(),
+            ),
         }
     }
 
@@ -520,6 +542,10 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
         env(
             "MINKGW_ACCESS_LOG",
             if tpl.access_log { "true" } else { "false" },
+        ),
+        env(
+            "MINKGW_STALE_CONFIG_GRACE_SECS",
+            &tpl.stale_config_grace_secs.to_string(),
         ),
         env("CONTROLLER_ADDR", &tpl.controller_addr),
         env("GATEWAY_NAMESPACE", &gw.namespace),
@@ -921,6 +947,7 @@ mod tests {
             cpu_request: "250m".into(),
             memory_request: "256Mi".into(),
             memory_limit: "512Mi".into(),
+            stale_config_grace_secs: 0,
         }
     }
 
@@ -1777,5 +1804,33 @@ mod tests {
             svc.spec.as_ref().unwrap().selector,
             dep.spec.as_ref().unwrap().selector.match_labels
         );
+    }
+
+    #[test]
+    fn desired_deployment_sets_stale_config_grace_secs_default_and_override() {
+        let g = gw();
+        let dep_default = desired_deployment(&g, &tpl());
+        assert_eq!(
+            pod_env(dep_default)
+                .get("MINKGW_STALE_CONFIG_GRACE_SECS")
+                .map(String::as_str),
+            Some("0"),
+            "default stale-config grace must be 0 (unbounded)"
+        );
+
+        let mut custom = tpl();
+        custom.stale_config_grace_secs = 300;
+        let dep_custom = desired_deployment(&g, &custom);
+        assert_eq!(
+            pod_env(dep_custom)
+                .get("MINKGW_STALE_CONFIG_GRACE_SECS")
+                .map(String::as_str),
+            Some("300")
+        );
+
+        assert_eq!(parse_stale_config_grace_secs(None), 0);
+        assert_eq!(parse_stale_config_grace_secs(Some("")), 0);
+        assert_eq!(parse_stale_config_grace_secs(Some("180")), 180);
+        assert_eq!(parse_stale_config_grace_secs(Some("bad")), 0);
     }
 }

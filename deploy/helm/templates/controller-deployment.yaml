@@ -47,6 +47,12 @@ spec:
               value: {{ .Values.controller.gatewayClassName }}
             - name: CONTROLLER_NAME
               value: {{ .Values.controller.controllerName }}
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: CONTROLLER_POD_SELECTOR
+              value: {{ printf "app.kubernetes.io/name=%s,app.kubernetes.io/instance=%s,app.kubernetes.io/component=controller" (include "minkgw.name" .) .Release.Name | quote }}
             # Per-Gateway dataplane provisioning template (see dataplane in values.yaml)
             - name: MINKGW_NAMESPACE
               valueFrom:
@@ -56,6 +62,8 @@ spec:
               value: {{ include "minkgw.dataplaneImage" . | quote }}
             - name: MINKGW_DATAPLANE_PULL_POLICY
               value: {{ .Values.dataplane.image.pullPolicy | quote }}
+            - name: MINKGW_DATAPLANE_STALE_CONFIG_GRACE_SECS
+              value: {{ .Values.dataplane.staleConfigGraceSeconds | default 0 | quote }}
             - name: MINKGW_DATAPLANE_REPLICAS
               value: {{ .Values.dataplane.replicasPerGateway | default 2 | quote }}
             - name: MINKGW_DATAPLANE_SERVICE_TYPE

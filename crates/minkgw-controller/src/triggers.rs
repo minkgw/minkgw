@@ -11,8 +11,8 @@
 //! what replaced the timed requeues.
 //!
 //! The mapping functions are pure (event + the controller's reflector contents
-//! → object refs) so they are unit-tested here; [`on_events`] adapts one of
-//! them to the stream `Controller::reconcile_on` wants.
+//! → object refs) so they are unit-tested here; [`on_events_tracked`] adapts
+//! one of them to the stream `Controller::reconcile_on` wants.
 
 use std::sync::Arc;
 
@@ -27,44 +27,91 @@ use crate::gateway_types::{
 };
 use crate::store::{ConfigStore, Event, NamespacedName, ParentKind};
 
-/// Subscribe a controller to the store's events. `map` names the objects an
-/// event affects (given the controller's own reflector, so no API calls); a
-/// subscriber that lagged behind the bus re-reconciles everything it owns.
-pub fn on_events<K, F>(
-    store: &ConfigStore,
+/// Subscribe a controller to the store's events, marking affected object keys in
+/// `sync` and advancing `sync`'s processed event sequence so startup promotion
+/// waits for dependent reconciles to converge before publishing readiness.
+pub fn on_events_tracked<K, F>(
+    store: &Arc<ConfigStore>,
     reader: Store<K>,
+    sync: crate::registry::ControllerSync,
     map: F,
 ) -> impl Stream<Item = ObjectRef<K>> + Send + 'static
 where
     K: Resource<DynamicType = ()> + Clone + Send + Sync + 'static,
     F: Fn(&Event, &Store<K>) -> Vec<ObjectRef<K>> + Send + Sync + 'static,
 {
-    let rx = store.events.subscribe();
-    futures::stream::unfold((rx, reader, map), |(mut rx, reader, map)| async move {
-        loop {
-            let refs = match rx.recv().await {
-                Ok(event) => map(&event, &reader),
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    log::warn!(
-                        "{}: {n} store events missed; re-reconciling every object",
-                        std::any::type_name::<K>()
-                            .rsplit("::")
-                            .next()
-                            .unwrap_or("controller")
-                    );
-                    reader
-                        .state()
-                        .iter()
-                        .map(|o| ObjectRef::from_obj(o.as_ref()))
-                        .collect()
+    let (initial_seq, rx) = store.subscribe_sequenced_events();
+    sync.mark_event_seq(initial_seq);
+    let store = Arc::clone(store);
+    futures::stream::unfold(
+        (rx, store, reader, sync, map),
+        |(mut rx, store, reader, sync, map)| async move {
+            loop {
+                match rx.recv().await {
+                    Ok((seq, event)) => {
+                        let refs = map(&event, &reader);
+                        if sync.is_tracking() {
+                            let sibling_source = match &event {
+                                Event::ListenerSet { key, .. } if sync.kind() == "ListenerSet" => {
+                                    Some((Some(key.namespace.clone()), key.name.clone()))
+                                }
+                                Event::Policy { kind, key, .. } if sync.kind() == *kind => {
+                                    Some((Some(key.namespace.clone()), key.name.clone()))
+                                }
+                                _ => None,
+                            };
+                            for r in &refs {
+                                sync.mark_needed(r.namespace.clone(), r.name.clone());
+                                if let Some(ref src) = sibling_source {
+                                    sync.mark_sibling_needed(
+                                        src.clone(),
+                                        (r.namespace.clone(), r.name.clone()),
+                                    );
+                                }
+                            }
+                            sync.mark_event_seq(seq);
+                        }
+                        if !refs.is_empty() {
+                            return Some((
+                                futures::stream::iter(refs),
+                                (rx, store, reader, sync, map),
+                            ));
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        log::warn!(
+                            "{}: {n} store events missed; re-reconciling every object",
+                            std::any::type_name::<K>()
+                                .rsplit("::")
+                                .next()
+                                .unwrap_or("controller")
+                        );
+                        let seq = sync.is_tracking().then(|| store.event_seq());
+                        let refs: Vec<ObjectRef<K>> = reader
+                            .state()
+                            .iter()
+                            .map(|o| ObjectRef::from_obj(o.as_ref()))
+                            .collect();
+                        if let Some(seq) = seq {
+                            for r in &refs {
+                                sync.mark_needed(r.namespace.clone(), r.name.clone());
+                                let key = (r.namespace.clone(), r.name.clone());
+                                sync.mark_sibling_needed(key.clone(), key);
+                            }
+                            sync.mark_event_seq(seq);
+                        }
+                        if !refs.is_empty() {
+                            return Some((
+                                futures::stream::iter(refs),
+                                (rx, store, reader, sync, map),
+                            ));
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
                 }
-                Err(broadcast::error::RecvError::Closed) => return None,
-            };
-            if !refs.is_empty() {
-                return Some((futures::stream::iter(refs), (rx, reader, map)));
             }
-        }
-    })
+        },
+    )
     .flatten()
 }
 
@@ -243,7 +290,9 @@ pub fn routes_for<K: RouteRefs>(event: &Event, routes: &[Arc<K>]) -> Vec<ObjectR
             | Event::Route { .. }
             | Event::Policy { .. }
             | Event::Programmed(_)
-            | Event::AuthBackends(_) => false,
+            | Event::AuthBackends(_)
+            | Event::ConfigMap(_)
+            | Event::Secret(_) => false,
         }
     };
     routes
@@ -335,6 +384,60 @@ fn gateway_uses_selectors(gw: &Gateway) -> bool {
 /// ExternalAuth refs reach into, ExternalAuth backend Services, and Namespace
 /// labels when a listener selects by label.
 /// ListenerSet parents in a route event are resolved through `store`.
+/// True when `gw.spec.tls.frontend` names ConfigMap `ns/name` as a CA source
+/// (default or any per-port block; refs without a namespace are in the
+/// Gateway's namespace).
+pub fn gateway_references_ca_config_map(gw: &Gateway, ns: &str, name: &str) -> bool {
+    let Some(frontend) = gw.spec.tls.as_ref().and_then(|t| t.frontend.as_ref()) else {
+        return false;
+    };
+    let gw_ns = gw.metadata.namespace.as_deref().unwrap_or("default");
+    std::iter::once(&frontend.default)
+        .chain(frontend.per_port.iter().map(|pp| &pp.tls))
+        .filter_map(|cfg| cfg.validation.as_ref())
+        .flat_map(|v| v.ca_certificate_refs.iter())
+        .any(|r| {
+            r.name == name
+                && r.group.is_empty()
+                && (r.kind.is_empty() || r.kind == "ConfigMap")
+                && r.namespace.as_deref().unwrap_or(gw_ns) == ns
+        })
+}
+
+/// True when `gw.spec.tls.backend.clientCertificateRef` names Secret `ns/name`.
+pub fn gateway_references_client_cert_secret(gw: &Gateway, ns: &str, name: &str) -> bool {
+    let Some(r) = gw
+        .spec
+        .tls
+        .as_ref()
+        .and_then(|t| t.backend.as_ref())
+        .and_then(|b| b.client_certificate_ref.as_ref())
+    else {
+        return false;
+    };
+    let gw_ns = gw.metadata.namespace.as_deref().unwrap_or("default");
+    r.name == name
+        && r.group.as_deref().unwrap_or("").is_empty()
+        && r.kind.as_deref().unwrap_or("Secret") == "Secret"
+        && r.namespace.as_deref().unwrap_or(gw_ns) == ns
+}
+
+/// True when any listener on `gw` references Secret `ns/name` in `tls.certificateRefs`.
+pub fn gateway_references_listener_cert_secret(gw: &Gateway, ns: &str, name: &str) -> bool {
+    let gw_ns = gw.metadata.namespace.as_deref().unwrap_or("default");
+    gw.spec
+        .listeners
+        .iter()
+        .flat_map(|l| l.tls.iter())
+        .flat_map(|t| t.certificate_refs.iter())
+        .any(|r| {
+            r.name == name
+                && r.group.as_deref().unwrap_or("").is_empty()
+                && r.kind.as_deref().unwrap_or("Secret") == "Secret"
+                && r.namespace.as_deref().unwrap_or(gw_ns) == ns
+        })
+}
+
 pub fn gateways_for(
     event: &Event,
     gateways: &[Arc<Gateway>],
@@ -386,6 +489,19 @@ pub fn gateways_for(
             .filter(|gw| gateway_uses_selectors(gw))
             .map(|gw| ObjectRef::from_obj(gw.as_ref()))
             .collect(),
+        Event::ConfigMap(cm) => gateways
+            .iter()
+            .filter(|gw| gateway_references_ca_config_map(gw, &cm.namespace, &cm.name))
+            .map(|gw| ObjectRef::from_obj(gw.as_ref()))
+            .collect(),
+        Event::Secret(sec) => gateways
+            .iter()
+            .filter(|gw| {
+                gateway_references_client_cert_secret(gw, &sec.namespace, &sec.name)
+                    || gateway_references_listener_cert_secret(gw, &sec.namespace, &sec.name)
+            })
+            .map(|gw| ObjectRef::from_obj(gw.as_ref()))
+            .collect(),
         Event::Gateway(_) | Event::Policy { .. } | Event::AuthBackends(_) => Vec::new(),
     }
 }
@@ -426,9 +542,24 @@ pub fn listener_sets_for(event: &Event, sets: &[Arc<ListenerSet>]) -> Vec<Object
                 listener_auth_services(&ls.spec.listeners, ls_ns)
                     .iter()
                     .any(|s| s.namespace != ls_ns && s.namespace == *namespace)
+                    || ls
+                        .spec
+                        .listeners
+                        .iter()
+                        .flat_map(|l| l.tls.iter())
+                        .flat_map(|t| t.certificate_refs.iter())
+                        .any(|r| {
+                            r.namespace
+                                .as_deref()
+                                .is_some_and(|n| n != ls_ns && n == *namespace)
+                        })
             }
             Event::Namespace(_) => true,
-            Event::GatewayClass(_) | Event::Policy { .. } | Event::AuthBackends(_) => false,
+            Event::GatewayClass(_)
+            | Event::Policy { .. }
+            | Event::AuthBackends(_)
+            | Event::ConfigMap(_)
+            | Event::Secret(_) => false,
         }
     };
     sets.iter()
@@ -444,6 +575,18 @@ pub fn listener_sets_for(event: &Event, sets: &[Arc<ListenerSet>]) -> Vec<Object
 /// BackendTLSPolicy targets Services and reports ancestors from the routes and
 /// listeners that use them, so it also follows route and listener auth changes
 /// naming one of its targets.
+/// True when `policy` references ConfigMap `ns/name` in `spec.validation.caCertificateRefs`.
+pub fn backend_tls_policy_references_ca_config_map(
+    policy: &BackendTLSPolicy,
+    ns: &str,
+    name: &str,
+) -> bool {
+    policy.metadata.namespace.as_deref() == Some(ns)
+        && policy.spec.validation.ca_certificate_refs.iter().any(|r| {
+            r.name == name && (r.kind.is_empty() || r.kind == "ConfigMap") && r.group.is_empty()
+        })
+}
+
 pub fn backend_tls_policies_for(
     event: &Event,
     policies: &[Arc<BackendTLSPolicy>],
@@ -473,6 +616,9 @@ pub fn backend_tls_policies_for(
                 targets(p).iter().any(|t| backends.contains(t))
             }
             Event::Service(svc) => targets(p).iter().any(|t| t == svc),
+            Event::ConfigMap(cm) => {
+                backend_tls_policy_references_ca_config_map(p, &cm.namespace, &cm.name)
+            }
             _ => false,
         }
     };
@@ -919,13 +1065,46 @@ mod tests {
 
     #[tokio::test]
     async fn on_events_maps_events_and_skips_empty_results() {
-        use kube::runtime::reflector::store;
+        use kube::runtime::reflector::store::Writer;
+        use kube::runtime::watcher;
+        use std::collections::HashSet;
+
         let store_ = Arc::new(ConfigStore::new());
-        let (reader, _writer) = store::store::<HTTPRoute>();
-        let stream = on_events(&store_, reader, |event, _| match event {
+        // Simulate an event published by an already-running controller before
+        // this dependent controller subscribes during startup.
+        store_.publish(Event::Namespace("pre-subscription".into()));
+        assert_eq!(store_.event_seq(), 1);
+
+        let mut writer = Writer::<HTTPRoute>::default();
+        let route: HTTPRoute = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": { "namespace": "infra", "name": "r" },
+            "spec": {}
+        }))
+        .unwrap();
+        writer.apply_watcher_event(&watcher::Event::Init);
+        writer.apply_watcher_event(&watcher::Event::InitApply(route));
+        writer.apply_watcher_event(&watcher::Event::InitDone);
+        let reader = writer.as_reader();
+
+        let sync = crate::registry::ControllerSync::new("HTTPRoute", reader.clone(), true);
+        let stream = on_events_tracked(&store_, reader, sync.clone(), |event, _| match event {
             Event::Gateway(gw) => vec![ObjectRef::<HTTPRoute>::new("r").within(&gw.namespace)],
             _ => Vec::new(),
         });
+
+        let initial_keys = HashSet::from([(Some("infra".to_string()), "r".to_string())]);
+
+        // Pre-subscription event_seq=1 must not block wait_initial_settled for an empty initial set.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            sync.wait_initial_settled(&HashSet::new(), 1),
+        )
+        .await
+        .expect("initial_seq must prevent startup deadlock")
+        .unwrap();
+
         let mut stream = Box::pin(stream);
         store_.publish(Event::Namespace("ignored".into()));
         store_.publish(Event::Gateway(nn("infra", "gw")));
@@ -935,6 +1114,42 @@ mod tests {
             .expect("stream open");
         assert_eq!(got.name, "r");
         assert_eq!(got.namespace.as_deref(), Some("infra"));
+
+        let cur_seq = store_.event_seq();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(80),
+                sync.wait_initial_settled(&initial_keys, cur_seq),
+            )
+            .await
+            .is_err(),
+            "wait_initial_settled must block until triggered object r settles"
+        );
+
+        let tick = sync.next_tick();
+        sync.record_settled((Some("infra".to_string()), "r".to_string()), tick);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            sync.wait_initial_settled(&initial_keys, cur_seq),
+        )
+        .await
+        .expect("wait_initial_settled must finish once r settles")
+        .unwrap();
+
+        sync.finish_tracking();
+        assert!(!sync.is_tracking());
+        assert_eq!(sync.tracked_counts(), None);
+
+        store_.publish(Event::Gateway(nn("infra", "gw")));
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
+            .await
+            .expect("stream still forwards runtime events after finish_tracking")
+            .expect("stream open");
+        assert_eq!(
+            sync.tracked_counts(),
+            None,
+            "runtime events after finish_tracking must not repopulate tracking maps"
+        );
     }
 
     #[test]
@@ -1088,6 +1303,215 @@ mod tests {
             backend_tls_policies_for(
                 &Event::AuthBackends(vec![nn("other", "ext-auth")]),
                 &policies
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn gateways_policies_routes_and_listenersets_handle_configmap_and_secret_events() {
+        use crate::gateway_types::{
+            BackendTLSPolicySpec, BackendTLSPolicyTargetRef, BackendTLSPolicyValidation,
+            FrontendTLSConfig, FrontendTLSListenerConfig, FrontendTLSValidation, GatewayBackendTLS,
+            GatewayTLS, GatewayTLSConfig, Listener, ListenerSetSpec, LocalObjectReference,
+            ObjectReference, ParentGatewayReference, SecretObjectReference, TLSPortConfig,
+        };
+
+        let store = ConfigStore::new();
+
+        let mut gw_ca = gateway("infra", "gw-ca", "minkgw");
+        gw_ca.spec.tls = Some(GatewayTLS {
+            frontend: Some(FrontendTLSConfig {
+                default: FrontendTLSListenerConfig {
+                    validation: Some(FrontendTLSValidation {
+                        ca_certificate_refs: vec![ObjectReference {
+                            group: String::new(),
+                            kind: String::new(),
+                            name: "default-ca".into(),
+                            namespace: None,
+                        }],
+                        mode: None,
+                    }),
+                },
+                per_port: vec![TLSPortConfig {
+                    port: 8443,
+                    tls: FrontendTLSListenerConfig {
+                        validation: Some(FrontendTLSValidation {
+                            ca_certificate_refs: vec![ObjectReference {
+                                group: String::new(),
+                                kind: "ConfigMap".into(),
+                                name: "port-ca".into(),
+                                namespace: Some("certs".into()),
+                            }],
+                            mode: None,
+                        }),
+                    },
+                }],
+            }),
+            backend: None,
+        });
+
+        let mut gw_backend_secret = gateway("infra", "gw-backend-sec", "minkgw");
+        gw_backend_secret.spec.tls = Some(GatewayTLS {
+            frontend: None,
+            backend: Some(GatewayBackendTLS {
+                client_certificate_ref: Some(SecretObjectReference {
+                    group: None,
+                    kind: None,
+                    name: "client-cert".into(),
+                    namespace: None,
+                }),
+            }),
+        });
+
+        let mut gw_listener_secret = gateway("infra", "gw-listener-sec", "minkgw");
+        gw_listener_secret.spec.listeners = vec![Listener {
+            name: "https".into(),
+            port: 443,
+            protocol: "HTTPS".into(),
+            tls: Some(GatewayTLSConfig {
+                mode: Some("Terminate".into()),
+                certificate_refs: vec![SecretObjectReference {
+                    group: None,
+                    kind: Some("Secret".into()),
+                    name: "serving-cert".into(),
+                    namespace: Some("certs".into()),
+                }],
+            }),
+            ..Default::default()
+        }];
+
+        let gws = vec![
+            Arc::new(gw_ca),
+            Arc::new(gw_backend_secret),
+            Arc::new(gw_listener_secret),
+        ];
+
+        assert_eq!(
+            names(gateways_for(
+                &Event::ConfigMap(nn("infra", "default-ca")),
+                &gws,
+                &store
+            )),
+            vec!["infra/gw-ca"]
+        );
+        assert_eq!(
+            names(gateways_for(
+                &Event::ConfigMap(nn("certs", "port-ca")),
+                &gws,
+                &store
+            )),
+            vec!["infra/gw-ca"]
+        );
+        assert!(
+            gateways_for(&Event::ConfigMap(nn("other", "default-ca")), &gws, &store).is_empty()
+        );
+
+        assert_eq!(
+            names(gateways_for(
+                &Event::Secret(nn("infra", "client-cert")),
+                &gws,
+                &store
+            )),
+            vec!["infra/gw-backend-sec"]
+        );
+        assert_eq!(
+            names(gateways_for(
+                &Event::Secret(nn("certs", "serving-cert")),
+                &gws,
+                &store
+            )),
+            vec!["infra/gw-listener-sec"]
+        );
+        assert!(gateways_for(&Event::Secret(nn("infra", "serving-cert")), &gws, &store).is_empty());
+
+        let btls = Arc::new(BackendTLSPolicy {
+            metadata: meta("apps", "btls"),
+            spec: BackendTLSPolicySpec {
+                target_refs: vec![BackendTLSPolicyTargetRef {
+                    group: String::new(),
+                    kind: "Service".into(),
+                    name: "svc".into(),
+                    section_name: None,
+                }],
+                validation: BackendTLSPolicyValidation {
+                    ca_certificate_refs: vec![LocalObjectReference {
+                        group: String::new(),
+                        kind: "ConfigMap".into(),
+                        name: "backend-ca".into(),
+                    }],
+                    hostname: "svc.apps.svc.cluster.local".into(),
+                    ..Default::default()
+                },
+            },
+            status: None,
+        });
+        let policies = vec![btls];
+        assert_eq!(
+            names(backend_tls_policies_for(
+                &Event::ConfigMap(nn("apps", "backend-ca")),
+                &policies
+            )),
+            vec!["apps/btls"]
+        );
+        assert!(
+            backend_tls_policies_for(&Event::ConfigMap(nn("other", "backend-ca")), &policies)
+                .is_empty()
+        );
+
+        let routes = vec![route(
+            "apps",
+            "r",
+            vec![parent("gw-ca", Some("infra"), None)],
+            vec![],
+        )];
+        assert!(routes_for(&Event::ConfigMap(nn("infra", "default-ca")), &routes).is_empty());
+        assert!(routes_for(&Event::Secret(nn("infra", "client-cert")), &routes).is_empty());
+
+        let sets = vec![Arc::new(ListenerSet {
+            metadata: meta("apps", "ls"),
+            spec: ListenerSetSpec {
+                parent_ref: ParentGatewayReference {
+                    group: None,
+                    kind: None,
+                    name: "gw-ca".into(),
+                    namespace: Some("infra".into()),
+                },
+                listeners: vec![Listener {
+                    name: "https".into(),
+                    port: 443,
+                    protocol: "HTTPS".into(),
+                    tls: Some(GatewayTLSConfig {
+                        mode: Some("Terminate".into()),
+                        certificate_refs: vec![SecretObjectReference {
+                            group: None,
+                            kind: Some("Secret".into()),
+                            name: "ls-cert".into(),
+                            namespace: Some("certs".into()),
+                        }],
+                    }),
+                    ..Default::default()
+                }],
+            },
+            status: None,
+        })];
+        assert!(listener_sets_for(&Event::ConfigMap(nn("infra", "default-ca")), &sets).is_empty());
+        assert!(listener_sets_for(&Event::Secret(nn("infra", "client-cert")), &sets).is_empty());
+        assert_eq!(
+            names(listener_sets_for(
+                &Event::ReferenceGrant {
+                    namespace: "certs".into()
+                },
+                &sets
+            )),
+            vec!["apps/ls"]
+        );
+        assert!(
+            listener_sets_for(
+                &Event::ReferenceGrant {
+                    namespace: "apps".into()
+                },
+                &sets
             )
             .is_empty()
         );

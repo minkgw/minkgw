@@ -1678,7 +1678,6 @@ pub async fn config_stream_loop(
     readiness: Arc<Readiness>,
     metrics: Arc<crate::metrics::ProxyMetrics>,
 ) {
-    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     let mut backoff_ms: u64 = 1000;
@@ -1688,8 +1687,11 @@ pub async fn config_stream_loop(
     let mut applied = AppliedConfig::default();
 
     loop {
-        readiness.grpc_connected.store(false, Ordering::Release);
+        readiness.mark_disconnected();
         metrics.grpc_stream_connected.set(0.0);
+        metrics
+            .grpc_disconnected_seconds
+            .set(readiness.disconnected_duration_secs());
 
         match connect_and_stream(&controller_addr, &state, &readiness, &metrics, &mut applied).await
         {
@@ -1857,8 +1859,25 @@ async fn stream_from_client(
 
     let mut stream = client.stream_config(request).await?.into_inner();
 
-    readiness.grpc_connected.store(true, Ordering::Release);
+    struct DisconnectGuard<'a> {
+        readiness: &'a Readiness,
+        metrics: &'a crate::metrics::ProxyMetrics,
+    }
+
+    impl Drop for DisconnectGuard<'_> {
+        fn drop(&mut self) {
+            self.readiness.mark_disconnected();
+            self.metrics.grpc_stream_connected.set(0.0);
+            self.metrics
+                .grpc_disconnected_seconds
+                .set(self.readiness.disconnected_duration_secs());
+        }
+    }
+
+    readiness.mark_connected();
     metrics.grpc_stream_connected.set(1.0);
+    metrics.grpc_disconnected_seconds.set(0.0);
+    let _disconnect_guard = DisconnectGuard { readiness, metrics };
     log::info!("gRPC config stream connected to {}", controller_addr);
 
     while let Some(config) = stream.message().await? {
@@ -2006,17 +2025,15 @@ async fn stream_from_client(
             }
         }
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        readiness.last_config_time.store(now, Ordering::Release);
-        metrics.config_last_update_timestamp.set(now as f64);
-        readiness.config_received.store(true, Ordering::Release);
+        readiness.mark_configured();
+        metrics.config_last_update_timestamp.set(
+            readiness
+                .last_config_time
+                .load(std::sync::atomic::Ordering::Relaxed) as f64,
+        );
     }
 
-    readiness.grpc_connected.store(false, Ordering::Release);
-    metrics.grpc_stream_connected.set(0.0);
+    drop(_disconnect_guard);
     Ok(())
 }
 
@@ -7925,6 +7942,230 @@ mod tests {
         drop(cfg_tx);
         let applied = recv_task.await.unwrap();
         assert_eq!(applied.fingerprint, 0x3333);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_stream_disconnect_guard_tracks_readiness_and_reconnect_metrics() {
+        use minkgw_types::proto::minkgw::config::v1::config_distribution_client::ConfigDistributionClient;
+        use minkgw_types::proto::minkgw::config::v1::config_distribution_server::{
+            ConfigDistribution, ConfigDistributionServer,
+        };
+        use tokio::sync::{Mutex, mpsc};
+        use tokio_stream::wrappers::ReceiverStream;
+
+        struct QueueMockController {
+            streams: Mutex<
+                std::collections::VecDeque<mpsc::Receiver<Result<CompiledConfig, tonic::Status>>>,
+            >,
+        }
+
+        #[tonic::async_trait]
+        impl ConfigDistribution for QueueMockController {
+            type StreamConfigStream = ReceiverStream<Result<CompiledConfig, tonic::Status>>;
+
+            async fn stream_config(
+                &self,
+                _request: tonic::Request<ConfigRequest>,
+            ) -> Result<tonic::Response<Self::StreamConfigStream>, tonic::Status> {
+                let rx = self
+                    .streams
+                    .lock()
+                    .await
+                    .pop_front()
+                    .ok_or_else(|| tonic::Status::unavailable("no queued mock stream"))?;
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn report_applied(
+                &self,
+                _request: tonic::Request<AppliedReport>,
+            ) -> Result<tonic::Response<AppliedAck>, tonic::Status> {
+                Ok(tonic::Response::new(AppliedAck {}))
+            }
+        }
+
+        let (tx1, rx1) = mpsc::channel(4);
+        let (tx2, rx2) = mpsc::channel(4);
+        let (tx3, rx3) = mpsc::channel(4);
+        let controller = QueueMockController {
+            streams: Mutex::new(std::collections::VecDeque::from([rx1, rx2, rx3])),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(ConfigDistributionServer::new(controller))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+
+        let state = Arc::new(empty_proxy_state());
+        let readiness = Arc::new(Readiness::default());
+        let metrics = crate::metrics::shared_metrics();
+        let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap();
+        let mut client = ConfigDistributionClient::connect(endpoint).await.unwrap();
+        let mut applied = AppliedConfig::default();
+
+        // Stream 1: receive valid config -> ready and connected, then clean EOF disconnects.
+        let cfg = CompiledConfig {
+            version: 1,
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            fingerprint: 0x4444,
+            listeners: vec![Listener {
+                name: "http".to_string(),
+                port: 80,
+                protocol: "HTTP".to_string(),
+                gateway_namespace: "gateway-system".to_string(),
+                gateway_name: "prod-gw".to_string(),
+                ..Default::default()
+            }],
+            routes: vec![RouteConfig {
+                host: "app.example.com".to_string(),
+                listener_name: "http".to_string(),
+                listener_port: 80,
+                gateway_namespace: "gateway-system".to_string(),
+                gateway_name: "prod-gw".to_string(),
+                service_namespace: "apps".to_string(),
+                service_name: "svc".to_string(),
+                port: 8080,
+                protocol: "HTTP".to_string(),
+                paths: vec![PathRule {
+                    path: "/".to_string(),
+                    match_type: "Prefix".to_string(),
+                }],
+                ..Default::default()
+            }],
+            backends: vec![BackendGroup {
+                service_namespace: "apps".to_string(),
+                service_name: "svc".to_string(),
+                port: 8080,
+                endpoints: vec![BackendEndpoint {
+                    address: "10.0.0.1".to_string(),
+                    port: 8080,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        tx1.send(Ok(cfg)).await.unwrap();
+        drop(tx1); // clean EOF after delivering first config
+        stream_from_client(
+            &mut client,
+            &addr.to_string(),
+            "dp-1",
+            "gateway-system",
+            "prod-gw",
+            &state,
+            &readiness,
+            metrics,
+            &mut applied,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !readiness
+                .grpc_connected
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        assert_ne!(
+            readiness
+                .disconnected_since
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+        assert!(
+            readiness.is_ready(),
+            "default grace=0 keeps pod Ready after stream EOF"
+        );
+        assert_eq!(metrics.grpc_stream_connected.get(), 0.0);
+
+        // Stream 2: reconnect resets disconnect tracking, then errors mid-stream with Unavailable.
+        tx2.send(Err(tonic::Status::unavailable("leader stepping down")))
+            .await
+            .unwrap();
+        let err = stream_from_client(
+            &mut client,
+            &addr.to_string(),
+            "dp-1",
+            "gateway-system",
+            "prod-gw",
+            &state,
+            &readiness,
+            metrics,
+            &mut applied,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("leader stepping down"));
+        assert!(
+            !readiness
+                .grpc_connected
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        assert_ne!(
+            readiness
+                .disconnected_since
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+        assert!(
+            readiness.is_ready(),
+            "default grace=0 keeps pod Ready after stream error"
+        );
+        assert_eq!(metrics.grpc_stream_connected.get(), 0.0);
+
+        // Stream 3: stays connected while active -> resets disconnected_since and metrics back to 0.
+        let r3 = Arc::clone(&readiness);
+        let s3 = Arc::clone(&state);
+        let mut c3 = client.clone();
+        let addr_str = addr.to_string();
+        let task3 = tokio::spawn(async move {
+            let mut app3 = AppliedConfig::default();
+            stream_from_client(
+                &mut c3,
+                &addr_str,
+                "dp-1",
+                "gateway-system",
+                "prod-gw",
+                &s3,
+                &r3,
+                metrics,
+                &mut app3,
+            )
+            .await
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if readiness
+                .grpc_connected
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "reconnect did not restore grpc_connected"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            readiness
+                .disconnected_since
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+        assert_eq!(metrics.grpc_stream_connected.get(), 1.0);
+        assert_eq!(metrics.grpc_disconnected_seconds.get(), 0.0);
+
+        drop(tx3);
+        task3.await.unwrap().unwrap();
+        assert_eq!(metrics.grpc_stream_connected.get(), 0.0);
 
         server_task.abort();
     }

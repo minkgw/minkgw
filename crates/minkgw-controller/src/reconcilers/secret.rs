@@ -32,7 +32,7 @@ pub fn reconcile_inner(secret: &Secret, store: &ConfigStore) -> Result<(), Recon
 
     // Handle deletion: remove from store
     if secret.metadata.deletion_timestamp.is_some() {
-        store.remove_and_notify(&store.secrets, &key);
+        store.evict_secret(&key);
         return Ok(());
     }
 
@@ -61,7 +61,9 @@ pub fn reconcile_inner(secret: &Secret, store: &ConfigStore) -> Result<(), Recon
         }
     }
 
-    store.insert_and_notify(&store.secrets, key, SecretState { data });
+    if store.insert_and_notify(&store.secrets, key.clone(), SecretState { data }) {
+        store.publish(crate::store::Event::Secret(key));
+    }
 
     Ok(())
 }

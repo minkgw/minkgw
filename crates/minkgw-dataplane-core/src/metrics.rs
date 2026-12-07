@@ -17,6 +17,7 @@ pub struct ProxyMetrics {
     pub upstream_ejections_total: IntCounterVec,
     pub config_last_update_timestamp: Gauge,
     pub grpc_stream_connected: Gauge,
+    pub grpc_disconnected_seconds: Gauge,
     pub ext_authz_requests_total: IntCounterVec,
     pub ext_authz_duration_seconds: HistogramVec,
 }
@@ -88,6 +89,11 @@ impl ProxyMetrics {
                 "Whether the gRPC config stream to the controller is connected (1) or not (0)"
             )
             .expect("grpc_stream_connected metric registration failed (duplicate?)"),
+            grpc_disconnected_seconds: register_gauge!(
+                "proxy_grpc_disconnected_seconds",
+                "Seconds since the gRPC config stream disconnected from the controller (0 when connected)"
+            )
+            .expect("proxy_grpc_disconnected_seconds metric registration failed (duplicate?)"),
             ext_authz_requests_total: register_int_counter_vec!(
                 "minkgw_ext_authz_requests_total",
                 "Total ext_authz authorization checks by phase, protocol, and decision",
@@ -218,6 +224,7 @@ mod tests {
         // Values may be non-zero if other tests run first (shared OnceLock instance)
         assert!(m.routes_loaded.get() >= 0);
         assert!(m.tls_cert_expiry_seconds.get() >= 0.0);
+        assert!(m.grpc_disconnected_seconds.get() >= 0.0);
     }
 
     #[test]
