@@ -11,23 +11,112 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
-use futures::{FutureExt, StreamExt};
+use futures::StreamExt;
 use kube::runtime::controller::{Action, Controller};
-use kube::runtime::reflector::store::WriterDropped;
 use kube::runtime::reflector::{self, ObjectRef, Store};
 use kube::runtime::{WatchStreamExt, watcher};
 use kube::{Api, Resource, ResourceExt};
 use serde::de::DeserializeOwned;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use crate::reconcilers::{ReconcileContext, ReconcileError};
 use crate::store::{ConfigStore, NamespacedName};
+
+/// Error surfaced when a reflector stream closes or its writer drops before `InitDone`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("reflector closed before completing initial list")]
+pub struct ReflectorClosedError;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReflectorState {
+    Pending,
+    Ready,
+}
+
+/// Multi-consumer readiness handle for a reflector's initial LIST (`InitDone`).
+///
+/// `kube-runtime` 4.2's `Store::wait_until_ready()` polls a shared oneshot
+/// receiver (`DelayedInit`) that only retains the last task's waker. Publishing
+/// `InitDone` once per reflector on a Tokio `watch` channel ensures every
+/// subscriber (promotion, pruning, shutdown) wakes reliably while leaving
+/// `Store::wait_until_ready()` exclusively to `kube-runtime`'s `Runner`.
+#[derive(Clone, Debug)]
+pub struct ReflectorReady {
+    rx: watch::Receiver<ReflectorState>,
+}
+
+#[derive(Debug)]
+pub struct ReflectorReadyNotifier {
+    tx: watch::Sender<ReflectorState>,
+}
+
+impl ReflectorReadyNotifier {
+    pub fn mark_ready(&self) {
+        self.tx.send_if_modified(|state| {
+            if *state == ReflectorState::Pending {
+                *state = ReflectorState::Ready;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+impl ReflectorReady {
+    pub fn pair() -> (ReflectorReadyNotifier, Self) {
+        let (tx, rx) = watch::channel(ReflectorState::Pending);
+        (ReflectorReadyNotifier { tx }, Self { rx })
+    }
+
+    pub fn is_ready(&self) -> bool {
+        *self.rx.borrow() == ReflectorState::Ready
+    }
+
+    pub async fn wait_until_ready(&self) -> Result<(), ReflectorClosedError> {
+        let mut rx = self.rx.clone();
+        loop {
+            if *rx.borrow() == ReflectorState::Ready {
+                return Ok(());
+            }
+            if rx.changed().await.is_err() {
+                return if *rx.borrow() == ReflectorState::Ready {
+                    Ok(())
+                } else {
+                    Err(ReflectorClosedError)
+                };
+            }
+        }
+    }
+}
+
+/// Wrap a `reflector(writer, ...)` stream so `InitDone` (yielded after
+/// `writer.apply_watcher_event` has updated the store) marks the returned
+/// [`ReflectorReady`] ready, and dropping the stream before `InitDone` closes
+/// it with [`ReflectorClosedError`].
+pub fn track_reflector_ready<K, S>(
+    stream: S,
+) -> (
+    impl futures::Stream<Item = Result<watcher::Event<K>, watcher::Error>>,
+    ReflectorReady,
+)
+where
+    K: Resource<DynamicType = ()> + 'static,
+    S: futures::Stream<Item = Result<watcher::Event<K>, watcher::Error>>,
+{
+    let (notifier, ready) = ReflectorReady::pair();
+    let tracked = stream.inspect(move |item| {
+        if matches!(item, Ok(watcher::Event::InitDone)) {
+            notifier.mark_ready();
+        }
+    });
+    (tracked, ready)
+}
 
 /// Error surfaced when waiting for a controller's initial cache and reconciles.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -39,9 +128,6 @@ pub enum SyncError {
 }
 
 trait ErasedStore: Send + Sync {
-    fn wait_until_ready<'a>(
-        &'a self,
-    ) -> Pin<Box<dyn Future<Output = Result<(), WriterDropped>> + Send + 'a>>;
     fn live_keys(&self) -> HashSet<(Option<String>, String)>;
 }
 
@@ -49,12 +135,6 @@ impl<K> ErasedStore for Store<K>
 where
     K: Resource<DynamicType = ()> + Clone + Send + Sync + 'static,
 {
-    fn wait_until_ready<'a>(
-        &'a self,
-    ) -> Pin<Box<dyn Future<Output = Result<(), WriterDropped>> + Send + 'a>> {
-        Box::pin(self.wait_until_ready())
-    }
-
     fn live_keys(&self) -> HashSet<(Option<String>, String)> {
         self.state()
             .iter()
@@ -75,6 +155,7 @@ struct StartupTracking {
 struct ControllerSyncInner {
     kind: &'static str,
     store: Box<dyn ErasedStore>,
+    ready: ReflectorReady,
     has_event_stream: bool,
     tracking: AtomicBool,
     clock: AtomicU64,
@@ -94,7 +175,12 @@ pub struct ControllerSync {
 }
 
 impl ControllerSync {
-    pub fn new<K>(kind: &'static str, store: Store<K>, has_event_stream: bool) -> Self
+    pub fn new<K>(
+        kind: &'static str,
+        store: Store<K>,
+        ready: ReflectorReady,
+        has_event_stream: bool,
+    ) -> Self
     where
         K: Resource<DynamicType = ()> + Clone + Send + Sync + 'static,
     {
@@ -102,6 +188,7 @@ impl ControllerSync {
             inner: Arc::new(ControllerSyncInner {
                 kind,
                 store: Box::new(store),
+                ready,
                 has_event_stream,
                 tracking: AtomicBool::new(true),
                 clock: AtomicU64::new(1),
@@ -111,6 +198,14 @@ impl ControllerSync {
                 notify: Notify::new(),
             }),
         }
+    }
+
+    pub fn reflector_ready(&self) -> ReflectorReady {
+        self.inner.ready.clone()
+    }
+
+    pub fn is_reflector_ready(&self) -> bool {
+        self.inner.ready.is_ready()
     }
 
     pub fn kind(&self) -> &'static str {
@@ -231,7 +326,7 @@ impl ControllerSync {
         &self,
     ) -> Result<HashSet<(Option<String>, String)>, SyncError> {
         self.inner
-            .store
+            .ready
             .wait_until_ready()
             .await
             .map_err(|_| SyncError::ReflectorClosed(self.inner.kind))?;
@@ -549,18 +644,22 @@ pub fn is_not_found(err: &ReconcileError) -> bool {
 /// compiled config kept every route ever created (seen 2026-09-07: 180 routes
 /// compiled for a suite that has ~30 live at any time). `touched_objects`
 /// includes deletes, so a deletion is evicted as soon as the watch reports it.
-pub fn controller<K>(client: &kube::Client) -> Controller<K>
+pub fn controller<K>(client: &kube::Client) -> (Controller<K>, ReflectorReady)
 where
     K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
 {
     let (reader, writer) = reflector::store::<K>();
-    let stream = reflector::reflector(
-        writer,
-        watcher(Api::<K>::all(client.clone()), watcher::Config::default()),
+    let (stream, ready) = track_reflector_ready(
+        reflector::reflector(
+            writer,
+            watcher(Api::<K>::all(client.clone()), watcher::Config::default()),
+        )
+        .default_backoff(),
+    );
+    (
+        Controller::for_stream(stream.touched_objects(), reader),
+        ready,
     )
-    .default_backoff()
-    .touched_objects();
-    Controller::for_stream(stream, reader)
 }
 
 /// The controller for a Gateway API kind: [`controller`] plus a filter that
@@ -578,20 +677,20 @@ where
 /// `generation` is maintained: core kinds without a status subresource
 /// (Service, EndpointSlice, Secret, ConfigMap, Namespace) never bump it, and
 /// the filter would swallow their data changes; they keep [`controller`].
-pub fn spec_controller<K>(client: &kube::Client) -> Controller<K>
+pub fn spec_controller<K>(client: &kube::Client) -> (Controller<K>, ReflectorReady)
 where
     K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
 {
     let (reader, writer) = reflector::store::<K>();
-    let stream = spec_changes(
+    let (stream, ready) = track_reflector_ready(
         reflector::reflector(
             writer,
             watcher(Api::<K>::all(client.clone()), watcher::Config::default()),
         )
         .default_backoff(),
-    )
-    .touched_objects();
-    Controller::for_stream(stream, reader)
+    );
+    let stream = spec_changes(stream).touched_objects();
+    (Controller::for_stream(stream, reader), ready)
 }
 
 /// What a reconcile can observe change on an object short of its spec:
@@ -686,7 +785,7 @@ where
     Fut: Future<Output = Result<Action, ReconcileError>> + Send + 'static,
 {
     let reader = ctrl.store();
-    let reader_for_shutdown = reader.clone();
+    let sync_for_shutdown = sync.clone();
     let graceful_trigger = shutdown.graceful_token();
     let ctrl = ctrl.graceful_shutdown_on(async move {
         graceful_trigger.cancelled().await;
@@ -786,12 +885,13 @@ where
                 shutdown.graceful_cancelled().await;
                 // If the reflector store never completed initial sync (e.g. an
                 // uninstalled optional CRD or SIGTERM during startup), kube-runtime's
-                // Runner remains blocked on `store.wait_until_ready()` because
-                // `TakeUntil` keeps the reflector Writer alive. Since this runs in
-                // the same task as `run_fut` and `TakeUntil` checks the trigger
-                // before polling the inner stream, an unready store here guarantees
-                // zero reconciliations were started or can start.
-                if reader_for_shutdown.wait_until_ready().now_or_never().is_none() {
+                // Runner remains blocked waiting for initial store readiness because
+                // `TakeUntil` keeps the reflector Writer alive. Reading our own
+                // watch-backed ReflectorReady flag avoids touching kube-runtime's
+                // shared oneshot while guaranteeing zero reconciliations were started
+                // or can start because TakeUntil checks the trigger before polling
+                // the inner stream in this same task.
+                if !sync_for_shutdown.is_reflector_ready() {
                     return;
                 }
                 std::future::pending::<()>().await;
@@ -809,6 +909,7 @@ where
 pub fn spawn<K, R, Fut>(
     kind: &'static str,
     ctrl: Controller<K>,
+    ready: ReflectorReady,
     reconcile: R,
     ctx: Arc<ReconcileContext>,
     gone: Option<Gone>,
@@ -818,7 +919,7 @@ where
     R: Fn(Arc<K>, Arc<ReconcileContext>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Action, ReconcileError>> + Send + 'static,
 {
-    let sync = ControllerSync::new(kind, ctrl.store(), false);
+    let sync = ControllerSync::new(kind, ctrl.store(), ready, false);
     let reader = spawn_with_sync(kind, ctrl, reconcile, ctx, gone, sync.clone());
     (reader, sync)
 }
@@ -828,6 +929,7 @@ where
 pub fn spawn_shutdown<K, R, Fut>(
     kind: &'static str,
     ctrl: Controller<K>,
+    ready: ReflectorReady,
     reconcile: R,
     ctx: Arc<ReconcileContext>,
     gone: Option<Gone>,
@@ -838,7 +940,7 @@ where
     R: Fn(Arc<K>, Arc<ReconcileContext>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Action, ReconcileError>> + Send + 'static,
 {
-    let sync = ControllerSync::new(kind, ctrl.store(), false);
+    let sync = ControllerSync::new(kind, ctrl.store(), ready, false);
     let (reader, handle) =
         spawn_with_sync_shutdown(kind, ctrl, reconcile, ctx, gone, sync.clone(), shutdown);
     (reader, sync, handle)
@@ -1053,5 +1155,149 @@ mod tests {
         assert!(is_not_found(&api_error(404, "NotFound")));
         assert!(!is_not_found(&api_error(409, "Conflict")));
         assert!(!is_not_found(&ReconcileError::MissingField("x".into())));
+    }
+
+    fn dummy_test_client() -> kube::Client {
+        let svc = tower::service_fn(|req: http::Request<kube::client::Body>| async move {
+            panic!(
+                "unexpected HTTP request in registry test: {} {}",
+                req.method(),
+                req.uri().path()
+            );
+            #[allow(unreachable_code)]
+            Ok::<http::Response<kube::client::Body>, std::convert::Infallible>(http::Response::new(
+                kube::client::Body::empty(),
+            ))
+        });
+        kube::Client::new(svc, "default")
+    }
+
+    #[tokio::test]
+    async fn concurrent_promotion_prune_and_controller_all_wake_on_empty_init_done() {
+        use crate::gateway_types::Gateway;
+        use futures::SinkExt;
+
+        let (reader, writer) = reflector::store::<Gateway>();
+        let (mut event_tx, event_rx) =
+            futures::channel::mpsc::unbounded::<Result<watcher::Event<Gateway>, watcher::Error>>();
+        let (tracked, ready) = track_reflector_ready(reflector::reflector(writer, event_rx));
+        let ctrl = Controller::for_stream(tracked.touched_objects(), reader);
+
+        let shutdown = crate::health::LeaderShutdown::new();
+        let (reconciled_tx, mut reconciled_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (_reader, sync, ctrl_handle) = spawn_shutdown(
+            "Gateway",
+            ctrl,
+            ready.clone(),
+            move |obj: Arc<Gateway>, _ctx: Arc<ReconcileContext>| {
+                let tx = reconciled_tx.clone();
+                async move {
+                    let _ = tx.send(obj.name_any());
+                    Ok(Action::await_change())
+                }
+            },
+            Arc::new(ReconcileContext {
+                store: Arc::new(ConfigStore::new()),
+                client: dummy_test_client(),
+            }),
+            None,
+            shutdown.clone(),
+        );
+
+        let sync_promo = sync.clone();
+        let promo_task = tokio::spawn(async move { sync_promo.wait_reflector_ready().await });
+        let prune_ready = sync.reflector_ready();
+        let prune_task = tokio::spawn(async move { prune_ready.wait_until_ready().await });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        event_tx.send(Ok(watcher::Event::Init)).await.unwrap();
+        event_tx.send(Ok(watcher::Event::InitDone)).await.unwrap();
+
+        let initial_keys = tokio::time::timeout(Duration::from_secs(1), promo_task)
+            .await
+            .expect("promotion task must wake on empty InitDone")
+            .unwrap()
+            .expect("promotion must succeed");
+        assert!(initial_keys.is_empty());
+
+        tokio::time::timeout(Duration::from_secs(1), prune_task)
+            .await
+            .expect("prune task must wake on empty InitDone")
+            .unwrap()
+            .expect("prune must succeed");
+
+        let gw: Gateway = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": { "namespace": "default", "name": "gw-next" },
+            "spec": { "gatewayClassName": "minkgw", "listeners": [] }
+        }))
+        .unwrap();
+        event_tx.send(Ok(watcher::Event::Apply(gw))).await.unwrap();
+
+        let reconciled = tokio::time::timeout(Duration::from_secs(1), reconciled_rx.recv())
+            .await
+            .expect("kube-runtime Runner must wake after InitDone and reconcile Apply")
+            .expect("reconcile channel must remain open");
+        assert_eq!(reconciled, "gw-next");
+
+        shutdown.cancel_graceful();
+        tokio::time::timeout(Duration::from_secs(1), ctrl_handle)
+            .await
+            .expect("controller handle must stop on graceful shutdown")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reflector_ready_propagates_writer_closed_before_init_done() {
+        use crate::gateway_types::Gateway;
+
+        let (reader, writer) = reflector::store::<Gateway>();
+        let (event_tx, event_rx) =
+            futures::channel::mpsc::unbounded::<Result<watcher::Event<Gateway>, watcher::Error>>();
+        let (tracked, ready) = track_reflector_ready(reflector::reflector(writer, event_rx));
+        let ctrl = Controller::for_stream(tracked.touched_objects(), reader);
+
+        let shutdown = crate::health::LeaderShutdown::new();
+        let (_reader, sync, ctrl_handle) = spawn_shutdown(
+            "Gateway",
+            ctrl,
+            ready.clone(),
+            move |_obj: Arc<Gateway>, _ctx: Arc<ReconcileContext>| async {
+                Ok(Action::await_change())
+            },
+            Arc::new(ReconcileContext {
+                store: Arc::new(ConfigStore::new()),
+                client: dummy_test_client(),
+            }),
+            None,
+            shutdown.clone(),
+        );
+
+        let sync_promo = sync.clone();
+        let promo_task = tokio::spawn(async move { sync_promo.wait_reflector_ready().await });
+        let prune_task = tokio::spawn(async move { ready.wait_until_ready().await });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(event_tx);
+
+        let promo_res = tokio::time::timeout(Duration::from_secs(1), promo_task)
+            .await
+            .expect("promotion task must wake when reflector closes")
+            .unwrap();
+        assert_eq!(promo_res, Err(SyncError::ReflectorClosed("Gateway")));
+
+        let prune_res = tokio::time::timeout(Duration::from_secs(1), prune_task)
+            .await
+            .expect("prune task must wake when reflector closes")
+            .unwrap();
+        assert_eq!(prune_res, Err(ReflectorClosedError));
+
+        shutdown.cancel_forceful();
+        tokio::time::timeout(Duration::from_secs(1), ctrl_handle)
+            .await
+            .expect("controller handle must stop")
+            .unwrap();
     }
 }

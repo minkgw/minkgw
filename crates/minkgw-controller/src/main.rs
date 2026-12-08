@@ -179,9 +179,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the dependency is a Kubernetes object we do not otherwise reconcile in
     // order (ConfigMap, Secret, the dataplane's EndpointSlice), wrapped in
     // `cache_then` so the cache is written before the dependent runs.
+    let (gc_ctrl, gc_ready) = spec_controller::<GatewayClass>(&client);
     let (gc_reader, gc_sync, gc_handle) = spawn_shutdown(
         "GatewayClass",
-        spec_controller::<GatewayClass>(&client),
+        gc_ctrl,
+        gc_ready,
         reconcile_gateway_class,
         ctx.clone(),
         Some(Arc::new(
@@ -198,7 +200,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // dataplane Service (address publication); everything else (class, routes,
     // ListenerSets, Programmed acks, ReferenceGrants, Namespace labels) arrives
     // as store events.
-    let gw_ctrl = spec_controller::<Gateway>(&client)
+    let (gw_ctrl, gw_ready) = spec_controller::<Gateway>(&client);
+    let gw_ctrl = gw_ctrl
         .owns(Api::<Service>::all(client.clone()), Default::default())
         .owns(
             Api::<k8s_openapi::api::apps::v1::Deployment>::all(client.clone()),
@@ -208,7 +211,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gw_reader_for_secret = gw_ctrl.store();
     let gw_reader_for_eps = gw_ctrl.store();
     let gw_reader_for_events = gw_ctrl.store();
-    let gw_sync = ControllerSync::new("Gateway", gw_reader_for_events.clone(), true);
+    let gw_sync = ControllerSync::new("Gateway", gw_reader_for_events.clone(), gw_ready, true);
     let gw_event_store = ctx.store.clone();
     let gw_ctrl = gw_ctrl
         .watches(
@@ -300,9 +303,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     leader_tasks.push(gw_handle);
 
-    let ls_ctrl = spec_controller::<ListenerSet>(&client);
+    let (ls_ctrl, ls_ready) = spec_controller::<ListenerSet>(&client);
     let ls_event_reader = ls_ctrl.store();
-    let ls_sync = ControllerSync::new("ListenerSet", ls_event_reader.clone(), true);
+    let ls_sync = ControllerSync::new("ListenerSet", ls_event_reader.clone(), ls_ready, true);
     let ls_ctrl = ls_ctrl.reconcile_on(on_events_tracked(
         &ctx.store,
         ls_event_reader,
@@ -401,9 +404,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Caches the routes, Gateways and ListenerSets read from: each publishes
     // its own event on change.
+    let (ns_ctrl, ns_ready) = controller::<k8s_openapi::api::core::v1::Namespace>(&client);
     let (_ns_reader, ns_sync, ns_handle) = spawn_shutdown(
         "Namespace",
-        controller::<k8s_openapi::api::core::v1::Namespace>(&client),
+        ns_ctrl,
+        ns_ready,
         reconcile_namespace,
         ctx.clone(),
         Some(Arc::new(
@@ -414,9 +419,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         leader_shutdown.clone(),
     );
     leader_tasks.push(ns_handle);
+    let (rg_ctrl, rg_ready) = spec_controller::<ReferenceGrant>(&client);
     let (rg_reader, rg_sync, rg_handle) = spawn_shutdown(
         "ReferenceGrant",
-        spec_controller::<ReferenceGrant>(&client),
+        rg_ctrl,
+        rg_ready,
         reconcile_reference_grant,
         ctx.clone(),
         Some(Arc::new(
@@ -442,18 +449,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // slice name, so deleted slices are reconciled away by the periodic prune of
     // `store.endpoints` against live Services (below) and by the reconciler
     // storing an empty set when the slice reports none.
+    let (eps_ctrl, eps_ready) = controller::<EndpointSlice>(&client);
     let (_eps_reader, eps_sync, eps_handle) = spawn_shutdown(
         "EndpointSlice",
-        controller::<EndpointSlice>(&client),
+        eps_ctrl,
+        eps_ready,
         reconcile_endpointslice,
         ctx.clone(),
         None,
         leader_shutdown.clone(),
     );
     leader_tasks.push(eps_handle);
+    let (svc_ctrl, svc_ready) = controller::<Service>(&client);
     let (_svc_reader, svc_sync, svc_handle) = spawn_shutdown(
         "Service",
-        controller::<Service>(&client),
+        svc_ctrl,
+        svc_ready,
         reconcile_service,
         ctx.clone(),
         Some(Arc::new(
@@ -468,10 +479,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // BackendTLSPolicy: re-run when the ConfigMap holding its CA changes, and
     // (as store events) on acks, siblings, and routes using its target Service
     // (ancestors).
-    let btls_ctrl = spec_controller::<BackendTLSPolicy>(&client);
+    let (btls_ctrl, btls_ready) = spec_controller::<BackendTLSPolicy>(&client);
     let btls_cm_reader = btls_ctrl.store();
     let btls_event_reader = btls_ctrl.store();
-    let btls_sync = ControllerSync::new("BackendTLSPolicy", btls_event_reader.clone(), true);
+    let btls_sync = ControllerSync::new(
+        "BackendTLSPolicy",
+        btls_event_reader.clone(),
+        btls_ready,
+        true,
+    );
     let btls_ctrl = btls_ctrl
         .watches(
             Api::<k8s_openapi::api::core::v1::ConfigMap>::all(client.clone()),
@@ -508,9 +524,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     leader_tasks.push(btls_handle);
 
+    let (cm_ctrl, cm_ready) = controller::<k8s_openapi::api::core::v1::ConfigMap>(&client);
     let (cm_reader, cm_sync, cm_handle) = spawn_shutdown(
         "ConfigMap",
-        controller::<k8s_openapi::api::core::v1::ConfigMap>(&client),
+        cm_ctrl,
+        cm_ready,
         reconcile_configmap,
         ctx.clone(),
         Some(Arc::new(
@@ -525,9 +543,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         leader_shutdown.clone(),
     );
     leader_tasks.push(cm_handle);
+    let (secret_ctrl, secret_ready) = controller::<Secret>(&client);
     let (secret_reader, secret_sync, secret_handle) = spawn_shutdown(
         "Secret",
-        controller::<Secret>(&client),
+        secret_ctrl,
+        secret_ready,
         reconcile_secret,
         ctx.clone(),
         Some(Arc::new(
@@ -581,6 +601,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             secrets: secret_reader,
             config_maps: cm_reader,
             gateway_classes: gc_reader,
+            readiness: vec![
+                promo_syncs.http_route.reflector_ready(),
+                promo_syncs.gateway.reflector_ready(),
+                promo_syncs.listener_set.reflector_ready(),
+                promo_syncs.reference_grant.reflector_ready(),
+                promo_syncs.grpc_route.reflector_ready(),
+                promo_syncs.tls_route.reflector_ready(),
+                promo_syncs.tcp_route.reflector_ready(),
+                promo_syncs.udp_route.reflector_ready(),
+                promo_syncs.backend_tls_policy.reflector_ready(),
+                promo_syncs.secret.reflector_ready(),
+                promo_syncs.config_map.reflector_ready(),
+                promo_syncs.gateway_class.reflector_ready(),
+            ],
         };
         let prune_handle = tokio::spawn(async move {
             // Never prune against a cache that has not finished its initial
@@ -1003,6 +1037,7 @@ struct PruneReaders {
     secrets: kube::runtime::reflector::Store<Secret>,
     config_maps: kube::runtime::reflector::Store<k8s_openapi::api::core::v1::ConfigMap>,
     gateway_classes: kube::runtime::reflector::Store<GatewayClass>,
+    readiness: Vec<registry::ReflectorReady>,
 }
 
 /// Live (namespace, name) pairs from a reflector store.
@@ -1059,19 +1094,10 @@ fn prune_map<V>(
 }
 
 impl PruneReaders {
-    async fn wait_until_ready(&self) -> Result<(), kube::runtime::reflector::store::WriterDropped> {
-        self.http_routes.wait_until_ready().await?;
-        self.gateways.wait_until_ready().await?;
-        self.listener_sets.wait_until_ready().await?;
-        self.reference_grants.wait_until_ready().await?;
-        self.grpc_routes.wait_until_ready().await?;
-        self.tls_routes.wait_until_ready().await?;
-        self.tcp_routes.wait_until_ready().await?;
-        self.udp_routes.wait_until_ready().await?;
-        self.backend_tls_policies.wait_until_ready().await?;
-        self.secrets.wait_until_ready().await?;
-        self.config_maps.wait_until_ready().await?;
-        self.gateway_classes.wait_until_ready().await?;
+    async fn wait_until_ready(&self) -> Result<(), registry::ReflectorClosedError> {
+        for ready in &self.readiness {
+            ready.wait_until_ready().await?;
+        }
         Ok(())
     }
 
@@ -1556,9 +1582,9 @@ fn route_controller<K>(
 where
     K: RouteRefs + std::fmt::Debug + serde::de::DeserializeOwned,
 {
-    let ctrl = spec_controller::<K>(client);
+    let (ctrl, ready) = spec_controller::<K>(client);
     let reader = ctrl.store();
-    let sync = ControllerSync::new(kind, reader.clone(), true);
+    let sync = ControllerSync::new(kind, reader.clone(), ready, true);
     let ctrl = ctrl.reconcile_on(on_events_tracked(
         store,
         reader,
@@ -1737,25 +1763,62 @@ mod tests {
         assert!(gateways_for_endpointslice(&eps_long, Vec::new).is_empty());
     }
 
-    struct TestWriters {
-        gateway_class: kube::runtime::reflector::store::Writer<GatewayClass>,
-        gateway: kube::runtime::reflector::store::Writer<Gateway>,
-        http_route: kube::runtime::reflector::store::Writer<HTTPRoute>,
-        namespace: kube::runtime::reflector::store::Writer<k8s_openapi::api::core::v1::Namespace>,
-        service: kube::runtime::reflector::store::Writer<Service>,
-        endpoint_slice: kube::runtime::reflector::store::Writer<EndpointSlice>,
-        secret: kube::runtime::reflector::store::Writer<Secret>,
-        config_map: kube::runtime::reflector::store::Writer<k8s_openapi::api::core::v1::ConfigMap>,
-        listener_set: kube::runtime::reflector::store::Writer<ListenerSet>,
-        reference_grant: kube::runtime::reflector::store::Writer<ReferenceGrant>,
-        grpc_route: kube::runtime::reflector::store::Writer<GRPCRoute>,
-        tls_route: kube::runtime::reflector::store::Writer<TLSRoute>,
-        tcp_route: kube::runtime::reflector::store::Writer<TCPRoute>,
-        udp_route: kube::runtime::reflector::store::Writer<UDPRoute>,
-        backend_tls_policy: kube::runtime::reflector::store::Writer<BackendTLSPolicy>,
+    struct TestReflectorWriter<K: 'static + Clone + kube::runtime::reflector::Lookup>
+    where
+        K::DynamicType: Eq + std::hash::Hash + Clone,
+    {
+        writer: kube::runtime::reflector::store::Writer<K>,
+        notifier: registry::ReflectorReadyNotifier,
     }
 
-    fn mark_writer_ready<K>(w: &mut kube::runtime::reflector::store::Writer<K>, items: &[K])
+    impl<K: 'static + Clone + kube::runtime::reflector::Lookup> TestReflectorWriter<K>
+    where
+        K::DynamicType: Eq + std::hash::Hash + Clone,
+    {
+        fn new() -> (
+            Self,
+            kube::runtime::reflector::Store<K>,
+            registry::ReflectorReady,
+        )
+        where
+            K::DynamicType: Default,
+        {
+            let (reader, writer) = kube::runtime::reflector::store::<K>();
+            let (notifier, ready) = registry::ReflectorReady::pair();
+            (Self { writer, notifier }, reader, ready)
+        }
+
+        fn as_reader(&self) -> kube::runtime::reflector::Store<K> {
+            self.writer.as_reader()
+        }
+
+        fn apply_watcher_event(&mut self, event: &kube::runtime::watcher::Event<K>) {
+            self.writer.apply_watcher_event(event);
+            if matches!(event, kube::runtime::watcher::Event::InitDone) {
+                self.notifier.mark_ready();
+            }
+        }
+    }
+
+    struct TestWriters {
+        gateway_class: TestReflectorWriter<GatewayClass>,
+        gateway: TestReflectorWriter<Gateway>,
+        http_route: TestReflectorWriter<HTTPRoute>,
+        namespace: TestReflectorWriter<k8s_openapi::api::core::v1::Namespace>,
+        service: TestReflectorWriter<Service>,
+        endpoint_slice: TestReflectorWriter<EndpointSlice>,
+        secret: TestReflectorWriter<Secret>,
+        config_map: TestReflectorWriter<k8s_openapi::api::core::v1::ConfigMap>,
+        listener_set: TestReflectorWriter<ListenerSet>,
+        reference_grant: TestReflectorWriter<ReferenceGrant>,
+        grpc_route: TestReflectorWriter<GRPCRoute>,
+        tls_route: TestReflectorWriter<TLSRoute>,
+        tcp_route: TestReflectorWriter<TCPRoute>,
+        udp_route: TestReflectorWriter<UDPRoute>,
+        backend_tls_policy: TestReflectorWriter<BackendTLSPolicy>,
+    }
+
+    fn mark_writer_ready<K>(w: &mut TestReflectorWriter<K>, items: &[K])
     where
         K: 'static + kube::runtime::reflector::Lookup + Clone,
         K::DynamicType: Eq + std::hash::Hash + Clone,
@@ -1771,9 +1834,8 @@ mod tests {
         fn new() -> (Self, PromotionSyncs) {
             macro_rules! pair {
                 ($ty:ty, $kind:expr, $track:expr) => {{
-                    let writer = kube::runtime::reflector::store::Writer::<$ty>::default();
-                    let reader = writer.as_reader();
-                    let sync = ControllerSync::new($kind, reader, $track);
+                    let (writer, reader, ready) = TestReflectorWriter::<$ty>::new();
+                    let sync = ControllerSync::new($kind, reader, ready, $track);
                     (writer, sync)
                 }};
             }
@@ -3352,7 +3414,7 @@ mod tests {
     fn prune_emits_configmap_and_secret_events_once_per_removed_key() {
         let store = ConfigStore::new();
         let (_, mut events) = store.subscribe_sequenced_events();
-        let (mut writers, _syncs) = TestWriters::new();
+        let (mut writers, syncs) = TestWriters::new();
         let readers = PruneReaders {
             http_routes: writers.http_route.as_reader(),
             gateways: writers.gateway.as_reader(),
@@ -3366,6 +3428,20 @@ mod tests {
             secrets: writers.secret.as_reader(),
             config_maps: writers.config_map.as_reader(),
             gateway_classes: writers.gateway_class.as_reader(),
+            readiness: vec![
+                syncs.http_route.reflector_ready(),
+                syncs.gateway.reflector_ready(),
+                syncs.listener_set.reflector_ready(),
+                syncs.reference_grant.reflector_ready(),
+                syncs.grpc_route.reflector_ready(),
+                syncs.tls_route.reflector_ready(),
+                syncs.tcp_route.reflector_ready(),
+                syncs.udp_route.reflector_ready(),
+                syncs.backend_tls_policy.reflector_ready(),
+                syncs.secret.reflector_ready(),
+                syncs.config_map.reflector_ready(),
+                syncs.gateway_class.reflector_ready(),
+            ],
         };
         writers.mark_all_ready();
 
@@ -4278,8 +4354,8 @@ mod tests {
             Ok(watcher::Event::InitDone),
         ])
         .chain(futures::stream::pending());
-        let touched = reflector(writer, ev_stream).touched_objects();
-        let ctrl = kube::runtime::Controller::for_stream(touched, reader);
+        let (tracked, ready) = registry::track_reflector_ready(reflector(writer, ev_stream));
+        let ctrl = kube::runtime::Controller::for_stream(tracked.touched_objects(), reader);
 
         let ctx = Arc::new(ReconcileContext {
             store: Arc::new(ConfigStore::new()),
@@ -4289,6 +4365,7 @@ mod tests {
         let (_gw_reader, _gw_sync, gw_handle) = spawn_shutdown(
             "Gateway",
             ctrl,
+            ready,
             |_obj: Arc<Gateway>, ctx: Arc<ReconcileContext>| async move {
                 let api: kube::Api<Gateway> = kube::Api::namespaced(ctx.client.clone(), "default");
                 let pp = kube::api::PatchParams::default();
@@ -4505,12 +4582,11 @@ mod tests {
         let grpc_shutdown = health::ShutdownToken::new();
 
         let (reader, writer) = reflector::store::<Gateway>();
-        let stream = reflector(
+        let (tracked, ready) = registry::track_reflector_ready(reflector(
             writer,
             futures::stream::pending::<Result<watcher::Event<Gateway>, watcher::Error>>(),
-        )
-        .touched_objects();
-        let ctrl = kube::runtime::Controller::for_stream(stream, reader);
+        ));
+        let ctrl = kube::runtime::Controller::for_stream(tracked.touched_objects(), reader);
 
         let ctx = Arc::new(ReconcileContext {
             store: Arc::new(ConfigStore::new()),
@@ -4519,6 +4595,7 @@ mod tests {
         let (_udp_reader, _udp_sync, udp_handle) = spawn_shutdown(
             "UDPRoute",
             ctrl,
+            ready,
             |_obj: Arc<Gateway>, _ctx: Arc<ReconcileContext>| async { Ok(Action::await_change()) },
             ctx,
             None,
