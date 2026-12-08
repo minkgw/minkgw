@@ -591,7 +591,9 @@ class TimestampedClusterIpLoadRunner:
                 self._send_one()
                 self._record_ok(ts)
             except Exception as exc:
-                self._record_err(ts, f"{type(exc).__name__}: {exc}")
+                elapsed = time.monotonic() - ts
+                offset = ts - (self._started_at or ts)
+                self._record_err(ts, f"t+{offset:.2f}s (dur={elapsed:.2f}s) {type(exc).__name__}: {exc}")
             if self._stop_event.wait(self.interval_secs):
                 break
 
@@ -787,6 +789,32 @@ def _http_gateway_get(cluster_ip: str, path: str) -> tuple[int, dict[str, str], 
         resp = conn.getresponse()
         headers = {k.lower(): v for k, v in resp.getheaders()}
         return resp.status, headers, resp.read()
+
+
+def _wait_clusterip_settled(
+    cluster_ip: str,
+    *,
+    consecutive_ok: int = 10,
+    settle_secs: float = 2.0,
+    timeout: float = 30.0,
+) -> None:
+    """Sleep `settle_secs` and verify `consecutive_ok` clean HTTP 200 responses through `cluster_ip`."""
+    if settle_secs > 0:
+        time.sleep(settle_secs)
+
+    def _probe_batch() -> None:
+        for _ in range(consecutive_ok):
+            status, _, body = _http_gateway_get(cluster_ip, "/")
+            assert status == 200, f"GET / -> HTTP {status}: {body[:200]!r}"
+            payload = json.loads(body)
+            assert payload.get("service") == BACKEND_NAME, f"unexpected echo payload: {payload!r}"
+
+    assert_eventually(
+        f"ClusterIP {cluster_ip} settled ({consecutive_ok} consecutive HTTP 200)",
+        _probe_batch,
+        timeout=timeout,
+        interval=0.5,
+    )
 
 
 def _helm_install_baseline(
@@ -1013,6 +1041,39 @@ def _delete_namespace(ns: str, *, verbose: bool) -> None:
     if verbose:
         print(f"==> Deleting namespace {ns}...", flush=True)
     _run_cmd(["kubectl", "delete", "namespace", ns, "--ignore-not-found", "--wait=true"], check=False)
+
+
+def _dump_namespace_diagnostics(ns: str) -> None:
+    """Capture dataplane pod logs and namespace resources before cleanup removes them."""
+    print(f"==> Capturing pre-cleanup diagnostics for namespace {ns}...", flush=True)
+    for label, cmd in (
+        (
+            "namespace resources",
+            ["kubectl", "get", "deploy,pods,svc,endpointslices,pdb,hpa", "-n", ns, "-o", "wide"],
+        ),
+        (
+            "namespace events",
+            ["kubectl", "get", "events", "-n", ns, "--sort-by=.lastTimestamp"],
+        ),
+        (
+            "dataplane pod logs",
+            [
+                "kubectl",
+                "logs",
+                "-n",
+                ns,
+                "-l",
+                f"gateway.networking.k8s.io/gateway-name={GATEWAY_NAME}",
+                "--tail=100",
+            ],
+        ),
+    ):
+        proc = _run_cmd(cmd, check=False)
+        print(f"--- {label} (rc={proc.returncode}) ---", flush=True)
+        if proc.stdout:
+            print(proc.stdout.rstrip(), flush=True)
+        if proc.stderr:
+            print(proc.stderr.rstrip(), flush=True)
 
 
 def _assert_completion_gate(
@@ -1271,6 +1332,16 @@ def run_suite(args: argparse.Namespace) -> None:
             timeout=120.0,
         )
         dp_targets_target = [(p["metadata"]["name"], p["status"]["podIP"]) for p in target_dp_pods]
+
+        def _grpc_connected() -> None:
+            for name, ip in dp_targets_target:
+                txt = _fetch_http_text(ip, 9090, "/metrics")
+                val = parse_prometheus_gauge(txt, "grpc_stream_connected")
+                assert val == 1.0, f"target pod {name} grpc_stream_connected={val} != 1"
+
+        assert_eventually("target dataplanes connected to controller gRPC", _grpc_connected, timeout=60.0)
+        _wait_clusterip_settled(cluster_ip)
+
         load_restart = TimestampedClusterIpLoadRunner(cluster_ip, path="/")
         poller_restart = ReadyzPoller(dp_targets_target, skip_terminating=False)
         poller_restart.start()
@@ -1554,6 +1625,9 @@ def run_suite(args: argparse.Namespace) -> None:
         status, _, _ = _http_gateway_get(cluster_ip, "/")
         assert status == 200, f"expected GET / -> 200 after Scenario 3, got HTTP {status}"
         print("[Scenario 3 manageReplicas & HPA] PASSED", flush=True)
+    except Exception:
+        _dump_namespace_diagnostics(APP_NS)
+        raise
     finally:
         _delete_namespace(APP_NS, verbose=verbose)
 

@@ -361,6 +361,23 @@ config_last_update_timestamp 1765180000
             finally:
                 srv.shutdown()
 
+    def test_wait_clusterip_settled_retries_until_consecutive_ok(self) -> None:
+        calls = {"n": 0}
+        body = json.dumps({"service": ha_u.BACKEND_NAME}).encode("utf-8")
+
+        def fake_get(_ip: str, _path: str) -> tuple[int, dict[str, str], bytes]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise TimeoutError("stale iptables endpoint")
+            return 200, {}, body
+
+        with (
+            mock.patch.object(ha_u, "_http_gateway_get", side_effect=fake_get),
+            mock.patch.object(ha_u.time, "sleep"),
+        ):
+            ha_u._wait_clusterip_settled("10.43.0.10", consecutive_ok=3, settle_secs=1.0, timeout=5.0)
+        self.assertEqual(calls["n"], 4)
+
     def test_parse_args_and_cli_flags(self) -> None:
         args = ha_u.parse_args(
             [
