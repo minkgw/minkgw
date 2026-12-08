@@ -10,6 +10,7 @@ import socketserver
 import sys
 import threading
 import unittest
+from unittest import mock
 
 E2E_DIR = pathlib.Path(__file__).resolve().parent
 if str(E2E_DIR) not in sys.path:
@@ -113,7 +114,24 @@ class UpgradeAndFailoverTests(unittest.TestCase):
         post = ha_u.render_post_failover_manifests()
         self.assertEqual(post["kind"], "HTTPRoute")
         self.assertEqual(post["metadata"]["name"], ha_u.POST_FAILOVER_ROUTE_NAME)
-        self.assertEqual(post["spec"]["rules"][0]["matches"][0]["path"]["value"], "/post-failover")
+        post_rule = post["spec"]["rules"][0]
+        self.assertEqual(post_rule["matches"][0]["path"]["value"], "/post-failover")
+        self.assertEqual(
+            post_rule["filters"],
+            [
+                {
+                    "type": "ResponseHeaderModifier",
+                    "responseHeaderModifier": {
+                        "set": [
+                            {
+                                "name": ha_u.POST_FAILOVER_HEADER_NAME,
+                                "value": ha_u.POST_FAILOVER_HEADER_VALUE,
+                            }
+                        ]
+                    },
+                }
+            ],
+        )
 
     def test_verify_completion_gate_pass_and_failure_modes(self) -> None:
         base = _sample_gate_inputs()
@@ -281,6 +299,68 @@ config_last_update_timestamp 1765180000
             finally:
                 srv.shutdown()
 
+    def test_get_dataplane_deployment_requests_managed_fields(self) -> None:
+        fake_dep = {"metadata": {"name": "minkgw-upgrade-gw-abcd", "managedFields": []}}
+        with mock.patch.object(ha_u, "_kubectl_json", return_value={"items": [fake_dep]}) as m:
+            dep = ha_u._get_dataplane_deployment()
+        self.assertEqual(dep, fake_dep)
+        called_args = m.call_args[0][0]
+        self.assertIn("--show-managed-fields", called_args)
+
+    def test_readyz_poller_skip_terminating_handles_termination_race(self) -> None:
+        status_code = {"val": 200}
+        terminating = {"pod-term": False, "pod-live": False}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                code = status_code["val"]
+                self.send_response(code)
+                self.end_headers()
+                self.wfile.write(b"ok" if code == 200 else b"unready")
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                pass
+
+        with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler) as srv:
+            srv.daemon_threads = True
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                # 1. Flip pod-term to 503 AND terminating=True mid-flight -> discarded, pod retired.
+                poller = ha_u.ReadyzPoller(
+                    [("pod-term", "127.0.0.1")],
+                    port=port,
+                    interval_secs=0.02,
+                    skip_terminating=True,
+                    is_pod_terminating=lambda name: terminating.get(name, False),
+                )
+                poller.start()
+                poller._stop_event.wait(0.08)
+                terminating["pod-term"] = True
+                status_code["val"] = 503
+                poller._stop_event.wait(0.08)
+                stats = poller.stop()
+                self.assertGreaterEqual(stats.total_polls, 1)
+                self.assertEqual(stats.non_200_polls, 0)
+
+                # 2. Genuine 503 dip while is_pod_terminating=False IS recorded.
+                status_code["val"] = 503
+                poller_live = ha_u.ReadyzPoller(
+                    [("pod-live", "127.0.0.1")],
+                    port=port,
+                    interval_secs=0.02,
+                    skip_terminating=True,
+                    is_pod_terminating=lambda _name: False,
+                )
+                poller_live.start()
+                poller_live._stop_event.wait(0.1)
+                live_stats = poller_live.stop()
+                self.assertGreaterEqual(live_stats.total_polls, 2)
+                self.assertEqual(live_stats.non_200_polls, live_stats.total_polls)
+            finally:
+                srv.shutdown()
+
     def test_parse_args_and_cli_flags(self) -> None:
         args = ha_u.parse_args(
             [
@@ -304,6 +384,7 @@ config_last_update_timestamp 1765180000
         )
         self.assertEqual(args.baseline_version, "0.5.0")
         self.assertEqual(args.idle_seconds, 125.0)
+        self.assertEqual(args.max_upgrade_readyz_dip_secs, 25.0)
         self.assertTrue(args.verbose)
 
 

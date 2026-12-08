@@ -47,6 +47,8 @@ APP_NS = "ha-upgrade-e2e"
 GATEWAY_NAME = "upgrade-gw"
 ROUTE_NAME = "upgrade-route"
 POST_FAILOVER_ROUTE_NAME = "post-failover-route"
+POST_FAILOVER_HEADER_NAME = "X-Post-Failover-Route"
+POST_FAILOVER_HEADER_VALUE = "active"
 BACKEND_NAME = "echo-upgrade"
 GATEWAY_CLASS = "minkgw"
 CONTROLLER_NAME = "github.com/minkgw/minkgw"
@@ -260,6 +262,19 @@ def render_post_failover_manifests() -> dict[str, Any]:
             "rules": [
                 {
                     "matches": [{"path": {"type": "PathPrefix", "value": "/post-failover"}}],
+                    "filters": [
+                        {
+                            "type": "ResponseHeaderModifier",
+                            "responseHeaderModifier": {
+                                "set": [
+                                    {
+                                        "name": POST_FAILOVER_HEADER_NAME,
+                                        "value": POST_FAILOVER_HEADER_VALUE,
+                                    }
+                                ]
+                            },
+                        }
+                    ],
                     "backendRefs": [{"name": BACKEND_NAME, "port": 8080}],
                 }
             ],
@@ -598,6 +613,18 @@ class TimestampedClusterIpLoadRunner:
             )
 
 
+def _default_is_pod_terminating_or_gone(pod_name: str) -> bool:
+    """Return True if pod is missing (NotFound) or has deletionTimestamp set."""
+    proc = _run_cmd(
+        ["kubectl", "get", "pod", pod_name, "-n", APP_NS, "-o", "json"],
+        check=False,
+    )
+    if proc.returncode != 0:
+        return "NotFound" in proc.stderr or "not found" in proc.stderr.lower()
+    pod = json.loads(proc.stdout)
+    return bool(pod.get("metadata", {}).get("deletionTimestamp"))
+
+
 class ReadyzPoller:
     """Polls `http://<pod-ip>:<port>/readyz` every `interval_secs` across target pods."""
 
@@ -609,12 +636,14 @@ class ReadyzPoller:
         interval_secs: float = 0.25,
         timeout_secs: float = 1.0,
         skip_terminating: bool = False,
+        is_pod_terminating: Callable[[str], bool] | None = None,
     ) -> None:
         self._targets = list(pod_targets)
         self.port = port
         self.interval_secs = interval_secs
         self.timeout_secs = timeout_secs
         self.skip_terminating = skip_terminating
+        self._is_pod_terminating = is_pod_terminating
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -655,6 +684,16 @@ class ReadyzPoller:
         except Exception as exc:
             err = f"{name} /readyz error: {type(exc).__name__}: {exc}"
 
+        if not ok and self.skip_terminating:
+            check_fn = self._is_pod_terminating or _default_is_pod_terminating_or_gone
+            try:
+                if check_fn(name):
+                    with self._lock:
+                        self._retired_pods.add(name)
+                    return
+            except Exception:
+                pass
+
         with self._lock:
             if name in self._retired_pods:
                 return
@@ -668,29 +707,43 @@ class ReadyzPoller:
     def _loop(self) -> None:
         while not self._stop_event.is_set():
             if self.skip_terminating:
-                try:
-                    pods = _kubectl_json(
-                        [
-                            "get",
-                            "pods",
-                            "-n",
-                            APP_NS,
-                            "-l",
-                            f"gateway.networking.k8s.io/gateway-name={GATEWAY_NAME}",
-                        ]
-                    ).get("items", [])
-                    terminating = {
-                        p["metadata"]["name"]
-                        for p in pods
-                        if p.get("metadata", {}).get("deletionTimestamp")
-                    }
-                    live_names = {p["metadata"]["name"] for p in pods}
+                if self._is_pod_terminating is not None:
                     with self._lock:
-                        for name, _ip in self._targets:
-                            if name in terminating or name not in live_names:
-                                self._retired_pods.add(name)
-                except Exception:
-                    pass
+                        candidates = [n for n, _ip in self._targets if n not in self._retired_pods]
+                    terminating = set()
+                    for name in candidates:
+                        try:
+                            if self._is_pod_terminating(name):
+                                terminating.add(name)
+                        except Exception:
+                            pass
+                    if terminating:
+                        with self._lock:
+                            self._retired_pods.update(terminating)
+                else:
+                    try:
+                        pods = _kubectl_json(
+                            [
+                                "get",
+                                "pods",
+                                "-n",
+                                APP_NS,
+                                "-l",
+                                f"gateway.networking.k8s.io/gateway-name={GATEWAY_NAME}",
+                            ]
+                        ).get("items", [])
+                        terminating = {
+                            p["metadata"]["name"]
+                            for p in pods
+                            if p.get("metadata", {}).get("deletionTimestamp")
+                        }
+                        live_names = {p["metadata"]["name"] for p in pods}
+                        with self._lock:
+                            for name, _ip in self._targets:
+                                if name in terminating or name not in live_names:
+                                    self._retired_pods.add(name)
+                    except Exception:
+                        pass
 
             with self._lock:
                 active = [(n, ip) for n, ip in self._targets if n not in self._retired_pods]
@@ -728,11 +781,12 @@ def _fetch_http_text(host: str, port: int, path: str, timeout: float = 3.0) -> s
         return resp.read().decode("utf-8", errors="replace")
 
 
-def _http_gateway_get(cluster_ip: str, path: str) -> tuple[int, bytes]:
+def _http_gateway_get(cluster_ip: str, path: str) -> tuple[int, dict[str, str], bytes]:
     with contextlib.closing(http.client.HTTPConnection(cluster_ip, 80, timeout=3.0)) as conn:
         conn.request("GET", path, headers={"Host": GATEWAY_HOST, "Connection": "close"})
         resp = conn.getresponse()
-        return resp.status, resp.read()
+        headers = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, headers, resp.read()
 
 
 def _helm_install_baseline(
@@ -853,6 +907,7 @@ def _get_dataplane_deployment() -> dict[str, Any]:
             APP_NS,
             "-l",
             f"gateway.networking.k8s.io/gateway-name={GATEWAY_NAME}",
+            "--show-managed-fields",
         ]
     ).get("items", [])
     assert len(deps) == 1, f"expected 1 dataplane Deployment in {APP_NS}, got {len(deps)}"
@@ -900,6 +955,7 @@ def _wait_gateway_and_route_ready(
     route_name: str,
     *,
     path: str,
+    expected_header: tuple[str, str] | None = None,
     timeout: float = 120.0,
 ) -> tuple[str, str]:
     def _gw_ready() -> str:
@@ -931,10 +987,16 @@ def _wait_gateway_and_route_ready(
     assert_eventually(f"HTTPRoute {route_name} Accepted/ResolvedRefs", _route_ready, timeout=timeout)
 
     def _http_ok() -> None:
-        status, body = _http_gateway_get(cluster_ip, path)
+        status, headers, body = _http_gateway_get(cluster_ip, path)
         assert status == 200, f"GET {path} -> HTTP {status}: {body[:200]!r}"
         payload = json.loads(body)
         assert payload.get("service") == BACKEND_NAME, f"unexpected echo payload: {payload!r}"
+        if expected_header is not None:
+            hdr_name, hdr_value = expected_header
+            observed = headers.get(hdr_name.lower())
+            assert observed == hdr_value, (
+                f"GET {path} expected response header {hdr_name}={hdr_value!r}, got {observed!r} in {headers!r}"
+            )
 
     assert_eventually(f"GET {path} -> HTTP 200", _http_ok, timeout=timeout)
     svc_name, _ = _get_gateway_service()
@@ -1196,6 +1258,11 @@ def run_suite(args: argparse.Namespace) -> None:
             f"upgrade continuous outage {upgrade_stats.max_continuous_outage_secs:.2f}s > "
             f"max allowed {args.max_upgrade_outage_secs:.2f}s; samples={upgrade_stats.error_samples}"
         )
+        assert readyz_upgrade.total_polls > 0, "expected >= 1 /readyz poll during v0.5.0 -> target upgrade"
+        assert readyz_upgrade.max_dip_secs <= args.max_upgrade_readyz_dip_secs, (
+            f"0.5.0 dataplane /readyz dip {readyz_upgrade.max_dip_secs:.2f}s > "
+            f"max allowed {args.max_upgrade_readyz_dip_secs:.2f}s; samples={readyz_upgrade.error_samples}"
+        )
 
         # Scenario 1b: Subsequent controller rolling restart must produce 0 dataplane /readyz dips & 0 dropped requests
         target_dp_pods = assert_eventually(
@@ -1242,6 +1309,7 @@ def run_suite(args: argparse.Namespace) -> None:
         assert restart_stats.failed == 0, (
             f"post-upgrade controller restart dropped {restart_stats.failed} requests: {restart_stats.error_samples}"
         )
+        assert readyz_restart.total_polls > 0, "expected >= 1 /readyz poll during controller rolling restart"
         assert readyz_restart.non_200_polls == 0, (
             f"post-upgrade controller restart saw dataplane /readyz dips: {readyz_restart.error_samples}"
         )
@@ -1315,6 +1383,7 @@ def run_suite(args: argparse.Namespace) -> None:
         )
         assert graceful_stats.total >= 50
         assert graceful_stats.failed == 0, f"graceful failover dropped requests: {graceful_stats.error_samples}"
+        assert readyz_graceful.total_polls > 0, "expected >= 1 /readyz poll during graceful failover"
         assert readyz_graceful.non_200_polls == 0, f"graceful failover /readyz dips: {readyz_graceful.error_samples}"
 
         # Hard crash failover: force-delete active leader (--grace-period=0 --force)
@@ -1368,13 +1437,24 @@ def run_suite(args: argparse.Namespace) -> None:
         )
         assert crash_stats.total >= 50
         assert crash_stats.failed == 0, f"hard crash failover dropped requests: {crash_stats.error_samples}"
+        assert readyz_crash.total_polls > 0, "expected >= 1 /readyz poll during hard crash failover"
         assert readyz_crash.non_200_polls == 0, f"hard crash failover /readyz dips: {readyz_crash.error_samples}"
 
         # Post-failover HTTPRoute reconciliation
         if verbose:
             print("==> Verifying post-failover HTTPRoute reconciliation within 30s...", flush=True)
+        pre_status, pre_headers, _ = _http_gateway_get(cluster_ip, "/post-failover")
+        assert pre_status == 200, f"expected baseline GET /post-failover -> 200, got HTTP {pre_status}"
+        assert pre_headers.get(POST_FAILOVER_HEADER_NAME.lower()) != POST_FAILOVER_HEADER_VALUE, (
+            f"pre-failover GET /post-failover unexpectedly carried {POST_FAILOVER_HEADER_NAME}: {pre_headers!r}"
+        )
         _kubectl_apply(render_post_failover_manifests())
-        _wait_gateway_and_route_ready(POST_FAILOVER_ROUTE_NAME, path="/post-failover", timeout=30.0)
+        _wait_gateway_and_route_ready(
+            POST_FAILOVER_ROUTE_NAME,
+            path="/post-failover",
+            expected_header=(POST_FAILOVER_HEADER_NAME, POST_FAILOVER_HEADER_VALUE),
+            timeout=30.0,
+        )
 
         # ------------------------------------------------------------------
         # Scenario 3: Live manageReplicas SSA handoff + kubectl scale + HPA
@@ -1471,7 +1551,7 @@ def run_suite(args: argparse.Namespace) -> None:
             lambda: _assert_hpa_deleted_and_restored(dep_name=dep_name),
             timeout=120.0,
         )
-        status, _ = _http_gateway_get(cluster_ip, "/")
+        status, _, _ = _http_gateway_get(cluster_ip, "/")
         assert status == 200, f"expected GET / -> 200 after Scenario 3, got HTTP {status}"
         print("[Scenario 3 manageReplicas & HPA] PASSED", flush=True)
     finally:
@@ -1566,6 +1646,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=25.0,
         help="Maximum allowed continuous HTTP outage seconds during v0.5.0->target upgrade (default: 25.0).",
+    )
+    parser.add_argument(
+        "--max-upgrade-readyz-dip-secs",
+        type=float,
+        default=25.0,
+        help="Maximum allowed v0.5.0 dataplane /readyz dip seconds during v0.5.0->target upgrade (default: 25.0).",
     )
     parser.add_argument(
         "--echo-image",
