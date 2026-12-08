@@ -398,6 +398,28 @@ async fn try_renew(
     }
 }
 
+/// Read-only ownership check used during voluntary shutdown so the outgoing
+/// leader never extends the Lease via `PUT` while draining, yet fences
+/// immediately if the Lease is deleted or acquired by another holder.
+async fn check_lease_ownership(
+    leases: &Api<Lease>,
+    lease_name: &str,
+    identity: &str,
+) -> Result<bool, kube::Error> {
+    match leases.get(lease_name).await {
+        Ok(existing) => {
+            let holder = existing
+                .spec
+                .as_ref()
+                .and_then(|s| s.holder_identity.as_deref())
+                .unwrap_or("");
+            Ok(holder == identity)
+        }
+        Err(kube::Error::Api(ae)) if ae.code == 404 => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Release the Lease on graceful shutdown using CAS `replace()` so the successor
 /// can acquire it promptly without clobbering another leader's Lease.
 pub async fn release_lease(client: kube::Client, config: &LeaderElectionConfig) {
@@ -831,6 +853,7 @@ pub fn spawn_renewal_task(
     client: kube::Client,
     config: &LeaderElectionConfig,
     acquired_at: tokio::time::Instant,
+    stop_renewing: ShutdownToken,
     shutdown: ShutdownToken,
 ) -> (
     tokio::sync::watch::Receiver<bool>,
@@ -840,16 +863,19 @@ pub fn spawn_renewal_task(
         client,
         config,
         acquired_at,
+        stop_renewing,
         shutdown,
         LeaseTiming::default(),
         Arc::clone(&LEADER_METRICS),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_renewal_task_with_options(
     client: kube::Client,
     config: &LeaderElectionConfig,
     acquired_at: tokio::time::Instant,
+    stop_renewing: ShutdownToken,
     shutdown: ShutdownToken,
     timing: LeaseTiming,
     metrics: Arc<LeaderMetrics>,
@@ -865,6 +891,7 @@ pub fn spawn_renewal_task_with_options(
     let handle = tokio::spawn(async move {
         let leases: Api<Lease> = Api::namespaced(client, &namespace);
         let mut last_renewed_ok = acquired_at;
+        let mut last_ok_probe = acquired_at;
         let mut last_was_error = false;
 
         loop {
@@ -888,7 +915,7 @@ pub fn spawn_renewal_task_with_options(
             let next_attempt = if last_was_error {
                 (now + timing.retry_period).min(deadline)
             } else {
-                (last_renewed_ok + timing.retry_period).min(deadline)
+                (last_ok_probe + timing.retry_period).min(deadline)
             };
 
             if next_attempt > now {
@@ -915,21 +942,36 @@ pub fn spawn_renewal_task_with_options(
                 return;
             }
 
+            let read_only = stop_renewing.is_cancelled();
             let res = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => return,
                 res = tokio::time::timeout_at(
                     deadline,
-                    try_renew(&leases, &lease_name, &identity, timing),
+                    async {
+                        if read_only {
+                            check_lease_ownership(&leases, &lease_name, &identity).await
+                        } else {
+                            try_renew(&leases, &lease_name, &identity, timing).await
+                        }
+                    },
                 ) => res,
             };
 
             match res {
                 Ok(Ok(true)) => {
-                    last_renewed_ok = attempt_started;
+                    last_ok_probe = attempt_started;
+                    if !read_only {
+                        last_renewed_ok = attempt_started;
+                    }
                     last_was_error = false;
                     log::debug!(
-                        "leader election: renewed lease {}/{}",
+                        "leader election: {} lease {}/{}",
+                        if read_only {
+                            "verified ownership of"
+                        } else {
+                            "renewed"
+                        },
                         namespace,
                         lease_name
                     );
@@ -948,7 +990,12 @@ pub fn spawn_renewal_task_with_options(
                     last_was_error = true;
                     metrics.inc_renew_errors();
                     log::warn!(
-                        "leader election: transient renewal error for {}/{}: {}; retrying before deadline",
+                        "leader election: transient {} error for {}/{}: {}; retrying before deadline",
+                        if read_only {
+                            "ownership probe"
+                        } else {
+                            "renewal"
+                        },
                         namespace,
                         lease_name,
                         e
@@ -957,7 +1004,12 @@ pub fn spawn_renewal_task_with_options(
                 Err(_elapsed) => {
                     metrics.inc_renew_errors();
                     log::error!(
-                        "leader election: renewal attempt timed out at {:?} deadline for {}/{}, fencing",
+                        "leader election: {} attempt timed out at {:?} deadline for {}/{}, fencing",
+                        if read_only {
+                            "ownership probe"
+                        } else {
+                            "renewal"
+                        },
                         timing.renew_deadline,
                         namespace,
                         lease_name
@@ -1495,6 +1547,7 @@ mod tests {
                 client,
                 &test_cfg("leader-a"),
                 acquired_at,
+                ShutdownToken::new(),
                 shutdown.clone(),
                 LeaseTiming::default(),
                 Arc::clone(&metrics),
@@ -1591,6 +1644,7 @@ mod tests {
             client_a,
             &test_cfg("leader-a"),
             acquired_a_at,
+            ShutdownToken::new(),
             shutdown_a,
             LeaseTiming::default(),
             Arc::clone(&metrics_a),
@@ -1670,6 +1724,7 @@ mod tests {
             client_a,
             &test_cfg("leader-a"),
             t0,
+            ShutdownToken::new(),
             shutdown_a,
             LeaseTiming::default(),
             Arc::clone(&metrics_a),
@@ -2641,6 +2696,7 @@ mod tests {
             client,
             &cfg,
             acquired_at,
+            ShutdownToken::new(),
             shutdown.clone(),
             LeaseTiming::default(),
             Arc::clone(&metrics),
