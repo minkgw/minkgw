@@ -8,6 +8,7 @@
       "properties": {
         "leaderSelector": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
             "enabled": {
               "type": "boolean"
@@ -24,6 +25,7 @@
         },
         "pdb": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
             "enabled": {
               "type": [

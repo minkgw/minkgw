@@ -8,7 +8,9 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, ObjectMeta};
 use k8s_openapi::jiff::Timestamp;
 use kube::api::{Api, ListParams, Patch, PatchParams, PostParams};
 
-use crate::health::{ControllerHealth, GrpcTlsPaths, ShutdownToken, preflight_grpc_tls};
+use crate::health::{
+    ControllerHealth, GrpcTlsPaths, ShutdownToken, ValidatedGrpcTls, preflight_grpc_tls,
+};
 use crate::status::with_write_timeout;
 
 const DEFAULT_LEASE_NAME: &str = "minkgw-controller";
@@ -122,12 +124,32 @@ pub struct LeaderElectionConfig {
     pub pod_selector: Option<String>,
 }
 
+fn resolve_identity(pod_name: Option<&str>, hostname: Option<&str>) -> String {
+    let trimmed = |opt: Option<&str>| {
+        opt.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    trimmed(pod_name)
+        .or_else(|| trimmed(hostname))
+        .unwrap_or_else(|| {
+            static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("minkgw-{}-{nanos}-{seq}", std::process::id())
+        })
+}
+
 impl LeaderElectionConfig {
     /// Build config from environment variables with sensible defaults.
     ///
     /// - `LEASE_NAME` overrides the lease resource name (default: `minkgw-controller`)
     /// - `LEASE_NAMESPACE` overrides the namespace (default: read from service account token)
-    /// - `HOSTNAME` (falling back to `POD_NAME`) provides the holder identity (default: `unknown`)
+    /// - `POD_NAME` (falling back to `HOSTNAME`, then a unique per-process `minkgw-<pid>-...`
+    ///   identifier) provides the Lease holder identity
     /// - `POD_NAME` provides the Kubernetes Pod name for leader pod label management
     /// - `CONTROLLER_POD_SELECTOR` provides the release-scoped label selector for sibling controller Pods
     pub fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
@@ -146,9 +168,7 @@ impl LeaderElectionConfig {
 
         let pod_name = non_empty("POD_NAME");
         let pod_selector = non_empty("CONTROLLER_POD_SELECTOR");
-        let identity = non_empty("HOSTNAME")
-            .or_else(|| pod_name.clone())
-            .unwrap_or_else(|| "unknown".to_string());
+        let identity = resolve_identity(pod_name.as_deref(), non_empty("HOSTNAME").as_deref());
 
         Ok(Self {
             lease_name,
@@ -285,9 +305,7 @@ async fn try_acquire(
                 }
                 updated_spec.renew_time = Some(now);
                 updated_spec.lease_duration_seconds = Some(timing.lease_duration_secs);
-                if updated_spec.lease_transitions.is_none() {
-                    updated_spec.lease_transitions = Some(transitions);
-                }
+                updated_spec.lease_transitions.get_or_insert(0);
 
                 return match leases.replace(lease_name, &pp, &updated).await {
                     Ok(_) => Ok(true),
@@ -510,7 +528,7 @@ async fn sync_leader_pod_label_inner(
     };
 
     let pods: Api<Pod> = Api::namespaced(client.clone(), &config.namespace);
-    let self_pod = with_write_timeout("get leader pod", pods.get(pod_name)).await?;
+    let mut self_pod = with_write_timeout("get leader pod", pods.get(pod_name)).await?;
     if !pod_matches_equality_selector(&self_pod, pod_selector) {
         return Err(kube::Error::Service(Box::new(SelectorMismatchError {
             namespace: config.namespace.clone(),
@@ -577,28 +595,52 @@ async fn sync_leader_pod_label_inner(
         return Err(err);
     }
 
-    let mut metadata = serde_json::json!({
-        "labels": {
-            LEADER_LABEL_KEY: "true"
+    for attempt in 0..2 {
+        let mut metadata = serde_json::json!({
+            "labels": {
+                LEADER_LABEL_KEY: "true"
+            }
+        });
+        if let Some(rv) = self_pod.metadata.resource_version.as_deref() {
+            metadata["resourceVersion"] = serde_json::json!(rv);
         }
-    });
-    if let Some(rv) = self_pod.metadata.resource_version.as_deref() {
-        metadata["resourceVersion"] = serde_json::json!(rv);
+        let set_patch = serde_json::json!({ "metadata": metadata });
+        match with_write_timeout(
+            "set leader pod label",
+            pods.patch(pod_name, &pp, &Patch::Strategic(&set_patch)),
+        )
+        .await
+        {
+            Ok(_) => {
+                log::info!(
+                    "leader election: set {}=true on pod {}/{}",
+                    LEADER_LABEL_KEY,
+                    config.namespace,
+                    pod_name
+                );
+                return Ok(());
+            }
+            Err(kube::Error::Api(ae)) if ae.code == 409 && attempt == 0 => {
+                log::debug!(
+                    "leader election: conflict setting {} label on pod {}/{}; retrying once",
+                    LEADER_LABEL_KEY,
+                    config.namespace,
+                    pod_name
+                );
+                self_pod = with_write_timeout("get leader pod", pods.get(pod_name)).await?;
+                if !pod_matches_equality_selector(&self_pod, pod_selector) {
+                    return Err(kube::Error::Service(Box::new(SelectorMismatchError {
+                        namespace: config.namespace.clone(),
+                        pod: pod_name.to_string(),
+                        selector: pod_selector.to_string(),
+                    })));
+                }
+            }
+            Err(e) => return Err(e),
+        }
     }
-    let set_patch = serde_json::json!({ "metadata": metadata });
-    with_write_timeout(
-        "set leader pod label",
-        pods.patch(pod_name, &pp, &Patch::Strategic(&set_patch)),
-    )
-    .await?;
-    log::info!(
-        "leader election: set {}=true on pod {}/{}",
-        LEADER_LABEL_KEY,
-        config.namespace,
-        pod_name
-    );
 
-    Ok(())
+    unreachable!("self-pod label patch loop exits on attempt 0 or 1")
 }
 
 /// Remove `minkgw.dev/leader` from the active Pod during shutdown or leadership loss
@@ -659,15 +701,9 @@ pub async fn clear_leader_pod_label_with_timeout(
                 return;
             }
 
-            let has_leader_label = self_pod
-                .metadata
-                .labels
-                .as_ref()
-                .is_some_and(|l| l.contains_key(LEADER_LABEL_KEY));
-            if !has_leader_label {
-                return;
-            }
-
+            // Issue the RV-conditioned clear unconditionally (even if GET did
+            // not yet show the label) so a cancelled in-flight sync PATCH that
+            // commits after this GET triggers 409 Conflict and gets cleared.
             let mut metadata = serde_json::json!({
                 "labels": {
                     LEADER_LABEL_KEY: serde_json::Value::Null
@@ -735,17 +771,25 @@ pub async fn clear_leader_pod_label_with_timeout(
     }
 }
 
+/// Result of winning the controller Lease, carrying the monotonic timestamp of
+/// the winning attempt start and the already-validated gRPC TLS config.
+#[derive(Clone, Debug)]
+pub struct LeaseAcquisition {
+    pub acquired_at: tokio::time::Instant,
+    pub grpc_tls: Option<ValidatedGrpcTls>,
+}
+
 /// Block interruptibly until this instance acquires the Lease or `shutdown` fires.
 ///
-/// Returns `Ok(Some(acquired_attempt_started))` on Lease acquisition (anchored to
-/// the start of the winning API attempt) or `Ok(None)` when interrupted by shutdown.
+/// Returns `Some(LeaseAcquisition)` on Lease acquisition (anchored to the start
+/// of the winning API attempt) or `None` when interrupted by shutdown.
 pub async fn acquire_lease(
     client: kube::Client,
     config: &LeaderElectionConfig,
     health: Arc<ControllerHealth>,
     shutdown: ShutdownToken,
     tls_paths: Option<GrpcTlsPaths>,
-) -> Result<Option<tokio::time::Instant>, Box<dyn std::error::Error + Send + Sync>> {
+) -> Option<LeaseAcquisition> {
     acquire_lease_with_options(
         client,
         config,
@@ -766,29 +810,32 @@ pub async fn acquire_lease_with_options(
     tls_paths: Option<GrpcTlsPaths>,
     timing: LeaseTiming,
     metrics: &LeaderMetrics,
-) -> Result<Option<tokio::time::Instant>, Box<dyn std::error::Error + Send + Sync>> {
+) -> Option<LeaseAcquisition> {
     let leases: Api<Lease> = Api::namespaced(client, &config.namespace);
     let mut observation: Option<LeaseObservation> = None;
 
     loop {
         if shutdown.is_cancelled() {
-            return Ok(None);
+            return None;
         }
 
-        if let Err(msg) = preflight_grpc_tls(tls_paths.as_ref()) {
-            health.set_standby_ready(false);
-            log::warn!("leader election: gRPC TLS preflight failed: {msg}; waiting...");
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => return Ok(None),
-                _ = tokio::time::sleep(timing.retry_period) => continue,
+        let validated_tls = match preflight_grpc_tls(tls_paths.as_ref()) {
+            Ok(tls) => tls,
+            Err(msg) => {
+                health.set_standby_ready(false);
+                log::warn!("leader election: gRPC TLS preflight failed: {msg}; waiting...");
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return None,
+                    _ = tokio::time::sleep(timing.retry_period) => continue,
+                }
             }
-        }
+        };
 
         let attempt_started = tokio::time::Instant::now();
         let res = tokio::select! {
             biased;
-            _ = shutdown.cancelled() => return Ok(None),
+            _ = shutdown.cancelled() => return None,
             res = tokio::time::timeout(
                 timing.renew_deadline,
                 try_acquire(
@@ -812,7 +859,10 @@ pub async fn acquire_lease_with_options(
                     config.lease_name,
                     config.identity
                 );
-                return Ok(Some(attempt_started));
+                return Some(LeaseAcquisition {
+                    acquired_at: attempt_started,
+                    grpc_tls: validated_tls,
+                });
             }
             Ok(Ok(false)) => {
                 health.set_standby_ready(true);
@@ -837,7 +887,7 @@ pub async fn acquire_lease_with_options(
 
         tokio::select! {
             biased;
-            _ = shutdown.cancelled() => return Ok(None),
+            _ = shutdown.cancelled() => return None,
             _ = tokio::time::sleep(timing.retry_period) => {}
         }
     }
@@ -1620,12 +1670,11 @@ mod tests {
                 &metrics_b,
             )
             .await
-            .unwrap()
             .unwrap();
             (acquired_b, tokio::time::Instant::now())
         });
 
-        let acquired_a_at = acquired_a.await.unwrap().unwrap();
+        let acquired_a_at = acquired_a.await.unwrap().acquired_at;
         assert_eq!(
             acquired_a_at, t0,
             "acquire_lease must anchor at attempt_started (t=0s)"
@@ -1860,10 +1909,10 @@ mod tests {
             "exactly ONE standby must win takeover CAS race (b_done={b_done}, c_done={c_done})"
         );
         if b_done {
-            task_b.await.unwrap().unwrap().unwrap();
+            task_b.await.unwrap().unwrap();
             task_c.abort();
         } else {
-            task_c.await.unwrap().unwrap().unwrap();
+            task_c.await.unwrap().unwrap();
             task_b.abort();
         }
         let guard = state.lock().unwrap();
@@ -1901,7 +1950,6 @@ mod tests {
                 &metrics,
             )
             .await
-            .unwrap()
         });
 
         // Standby flips standby_ready=true quickly on first poll
@@ -1950,7 +1998,6 @@ mod tests {
                 &tls_metrics,
             )
             .await
-            .unwrap()
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!tls_health.is_ready());
@@ -2678,7 +2725,7 @@ mod tests {
         let shutdown = ShutdownToken::new();
         let metrics = Arc::new(LeaderMetrics::default());
 
-        let acquired_at = acquire_lease_with_options(
+        let acq = acquire_lease_with_options(
             client.clone(),
             &cfg,
             Arc::clone(&health),
@@ -2688,14 +2735,13 @@ mod tests {
             &metrics,
         )
         .await
-        .unwrap()
         .expect("should acquire initially");
         assert!(metrics.is_leader());
 
         let (mut leader_lost_rx, renewal_handle) = spawn_renewal_task_with_options(
             client,
             &cfg,
-            acquired_at,
+            acq.acquired_at,
             ShutdownToken::new(),
             shutdown.clone(),
             LeaseTiming::default(),
@@ -2873,9 +2919,323 @@ mod tests {
         );
 
         shutdown.cancel();
-        let res = acq_handle.await.unwrap().unwrap();
+        let res = acq_handle.await.unwrap();
         assert!(res.is_none());
         health_handle.abort();
         let _ = health_handle.await;
+    }
+
+    #[test]
+    fn resolve_identity_prefers_pod_name_and_generates_unique_fallback() {
+        assert_eq!(
+            resolve_identity(Some("ctrl-pod"), Some("node-host")),
+            "ctrl-pod"
+        );
+        assert_eq!(resolve_identity(Some("  "), Some("ctrl-host")), "ctrl-host");
+        assert_eq!(resolve_identity(None, Some("ctrl-host")), "ctrl-host");
+
+        let fallback_a = resolve_identity(None, Some(" "));
+        let fallback_b = resolve_identity(None, None);
+        assert!(fallback_a.starts_with("minkgw-"));
+        assert!(fallback_b.starts_with("minkgw-"));
+        assert_ne!(fallback_a, fallback_b);
+    }
+
+    #[tokio::test]
+    async fn acquire_lease_rejects_mismatched_tls_cert_and_key() {
+        let dir =
+            std::env::temp_dir().join(format!("minkgw-leader-tls-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("tls.crt");
+        let key_path = dir.join("tls.key");
+        std::fs::write(
+            &cert_path,
+            crate::reconcilers::gateway::tests::TEST_CERT_PEM,
+        )
+        .unwrap();
+        std::fs::write(&key_path, crate::health::tests::MISMATCHED_KEY_PEM).unwrap();
+
+        let state = MockLeaseState::new(None);
+        let client = mock_lease_client(Arc::clone(&state));
+        let health = Arc::new(ControllerHealth::new());
+        let shutdown = ShutdownToken::new();
+        let shutdown_trig = shutdown.clone();
+        let metrics = LeaderMetrics::default();
+        let h_clone = Arc::clone(&health);
+        let tls_paths = Some(GrpcTlsPaths {
+            cert: cert_path.to_string_lossy().into_owned(),
+            key: key_path.to_string_lossy().into_owned(),
+            ca: None,
+        });
+
+        let handle = tokio::spawn(async move {
+            acquire_lease_with_options(
+                client,
+                &test_cfg("bad-tls-pair"),
+                h_clone,
+                shutdown,
+                tls_paths,
+                LeaseTiming {
+                    lease_duration_secs: 15,
+                    renew_deadline: Duration::from_secs(2),
+                    retry_period: Duration::from_millis(20),
+                },
+                &metrics,
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !health.is_ready(),
+            "mismatched TLS key must keep standby unready"
+        );
+        assert!(
+            state.lock().unwrap().live.is_none(),
+            "mismatched TLS key must block Lease acquisition"
+        );
+        shutdown_trig.cancel();
+        assert!(handle.await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sync_leader_pod_label_retries_once_on_self_pod_409_conflict() {
+        use kube::client::Body;
+
+        let self_gets = Arc::new(AtomicU64::new(0));
+        let self_patches = Arc::new(AtomicU64::new(0));
+        let gets_srv = Arc::clone(&self_gets);
+        let patches_srv = Arc::clone(&self_patches);
+
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let gets_srv = Arc::clone(&gets_srv);
+            let patches_srv = Arc::clone(&patches_srv);
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+
+                if method == http::Method::GET && path == "/api/v1/namespaces/minkgw-system/pods" {
+                    let list = serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "PodList",
+                        "items": []
+                    });
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                        http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&list).unwrap()))
+                            .unwrap(),
+                    );
+                }
+
+                if method == http::Method::GET
+                    && path == "/api/v1/namespaces/minkgw-system/pods/ctrl-self"
+                {
+                    let g = gets_srv.fetch_add(1, Ordering::SeqCst);
+                    let rv = if g == 0 { "5" } else { "6" };
+                    let pod = serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "Pod",
+                        "metadata": {
+                            "name": "ctrl-self",
+                            "namespace": "minkgw-system",
+                            "resourceVersion": rv,
+                            "labels": {
+                                "app.kubernetes.io/component": "controller"
+                            }
+                        }
+                    });
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&pod).unwrap()))
+                        .unwrap());
+                }
+
+                if method == http::Method::PATCH
+                    && path == "/api/v1/namespaces/minkgw-system/pods/ctrl-self"
+                {
+                    let p = patches_srv.fetch_add(1, Ordering::SeqCst);
+                    let bytes = req.into_body().collect_bytes().await.unwrap();
+                    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(
+                        body.pointer("/metadata/labels/minkgw.dev~1leader"),
+                        Some(&serde_json::json!("true"))
+                    );
+                    if p == 0 {
+                        assert_eq!(
+                            body.pointer("/metadata/resourceVersion"),
+                            Some(&serde_json::json!("5"))
+                        );
+                        return Ok(http::Response::builder()
+                            .status(409)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Failure",
+                                    "reason": "Conflict",
+                                    "code": 409
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap());
+                    }
+                    assert_eq!(
+                        body.pointer("/metadata/resourceVersion"),
+                        Some(&serde_json::json!("6"))
+                    );
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&serde_json::json!({
+                                "apiVersion": "v1",
+                                "kind": "Pod",
+                                "metadata": {
+                                    "name": "ctrl-self",
+                                    "namespace": "minkgw-system",
+                                    "resourceVersion": "7"
+                                }
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap());
+                }
+
+                panic!("unexpected Pod request: {method} {path}");
+            }
+        });
+
+        let client = kube::Client::new(svc, "minkgw-system");
+        let cfg = LeaderElectionConfig {
+            lease_name: DEFAULT_LEASE_NAME.into(),
+            namespace: "minkgw-system".into(),
+            identity: "ctrl-self".into(),
+            pod_name: Some("ctrl-self".into()),
+            pod_selector: Some("app.kubernetes.io/component=controller".into()),
+        };
+
+        sync_leader_pod_label(&client, &cfg).await.unwrap();
+        assert_eq!(self_gets.load(Ordering::SeqCst), 2);
+        assert_eq!(self_patches.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn clear_leader_pod_label_retries_409_when_late_sync_sets_label_after_get() {
+        use kube::client::Body;
+
+        let get_calls = Arc::new(AtomicU64::new(0));
+        let patch_calls = Arc::new(AtomicU64::new(0));
+        let gets_srv = Arc::clone(&get_calls);
+        let patches_srv = Arc::clone(&patch_calls);
+
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let gets_srv = Arc::clone(&gets_srv);
+            let patches_srv = Arc::clone(&patches_srv);
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                assert_eq!(path, "/api/v1/namespaces/minkgw-system/pods/ctrl-0");
+
+                if method == http::Method::GET {
+                    let g = gets_srv.fetch_add(1, Ordering::SeqCst);
+                    let pod = if g == 0 {
+                        serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Pod",
+                            "metadata": {
+                                "name": "ctrl-0",
+                                "namespace": "minkgw-system",
+                                "resourceVersion": "7",
+                                "labels": { "app.kubernetes.io/component": "controller" }
+                            }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Pod",
+                            "metadata": {
+                                "name": "ctrl-0",
+                                "namespace": "minkgw-system",
+                                "resourceVersion": "8",
+                                "labels": {
+                                    "app.kubernetes.io/component": "controller",
+                                    "minkgw.dev/leader": "true"
+                                }
+                            }
+                        })
+                    };
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                        http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&pod).unwrap()))
+                            .unwrap(),
+                    );
+                }
+
+                let p = patches_srv.fetch_add(1, Ordering::SeqCst);
+                let bytes = req.into_body().collect_bytes().await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    body.pointer("/metadata/labels/minkgw.dev~1leader"),
+                    Some(&serde_json::Value::Null)
+                );
+                if p == 0 {
+                    assert_eq!(
+                        body.pointer("/metadata/resourceVersion"),
+                        Some(&serde_json::json!("7"))
+                    );
+                    Ok(http::Response::builder()
+                        .status(409)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&serde_json::json!({
+                                "kind": "Status",
+                                "apiVersion": "v1",
+                                "status": "Failure",
+                                "reason": "Conflict",
+                                "code": 409
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap())
+                } else {
+                    assert_eq!(
+                        body.pointer("/metadata/resourceVersion"),
+                        Some(&serde_json::json!("8"))
+                    );
+                    Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&serde_json::json!({
+                                "apiVersion": "v1",
+                                "kind": "Pod",
+                                "metadata": { "name": "ctrl-0", "namespace": "minkgw-system" }
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap())
+                }
+            }
+        });
+
+        let client = kube::Client::new(svc, "minkgw-system");
+        let cfg = LeaderElectionConfig {
+            lease_name: DEFAULT_LEASE_NAME.into(),
+            namespace: "minkgw-system".into(),
+            identity: "ctrl-0".into(),
+            pod_name: Some("ctrl-0".into()),
+            pod_selector: Some("app.kubernetes.io/component=controller".into()),
+        };
+
+        clear_leader_pod_label(&client, &cfg).await;
+        assert_eq!(get_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(patch_calls.load(Ordering::SeqCst), 2);
     }
 }

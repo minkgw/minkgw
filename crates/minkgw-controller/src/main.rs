@@ -102,15 +102,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let leader_config = leader_election::LeaderElectionConfig::from_env()?;
     let tls_paths =
         health::GrpcTlsPaths::from_env().map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-    let Some(acquired_at) = leader_election::acquire_lease(
+    let Some(acquisition) = leader_election::acquire_lease(
         client.clone(),
         &leader_config,
         Arc::clone(&health),
         process_shutdown.clone(),
-        tls_paths.clone(),
+        tls_paths,
     )
     .await
-    .map_err(|e| e as Box<dyn std::error::Error>)?
     else {
         health.begin_shutdown();
         log::info!("standby controller received shutdown before acquiring lease; exiting cleanly");
@@ -124,10 +123,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut leader_lost_rx, renewal_handle) = leader_election::spawn_renewal_task(
         client.clone(),
         &leader_config,
-        acquired_at,
+        acquisition.acquired_at,
         leader_shutdown.graceful_token(),
         renewal_shutdown.clone(),
     );
+    let grpc_tls = acquisition.grpc_tls;
 
     let store = Arc::new(ConfigStore::new());
     let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig {
@@ -147,13 +147,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let comp_store = Arc::clone(&store);
     let comp_tx = tx.clone();
     let comp_shutdown = leader_shutdown.graceful_token();
-    std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name("compilation-loop".to_string())
         .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("failed to build compilation runtime");
+                .inspect_err(|e| log::error!("failed to build compilation runtime: {e}"))
+            else {
+                return;
+            };
             rt.block_on(async move {
                 compiler::compilation_loop_until(comp_store, comp_tx, comp_shutdown.cancelled())
                     .await;
@@ -165,13 +168,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = comp_done_tx.send(());
             });
         })
-        .expect("failed to spawn compilation thread");
+    {
+        log::error!("failed to spawn compilation thread: {e}");
+    }
 
     let mut leader_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     // ── Controllers ─────────────────────────────────────────────────────────
-    // Every kind goes through `registry::spawn`: shared error policy (404 →
-    // evict, else requeue), ObjectNotFound eviction, per-kind timing. A kind
+    // Every kind goes through `registry::spawn_shutdown` (or
+    // `registry::spawn_with_sync_shutdown`): shared error policy (404 → evict,
+    // else requeue), ObjectNotFound eviction, per-kind timing. A kind
     // re-reconciles on its own watch and on the store's dependency events
     // (`triggers`): the reconciler owning some state publishes an event right
     // after writing it, and the controllers deriving status from that state
@@ -587,6 +593,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // reflector caches (no LISTs against the API server).
     {
         let prune_store = Arc::clone(&store);
+        let prune_client = client.clone();
         let prune_shutdown = leader_shutdown.graceful_token();
         let readers = PruneReaders {
             http_routes: hr_reader,
@@ -601,28 +608,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             secrets: secret_reader,
             config_maps: cm_reader,
             gateway_classes: gc_reader,
-            readiness: vec![
-                promo_syncs.http_route.reflector_ready(),
-                promo_syncs.gateway.reflector_ready(),
-                promo_syncs.listener_set.reflector_ready(),
-                promo_syncs.reference_grant.reflector_ready(),
-                promo_syncs.grpc_route.reflector_ready(),
-                promo_syncs.tls_route.reflector_ready(),
-                promo_syncs.tcp_route.reflector_ready(),
-                promo_syncs.udp_route.reflector_ready(),
-                promo_syncs.backend_tls_policy.reflector_ready(),
-                promo_syncs.secret.reflector_ready(),
-                promo_syncs.config_map.reflector_ready(),
-                promo_syncs.gateway_class.reflector_ready(),
-            ],
+            http_route_ready: promo_syncs.http_route.reflector_ready(),
+            gateway_ready: promo_syncs.gateway.reflector_ready(),
+            listener_set_ready: promo_syncs.listener_set.reflector_ready(),
+            reference_grant_ready: promo_syncs.reference_grant.reflector_ready(),
+            grpc_route_ready: promo_syncs.grpc_route.reflector_ready(),
+            tls_route_ready: promo_syncs.tls_route.reflector_ready(),
+            tcp_route_ready: promo_syncs.tcp_route.reflector_ready(),
+            udp_route_ready: promo_syncs.udp_route.reflector_ready(),
+            backend_tls_policy_ready: promo_syncs.backend_tls_policy.reflector_ready(),
+            secret_ready: promo_syncs.secret.reflector_ready(),
+            config_map_ready: promo_syncs.config_map.reflector_ready(),
+            gateway_class_ready: promo_syncs.gateway_class.reflector_ready(),
         };
         let prune_handle = tokio::spawn(async move {
             // Never prune against a cache that has not finished its initial
             // list: an empty store would look like "everything was deleted".
+            let mut prune_cancel_rx = prune_shutdown.subscribe();
+            let Some(installed) =
+                discover_installed_with_retry(&prune_client, &mut prune_cancel_rx).await
+            else {
+                return;
+            };
             let ready = tokio::select! {
                 biased;
                 _ = prune_shutdown.cancelled() => return,
-                res = readers.wait_until_ready() => res,
+                res = readers.wait_until_ready(&installed) => res,
             };
             if let Err(e) = ready {
                 log::warn!("prune: reflector store closed before ready ({e}); pruning disabled");
@@ -645,140 +656,130 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let (grpc_ready_tx, grpc_ready_rx) = tokio::sync::oneshot::channel::<()>();
-    let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<()>();
-    let mut compiled_rx = tx.subscribe();
+    let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let compiled_rx = tx.subscribe();
 
     // Start gRPC server on a dedicated tokio runtime so reconciler bursts
     // cannot starve h2 keepalive processing (which caused KeepAliveTimedOut
     // errors and broken-pipe disconnects under heavy resource churn).
     let grpc_store = Arc::clone(&store);
     let grpc_server_shutdown = grpc_shutdown.clone();
-    let grpc_tls_paths = tls_paths.clone();
     // Dedicated gRPC runtime shuts down cleanly via serve_with_incoming_shutdown.
-    let _grpc_handle = std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("grpc-server")
-            .enable_all()
-            .build()
-            .expect("failed to build gRPC runtime");
-        rt.block_on(async move {
-            let addr: std::net::SocketAddr = "[::]:50051".parse().unwrap();
-            let listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .expect("failed to bind controller gRPC listener");
-
-            let server = grpc_server::ConfigServer {
-                tx,
-                store: grpc_store,
-                shutdown: grpc_server_shutdown.clone(),
+    if let Err(e) = std::thread::Builder::new()
+        .name("grpc-server".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("grpc-server")
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = grpc_done_tx.send(Err(format!("failed to build gRPC runtime: {e}")));
+                    return;
+                }
             };
-            let mut builder = tonic::transport::Server::builder()
-                .http2_keepalive_interval(Some(std::time::Duration::from_secs(15)))
-                .http2_keepalive_timeout(Some(std::time::Duration::from_secs(60)))
-                .http2_adaptive_window(Some(true));
-
-            // SEC-1: Optional TLS on gRPC server.
-            // Set GRPC_TLS_CERT and GRPC_TLS_KEY to enable server-side TLS.
-            // Set GRPC_TLS_CA to additionally require client certificates (mTLS / SEC-2).
-            if let Some(tls) = grpc_tls_paths {
-                let cert = std::fs::read_to_string(&tls.cert)
-                    .unwrap_or_else(|e| panic!("failed to read GRPC_TLS_CERT at {}: {}", tls.cert, e));
-                let key = std::fs::read_to_string(&tls.key)
-                    .unwrap_or_else(|e| panic!("failed to read GRPC_TLS_KEY at {}: {}", tls.key, e));
-                let identity = tonic::transport::Identity::from_pem(cert, key);
-
-                let mut tls_config = tonic::transport::ServerTlsConfig::new().identity(identity);
-
-                if let Some(ca_path) = tls.ca.as_deref() {
-                    let ca_cert = std::fs::read_to_string(ca_path)
-                        .unwrap_or_else(|e| panic!("failed to read GRPC_TLS_CA at {}: {}", ca_path, e));
-                    let ca = tonic::transport::Certificate::from_pem(ca_cert);
-                    tls_config = tls_config.client_ca_root(ca);
-                    log::info!("gRPC server mTLS enabled (client certs required)");
-                }
-
-                builder = builder
-                    .tls_config(tls_config)
-                    .expect("failed to configure gRPC server TLS");
-                log::info!("gRPC server TLS enabled");
-            } else {
-                log::error!("gRPC server running WITHOUT TLS — TLS private keys and auth credentials will transit in plaintext. Set GRPC_TLS_CERT and GRPC_TLS_KEY to enable.");
-            }
-
-            log::info!("controller gRPC server listening on {} (dedicated runtime)", addr);
-            let incoming = tonic::transport::server::TcpIncoming::from(listener)
-                .with_nodelay(Some(true));
-            let _ = grpc_ready_tx.send(());
-            builder
-                .add_service(
-                    ConfigDistributionServer::new(server)
-                        .max_encoding_message_size(64 * 1024 * 1024) // 64MB — compiled config can include TLS certs
-                )
-                .serve_with_incoming_shutdown(incoming, grpc_server_shutdown.cancelled())
-                .await
-                .expect("gRPC server failed");
-            let _ = grpc_done_tx.send(());
-        });
-    });
-
-    // Delayed leader promotion: set active_leader /readyz=200 and publish
-    // minkgw.dev/leader=true only after initial informers settle, a first snapshot
-    // compiles (version > 0), and the gRPC listener has bound :50051.
-    let (promo_failed_tx, promo_failed_rx) = tokio::sync::oneshot::channel::<String>();
-    let mut promo_failed_rx = Some(promo_failed_rx);
-    if leader_config.leader_label_target().is_some() {
-        let promo_task = tokio::spawn(run_promotion_task(
-            client.clone(),
-            Arc::clone(&store),
-            leader_config.clone(),
-            promo_syncs,
-            compiled_rx,
-            grpc_ready_rx,
-            leader_shutdown.clone(),
-            promo_failed_tx,
-            Arc::clone(&health),
-        ));
-        leader_tasks.push(promo_task);
-    } else {
-        promo_syncs.finish_tracking();
-        drop(promo_failed_tx);
-        let local_health = Arc::clone(&health);
-        let local_shutdown = leader_shutdown.graceful_token();
-        let local_ready_task = tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = local_shutdown.cancelled() => return,
-                res = compiled_rx.wait_for(|c| c.version > 0) => {
-                    if res.is_err() {
+            rt.block_on(async move {
+                let addr = std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 50051));
+                let listener = match tokio::net::TcpListener::bind(addr).await {
+                    Ok(listener) => listener,
+                    Err(e) => {
+                        let _ = grpc_done_tx.send(Err(format!(
+                            "failed to bind controller gRPC listener {addr}: {e}"
+                        )));
                         return;
                     }
-                }
-            }
-            tokio::select! {
-                biased;
-                _ = local_shutdown.cancelled() => return,
-                res = grpc_ready_rx => {
-                    if res.is_err() {
-                        return;
+                };
+
+                let server = grpc_server::ConfigServer {
+                    tx,
+                    store: grpc_store,
+                    shutdown: grpc_server_shutdown.clone(),
+                };
+                let mut builder = tonic::transport::Server::builder()
+                    .http2_keepalive_interval(Some(std::time::Duration::from_secs(15)))
+                    .http2_keepalive_timeout(Some(std::time::Duration::from_secs(60)))
+                    .http2_adaptive_window(Some(true));
+
+                // SEC-1 / SEC-2: Optional pre-validated TLS/mTLS on gRPC server.
+                if let Some(tls) = grpc_tls {
+                    let mtls = tls.mtls_enabled;
+                    builder = match builder.tls_config(tls.tls_config) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            let _ = grpc_done_tx.send(Err(format!(
+                                "failed to configure gRPC server TLS: {e}"
+                            )));
+                            return;
+                        }
+                    };
+                    if mtls {
+                        log::info!("gRPC server mTLS enabled (client certs required)");
                     }
+                    log::info!("gRPC server TLS enabled");
+                } else {
+                    log::error!("gRPC server running WITHOUT TLS — TLS private keys and auth credentials will transit in plaintext. Set GRPC_TLS_CERT and GRPC_TLS_KEY to enable.");
                 }
-            }
-            local_health.set_active_leader(true);
-        });
-        leader_tasks.push(local_ready_task);
+
+                log::info!("controller gRPC server listening on {} (dedicated runtime)", addr);
+                let incoming = tonic::transport::server::TcpIncoming::from(listener)
+                    .with_nodelay(Some(true));
+                let _ = grpc_ready_tx.send(());
+                let res = builder
+                    .add_service(
+                        ConfigDistributionServer::new(server)
+                            .max_encoding_message_size(64 * 1024 * 1024), // 64MB — compiled config can include TLS certs
+                    )
+                    .serve_with_incoming_shutdown(incoming, grpc_server_shutdown.cancelled())
+                    .await
+                    .map_err(|e| format!("gRPC server failed: {e}"));
+                let _ = grpc_done_tx.send(res);
+            });
+        })
+    {
+        log::error!("failed to spawn gRPC server thread: {e}");
     }
 
-    // Wait for shutdown signal, terminal promotion failure, OR leadership loss.
+    // Delayed leader promotion: set active_leader /readyz=200 and publish
+    // minkgw.dev/leader=true (when pod labeling is configured) only after initial
+    // informers settle, a first snapshot compiles (version > 0), and gRPC binds :50051.
+    let (promo_failed_tx, promo_failed_rx) = tokio::sync::oneshot::channel::<String>();
+    let mut promo_failed_rx = Some(promo_failed_rx);
+    let promo_task = tokio::spawn(run_promotion_task(
+        client.clone(),
+        Arc::clone(&store),
+        leader_config.clone(),
+        promo_syncs,
+        compiled_rx,
+        grpc_ready_rx,
+        leader_shutdown.clone(),
+        promo_failed_tx,
+        Arc::clone(&health),
+    ));
+    leader_tasks.push(promo_task);
+
+    // Wait for shutdown signal, terminal promotion failure, early gRPC/compile
+    // thread exit, OR leadership loss.
     let mut still_leader = true;
-    let mut promo_failure: Option<String> = None;
+    let mut fatal_failure: Option<String> = None;
+    let mut comp_done = ThreadDrain::Pending(comp_done_rx);
+    let mut grpc_done = ThreadDrain::Pending(grpc_done_rx);
     tokio::select! {
         _ = process_shutdown.cancelled() => {
             log::info!("received shutdown signal, initiating ordered shutdown");
         }
         reason = wait_for_promo_failure(&mut promo_failed_rx) => {
             log::error!("leader promotion failed ({reason}); shutting down to release Lease");
-            promo_failure = Some(reason);
+            fatal_failure = Some(format!("leader promotion failed: {reason}"));
+        }
+        reason = wait_for_grpc_exit(&mut grpc_done) => {
+            log::error!("{reason}; shutting down to release Lease");
+            fatal_failure = Some(reason);
+        }
+        reason = wait_for_comp_exit(&mut comp_done) => {
+            log::error!("{reason}; shutting down to release Lease");
+            fatal_failure = Some(reason);
         }
         _ = wait_for_leader_lost(&mut leader_lost_rx) => {
             still_leader = false;
@@ -791,8 +792,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &leader_shutdown,
         &grpc_shutdown,
         leader_tasks,
-        comp_done_rx,
-        grpc_done_rx,
+        comp_done,
+        grpc_done,
         &client,
         &leader_config,
         still_leader,
@@ -803,10 +804,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await;
     health_server_handle.abort();
 
-    if let Some(reason) = promo_failure {
-        return Err(format!("leader promotion failed: {reason}").into());
+    if let Some(reason) = fatal_failure {
+        return Err(reason.into());
     }
     Ok(())
+}
+
+const ORDERED_SHUTDOWN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const RENEWAL_TASK_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+enum ThreadDrain<T> {
+    Pending(tokio::sync::oneshot::Receiver<T>),
+    Exited { drained: bool },
+}
+
+async fn wait_for_grpc_exit(drain: &mut ThreadDrain<Result<(), String>>) -> String {
+    match drain {
+        ThreadDrain::Pending(rx) => match rx.await {
+            Ok(Ok(())) => {
+                *drain = ThreadDrain::Exited { drained: true };
+                "gRPC server exited unexpectedly".to_string()
+            }
+            Ok(Err(err)) => {
+                *drain = ThreadDrain::Exited { drained: true };
+                format!("gRPC server failed: {err}")
+            }
+            Err(_) => {
+                *drain = ThreadDrain::Exited { drained: false };
+                "gRPC server thread terminated unexpectedly".to_string()
+            }
+        },
+        ThreadDrain::Exited { .. } => std::future::pending().await,
+    }
+}
+
+async fn wait_for_comp_exit(drain: &mut ThreadDrain<()>) -> String {
+    match drain {
+        ThreadDrain::Pending(rx) => match rx.await {
+            Ok(()) => {
+                *drain = ThreadDrain::Exited { drained: true };
+                "compilation loop exited unexpectedly".to_string()
+            }
+            Err(_) => {
+                *drain = ThreadDrain::Exited { drained: false };
+                "compilation thread terminated unexpectedly".to_string()
+            }
+        },
+        ThreadDrain::Exited { .. } => std::future::pending().await,
+    }
 }
 
 async fn wait_for_leader_lost(leader_lost_rx: &mut watch::Receiver<bool>) {
@@ -837,8 +882,8 @@ async fn ordered_shutdown(
     leader_shutdown: &health::LeaderShutdown,
     grpc_shutdown: &health::ShutdownToken,
     leader_tasks: Vec<tokio::task::JoinHandle<()>>,
-    comp_done_rx: tokio::sync::oneshot::Receiver<()>,
-    grpc_done_rx: tokio::sync::oneshot::Receiver<()>,
+    comp_done: ThreadDrain<()>,
+    grpc_done: ThreadDrain<Result<(), String>>,
     client: &kube::Client,
     leader_config: &leader_election::LeaderElectionConfig,
     still_leader: bool,
@@ -851,12 +896,12 @@ async fn ordered_shutdown(
         leader_shutdown,
         grpc_shutdown,
         leader_tasks,
-        comp_done_rx,
-        grpc_done_rx,
+        comp_done,
+        grpc_done,
         client,
         leader_config,
         still_leader,
-        std::time::Duration::from_secs(2),
+        ORDERED_SHUTDOWN_DRAIN_TIMEOUT,
         leader_lost_rx,
         renewal_shutdown,
         renewal_handle,
@@ -870,8 +915,8 @@ async fn ordered_shutdown_with_timeout(
     leader_shutdown: &health::LeaderShutdown,
     grpc_shutdown: &health::ShutdownToken,
     leader_tasks: Vec<tokio::task::JoinHandle<()>>,
-    comp_done_rx: tokio::sync::oneshot::Receiver<()>,
-    grpc_done_rx: tokio::sync::oneshot::Receiver<()>,
+    comp_done: ThreadDrain<()>,
+    mut grpc_done: ThreadDrain<Result<(), String>>,
     client: &kube::Client,
     leader_config: &leader_election::LeaderElectionConfig,
     still_leader: bool,
@@ -891,20 +936,32 @@ async fn ordered_shutdown_with_timeout(
         grpc_shutdown.cancel();
     }
 
-    let mut grpc_done_rx = Some(grpc_done_rx);
     let abort_handles: Vec<_> = leader_tasks.iter().map(|h| h.abort_handle()).collect();
-    let involuntary_grpc = if fenced { grpc_done_rx.take() } else { None };
+    let involuntary_grpc = if fenced {
+        match std::mem::replace(&mut grpc_done, ThreadDrain::Exited { drained: false }) {
+            ThreadDrain::Pending(rx) => Some(rx),
+            ThreadDrain::Exited { .. } => None,
+        }
+    } else {
+        None
+    };
 
     let mut leader_drained = false;
     let drain_fut = tokio::time::timeout(stop_timeout, async {
         let tasks_fut = futures::future::join_all(leader_tasks);
+        let comp_fut = async {
+            match comp_done {
+                ThreadDrain::Pending(rx) => rx.await.is_ok(),
+                ThreadDrain::Exited { drained } => drained,
+            }
+        };
         let grpc_fut = async {
             if let Some(rx) = involuntary_grpc {
                 let _ = rx.await;
             }
         };
-        let (task_results, comp_res, ()) = tokio::join!(tasks_fut, comp_done_rx, grpc_fut);
-        task_results.iter().all(|r| r.is_ok()) && comp_res.is_ok()
+        let (task_results, comp_ok, ()) = tokio::join!(tasks_fut, comp_fut, grpc_fut);
+        task_results.iter().all(|r| r.is_ok()) && comp_ok
     });
 
     if !fenced {
@@ -942,7 +999,9 @@ async fn ordered_shutdown_with_timeout(
         let label_fut =
             leader_election::clear_leader_pod_label_with_timeout(client, leader_config, cap);
         let rem_grpc_fut = async {
-            if let Some(rx) = grpc_done_rx.take() {
+            if let ThreadDrain::Pending(rx) =
+                std::mem::replace(&mut grpc_done, ThreadDrain::Exited { drained: false })
+            {
                 let _ = tokio::time::timeout(cap, rx).await;
             }
         };
@@ -962,7 +1021,9 @@ async fn ordered_shutdown_with_timeout(
                 let cap = leader_election::INVOLUNTARY_LABEL_CLEANUP_TIMEOUT;
                 let rem_label = tokio::time::timeout(cap, &mut label_fut);
                 let rem_grpc = async {
-                    if let Some(rx) = grpc_done_rx.take() {
+                    if let ThreadDrain::Pending(rx) =
+                        std::mem::replace(&mut grpc_done, ThreadDrain::Exited { drained: false })
+                    {
                         let _ = tokio::time::timeout(cap, rx).await;
                     }
                 };
@@ -972,20 +1033,30 @@ async fn ordered_shutdown_with_timeout(
         }
     }
 
-    if let Some(rx) = grpc_done_rx.take().filter(|_| !fenced) {
+    if !fenced {
         grpc_shutdown.cancel();
         let mut grpc_drained = false;
-        let grpc_wait = tokio::time::timeout(stop_timeout, rx);
-        tokio::pin!(grpc_wait);
-        tokio::select! {
-            biased;
-            _ = wait_for_leader_lost(leader_lost_rx) => {
-                fenced = true;
-            }
-            res = &mut grpc_wait => {
-                grpc_drained = matches!(res, Ok(Ok(())));
+        match grpc_done {
+            ThreadDrain::Exited { drained } => {
+                grpc_drained = drained;
                 if !*leader_lost_rx.borrow() {
                     fenced = true;
+                }
+            }
+            ThreadDrain::Pending(rx) => {
+                let grpc_wait = tokio::time::timeout(stop_timeout, rx);
+                tokio::pin!(grpc_wait);
+                tokio::select! {
+                    biased;
+                    _ = wait_for_leader_lost(leader_lost_rx) => {
+                        fenced = true;
+                    }
+                    res = &mut grpc_wait => {
+                        grpc_drained = matches!(res, Ok(Ok(_)));
+                        if !*leader_lost_rx.borrow() {
+                            fenced = true;
+                        }
+                    }
                 }
             }
         }
@@ -993,7 +1064,10 @@ async fn ordered_shutdown_with_timeout(
         renewal_shutdown.cancel();
         if let Some(handle) = renewal_handle.take() {
             let abort = handle.abort_handle();
-            if tokio::time::timeout(stop_timeout, handle).await.is_err() {
+            if tokio::time::timeout(RENEWAL_TASK_JOIN_TIMEOUT, handle)
+                .await
+                .is_err()
+            {
                 abort.abort();
             }
         }
@@ -1014,7 +1088,7 @@ async fn ordered_shutdown_with_timeout(
     renewal_shutdown.cancel();
     if let Some(handle) = renewal_handle.take() {
         let abort = handle.abort_handle();
-        if tokio::time::timeout(leader_election::INVOLUNTARY_LABEL_CLEANUP_TIMEOUT, handle)
+        if tokio::time::timeout(RENEWAL_TASK_JOIN_TIMEOUT, handle)
             .await
             .is_err()
         {
@@ -1037,7 +1111,18 @@ struct PruneReaders {
     secrets: kube::runtime::reflector::Store<Secret>,
     config_maps: kube::runtime::reflector::Store<k8s_openapi::api::core::v1::ConfigMap>,
     gateway_classes: kube::runtime::reflector::Store<GatewayClass>,
-    readiness: Vec<registry::ReflectorReady>,
+    http_route_ready: registry::ReflectorReady,
+    gateway_ready: registry::ReflectorReady,
+    listener_set_ready: registry::ReflectorReady,
+    reference_grant_ready: registry::ReflectorReady,
+    grpc_route_ready: registry::ReflectorReady,
+    tls_route_ready: registry::ReflectorReady,
+    tcp_route_ready: registry::ReflectorReady,
+    udp_route_ready: registry::ReflectorReady,
+    backend_tls_policy_ready: registry::ReflectorReady,
+    secret_ready: registry::ReflectorReady,
+    config_map_ready: registry::ReflectorReady,
+    gateway_class_ready: registry::ReflectorReady,
 }
 
 /// Live (namespace, name) pairs from a reflector store.
@@ -1094,9 +1179,39 @@ fn prune_map<V>(
 }
 
 impl PruneReaders {
-    async fn wait_until_ready(&self) -> Result<(), registry::ReflectorClosedError> {
-        for ready in &self.readiness {
+    async fn wait_until_ready(
+        &self,
+        installed: &InstalledOptionalApis,
+    ) -> Result<(), registry::ReflectorClosedError> {
+        for ready in [
+            &self.http_route_ready,
+            &self.gateway_ready,
+            &self.secret_ready,
+            &self.config_map_ready,
+            &self.gateway_class_ready,
+        ] {
             ready.wait_until_ready().await?;
+        }
+        if installed.listener_sets {
+            self.listener_set_ready.wait_until_ready().await?;
+        }
+        if installed.reference_grants {
+            self.reference_grant_ready.wait_until_ready().await?;
+        }
+        if installed.grpc_routes {
+            self.grpc_route_ready.wait_until_ready().await?;
+        }
+        if installed.tls_routes {
+            self.tls_route_ready.wait_until_ready().await?;
+        }
+        if installed.tcp_routes {
+            self.tcp_route_ready.wait_until_ready().await?;
+        }
+        if installed.udp_routes {
+            self.udp_route_ready.wait_until_ready().await?;
+        }
+        if installed.backend_tls_policies {
+            self.backend_tls_policy_ready.wait_until_ready().await?;
         }
         Ok(())
     }
@@ -1120,38 +1235,52 @@ impl PruneReaders {
         if !stale_gw_auth.is_empty() {
             store.publish(Event::AuthBackends(stale_gw_auth));
         }
-        let live_ls = live_names(&self.listener_sets);
-        let stale_ls_auth: Vec<_> = store
-            .listener_sets
-            .iter()
-            .filter(|e| {
-                !live_ls.contains(&(e.key().namespace.clone(), e.key().name.clone()))
-                    && e.value().accepted
-            })
-            .flat_map(|e| crate::store::auth_backend_names(&e.value().listeners))
-            .collect();
-        pruned += prune_map(&store.listener_sets, &live_ls, "ListenerSet");
-        if !stale_ls_auth.is_empty() {
-            store.publish(Event::AuthBackends(stale_ls_auth));
+        if self.listener_set_ready.is_ready() {
+            let live_ls = live_names(&self.listener_sets);
+            let stale_ls_auth: Vec<_> = store
+                .listener_sets
+                .iter()
+                .filter(|e| {
+                    !live_ls.contains(&(e.key().namespace.clone(), e.key().name.clone()))
+                        && e.value().accepted
+                })
+                .flat_map(|e| crate::store::auth_backend_names(&e.value().listeners))
+                .collect();
+            pruned += prune_map(&store.listener_sets, &live_ls, "ListenerSet");
+            if !stale_ls_auth.is_empty() {
+                store.publish(Event::AuthBackends(stale_ls_auth));
+            }
         }
-        pruned += prune_map(
-            &store.reference_grants,
-            &live_names(&self.reference_grants),
-            "ReferenceGrant",
-        );
-        pruned += prune_map(
-            &store.grpc_routes,
-            &live_names(&self.grpc_routes),
-            "GRPCRoute",
-        );
-        pruned += prune_map(&store.tls_routes, &live_names(&self.tls_routes), "TLSRoute");
-        pruned += prune_map(&store.tcp_routes, &live_names(&self.tcp_routes), "TCPRoute");
-        pruned += prune_map(&store.udp_routes, &live_names(&self.udp_routes), "UDPRoute");
-        pruned += prune_map(
-            &store.backend_tls_policies,
-            &live_names(&self.backend_tls_policies),
-            "BackendTLSPolicy",
-        );
+        if self.reference_grant_ready.is_ready() {
+            pruned += prune_map(
+                &store.reference_grants,
+                &live_names(&self.reference_grants),
+                "ReferenceGrant",
+            );
+        }
+        if self.grpc_route_ready.is_ready() {
+            pruned += prune_map(
+                &store.grpc_routes,
+                &live_names(&self.grpc_routes),
+                "GRPCRoute",
+            );
+        }
+        if self.tls_route_ready.is_ready() {
+            pruned += prune_map(&store.tls_routes, &live_names(&self.tls_routes), "TLSRoute");
+        }
+        if self.tcp_route_ready.is_ready() {
+            pruned += prune_map(&store.tcp_routes, &live_names(&self.tcp_routes), "TCPRoute");
+        }
+        if self.udp_route_ready.is_ready() {
+            pruned += prune_map(&store.udp_routes, &live_names(&self.udp_routes), "UDPRoute");
+        }
+        if self.backend_tls_policy_ready.is_ready() {
+            pruned += prune_map(
+                &store.backend_tls_policies,
+                &live_names(&self.backend_tls_policies),
+                "BackendTLSPolicy",
+            );
+        }
         // Secrets/ConfigMaps deleted from Kubernetes must not linger in memory,
         // and pruning must emit the same dependency events as normal eviction so
         // Gateway and BackendTLSPolicy reconcilers recompute derived state.
@@ -1329,6 +1458,31 @@ async fn discover_installed_optional_gateway_apis(
     })
 }
 
+async fn discover_installed_with_retry(
+    client: &kube::Client,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Option<InstalledOptionalApis> {
+    loop {
+        if *cancel_rx.borrow() {
+            return None;
+        }
+        let res = tokio::select! {
+            _ = cancel_rx.wait_for(|v| *v) => return None,
+            res = discover_installed_optional_gateway_apis(client) => res,
+        };
+        match res {
+            Ok(installed) => return Some(installed),
+            Err(e) => {
+                log::warn!("leader election: CRD discovery failed: {e}; retrying in 1s");
+                tokio::select! {
+                    _ = cancel_rx.wait_for(|v| *v) => return None,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                }
+            }
+        }
+    }
+}
+
 async fn wait_for_promotion_ready(
     client: &kube::Client,
     store: &ConfigStore,
@@ -1337,24 +1491,8 @@ async fn wait_for_promotion_ready(
     grpc_ready_rx: tokio::sync::oneshot::Receiver<()>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<bool, PromotionError> {
-    let installed = loop {
-        if *cancel_rx.borrow() {
-            return Ok(false);
-        }
-        let res = tokio::select! {
-            _ = cancel_rx.wait_for(|v| *v) => return Ok(false),
-            res = discover_installed_optional_gateway_apis(client) => res,
-        };
-        match res {
-            Ok(installed) => break installed,
-            Err(e) => {
-                log::warn!("leader election: CRD discovery failed: {e}; retrying in 1s");
-                tokio::select! {
-                    _ = cancel_rx.wait_for(|v| *v) => return Ok(false),
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
-                }
-            }
-        }
+    let Some(installed) = discover_installed_with_retry(client, cancel_rx).await else {
+        return Ok(false);
     };
 
     let active = syncs.active_for(&installed);
@@ -1505,14 +1643,6 @@ async fn run_promotion_task(
     promo_failed_tx: tokio::sync::oneshot::Sender<String>,
     health: Arc<health::ControllerHealth>,
 ) {
-    if leader.leader_label_target().is_none() {
-        log::debug!(
-            "leader election: POD_NAME or CONTROLLER_POD_SELECTOR unset; skipping leader pod label promotion"
-        );
-        syncs.finish_tracking();
-        return;
-    }
-
     let mut graceful_rx = shutdown.graceful_token().subscribe();
     let ready_res = wait_for_promotion_ready(
         &client,
@@ -1537,6 +1667,13 @@ async fn run_promotion_task(
             let _ = promo_failed_tx.send(e.to_string());
             return;
         }
+    }
+
+    if leader.leader_label_target().is_none() {
+        log::debug!(
+            "leader election: POD_NAME or CONTROLLER_POD_SELECTOR unset; skipping leader pod label promotion"
+        );
+        return;
     }
 
     loop {
@@ -2357,13 +2494,16 @@ mod tests {
         // Drop the core Gateway reflector writer before InitDone.
         drop(writers.gateway);
 
-        let pod_patches = Arc::new(AtomicUsize::new(0));
+        let set_leader_patches = Arc::new(AtomicUsize::new(0));
+        let clear_patches = Arc::new(AtomicUsize::new(0));
         let lease_released = Arc::new(AtomicBool::new(false));
-        let pod_patches_srv = Arc::clone(&pod_patches);
+        let set_leader_patches_srv = Arc::clone(&set_leader_patches);
+        let clear_patches_srv = Arc::clone(&clear_patches);
         let lease_released_srv = Arc::clone(&lease_released);
 
         let svc = tower::service_fn(move |req: http::Request<Body>| {
-            let pod_patches_srv = Arc::clone(&pod_patches_srv);
+            let set_leader_patches_srv = Arc::clone(&set_leader_patches_srv);
+            let clear_patches_srv = Arc::clone(&clear_patches_srv);
             let lease_released_srv = Arc::clone(&lease_released_srv);
             async move {
                 let method = req.method().clone();
@@ -2422,7 +2562,33 @@ mod tests {
                             .body(Body::from(serde_json::to_vec(&pod).unwrap()))
                             .unwrap());
                     }
-                    pod_patches_srv.fetch_add(1, Ordering::SeqCst);
+                    if method == http::Method::PATCH {
+                        let bytes = req.into_body().collect_bytes().await.unwrap();
+                        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        if body.pointer("/metadata/labels/minkgw.dev~1leader")
+                            == Some(&serde_json::Value::Null)
+                        {
+                            clear_patches_srv.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            set_leader_patches_srv.fetch_add(1, Ordering::SeqCst);
+                        }
+                        return Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "apiVersion": "v1",
+                                    "kind": "Pod",
+                                    "metadata": {
+                                        "name": "ctrl-self",
+                                        "namespace": "minkgw-system",
+                                        "resourceVersion": "6"
+                                    }
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap());
+                    }
                 }
 
                 if path
@@ -2516,7 +2682,8 @@ mod tests {
         leader_election::clear_leader_pod_label(&client, &leader_cfg).await;
         leader_election::release_lease(client, &leader_cfg).await;
 
-        assert_eq!(pod_patches.load(Ordering::SeqCst), 0);
+        assert_eq!(set_leader_patches.load(Ordering::SeqCst), 0);
+        assert_eq!(clear_patches.load(Ordering::SeqCst), 1);
         assert!(
             lease_released.load(Ordering::SeqCst),
             "terminal promotion failure handoff must release the Lease"
@@ -2529,15 +2696,20 @@ mod tests {
     #[tokio::test]
     async fn promotion_releases_tracking_maps_when_pod_labeling_is_disabled() {
         let store = Arc::new(ConfigStore::new());
-        let (_tx, compiled_rx) = watch::channel(CompiledConfig {
+        let (tx, compiled_rx) = watch::channel(CompiledConfig {
             schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
             ..Default::default()
         });
-        let (_writers, syncs) = TestWriters::new();
+        let comp_store = Arc::clone(&store);
+        let comp_task = tokio::spawn(async move {
+            compiler::compilation_loop_until(comp_store, tx, std::future::pending::<()>()).await;
+        });
+        let (mut writers, syncs) = TestWriters::new();
         for s in syncs.all() {
             assert!(s.is_tracking());
             assert!(s.tracked_counts().is_some());
         }
+        writers.mark_core_ready();
 
         let client = mock_discovery_client(&[], None);
         let leader_cfg = leader_election::LeaderElectionConfig {
@@ -2547,22 +2719,37 @@ mod tests {
             pod_name: None,
             pod_selector: None,
         };
-        let (_grpc_ready_tx, grpc_ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let (grpc_ready_tx, grpc_ready_rx) = tokio::sync::oneshot::channel::<()>();
         let (promo_failed_tx, promo_failed_rx) = tokio::sync::oneshot::channel::<String>();
+        let health = Arc::new(health::ControllerHealth::new());
+        health.set_standby_ready(true);
+        health.mark_lease_acquired();
+        assert!(!health.is_ready());
+        let _ = grpc_ready_tx.send(());
 
-        run_promotion_task(
-            client,
-            store,
-            leader_cfg,
-            syncs.clone(),
-            compiled_rx,
-            grpc_ready_rx,
-            health::LeaderShutdown::new(),
-            promo_failed_tx,
-            Arc::new(health::ControllerHealth::new()),
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            run_promotion_task(
+                client,
+                store,
+                leader_cfg,
+                syncs.clone(),
+                compiled_rx,
+                grpc_ready_rx,
+                health::LeaderShutdown::new(),
+                promo_failed_tx,
+                Arc::clone(&health),
+            ),
         )
-        .await;
+        .await
+        .expect(
+            "unlabeled promotion gate must complete once informers, compile, and gRPC are ready",
+        );
 
+        assert!(
+            health.is_ready(),
+            "unified promotion gate must mark active leader ready even without pod labeling"
+        );
         assert!(
             promo_failed_rx.await.is_err(),
             "disabled pod labeling must exit cleanly without triggering failure"
@@ -2571,6 +2758,61 @@ mod tests {
             assert!(!s.is_tracking());
             assert_eq!(s.tracked_counts(), None);
         }
+        comp_task.abort();
+    }
+
+    #[tokio::test]
+    async fn promotion_reports_grpc_failure_when_pod_labeling_is_disabled() {
+        let store = Arc::new(ConfigStore::new());
+        let (tx, compiled_rx) = watch::channel(CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            ..Default::default()
+        });
+        let comp_store = Arc::clone(&store);
+        let comp_task = tokio::spawn(async move {
+            compiler::compilation_loop_until(comp_store, tx, std::future::pending::<()>()).await;
+        });
+        let (mut writers, syncs) = TestWriters::new();
+        writers.mark_core_ready();
+
+        let client = mock_discovery_client(&[], None);
+        let leader_cfg = leader_election::LeaderElectionConfig {
+            lease_name: "minkgw-controller".to_string(),
+            namespace: "minkgw-system".to_string(),
+            identity: "dev-host".to_string(),
+            pod_name: None,
+            pod_selector: None,
+        };
+        let (grpc_ready_tx, grpc_ready_rx) = tokio::sync::oneshot::channel::<()>();
+        drop(grpc_ready_tx);
+        let (promo_failed_tx, promo_failed_rx) = tokio::sync::oneshot::channel::<String>();
+        let health = Arc::new(health::ControllerHealth::new());
+        health.set_standby_ready(true);
+        health.mark_lease_acquired();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            run_promotion_task(
+                client,
+                store,
+                leader_cfg,
+                syncs,
+                compiled_rx,
+                grpc_ready_rx,
+                health::LeaderShutdown::new(),
+                promo_failed_tx,
+                Arc::clone(&health),
+            ),
+        )
+        .await
+        .expect("unlabeled promotion gate must exit when gRPC ready channel closes");
+
+        assert!(!health.is_ready());
+        let err = promo_failed_rx.await.expect(
+            "closed gRPC readiness channel must surface promo failure even without pod labeling",
+        );
+        assert!(err.contains("gRPC readiness signal closed"), "{err}");
+        comp_task.abort();
     }
 
     #[tokio::test]
@@ -3428,20 +3670,18 @@ mod tests {
             secrets: writers.secret.as_reader(),
             config_maps: writers.config_map.as_reader(),
             gateway_classes: writers.gateway_class.as_reader(),
-            readiness: vec![
-                syncs.http_route.reflector_ready(),
-                syncs.gateway.reflector_ready(),
-                syncs.listener_set.reflector_ready(),
-                syncs.reference_grant.reflector_ready(),
-                syncs.grpc_route.reflector_ready(),
-                syncs.tls_route.reflector_ready(),
-                syncs.tcp_route.reflector_ready(),
-                syncs.udp_route.reflector_ready(),
-                syncs.backend_tls_policy.reflector_ready(),
-                syncs.secret.reflector_ready(),
-                syncs.config_map.reflector_ready(),
-                syncs.gateway_class.reflector_ready(),
-            ],
+            http_route_ready: syncs.http_route.reflector_ready(),
+            gateway_ready: syncs.gateway.reflector_ready(),
+            listener_set_ready: syncs.listener_set.reflector_ready(),
+            reference_grant_ready: syncs.reference_grant.reflector_ready(),
+            grpc_route_ready: syncs.grpc_route.reflector_ready(),
+            tls_route_ready: syncs.tls_route.reflector_ready(),
+            tcp_route_ready: syncs.tcp_route.reflector_ready(),
+            udp_route_ready: syncs.udp_route.reflector_ready(),
+            backend_tls_policy_ready: syncs.backend_tls_policy.reflector_ready(),
+            secret_ready: syncs.secret.reflector_ready(),
+            config_map_ready: syncs.config_map.reflector_ready(),
+            gateway_class_ready: syncs.gateway_class.reflector_ready(),
         };
         writers.mark_all_ready();
 
@@ -3538,6 +3778,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prune_wait_until_ready_ignores_uninstalled_optional_crds() {
+        let store = ConfigStore::new();
+        let (mut writers, syncs) = TestWriters::new();
+        let readers = PruneReaders {
+            http_routes: writers.http_route.as_reader(),
+            gateways: writers.gateway.as_reader(),
+            listener_sets: writers.listener_set.as_reader(),
+            reference_grants: writers.reference_grant.as_reader(),
+            grpc_routes: writers.grpc_route.as_reader(),
+            tls_routes: writers.tls_route.as_reader(),
+            tcp_routes: writers.tcp_route.as_reader(),
+            udp_routes: writers.udp_route.as_reader(),
+            backend_tls_policies: writers.backend_tls_policy.as_reader(),
+            secrets: writers.secret.as_reader(),
+            config_maps: writers.config_map.as_reader(),
+            gateway_classes: writers.gateway_class.as_reader(),
+            http_route_ready: syncs.http_route.reflector_ready(),
+            gateway_ready: syncs.gateway.reflector_ready(),
+            listener_set_ready: syncs.listener_set.reflector_ready(),
+            reference_grant_ready: syncs.reference_grant.reflector_ready(),
+            grpc_route_ready: syncs.grpc_route.reflector_ready(),
+            tls_route_ready: syncs.tls_route.reflector_ready(),
+            tcp_route_ready: syncs.tcp_route.reflector_ready(),
+            udp_route_ready: syncs.udp_route.reflector_ready(),
+            backend_tls_policy_ready: syncs.backend_tls_policy.reflector_ready(),
+            secret_ready: syncs.secret.reflector_ready(),
+            config_map_ready: syncs.config_map.reflector_ready(),
+            gateway_class_ready: syncs.gateway_class.reflector_ready(),
+        };
+
+        // Mark only the 5 core kinds (plus Namespace/Service/EndpointSlice via mark_core_ready),
+        // leaving all 7 optional CRDs unready/pending.
+        writers.mark_core_ready();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            readers.wait_until_ready(&InstalledOptionalApis::default()),
+        )
+        .await
+        .expect("prune readiness must not hang on uninstalled optional CRDs")
+        .unwrap();
+
+        // Populate a core Secret (will be pruned) AND an optional GRPCRoute (not ready -> must stay).
+        let stale_key = crate::store::NamespacedName {
+            namespace: "default".into(),
+            name: "stale".into(),
+        };
+        store.secrets.insert(
+            stale_key.clone(),
+            crate::store::SecretState {
+                data: std::collections::HashMap::new(),
+            },
+        );
+        store.grpc_routes.insert(
+            stale_key.clone(),
+            crate::store::GRPCRouteState {
+                namespace: "default".into(),
+                hostnames: vec![],
+                parent_refs: vec![],
+                rules: vec![],
+                generation: 1,
+                creation_timestamp: None,
+            },
+        );
+
+        let pruned = readers.prune(&store);
+        assert_eq!(pruned, 1);
+        assert!(!store.secrets.contains_key(&stale_key));
+        assert!(store.grpc_routes.contains_key(&stale_key));
+    }
+
+    #[tokio::test]
     async fn ordered_shutdown_on_involuntary_loss_stops_reconcilers_compiler_and_live_grpc_without_releasing_lease()
      {
         use kube::client::Body;
@@ -3579,7 +3891,7 @@ mod tests {
         // Start a real TCP tonic server and connect a live StreamConfig client.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let grpc_addr = listener.local_addr().unwrap();
-        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let server = grpc_server::ConfigServer {
             tx,
             store: Arc::clone(&store),
@@ -3594,7 +3906,7 @@ mod tests {
                 .serve_with_incoming_shutdown(incoming, grpc_srv_shutdown.cancelled())
                 .await
                 .unwrap();
-            let _ = grpc_done_tx.send(());
+            let _ = grpc_done_tx.send(Ok(()));
         });
 
         let mut dp_client = ConfigDistributionClient::connect(format!("http://{grpc_addr}"))
@@ -3691,8 +4003,8 @@ mod tests {
             &leader_shutdown,
             &grpc_shutdown,
             vec![rec_handle],
-            comp_done_rx,
-            grpc_done_rx,
+            ThreadDrain::Pending(comp_done_rx),
+            ThreadDrain::Pending(grpc_done_rx),
             &kube_client,
             &leader_cfg,
             false,
@@ -3769,7 +4081,7 @@ mod tests {
         // Start real tonic gRPC server and connect a live dataplane stream.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let grpc_addr = listener.local_addr().unwrap();
-        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let server = grpc_server::ConfigServer {
             tx,
             store: Arc::clone(&store),
@@ -3786,7 +4098,7 @@ mod tests {
                 .await
                 .unwrap();
             ev_srv.lock().unwrap().push("grpc_server_stopped");
-            let _ = grpc_done_tx.send(());
+            let _ = grpc_done_tx.send(Ok(()));
         });
 
         let mut dp_client = ConfigDistributionClient::connect(format!("http://{grpc_addr}"))
@@ -3927,8 +4239,8 @@ mod tests {
             &leader_shutdown,
             &grpc_shutdown,
             vec![rec_handle],
-            comp_done_rx,
-            grpc_done_rx,
+            ThreadDrain::Pending(comp_done_rx),
+            ThreadDrain::Pending(grpc_done_rx),
             &kube_client,
             &leader_cfg,
             true,
@@ -4036,7 +4348,8 @@ mod tests {
             let _ = comp_done_tx.send(());
         });
 
-        let (_grpc_done_tx_held, grpc_done_rx) = tokio::sync::oneshot::channel();
+        let (_grpc_done_tx_held, grpc_done_rx) =
+            tokio::sync::oneshot::channel::<Result<(), String>>();
         let lease_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let client = mock_lease_counting_client(Arc::clone(&lease_requests));
         let leader_cfg = test_leader_config();
@@ -4048,8 +4361,8 @@ mod tests {
             &leader_shutdown,
             &grpc_shutdown,
             vec![rec_handle],
-            comp_done_rx,
-            grpc_done_rx,
+            ThreadDrain::Pending(comp_done_rx),
+            ThreadDrain::Pending(grpc_done_rx),
             &client,
             &leader_cfg,
             true,
@@ -4076,11 +4389,11 @@ mod tests {
         });
 
         let (_comp_done_tx_held, comp_done_rx) = tokio::sync::oneshot::channel();
-        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel();
+        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let grpc_srv_shutdown = grpc_shutdown.clone();
         tokio::spawn(async move {
             grpc_srv_shutdown.cancelled().await;
-            let _ = grpc_done_tx.send(());
+            let _ = grpc_done_tx.send(Ok(()));
         });
 
         let lease_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -4094,8 +4407,8 @@ mod tests {
             &leader_shutdown,
             &grpc_shutdown,
             vec![rec_handle],
-            comp_done_rx,
-            grpc_done_rx,
+            ThreadDrain::Pending(comp_done_rx),
+            ThreadDrain::Pending(grpc_done_rx),
             &client,
             &leader_cfg,
             true,
@@ -4125,11 +4438,11 @@ mod tests {
             let _ = comp_done_tx.send(());
         });
 
-        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel();
+        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let grpc_srv_shutdown = grpc_shutdown.clone();
         tokio::spawn(async move {
             grpc_srv_shutdown.cancelled().await;
-            let _ = grpc_done_tx.send(());
+            let _ = grpc_done_tx.send(Ok(()));
         });
 
         let lease_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -4143,8 +4456,8 @@ mod tests {
             &leader_shutdown,
             &grpc_shutdown,
             vec![rec_handle],
-            comp_done_rx,
-            grpc_done_rx,
+            ThreadDrain::Pending(comp_done_rx),
+            ThreadDrain::Pending(grpc_done_rx),
             &client,
             &leader_cfg,
             true,
@@ -4173,11 +4486,11 @@ mod tests {
         let (comp_done_tx, comp_done_rx) = tokio::sync::oneshot::channel::<()>();
         drop(comp_done_tx);
 
-        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel();
+        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let grpc_srv_shutdown = grpc_shutdown.clone();
         tokio::spawn(async move {
             grpc_srv_shutdown.cancelled().await;
-            let _ = grpc_done_tx.send(());
+            let _ = grpc_done_tx.send(Ok(()));
         });
 
         let lease_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -4191,8 +4504,8 @@ mod tests {
             &leader_shutdown,
             &grpc_shutdown,
             vec![rec_handle],
-            comp_done_rx,
-            grpc_done_rx,
+            ThreadDrain::Pending(comp_done_rx),
+            ThreadDrain::Pending(grpc_done_rx),
             &client,
             &leader_cfg,
             true,
@@ -4400,11 +4713,11 @@ mod tests {
             let _ = comp_done_tx.send(());
         });
 
-        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel();
+        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let grpc_srv_shutdown = grpc_shutdown.clone();
         tokio::spawn(async move {
             grpc_srv_shutdown.cancelled().await;
-            let _ = grpc_done_tx.send(());
+            let _ = grpc_done_tx.send(Ok(()));
         });
 
         let leader_cfg = test_leader_config();
@@ -4415,8 +4728,8 @@ mod tests {
             &leader_shutdown,
             &grpc_shutdown,
             vec![gw_handle],
-            comp_done_rx,
-            grpc_done_rx,
+            ThreadDrain::Pending(comp_done_rx),
+            ThreadDrain::Pending(grpc_done_rx),
             &harness.client,
             &leader_cfg,
             true,
@@ -4454,13 +4767,13 @@ mod tests {
             let _ = comp_done_tx.send(());
         });
 
-        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel();
+        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let grpc_srv_shutdown = grpc_shutdown.clone();
         let ev_grpc = Arc::clone(&harness.events);
         tokio::spawn(async move {
             grpc_srv_shutdown.cancelled().await;
             ev_grpc.lock().unwrap().push("grpc_stopped");
-            let _ = grpc_done_tx.send(());
+            let _ = grpc_done_tx.send(Ok(()));
         });
 
         let sd_health = Arc::clone(&health);
@@ -4476,8 +4789,8 @@ mod tests {
                 &sd_leader,
                 &sd_grpc,
                 vec![gw_handle],
-                comp_done_rx,
-                grpc_done_rx,
+                ThreadDrain::Pending(comp_done_rx),
+                ThreadDrain::Pending(grpc_done_rx),
                 &sd_client,
                 &leader_cfg,
                 true,
@@ -4530,11 +4843,11 @@ mod tests {
             let _ = comp_done_tx.send(());
         });
 
-        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel();
+        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let grpc_srv_shutdown = grpc_shutdown.clone();
         tokio::spawn(async move {
             grpc_srv_shutdown.cancelled().await;
-            let _ = grpc_done_tx.send(());
+            let _ = grpc_done_tx.send(Ok(()));
         });
 
         let started = tokio::time::Instant::now();
@@ -4546,8 +4859,8 @@ mod tests {
             &leader_shutdown,
             &grpc_shutdown,
             vec![gw_handle],
-            comp_done_rx,
-            grpc_done_rx,
+            ThreadDrain::Pending(comp_done_rx),
+            ThreadDrain::Pending(grpc_done_rx),
             &harness.client,
             &leader_cfg,
             false,
@@ -4611,11 +4924,11 @@ mod tests {
             let _ = comp_done_tx.send(());
         });
 
-        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel();
+        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let grpc_srv_shutdown = grpc_shutdown.clone();
         tokio::spawn(async move {
             grpc_srv_shutdown.cancelled().await;
-            let _ = grpc_done_tx.send(());
+            let _ = grpc_done_tx.send(Ok(()));
         });
 
         let started = tokio::time::Instant::now();
@@ -4627,8 +4940,8 @@ mod tests {
             &leader_shutdown,
             &grpc_shutdown,
             vec![udp_handle],
-            comp_done_rx,
-            grpc_done_rx,
+            ThreadDrain::Pending(comp_done_rx),
+            ThreadDrain::Pending(grpc_done_rx),
             &harness.client,
             &leader_cfg,
             true,
@@ -4645,6 +4958,95 @@ mod tests {
                 .lease_requests
                 .load(std::sync::atomic::Ordering::SeqCst)
                 >= 2
+        );
+    }
+
+    #[tokio::test]
+    async fn ordered_shutdown_releases_lease_after_early_grpc_exit_and_withholds_on_grpc_panic() {
+        // 1. Clean early gRPC failure (e.g., bind failed): wait_for_grpc_exit sets Exited { drained: true }
+        //    so ordered_shutdown releases the Lease promptly.
+        let harness = build_controller_patch_harness();
+        let health = health::ControllerHealth::new();
+        let leader_shutdown = health::LeaderShutdown::new();
+        let grpc_shutdown = health::ShutdownToken::new();
+        let (comp_done_tx, comp_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let comp_shutdown = leader_shutdown.graceful_token();
+        tokio::spawn(async move {
+            comp_shutdown.cancelled().await;
+            let _ = comp_done_tx.send(());
+        });
+        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let _ = grpc_done_tx.send(Err("address already in use".to_string()));
+        let mut grpc_drain = ThreadDrain::Pending(grpc_done_rx);
+        let reason = wait_for_grpc_exit(&mut grpc_drain).await;
+        assert!(reason.contains("address already in use"), "{reason}");
+
+        let leader_cfg = test_leader_config();
+        let (_leader_lost_tx, mut leader_lost_rx) = watch::channel(true);
+        let renewal_shutdown = health::ShutdownToken::new();
+        ordered_shutdown_with_timeout(
+            &health,
+            &leader_shutdown,
+            &grpc_shutdown,
+            Vec::new(),
+            ThreadDrain::Pending(comp_done_rx),
+            grpc_drain,
+            &harness.client,
+            &leader_cfg,
+            true,
+            std::time::Duration::from_millis(200),
+            &mut leader_lost_rx,
+            &renewal_shutdown,
+            None,
+        )
+        .await;
+        assert!(
+            harness.events.lock().unwrap().contains(&"lease_released"),
+            "explicit gRPC bind/serve error must release the Lease"
+        );
+
+        // 2. Dropped gRPC sender (panic): wait_for_grpc_exit sets Exited { drained: false }
+        //    so voluntary Lease release is withheld.
+        let harness2 = build_controller_patch_harness();
+        let health2 = health::ControllerHealth::new();
+        let leader_shutdown2 = health::LeaderShutdown::new();
+        let grpc_shutdown2 = health::ShutdownToken::new();
+        let (comp_done_tx2, comp_done_rx2) = tokio::sync::oneshot::channel::<()>();
+        let comp_shutdown2 = leader_shutdown2.graceful_token();
+        tokio::spawn(async move {
+            comp_shutdown2.cancelled().await;
+            let _ = comp_done_tx2.send(());
+        });
+        let (grpc_done_tx2, grpc_done_rx2) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        drop(grpc_done_tx2);
+        let mut grpc_drain2 = ThreadDrain::Pending(grpc_done_rx2);
+        let reason2 = wait_for_grpc_exit(&mut grpc_drain2).await;
+        assert!(reason2.contains("terminated unexpectedly"), "{reason2}");
+
+        let (_leader_lost_tx2, mut leader_lost_rx2) = watch::channel(true);
+        let renewal_shutdown2 = health::ShutdownToken::new();
+        ordered_shutdown_with_timeout(
+            &health2,
+            &leader_shutdown2,
+            &grpc_shutdown2,
+            Vec::new(),
+            ThreadDrain::Pending(comp_done_rx2),
+            grpc_drain2,
+            &harness2.client,
+            &leader_cfg,
+            true,
+            std::time::Duration::from_millis(200),
+            &mut leader_lost_rx2,
+            &renewal_shutdown2,
+            None,
+        )
+        .await;
+        assert_eq!(
+            harness2
+                .lease_requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "dropped gRPC thread sender must withhold Lease release"
         );
     }
 
@@ -4756,11 +5158,11 @@ mod tests {
         assert!(call_stream_config(&grpc_srv).await.is_ok());
 
         let (_comp_done_tx_held, comp_done_rx) = tokio::sync::oneshot::channel::<()>();
-        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let grpc_srv_shutdown = grpc_shutdown.clone();
         tokio::spawn(async move {
             grpc_srv_shutdown.cancelled().await;
-            let _ = grpc_done_tx.send(());
+            let _ = grpc_done_tx.send(Ok(()));
         });
 
         let sd_health = Arc::clone(&health);
@@ -4775,8 +5177,8 @@ mod tests {
                 &sd_leader,
                 &sd_grpc,
                 Vec::new(),
-                comp_done_rx,
-                grpc_done_rx,
+                ThreadDrain::Pending(comp_done_rx),
+                ThreadDrain::Pending(grpc_done_rx),
                 &sd_client,
                 &sd_cfg,
                 true,
@@ -4854,11 +5256,11 @@ mod tests {
             comp_shutdown.cancelled().await;
             let _ = comp_done_tx.send(());
         });
-        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let grpc_srv_shutdown = grpc_shutdown.clone();
         tokio::spawn(async move {
             grpc_srv_shutdown.cancelled().await;
-            let _ = grpc_done_tx.send(());
+            let _ = grpc_done_tx.send(Ok(()));
         });
 
         let sd_health = Arc::clone(&health);
@@ -4873,8 +5275,8 @@ mod tests {
                 &sd_leader,
                 &sd_grpc,
                 Vec::new(),
-                comp_done_rx,
-                grpc_done_rx,
+                ThreadDrain::Pending(comp_done_rx),
+                ThreadDrain::Pending(grpc_done_rx),
                 &sd_client,
                 &sd_cfg,
                 true,
@@ -4993,11 +5395,11 @@ mod tests {
             comp_shutdown.cancelled().await;
             let _ = comp_done_tx.send(());
         });
-        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let grpc_srv_shutdown = grpc_shutdown.clone();
         tokio::spawn(async move {
             grpc_srv_shutdown.cancelled().await;
-            let _ = grpc_done_tx.send(());
+            let _ = grpc_done_tx.send(Ok(()));
         });
 
         let sd_health = Arc::clone(&health);
@@ -5012,8 +5414,8 @@ mod tests {
                 &sd_leader,
                 &sd_grpc,
                 Vec::new(),
-                comp_done_rx,
-                grpc_done_rx,
+                ThreadDrain::Pending(comp_done_rx),
+                ThreadDrain::Pending(grpc_done_rx),
                 &sd_client,
                 &sd_cfg,
                 true,

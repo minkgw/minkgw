@@ -17,6 +17,7 @@ VALUES_SCHEMA = CHART_DIR / "values.schema.json"
 CONTROLLER_DEPLOY_YAML = CHART_DIR / "templates" / "controller-deployment.yaml"
 CONTROLLER_SERVICE_YAML = CHART_DIR / "templates" / "controller-service.yaml"
 CONTROLLER_PDB_YAML = CHART_DIR / "templates" / "controller-pdb.yaml"
+CONTROLLER_RBAC_YAML = CHART_DIR / "templates" / "controller-rbac.yaml"
 HELPERS_TPL = CHART_DIR / "templates" / "_helpers.tpl"
 
 
@@ -118,6 +119,7 @@ class HelmStaticContractTests(unittest.TestCase):
 
         ctrl_props = schema["properties"]["controller"]["properties"]
         self.assertNotIn("replicas", ctrl_props)
+        self.assertIs(ctrl_props["leaderSelector"].get("additionalProperties"), False)
         self.assertEqual(
             ctrl_props["leaderSelector"]["properties"]["enabled"],
             {"type": "boolean"},
@@ -126,6 +128,7 @@ class HelmStaticContractTests(unittest.TestCase):
             ctrl_props["updateStrategy"],
             {"type": "string", "enum": ["", "RollingUpdate", "Recreate"]},
         )
+        self.assertIs(ctrl_props["pdb"].get("additionalProperties"), False)
         ctrl_pdb = ctrl_props["pdb"]["properties"]
         self.assertEqual(ctrl_pdb["enabled"], {"type": ["boolean", "null"]})
         self.assertEqual(
@@ -189,12 +192,14 @@ class HelmStaticContractTests(unittest.TestCase):
         svc_text = CONTROLLER_SERVICE_YAML.read_text(encoding="utf-8")
         self.assertTrue(CONTROLLER_PDB_YAML.is_file(), "missing deploy/helm/templates/controller-pdb.yaml")
         pdb_text = CONTROLLER_PDB_YAML.read_text(encoding="utf-8")
+        rbac_text = CONTROLLER_RBAC_YAML.read_text(encoding="utf-8")
         helpers = HELPERS_TPL.read_text(encoding="utf-8")
 
         for helper_name in (
             'define "minkgw.wholeNumber"',
             'define "minkgw.boolValue"',
             'define "minkgw.pdbBound"',
+            'define "minkgw.controllerReplicas"',
             'define "minkgw.controllerLeaderSelectorEnabled"',
             'define "minkgw.controllerUpdateStrategy"',
         ):
@@ -202,8 +207,18 @@ class HelmStaticContractTests(unittest.TestCase):
 
         self.assertIn('include "minkgw.controllerLeaderSelectorEnabled"', svc_text)
         self.assertIn('include "minkgw.controllerUpdateStrategy"', text)
+        self.assertIn('include "minkgw.controllerReplicas"', text)
+        self.assertIn('include "minkgw.controllerReplicas"', pdb_text)
+        self.assertIn('include "minkgw.pdbBound"', text)
         self.assertIn('include "minkgw.pdbBound"', pdb_text)
         self.assertIn("kind: PodDisruptionBudget", pdb_text)
+        self.assertIsNotNone(
+            re.search(
+                r'resources:\s*\["leases"\]\s*\n\s*verbs:\s*\["get",\s*"create",\s*"update"\]',
+                rbac_text,
+            ),
+            "leader-election leases Role rule must grant exactly get/create/update without patch",
+        )
 
         for env_name in (
             "MINKGW_DATAPLANE_STALE_CONFIG_GRACE_SECS",
@@ -244,15 +259,18 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             self.skipTest("helm binary not installed locally")
         return helm
 
-    def _template_full_raw(self, *helm_args: str) -> str:
+    def _run_helm(self, *args: str) -> subprocess.CompletedProcess[str]:
         helm = self._require_helm()
-        proc = subprocess.run(
-            [helm, "template", "minkgw", str(CHART_DIR), *helm_args],
+        return subprocess.run(
+            [helm, *args],
             cwd=str(REPO_ROOT),
             text=True,
             capture_output=True,
             check=False,
         )
+
+    def _template_full_raw(self, *helm_args: str) -> str:
+        proc = self._run_helm("template", "minkgw", str(CHART_DIR), *helm_args)
         self.assertEqual(
             proc.returncode,
             0,
@@ -264,41 +282,15 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         return _split_helm_docs(self._template_full_raw(*helm_args))
 
     def _template_controller_raw(self, *helm_args: str) -> str:
-        helm = self._require_helm()
-        proc = subprocess.run(
-            [
-                helm,
-                "template",
-                "minkgw",
-                str(CHART_DIR),
-                "-s",
-                "templates/controller-deployment.yaml",
-                *helm_args,
-            ],
-            cwd=str(REPO_ROOT),
-            text=True,
-            capture_output=True,
-            check=False,
+        return self._template_full_raw(
+            "-s", "templates/controller-deployment.yaml", *helm_args
         )
-        self.assertEqual(
-            proc.returncode,
-            0,
-            f"helm template failed for {helm_args}: {proc.stderr}",
-        )
-        return proc.stdout
 
     def _template_controller_env(self, *helm_args: str) -> dict[str, str]:
         return _parse_controller_env(self._template_controller_raw(*helm_args))
 
     def _assert_template_fails(self, *helm_args: str) -> str:
-        helm = self._require_helm()
-        proc = subprocess.run(
-            [helm, "template", "minkgw", str(CHART_DIR), *helm_args],
-            cwd=str(REPO_ROOT),
-            text=True,
-            capture_output=True,
-            check=False,
-        )
+        proc = self._run_helm("template", "minkgw", str(CHART_DIR), *helm_args)
         self.assertNotEqual(
             proc.returncode,
             0,
@@ -307,14 +299,7 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         return proc.stderr
 
     def test_helm_lint_passes(self) -> None:
-        helm = self._require_helm()
-        proc = subprocess.run(
-            [helm, "lint", str(CHART_DIR)],
-            cwd=str(REPO_ROOT),
-            text=True,
-            capture_output=True,
-            check=False,
-        )
+        proc = self._run_helm("lint", str(CHART_DIR))
         self.assertEqual(proc.returncode, 0, f"helm lint failed:\n{proc.stdout}\n{proc.stderr}")
 
     def test_defaults_and_zero_false_overrides(self) -> None:
@@ -383,8 +368,10 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         default_docs = self._template_full_docs()
         svc_doc = _find_doc_by_source(default_docs, "controller-service.yaml")
         dep_doc = _find_doc_by_source(default_docs, "controller-deployment.yaml")
+        rbac_doc = _find_doc_by_source(default_docs, "controller-rbac.yaml")
         self.assertIsNotNone(svc_doc)
         self.assertIsNotNone(dep_doc)
+        self.assertIsNotNone(rbac_doc)
         self.assertIn('minkgw.dev/leader: "true"', svc_doc)
         self.assertIn("type: RollingUpdate", dep_doc)
         self.assertIn("maxSurge: 1", dep_doc)
@@ -393,6 +380,12 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         self.assertIn("periodSeconds: 5", dep_doc)
         self.assertIsNone(_find_doc_by_source(default_docs, "controller-pdb.yaml"))
         self.assertNotIn("topologySpreadConstraints:", dep_doc)
+        self.assertIsNotNone(
+            re.search(
+                r'resources:\s*\["leases"\]\s*\n\s*verbs:\s*\["get",\s*"create",\s*"update"\]',
+                rbac_doc,
+            )
+        )
 
         # 2. Stage 1 override: leaderSelector.enabled=false -> legacy selector + Recreate
         stage1_docs = self._template_full_docs("--set", "controller.leaderSelector.enabled=false")
@@ -415,12 +408,17 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         ha_docs = self._template_full_docs("--set", "controller.replicas=2")
         ha_dep = _find_doc_by_source(ha_docs, "controller-deployment.yaml")
         ha_pdb = _find_doc_by_source(ha_docs, "controller-pdb.yaml")
+        self.assertIsNotNone(ha_dep)
         self.assertIsNotNone(ha_pdb)
         self.assertIn("kind: PodDisruptionBudget", ha_pdb)
-        self.assertIn("minAvailable: 1", ha_pdb)
+        self.assertIsNotNone(re.search(r"^\s*minAvailable:\s*1\s*$", ha_pdb, re.M))
         self.assertIn("topologySpreadConstraints:", ha_dep)
-        self.assertIn("topologyKey: kubernetes.io/hostname", ha_dep)
-        self.assertIn("whenUnsatisfiable: ScheduleAnyway", ha_dep)
+        spread_section = ha_dep.split("topologySpreadConstraints:", 1)[1]
+        self.assertIn("topologyKey: kubernetes.io/hostname", spread_section)
+        self.assertIn("whenUnsatisfiable: ScheduleAnyway", spread_section)
+        self.assertIn("app.kubernetes.io/name: minkgw", spread_section)
+        self.assertIn("app.kubernetes.io/instance: minkgw", spread_section)
+        self.assertIn("app.kubernetes.io/component: controller", spread_section)
 
         # 5. controller.pdb controls
         no_pdb_docs = self._template_full_docs(
@@ -441,7 +439,7 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         )
         opt_in_pdb = _find_doc_by_source(opt_in_pdb_docs, "controller-pdb.yaml")
         self.assertIsNotNone(opt_in_pdb)
-        self.assertIn('minAvailable: "50%"', opt_in_pdb)
+        self.assertIsNotNone(re.search(r'^\s*minAvailable:\s*"50%"\s*$', opt_in_pdb, re.M))
 
         int_pdb_docs = self._template_full_docs(
             "--set",
@@ -449,7 +447,9 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             "--set",
             "controller.pdb.minAvailable=2",
         )
-        self.assertIn("minAvailable: 2", _find_doc_by_source(int_pdb_docs, "controller-pdb.yaml"))
+        int_pdb = _find_doc_by_source(int_pdb_docs, "controller-pdb.yaml")
+        self.assertIsNotNone(int_pdb)
+        self.assertIsNotNone(re.search(r"^\s*minAvailable:\s*2\s*$", int_pdb, re.M))
 
         # 6. Custom placement & custom topologySpreadConstraints override default spread
         custom_dep = self._template_controller_raw(
@@ -504,7 +504,7 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             self.assertIsNotNone(pdb)
             self.assertIsNotNone(re.search(r'^\s*replicas:\s*"?2"?\s*$', rendered, re.M))
             self.assertIn("topologyKey: kubernetes.io/hostname", rendered)
-            self.assertIn("minAvailable: 1", pdb)
+            self.assertIsNotNone(re.search(r"^\s*minAvailable:\s*1\s*$", pdb, re.M))
             envs = _parse_controller_env(rendered)
             self.assertEqual(envs["MINKGW_DATAPLANE_REPLICAS"], "3")
             self.assertEqual(envs["MINKGW_DATAPLANE_STALE_CONFIG_GRACE_SECS"], "180")
@@ -528,7 +528,7 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         self.assertIsNotNone(cli_rendered)
         self.assertIsNotNone(cli_pdb)
         self.assertIsNotNone(re.search(r'^\s*replicas:\s*"?2"?\s*$', cli_rendered, re.M))
-        self.assertIn("minAvailable: 1", cli_pdb)
+        self.assertIsNotNone(re.search(r"^\s*minAvailable:\s*1\s*$", cli_pdb, re.M))
         cli_envs = _parse_controller_env(cli_rendered)
         self.assertEqual(cli_envs["MINKGW_DATAPLANE_REPLICAS"], "3")
         self.assertEqual(cli_envs["MINKGW_DATAPLANE_STALE_CONFIG_GRACE_SECS"], "180")
@@ -650,6 +650,10 @@ class HelmTemplateMatrixTests(unittest.TestCase):
                 "--set",
                 "controller.leaderSelector.enabled=false",
             ),
+            ("--set-string", "controller.replicas=abc"),
+            ("--set-string", "controller.replicas=08"),
+            ("--set", "controller.replicas=1.5"),
+            ("--set", "controller.replicas=-1"),
             ("--set", "controller.pdb.enabled=yes"),
             ("--set", "controller.pdb.minAvailable=0"),
             ("--set", "controller.pdb.minAvailable=-1"),
@@ -658,12 +662,34 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             ("--set", "controller.pdb.minAvailable=101%"),
             ("--set-string", "controller.pdb.minAvailable=25s"),
             ("--set-string", "controller.pdb.minAvailable=2"),
+            (
+                "--set",
+                "controller.replicas=2",
+                "--set",
+                "controller.pdb.minAvailable=2",
+            ),
+            (
+                "--set",
+                "controller.replicas=1",
+                "--set",
+                "controller.pdb.enabled=true",
+                "--set",
+                "controller.pdb.minAvailable=1",
+            ),
         )
         for bad_args in bad_cases:
             with self.subTest(args=bad_args, schema_validation=True):
                 self._assert_template_fails(*bad_args)
             with self.subTest(args=bad_args, schema_validation=False):
                 self._assert_template_fails("--skip-schema-validation", *bad_args)
+
+        schema_only_bad_cases = (
+            ("--set", "controller.pdb.maxUnavailable=1"),
+            ("--set", "controller.leaderSelector.bogus=true"),
+        )
+        for bad_args in schema_only_bad_cases:
+            with self.subTest(args=bad_args, schema_validation=True):
+                self._assert_template_fails(*bad_args)
 
 
 if __name__ == "__main__":

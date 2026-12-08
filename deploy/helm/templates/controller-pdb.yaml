@@ -1,4 +1,4 @@
-{{- $replicas := int64 (ternary 1 .Values.controller.replicas (kindIs "invalid" .Values.controller.replicas)) -}}
+{{- $replicas := int64 (include "minkgw.controllerReplicas" .) -}}
 {{- $pdb := .Values.controller.pdb | default dict -}}
 {{- $minAvailableRaw := ternary 1 $pdb.minAvailable (kindIs "invalid" $pdb.minAvailable) -}}
 {{- $minAvailable := include "minkgw.pdbBound" (list "controller.pdb.minAvailable" $minAvailableRaw) -}}
@@ -9,6 +9,9 @@
   {{- $enabled = eq (include "minkgw.boolValue" (list "controller.pdb.enabled" $pdb.enabled)) "true" -}}
 {{- end -}}
 {{- if $enabled }}
+{{- if and (not (kindIs "string" $minAvailableRaw)) (ge (int64 $minAvailable) $replicas) -}}
+{{- fail (printf "controller.pdb.minAvailable (%d) must be less than controller.replicas (%d) when controller.pdb.enabled is true to avoid blocking node drains" (int64 $minAvailable) $replicas) -}}
+{{- end }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -17,7 +20,11 @@ metadata:
     {{- include "minkgw.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
 spec:
+  {{- if kindIs "string" $minAvailableRaw }}
+  minAvailable: {{ $minAvailable | quote }}
+  {{- else }}
   minAvailable: {{ $minAvailable }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "minkgw.selectorLabels" . | nindent 6 }}

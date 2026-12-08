@@ -1,12 +1,13 @@
 //! One way to run a controller.
 //!
-//! Every kind the controller watches goes through [`spawn`]: it wires the
-//! kube-runtime `Controller`, applies the single error policy (a 404 evicts
-//! the object from the [`ConfigStore`], anything else requeues), evicts on
-//! `ObjectNotFound` from the runtime, records per-kind reconcile statistics,
-//! and hands back the reflector store the prune task reads. Kind-specific
-//! behaviour is limited to the reconcile function, the watches a caller adds
-//! to the `Controller` before passing it in, and the [`Gone`] eviction hook.
+//! Every kind the controller watches goes through [`spawn_shutdown`] (or
+//! [`spawn_with_sync_shutdown`]): it wires the kube-runtime `Controller`,
+//! applies the single error policy (a 404 evicts the object from the
+//! [`ConfigStore`], anything else requeues), evicts on `ObjectNotFound` from the
+//! runtime, records per-kind reconcile statistics, and hands back the reflector
+//! store the prune task reads. Kind-specific behaviour is limited to the
+//! reconcile function, the watches a caller adds to the `Controller` before
+//! passing it in, and the [`Gone`] eviction hook.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
@@ -635,6 +636,27 @@ pub fn is_not_found(err: &ReconcileError) -> bool {
     matches!(err, ReconcileError::Kube(kube::Error::Api(resp)) if resp.code == 404)
 }
 
+fn tracked_watch<K>(
+    client: &kube::Client,
+) -> (
+    Store<K>,
+    impl futures::Stream<Item = Result<watcher::Event<K>, watcher::Error>> + Send + 'static,
+    ReflectorReady,
+)
+where
+    K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
+{
+    let (reader, writer) = reflector::store::<K>();
+    let (stream, ready) = track_reflector_ready(
+        reflector::reflector(
+            writer,
+            watcher(Api::<K>::all(client.clone()), watcher::Config::default()),
+        )
+        .default_backoff(),
+    );
+    (reader, stream, ready)
+}
+
 /// The controller for a kind, fed by a watch that includes deletions.
 ///
 /// `Controller::new` reconciles on applied objects only: a deleted object
@@ -648,14 +670,7 @@ pub fn controller<K>(client: &kube::Client) -> (Controller<K>, ReflectorReady)
 where
     K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
 {
-    let (reader, writer) = reflector::store::<K>();
-    let (stream, ready) = track_reflector_ready(
-        reflector::reflector(
-            writer,
-            watcher(Api::<K>::all(client.clone()), watcher::Config::default()),
-        )
-        .default_backoff(),
-    );
+    let (reader, stream, ready) = tracked_watch::<K>(client);
     (
         Controller::for_stream(stream.touched_objects(), reader),
         ready,
@@ -681,14 +696,7 @@ pub fn spec_controller<K>(client: &kube::Client) -> (Controller<K>, ReflectorRea
 where
     K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
 {
-    let (reader, writer) = reflector::store::<K>();
-    let (stream, ready) = track_reflector_ready(
-        reflector::reflector(
-            writer,
-            watcher(Api::<K>::all(client.clone()), watcher::Config::default()),
-        )
-        .default_backoff(),
-    );
+    let (reader, stream, ready) = tracked_watch::<K>(client);
     let stream = spec_changes(stream).touched_objects();
     (Controller::for_stream(stream, reader), ready)
 }
@@ -739,33 +747,6 @@ where
         };
         futures::future::ready(keep.then_some(item))
     })
-}
-
-/// Run `ctrl` for `kind` with the shared policies using a pre-constructed
-/// [`ControllerSync`] handle and return its reflector store.
-pub fn spawn_with_sync<K, R, Fut>(
-    kind: &'static str,
-    ctrl: Controller<K>,
-    reconcile: R,
-    ctx: Arc<ReconcileContext>,
-    gone: Option<Gone>,
-    sync: ControllerSync,
-) -> Store<K>
-where
-    K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
-    R: Fn(Arc<K>, Arc<ReconcileContext>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<Action, ReconcileError>> + Send + 'static,
-{
-    spawn_with_sync_shutdown(
-        kind,
-        ctrl,
-        reconcile,
-        ctx,
-        gone,
-        sync,
-        crate::health::LeaderShutdown::new(),
-    )
-    .0
 }
 
 /// Run `ctrl` for `kind` with explicit shutdown cancellation and return both
@@ -902,26 +883,6 @@ where
     });
 
     (reader, handle)
-}
-
-/// Run `ctrl` for `kind` with the shared policies and return its reflector
-/// store plus its [`ControllerSync`] readiness handle.
-pub fn spawn<K, R, Fut>(
-    kind: &'static str,
-    ctrl: Controller<K>,
-    ready: ReflectorReady,
-    reconcile: R,
-    ctx: Arc<ReconcileContext>,
-    gone: Option<Gone>,
-) -> (Store<K>, ControllerSync)
-where
-    K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
-    R: Fn(Arc<K>, Arc<ReconcileContext>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<Action, ReconcileError>> + Send + 'static,
-{
-    let sync = ControllerSync::new(kind, ctrl.store(), ready, false);
-    let reader = spawn_with_sync(kind, ctrl, reconcile, ctx, gone, sync.clone());
-    (reader, sync)
 }
 
 /// Run `ctrl` for `kind` with explicit shutdown cancellation and return its
@@ -1298,6 +1259,164 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), ctrl_handle)
             .await
             .expect("controller handle must stop")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reflector_ready_remains_ready_across_watch_error_and_relist() {
+        use crate::gateway_types::Gateway;
+        use futures::SinkExt;
+
+        let (_reader, writer) = reflector::store::<Gateway>();
+        let (mut event_tx, event_rx) =
+            futures::channel::mpsc::unbounded::<Result<watcher::Event<Gateway>, watcher::Error>>();
+        let (tracked, ready) = track_reflector_ready(reflector::reflector(writer, event_rx));
+        let driver = tokio::spawn(tracked.for_each(|_| futures::future::ready(())));
+
+        assert!(!ready.is_ready());
+        let pre_ready = ready.clone();
+        let pre_wait = tokio::spawn(async move { pre_ready.wait_until_ready().await });
+
+        event_tx.send(Ok(watcher::Event::Init)).await.unwrap();
+        event_tx.send(Ok(watcher::Event::InitDone)).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), pre_wait)
+            .await
+            .expect("pre-existing waiter must resolve after InitDone")
+            .unwrap()
+            .unwrap();
+        assert!(ready.is_ready());
+
+        // Watch error followed by a fresh Init/InitDone relist must never revert readiness.
+        event_tx
+            .send(Err(watcher::Error::NoResourceVersion))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(ready.is_ready());
+
+        event_tx.send(Ok(watcher::Event::Init)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(ready.is_ready());
+
+        event_tx.send(Ok(watcher::Event::InitDone)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(ready.is_ready());
+        tokio::time::timeout(Duration::from_secs(1), ready.wait_until_ready())
+            .await
+            .expect("post-relist waiter must return immediately")
+            .unwrap();
+
+        drop(event_tx);
+        let _ = driver.await;
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_waits_after_init_done_and_exits_immediately_before_init_done() {
+        use crate::gateway_types::Gateway;
+        use futures::SinkExt;
+
+        // 1. Before InitDone: graceful shutdown exits promptly via !is_reflector_ready() guard.
+        let (reader_pre, writer_pre) = reflector::store::<Gateway>();
+        let (_tx_pre, rx_pre) =
+            futures::channel::mpsc::unbounded::<Result<watcher::Event<Gateway>, watcher::Error>>();
+        let (tracked_pre, ready_pre) =
+            track_reflector_ready(reflector::reflector(writer_pre, rx_pre));
+        let ctrl_pre = Controller::for_stream(tracked_pre.touched_objects(), reader_pre);
+        let shutdown_pre = crate::health::LeaderShutdown::new();
+        let sync_pre = ControllerSync::new("Gateway", ctrl_pre.store(), ready_pre, false);
+        let (_r_pre, handle_pre) = spawn_with_sync_shutdown(
+            "Gateway",
+            ctrl_pre,
+            move |_obj: Arc<Gateway>, _ctx: Arc<ReconcileContext>| async {
+                Ok(Action::await_change())
+            },
+            Arc::new(ReconcileContext {
+                store: Arc::new(ConfigStore::new()),
+                client: dummy_test_client(),
+            }),
+            None,
+            sync_pre.clone(),
+            shutdown_pre.clone(),
+        );
+        assert!(!sync_pre.is_reflector_ready());
+        shutdown_pre.cancel_graceful();
+        tokio::time::timeout(Duration::from_secs(1), handle_pre)
+            .await
+            .expect("graceful shutdown before InitDone must exit promptly")
+            .unwrap();
+
+        // 2. After InitDone with an in-flight reconcile: graceful shutdown waits until it finishes.
+        let (reader_post, writer_post) = reflector::store::<Gateway>();
+        let (mut tx_post, rx_post) =
+            futures::channel::mpsc::unbounded::<Result<watcher::Event<Gateway>, watcher::Error>>();
+        let (tracked_post, ready_post) =
+            track_reflector_ready(reflector::reflector(writer_post, rx_post));
+        let ctrl_post = Controller::for_stream(tracked_post.touched_objects(), reader_post);
+        let shutdown_post = crate::health::LeaderShutdown::new();
+        let sync_post = ControllerSync::new("Gateway", ctrl_post.store(), ready_post, false);
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_slot = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_slot = Arc::new(Mutex::new(Some(release_rx)));
+
+        let (_r_post, handle_post) = spawn_with_sync_shutdown(
+            "Gateway",
+            ctrl_post,
+            move |_obj: Arc<Gateway>, _ctx: Arc<ReconcileContext>| {
+                let entered = entered_slot.lock().unwrap().take();
+                let release = release_slot.lock().unwrap().take();
+                async move {
+                    if let Some(tx) = entered {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release {
+                        let _ = rx.await;
+                    }
+                    Ok(Action::await_change())
+                }
+            },
+            Arc::new(ReconcileContext {
+                store: Arc::new(ConfigStore::new()),
+                client: dummy_test_client(),
+            }),
+            None,
+            sync_post.clone(),
+            shutdown_post.clone(),
+        );
+
+        let gw: Gateway = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": { "namespace": "default", "name": "gw-drain" },
+            "spec": { "gatewayClassName": "minkgw", "listeners": [] }
+        }))
+        .unwrap();
+        tx_post.send(Ok(watcher::Event::Init)).await.unwrap();
+        tx_post
+            .send(Ok(watcher::Event::InitApply(gw)))
+            .await
+            .unwrap();
+        tx_post.send(Ok(watcher::Event::InitDone)).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), entered_rx)
+            .await
+            .expect("reconcile must start after InitDone")
+            .unwrap();
+        assert!(sync_post.is_reflector_ready());
+
+        shutdown_post.cancel_graceful();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !handle_post.is_finished(),
+            "graceful shutdown after InitDone must wait for in-flight reconcile"
+        );
+
+        let _ = release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(1), handle_post)
+            .await
+            .expect("controller must exit promptly once in-flight reconcile finishes")
             .unwrap();
     }
 }

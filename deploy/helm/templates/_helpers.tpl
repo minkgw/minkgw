@@ -122,7 +122,8 @@ Accepts (list "<field>" <val>).
 {{- end }}
 
 {{/*
-Validate and render a PDB bound (positive whole integer >= 1 or 1%-100%).
+Validate and render a PDB bound (positive whole integer >= 1 or 1%-100%)
+as a raw value so manifests and env vars can apply appropriate quoting.
 Accepts (list "<field>" <val>).
 */}}
 {{- define "minkgw.pdbBound" -}}
@@ -132,9 +133,26 @@ Accepts (list "<field>" <val>).
 {{- if not (regexMatch "^([1-9][0-9]?|100)%$" $val) -}}
 {{- fail (printf "invalid %s %q: string value must be a percentage between 1%% and 100%%" $name $val) -}}
 {{- end -}}
-{{- $val | quote -}}
+{{- $val -}}
 {{- else -}}
 {{- include "minkgw.wholeNumber" (list $name $val 1) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Validate and resolve controller.replicas (whole integer >= 0 or legacy quoted non-negative integer string).
+*/}}
+{{- define "minkgw.controllerReplicas" -}}
+{{- $val := .Values.controller.replicas -}}
+{{- if kindIs "invalid" $val -}}
+{{- "1" -}}
+{{- else if kindIs "string" $val -}}
+{{- if not (regexMatch "^(0|[1-9][0-9]*)$" $val) -}}
+{{- fail (printf "controller.replicas must be an integer >= 0, got %q" $val) -}}
+{{- end -}}
+{{- $val -}}
+{{- else -}}
+{{- include "minkgw.wholeNumber" (list "controller.replicas" $val 0) -}}
 {{- end -}}
 {{- end }}
 
@@ -157,7 +175,7 @@ Validate and resolve controller Deployment strategy:
 */}}
 {{- define "minkgw.controllerUpdateStrategy" -}}
 {{- $leaderSelector := eq (include "minkgw.controllerLeaderSelectorEnabled" .) "true" -}}
-{{- $replicas := int64 (ternary 1 .Values.controller.replicas (kindIs "invalid" .Values.controller.replicas)) -}}
+{{- $replicas := int64 (include "minkgw.controllerReplicas" .) -}}
 {{- if and (not $leaderSelector) (gt $replicas (int64 1)) -}}
 {{- fail "controller.replicas > 1 requires controller.leaderSelector.enabled=true so standby pods do not receive gRPC Service traffic" -}}
 {{- end -}}

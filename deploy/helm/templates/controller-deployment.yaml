@@ -1,5 +1,5 @@
 {{- $strategy := include "minkgw.controllerUpdateStrategy" . -}}
-{{- $replicas := int64 (ternary 1 .Values.controller.replicas (kindIs "invalid" .Values.controller.replicas)) -}}
+{{- $replicas := int64 (include "minkgw.controllerReplicas" .) -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -8,7 +8,7 @@ metadata:
     {{- include "minkgw.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
 spec:
-  replicas: {{ .Values.controller.replicas }}
+  replicas: {{ $replicas }}
   strategy:
     {{- if eq $strategy "RollingUpdate" }}
     type: RollingUpdate
@@ -92,13 +92,8 @@ spec:
             - name: MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE
               {{- if kindIs "invalid" $pdb.maxUnavailable }}
               value: "1"
-              {{- else if kindIs "string" $pdb.maxUnavailable }}
-              {{- if not (regexMatch "^([1-9][0-9]?|100)%$" $pdb.maxUnavailable) }}
-              {{- fail (printf "invalid dataplane.pdb.maxUnavailable %q: string value must be a percentage between 1%% and 100%%" $pdb.maxUnavailable) }}
-              {{- end }}
-              value: {{ $pdb.maxUnavailable | quote }}
               {{- else }}
-              value: {{ include "minkgw.wholeNumber" (list "dataplane.pdb.maxUnavailable" $pdb.maxUnavailable 1) | quote }}
+              value: {{ include "minkgw.pdbBound" (list "dataplane.pdb.maxUnavailable" $pdb.maxUnavailable) | quote }}
               {{- end }}
             {{- $ts := .Values.dataplane.topologySpread | default dict }}
             - name: MINKGW_DATAPLANE_TOPOLOGY_SPREAD_ENABLED
