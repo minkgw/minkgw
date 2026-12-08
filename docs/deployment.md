@@ -1,12 +1,12 @@
 # minkgw Deployment and Operations Guide
 
-minkgw is a Kubernetes Gateway API implementation in Rust. It deploys as a controller (a Kubernetes operator) that watches Gateway API resources, compiles routing config and streams it over mTLS gRPC to the dataplanes (proxies on the Rama network stack) it provisions: one Deployment, Service and PodDisruptionBudget per Gateway.
+minkgw is a Kubernetes Gateway API implementation in Rust. It deploys as a controller (a Kubernetes operator) that watches Gateway API resources, compiles routing config and streams it over mTLS gRPC to the dataplanes (proxies on the Rama network stack) it provisions: one Deployment, Service, PodDisruptionBudget, and optional HorizontalPodAutoscaler per Gateway.
 
 ## Prerequisites
 
 - Kubernetes 1.32+ (the Gateway API v1.7 CRDs use CEL helpers older API servers lack)
 - Helm 3.8+ (OCI registry support)
-- `kubectl` with cluster-admin access (the controller needs a ClusterRole for Gateway API resources, Secrets, Services, Deployments and EndpointSlices)
+- `kubectl` with cluster-admin access (the controller needs a ClusterRole for Gateway API resources, Secrets, Services, Deployments, PodDisruptionBudgets, HorizontalPodAutoscalers, and EndpointSlices)
 
 ## Installing
 
@@ -37,7 +37,7 @@ The chart creates:
 - the **ServiceAccount**, **ClusterRole** and **ClusterRoleBinding** for the controller, plus a namespaced Role for its leader-election `Lease` (`get`, `create`, `update`) and controller Pod leader labels (`get`, `list`, `patch`);
 - the mTLS **Secret** for the config stream (see below).
 
-Dataplanes are not chart objects. For every accepted Gateway the controller provisions a dataplane **Deployment** (`dataplane.replicasPerGateway` pods), a **Service** (`dataplane.service.type`, one port per listener) and a **PodDisruptionBudget** in the Gateway's namespace, all owned by the Gateway and garbage-collected with it. The `dataplane.*` values are the template for those objects. Provisioned object names are `minkgw-<gateway>-<first 8 alnum chars of uid>` (truncated to 63 characters, with RFC 1035 DNS-label sanitization for Services). Objects are labelled `gateway.minkgw.dev/name`, `gateway.minkgw.dev/namespace`, and `gateway.networking.k8s.io/gateway-name`, and carry the Gateway's `spec.infrastructure.labels` / `.annotations`. For Gateway names up to 63 characters both `gateway.minkgw.dev/name` (also used in the pod selector) and `gateway.networking.k8s.io/gateway-name` carry the verbatim name; for names over 63 characters both use `<first <=46 chars>_<16-hex FNV-1a-64>` (with a `gw_` fallback prefix if the truncated prefix has no alphanumeric characters), so `-l gateway.networking.k8s.io/gateway-name=<name>` and `-l gateway.minkgw.dev/name=<name>` will not match objects of Gateways with names over 63 characters. Each dataplane receives only its Gateway's config over the gRPC stream and has no Kubernetes API access. The Gateway's `status.addresses` is the Service's address (the LoadBalancer ingress once assigned, the ClusterIP otherwise), published once the controller can reach a ready dataplane through it.
+Dataplanes are not chart objects. For every accepted Gateway the controller provisions a dataplane **Deployment** (`dataplane.replicasPerGateway` pods, or delegated when `dataplane.manageReplicas: false` / `dataplane.autoscaling.enabled: true`), a **Service** (`dataplane.service.type`, one port per listener), a **PodDisruptionBudget**, and an optional `autoscaling/v2` **HorizontalPodAutoscaler** (when `dataplane.autoscaling.enabled: true`) in the Gateway's namespace, all owned by the Gateway and garbage-collected with it. The `dataplane.*` values are the template for those objects. Provisioned object names are `minkgw-<gateway>-<first 8 alnum chars of uid>` (truncated to 63 characters, with RFC 1035 DNS-label sanitization for Services). Objects are labelled `gateway.minkgw.dev/name`, `gateway.minkgw.dev/namespace`, and `gateway.networking.k8s.io/gateway-name`, and carry the Gateway's `spec.infrastructure.labels` / `.annotations`. For Gateway names up to 63 characters both `gateway.minkgw.dev/name` (also used in the pod selector) and `gateway.networking.k8s.io/gateway-name` carry the verbatim name; for names over 63 characters both use `<first <=46 chars>_<16-hex FNV-1a-64>` (with a `gw_` fallback prefix if the truncated prefix has no alphanumeric characters), so `-l gateway.networking.k8s.io/gateway-name=<name>` and `-l gateway.minkgw.dev/name=<name>` will not match objects of Gateways with names over 63 characters. Each dataplane receives only its Gateway's config over the gRPC stream and has no Kubernetes API access. The Gateway's `status.addresses` is the Service's address (the LoadBalancer ingress once assigned, the ClusterIP otherwise), published once the controller can reach a ready dataplane through it.
 
 ### Upgrading
 
@@ -45,6 +45,13 @@ Dataplanes are not chart objects. For every accepted Gateway the controller prov
 
 - **Upgrading from `0.5.0` (default single-step path):** `controller.leaderSelector.enabled: true` uses `RollingUpdate` (`maxSurge: 1, maxUnavailable: 0`), pulling and booting the new controller as a standby while the `0.5.0` controller continues serving. Established `StreamConfig` connections normally survive under `kube-proxy` iptables/IPVS conntrack; once `0.5.0` exits, `0.5.0` dataplane pods idle for >120s briefly report `/readyz = 503` until they reconnect to the promoted leader (bounded by promotion plus `<= 5s` reconnect backoff). All subsequent controller upgrades and failovers have zero dataplane readiness dips.
 - **Optional conservative two-stage path:** To keep the legacy Service selector during the initial upgrade, pass `--set controller.leaderSelector.enabled=false` (selects `Recreate` automatically while still rolling dataplanes onto `disconnected_since` readiness), verify all Gateways pass the completion gate in [MIP-0001 §2.3](./mip-0001-ha.md#23-routing-dataplanes-strictly-to-the-active-leader), and then upgrade again with `controller.leaderSelector.enabled: true` (and `controller.replicas: 2` if desired).
+
+### Dataplane Autoscaling & External Scalers
+
+By default (`dataplane.manageReplicas: true`), the controller manages `Deployment.spec.replicas` at `dataplane.replicasPerGateway`. Two scaling modes delegate `spec.replicas` safely without resetting existing Gateways to `1`:
+
+- **External scalers (`dataplane.manageReplicas: false`):** Leaves scaling to `kubectl scale`, Argo Rollouts, KEDA, or custom HPAs. New Gateways are created once with `spec.replicas = dataplane.replicasPerGateway`; existing Deployments transfer `f:spec.f:replicas` ownership safely using a non-forced Server-Side Apply claim (`minkgw-provisioner-replicas-handoff` guarded by `resourceVersion`) before dropping `minkgw-provisioner`'s field ownership, preserving the current live pod count and surviving reconciles and controller restarts.
+- **Built-in `autoscaling/v2` HPA (`dataplane.autoscaling.enabled: true`):** Provisions a Gateway-owned `HorizontalPodAutoscaler` targeting the per-Gateway dataplane `Deployment` (`minReplicas`, `maxReplicas`, `targetCPUUtilizationPercentage`, and/or `targetMemoryUtilizationPercentage`), automatically delegates `Deployment.spec.replicas`, configures the dataplane PDB (`maxUnavailable: 1` when `minReplicas >= 2`), and deletes the owned HPA if `dataplane.autoscaling.enabled` is turned back off.
 
 ### mTLS on the config stream
 
@@ -81,10 +88,13 @@ The stream between controller and dataplanes carries the compiled routing config
 | `dataplane.image.tag` | `""` (the chart's `appVersion`) | Image tag |
 | `dataplane.image.pullPolicy` | `IfNotPresent` | Image pull policy |
 | `dataplane.replicasPerGateway` | `2` | Pods per Gateway (`PDB` defaults to `maxUnavailable: 1` when `>= 2`) |
+| `dataplane.manageReplicas` | `true` | Controller manages `Deployment.spec.replicas`; set `false` for `kubectl scale` or external HPAs (safe non-forced SSA handoff preserves existing live replicas) |
+| `dataplane.autoscaling.enabled` / `.minReplicas` / `.maxReplicas` | `false` / `2` / `10` | Optional controller-managed `autoscaling/v2` `HorizontalPodAutoscaler` per Gateway (when `true`, delegates `Deployment.spec.replicas` automatically) |
+| `dataplane.autoscaling.targetCPUUtilizationPercentage` / `.targetMemoryUtilizationPercentage` | `80` / `null` | CPU/memory average utilization targets (`1..=100` or `null`) for the managed HPA; at least one non-null target is required when autoscaling is enabled |
 | `dataplane.staleConfigGraceSeconds` | `0` | Seconds after a gRPC stream disconnect before dataplane `/readyz` turns `503` (`0` = unbounded default; positive values opt into fail-closed readiness shedding) |
 | `dataplane.preStopSeconds` | `5` | `lifecycle.preStop.sleep` duration in seconds before `SIGTERM` (`0` omits `lifecycle.preStop`; raise behind cloud load balancers with >5s deregistration windows) |
 | `dataplane.drainSeconds` | `25` | Seconds to drain in-flight requests after `SIGTERM` (`terminationGracePeriodSeconds` is `preStopSeconds + drainSeconds + 5`) |
-| `dataplane.pdb.enabled` / `.maxUnavailable` | `true` / `1` | Per-Gateway dataplane `PodDisruptionBudget` applied when `replicasPerGateway >= 2` |
+| `dataplane.pdb.enabled` / `.maxUnavailable` | `true` / `1` | Per-Gateway dataplane `PodDisruptionBudget` (`maxUnavailable: 1` when `replicasPerGateway >= 2` or `autoscaling.minReplicas >= 2`) |
 | `dataplane.topologySpread.enabled` / `.whenUnsatisfiable` / `.constraints` | `true` / `ScheduleAnyway` / `[]` | Default soft zone + hostname spreading per Gateway (`constraints` overrides the default constraints) |
 | `dataplane.nodeSelector` / `.tolerations` / `.priorityClassName` | `{}` / `[]` / `""` | Optional Pod scheduling and priority overrides for per-Gateway dataplane Deployments |
 | `dataplane.resources` | 250m / 256Mi requests, 512Mi memory limit | No CPU limit |

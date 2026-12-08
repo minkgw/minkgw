@@ -19,6 +19,10 @@ use std::collections::BTreeMap;
 use k8s_openapi::api::apps::v1::{
     Deployment, DeploymentSpec, DeploymentStrategy, RollingUpdateDeployment,
 };
+use k8s_openapi::api::autoscaling::v2::{
+    CrossVersionObjectReference, HorizontalPodAutoscaler, HorizontalPodAutoscalerSpec, MetricSpec,
+    MetricTarget, ResourceMetricSource,
+};
 use k8s_openapi::api::core::v1::{
     Capabilities, Container, ContainerPort, EnvVar, HTTPGetAction, Lifecycle, LifecycleHandler,
     PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ResourceRequirements, Secret,
@@ -29,13 +33,16 @@ use k8s_openapi::api::policy::v1::{PodDisruptionBudget, PodDisruptionBudgetSpec}
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta, OwnerReference};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-use kube::api::{Api, DeleteParams, Patch, PatchParams, Preconditions};
+use kube::api::{Api, DeleteParams, Patch, PatchParams, PostParams, Preconditions};
 
 use crate::gateway_types::{Gateway, GatewayAddress};
-use crate::status::with_write_timeout;
+use crate::status::{api_code, with_write_timeout};
 
 /// Field manager for every object the provisioner writes.
 pub const FIELD_MANAGER: &str = "minkgw-provisioner";
+/// Temporary field manager used to hand off `Deployment.spec.replicas` ownership without deleting it.
+pub const REPLICAS_HANDOFF_FIELD_MANAGER: &str = "minkgw-provisioner-replicas-handoff";
+const MAX_REPLICAS_HANDOFF_ATTEMPTS: usize = 3;
 /// Labels identifying the Gateway an object belongs to.
 pub const LABEL_GATEWAY_NAME: &str = "gateway.minkgw.dev/name";
 pub const LABEL_GATEWAY_NAMESPACE: &str = "gateway.minkgw.dev/namespace";
@@ -113,6 +120,20 @@ pub struct DataplaneTemplate {
     pub tolerations: Vec<Toleration>,
     /// Optional `PodSpec.priorityClassName` for dataplane Pods.
     pub priority_class_name: Option<String>,
+    /// Whether `minkgw-provisioner` enforces `Deployment.spec.replicas` (true)
+    /// or delegates replica scaling to external scalers / HPA (false).
+    pub manage_replicas: bool,
+    /// Optional controller-managed `autoscaling/v2` HPA template.
+    pub autoscaling: Option<AutoscalingTemplate>,
+}
+
+/// HorizontalPodAutoscaler (`autoscaling/v2`) configuration template per Gateway.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoscalingTemplate {
+    pub min_replicas: i32,
+    pub max_replicas: i32,
+    pub target_cpu_utilization_percentage: Option<i32>,
+    pub target_memory_utilization_percentage: Option<i32>,
 }
 
 pub(crate) fn parse_stale_config_grace_secs(raw: Option<&str>) -> u64 {
@@ -265,6 +286,77 @@ pub(crate) fn parse_tolerations(raw: Option<&str>) -> Vec<Toleration> {
     }
 }
 
+pub(crate) fn parse_autoscaling(
+    enabled_raw: Option<&str>,
+    min_raw: Option<&str>,
+    max_raw: Option<&str>,
+    cpu_raw: Option<&str>,
+    mem_raw: Option<&str>,
+) -> Option<AutoscalingTemplate> {
+    if !parse_bool_with_default("MINKGW_DATAPLANE_AUTOSCALING_ENABLED", enabled_raw, false) {
+        return None;
+    }
+
+    let parse_min_one = |name: &str, raw: Option<&str>, default: i32| -> i32 {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => default,
+            Some(v) => match v.parse::<i32>() {
+                Ok(n) if n >= 1 => n,
+                _ => {
+                    log::warn!(
+                        "invalid {name}={v:?}: integer must be >= 1; falling back to {default}"
+                    );
+                    default
+                }
+            },
+        }
+    };
+    let min_replicas = parse_min_one("MINKGW_DATAPLANE_AUTOSCALING_MIN_REPLICAS", min_raw, 2);
+    let raw_max = parse_min_one("MINKGW_DATAPLANE_AUTOSCALING_MAX_REPLICAS", max_raw, 10);
+    let max_replicas = if raw_max < min_replicas {
+        log::warn!(
+            "MINKGW_DATAPLANE_AUTOSCALING_MAX_REPLICAS ({raw_max}) < MIN_REPLICAS ({min_replicas}); clamping maxReplicas to {min_replicas}"
+        );
+        min_replicas
+    } else {
+        raw_max
+    };
+
+    let parse_pct = |name: &str, raw: Option<&str>| -> Option<i32> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(v) => match v.parse::<i32>() {
+                Ok(pct) if (1..=100).contains(&pct) => Some(pct),
+                _ => {
+                    log::warn!("invalid {name}={v:?}: percentage must be 1..=100; ignoring");
+                    None
+                }
+            },
+        }
+    };
+    let mut cpu = parse_pct(
+        "MINKGW_DATAPLANE_AUTOSCALING_TARGET_CPU_UTILIZATION",
+        cpu_raw,
+    );
+    let memory = parse_pct(
+        "MINKGW_DATAPLANE_AUTOSCALING_TARGET_MEMORY_UTILIZATION",
+        mem_raw,
+    );
+    if cpu.is_none() && memory.is_none() {
+        log::warn!(
+            "MINKGW_DATAPLANE_AUTOSCALING_ENABLED is true with no valid CPU/memory target; defaulting targetCPUUtilizationPercentage to 80"
+        );
+        cpu = Some(80);
+    }
+
+    Some(AutoscalingTemplate {
+        min_replicas,
+        max_replicas,
+        target_cpu_utilization_percentage: cpu,
+        target_memory_utilization_percentage: memory,
+    })
+}
+
 /// Where the dataplane pods export spans and how they sample, passed to them
 /// as the standard `OTEL_*` variables.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,7 +470,43 @@ impl DataplaneTemplate {
                     .as_deref(),
             ),
             priority_class_name: var("MINKGW_DATAPLANE_PRIORITY_CLASS_NAME"),
+            manage_replicas: parse_bool_with_default(
+                "MINKGW_DATAPLANE_MANAGE_REPLICAS",
+                std::env::var("MINKGW_DATAPLANE_MANAGE_REPLICAS")
+                    .ok()
+                    .as_deref(),
+                true,
+            ),
+            autoscaling: parse_autoscaling(
+                std::env::var("MINKGW_DATAPLANE_AUTOSCALING_ENABLED")
+                    .ok()
+                    .as_deref(),
+                std::env::var("MINKGW_DATAPLANE_AUTOSCALING_MIN_REPLICAS")
+                    .ok()
+                    .as_deref(),
+                std::env::var("MINKGW_DATAPLANE_AUTOSCALING_MAX_REPLICAS")
+                    .ok()
+                    .as_deref(),
+                std::env::var("MINKGW_DATAPLANE_AUTOSCALING_TARGET_CPU_UTILIZATION")
+                    .ok()
+                    .as_deref(),
+                std::env::var("MINKGW_DATAPLANE_AUTOSCALING_TARGET_MEMORY_UTILIZATION")
+                    .ok()
+                    .as_deref(),
+            ),
         }
+    }
+
+    /// True when the provisioner directly reconciles `Deployment.spec.replicas`.
+    pub fn manages_deployment_replicas(&self) -> bool {
+        self.manage_replicas && self.autoscaling.is_none()
+    }
+
+    /// Initial replica count when creating a new Deployment (before delegating `spec.replicas`).
+    pub fn initial_replicas(&self) -> i32 {
+        self.autoscaling
+            .as_ref()
+            .map_or(self.replicas, |hpa| hpa.min_replicas)
     }
 
     /// Whether the Secret `namespace/name` is the gRPC TLS material every
@@ -404,6 +532,12 @@ pub enum ProvisionError {
     },
     #[error("dataplane PDB {namespace}/{name} is missing uid or resourceVersion preconditions")]
     MissingPdbPreconditions { namespace: String, name: String },
+    #[error("dataplane HPA {namespace}/{name} is missing uid or resourceVersion preconditions")]
+    MissingHpaPreconditions { namespace: String, name: String },
+    #[error(
+        "dataplane Deployment {namespace}/{name} is missing resourceVersion for replicas handoff"
+    )]
+    MissingDeploymentResourceVersion { namespace: String, name: String },
 }
 
 /// The Gateway-owned copy of the controller's gRPC TLS Secret: only the three
@@ -941,7 +1075,7 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
     Deployment {
         metadata: metadata(gw, gw.infra_annotations.clone()),
         spec: Some(DeploymentSpec {
-            replicas: Some(tpl.replicas),
+            replicas: tpl.manages_deployment_replicas().then_some(tpl.replicas),
             selector: LabelSelector {
                 match_labels: Some(selector),
                 ..Default::default()
@@ -997,7 +1131,7 @@ pub fn desired_pdb(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Option<PodDisrup
     if !tpl.pdb_enabled {
         return None;
     }
-    let spec = if tpl.replicas >= 2 {
+    let spec = if tpl.initial_replicas() >= 2 {
         PodDisruptionBudgetSpec {
             max_unavailable: Some(tpl.pdb_max_unavailable.clone()),
             min_available: None,
@@ -1021,6 +1155,55 @@ pub fn desired_pdb(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Option<PodDisrup
     Some(PodDisruptionBudget {
         metadata: metadata(gw, BTreeMap::new()),
         spec: Some(spec),
+        status: None,
+    })
+}
+
+/// Optional `autoscaling/v2` HorizontalPodAutoscaler targeting the Gateway's dataplane Deployment.
+pub fn desired_hpa(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Option<HorizontalPodAutoscaler> {
+    let hpa = tpl.autoscaling.as_ref()?;
+    let mut metrics = Vec::new();
+    if let Some(pct) = hpa.target_cpu_utilization_percentage {
+        metrics.push(MetricSpec {
+            type_: "Resource".into(),
+            resource: Some(ResourceMetricSource {
+                name: "cpu".into(),
+                target: MetricTarget {
+                    type_: "Utilization".into(),
+                    average_utilization: Some(pct),
+                    ..Default::default()
+                },
+            }),
+            ..Default::default()
+        });
+    }
+    if let Some(pct) = hpa.target_memory_utilization_percentage {
+        metrics.push(MetricSpec {
+            type_: "Resource".into(),
+            resource: Some(ResourceMetricSource {
+                name: "memory".into(),
+                target: MetricTarget {
+                    type_: "Utilization".into(),
+                    average_utilization: Some(pct),
+                    ..Default::default()
+                },
+            }),
+            ..Default::default()
+        });
+    }
+    Some(HorizontalPodAutoscaler {
+        metadata: metadata(gw, BTreeMap::new()),
+        spec: HorizontalPodAutoscalerSpec {
+            scale_target_ref: CrossVersionObjectReference {
+                api_version: Some("apps/v1".into()),
+                kind: "Deployment".into(),
+                name: object_name(&gw.name, &gw.uid),
+            },
+            min_replicas: Some(hpa.min_replicas),
+            max_replicas: hpa.max_replicas,
+            metrics: (!metrics.is_empty()).then_some(metrics),
+            ..Default::default()
+        },
         status: None,
     })
 }
@@ -1157,6 +1340,127 @@ pub fn load_balancer_pending(svc: &Service) -> bool {
             .is_none_or(|i| i.is_empty())
 }
 
+pub(crate) fn manager_owns_spec_replicas(meta: &ObjectMeta, manager: &str) -> bool {
+    meta.managed_fields.as_ref().is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            entry.manager.as_deref() == Some(manager)
+                && entry.subresource.as_deref().unwrap_or("").is_empty()
+                && entry
+                    .fields_v1
+                    .as_ref()
+                    .is_some_and(|fv1| fv1.0.pointer("/f:spec/f:replicas").is_some())
+        })
+    })
+}
+
+async fn apply_deployment(
+    deployments: &Api<Deployment>,
+    ns: &str,
+    name: &str,
+    gw: &GatewayRef,
+    tpl: &DataplaneTemplate,
+    pp: &PatchParams,
+) -> Result<(), ProvisionError> {
+    if tpl.manages_deployment_replicas() {
+        with_write_timeout(
+            "dataplane Deployment apply",
+            deployments.patch(name, pp, &Patch::Apply(desired_deployment(gw, tpl))),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    for attempt in 0..MAX_REPLICAS_HANDOFF_ATTEMPTS {
+        let existing =
+            with_write_timeout("dataplane Deployment get", deployments.get_opt(name)).await?;
+        let Some(existing) = existing else {
+            let mut initial = desired_deployment(gw, tpl);
+            if let Some(spec) = initial.spec.as_mut() {
+                spec.replicas = Some(tpl.initial_replicas());
+            }
+            let create_pp = PostParams {
+                field_manager: Some(REPLICAS_HANDOFF_FIELD_MANAGER.into()),
+                ..Default::default()
+            };
+            match with_write_timeout(
+                "dataplane Deployment create",
+                deployments.create(&create_pp, &initial),
+            )
+            .await
+            {
+                Ok(_) => {
+                    with_write_timeout(
+                        "dataplane Deployment template apply",
+                        deployments.patch(name, pp, &Patch::Apply(desired_deployment(gw, tpl))),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Err(e)
+                    if api_code(&e) == Some(409) && attempt + 1 < MAX_REPLICAS_HANDOFF_ATTEMPTS =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+
+        if manager_owns_spec_replicas(&existing.metadata, FIELD_MANAGER)
+            && let Some(live_replicas) = existing.spec.as_ref().and_then(|s| s.replicas)
+        {
+            let rv = existing
+                .metadata
+                .resource_version
+                .as_deref()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| ProvisionError::MissingDeploymentResourceVersion {
+                    namespace: ns.to_string(),
+                    name: name.to_string(),
+                })?;
+            // Step A: Non-forced SSA claim by handoff manager preserves live spec.replicas
+            // and aborts with 409 Conflict if resourceVersion changed concurrently.
+            let handoff_pp = PatchParams::apply(REPLICAS_HANDOFF_FIELD_MANAGER);
+            let handoff_patch = serde_json::json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {
+                    "name": name,
+                    "namespace": ns,
+                    "resourceVersion": rv
+                },
+                "spec": {
+                    "replicas": live_replicas
+                }
+            });
+            match with_write_timeout(
+                "dataplane Deployment replicas handoff",
+                deployments.patch(name, &handoff_pp, &Patch::Apply(handoff_patch)),
+            )
+            .await
+            {
+                Ok(_) => {}
+                Err(e)
+                    if api_code(&e) == Some(409) && attempt + 1 < MAX_REPLICAS_HANDOFF_ATTEMPTS =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        // Step B: Drop minkgw-provisioner's f:spec.f:replicas field ownership while
+        // co-ownership keeps live spec.replicas intact on the server.
+        with_write_timeout(
+            "dataplane Deployment apply",
+            deployments.patch(name, pp, &Patch::Apply(desired_deployment(gw, tpl))),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    unreachable!("apply_deployment loop returns on success or final error")
+}
+
 /// Server-side-apply the generated objects for a Gateway and return the
 /// Service as the API server now has it (for address reporting). The TLS
 /// Secret copy is written before the Deployment so the pods never start
@@ -1183,11 +1487,8 @@ pub async fn apply(
     }
 
     let deployments: Api<Deployment> = Api::namespaced(client.clone(), ns);
-    with_write_timeout(
-        "dataplane Deployment apply",
-        deployments.patch(&name, &pp, &Patch::Apply(desired_deployment(gw, tpl))),
-    )
-    .await?;
+    apply_deployment(&deployments, ns, &name, gw, tpl, &pp).await?;
+
     let pdbs: Api<PodDisruptionBudget> = Api::namespaced(client.clone(), ns);
     if let Some(pdb) = desired_pdb(gw, tpl) {
         with_write_timeout(
@@ -1197,6 +1498,17 @@ pub async fn apply(
         .await?;
     } else {
         cleanup_owned_pdb(&pdbs, ns, &name, gw).await?;
+    }
+
+    let hpas: Api<HorizontalPodAutoscaler> = Api::namespaced(client.clone(), ns);
+    if let Some(hpa) = desired_hpa(gw, tpl) {
+        with_write_timeout(
+            "dataplane HPA apply",
+            hpas.patch(&name, &pp, &Patch::Apply(hpa)),
+        )
+        .await?;
+    } else {
+        cleanup_owned_hpa(&hpas, ns, &name, gw).await?;
     }
 
     let svc_name = service_object_name(&gw.name, &gw.uid);
@@ -1221,52 +1533,96 @@ fn is_controlled_by_gateway(meta: &ObjectMeta, gw: &GatewayRef) -> bool {
     })
 }
 
-async fn cleanup_owned_pdb(
-    pdbs: &Api<PodDisruptionBudget>,
-    ns: &str,
+async fn cleanup_owned_resource<K, FMeta, FErr>(
+    api: &Api<K>,
     name: &str,
     gw: &GatewayRef,
-) -> Result<(), ProvisionError> {
+    get_label: &'static str,
+    delete_label: &'static str,
+    meta_fn: FMeta,
+    missing_preconditions_err: FErr,
+) -> Result<(), ProvisionError>
+where
+    K: kube::Resource<DynamicType = ()> + Clone + std::fmt::Debug + serde::de::DeserializeOwned,
+    FMeta: Fn(&K) -> &ObjectMeta,
+    FErr: Fn() -> ProvisionError,
+{
     for attempt in 0..MAX_PDB_CLEANUP_ATTEMPTS {
-        let Some(existing) = with_write_timeout("dataplane PDB get", pdbs.get_opt(name)).await?
-        else {
+        let Some(existing) = with_write_timeout(get_label, api.get_opt(name)).await? else {
             return Ok(());
         };
-        if !is_controlled_by_gateway(&existing.metadata, gw) {
+        let meta = meta_fn(&existing);
+        if !is_controlled_by_gateway(meta, gw) {
             return Ok(());
         }
-        let uid = existing
-            .metadata
+        let uid = meta
             .uid
+            .clone()
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| ProvisionError::MissingPdbPreconditions {
-                namespace: ns.to_string(),
-                name: name.to_string(),
-            })?;
-        let resource_version = existing
-            .metadata
+            .ok_or_else(&missing_preconditions_err)?;
+        let resource_version = meta
             .resource_version
+            .clone()
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| ProvisionError::MissingPdbPreconditions {
-                namespace: ns.to_string(),
-                name: name.to_string(),
-            })?;
+            .ok_or_else(&missing_preconditions_err)?;
         let dp = DeleteParams::default().preconditions(Preconditions {
             uid: Some(uid),
             resource_version: Some(resource_version),
         });
-        match with_write_timeout("dataplane PDB delete", pdbs.delete(name, &dp)).await {
+        match with_write_timeout(delete_label, api.delete(name, &dp)).await {
             Ok(_) => return Ok(()),
-            Err(kube::Error::Api(err)) if err.code == 404 => return Ok(()),
-            Err(kube::Error::Api(err)) if matches!(err.code, 409 | 412) => {
+            Err(err) if api_code(&err) == Some(404) => return Ok(()),
+            Err(err) if matches!(api_code(&err), Some(409 | 412)) => {
                 if attempt + 1 == MAX_PDB_CLEANUP_ATTEMPTS {
-                    return Err(kube::Error::Api(err).into());
+                    return Err(err.into());
                 }
             }
             Err(err) => return Err(err.into()),
         }
     }
     Ok(())
+}
+
+async fn cleanup_owned_pdb(
+    pdbs: &Api<PodDisruptionBudget>,
+    ns: &str,
+    name: &str,
+    gw: &GatewayRef,
+) -> Result<(), ProvisionError> {
+    cleanup_owned_resource(
+        pdbs,
+        name,
+        gw,
+        "dataplane PDB get",
+        "dataplane PDB delete",
+        |pdb| &pdb.metadata,
+        || ProvisionError::MissingPdbPreconditions {
+            namespace: ns.to_string(),
+            name: name.to_string(),
+        },
+    )
+    .await
+}
+
+async fn cleanup_owned_hpa(
+    hpas: &Api<HorizontalPodAutoscaler>,
+    ns: &str,
+    name: &str,
+    gw: &GatewayRef,
+) -> Result<(), ProvisionError> {
+    cleanup_owned_resource(
+        hpas,
+        name,
+        gw,
+        "dataplane HPA get",
+        "dataplane HPA delete",
+        |hpa| &hpa.metadata,
+        || ProvisionError::MissingHpaPreconditions {
+            namespace: ns.to_string(),
+            name: name.to_string(),
+        },
+    )
+    .await
 }
 
 /// `GatewayRef` from a live Gateway object plus the ports the store knows
@@ -1318,6 +1674,8 @@ mod tests {
             node_selector: BTreeMap::new(),
             tolerations: Vec::new(),
             priority_class_name: None,
+            manage_replicas: true,
+            autoscaling: None,
         }
     }
 
@@ -2750,6 +3108,23 @@ mod tests {
                     }
                 }
 
+                if path.contains("/horizontalpodautoscalers") {
+                    return Ok(http::Response::builder()
+                        .status(404)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&serde_json::json!({
+                                "kind": "Status",
+                                "apiVersion": "v1",
+                                "status": "Failure",
+                                "reason": "NotFound",
+                                "code": 404
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap());
+                }
+
                 if path.contains("/services") {
                     return Ok(http::Response::builder()
                         .status(200)
@@ -2972,5 +3347,763 @@ mod tests {
             assert_eq!(recorded.len(), MAX_PDB_CLEANUP_ATTEMPTS * 2);
             assert!(state.lock().unwrap().live.is_some());
         }
+    }
+
+    #[test]
+    fn parse_autoscaling_and_manages_deployment_replicas_behaviors() {
+        assert!(parse_autoscaling(None, None, None, None, None).is_none());
+        assert!(
+            parse_autoscaling(Some("false"), Some("2"), Some("10"), Some("80"), None).is_none()
+        );
+
+        let hpa = parse_autoscaling(Some("true"), None, None, None, None).unwrap();
+        assert_eq!(
+            hpa,
+            AutoscalingTemplate {
+                min_replicas: 2,
+                max_replicas: 10,
+                target_cpu_utilization_percentage: Some(80),
+                target_memory_utilization_percentage: None,
+            }
+        );
+
+        let clamped =
+            parse_autoscaling(Some("true"), Some("5"), Some("3"), None, Some("75")).unwrap();
+        assert_eq!(
+            clamped,
+            AutoscalingTemplate {
+                min_replicas: 5,
+                max_replicas: 5,
+                target_cpu_utilization_percentage: None,
+                target_memory_utilization_percentage: Some(75),
+            }
+        );
+
+        let mut t = tpl();
+        assert!(t.manages_deployment_replicas());
+        assert_eq!(t.initial_replicas(), 2);
+
+        t.manage_replicas = false;
+        assert!(!t.manages_deployment_replicas());
+        assert!(
+            desired_deployment(&gw(), &t)
+                .spec
+                .unwrap()
+                .replicas
+                .is_none()
+        );
+
+        // Autoscaling overrides manage_replicas: true and drives PDB minReplicas threshold.
+        t.manage_replicas = true;
+        t.replicas = 1;
+        t.autoscaling = Some(AutoscalingTemplate {
+            min_replicas: 2,
+            max_replicas: 6,
+            target_cpu_utilization_percentage: Some(70),
+            target_memory_utilization_percentage: Some(85),
+        });
+        assert!(!t.manages_deployment_replicas());
+        assert_eq!(t.initial_replicas(), 2);
+        assert!(
+            desired_deployment(&gw(), &t)
+                .spec
+                .unwrap()
+                .replicas
+                .is_none()
+        );
+
+        let pdb = desired_pdb(&gw(), &t).unwrap().spec.unwrap();
+        assert_eq!(pdb.max_unavailable, Some(IntOrString::Int(1)));
+        assert_eq!(pdb.min_available, None);
+
+        let hpa_obj = desired_hpa(&gw(), &t).unwrap();
+        assert_eq!(
+            hpa_obj.metadata.name.as_deref(),
+            Some("minkgw-same-namespace-uid123")
+        );
+        let hpa_spec = hpa_obj.spec;
+        assert_eq!(hpa_spec.scale_target_ref.kind, "Deployment");
+        assert_eq!(
+            hpa_spec.scale_target_ref.api_version.as_deref(),
+            Some("apps/v1")
+        );
+        assert_eq!(
+            hpa_spec.scale_target_ref.name,
+            "minkgw-same-namespace-uid123"
+        );
+        assert_eq!(hpa_spec.min_replicas, Some(2));
+        assert_eq!(hpa_spec.max_replicas, 6);
+        let metrics = hpa_spec.metrics.unwrap();
+        assert_eq!(metrics.len(), 2);
+        assert_eq!(metrics[0].resource.as_ref().unwrap().name, "cpu");
+        assert_eq!(
+            metrics[0]
+                .resource
+                .as_ref()
+                .unwrap()
+                .target
+                .average_utilization,
+            Some(70)
+        );
+        assert_eq!(metrics[1].resource.as_ref().unwrap().name, "memory");
+        assert_eq!(
+            metrics[1]
+                .resource
+                .as_ref()
+                .unwrap()
+                .target
+                .average_utilization,
+            Some(85)
+        );
+
+        // minReplicas=1 with autoscaling keeps PDB non-blocking (minAvailable: 0).
+        t.autoscaling.as_mut().unwrap().min_replicas = 1;
+        let pdb_single = desired_pdb(&gw(), &t).unwrap().spec.unwrap();
+        assert_eq!(pdb_single.min_available, Some(IntOrString::Int(0)));
+        assert_eq!(pdb_single.max_unavailable, None);
+    }
+
+    #[tokio::test]
+    async fn apply_manage_replicas_false_creates_and_transfers_ssa_ownership_safely() {
+        use kube::client::Body;
+        use std::sync::{Arc, Mutex};
+
+        let g = gw();
+        let mut t = tpl();
+        t.grpc_tls_secret = None;
+        t.pdb_enabled = false;
+        t.replicas = 5;
+        let dep_name = object_name(&g.name, &g.uid);
+        let svc_obj = desired_service(&g, &t);
+
+        #[derive(Clone, Debug)]
+        enum DepAction {
+            Get,
+            Create {
+                manager: String,
+                replicas: Option<i32>,
+            },
+            Apply {
+                manager: String,
+                force: bool,
+                rv: Option<String>,
+                replicas: Option<i32>,
+            },
+        }
+
+        #[derive(Clone, Default)]
+        struct MockState {
+            live_dep: Option<serde_json::Value>,
+            live_hpa: Option<serde_json::Value>,
+            conflict_next_create: bool,
+            step_a_conflicts: usize,
+            bump_on_conflict_to_external_owner: bool,
+            next_rv: u64,
+        }
+
+        let actions = Arc::new(Mutex::new(Vec::<DepAction>::new()));
+        let state = Arc::new(Mutex::new(MockState::default()));
+
+        fn make_dep(
+            dep_name: &str,
+            replicas: Option<i32>,
+            rv: &str,
+            owners: Vec<&str>,
+        ) -> serde_json::Value {
+            let entries: Vec<_> = owners
+                .into_iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "manager": m,
+                        "operation": "Apply",
+                        "fieldsType": "FieldsV1",
+                        "fieldsV1": { "f:spec": { "f:replicas": {} } }
+                    })
+                })
+                .collect();
+            let mut spec = serde_json::json!({});
+            if let Some(r) = replicas {
+                spec["replicas"] = serde_json::json!(r);
+            }
+            serde_json::json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {
+                    "name": dep_name,
+                    "namespace": "infra",
+                    "uid": "dep-uid-1",
+                    "resourceVersion": rv,
+                    "managedFields": entries
+                },
+                "spec": spec
+            })
+        }
+
+        let actions_cb = Arc::clone(&actions);
+        let state_cb = Arc::clone(&state);
+        let expected_name = dep_name.clone();
+        let svc_json = serde_json::to_vec(&svc_obj).unwrap();
+
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let actions_cb = Arc::clone(&actions_cb);
+            let state_cb = Arc::clone(&state_cb);
+            let expected_name = expected_name.clone();
+            let svc_json = svc_json.clone();
+            async move {
+                let method = req.method().clone();
+                let uri = req.uri().clone();
+                let path = uri.path().to_string();
+                let query = uri.query().unwrap_or("").to_string();
+                let body_bytes = req.into_body().collect_bytes().await.unwrap();
+
+                let field_manager = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("fieldManager="))
+                    .unwrap_or("")
+                    .to_string();
+                let force = query.split('&').any(|kv| kv == "force=true");
+
+                if path.contains("/horizontalpodautoscalers")
+                    || path.contains("/poddisruptionbudgets")
+                {
+                    let mut st = state_cb.lock().unwrap();
+                    if path.contains("/horizontalpodautoscalers") {
+                        if method == http::Method::PATCH {
+                            let val: serde_json::Value =
+                                serde_json::from_slice(&body_bytes).unwrap();
+                            st.live_hpa = Some(val.clone());
+                            return Ok::<_, std::convert::Infallible>(
+                                http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/json")
+                                    .body(Body::from(body_bytes))
+                                    .unwrap(),
+                            );
+                        }
+                        if method == http::Method::DELETE {
+                            st.live_hpa = None;
+                            return Ok(http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Success"
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap());
+                        }
+                        if let Some(ref hpa) = st.live_hpa {
+                            return Ok(http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Body::from(serde_json::to_vec(hpa).unwrap()))
+                                .unwrap());
+                        }
+                    }
+                    return Ok(http::Response::builder()
+                        .status(404)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&serde_json::json!({
+                                "kind": "Status",
+                                "apiVersion": "v1",
+                                "status": "Failure",
+                                "reason": "NotFound",
+                                "code": 404
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap());
+                }
+
+                if path.contains("/services") {
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(svc_json))
+                        .unwrap());
+                }
+
+                // Deployments endpoints
+                let mut st = state_cb.lock().unwrap();
+                if method == http::Method::GET && path.ends_with(&expected_name) {
+                    actions_cb.lock().unwrap().push(DepAction::Get);
+                    return match st.live_dep {
+                        Some(ref dep) => Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(dep).unwrap()))
+                            .unwrap()),
+                        None => Ok(http::Response::builder()
+                            .status(404)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Failure",
+                                    "reason": "NotFound",
+                                    "code": 404
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap()),
+                    };
+                }
+
+                if method == http::Method::POST {
+                    let mut val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                    let replicas = val
+                        .pointer("/spec/replicas")
+                        .and_then(|v| v.as_i64())
+                        .map(|v| v as i32);
+                    actions_cb.lock().unwrap().push(DepAction::Create {
+                        manager: field_manager.clone(),
+                        replicas,
+                    });
+                    if st.conflict_next_create {
+                        st.conflict_next_create = false;
+                        st.live_dep = Some(serde_json::json!({
+                            "apiVersion": "apps/v1",
+                            "kind": "Deployment",
+                            "metadata": {
+                                "name": expected_name,
+                                "namespace": "infra",
+                                "resourceVersion": "35",
+                                "managedFields": [{
+                                    "manager": "kubectl-scale",
+                                    "operation": "Apply",
+                                    "fieldsType": "FieldsV1",
+                                    "fieldsV1": { "f:spec": { "f:replicas": {} } }
+                                }]
+                            },
+                            "spec": { "replicas": 9 }
+                        }));
+                        return Ok(http::Response::builder()
+                            .status(409)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Failure",
+                                    "reason": "AlreadyExists",
+                                    "code": 409
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap());
+                    }
+                    st.next_rv += 1;
+                    let rv = st.next_rv.to_string();
+                    val["metadata"]["resourceVersion"] = serde_json::json!(rv);
+                    val["metadata"]["managedFields"] = serde_json::json!([{
+                        "manager": field_manager,
+                        "operation": "Update",
+                        "fieldsType": "FieldsV1",
+                        "fieldsV1": { "f:spec": { "f:replicas": {} } }
+                    }]);
+                    st.live_dep = Some(val.clone());
+                    return Ok(http::Response::builder()
+                        .status(201)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                        .unwrap());
+                }
+
+                if method == http::Method::PATCH {
+                    let val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                    let rv = val
+                        .pointer("/metadata/resourceVersion")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let replicas = val
+                        .pointer("/spec/replicas")
+                        .and_then(|v| v.as_i64())
+                        .map(|v| v as i32);
+                    actions_cb.lock().unwrap().push(DepAction::Apply {
+                        manager: field_manager.clone(),
+                        force,
+                        rv: rv.clone(),
+                        replicas,
+                    });
+
+                    if field_manager == REPLICAS_HANDOFF_FIELD_MANAGER && st.step_a_conflicts > 0 {
+                        st.step_a_conflicts -= 1;
+                        if st.bump_on_conflict_to_external_owner {
+                            st.live_dep = Some(make_dep(
+                                &expected_name,
+                                Some(7),
+                                "99",
+                                vec!["kubectl-scale"],
+                            ));
+                        } else {
+                            st.live_dep = Some(make_dep(
+                                &expected_name,
+                                Some(6),
+                                "21",
+                                vec![FIELD_MANAGER, "kubectl-scale"],
+                            ));
+                        }
+                        return Ok(http::Response::builder()
+                            .status(409)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Failure",
+                                    "reason": "Conflict",
+                                    "code": 409
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap());
+                    }
+
+                    // Emulate Kubernetes SSA: dropping `spec.replicas` preserves it ONLY if another manager holds it;
+                    // otherwise SSA removes `.spec.replicas` (and server defaults to 1).
+                    st.next_rv += 1;
+                    let next_rv = st.next_rv.to_string();
+                    if let Some(ref mut live) = st.live_dep {
+                        let mut managers: Vec<String> = live["metadata"]["managedFields"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|e| {
+                                e.get("manager")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string)
+                            })
+                            .collect();
+                        if let Some(r) = replicas {
+                            if !managers.iter().any(|m| m == &field_manager) {
+                                managers.push(field_manager.clone());
+                            }
+                            live["spec"]["replicas"] = serde_json::json!(r);
+                        } else {
+                            managers.retain(|m| m != &field_manager);
+                            if managers.is_empty() {
+                                live["spec"].as_object_mut().unwrap().remove("replicas");
+                            }
+                        }
+                        live["metadata"]["managedFields"] = serde_json::Value::Array(
+                            managers
+                                .into_iter()
+                                .map(|m| {
+                                    serde_json::json!({
+                                        "manager": m,
+                                        "operation": "Apply",
+                                        "fieldsType": "FieldsV1",
+                                        "fieldsV1": { "f:spec": { "f:replicas": {} } }
+                                    })
+                                })
+                                .collect(),
+                        );
+                        live["metadata"]["resourceVersion"] = serde_json::json!(next_rv);
+                    } else {
+                        st.live_dep = Some(make_dep(
+                            &expected_name,
+                            replicas,
+                            &next_rv,
+                            vec![&field_manager],
+                        ));
+                    }
+                    let resp_obj = st.live_dep.clone().unwrap();
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&resp_obj).unwrap()))
+                        .unwrap());
+                }
+
+                panic!("unexpected request: {method} {path}");
+            }
+        });
+
+        let client = kube::Client::new(svc, "infra");
+
+        // 1. Fresh cluster (404) with manage_replicas=false creates once as handoff manager then applies template without spec.replicas.
+        t.manage_replicas = false;
+        apply(&client, &g, &t).await.unwrap();
+        {
+            let recorded = actions.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                3,
+                "expected Get(404), Create, Apply: {recorded:?}"
+            );
+            assert!(matches!(recorded[0], DepAction::Get));
+            assert!(matches!(
+                &recorded[1],
+                DepAction::Create { manager, replicas: Some(5) } if manager == REPLICAS_HANDOFF_FIELD_MANAGER
+            ));
+            assert!(matches!(
+                &recorded[2],
+                DepAction::Apply { manager, force: true, replicas: None, .. } if manager == FIELD_MANAGER
+            ));
+            let live = state.lock().unwrap().live_dep.clone().unwrap();
+            assert_eq!(live["spec"]["replicas"], serde_json::json!(5));
+            assert!(!manager_owns_spec_replicas(
+                &serde_json::from_value::<Deployment>(live).unwrap().metadata,
+                FIELD_MANAGER
+            ));
+        }
+        actions.lock().unwrap().clear();
+
+        // 2. Existing 5-replica Deployment owned by minkgw-provisioner transitions manage_replicas true -> false safely.
+        t.replicas = 2; // Chart default differs from live 5 replicas
+        state.lock().unwrap().live_dep =
+            Some(make_dep(&dep_name, Some(5), "10", vec![FIELD_MANAGER]));
+        apply(&client, &g, &t).await.unwrap();
+        {
+            let recorded = actions.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                3,
+                "expected Get, StepA, StepB: {recorded:?}"
+            );
+            assert!(matches!(recorded[0], DepAction::Get));
+            assert!(matches!(
+                &recorded[1],
+                DepAction::Apply {
+                    manager,
+                    force: false,
+                    rv: Some(rv),
+                    replicas: Some(5)
+                } if manager == REPLICAS_HANDOFF_FIELD_MANAGER && rv == "10"
+            ));
+            assert!(matches!(
+                &recorded[2],
+                DepAction::Apply {
+                    manager,
+                    force: true,
+                    replicas: None,
+                    ..
+                } if manager == FIELD_MANAGER
+            ));
+            let live = state.lock().unwrap().live_dep.clone().unwrap();
+            assert_eq!(
+                live["spec"]["replicas"],
+                serde_json::json!(5),
+                "5 live replicas must be preserved after dropping minkgw-provisioner ownership"
+            );
+        }
+        actions.lock().unwrap().clear();
+
+        // 3. Steady state after handoff + kubectl scale=7 skips Step A and preserves 7.
+        {
+            let mut st = state.lock().unwrap();
+            st.live_dep.as_mut().unwrap()["spec"]["replicas"] = serde_json::json!(7);
+        }
+        apply(&client, &g, &t).await.unwrap();
+        {
+            let recorded = actions.lock().unwrap();
+            assert_eq!(recorded.len(), 2, "expected Get then StepB: {recorded:?}");
+            assert!(matches!(recorded[0], DepAction::Get));
+            assert!(matches!(
+                &recorded[1],
+                DepAction::Apply { manager, replicas: None, .. } if manager == FIELD_MANAGER
+            ));
+            assert_eq!(
+                state.lock().unwrap().live_dep.as_ref().unwrap()["spec"]["replicas"],
+                serde_json::json!(7)
+            );
+        }
+        actions.lock().unwrap().clear();
+
+        // 4a. Concurrent scaler 409 during Step A when external scaler took exclusive ownership skips Step A on retry.
+        {
+            let mut st = state.lock().unwrap();
+            st.live_dep = Some(make_dep(&dep_name, Some(5), "20", vec![FIELD_MANAGER]));
+            st.step_a_conflicts = 1;
+            st.bump_on_conflict_to_external_owner = true;
+        }
+        apply(&client, &g, &t).await.unwrap();
+        {
+            let recorded = actions.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                4,
+                "Get, StepA(409), Get, StepB: {recorded:?}"
+            );
+            assert!(
+                matches!(recorded[3], DepAction::Apply { manager: ref m, replicas: None, .. } if m == FIELD_MANAGER)
+            );
+            assert_eq!(
+                state.lock().unwrap().live_dep.as_ref().unwrap()["spec"]["replicas"],
+                serde_json::json!(7)
+            );
+        }
+        actions.lock().unwrap().clear();
+
+        // 4b. Concurrent RV conflict where minkgw-provisioner still owns replicas retries Step A with new RV & replicas.
+        {
+            let mut st = state.lock().unwrap();
+            st.live_dep = Some(make_dep(&dep_name, Some(5), "20", vec![FIELD_MANAGER]));
+            st.step_a_conflicts = 1;
+            st.bump_on_conflict_to_external_owner = false;
+        }
+        apply(&client, &g, &t).await.unwrap();
+        {
+            let recorded = actions.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                5,
+                "Get, StepA(409), Get, StepA(21, r=6), StepB: {recorded:?}"
+            );
+            assert!(matches!(
+                &recorded[3],
+                DepAction::Apply {
+                    manager,
+                    force: false,
+                    rv: Some(rv),
+                    replicas: Some(6)
+                } if manager == REPLICAS_HANDOFF_FIELD_MANAGER && rv == "21"
+            ));
+            assert_eq!(
+                state.lock().unwrap().live_dep.as_ref().unwrap()["spec"]["replicas"],
+                serde_json::json!(6)
+            );
+        }
+        actions.lock().unwrap().clear();
+
+        // 4c. Missing resourceVersion fails closed cleanly.
+        {
+            let mut dep = make_dep(&dep_name, Some(5), "22", vec![FIELD_MANAGER]);
+            dep["metadata"]
+                .as_object_mut()
+                .unwrap()
+                .remove("resourceVersion");
+            state.lock().unwrap().live_dep = Some(dep);
+        }
+        let err = apply(&client, &g, &t).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ProvisionError::MissingDeploymentResourceVersion { .. }
+        ));
+        actions.lock().unwrap().clear();
+
+        // 4d. 3 consecutive 409 conflicts fail closed.
+        {
+            let mut st = state.lock().unwrap();
+            st.live_dep = Some(make_dep(&dep_name, Some(5), "30", vec![FIELD_MANAGER]));
+            st.step_a_conflicts = MAX_REPLICAS_HANDOFF_ATTEMPTS;
+            st.bump_on_conflict_to_external_owner = false;
+        }
+        let err = apply(&client, &g, &t).await.unwrap_err();
+        assert!(matches!(err, ProvisionError::Kube(e) if api_code(&e) == Some(409)));
+        actions.lock().unwrap().clear();
+
+        // 5. 409 AlreadyExists on create falls back to existing-Deployment path on retry.
+        {
+            let mut st = state.lock().unwrap();
+            st.live_dep = None;
+            st.step_a_conflicts = 0;
+            st.conflict_next_create = true;
+        }
+        apply(&client, &g, &t).await.unwrap();
+        {
+            let recorded = actions.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                4,
+                "expected Get(404), Create(409), Get(peer), StepB: {recorded:?}"
+            );
+            assert!(matches!(recorded[0], DepAction::Get));
+            assert!(matches!(recorded[1], DepAction::Create { .. }));
+            assert!(matches!(recorded[2], DepAction::Get));
+            assert!(matches!(
+                &recorded[3],
+                DepAction::Apply { manager, replicas: None, .. } if manager == FIELD_MANAGER
+            ));
+            assert_eq!(
+                state.lock().unwrap().live_dep.as_ref().unwrap()["spec"]["replicas"],
+                serde_json::json!(9)
+            );
+        }
+        actions.lock().unwrap().clear();
+
+        // 6. Enabling HPA hands off existing Deployment replicas and applies autoscaling/v2 HPA; disabling cleans up owned HPA.
+        t.manage_replicas = true;
+        t.autoscaling = Some(AutoscalingTemplate {
+            min_replicas: 3,
+            max_replicas: 8,
+            target_cpu_utilization_percentage: Some(75),
+            target_memory_utilization_percentage: None,
+        });
+        state.lock().unwrap().live_dep =
+            Some(make_dep(&dep_name, Some(5), "40", vec![FIELD_MANAGER]));
+        apply(&client, &g, &t).await.unwrap();
+        assert!(state.lock().unwrap().live_hpa.is_some());
+        assert_eq!(
+            state.lock().unwrap().live_hpa.as_ref().unwrap()["spec"]["maxReplicas"],
+            serde_json::json!(8)
+        );
+        assert_eq!(
+            state.lock().unwrap().live_dep.as_ref().unwrap()["spec"]["replicas"],
+            serde_json::json!(5),
+            "enabling HPA must hand off existing Deployment replicas cleanly"
+        );
+
+        // Disabling HPA deletes owned HPA when UID+RV preconditions are present.
+        {
+            let mut st = state.lock().unwrap();
+            let hpa = st.live_hpa.as_mut().unwrap();
+            hpa["metadata"]["uid"] = serde_json::json!("hpa-uid-1");
+            hpa["metadata"]["resourceVersion"] = serde_json::json!("50");
+        }
+        t.autoscaling = None;
+        apply(&client, &g, &t).await.unwrap();
+        assert!(state.lock().unwrap().live_hpa.is_none());
+
+        // Foreign HPA (non-Gateway owner) is preserved.
+        let foreign_hpa = serde_json::json!({
+            "apiVersion": "autoscaling/v2",
+            "kind": "HorizontalPodAutoscaler",
+            "metadata": {
+                "name": dep_name,
+                "namespace": "infra",
+                "uid": "foreign-hpa-uid",
+                "resourceVersion": "51",
+                "ownerReferences": [{
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "name": "other",
+                    "uid": "other-uid",
+                    "controller": true
+                }]
+            }
+        });
+        state.lock().unwrap().live_hpa = Some(foreign_hpa.clone());
+        apply(&client, &g, &t).await.unwrap();
+        assert_eq!(state.lock().unwrap().live_hpa.as_ref(), Some(&foreign_hpa));
+
+        // Owned HPA missing UID fails closed with MissingHpaPreconditions.
+        let mut owned_missing_uid = serde_json::to_value(
+            desired_hpa(&g, &{
+                let mut h = tpl();
+                h.autoscaling = Some(AutoscalingTemplate {
+                    min_replicas: 2,
+                    max_replicas: 4,
+                    target_cpu_utilization_percentage: Some(80),
+                    target_memory_utilization_percentage: None,
+                });
+                h
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        owned_missing_uid["metadata"]["resourceVersion"] = serde_json::json!("52");
+        state.lock().unwrap().live_hpa = Some(owned_missing_uid);
+        let err = apply(&client, &g, &t).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ProvisionError::MissingHpaPreconditions { .. }
+        ));
     }
 }

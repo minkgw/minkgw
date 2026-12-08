@@ -123,6 +123,50 @@ spec:
             {{- end }}
             - name: MINKGW_DATAPLANE_REPLICAS
               value: {{ .Values.dataplane.replicasPerGateway | default 2 | quote }}
+            - name: MINKGW_DATAPLANE_MANAGE_REPLICAS
+              value: {{ include "minkgw.boolOrDefault" (list "dataplane.manageReplicas" .Values.dataplane.manageReplicas true) | quote }}
+            {{- $hpa := .Values.dataplane.autoscaling | default dict }}
+            {{- $hpaEnabled := eq (include "minkgw.boolOrDefault" (list "dataplane.autoscaling.enabled" $hpa.enabled false)) "true" }}
+            - name: MINKGW_DATAPLANE_AUTOSCALING_ENABLED
+              value: {{ $hpaEnabled | quote }}
+            {{- $hpaMinRaw := ternary 2 $hpa.minReplicas (kindIs "invalid" $hpa.minReplicas) }}
+            {{- $hpaMin := int64 (include "minkgw.wholeNumber" (list "dataplane.autoscaling.minReplicas" $hpaMinRaw 1)) }}
+            {{- $hpaMaxRaw := ternary 10 $hpa.maxReplicas (kindIs "invalid" $hpa.maxReplicas) }}
+            {{- $hpaMax := int64 (include "minkgw.wholeNumber" (list "dataplane.autoscaling.maxReplicas" $hpaMaxRaw 1)) }}
+            {{- if lt $hpaMax $hpaMin }}
+            {{- fail (printf "dataplane.autoscaling.maxReplicas (%d) must be >= dataplane.autoscaling.minReplicas (%d)" $hpaMax $hpaMin) }}
+            {{- end }}
+            {{- $hasCpu := not (kindIs "invalid" $hpa.targetCPUUtilizationPercentage) }}
+            {{- $hasMem := not (kindIs "invalid" $hpa.targetMemoryUtilizationPercentage) }}
+            {{- if $hasCpu }}
+            {{- $cpuPct := int64 (include "minkgw.wholeNumber" (list "dataplane.autoscaling.targetCPUUtilizationPercentage" $hpa.targetCPUUtilizationPercentage 1)) }}
+            {{- if gt $cpuPct (int64 100) }}
+            {{- fail (printf "dataplane.autoscaling.targetCPUUtilizationPercentage must be <= 100, got %d" $cpuPct) }}
+            {{- end }}
+            {{- end }}
+            {{- if $hasMem }}
+            {{- $memPct := int64 (include "minkgw.wholeNumber" (list "dataplane.autoscaling.targetMemoryUtilizationPercentage" $hpa.targetMemoryUtilizationPercentage 1)) }}
+            {{- if gt $memPct (int64 100) }}
+            {{- fail (printf "dataplane.autoscaling.targetMemoryUtilizationPercentage must be <= 100, got %d" $memPct) }}
+            {{- end }}
+            {{- end }}
+            {{- if and $hpaEnabled (not $hasCpu) (not $hasMem) }}
+            {{- fail "dataplane.autoscaling requires at least one non-null target (targetCPUUtilizationPercentage or targetMemoryUtilizationPercentage) when enabled" }}
+            {{- end }}
+            {{- if $hpaEnabled }}
+            - name: MINKGW_DATAPLANE_AUTOSCALING_MIN_REPLICAS
+              value: {{ $hpaMin | quote }}
+            - name: MINKGW_DATAPLANE_AUTOSCALING_MAX_REPLICAS
+              value: {{ $hpaMax | quote }}
+            {{- if $hasCpu }}
+            - name: MINKGW_DATAPLANE_AUTOSCALING_TARGET_CPU_UTILIZATION
+              value: {{ include "minkgw.wholeNumber" (list "dataplane.autoscaling.targetCPUUtilizationPercentage" $hpa.targetCPUUtilizationPercentage 1) | quote }}
+            {{- end }}
+            {{- if $hasMem }}
+            - name: MINKGW_DATAPLANE_AUTOSCALING_TARGET_MEMORY_UTILIZATION
+              value: {{ include "minkgw.wholeNumber" (list "dataplane.autoscaling.targetMemoryUtilizationPercentage" $hpa.targetMemoryUtilizationPercentage 1) | quote }}
+            {{- end }}
+            {{- end }}
             - name: MINKGW_DATAPLANE_SERVICE_TYPE
               value: {{ .Values.dataplane.service.type | default "LoadBalancer" | quote }}
             {{- if .Values.dataplane.service.annotations }}

@@ -2,7 +2,7 @@
 
 - **MIP:** 0001
 - **Title:** High Availability for Control Plane and Data Plane
-- **Status:** Accepted
+- **Status:** Implemented
 - **Created:** 2026-12-06
 - **Affected Components:** `minkgw-controller`, `minkgw-dataplane-core`, `minkgw-dataplane`, `deploy/helm`
 - **Schema Impact:** None (`SCHEMA_VERSION` stays `3.0.0`)

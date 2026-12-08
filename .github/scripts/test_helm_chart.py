@@ -114,6 +114,13 @@ class HelmStaticContractTests(unittest.TestCase):
             "affinity: {}",
             "preStopSeconds: 5",
             "drainSeconds: 25",
+            "manageReplicas: true",
+            "autoscaling:",
+            "enabled: false",
+            "minReplicas: 2",
+            "maxReplicas: 10",
+            "targetCPUUtilizationPercentage: 80",
+            "targetMemoryUtilizationPercentage: null",
             "pdb:",
             "enabled: true",
             "maxUnavailable: 1",
@@ -185,6 +192,20 @@ class HelmStaticContractTests(unittest.TestCase):
         dp_props = schema["properties"]["dataplane"]["properties"]
         self.assertNotIn("replicasPerGateway", dp_props)
         self.assertNotIn("staleConfigGraceSeconds", dp_props)
+        self.assertEqual(dp_props["manageReplicas"], {"type": "boolean"})
+        self.assertIs(dp_props["autoscaling"].get("additionalProperties"), False)
+        hpa_props = dp_props["autoscaling"]["properties"]
+        self.assertEqual(hpa_props["enabled"], {"type": "boolean"})
+        self.assertEqual(hpa_props["minReplicas"], {"type": "integer", "minimum": 1})
+        self.assertEqual(hpa_props["maxReplicas"], {"type": "integer", "minimum": 1})
+        pct_schema = {
+            "oneOf": [
+                {"type": "null"},
+                {"type": "integer", "minimum": 1, "maximum": 100},
+            ]
+        }
+        self.assertEqual(hpa_props["targetCPUUtilizationPercentage"], pct_schema)
+        self.assertEqual(hpa_props["targetMemoryUtilizationPercentage"], pct_schema)
         self.assertEqual(dp_props["preStopSeconds"], {"type": "integer", "minimum": 0})
         self.assertEqual(dp_props["drainSeconds"], {"type": "integer", "minimum": 0})
 
@@ -256,8 +277,21 @@ class HelmStaticContractTests(unittest.TestCase):
             ),
             "leader-election leases Role rule must grant exactly get/create/update without patch",
         )
+        self.assertIsNotNone(
+            re.search(
+                r'apiGroups:\s*\["autoscaling"\]\s*\n\s*resources:\s*\n\s*-\s*horizontalpodautoscalers\s*\n\s*verbs:\s*\["get",\s*"list",\s*"watch",\s*"create",\s*"patch",\s*"update",\s*"delete"\]',
+                rbac_text,
+            ),
+            "controller ClusterRole must grant autoscaling/horizontalpodautoscalers CRUD+watch verbs",
+        )
 
         for env_name in (
+            "MINKGW_DATAPLANE_MANAGE_REPLICAS",
+            "MINKGW_DATAPLANE_AUTOSCALING_ENABLED",
+            "MINKGW_DATAPLANE_AUTOSCALING_MIN_REPLICAS",
+            "MINKGW_DATAPLANE_AUTOSCALING_MAX_REPLICAS",
+            "MINKGW_DATAPLANE_AUTOSCALING_TARGET_CPU_UTILIZATION",
+            "MINKGW_DATAPLANE_AUTOSCALING_TARGET_MEMORY_UTILIZATION",
             "MINKGW_DATAPLANE_STALE_CONFIG_GRACE_SECS",
             "MINKGW_DATAPLANE_PRE_STOP_SECONDS",
             "MINKGW_DATAPLANE_DRAIN_SECONDS",
@@ -274,6 +308,8 @@ class HelmStaticContractTests(unittest.TestCase):
 
         # Never use Sprig `| default` on non-zero / boolean-true defaults because 0 and false are falsy.
         for pattern in (
+            r"manageReplicas\s*\|\s*default",
+            r"\$hpa\.enabled\s*\|\s*default",
             r"preStopSeconds\s*\|\s*default",
             r"drainSeconds\s*\|\s*default",
             r"\$pdb\.enabled\s*\|\s*default",
@@ -734,6 +770,50 @@ class HelmTemplateMatrixTests(unittest.TestCase):
                 env = self._template_controller_env("--set", f"dataplane.pdb.maxUnavailable={max_unavail}")
                 self.assertEqual(env["MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE"], expected)
 
+        defaults = self._template_controller_env()
+        self.assertEqual(defaults["MINKGW_DATAPLANE_MANAGE_REPLICAS"], "true")
+        self.assertEqual(defaults["MINKGW_DATAPLANE_AUTOSCALING_ENABLED"], "false")
+        for omitted_env in (
+            "MINKGW_DATAPLANE_AUTOSCALING_MIN_REPLICAS",
+            "MINKGW_DATAPLANE_AUTOSCALING_MAX_REPLICAS",
+            "MINKGW_DATAPLANE_AUTOSCALING_TARGET_CPU_UTILIZATION",
+            "MINKGW_DATAPLANE_AUTOSCALING_TARGET_MEMORY_UTILIZATION",
+        ):
+            self.assertNotIn(omitted_env, defaults)
+
+        unmanaged = self._template_controller_env("--set", "dataplane.manageReplicas=false")
+        self.assertEqual(unmanaged["MINKGW_DATAPLANE_MANAGE_REPLICAS"], "false")
+
+        hpa_both = self._template_controller_env(
+            "--set",
+            "dataplane.autoscaling.enabled=true",
+            "--set",
+            "dataplane.autoscaling.minReplicas=3",
+            "--set",
+            "dataplane.autoscaling.maxReplicas=9",
+            "--set",
+            "dataplane.autoscaling.targetCPUUtilizationPercentage=70",
+            "--set",
+            "dataplane.autoscaling.targetMemoryUtilizationPercentage=85",
+        )
+        self.assertEqual(hpa_both["MINKGW_DATAPLANE_AUTOSCALING_ENABLED"], "true")
+        self.assertEqual(hpa_both["MINKGW_DATAPLANE_AUTOSCALING_MIN_REPLICAS"], "3")
+        self.assertEqual(hpa_both["MINKGW_DATAPLANE_AUTOSCALING_MAX_REPLICAS"], "9")
+        self.assertEqual(hpa_both["MINKGW_DATAPLANE_AUTOSCALING_TARGET_CPU_UTILIZATION"], "70")
+        self.assertEqual(hpa_both["MINKGW_DATAPLANE_AUTOSCALING_TARGET_MEMORY_UTILIZATION"], "85")
+
+        hpa_mem_only = self._template_controller_env(
+            "--set",
+            "dataplane.autoscaling.enabled=true",
+            "--set",
+            "dataplane.autoscaling.targetCPUUtilizationPercentage=null",
+            "--set",
+            "dataplane.autoscaling.targetMemoryUtilizationPercentage=75",
+        )
+        self.assertEqual(hpa_mem_only["MINKGW_DATAPLANE_AUTOSCALING_ENABLED"], "true")
+        self.assertNotIn("MINKGW_DATAPLANE_AUTOSCALING_TARGET_CPU_UTILIZATION", hpa_mem_only)
+        self.assertEqual(hpa_mem_only["MINKGW_DATAPLANE_AUTOSCALING_TARGET_MEMORY_UTILIZATION"], "75")
+
     def test_invalid_values_fail_template_validation(self) -> None:
         bad_cases = (
             ("--set-string", "dataplane.drainSeconds=25s"),
@@ -751,6 +831,30 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             ("--set-string", "dataplane.pdb.maxUnavailable=25s"),
             ("--set-string", "dataplane.pdb.maxUnavailable=2"),
             ("--set", "dataplane.pdb.enabled=yes"),
+            ("--set", "dataplane.manageReplicas=yes"),
+            ("--set", "dataplane.autoscaling.enabled=yes"),
+            ("--set", "dataplane.autoscaling.minReplicas=0"),
+            ("--set", "dataplane.autoscaling.minReplicas=1.5"),
+            ("--set", "dataplane.autoscaling.maxReplicas=0"),
+            (
+                "--set",
+                "dataplane.autoscaling.minReplicas=5",
+                "--set",
+                "dataplane.autoscaling.maxReplicas=3",
+            ),
+            ("--set", "dataplane.autoscaling.targetCPUUtilizationPercentage=0"),
+            ("--set", "dataplane.autoscaling.targetCPUUtilizationPercentage=101"),
+            ("--set", "dataplane.autoscaling.targetCPUUtilizationPercentage=1.5"),
+            ("--set", "dataplane.autoscaling.targetMemoryUtilizationPercentage=0"),
+            ("--set", "dataplane.autoscaling.targetMemoryUtilizationPercentage=101"),
+            (
+                "--set",
+                "dataplane.autoscaling.enabled=true",
+                "--set",
+                "dataplane.autoscaling.targetCPUUtilizationPercentage=null",
+                "--set",
+                "dataplane.autoscaling.targetMemoryUtilizationPercentage=null",
+            ),
             ("--set", "dataplane.topologySpread.enabled=yes"),
             ("--set", "dataplane.topologySpread.whenUnsatisfiable=Invalid"),
             ("--set", "controller.leaderSelector.enabled=yes"),
@@ -822,6 +926,7 @@ class HelmTemplateMatrixTests(unittest.TestCase):
                 self._assert_template_fails("--skip-schema-validation", *bad_args)
 
         schema_only_bad_cases = (
+            ("--set", "dataplane.autoscaling.bogus=1"),
             ("--set", "controller.pdb.bogus=1"),
             ("--set", "controller.leaderSelector.bogus=true"),
         )

@@ -85,6 +85,9 @@ jobs:
       - name: Test HA dataplane e2e smoke script
         run: python3 -W error tests/e2e/test_ha_dataplane_smoke.py -v
 
+      - name: Test HA upgrade and failover e2e script
+        run: python3 -W error tests/e2e/test_ha_upgrade_and_failover_e2e.py -v
+
       - name: Test Helm chart rendering and validation
         run: python3 -W error .github/scripts/test_helm_chart.py -v
 
