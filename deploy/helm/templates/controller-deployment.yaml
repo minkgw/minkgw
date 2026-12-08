@@ -27,6 +27,9 @@ spec:
       labels:
         {{- include "minkgw.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: controller
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8082"
     spec:
       serviceAccountName: {{ include "minkgw.serviceAccountName" . }}
       # Enough for the controller to release its Lease on SIGTERM.

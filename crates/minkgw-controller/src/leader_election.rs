@@ -588,6 +588,79 @@ async fn sync_leader_pod_label_inner(
     unreachable!("self-pod label patch loop exits on attempt 0 or 1")
 }
 
+async fn ensure_self_label_clean(
+    pods: &Api<Pod>,
+    namespace: &str,
+    pod_name: &str,
+    pod_selector: &str,
+) -> Result<(), kube::Error> {
+    let pp = PatchParams {
+        field_manager: Some(FIELD_MANAGER.to_string()),
+        ..Default::default()
+    };
+
+    for attempt in 0..2 {
+        let self_pod = with_write_timeout(
+            "get self pod for leader label preflight",
+            pods.get(pod_name),
+        )
+        .await?;
+        if !pod_matches_equality_selector(&self_pod, pod_selector) {
+            return Err(kube::Error::Service(Box::new(SelectorMismatchError {
+                namespace: namespace.to_string(),
+                pod: pod_name.to_string(),
+                selector: pod_selector.to_string(),
+            })));
+        }
+        if !self_pod
+            .metadata
+            .labels
+            .as_ref()
+            .is_some_and(|labels| labels.contains_key(LEADER_LABEL_KEY))
+        {
+            return Ok(());
+        }
+
+        let mut metadata = serde_json::json!({
+            "labels": {
+                LEADER_LABEL_KEY: serde_json::Value::Null
+            }
+        });
+        if let Some(rv) = self_pod.metadata.resource_version.as_deref() {
+            metadata["resourceVersion"] = serde_json::json!(rv);
+        }
+        let clear_patch = serde_json::json!({ "metadata": metadata });
+        match with_write_timeout(
+            "clear stale self leader pod label",
+            pods.patch(pod_name, &pp, &Patch::Strategic(&clear_patch)),
+        )
+        .await
+        {
+            Ok(_) => {
+                log::info!(
+                    "leader election: cleared stale {} label on own pod {}/{}",
+                    LEADER_LABEL_KEY,
+                    namespace,
+                    pod_name
+                );
+                return Ok(());
+            }
+            Err(e) if api_code(&e) == Some(409) && attempt == 0 => {
+                log::debug!(
+                    "leader election: conflict clearing stale {} label on own pod {}/{}; retrying once",
+                    LEADER_LABEL_KEY,
+                    namespace,
+                    pod_name
+                );
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    unreachable!("self-label preflight loop exits on attempt 0 or 1")
+}
+
 /// Result of winning the controller Lease, carrying the monotonic timestamp of
 /// the winning attempt start and the already-validated gRPC TLS config.
 #[derive(Clone, Debug)]
@@ -774,11 +847,46 @@ impl LeaderElector {
         tls_paths: Option<GrpcTlsPaths>,
     ) -> Option<LeaseAcquisition> {
         let leases: Api<Lease> = Api::namespaced(self.client.clone(), &self.config.namespace);
+        let label_target = self.config.leader_label_target();
+        let pods: Option<Api<Pod>> =
+            label_target.map(|_| Api::namespaced(self.client.clone(), &self.config.namespace));
+        let mut self_label_clean = label_target.is_none();
         let mut observation: Option<LeaseObservation> = None;
 
         loop {
             if shutdown.is_cancelled() {
                 return None;
+            }
+
+            if !self_label_clean
+                && let (Some((pod_name, pod_selector)), Some(pods)) = (label_target, pods.as_ref())
+            {
+                let res = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return None,
+                    res = ensure_self_label_clean(
+                        pods,
+                        &self.config.namespace,
+                        pod_name,
+                        pod_selector,
+                    ) => res,
+                };
+                match res {
+                    Ok(()) => {
+                        self_label_clean = true;
+                    }
+                    Err(e) => {
+                        health.set_standby_ready(false);
+                        self.metrics.inc_label_sync_errors();
+                        log::warn!(
+                            "leader election: failed to clear stale {} label on own pod {}/{}: {}; keeping standby unready and retrying",
+                            LEADER_LABEL_KEY,
+                            self.config.namespace,
+                            pod_name,
+                            e
+                        );
+                    }
+                }
             }
 
             let validated_tls = match preflight_grpc_tls(tls_paths.as_ref()) {
@@ -812,7 +920,6 @@ impl LeaderElector {
 
             match res {
                 Ok(Ok(true)) => {
-                    health.set_standby_ready(true);
                     health.mark_lease_acquired();
                     self.metrics.set_is_leader(true);
                     log::info!(
@@ -827,7 +934,7 @@ impl LeaderElector {
                     });
                 }
                 Ok(Ok(false)) => {
-                    health.set_standby_ready(true);
+                    health.set_standby_ready(self_label_clean);
                     log::info!(
                         "leader election: another instance holds lease {}/{}, waiting...",
                         self.config.namespace,
@@ -1099,7 +1206,9 @@ impl LeaderElector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kube::client::Body;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
 
     use crate::test_support::{
         MISMATCHED_KEY_PEM, MockLeaseState, StallMode, http_get, json_response, make_lease,
@@ -2578,5 +2687,647 @@ mod tests {
         .await;
         assert_eq!(get_calls.load(Ordering::SeqCst), 2);
         assert_eq!(patch_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn acquire_standby_clears_stale_self_label_before_readyz_200() {
+        let health = Arc::new(ControllerHealth::new());
+        let pod_gets = Arc::new(AtomicUsize::new(0));
+        let pod_patches = Arc::new(AtomicUsize::new(0));
+        let cleared = Arc::new(AtomicBool::new(false));
+
+        let srv_health = Arc::clone(&health);
+        let srv_gets = Arc::clone(&pod_gets);
+        let srv_patches = Arc::clone(&pod_patches);
+        let srv_cleared = Arc::clone(&cleared);
+
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let srv_health = Arc::clone(&srv_health);
+            let srv_gets = Arc::clone(&srv_gets);
+            let srv_patches = Arc::clone(&srv_patches);
+            let srv_cleared = Arc::clone(&srv_cleared);
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                if path == "/api/v1/namespaces/minkgw-system/pods/ctrl-self" {
+                    if method == http::Method::GET {
+                        srv_gets.fetch_add(1, Ordering::SeqCst);
+                        assert!(
+                            !srv_health.is_ready(),
+                            "standby must stay 503 during initial self-label GET"
+                        );
+                        let labels = if srv_cleared.load(Ordering::SeqCst) {
+                            serde_json::json!({ "app.kubernetes.io/component": "controller" })
+                        } else {
+                            serde_json::json!({
+                                "app.kubernetes.io/component": "controller",
+                                "minkgw.dev/leader": "true"
+                            })
+                        };
+                        return json_response(
+                            200,
+                            &pod_json("ctrl-self", Some("10"), Some(labels)),
+                        );
+                    }
+                    if method == http::Method::PATCH {
+                        srv_patches.fetch_add(1, Ordering::SeqCst);
+                        assert!(
+                            !srv_health.is_ready(),
+                            "standby must stay 503 until stale self-label PATCH completes"
+                        );
+                        let bytes = req.into_body().collect_bytes().await.unwrap();
+                        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        assert_eq!(
+                            body.pointer("/metadata/labels/minkgw.dev~1leader"),
+                            Some(&serde_json::Value::Null)
+                        );
+                        assert_eq!(
+                            body.pointer("/metadata/resourceVersion"),
+                            Some(&serde_json::json!("10"))
+                        );
+                        srv_cleared.store(true, Ordering::SeqCst);
+                        return json_response(
+                            200,
+                            &pod_json(
+                                "ctrl-self",
+                                Some("11"),
+                                Some(serde_json::json!({
+                                    "app.kubernetes.io/component": "controller"
+                                })),
+                            ),
+                        );
+                    }
+                }
+                if path
+                    == "/apis/coordination.k8s.io/v1/namespaces/minkgw-system/leases/minkgw-controller"
+                {
+                    return json_response(
+                        200,
+                        &make_lease("other-leader", Timestamp::now(), 1, "5"),
+                    );
+                }
+                panic!("unexpected request: {method} {path}");
+            }
+        });
+
+        let elector = LeaderElector::with_options(
+            kube::Client::new(svc, "minkgw-system"),
+            test_leader_config("ctrl-self", true),
+            LeaseTiming {
+                renew_deadline: Duration::from_secs(2),
+                retry_period: Duration::from_millis(20),
+                ..LeaseTiming::default()
+            },
+            Arc::new(LeaderMetrics::default()),
+        );
+        let shutdown = CancellationToken::new();
+        let (health_addr, health_handle) =
+            crate::health::spawn_health_server("127.0.0.1:0", Arc::clone(&health))
+                .await
+                .unwrap();
+
+        let acq_health = Arc::clone(&health);
+        let acq_shutdown = shutdown.clone();
+        let acq_handle =
+            tokio::spawn(async move { elector.acquire(acq_health, acq_shutdown, None).await });
+
+        wait_http_status(health_addr, "/readyz", "200").await;
+        assert_eq!(pod_gets.load(Ordering::SeqCst), 1);
+        assert_eq!(pod_patches.load(Ordering::SeqCst), 1);
+
+        shutdown.cancel();
+        assert!(acq_handle.await.unwrap().is_none());
+        health_handle.abort();
+        let _ = health_handle.await;
+    }
+
+    #[tokio::test]
+    async fn acquire_failed_self_label_clear_keeps_unready_still_polls_lease_and_retries() {
+        let pod_patches = Arc::new(AtomicUsize::new(0));
+        let lease_gets = Arc::new(AtomicUsize::new(0));
+        let fail_patch = Arc::new(AtomicBool::new(true));
+        let patch_failed_and_lease_polled = Arc::new(tokio::sync::Notify::new());
+
+        let srv_patches = Arc::clone(&pod_patches);
+        let srv_lease_gets = Arc::clone(&lease_gets);
+        let srv_fail_patch = Arc::clone(&fail_patch);
+        let srv_notify = Arc::clone(&patch_failed_and_lease_polled);
+
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let srv_patches = Arc::clone(&srv_patches);
+            let srv_lease_gets = Arc::clone(&srv_lease_gets);
+            let srv_fail_patch = Arc::clone(&srv_fail_patch);
+            let srv_notify = Arc::clone(&srv_notify);
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                if path == "/api/v1/namespaces/minkgw-system/pods/ctrl-self" {
+                    if method == http::Method::GET {
+                        return json_response(
+                            200,
+                            &pod_json(
+                                "ctrl-self",
+                                Some("10"),
+                                Some(serde_json::json!({
+                                    "app.kubernetes.io/component": "controller",
+                                    "minkgw.dev/leader": "stale"
+                                })),
+                            ),
+                        );
+                    }
+                    if method == http::Method::PATCH {
+                        srv_patches.fetch_add(1, Ordering::SeqCst);
+                        if srv_fail_patch.load(Ordering::SeqCst) {
+                            return json_response(
+                                500,
+                                &status_error(500, "InternalError", "injected patch failure"),
+                            );
+                        }
+                        return json_response(
+                            200,
+                            &pod_json(
+                                "ctrl-self",
+                                Some("11"),
+                                Some(serde_json::json!({
+                                    "app.kubernetes.io/component": "controller"
+                                })),
+                            ),
+                        );
+                    }
+                }
+                if path
+                    == "/apis/coordination.k8s.io/v1/namespaces/minkgw-system/leases/minkgw-controller"
+                {
+                    srv_lease_gets.fetch_add(1, Ordering::SeqCst);
+                    if srv_patches.load(Ordering::SeqCst) >= 1 {
+                        srv_notify.notify_waiters();
+                    }
+                    return json_response(
+                        200,
+                        &make_lease("other-leader", Timestamp::now(), 1, "5"),
+                    );
+                }
+                panic!("unexpected request: {method} {path}");
+            }
+        });
+
+        let metrics = Arc::new(LeaderMetrics::default());
+        let elector = LeaderElector::with_options(
+            kube::Client::new(svc, "minkgw-system"),
+            test_leader_config("ctrl-self", true),
+            LeaseTiming {
+                renew_deadline: Duration::from_secs(2),
+                retry_period: Duration::from_millis(20),
+                ..LeaseTiming::default()
+            },
+            Arc::clone(&metrics),
+        );
+        let health = Arc::new(ControllerHealth::new());
+        let shutdown = CancellationToken::new();
+
+        let acq_health = Arc::clone(&health);
+        let acq_shutdown = shutdown.clone();
+        let acq_handle =
+            tokio::spawn(async move { elector.acquire(acq_health, acq_shutdown, None).await });
+
+        patch_failed_and_lease_polled.notified().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(
+            !health.is_ready(),
+            "failed self-label clear must keep standby /readyz=503"
+        );
+        assert!(
+            lease_gets.load(Ordering::SeqCst) >= 1,
+            "failed self-label clear must still poll try_acquire()"
+        );
+        assert!(
+            !metrics
+                .render()
+                .contains("minkgw_controller_leader_label_sync_errors_total 0\n"),
+            "label sync error metric must increment:\n{}",
+            metrics.render()
+        );
+
+        fail_patch.store(false, Ordering::SeqCst);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !health.is_ready() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for retry to clear self label"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(pod_patches.load(Ordering::SeqCst) >= 2);
+
+        shutdown.cancel();
+        assert!(acq_handle.await.unwrap().is_none());
+
+        // Pod API errors must not block acquiring an open Lease.
+        let lease_posts = Arc::new(AtomicUsize::new(0));
+        let posts_srv = Arc::clone(&lease_posts);
+        let free_svc = tower::service_fn(move |req: http::Request<Body>| {
+            let posts_srv = Arc::clone(&posts_srv);
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                if path == "/api/v1/namespaces/minkgw-system/pods/ctrl-self" {
+                    return json_response(500, &status_error(500, "InternalError", "pod api down"));
+                }
+                if path == "/apis/coordination.k8s.io/v1/namespaces/minkgw-system/leases"
+                    && method == http::Method::POST
+                {
+                    posts_srv.fetch_add(1, Ordering::SeqCst);
+                    return json_response(201, &make_lease("ctrl-self", Timestamp::now(), 0, "1"));
+                }
+                if path
+                    == "/apis/coordination.k8s.io/v1/namespaces/minkgw-system/leases/minkgw-controller"
+                {
+                    return json_response(404, &status_error(404, "NotFound", "lease missing"));
+                }
+                panic!("unexpected request: {method} {path}");
+            }
+        });
+
+        let health2 = Arc::new(ControllerHealth::new());
+        let shutdown2 = CancellationToken::new();
+        let metrics2 = Arc::new(LeaderMetrics::default());
+        let elector2 = LeaderElector::with_options(
+            kube::Client::new(free_svc, "minkgw-system"),
+            test_leader_config("ctrl-self", true),
+            LeaseTiming {
+                renew_deadline: Duration::from_secs(2),
+                retry_period: Duration::from_millis(20),
+                ..LeaseTiming::default()
+            },
+            metrics2,
+        );
+        let acq = tokio::time::timeout(
+            Duration::from_secs(2),
+            elector2.acquire(Arc::clone(&health2), shutdown2, None),
+        )
+        .await
+        .expect("pod API error must not block Lease acquisition");
+        assert!(acq.is_some());
+        assert!(
+            !health2.is_ready(),
+            "newly acquired leader waits for promotion"
+        );
+        assert_eq!(lease_posts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acquire_clean_pod_does_single_get_zero_patch_and_no_subsequent_pod_calls() {
+        let pod_gets = Arc::new(AtomicUsize::new(0));
+        let pod_patches = Arc::new(AtomicUsize::new(0));
+        let lease_gets = Arc::new(AtomicUsize::new(0));
+
+        let srv_gets = Arc::clone(&pod_gets);
+        let srv_patches = Arc::clone(&pod_patches);
+        let srv_lease_gets = Arc::clone(&lease_gets);
+
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let srv_gets = Arc::clone(&srv_gets);
+            let srv_patches = Arc::clone(&srv_patches);
+            let srv_lease_gets = Arc::clone(&srv_lease_gets);
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                if path == "/api/v1/namespaces/minkgw-system/pods/ctrl-self" {
+                    if method == http::Method::GET {
+                        srv_gets.fetch_add(1, Ordering::SeqCst);
+                        return json_response(
+                            200,
+                            &pod_json(
+                                "ctrl-self",
+                                Some("10"),
+                                Some(serde_json::json!({
+                                    "app.kubernetes.io/component": "controller"
+                                })),
+                            ),
+                        );
+                    }
+                    if method == http::Method::PATCH {
+                        srv_patches.fetch_add(1, Ordering::SeqCst);
+                        panic!("clean pod must never issue self-label PATCH");
+                    }
+                }
+                if path
+                    == "/apis/coordination.k8s.io/v1/namespaces/minkgw-system/leases/minkgw-controller"
+                {
+                    srv_lease_gets.fetch_add(1, Ordering::SeqCst);
+                    return json_response(
+                        200,
+                        &make_lease("other-leader", Timestamp::now(), 1, "5"),
+                    );
+                }
+                panic!("unexpected request: {method} {path}");
+            }
+        });
+
+        let elector = LeaderElector::with_options(
+            kube::Client::new(svc, "minkgw-system"),
+            test_leader_config("ctrl-self", true),
+            LeaseTiming::default(),
+            Arc::new(LeaderMetrics::default()),
+        );
+        let health = Arc::new(ControllerHealth::new());
+        let shutdown = CancellationToken::new();
+
+        let acq_health = Arc::clone(&health);
+        let acq_shutdown = shutdown.clone();
+        let acq_handle =
+            tokio::spawn(async move { elector.acquire(acq_health, acq_shutdown, None).await });
+
+        for _ in 0..4 {
+            crate::test_support::yield_many().await;
+            tokio::time::advance(Duration::from_secs(2)).await;
+        }
+        crate::test_support::yield_many().await;
+
+        assert!(health.is_ready());
+        shutdown.cancel();
+        assert!(acq_handle.await.unwrap().is_none());
+        assert_eq!(pod_gets.load(Ordering::SeqCst), 1);
+        assert_eq!(pod_patches.load(Ordering::SeqCst), 0);
+        assert!(lease_gets.load(Ordering::SeqCst) >= 3);
+    }
+
+    #[tokio::test]
+    async fn acquire_same_pod_restart_clears_stale_label_before_reacquiring_lease_and_promotion_restores_it()
+     {
+        let health = Arc::new(ControllerHealth::new());
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let leader_label = Arc::new(Mutex::new(Some("true".to_string())));
+
+        let srv_health = Arc::clone(&health);
+        let srv_events = Arc::clone(&events);
+        let srv_label = Arc::clone(&leader_label);
+
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let srv_health = Arc::clone(&srv_health);
+            let srv_events = Arc::clone(&srv_events);
+            let srv_label = Arc::clone(&srv_label);
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                if path == "/api/v1/namespaces/minkgw-system/pods/ctrl-self" {
+                    if method == http::Method::GET {
+                        srv_events.lock().unwrap().push("pod_get".into());
+                        let mut labels = serde_json::Map::new();
+                        labels.insert(
+                            "app.kubernetes.io/component".into(),
+                            serde_json::json!("controller"),
+                        );
+                        if let Some(v) = srv_label.lock().unwrap().as_ref() {
+                            labels.insert(LEADER_LABEL_KEY.into(), serde_json::json!(v));
+                        }
+                        return json_response(
+                            200,
+                            &pod_json(
+                                "ctrl-self",
+                                Some("10"),
+                                Some(serde_json::Value::Object(labels)),
+                            ),
+                        );
+                    }
+                    if method == http::Method::PATCH {
+                        let bytes = req.into_body().collect_bytes().await.unwrap();
+                        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        match body.pointer("/metadata/labels/minkgw.dev~1leader") {
+                            Some(serde_json::Value::Null) => {
+                                assert!(!srv_health.is_ready());
+                                *srv_label.lock().unwrap() = None;
+                                srv_events.lock().unwrap().push("pod_patch_clear".into());
+                            }
+                            Some(serde_json::Value::String(s)) if s == "true" => {
+                                *srv_label.lock().unwrap() = Some("true".into());
+                                srv_events.lock().unwrap().push("pod_patch_set".into());
+                            }
+                            other => panic!("unexpected patch value: {other:?}"),
+                        }
+                        return json_response(200, &pod_json("ctrl-self", Some("11"), None));
+                    }
+                }
+                if path == "/api/v1/namespaces/minkgw-system/pods" && method == http::Method::GET {
+                    srv_events.lock().unwrap().push("pod_list".into());
+                    return json_response(
+                        200,
+                        &serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "PodList",
+                            "metadata": { "resourceVersion": "1" },
+                            "items": []
+                        }),
+                    );
+                }
+                if path
+                    == "/apis/coordination.k8s.io/v1/namespaces/minkgw-system/leases/minkgw-controller"
+                {
+                    if method == http::Method::GET {
+                        srv_events.lock().unwrap().push("lease_get".into());
+                        return json_response(
+                            200,
+                            &make_lease("ctrl-self", Timestamp::now(), 0, "5"),
+                        );
+                    }
+                    if method == http::Method::PUT {
+                        assert!(!srv_health.is_ready());
+                        srv_events.lock().unwrap().push("lease_put".into());
+                        return json_response(
+                            200,
+                            &make_lease("ctrl-self", Timestamp::now(), 0, "6"),
+                        );
+                    }
+                }
+                panic!("unexpected request: {method} {path}");
+            }
+        });
+
+        let elector = LeaderElector::with_options(
+            kube::Client::new(svc, "minkgw-system"),
+            test_leader_config("ctrl-self", true),
+            LeaseTiming::default(),
+            Arc::new(LeaderMetrics::default()),
+        );
+        let shutdown = CancellationToken::new();
+
+        elector
+            .acquire(Arc::clone(&health), shutdown, None)
+            .await
+            .expect("restarted holder must re-acquire its own Lease");
+        assert!(
+            !health.is_ready(),
+            "/readyz must remain 503 after re-acquiring until promotion"
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["pod_get", "pod_patch_clear", "lease_get", "lease_put"]
+        );
+
+        elector.sync_label().await.unwrap();
+        health.set_active_leader(true);
+        assert!(health.is_ready());
+        assert_eq!(leader_label.lock().unwrap().as_deref(), Some("true"));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "pod_get",
+                "pod_patch_clear",
+                "lease_get",
+                "lease_put",
+                "pod_get",
+                "pod_list",
+                "pod_patch_set",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn acquire_self_label_409_reget_clean_skips_second_patch() {
+        let pod_gets = Arc::new(AtomicUsize::new(0));
+        let pod_patches = Arc::new(AtomicUsize::new(0));
+
+        let srv_gets = Arc::clone(&pod_gets);
+        let srv_patches = Arc::clone(&pod_patches);
+
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let srv_gets = Arc::clone(&srv_gets);
+            let srv_patches = Arc::clone(&srv_patches);
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                if path == "/api/v1/namespaces/minkgw-system/pods/ctrl-self" {
+                    if method == http::Method::GET {
+                        let g = srv_gets.fetch_add(1, Ordering::SeqCst);
+                        let pod = if g == 0 {
+                            pod_json(
+                                "ctrl-self",
+                                Some("10"),
+                                Some(serde_json::json!({
+                                    "app.kubernetes.io/component": "controller",
+                                    "minkgw.dev/leader": "true"
+                                })),
+                            )
+                        } else {
+                            // Sibling already cleared our stale label before re-GET.
+                            pod_json(
+                                "ctrl-self",
+                                Some("11"),
+                                Some(serde_json::json!({
+                                    "app.kubernetes.io/component": "controller"
+                                })),
+                            )
+                        };
+                        return json_response(200, &pod);
+                    }
+                    if method == http::Method::PATCH {
+                        let p = srv_patches.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(p, 0, "re-GET showing clean label must skip second PATCH");
+                        let bytes = req.into_body().collect_bytes().await.unwrap();
+                        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        assert_eq!(
+                            body.pointer("/metadata/resourceVersion"),
+                            Some(&serde_json::json!("10"))
+                        );
+                        return json_response(409, &status_error(409, "Conflict", "stale rv"));
+                    }
+                }
+                if path
+                    == "/apis/coordination.k8s.io/v1/namespaces/minkgw-system/leases/minkgw-controller"
+                {
+                    return json_response(
+                        200,
+                        &make_lease("other-leader", Timestamp::now(), 1, "5"),
+                    );
+                }
+                panic!("unexpected request: {method} {path}");
+            }
+        });
+
+        let metrics = Arc::new(LeaderMetrics::default());
+        let elector = LeaderElector::with_options(
+            kube::Client::new(svc, "minkgw-system"),
+            test_leader_config("ctrl-self", true),
+            LeaseTiming {
+                renew_deadline: Duration::from_secs(2),
+                retry_period: Duration::from_millis(20),
+                ..LeaseTiming::default()
+            },
+            Arc::clone(&metrics),
+        );
+        let health = Arc::new(ControllerHealth::new());
+        let shutdown = CancellationToken::new();
+
+        let acq_health = Arc::clone(&health);
+        let acq_shutdown = shutdown.clone();
+        let acq_handle =
+            tokio::spawn(async move { elector.acquire(acq_health, acq_shutdown, None).await });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !health.is_ready() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for standby readiness after 409 re-GET"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        shutdown.cancel();
+        assert!(acq_handle.await.unwrap().is_none());
+        assert_eq!(pod_gets.load(Ordering::SeqCst), 2);
+        assert_eq!(pod_patches.load(Ordering::SeqCst), 1);
+        assert!(
+            metrics
+                .render()
+                .contains("minkgw_controller_leader_label_sync_errors_total 0\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn acquire_shutdown_interrupts_stalled_self_label_get_promptly() {
+        let get_started = Arc::new(tokio::sync::Notify::new());
+        let lease_gets = Arc::new(AtomicUsize::new(0));
+
+        let srv_started = Arc::clone(&get_started);
+        let srv_lease_gets = Arc::clone(&lease_gets);
+
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let srv_started = Arc::clone(&srv_started);
+            let srv_lease_gets = Arc::clone(&srv_lease_gets);
+            async move {
+                let path = req.uri().path().to_string();
+                if path == "/api/v1/namespaces/minkgw-system/pods/ctrl-self" {
+                    srv_started.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                srv_lease_gets.fetch_add(1, Ordering::SeqCst);
+                json_response(404, &status_error(404, "NotFound", "unexpected"))
+            }
+        });
+
+        let elector = LeaderElector::with_options(
+            kube::Client::new(svc, "minkgw-system"),
+            test_leader_config("ctrl-self", true),
+            LeaseTiming::default(),
+            Arc::new(LeaderMetrics::default()),
+        );
+        let health = Arc::new(ControllerHealth::new());
+        let shutdown = CancellationToken::new();
+
+        let acq_health = Arc::clone(&health);
+        let acq_shutdown = shutdown.clone();
+        let acq_handle =
+            tokio::spawn(async move { elector.acquire(acq_health, acq_shutdown, None).await });
+
+        get_started.notified().await;
+        shutdown.cancel();
+
+        let res = tokio::time::timeout(Duration::from_millis(200), acq_handle)
+            .await
+            .expect("SIGTERM must interrupt stalled self-label GET immediately")
+            .unwrap();
+        assert!(res.is_none());
+        assert_eq!(lease_gets.load(Ordering::SeqCst), 0);
+        assert!(!health.is_ready());
     }
 }

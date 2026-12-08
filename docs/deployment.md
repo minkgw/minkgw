@@ -32,16 +32,19 @@ helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.5.0 \
 
 The chart creates:
 
-- the controller **Deployment** (leader-elected singleton, `strategy: Recreate`) and its ClusterIP **Service** for the gRPC config stream;
+- the controller **Deployment** (`RollingUpdate` with `maxSurge: 1, maxUnavailable: 0`, warm standby pods when `controller.replicas >= 2`), its optional **PodDisruptionBudget** (enabled automatically when `controller.replicas >= 2`), and its ClusterIP **Service** (selecting only the active leader Pod via `minkgw.dev/leader: "true"` when `controller.leaderSelector.enabled: true`);
 - the **GatewayClass** `controller.gatewayClassName` (default `minkgw`);
-- the **ServiceAccount**, **ClusterRole** and **ClusterRoleBinding** for the controller, plus a Role for its leader-election Lease;
+- the **ServiceAccount**, **ClusterRole** and **ClusterRoleBinding** for the controller, plus a namespaced Role for its leader-election `Lease` (`get`, `create`, `update`) and controller Pod leader labels (`get`, `list`, `patch`);
 - the mTLS **Secret** for the config stream (see below).
 
 Dataplanes are not chart objects. For every accepted Gateway the controller provisions a dataplane **Deployment** (`dataplane.replicasPerGateway` pods), a **Service** (`dataplane.service.type`, one port per listener) and a **PodDisruptionBudget** in the Gateway's namespace, all owned by the Gateway and garbage-collected with it. The `dataplane.*` values are the template for those objects. Provisioned object names are `minkgw-<gateway>-<first 8 alnum chars of uid>` (truncated to 63 characters, with RFC 1035 DNS-label sanitization for Services). Objects are labelled `gateway.minkgw.dev/name`, `gateway.minkgw.dev/namespace`, and `gateway.networking.k8s.io/gateway-name`, and carry the Gateway's `spec.infrastructure.labels` / `.annotations`. For Gateway names up to 63 characters both `gateway.minkgw.dev/name` (also used in the pod selector) and `gateway.networking.k8s.io/gateway-name` carry the verbatim name; for names over 63 characters both use `<first <=46 chars>_<16-hex FNV-1a-64>` (with a `gw_` fallback prefix if the truncated prefix has no alphanumeric characters), so `-l gateway.networking.k8s.io/gateway-name=<name>` and `-l gateway.minkgw.dev/name=<name>` will not match objects of Gateways with names over 63 characters. Each dataplane receives only its Gateway's config over the gRPC stream and has no Kubernetes API access. The Gateway's `status.addresses` is the Service's address (the LoadBalancer ingress once assigned, the ClusterIP otherwise), published once the controller can reach a ready dataplane through it.
 
 ### Upgrading
 
-`helm upgrade` upgrades the controller and the chart's objects; the controller then rolls every Gateway's dataplane. Pass your values with `-f` on every upgrade rather than `--reuse-values`, which ignores new chart defaults.
+`helm upgrade` upgrades the controller and the chart's objects; the controller then rolls every Gateway's dataplane. Pass your values with `-f` on every upgrade rather than `--reuse-values`, which ignores new chart defaults. For production HA, set `controller.replicas: 2`.
+
+- **Upgrading from `0.5.0` (default single-step path):** `controller.leaderSelector.enabled: true` uses `RollingUpdate` (`maxSurge: 1, maxUnavailable: 0`), pulling and booting the new controller as a standby while the `0.5.0` controller continues serving. Established `StreamConfig` connections normally survive under `kube-proxy` iptables/IPVS conntrack; once `0.5.0` exits, `0.5.0` dataplane pods idle for >120s briefly report `/readyz = 503` until they reconnect to the promoted leader (bounded by promotion plus `<= 5s` reconnect backoff). All subsequent controller upgrades and failovers have zero dataplane readiness dips.
+- **Optional conservative two-stage path:** To keep the legacy Service selector during the initial upgrade, pass `--set controller.leaderSelector.enabled=false` (selects `Recreate` automatically while still rolling dataplanes onto `disconnected_since` readiness), verify all Gateways pass the completion gate in [MIP-0001 §2.3](./mip-0001-ha.md#23-routing-dataplanes-strictly-to-the-active-leader), and then upgrade again with `controller.leaderSelector.enabled: true` (and `controller.replicas: 2` if desired).
 
 ### mTLS on the config stream
 
@@ -63,7 +66,11 @@ The stream between controller and dataplanes carries the compiled routing config
 | `controller.image.repository` | `ghcr.io/minkgw/controller` | Controller image |
 | `controller.image.tag` | `""` (the chart's `appVersion`) | Image tag |
 | `controller.image.pullPolicy` | `IfNotPresent` | Image pull policy |
-| `controller.replicas` | `1` | Only the leader reconciles; extra replicas stand by. `strategy: Recreate` so an upgrade never leaves a new pod waiting on a Lease the old pod still holds |
+| `controller.replicas` | `1` | Controller replicas (`RollingUpdate` + Lease handoff; extra replicas run as cold standbys ready to take over in ~15s on node failure). Recommend `controller.replicas: 2` for production HA |
+| `controller.leaderSelector.enabled` | `true` | Route the controller ClusterIP `Service` exclusively to the active leader Pod (`minkgw.dev/leader: "true"`). Set `false` during Stage 1 of the optional conservative `0.5.0` upgrade path |
+| `controller.updateStrategy` | `""` | Deployment strategy override (`RollingUpdate` with `maxSurge: 1, maxUnavailable: 0` when `controller.leaderSelector.enabled` is `true`, `Recreate` when `false`) |
+| `controller.pdb.enabled` / `.minAvailable` / `.maxUnavailable` | `null` / `1` / `null` | Controller `PodDisruptionBudget` (`null` enables automatically when `controller.replicas >= 2`; `minAvailable` and `maxUnavailable` are mutually exclusive) |
+| `controller.topologySpreadConstraints` / `.affinity` / `.nodeSelector` / `.tolerations` / `.priorityClassName` | `[]` / `{}` / `{}` / `[]` / `""` | Controller Pod placement controls (`topologySpreadConstraints` defaults to soft hostname spreading with `matchLabelKeys: [pod-template-hash]` when `controller.replicas >= 2`) |
 | `controller.resources` | 100m / 256Mi requests, 512Mi memory limit | No CPU limit |
 | `controller.grpcPort` | `50051` | Port the controller exposes for the config stream |
 | `controller.logLevel` | `info` | `RUST_LOG` (`env_logger` syntax, e.g. `minkgw_controller=debug`) |
@@ -73,7 +80,13 @@ The stream between controller and dataplanes carries the compiled routing config
 | `dataplane.image.repository` | `ghcr.io/minkgw/dataplane` | Dataplane image the controller provisions |
 | `dataplane.image.tag` | `""` (the chart's `appVersion`) | Image tag |
 | `dataplane.image.pullPolicy` | `IfNotPresent` | Image pull policy |
-| `dataplane.replicasPerGateway` | `2` | Pods per Gateway; the PDB keeps one available |
+| `dataplane.replicasPerGateway` | `2` | Pods per Gateway (`PDB` defaults to `maxUnavailable: 1` when `>= 2`) |
+| `dataplane.staleConfigGraceSeconds` | `0` | Seconds after a gRPC stream disconnect before dataplane `/readyz` turns `503` (`0` = unbounded default; positive values opt into fail-closed readiness shedding) |
+| `dataplane.preStopSeconds` | `5` | `lifecycle.preStop.sleep` duration in seconds before `SIGTERM` (`0` omits `lifecycle.preStop`; raise behind cloud load balancers with >5s deregistration windows) |
+| `dataplane.drainSeconds` | `25` | Seconds to drain in-flight requests after `SIGTERM` (`terminationGracePeriodSeconds` is `preStopSeconds + drainSeconds + 5`) |
+| `dataplane.pdb.enabled` / `.maxUnavailable` | `true` / `1` | Per-Gateway dataplane `PodDisruptionBudget` applied when `replicasPerGateway >= 2` |
+| `dataplane.topologySpread.enabled` / `.whenUnsatisfiable` / `.constraints` | `true` / `ScheduleAnyway` / `[]` | Default soft zone + hostname spreading per Gateway (`constraints` overrides the default constraints) |
+| `dataplane.nodeSelector` / `.tolerations` / `.priorityClassName` | `{}` / `[]` / `""` | Optional Pod scheduling and priority overrides for per-Gateway dataplane Deployments |
 | `dataplane.resources` | 250m / 256Mi requests, 512Mi memory limit | No CPU limit |
 | `dataplane.threads` | `""` | Proxy worker threads per pod (`DATAPLANE_THREADS`); empty sizes from the cgroup CPU limit if one is set, else the node's CPU count |
 | `dataplane.logLevel` | `info` | `RUST_LOG` |
@@ -185,28 +198,34 @@ The controller hardcodes the gRPC listen address to `[::]:50051`. This is not co
 | `L4_IDLE_TIMEOUT_SECS` | `3600` | Idle timeout for L4 sessions (SNI mux passthrough/terminate, TCPRoute). A session is closed only when neither direction has carried bytes for this long, so long-lived protocols such as MQTT stay up as long as they exchange keepalives. |
 | `UDP_IDLE_TIMEOUT_SECS` | `60` | Idle timeout for UDPRoute client sessions (one per client source address per listener port). A client that stays quiet this long gets a fresh backend choice on its next datagram. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | OTLP/gRPC collector; set turns tracing on. The other standard `OTEL_*` variables apply too: see [Tracing](#tracing). |
-| `MINKGW_DRAIN_SECONDS` | `25` | Rama stack: how long a pod keeps serving requests already in flight after SIGTERM. The provisioner sets the pod's `terminationGracePeriodSeconds` to 30, so raise both together. |
+| `MINKGW_DRAIN_SECONDS` | `25` | How long a dataplane pod keeps serving requests already in flight after `SIGTERM`. The provisioner sets `terminationGracePeriodSeconds` to `preStopSeconds + drainSeconds + 5` (default `35`). |
+| `MINKGW_STALE_CONFIG_GRACE_SECS` | `0` | Seconds after a gRPC stream disconnect before a dataplane pod marks `/readyz` unready (`0` = unbounded; setting a positive value opts into fail-closed readiness shedding). |
 
 ## Health Checks
 
-The dataplane exposes health and readiness endpoints on port 8081:
+The dataplane exposes health and readiness endpoints on port `8081`:
 
-- **`/healthz`** -- always returns 200. The process is alive.
-- **`/readyz`** -- returns 200 if the dataplane has received at least one config from the controller AND either the gRPC stream is connected or the last config was received within the last 120 seconds (stale grace period). Returns 503 otherwise.
+- **`/healthz`** -- always returns `200`. The process is alive.
+- **`/readyz`** -- returns `200` if the dataplane is not draining and has received at least one config from the controller (`version > 0`), AND either the gRPC stream is connected or `MINKGW_STALE_CONFIG_GRACE_SECS` (`dataplane.staleConfigGraceSeconds`, default `0`) is unbounded / has not elapsed since `disconnected_since` (measured from when `StreamConfig` actually dropped, rather than the last config change). Returns `503` otherwise.
 
-The readiness probe has a 120-second grace period for gRPC disconnects. This means a brief controller restart or network blip won't cause the dataplane to go unready and stop receiving traffic -- it will keep serving with its last known config. If the stream stays down for more than 2 minutes, the pod goes unready.
+With the default `dataplane.staleConfigGraceSeconds: 0`, multi-pod Gateways continue serving their last-known-good `ArcSwap` snapshot indefinitely if the controller is unreachable, preventing simultaneous `NotReady` blackouts across idle routes. Setting `dataplane.staleConfigGraceSeconds > 0` is an explicit fail-closed option when disconnected dataplanes must shed traffic after a bounded window.
 
-On SIGTERM (a rollout, a scale-down, a node drain) a Rama-stack pod stops accepting connections, reports 503 on `/readyz` so the Service stops sending it new ones, lets idle keep-alive connections close and requests in flight finish, and exits 0 once they have, or 1 after `MINKGW_DRAIN_SECONDS`. Rollouts therefore lose no requests that had already reached the pod.
+On `SIGTERM` (a rollout, scale-down, or node drain), when `dataplane.preStopSeconds > 0` (default `5` via Kubernetes `lifecycle.preStop.sleep`), kubelet pauses `preStopSeconds` while `EndpointSlice` removal propagates asynchronously before delivering `SIGTERM` (`preStopSeconds: 0` omits `lifecycle.preStop`). Raise `preStopSeconds` when operating behind external cloud load balancers whose health-check deregistration exceeds `5s`. Once `SIGTERM` arrives, a Rama-stack pod reports `503` on `/readyz`, stops accepting new connections, lets keep-alive and in-flight requests drain cleanly up to `MINKGW_DRAIN_SECONDS`, and exits `0` (or `1` on timeout).
 
-On cold start, the dataplane waits up to 60 seconds for the first config from the controller. If no config arrives within that deadline, the process exits with an error. This prevents the dataplane from starting with an empty route table.
+On cold start, the dataplane waits up to `60s` for its initial config snapshot from the controller (`503` until received) and exits with an error if none arrives.
+
+The controller exposes HTTP probes and metrics on port `8082`:
+
+- **`/healthz`** -- returns `200` as soon as the controller process starts (so waiting standbys never crash-loop).
+- **`/readyz`** -- returns `200` for standby pods once startup preflight succeeds (reachable Kubernetes API/Lease, readable gRPC TLS secrets when enabled, and no stale `minkgw.dev/leader` label left on the Pod after container restart); flips to `503` upon Lease acquisition until initial informer sync, initial compilation (`CompiledConfig` `version > 0`), gRPC `:50051` bind, and leader Pod label sync finish; returns `503` immediately on shutdown or Lease loss.
 
 ## Monitoring
 
 ### Prometheus Metrics
 
-The dataplane exposes Prometheus metrics on port 9090 (configurable via `dataplane.metricsPort`). The dataplane pods are annotated with `prometheus.io/scrape: "true"` and `prometheus.io/port` for automatic discovery.
+Both the dataplane pods (port `9090`) and controller pods (port `8082`) carry `prometheus.io/scrape: "true"` and `prometheus.io/port` annotations for automatic Prometheus discovery (scraping every controller pod directly covers both the active leader and standbys).
 
-#### Available Metrics
+#### Dataplane Metrics (`:9090/metrics`)
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
@@ -220,12 +239,26 @@ The dataplane exposes Prometheus metrics on port 9090 (configurable via `datapla
 | `proxy_upstream_ejections_total` | Counter | `service` | Endpoints passively ejected after failures |
 | `config_last_update_timestamp` | Gauge | -- | Unix timestamp of the last config update from the controller |
 | `grpc_stream_connected` | Gauge | -- | 1 if the gRPC stream to the controller is connected, 0 if disconnected |
+| `proxy_grpc_disconnected_seconds` | Gauge | -- | Seconds elapsed since the gRPC config stream disconnected (`0` while connected) |
 
-#### Key Metrics to Alert On
+#### Controller Metrics (`:8082/metrics`)
 
-The two most important operational metrics are `grpc_stream_connected` and `config_last_update_timestamp`. If `grpc_stream_connected` drops to 0 and stays there, the dataplane is running on stale config. If `config_last_update_timestamp` stops advancing, the compilation loop in the controller may have stalled (see Troubleshooting below).
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `minkgw_controller_is_leader` | Gauge | -- | `1` while this pod holds active leadership, `0` on standbys or after fencing/shutdown |
+| `minkgw_controller_lease_transitions_total` | Counter | -- | Local leadership acquisitions and losses |
+| `minkgw_controller_lease_renew_errors_total` | Counter | -- | Failed or timed-out Lease renew / ownership-probe attempts |
+| `minkgw_controller_leader_label_sync_errors_total` | Counter | -- | Failures inspecting, preflight-clearing, syncing, or cleaning up controller Pod leader labels |
+| `minkgw_controller_reconciles_total` | Counter | `kind` | Total reconciliations executed per resource kind |
+| `minkgw_controller_reconcile_errors_total` | Counter | `kind` | Reconciliations returning errors per resource kind |
+| `minkgw_controller_reconcile_duration_seconds_sum` | Counter | `kind` | Cumulative reconciliation latency seconds per resource kind |
+| `minkgw_controller_reconcile_duration_seconds_max` | Gauge | `kind` | Maximum observed reconciliation latency seconds per resource kind |
 
-`proxy_tls_cert_expiry_seconds` is useful for certificate rotation monitoring. The dataplane hot-reloads TLS certs without restart -- the controller pushes new certs over the gRPC stream and the dataplane swaps them atomically via `ArcSwap`. But if the controller isn't sending updated certs, this metric will tell you how much time you have.
+#### Key Metrics and Recommended Alerts
+
+- **Stale dataplane config (`max(proxy_grpc_disconnected_seconds) > 120`):** Alerts when any dataplane pod stays disconnected from the controller config stream for over 2 minutes (even though `staleConfigGraceSeconds: 0` keeps it serving traffic). Check `grpc_stream_connected` and controller pod health if this fires.
+- **Missing or split-brain controller leader (`(sum(minkgw_controller_is_leader{namespace="<release-ns>"}) or vector(0)) != 1` for `1m`):** Catches zero active leaders, zero scraped controller pods (`or vector(0)` prevents missing-metric alert blindness), and multiple active leaders in a single release namespace (scope the selector by `namespace` / release so separate cluster installs do not sum together).
+- **TLS expiry (`proxy_tls_cert_expiry_seconds`):** Tracks dataplane certificate validity (controller pushes new certs over `StreamConfig` whenever the underlying Kubernetes `Secret` changes).
 
 ### Tracing
 

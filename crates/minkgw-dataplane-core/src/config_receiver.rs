@@ -1670,7 +1670,7 @@ pub fn apply_decision(
 }
 
 /// Main entry point for the gRPC config receiver loop.
-/// Reconnects with exponential backoff (1s to 30s cap) on error.
+/// Reconnects with exponential backoff (1s to 5s cap) on error.
 /// Resets backoff on clean stream termination.
 pub async fn config_stream_loop(
     controller_addr: String,
