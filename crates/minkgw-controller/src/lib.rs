@@ -2,11 +2,18 @@ pub mod compiler;
 #[cfg(test)]
 mod conformance_tests;
 pub mod gateway_types;
+pub mod grpc_server;
 pub mod health;
 pub mod leader_election;
+pub mod promotion;
+pub mod prune;
 pub mod reconcilers;
 pub mod registry;
 pub mod rollout;
+pub mod shutdown;
 pub mod status;
 pub mod store;
+#[cfg(test)]
+pub(crate) mod test_support;
+pub mod tls;
 pub mod triggers;

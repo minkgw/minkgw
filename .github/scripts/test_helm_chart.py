@@ -109,6 +109,7 @@ class HelmStaticContractTests(unittest.TestCase):
             'updateStrategy: ""',
             "enabled: null",
             "minAvailable: 1",
+            "maxUnavailable: null",
             "topologySpreadConstraints: []",
             "affinity: {}",
             "preStopSeconds: 5",
@@ -150,8 +151,19 @@ class HelmStaticContractTests(unittest.TestCase):
             ctrl_pdb["minAvailable"],
             {
                 "oneOf": [
+                    {"type": "null"},
                     {"type": "integer", "minimum": 1},
                     {"type": "string", "pattern": "^([1-9][0-9]?)%$"},
+                ]
+            },
+        )
+        self.assertEqual(
+            ctrl_pdb["maxUnavailable"],
+            {
+                "oneOf": [
+                    {"type": "null"},
+                    {"type": "integer", "minimum": 1},
+                    {"type": "string", "pattern": "^([1-9][0-9]?|100)%$"},
                 ]
             },
         )
@@ -213,6 +225,7 @@ class HelmStaticContractTests(unittest.TestCase):
         for helper_name in (
             'define "minkgw.wholeNumber"',
             'define "minkgw.boolValue"',
+            'define "minkgw.boolOrDefault"',
             'define "minkgw.pdbBound"',
             'define "minkgw.controllerReplicas"',
             'define "minkgw.controllerLeaderSelectorEnabled"',
@@ -224,6 +237,11 @@ class HelmStaticContractTests(unittest.TestCase):
         self.assertIn('include "minkgw.controllerUpdateStrategy"', text)
         self.assertIn('include "minkgw.controllerReplicas"', text)
         self.assertIn('include "minkgw.controllerReplicas"', pdb_text)
+        self.assertIn('include "minkgw.boolOrDefault"', text)
+        self.assertIn('include "minkgw.boolOrDefault"', pdb_text)
+        self.assertIn('include "minkgw.boolOrDefault"', helpers)
+        self.assertIn("matchLabelKeys:", text)
+        self.assertIn("- pod-template-hash", text)
         self.assertIn('include "minkgw.pdbBound"', text)
         self.assertIn('include "minkgw.pdbBound"', pdb_text)
         self.assertIn('eq $minAvailable "100%"', pdb_text)
@@ -487,6 +505,8 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         spread_section = ha_dep.split("topologySpreadConstraints:", 1)[1]
         self.assertIn("topologyKey: kubernetes.io/hostname", spread_section)
         self.assertIn("whenUnsatisfiable: ScheduleAnyway", spread_section)
+        self.assertIn("matchLabelKeys:", spread_section)
+        self.assertIn("- pod-template-hash", spread_section)
         self.assertIn("app.kubernetes.io/name: minkgw", spread_section)
         self.assertIn("app.kubernetes.io/instance: minkgw", spread_section)
         self.assertIn("app.kubernetes.io/component: controller", spread_section)
@@ -521,6 +541,32 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         int_pdb = _find_doc_by_source(int_pdb_docs, "controller-pdb.yaml")
         self.assertIsNotNone(int_pdb)
         self.assertIsNotNone(re.search(r"^\s*minAvailable:\s*2\s*$", int_pdb, re.M))
+
+        max_pdb_docs = self._template_full_docs(
+            "--set",
+            "controller.replicas=2",
+            "--set",
+            "controller.pdb.minAvailable=null",
+            "--set",
+            "controller.pdb.maxUnavailable=1",
+        )
+        max_pdb = _find_doc_by_source(max_pdb_docs, "controller-pdb.yaml")
+        self.assertIsNotNone(max_pdb)
+        self.assertIsNotNone(re.search(r"^\s*maxUnavailable:\s*1\s*$", max_pdb, re.M))
+        self.assertNotIn("minAvailable:", max_pdb)
+
+        pct_max_pdb_docs = self._template_full_docs(
+            "--set",
+            "controller.replicas=2",
+            "--set",
+            "controller.pdb.minAvailable=null",
+            "--set",
+            "controller.pdb.maxUnavailable=50%",
+        )
+        pct_max_pdb = _find_doc_by_source(pct_max_pdb_docs, "controller-pdb.yaml")
+        self.assertIsNotNone(pct_max_pdb)
+        self.assertIsNotNone(re.search(r'^\s*maxUnavailable:\s*"50%"\s*$', pct_max_pdb, re.M))
+        self.assertNotIn("minAvailable:", pct_max_pdb)
 
         # 6. Custom placement & custom topologySpreadConstraints override default spread
         custom_dep = self._template_controller_raw(
@@ -726,6 +772,13 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             ("--set", "controller.replicas=1.5"),
             ("--set", "controller.replicas=-1"),
             ("--set", "controller.pdb.enabled=yes"),
+            ("--set", "controller.pdb.maxUnavailable=1"),
+            (
+                "--set",
+                "controller.replicas=2",
+                "--set",
+                "controller.pdb.minAvailable=null",
+            ),
             ("--set", "controller.pdb.minAvailable=0"),
             ("--set", "controller.pdb.minAvailable=-1"),
             ("--set", "controller.pdb.minAvailable=1.5"),
@@ -734,6 +787,13 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             ("--set", "controller.pdb.minAvailable=101%"),
             ("--set-string", "controller.pdb.minAvailable=25s"),
             ("--set-string", "controller.pdb.minAvailable=2"),
+            ("--set", "controller.pdb.minAvailable=null", "--set", "controller.pdb.maxUnavailable=0"),
+            ("--set", "controller.pdb.minAvailable=null", "--set", "controller.pdb.maxUnavailable=-1"),
+            ("--set", "controller.pdb.minAvailable=null", "--set", "controller.pdb.maxUnavailable=1.5"),
+            ("--set", "controller.pdb.minAvailable=null", "--set", "controller.pdb.maxUnavailable=0%"),
+            ("--set", "controller.pdb.minAvailable=null", "--set", "controller.pdb.maxUnavailable=101%"),
+            ("--set", "controller.pdb.minAvailable=null", "--set-string", "controller.pdb.maxUnavailable=25s"),
+            ("--set", "controller.pdb.minAvailable=null", "--set-string", "controller.pdb.maxUnavailable=2"),
             (
                 "--set",
                 "controller.replicas=2",
@@ -756,7 +816,7 @@ class HelmTemplateMatrixTests(unittest.TestCase):
                 self._assert_template_fails("--skip-schema-validation", *bad_args)
 
         schema_only_bad_cases = (
-            ("--set", "controller.pdb.maxUnavailable=1"),
+            ("--set", "controller.pdb.bogus=1"),
             ("--set", "controller.leaderSelector.bogus=true"),
         )
         for bad_args in schema_only_bad_cases:

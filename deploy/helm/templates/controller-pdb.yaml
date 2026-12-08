@@ -1,18 +1,27 @@
 {{- $replicas := int64 (include "minkgw.controllerReplicas" .) -}}
 {{- $pdb := .Values.controller.pdb | default dict -}}
-{{- $minAvailableRaw := ternary 1 $pdb.minAvailable (kindIs "invalid" $pdb.minAvailable) -}}
-{{- $minAvailable := include "minkgw.pdbBound" (list "controller.pdb.minAvailable" $minAvailableRaw) -}}
+{{- $hasMin := not (kindIs "invalid" $pdb.minAvailable) -}}
+{{- $hasMax := not (kindIs "invalid" $pdb.maxUnavailable) -}}
+{{- if and $hasMin $hasMax -}}
+{{- fail "controller.pdb.minAvailable and controller.pdb.maxUnavailable are mutually exclusive; set controller.pdb.minAvailable=null when using maxUnavailable" -}}
+{{- end -}}
+{{- $minAvailable := "" -}}
+{{- if $hasMin -}}
+{{- $minAvailable = include "minkgw.pdbBound" (list "controller.pdb.minAvailable" $pdb.minAvailable) -}}
 {{- if eq $minAvailable "100%" -}}
 {{- fail "controller.pdb.minAvailable must not be \"100%\" because it leaves 0 disruptions allowed and blocks node drains" -}}
 {{- end -}}
-{{- $enabled := false -}}
-{{- if kindIs "invalid" $pdb.enabled -}}
-  {{- $enabled = ge $replicas (int64 2) -}}
-{{- else -}}
-  {{- $enabled = eq (include "minkgw.boolValue" (list "controller.pdb.enabled" $pdb.enabled)) "true" -}}
 {{- end -}}
+{{- $maxUnavailable := "" -}}
+{{- if $hasMax -}}
+{{- $maxUnavailable = include "minkgw.pdbBound" (list "controller.pdb.maxUnavailable" $pdb.maxUnavailable) -}}
+{{- end -}}
+{{- $enabled := eq (include "minkgw.boolOrDefault" (list "controller.pdb.enabled" $pdb.enabled (ge $replicas (int64 2)))) "true" -}}
 {{- if $enabled }}
-{{- if and (not (kindIs "string" $minAvailableRaw)) (ge (int64 $minAvailable) $replicas) -}}
+{{- if and (not $hasMin) (not $hasMax) -}}
+{{- fail "controller.pdb requires either minAvailable or maxUnavailable when enabled" -}}
+{{- end -}}
+{{- if and $hasMin (not (kindIs "string" $pdb.minAvailable)) (ge (int64 $minAvailable) $replicas) -}}
 {{- fail (printf "controller.pdb.minAvailable (%d) must be less than controller.replicas (%d) when controller.pdb.enabled is true to avoid blocking node drains" (int64 $minAvailable) $replicas) -}}
 {{- end }}
 apiVersion: policy/v1
@@ -23,10 +32,18 @@ metadata:
     {{- include "minkgw.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
 spec:
-  {{- if kindIs "string" $minAvailableRaw }}
+  {{- if $hasMin }}
+  {{- if kindIs "string" $pdb.minAvailable }}
   minAvailable: {{ $minAvailable | quote }}
   {{- else }}
   minAvailable: {{ $minAvailable }}
+  {{- end }}
+  {{- else }}
+  {{- if kindIs "string" $pdb.maxUnavailable }}
+  maxUnavailable: {{ $maxUnavailable | quote }}
+  {{- else }}
+  maxUnavailable: {{ $maxUnavailable }}
+  {{- end }}
   {{- end }}
   selector:
     matchLabels:

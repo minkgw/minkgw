@@ -633,7 +633,7 @@ impl ReconcileStats {
 
 /// True for the API server telling us the object is gone.
 pub fn is_not_found(err: &ReconcileError) -> bool {
-    matches!(err, ReconcileError::Kube(kube::Error::Api(resp)) if resp.code == 404)
+    matches!(err, ReconcileError::Kube(e) if crate::status::api_code(e) == Some(404))
 }
 
 fn tracked_watch<K>(
@@ -758,7 +758,7 @@ pub fn spawn_with_sync_shutdown<K, R, Fut>(
     ctx: Arc<ReconcileContext>,
     gone: Option<Gone>,
     sync: ControllerSync,
-    shutdown: crate::health::LeaderShutdown,
+    shutdown: crate::shutdown::LeaderShutdown,
 ) -> (Store<K>, tokio::task::JoinHandle<()>)
 where
     K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
@@ -894,7 +894,7 @@ pub fn spawn_shutdown<K, R, Fut>(
     reconcile: R,
     ctx: Arc<ReconcileContext>,
     gone: Option<Gone>,
-    shutdown: crate::health::LeaderShutdown,
+    shutdown: crate::shutdown::LeaderShutdown,
 ) -> (Store<K>, ControllerSync, tokio::task::JoinHandle<()>)
 where
     K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
@@ -1144,7 +1144,7 @@ mod tests {
         let (tracked, ready) = track_reflector_ready(reflector::reflector(writer, event_rx));
         let ctrl = Controller::for_stream(tracked.touched_objects(), reader);
 
-        let shutdown = crate::health::LeaderShutdown::new();
+        let shutdown = crate::shutdown::LeaderShutdown::new();
         let (reconciled_tx, mut reconciled_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let (_reader, sync, ctrl_handle) = spawn_shutdown(
             "Gateway",
@@ -1220,7 +1220,7 @@ mod tests {
         let (tracked, ready) = track_reflector_ready(reflector::reflector(writer, event_rx));
         let ctrl = Controller::for_stream(tracked.touched_objects(), reader);
 
-        let shutdown = crate::health::LeaderShutdown::new();
+        let shutdown = crate::shutdown::LeaderShutdown::new();
         let (_reader, sync, ctrl_handle) = spawn_shutdown(
             "Gateway",
             ctrl,
@@ -1323,7 +1323,7 @@ mod tests {
         let (tracked_pre, ready_pre) =
             track_reflector_ready(reflector::reflector(writer_pre, rx_pre));
         let ctrl_pre = Controller::for_stream(tracked_pre.touched_objects(), reader_pre);
-        let shutdown_pre = crate::health::LeaderShutdown::new();
+        let shutdown_pre = crate::shutdown::LeaderShutdown::new();
         let sync_pre = ControllerSync::new("Gateway", ctrl_pre.store(), ready_pre, false);
         let (_r_pre, handle_pre) = spawn_with_sync_shutdown(
             "Gateway",
@@ -1353,7 +1353,7 @@ mod tests {
         let (tracked_post, ready_post) =
             track_reflector_ready(reflector::reflector(writer_post, rx_post));
         let ctrl_post = Controller::for_stream(tracked_post.touched_objects(), reader_post);
-        let shutdown_post = crate::health::LeaderShutdown::new();
+        let shutdown_post = crate::shutdown::LeaderShutdown::new();
         let sync_post = ControllerSync::new("Gateway", ctrl_post.store(), ready_post, false);
 
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
