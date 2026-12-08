@@ -165,17 +165,19 @@ impl LeaderRuntime {
         }
     }
 
+    async fn drain_grpc_bounded(&mut self, cap: Duration) {
+        if let ThreadDrain::Pending(rx) =
+            std::mem::replace(&mut self.grpc_done, ThreadDrain::Exited { drained: false })
+        {
+            let _ = tokio::time::timeout(cap, rx).await;
+        }
+    }
+
     async fn fenced_cleanup(&mut self) {
         let cap = INVOLUNTARY_LABEL_CLEANUP_TIMEOUT;
-        let label_fut = self.elector.clear_label_with_timeout(cap);
-        let rem_grpc_fut = async {
-            if let ThreadDrain::Pending(rx) =
-                std::mem::replace(&mut self.grpc_done, ThreadDrain::Exited { drained: false })
-            {
-                let _ = tokio::time::timeout(cap, rx).await;
-            }
-        };
-        tokio::join!(label_fut, rem_grpc_fut);
+        let elector = self.elector.clone();
+        let label_fut = elector.clear_label_with_timeout(cap);
+        tokio::join!(label_fut, self.drain_grpc_bounded(cap));
     }
 
     /// Ordered shutdown sequence enforcing fencing safety (MIP-0001 §2.2 & §2.3):
@@ -278,15 +280,7 @@ impl LeaderRuntime {
                     self.fence_now();
                     let cap = INVOLUNTARY_LABEL_CLEANUP_TIMEOUT;
                     let rem_label = tokio::time::timeout(cap, &mut label_fut);
-                    let rem_grpc = async {
-                        if let ThreadDrain::Pending(rx) = std::mem::replace(
-                            &mut self.grpc_done,
-                            ThreadDrain::Exited { drained: false },
-                        ) {
-                            let _ = tokio::time::timeout(cap, rx).await;
-                        }
-                    };
-                    let _ = tokio::join!(rem_label, rem_grpc);
+                    let _ = tokio::join!(rem_label, self.drain_grpc_bounded(cap));
                 }
                 _ = &mut label_fut => {}
             }
@@ -300,6 +294,7 @@ impl LeaderRuntime {
                     grpc_drained = drained;
                     if !*self.leader_lost_rx.borrow() {
                         fenced = true;
+                        self.fence_now();
                     }
                 }
                 ThreadDrain::Pending(rx) => {
@@ -309,11 +304,18 @@ impl LeaderRuntime {
                         biased;
                         _ = self.until_fenced() => {
                             fenced = true;
+                            self.fence_now();
+                            let _ = tokio::time::timeout(
+                                INVOLUNTARY_LABEL_CLEANUP_TIMEOUT,
+                                &mut grpc_wait,
+                            )
+                            .await;
                         }
                         res = &mut grpc_wait => {
                             grpc_drained = matches!(res, Ok(Ok(_)));
                             if !*self.leader_lost_rx.borrow() {
                                 fenced = true;
+                                self.fence_now();
                             }
                         }
                     }
@@ -1624,5 +1626,63 @@ mod tests {
         yield_many().await;
         shutdown_task.await.unwrap();
         assert_eq!(lease_puts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ordered_shutdown_phase3_fencing_awaits_bounded_grpc_teardown() {
+        let lease_requests = Arc::new(AtomicUsize::new(0));
+        let health = Arc::new(ControllerHealth::new());
+        let leader_shutdown = LeaderShutdown::new();
+        let renewal_shutdown = CancellationToken::new();
+        let grpc_shutdown = CancellationToken::new();
+        let elector = LeaderElector::new(
+            mock_lease_counting_client(Arc::clone(&lease_requests)),
+            test_leader_config("ctrl-self", false),
+        );
+        let (leader_lost_tx, leader_lost_rx) = watch::channel(true);
+        let (comp_done_tx, comp_done_rx) = oneshot::channel::<Result<(), String>>();
+        let _ = comp_done_tx.send(Ok(()));
+
+        let (grpc_done_tx, grpc_done_rx) = oneshot::channel::<Result<(), String>>();
+        let grpc_torn_down = Arc::new(AtomicBool::new(false));
+        let grpc_srv_shutdown = grpc_shutdown.clone();
+        let grpc_torn_down_flag = Arc::clone(&grpc_torn_down);
+        tokio::spawn(async move {
+            grpc_srv_shutdown.cancelled().await;
+            // Trigger ownership loss in Phase 3 while gRPC server teardown is in flight.
+            let _ = leader_lost_tx.send(false);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            grpc_torn_down_flag.store(true, Ordering::SeqCst);
+            let _ = grpc_done_tx.send(Ok(()));
+        });
+
+        let shutdown_task = tokio::spawn(
+            LeaderRuntime {
+                health,
+                elector,
+                leader_shutdown: leader_shutdown.clone(),
+                grpc_shutdown: grpc_shutdown.clone(),
+                renewal_shutdown,
+                leader_tasks: Vec::new(),
+                comp_done: ThreadDrain::Pending(comp_done_rx),
+                grpc_done: ThreadDrain::Pending(grpc_done_rx),
+                still_leader: true,
+                leader_lost_rx,
+                renewal_handle: None,
+            }
+            .shutdown(),
+        );
+        yield_many().await;
+
+        assert!(grpc_shutdown.is_cancelled());
+        assert!(leader_shutdown.is_forceful_cancelled());
+        assert!(!shutdown_task.is_finished());
+        assert!(!grpc_torn_down.load(Ordering::SeqCst));
+
+        tokio::time::advance(Duration::from_millis(250)).await;
+        yield_many().await;
+        shutdown_task.await.unwrap();
+        assert!(grpc_torn_down.load(Ordering::SeqCst));
+        assert_eq!(lease_requests.load(Ordering::SeqCst), 0);
     }
 }
