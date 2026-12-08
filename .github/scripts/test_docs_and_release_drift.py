@@ -281,19 +281,35 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
             f"Cargo.lock workspace crate versions must match Chart.yaml ({chart_version!r})",
         )
 
-        # Require Chart.yaml version to be the FIRST `## [...]` release heading in CHANGELOG.md with an ISO date.
+        # Require Chart.yaml version to be the FIRST dated `## [...]` release heading in CHANGELOG.md
+        # (optionally preceded by a bare `## [Unreleased]` heading during development).
         changelog = self._read("CHANGELOG.md")
-        first_heading = self._require_match(
-            r"^## \[([^\]]+)\](.*)$", changelog, "first CHANGELOG.md release heading", re.M
-        )
+        headings = list(re.finditer(r"^## \[([^\]]+)\](.*)$", changelog, re.M))
+        self.assertTrue(headings, "missing CHANGELOG.md release heading")
+        first_heading = headings[0]
+        if first_heading.group(1) == "Unreleased":
+            self.assertEqual(
+                first_heading.group(2).strip(),
+                "",
+                "CHANGELOG.md `## [Unreleased]` heading must not carry trailing text",
+            )
+            self.assertGreaterEqual(
+                len(headings),
+                2,
+                "CHANGELOG.md with `## [Unreleased]` must still have a release heading matching Chart.yaml",
+            )
+            release_heading = headings[1]
+        else:
+            release_heading = first_heading
+
         self.assertEqual(
-            first_heading.group(1),
+            release_heading.group(1),
             chart_version,
-            f"first CHANGELOG.md heading [{first_heading.group(1)}] != Chart.yaml ({chart_version})",
+            f"first CHANGELOG.md release heading [{release_heading.group(1)}] != Chart.yaml ({chart_version})",
         )
-        if not re.match(r"^\s+-\s+\d{4}-\d{2}-\d{2}\s*$", first_heading.group(2)):
+        if not re.match(r"^\s+-\s+\d{4}-\d{2}-\d{2}\s*$", release_heading.group(2)):
             self.fail(
-                f"first CHANGELOG.md heading ## [{chart_version}]{first_heading.group(2)} "
+                f"first CHANGELOG.md release heading ## [{chart_version}]{release_heading.group(2)} "
                 "must include an ISO release date (YYYY-MM-DD)"
             )
 
@@ -509,6 +525,8 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
         notes_050 = extractor.extract_release_notes(changelog, "v0.5.0")
         self.assertIn("GEP-5224", notes_050)
         self.assertIn("GEP-1494", notes_050)
+        self.assertNotIn("## [Unreleased]", notes_050)
+        self.assertNotIn("Upgrade notes (`0.5.0` → `0.6.0`)", notes_050)
         self.assertNotIn("## [0.4.2]", notes_050)
         self.assertNotIn("Gateway API v1.7.0 conformance (140/140", notes_050)
 

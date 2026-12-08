@@ -4,6 +4,22 @@ All notable changes to minkgw are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+> **Upgrade notes (`0.5.0` → `0.6.0`):** Config stream `SCHEMA_VERSION` stays `3.0.0`. The default single-step upgrade (`controller.leaderSelector.enabled: true`, `RollingUpdate` with `maxSurge: 1, maxUnavailable: 0`) boots the `0.6.0` controller as a warm standby while `0.5.0` continues serving; once `0.5.0` steps down and exits, `0.5.0` dataplane pods idle for >120s experience only a brief bounded `/readyz = 503` window while reconnecting to the promoted leader (`<= 5s` backoff), and subsequent controller upgrades and failovers have zero dataplane readiness dips once dataplanes roll onto `disconnected_since` readiness (`MINKGW_STALE_CONFIG_GRACE_SECS=0` default). Operators preferring to defer selector switchover until all dataplanes converge can run `--set controller.leaderSelector.enabled=false` (automatic `Recreate`), verify the MIP-0001 §2.3 completion gate, and re-enable `controller.leaderSelector.enabled: true`. Set `controller.replicas: 2` for production HA.
+
+### Added
+
+- **Data plane control-plane isolation & zero-drop termination (MIP-0001 Phases 1–2):**
+  - Decoupled dataplane `/readyz` from config edit recency via `disconnected_since` and `MINKGW_STALE_CONFIG_GRACE_SECS` (`0` unbounded default via `dataplane.staleConfigGraceSeconds`), plus `proxy_grpc_disconnected_seconds` Prometheus gauge.
+  - Default soft zone/hostname `topologySpreadConstraints`, `FROM scratch` `lifecycle.preStop.sleep` (`dataplane.preStopSeconds: 5`; omitted when `0`), configurable drain window (`dataplane.drainSeconds: 25`), `PDB maxUnavailable: 1` when `replicas >= 2`, and `dataplane.nodeSelector` / `tolerations` / `priorityClassName`.
+- **Control plane active-standby HA (MIP-0001 Phases 3–4a):**
+  - HTTP `:8082` `/healthz`, `/readyz`, and `/metrics` started before Lease acquisition so warm standbys (`controller.replicas >= 2`) never crash-loop; `minkgw_controller_is_leader` (`0`/`1`), lease transition/error, and label sync error metrics; `prometheus.io/scrape: "true"` and `prometheus.io/port: "8082"` Pod annotations.
+  - Atomic CAS `leases.replace()` with monotonic `10s` attempt deadline, local-observation Lease expiry, ordered shutdown/loss draining gRPC streams before `release_lease()`, startup self-label preflight clearing stale `minkgw.dev/leader` before standby readiness, `controller.leaderSelector.enabled: true` default, automatic `RollingUpdate`/`Recreate` strategy alignment, and `controller-pdb.yaml`.
+- **Dataplane replica delegation, `autoscaling/v2` HPA, and live upgrade/failover e2e (MIP-0001 Phase 4b):**
+  - `dataplane.manageReplicas` (`false` delegates `Deployment.spec.replicas` via safe non-forced `minkgw-provisioner-replicas-handoff` SSA ownership transfer preserving live replicas for `kubectl scale` and external HPAs) and optional controller-managed `autoscaling/v2` `HorizontalPodAutoscaler` (`dataplane.autoscaling.*`).
+  - Live k3s Phase 2 rolling/eviction load suite (`tests/e2e/ha_dataplane_smoke.py`) and live `v0.5.0 -> target` upgrade, `controller.replicas=2` graceful/hard failover, and `manageReplicas`/HPA e2e suite (`tests/e2e/ha_upgrade_and_failover_e2e.py`).
+
 ## [0.5.0] - 2026-12-06
 
 > **Upgrade notes (`0.4.2` → `0.5.0`):** Config stream `SCHEMA_VERSION` bumped from `2.0.0` to `3.0.0`. During an upgrade from `0.4.2`, the `0.5.0` controller rejects `1.x` and `2.x` dataplanes with `FailedPrecondition`; existing dataplanes keep serving their last known configuration until each per-Gateway dataplane `Deployment` rolls over to `0.5.0`. A pod can remain active while draining (`ready: false, serving: true`) or when endpoint readiness is unset (`ready` omitted or `conditions` absent) even after the `Deployment` converges, so before enabling `ExternalAuth` filters, confirm every per-Gateway dataplane `Deployment` rollout has finished and verify every `EndpointSlice` endpoint — except those where `ready` is explicitly `false` and `serving` is not `true` — belongs to a pod running `0.5.0`. Do not roll back to `0.4.2` or earlier while any `ExternalAuth` filter is active.
