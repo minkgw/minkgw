@@ -26,7 +26,7 @@ On k3s >= v1.37, set `--disable=gateway-api-crd` before first start so its bundl
 The chart is published to GHCR as an OCI artifact with every release, and its images (`ghcr.io/minkgw/controller`, `ghcr.io/minkgw/dataplane`, `linux/amd64` and `linux/arm64`) are tagged with the same version, which the chart pins as its `appVersion`:
 
 ```bash
-helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.5.0 \
+helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.6.0 \
   --namespace minkgw --create-namespace
 ```
 

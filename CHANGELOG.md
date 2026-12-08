@@ -4,7 +4,7 @@ All notable changes to minkgw are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-08
 
 > **Upgrade notes (`0.5.0` → `0.6.0`):** Config stream `SCHEMA_VERSION` stays `3.0.0`. The default single-step upgrade (`controller.leaderSelector.enabled: true`, `RollingUpdate` with `maxSurge: 1, maxUnavailable: 0`) boots the `0.6.0` controller as a warm standby while `0.5.0` continues serving; once `0.5.0` steps down and exits, `0.5.0` dataplane pods idle for >120s experience only a brief bounded `/readyz = 503` window while reconnecting to the promoted leader (`<= 5s` backoff), and subsequent controller upgrades and failovers have zero dataplane readiness dips once dataplanes roll onto `disconnected_since` readiness (`MINKGW_STALE_CONFIG_GRACE_SECS=0` default). Operators preferring to defer selector switchover until all dataplanes converge can run `--set controller.leaderSelector.enabled=false` (automatic `Recreate`), verify the MIP-0001 §2.3 completion gate, and re-enable `controller.leaderSelector.enabled: true`. Set `controller.replicas: 2` for production HA.
 
