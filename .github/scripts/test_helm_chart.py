@@ -77,13 +77,28 @@ def _split_helm_docs(rendered_yaml: str) -> list[str]:
     return docs
 
 
-def _find_doc_by_source(docs: list[str], template_name: str) -> str | None:
+def _find_docs_by_source(docs: list[str], template_name: str) -> list[str]:
+    """Return every rendered manifest belonging to `templates/<template_name>`.
+
+    Helm emits `# Source:` before the first document of a template file; subsequent
+    `---`-separated documents in the same template inherit that source until the
+    next `# Source:` header appears.
+    """
     needle = f"templates/{template_name}"
+    matched: list[str] = []
+    current_source: str | None = None
     for doc in docs:
-        first_line = doc.splitlines()[0]
-        if needle in first_line:
-            return doc
-    return None
+        first_line = doc.splitlines()[0].strip()
+        if first_line.startswith("# Source:"):
+            current_source = first_line
+        if current_source is not None and needle in current_source:
+            matched.append(doc)
+    return matched
+
+
+def _find_doc_by_source(docs: list[str], template_name: str) -> str | None:
+    matched = _find_docs_by_source(docs, template_name)
+    return matched[0] if matched else None
 
 
 class HelmStaticContractTests(unittest.TestCase):
@@ -249,6 +264,57 @@ class HelmStaticContractTests(unittest.TestCase):
                 f"Helm templates must not use Sprig default filter matching {pattern}",
             )
 
+    def test_find_docs_by_source_groups_multidoc_templates(self) -> None:
+        rendered = """\
+---
+# Source: minkgw/templates/controller-rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: minkgw-controller
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: minkgw-controller
+---
+# Role for leader election Lease
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: minkgw-leader-election
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: minkgw-leader-election
+---
+# Source: minkgw/templates/controller-service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: minkgw-controller
+"""
+        docs = _split_helm_docs(rendered)
+        rbac_docs = _find_docs_by_source(docs, "controller-rbac.yaml")
+        self.assertEqual(len(rbac_docs), 4)
+        role_doc = next(
+            (d for d in rbac_docs if re.search(r"(?m)^kind:\s*Role\s*$", d)),
+            None,
+        )
+        self.assertIsNotNone(role_doc)
+        self.assertIsNotNone(
+            re.search(
+                r'resources:\s*\["leases"\]\s*\n\s*verbs:\s*\["get",\s*"create",\s*"update"\]',
+                role_doc,
+            )
+        )
+        self.assertEqual(len(_find_docs_by_source(docs, "controller-service.yaml")), 1)
+
 
 class HelmTemplateMatrixTests(unittest.TestCase):
     def _require_helm(self) -> str:
@@ -368,10 +434,9 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         default_docs = self._template_full_docs()
         svc_doc = _find_doc_by_source(default_docs, "controller-service.yaml")
         dep_doc = _find_doc_by_source(default_docs, "controller-deployment.yaml")
-        rbac_doc = _find_doc_by_source(default_docs, "controller-rbac.yaml")
+        rbac_docs = _find_docs_by_source(default_docs, "controller-rbac.yaml")
         self.assertIsNotNone(svc_doc)
         self.assertIsNotNone(dep_doc)
-        self.assertIsNotNone(rbac_doc)
         self.assertIn('minkgw.dev/leader: "true"', svc_doc)
         self.assertIn("type: RollingUpdate", dep_doc)
         self.assertIn("maxSurge: 1", dep_doc)
@@ -380,10 +445,15 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         self.assertIn("periodSeconds: 5", dep_doc)
         self.assertIsNone(_find_doc_by_source(default_docs, "controller-pdb.yaml"))
         self.assertNotIn("topologySpreadConstraints:", dep_doc)
+        role_doc = next(
+            (d for d in rbac_docs if re.search(r"(?m)^kind:\s*Role\s*$", d)),
+            None,
+        )
+        self.assertIsNotNone(role_doc)
         self.assertIsNotNone(
             re.search(
                 r'resources:\s*\["leases"\]\s*\n\s*verbs:\s*\["get",\s*"create",\s*"update"\]',
-                rbac_doc,
+                role_doc,
             )
         )
 
