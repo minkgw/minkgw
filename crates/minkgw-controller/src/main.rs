@@ -143,19 +143,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Run compilation loop on a dedicated thread with its own tokio runtime.
     // This guarantees it can never be starved by reconciler tasks flooding
     // the main runtime's worker threads during heavy resource churn.
-    let (comp_done_tx, comp_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let (comp_done_tx, comp_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
     let comp_store = Arc::clone(&store);
     let comp_tx = tx.clone();
     let comp_shutdown = leader_shutdown.graceful_token();
     if let Err(e) = std::thread::Builder::new()
         .name("compilation-loop".to_string())
         .spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .inspect_err(|e| log::error!("failed to build compilation runtime: {e}"))
-            else {
-                return;
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let msg = format!("failed to build compilation runtime: {e}");
+                    log::error!("{msg}");
+                    let _ = comp_done_tx.send(Err(msg));
+                    return;
+                }
             };
             rt.block_on(async move {
                 compiler::compilation_loop_until(comp_store, comp_tx, comp_shutdown.cancelled())
@@ -165,11 +170,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "BUG: compilation_loop exited — no more configs will be sent to data planes"
                     );
                 }
-                let _ = comp_done_tx.send(());
+                let _ = comp_done_tx.send(Ok(()));
             });
         })
     {
-        log::error!("failed to spawn compilation thread: {e}");
+        let reason = format!("failed to spawn compilation thread: {e}");
+        log::error!("{reason}; shutting down to release Lease");
+        ordered_shutdown(
+            &health,
+            &leader_shutdown,
+            &grpc_shutdown,
+            Vec::new(),
+            ThreadDrain::Exited { drained: true },
+            ThreadDrain::Exited { drained: true },
+            &client,
+            &leader_config,
+            true,
+            &mut leader_lost_rx,
+            &renewal_shutdown,
+            Some(renewal_handle),
+        )
+        .await;
+        health_server_handle.abort();
+        return Err(reason.into());
     }
 
     let mut leader_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
@@ -664,8 +687,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // errors and broken-pipe disconnects under heavy resource churn).
     let grpc_store = Arc::clone(&store);
     let grpc_server_shutdown = grpc_shutdown.clone();
+    let mut still_leader = true;
+    let mut fatal_failure: Option<String> = None;
+    let mut comp_done = ThreadDrain::Pending(comp_done_rx);
     // Dedicated gRPC runtime shuts down cleanly via serve_with_incoming_shutdown.
-    if let Err(e) = std::thread::Builder::new()
+    let mut grpc_done = match std::thread::Builder::new()
         .name("grpc-server".to_string())
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -736,54 +762,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .map_err(|e| format!("gRPC server failed: {e}"));
                 let _ = grpc_done_tx.send(res);
             });
-        })
-    {
-        log::error!("failed to spawn gRPC server thread: {e}");
-    }
+        }) {
+        Ok(_) => ThreadDrain::Pending(grpc_done_rx),
+        Err(e) => {
+            log::error!("failed to spawn gRPC server thread: {e}; shutting down to release Lease");
+            fatal_failure = Some(format!("failed to spawn gRPC server thread: {e}"));
+            ThreadDrain::Exited { drained: true }
+        }
+    };
 
-    // Delayed leader promotion: set active_leader /readyz=200 and publish
-    // minkgw.dev/leader=true (when pod labeling is configured) only after initial
-    // informers settle, a first snapshot compiles (version > 0), and gRPC binds :50051.
-    let (promo_failed_tx, promo_failed_rx) = tokio::sync::oneshot::channel::<String>();
-    let mut promo_failed_rx = Some(promo_failed_rx);
-    let promo_task = tokio::spawn(run_promotion_task(
-        client.clone(),
-        Arc::clone(&store),
-        leader_config.clone(),
-        promo_syncs,
-        compiled_rx,
-        grpc_ready_rx,
-        leader_shutdown.clone(),
-        promo_failed_tx,
-        Arc::clone(&health),
-    ));
-    leader_tasks.push(promo_task);
+    if fatal_failure.is_none() {
+        // Delayed leader promotion: set active_leader /readyz=200 only after
+        // initial informers settle, a first snapshot compiles (version > 0),
+        // gRPC binds :50051, and minkgw.dev/leader=true is synced (when
+        // pod labeling is configured).
+        let (promo_failed_tx, promo_failed_rx) = tokio::sync::oneshot::channel::<String>();
+        let mut promo_failed_rx = Some(promo_failed_rx);
+        let promo_task = tokio::spawn(run_promotion_task(
+            client.clone(),
+            Arc::clone(&store),
+            leader_config.clone(),
+            promo_syncs,
+            compiled_rx,
+            grpc_ready_rx,
+            leader_shutdown.clone(),
+            promo_failed_tx,
+            Arc::clone(&health),
+        ));
+        leader_tasks.push(promo_task);
 
-    // Wait for shutdown signal, terminal promotion failure, early gRPC/compile
-    // thread exit, OR leadership loss.
-    let mut still_leader = true;
-    let mut fatal_failure: Option<String> = None;
-    let mut comp_done = ThreadDrain::Pending(comp_done_rx);
-    let mut grpc_done = ThreadDrain::Pending(grpc_done_rx);
-    tokio::select! {
-        _ = process_shutdown.cancelled() => {
-            log::info!("received shutdown signal, initiating ordered shutdown");
-        }
-        reason = wait_for_promo_failure(&mut promo_failed_rx) => {
-            log::error!("leader promotion failed ({reason}); shutting down to release Lease");
-            fatal_failure = Some(format!("leader promotion failed: {reason}"));
-        }
-        reason = wait_for_grpc_exit(&mut grpc_done) => {
-            log::error!("{reason}; shutting down to release Lease");
-            fatal_failure = Some(reason);
-        }
-        reason = wait_for_comp_exit(&mut comp_done) => {
-            log::error!("{reason}; shutting down to release Lease");
-            fatal_failure = Some(reason);
-        }
-        _ = wait_for_leader_lost(&mut leader_lost_rx) => {
-            still_leader = false;
-            log::error!("leadership lost, fencing and shutting down to allow new leader to take over");
+        // Wait for shutdown signal, terminal promotion failure, early gRPC/compile
+        // thread exit, OR leadership loss.
+        tokio::select! {
+            _ = process_shutdown.cancelled() => {
+                log::info!("received shutdown signal, initiating ordered shutdown");
+            }
+            reason = wait_for_promo_failure(&mut promo_failed_rx) => {
+                log::error!("leader promotion failed ({reason}); shutting down to release Lease");
+                fatal_failure = Some(format!("leader promotion failed: {reason}"));
+            }
+            reason = wait_for_grpc_exit(&mut grpc_done) => {
+                log::error!("{reason}; shutting down to release Lease");
+                fatal_failure = Some(reason);
+            }
+            reason = wait_for_comp_exit(&mut comp_done) => {
+                log::error!("{reason}; shutting down to release Lease");
+                fatal_failure = Some(reason);
+            }
+            _ = wait_for_leader_lost(&mut leader_lost_rx) => {
+                still_leader = false;
+                log::error!("leadership lost, fencing and shutting down to allow new leader to take over");
+            }
         }
     }
 
@@ -838,12 +867,16 @@ async fn wait_for_grpc_exit(drain: &mut ThreadDrain<Result<(), String>>) -> Stri
     }
 }
 
-async fn wait_for_comp_exit(drain: &mut ThreadDrain<()>) -> String {
+async fn wait_for_comp_exit(drain: &mut ThreadDrain<Result<(), String>>) -> String {
     match drain {
         ThreadDrain::Pending(rx) => match rx.await {
-            Ok(()) => {
+            Ok(Ok(())) => {
                 *drain = ThreadDrain::Exited { drained: true };
                 "compilation loop exited unexpectedly".to_string()
+            }
+            Ok(Err(err)) => {
+                *drain = ThreadDrain::Exited { drained: true };
+                format!("compilation loop failed: {err}")
             }
             Err(_) => {
                 *drain = ThreadDrain::Exited { drained: false };
@@ -882,7 +915,7 @@ async fn ordered_shutdown(
     leader_shutdown: &health::LeaderShutdown,
     grpc_shutdown: &health::ShutdownToken,
     leader_tasks: Vec<tokio::task::JoinHandle<()>>,
-    comp_done: ThreadDrain<()>,
+    comp_done: ThreadDrain<Result<(), String>>,
     grpc_done: ThreadDrain<Result<(), String>>,
     client: &kube::Client,
     leader_config: &leader_election::LeaderElectionConfig,
@@ -915,7 +948,7 @@ async fn ordered_shutdown_with_timeout(
     leader_shutdown: &health::LeaderShutdown,
     grpc_shutdown: &health::ShutdownToken,
     leader_tasks: Vec<tokio::task::JoinHandle<()>>,
-    comp_done: ThreadDrain<()>,
+    comp_done: ThreadDrain<Result<(), String>>,
     mut grpc_done: ThreadDrain<Result<(), String>>,
     client: &kube::Client,
     leader_config: &leader_election::LeaderElectionConfig,
@@ -951,7 +984,7 @@ async fn ordered_shutdown_with_timeout(
         let tasks_fut = futures::future::join_all(leader_tasks);
         let comp_fut = async {
             match comp_done {
-                ThreadDrain::Pending(rx) => rx.await.is_ok(),
+                ThreadDrain::Pending(rx) => matches!(rx.await, Ok(Ok(()))),
                 ThreadDrain::Exited { drained } => drained,
             }
         };
@@ -1656,9 +1689,7 @@ async fn run_promotion_task(
     syncs.finish_tracking();
 
     match ready_res {
-        Ok(true) => {
-            health.set_active_leader(true);
-        }
+        Ok(true) => {}
         Ok(false) => return,
         Err(e) => {
             log::error!(
@@ -1670,6 +1701,7 @@ async fn run_promotion_task(
     }
 
     if leader.leader_label_target().is_none() {
+        health.set_active_leader(true);
         log::debug!(
             "leader election: POD_NAME or CONTROLLER_POD_SELECTOR unset; skipping leader pod label promotion"
         );
@@ -1686,7 +1718,12 @@ async fn run_promotion_task(
             res = leader_election::sync_leader_pod_label(&client, &leader) => res,
         };
         match sync_res {
-            Ok(()) => return,
+            Ok(()) => {
+                if !shutdown.is_graceful_cancelled() {
+                    health.set_active_leader(true);
+                }
+                return;
+            }
             Err(e) => {
                 log::warn!("leader election: leader pod label sync failed: {e}; retrying in 1s");
             }
@@ -2816,6 +2853,202 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn promotion_delays_readiness_until_leader_pod_label_sync_succeeds() {
+        use kube::client::Body;
+        use std::sync::atomic::Ordering;
+
+        let store = Arc::new(ConfigStore::new());
+        let (tx, compiled_rx) = watch::channel(CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            ..Default::default()
+        });
+        let comp_store = Arc::clone(&store);
+        let comp_task = tokio::spawn(async move {
+            compiler::compilation_loop_until(comp_store, tx, std::future::pending::<()>()).await;
+        });
+        let (mut writers, syncs) = TestWriters::new();
+        writers.mark_core_ready();
+
+        let patch_attempts = Arc::new(AtomicUsize::new(0));
+        let first_patch_failed = Arc::new(tokio::sync::Notify::new());
+        let patch_attempts_srv = Arc::clone(&patch_attempts);
+        let first_patch_failed_srv = Arc::clone(&first_patch_failed);
+
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let patch_attempts_srv = Arc::clone(&patch_attempts_srv);
+            let first_patch_failed_srv = Arc::clone(&first_patch_failed_srv);
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+
+                if path == "/apis/gateway.networking.k8s.io/v1" {
+                    let list = serde_json::json!({
+                        "kind": "APIResourceList",
+                        "apiVersion": "v1",
+                        "groupVersion": "gateway.networking.k8s.io/v1",
+                        "resources": []
+                    });
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                        http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&list).unwrap()))
+                            .unwrap(),
+                    );
+                }
+
+                if path == "/apis/gateway.networking.k8s.io/v1beta1" {
+                    let status = serde_json::json!({
+                        "kind": "Status",
+                        "apiVersion": "v1",
+                        "status": "Failure",
+                        "reason": "NotFound",
+                        "code": 404
+                    });
+                    return Ok(http::Response::builder()
+                        .status(404)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&status).unwrap()))
+                        .unwrap());
+                }
+
+                if method == http::Method::GET && path == "/api/v1/namespaces/minkgw-system/pods" {
+                    let list = serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "PodList",
+                        "items": [{
+                            "apiVersion": "v1",
+                            "kind": "Pod",
+                            "metadata": {
+                                "name": "minkgw-ctrl-1",
+                                "namespace": "minkgw-system",
+                                "resourceVersion": "1",
+                                "labels": { "app.kubernetes.io/component": "controller" }
+                            }
+                        }]
+                    });
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&list).unwrap()))
+                        .unwrap());
+                }
+
+                if path == "/api/v1/namespaces/minkgw-system/pods/minkgw-ctrl-1" {
+                    if method == http::Method::GET {
+                        let pod = serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Pod",
+                            "metadata": {
+                                "name": "minkgw-ctrl-1",
+                                "namespace": "minkgw-system",
+                                "resourceVersion": "1",
+                                "labels": { "app.kubernetes.io/component": "controller" }
+                            }
+                        });
+                        return Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&pod).unwrap()))
+                            .unwrap());
+                    }
+                    if method == http::Method::PATCH {
+                        let _ = req.into_body().collect_bytes().await.unwrap();
+                        let attempt = patch_attempts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        if attempt == 1 {
+                            first_patch_failed_srv.notify_waiters();
+                            let status = serde_json::json!({
+                                "kind": "Status",
+                                "apiVersion": "v1",
+                                "status": "Failure",
+                                "reason": "InternalError",
+                                "code": 500
+                            });
+                            return Ok(http::Response::builder()
+                                .status(500)
+                                .header("content-type", "application/json")
+                                .body(Body::from(serde_json::to_vec(&status).unwrap()))
+                                .unwrap());
+                        }
+                        let updated = serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Pod",
+                            "metadata": {
+                                "name": "minkgw-ctrl-1",
+                                "namespace": "minkgw-system",
+                                "resourceVersion": "2",
+                                "labels": {
+                                    "app.kubernetes.io/component": "controller",
+                                    "minkgw.dev/leader": "true"
+                                }
+                            }
+                        });
+                        return Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&updated).unwrap()))
+                            .unwrap());
+                    }
+                }
+
+                panic!("unexpected API request in labeled promotion test: {method} {path}");
+            }
+        });
+
+        let client = kube::Client::new(svc, "minkgw-system");
+        let leader_cfg = leader_election::LeaderElectionConfig {
+            lease_name: "minkgw-controller".to_string(),
+            namespace: "minkgw-system".to_string(),
+            identity: "minkgw-ctrl-1".to_string(),
+            pod_name: Some("minkgw-ctrl-1".to_string()),
+            pod_selector: Some("app.kubernetes.io/component=controller".to_string()),
+        };
+        let (grpc_ready_tx, grpc_ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let (promo_failed_tx, promo_failed_rx) = tokio::sync::oneshot::channel::<String>();
+        let health = Arc::new(health::ControllerHealth::new());
+        health.set_standby_ready(true);
+        health.mark_lease_acquired();
+        assert!(!health.is_ready());
+        let _ = grpc_ready_tx.send(());
+
+        let promo_handle = tokio::spawn(run_promotion_task(
+            client,
+            store,
+            leader_cfg,
+            syncs,
+            compiled_rx,
+            grpc_ready_rx,
+            health::LeaderShutdown::new(),
+            promo_failed_tx,
+            Arc::clone(&health),
+        ));
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            first_patch_failed.notified(),
+        )
+        .await
+        .expect("first leader pod label PATCH attempt must fire");
+        assert!(
+            !health.is_ready(),
+            "/readyz must remain 503 while leader pod label sync is failing"
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), promo_handle)
+            .await
+            .expect("promotion task must complete after retry succeeds")
+            .expect("promotion task must not panic");
+
+        assert!(
+            health.is_ready(),
+            "/readyz must flip to 200 only once leader pod label sync succeeds"
+        );
+        assert_eq!(patch_attempts.load(Ordering::SeqCst), 2);
+        assert!(promo_failed_rx.await.is_err());
+        comp_task.abort();
+    }
+
+    #[tokio::test]
     async fn promotion_waits_for_slow_installed_optional_crd_and_skips_absent_one() {
         let store = Arc::new(ConfigStore::new());
         let (tx, mut compiled_rx) = watch::channel(CompiledConfig {
@@ -3879,13 +4112,13 @@ mod tests {
             rec_stopped_task.store(true, Ordering::SeqCst);
         });
 
-        let (comp_done_tx, comp_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (comp_done_tx, comp_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let comp_store = Arc::clone(&store);
         let comp_tx = tx.clone();
         let comp_shutdown = leader_shutdown.graceful_token();
         tokio::spawn(async move {
             compiler::compilation_loop_until(comp_store, comp_tx, comp_shutdown.cancelled()).await;
-            let _ = comp_done_tx.send(());
+            let _ = comp_done_tx.send(Ok(()));
         });
 
         // Start a real TCP tonic server and connect a live StreamConfig client.
@@ -4067,7 +4300,7 @@ mod tests {
             ev_rec.lock().unwrap().push("reconciler_stopped");
         });
 
-        let (comp_done_tx, comp_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (comp_done_tx, comp_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let ev_comp = Arc::clone(&events);
         let comp_store = Arc::clone(&store);
         let comp_tx = tx.clone();
@@ -4075,7 +4308,7 @@ mod tests {
         tokio::spawn(async move {
             compiler::compilation_loop_until(comp_store, comp_tx, comp_shutdown.cancelled()).await;
             ev_comp.lock().unwrap().push("compiler_stopped");
-            let _ = comp_done_tx.send(());
+            let _ = comp_done_tx.send(Ok(()));
         });
 
         // Start real tonic gRPC server and connect a live dataplane stream.
@@ -4345,7 +4578,7 @@ mod tests {
         let comp_shutdown = leader_shutdown.graceful_token();
         tokio::spawn(async move {
             comp_shutdown.cancelled().await;
-            let _ = comp_done_tx.send(());
+            let _ = comp_done_tx.send(Ok(()));
         });
 
         let (_grpc_done_tx_held, grpc_done_rx) =
@@ -4435,7 +4668,7 @@ mod tests {
         let comp_shutdown = leader_shutdown.graceful_token();
         tokio::spawn(async move {
             comp_shutdown.cancelled().await;
-            let _ = comp_done_tx.send(());
+            let _ = comp_done_tx.send(Ok(()));
         });
 
         let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
@@ -4483,7 +4716,7 @@ mod tests {
             rec_shutdown.graceful_cancelled().await;
         });
 
-        let (comp_done_tx, comp_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (comp_done_tx, comp_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         drop(comp_done_tx);
 
         let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
@@ -4710,7 +4943,7 @@ mod tests {
         let comp_shutdown = leader_shutdown.graceful_token();
         tokio::spawn(async move {
             comp_shutdown.cancelled().await;
-            let _ = comp_done_tx.send(());
+            let _ = comp_done_tx.send(Ok(()));
         });
 
         let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
@@ -4764,7 +4997,7 @@ mod tests {
         let comp_shutdown = leader_shutdown.graceful_token();
         tokio::spawn(async move {
             comp_shutdown.cancelled().await;
-            let _ = comp_done_tx.send(());
+            let _ = comp_done_tx.send(Ok(()));
         });
 
         let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
@@ -4840,7 +5073,7 @@ mod tests {
         let comp_shutdown = leader_shutdown.graceful_token();
         tokio::spawn(async move {
             comp_shutdown.cancelled().await;
-            let _ = comp_done_tx.send(());
+            let _ = comp_done_tx.send(Ok(()));
         });
 
         let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
@@ -4921,7 +5154,7 @@ mod tests {
         let comp_shutdown = leader_shutdown.graceful_token();
         tokio::spawn(async move {
             comp_shutdown.cancelled().await;
-            let _ = comp_done_tx.send(());
+            let _ = comp_done_tx.send(Ok(()));
         });
 
         let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
@@ -4969,11 +5202,11 @@ mod tests {
         let health = health::ControllerHealth::new();
         let leader_shutdown = health::LeaderShutdown::new();
         let grpc_shutdown = health::ShutdownToken::new();
-        let (comp_done_tx, comp_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (comp_done_tx, comp_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let comp_shutdown = leader_shutdown.graceful_token();
         tokio::spawn(async move {
             comp_shutdown.cancelled().await;
-            let _ = comp_done_tx.send(());
+            let _ = comp_done_tx.send(Ok(()));
         });
         let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let _ = grpc_done_tx.send(Err("address already in use".to_string()));
@@ -5011,11 +5244,11 @@ mod tests {
         let health2 = health::ControllerHealth::new();
         let leader_shutdown2 = health::LeaderShutdown::new();
         let grpc_shutdown2 = health::ShutdownToken::new();
-        let (comp_done_tx2, comp_done_rx2) = tokio::sync::oneshot::channel::<()>();
+        let (comp_done_tx2, comp_done_rx2) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let comp_shutdown2 = leader_shutdown2.graceful_token();
         tokio::spawn(async move {
             comp_shutdown2.cancelled().await;
-            let _ = comp_done_tx2.send(());
+            let _ = comp_done_tx2.send(Ok(()));
         });
         let (grpc_done_tx2, grpc_done_rx2) = tokio::sync::oneshot::channel::<Result<(), String>>();
         drop(grpc_done_tx2);
@@ -5047,6 +5280,100 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             0,
             "dropped gRPC thread sender must withhold Lease release"
+        );
+    }
+
+    #[tokio::test]
+    async fn ordered_shutdown_releases_lease_after_early_comp_error_and_withholds_on_comp_panic() {
+        // 1. Clean early compilation error (e.g., runtime build failed): wait_for_comp_exit
+        //    sets Exited { drained: true } so ordered_shutdown releases the Lease promptly.
+        let harness = build_controller_patch_harness();
+        let health = health::ControllerHealth::new();
+        let leader_shutdown = health::LeaderShutdown::new();
+        let grpc_shutdown = health::ShutdownToken::new();
+        let (comp_done_tx, comp_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let _ = comp_done_tx.send(Err("failed to build compilation runtime".to_string()));
+        let mut comp_drain = ThreadDrain::Pending(comp_done_rx);
+        let reason = wait_for_comp_exit(&mut comp_drain).await;
+        assert!(
+            reason.contains("failed to build compilation runtime"),
+            "{reason}"
+        );
+
+        let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let grpc_srv_shutdown = grpc_shutdown.clone();
+        tokio::spawn(async move {
+            grpc_srv_shutdown.cancelled().await;
+            let _ = grpc_done_tx.send(Ok(()));
+        });
+
+        let leader_cfg = test_leader_config();
+        let (_leader_lost_tx, mut leader_lost_rx) = watch::channel(true);
+        let renewal_shutdown = health::ShutdownToken::new();
+        ordered_shutdown_with_timeout(
+            &health,
+            &leader_shutdown,
+            &grpc_shutdown,
+            Vec::new(),
+            comp_drain,
+            ThreadDrain::Pending(grpc_done_rx),
+            &harness.client,
+            &leader_cfg,
+            true,
+            std::time::Duration::from_millis(200),
+            &mut leader_lost_rx,
+            &renewal_shutdown,
+            None,
+        )
+        .await;
+        assert!(
+            harness.events.lock().unwrap().contains(&"lease_released"),
+            "explicit compilation runtime error must release the Lease"
+        );
+
+        // 2. Dropped compilation sender (panic): wait_for_comp_exit sets Exited { drained: false }
+        //    so voluntary Lease release is withheld.
+        let harness2 = build_controller_patch_harness();
+        let health2 = health::ControllerHealth::new();
+        let leader_shutdown2 = health::LeaderShutdown::new();
+        let grpc_shutdown2 = health::ShutdownToken::new();
+        let (comp_done_tx2, comp_done_rx2) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        drop(comp_done_tx2);
+        let mut comp_drain2 = ThreadDrain::Pending(comp_done_rx2);
+        let reason2 = wait_for_comp_exit(&mut comp_drain2).await;
+        assert!(reason2.contains("terminated unexpectedly"), "{reason2}");
+
+        let (grpc_done_tx2, grpc_done_rx2) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let grpc_srv_shutdown2 = grpc_shutdown2.clone();
+        tokio::spawn(async move {
+            grpc_srv_shutdown2.cancelled().await;
+            let _ = grpc_done_tx2.send(Ok(()));
+        });
+
+        let (_leader_lost_tx2, mut leader_lost_rx2) = watch::channel(true);
+        let renewal_shutdown2 = health::ShutdownToken::new();
+        ordered_shutdown_with_timeout(
+            &health2,
+            &leader_shutdown2,
+            &grpc_shutdown2,
+            Vec::new(),
+            comp_drain2,
+            ThreadDrain::Pending(grpc_done_rx2),
+            &harness2.client,
+            &leader_cfg,
+            true,
+            std::time::Duration::from_millis(200),
+            &mut leader_lost_rx2,
+            &renewal_shutdown2,
+            None,
+        )
+        .await;
+        assert_eq!(
+            harness2
+                .lease_requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "dropped compilation thread sender must withhold Lease release"
         );
     }
 
@@ -5157,7 +5484,8 @@ mod tests {
         yield_many().await;
         assert!(call_stream_config(&grpc_srv).await.is_ok());
 
-        let (_comp_done_tx_held, comp_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (_comp_done_tx_held, comp_done_rx) =
+            tokio::sync::oneshot::channel::<Result<(), String>>();
         let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let grpc_srv_shutdown = grpc_shutdown.clone();
         tokio::spawn(async move {
@@ -5250,11 +5578,11 @@ mod tests {
         yield_many().await;
         assert!(call_stream_config(&grpc_srv).await.is_ok());
 
-        let (comp_done_tx, comp_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (comp_done_tx, comp_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let comp_shutdown = leader_shutdown.graceful_token();
         tokio::spawn(async move {
             comp_shutdown.cancelled().await;
-            let _ = comp_done_tx.send(());
+            let _ = comp_done_tx.send(Ok(()));
         });
         let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let grpc_srv_shutdown = grpc_shutdown.clone();
@@ -5389,11 +5717,11 @@ mod tests {
         yield_many().await;
         assert!(call_stream_config(&grpc_srv).await.is_ok());
 
-        let (comp_done_tx, comp_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (comp_done_tx, comp_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let comp_shutdown = leader_shutdown.graceful_token();
         tokio::spawn(async move {
             comp_shutdown.cancelled().await;
-            let _ = comp_done_tx.send(());
+            let _ = comp_done_tx.send(Ok(()));
         });
         let (grpc_done_tx, grpc_done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let grpc_srv_shutdown = grpc_shutdown.clone();

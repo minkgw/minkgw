@@ -109,7 +109,8 @@ impl LeaderShutdown {
 ///   connectivity + valid gRPC TLS material when enabled).
 /// - After Lease acquisition (`acquired_lease == true`), readiness flips back to
 ///   `503` until `active_leader` becomes `true` (initial informer sync + first
-///   `CompiledConfig` `version > 0` + gRPC bind).
+///   `CompiledConfig` `version > 0` + gRPC bind + leader pod label sync when
+///   configured).
 /// - Once `shutting_down` is set, `/readyz` returns `503` immediately.
 #[derive(Debug, Default)]
 pub struct ControllerHealth {

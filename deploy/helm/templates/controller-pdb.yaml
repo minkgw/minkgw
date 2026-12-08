@@ -2,6 +2,9 @@
 {{- $pdb := .Values.controller.pdb | default dict -}}
 {{- $minAvailableRaw := ternary 1 $pdb.minAvailable (kindIs "invalid" $pdb.minAvailable) -}}
 {{- $minAvailable := include "minkgw.pdbBound" (list "controller.pdb.minAvailable" $minAvailableRaw) -}}
+{{- if eq $minAvailable "100%" -}}
+{{- fail "controller.pdb.minAvailable must not be \"100%\" because it leaves 0 disruptions allowed and blocks node drains" -}}
+{{- end -}}
 {{- $enabled := false -}}
 {{- if kindIs "invalid" $pdb.enabled -}}
   {{- $enabled = ge $replicas (int64 2) -}}

@@ -151,7 +151,7 @@ class HelmStaticContractTests(unittest.TestCase):
             {
                 "oneOf": [
                     {"type": "integer", "minimum": 1},
-                    {"type": "string", "pattern": "^([1-9][0-9]?|100)%$"},
+                    {"type": "string", "pattern": "^([1-9][0-9]?)%$"},
                 ]
             },
         )
@@ -226,6 +226,7 @@ class HelmStaticContractTests(unittest.TestCase):
         self.assertIn('include "minkgw.controllerReplicas"', pdb_text)
         self.assertIn('include "minkgw.pdbBound"', text)
         self.assertIn('include "minkgw.pdbBound"', pdb_text)
+        self.assertIn('eq $minAvailable "100%"', pdb_text)
         self.assertIn("kind: PodDisruptionBudget", pdb_text)
         self.assertIsNotNone(
             re.search(
@@ -729,6 +730,7 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             ("--set", "controller.pdb.minAvailable=-1"),
             ("--set", "controller.pdb.minAvailable=1.5"),
             ("--set", "controller.pdb.minAvailable=0%"),
+            ("--set", "controller.pdb.minAvailable=100%"),
             ("--set", "controller.pdb.minAvailable=101%"),
             ("--set-string", "controller.pdb.minAvailable=25s"),
             ("--set-string", "controller.pdb.minAvailable=2"),
