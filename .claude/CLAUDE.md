@@ -96,7 +96,7 @@ cargo test -p minkgw-controller -- test_name --nocapture
 
 **Disk first.** A full disk has corrupted Docker's store and the k3s datastore four times (each time the k3d cluster had to be recreated). Every image build/import target runs `make disk-check` and refuses below 20 GiB free; when it refuses, run `make disk-prune` (drops our stale image tags on the host and inside the k3d node, dangling images, BuildKit records unused for 3 days; keeps the cargo/go cache mounts and every image the chart is configured to run) and `make disk-report` to see the rest. `rm -rf target` frees ~13 GB of debug artefacts at the cost of one rebuild. Never `docker builder prune` without a filter: it deletes the cache mounts and the next build is ~30 min cold.
 
-**IMPORTANT: Use `.dev` Dockerfiles for fast iteration (debug profile). `helm upgrade` works (controller uses Recreate + Lease release); uninstall+install remains the clean-slate path. Delete the lease first on a fresh install.**
+**IMPORTANT: Use `.dev` Dockerfiles for fast iteration (debug profile). `helm upgrade` works (controller defaults to RollingUpdate with leader-only Service selection and Lease handoff); uninstall+install remains the clean-slate path. Delete the lease first on a fresh install.**
 
 The k3d cluster is `minkgw-local`. The helm release is `minkgw` in namespace `minkgw`. gRPC mTLS stays on (the chart generates the Secret; the provisioner copies it per Gateway). There is one deployment model: the controller provisions a dataplane Deployment + Service + PDB per Gateway (`make deploy` uses ClusterIP Services and one replica per Gateway).
 
