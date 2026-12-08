@@ -17,6 +17,14 @@ use std::time::Duration;
 /// stayed `Accepted=Unknown/Pending` for the rest of the conformance run.
 pub const API_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Extract the HTTP status code from a Kubernetes API error response.
+pub fn api_code(err: &kube::Error) -> Option<u16> {
+    match err {
+        kube::Error::Api(ae) => Some(ae.code),
+        _ => None,
+    }
+}
+
 /// Error surfaced when an API write exceeds its deadline.
 #[derive(Debug, thiserror::Error)]
 #[error("{what} timed out after {timeout:?}")]
@@ -245,8 +253,8 @@ where
         .await
         {
             Ok(_) => return Ok(()),
-            Err(err @ kube::Error::Api(_))
-                if matches!(&err, kube::Error::Api(ae) if ae.code == 409)
+            Err(err)
+                if api_code(&err) == Some(409)
                     && attempt + 1 < MAX_ATOMIC_STATUS_CONFLICT_RETRIES =>
             {
                 let fresh = with_write_timeout("status conflict re-read", api.get(name)).await?;

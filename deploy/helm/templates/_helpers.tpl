@@ -122,6 +122,21 @@ Accepts (list "<field>" <val>).
 {{- end }}
 
 {{/*
+Resolve a boolean value with a fallback default when unset/null.
+Accepts (list "<field>" <val> <defaultBool>).
+*/}}
+{{- define "minkgw.boolOrDefault" -}}
+{{- $name := index . 0 -}}
+{{- $val := index . 1 -}}
+{{- $fallback := index . 2 -}}
+{{- if kindIs "invalid" $val -}}
+{{- printf "%t" $fallback -}}
+{{- else -}}
+{{- include "minkgw.boolValue" (list $name $val) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Validate and render a PDB bound (positive whole integer >= 1 or 1%-100%)
 as a raw value so manifests and env vars can apply appropriate quoting.
 Accepts (list "<field>" <val>).
@@ -161,11 +176,7 @@ Resolve whether controller leader-only Service selection is enabled (defaults to
 */}}
 {{- define "minkgw.controllerLeaderSelectorEnabled" -}}
 {{- $ls := .Values.controller.leaderSelector | default dict -}}
-{{- if kindIs "invalid" $ls.enabled -}}
-{{- "true" -}}
-{{- else -}}
-{{- include "minkgw.boolValue" (list "controller.leaderSelector.enabled" $ls.enabled) -}}
-{{- end -}}
+{{- include "minkgw.boolOrDefault" (list "controller.leaderSelector.enabled" $ls.enabled true) -}}
 {{- end }}
 
 {{/*

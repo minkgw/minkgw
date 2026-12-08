@@ -8,7 +8,8 @@ use tokio::sync::watch;
 use tokio_stream::wrappers::WatchStream;
 use tonic::{Request, Response, Status};
 
-use crate::health::ShutdownToken;
+use tokio_util::sync::CancellationToken;
+
 use crate::store::{ConfigStore, NamespacedName};
 
 /// Gateway a data plane says it is dedicated to; None for a shared data plane.
@@ -26,7 +27,7 @@ fn gateway_ref(namespace: &str, name: &str) -> Option<NamespacedName> {
 pub struct ConfigServer {
     pub tx: watch::Sender<CompiledConfig>,
     pub store: Arc<ConfigStore>,
-    pub shutdown: ShutdownToken,
+    pub shutdown: CancellationToken,
 }
 
 /// Removes the data plane from the store when its config stream ends (pod
@@ -45,28 +46,28 @@ impl Drop for DataPlaneSession {
 }
 
 /// Attach a [`DataPlaneSession`] to a stream so it terminates promptly when
-/// `shutdown_rx` becomes `true`, dropping `session` with the stream.
+/// `shutdown` is cancelled, dropping `session` with the stream.
 fn with_session_until<S>(
     stream: S,
     session: DataPlaneSession,
-    shutdown_rx: watch::Receiver<bool>,
+    shutdown: CancellationToken,
 ) -> impl Stream<Item = S::Item>
 where
     S: Stream + Unpin,
 {
     futures::stream::unfold(
-        (stream, session, shutdown_rx),
-        |(mut stream, session, mut shutdown_rx)| async move {
-            if *shutdown_rx.borrow() {
+        (stream, session, shutdown),
+        |(mut stream, session, shutdown)| async move {
+            if shutdown.is_cancelled() {
                 return None;
             }
             let next = tokio::select! {
                 biased;
-                _ = shutdown_rx.wait_for(|&v| v) => None,
+                _ = shutdown.cancelled() => None,
                 item = stream.next() => Some(item),
             };
             let item = next??;
-            Some((item, (stream, session, shutdown_rx)))
+            Some((item, (stream, session, shutdown)))
         },
     )
 }
@@ -134,7 +135,7 @@ impl ConfigDistribution for ConfigServer {
             store: Arc::clone(&self.store),
             node_id: req.node_id.clone(),
         };
-        let shutdown_rx = self.shutdown.subscribe();
+        let shutdown = self.shutdown.clone();
         // Stream only this Gateway's slice, with the slice's own fingerprint so
         // unrelated Gateways never churn it.
         let stream: Self::StreamConfigStream = Box::pin(with_session_until(
@@ -149,7 +150,7 @@ impl ConfigDistribution for ConfigServer {
                 ))
             })),
             session,
-            shutdown_rx,
+            shutdown,
         ));
 
         Ok(Response::new(stream))
@@ -203,7 +204,7 @@ mod tests {
         let server = ConfigServer {
             tx: tx.clone(),
             store: Arc::clone(&store),
-            shutdown: ShutdownToken::new(),
+            shutdown: CancellationToken::new(),
         };
 
         let request = Request::new(ConfigRequest {
@@ -261,7 +262,7 @@ mod tests {
         let server = ConfigServer {
             tx: tx.clone(),
             store: Arc::clone(&store),
-            shutdown: ShutdownToken::new(),
+            shutdown: CancellationToken::new(),
         };
 
         let request = Request::new(ConfigRequest {
@@ -296,7 +297,7 @@ mod tests {
         let server = ConfigServer {
             tx: tx.clone(),
             store: Arc::clone(&store),
-            shutdown: ShutdownToken::new(),
+            shutdown: CancellationToken::new(),
         };
         let request = Request::new(ConfigRequest {
             node_id: "dp-a".to_string(),
@@ -371,7 +372,7 @@ mod tests {
         let server = ConfigServer {
             tx: tx.clone(),
             store: Arc::clone(&store),
-            shutdown: ShutdownToken::new(),
+            shutdown: CancellationToken::new(),
         };
         let request = Request::new(ConfigRequest {
             node_id: "dp-gone".to_string(),
@@ -414,7 +415,7 @@ mod tests {
         let server = ConfigServer {
             tx,
             store: Arc::clone(&store),
-            shutdown: ShutdownToken::new(),
+            shutdown: CancellationToken::new(),
         };
 
         // Stale content: recorded, not programmed.
@@ -477,7 +478,7 @@ mod tests {
         let server = ConfigServer {
             tx,
             store: Arc::clone(&store),
-            shutdown: ShutdownToken::new(),
+            shutdown: CancellationToken::new(),
         };
         let request = Request::new(ConfigRequest {
             node_id: "anon".to_string(),
@@ -504,7 +505,7 @@ mod tests {
         let server = ConfigServer {
             tx,
             store: Arc::clone(&store),
-            shutdown: ShutdownToken::new(),
+            shutdown: CancellationToken::new(),
         };
 
         for bad_version in ["1.0.0", "1.9.0", "2.0.0", "2.1.0", "", "4.0.0"] {
@@ -551,7 +552,7 @@ mod tests {
     async fn test_shutdown_token_terminates_active_stream_and_rejects_new_requests() {
         let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig::default());
         let store = Arc::new(ConfigStore::new());
-        let shutdown = ShutdownToken::new();
+        let shutdown = CancellationToken::new();
         let server = ConfigServer {
             tx: tx.clone(),
             store: Arc::clone(&store),

@@ -39,7 +39,9 @@ controller:
   pdb:
     # null enables PodDisruptionBudget automatically when controller.replicas >= 2.
     enabled: null
+    # Mutually exclusive with maxUnavailable: set minAvailable: null when specifying maxUnavailable.
     minAvailable: 1
+    maxUnavailable: null
   # Empty defaults to soft hostname spreading when controller.replicas >= 2.
   topologySpreadConstraints: []
   affinity: {}

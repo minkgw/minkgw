@@ -309,7 +309,7 @@ Add Prometheus metrics on both components to make HA behavior auditable in alert
 - **Controller (`crates/minkgw-controller` `:8082/metrics`):**
   - `minkgw_controller_is_leader` (gauge, `0` or `1`): tracks standby vs. active leader state.
   - `minkgw_controller_lease_transitions_total` (counter): increments on local leadership acquisition/loss.
-  - `minkgw_controller_lease_renew_errors_total` (counter): increments on transient renew errors before fence timeout.
+  - `minkgw_controller_lease_renew_errors_total` (counter): increments on failed or timed-out renew/ownership-probe attempts.
   - `minkgw_controller_leader_label_sync_errors_total` (counter): tracks Pod leader-label sync failures.
 - **Dataplane (`crates/minkgw-dataplane-core` `:9090/metrics`):**
   - `proxy_grpc_disconnected_seconds` (gauge): current seconds spent disconnected (`0` when `grpc_stream_connected == 1`), complementing existing `grpc_stream_connected` and `config_last_update_timestamp`.

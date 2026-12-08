@@ -7,11 +7,11 @@ use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, ObjectMeta};
 use k8s_openapi::jiff::Timestamp;
 use kube::api::{Api, ListParams, Patch, PatchParams, PostParams};
+use tokio_util::sync::CancellationToken;
 
-use crate::health::{
-    ControllerHealth, GrpcTlsPaths, ShutdownToken, ValidatedGrpcTls, preflight_grpc_tls,
-};
-use crate::status::with_write_timeout;
+use crate::health::ControllerHealth;
+use crate::status::{api_code, with_write_timeout};
+use crate::tls::{GrpcTlsPaths, ValidatedGrpcTls, preflight_grpc_tls};
 
 const DEFAULT_LEASE_NAME: &str = "minkgw-controller";
 pub const LEASE_DURATION_SECONDS: i32 = 15;
@@ -269,6 +269,71 @@ impl LeaseObservation {
     }
 }
 
+fn lease_post_params() -> PostParams {
+    PostParams {
+        field_manager: Some(FIELD_MANAGER.to_string()),
+        ..Default::default()
+    }
+}
+
+fn lease_holder(lease: &Lease) -> &str {
+    lease
+        .spec
+        .as_ref()
+        .and_then(|s| s.holder_identity.as_deref())
+        .unwrap_or("")
+}
+
+fn stamp_lease<'a>(
+    lease: &'a mut Lease,
+    lease_name: &str,
+    identity: &str,
+    duration_secs: i32,
+) -> &'a mut LeaseSpec {
+    lease.metadata.name = Some(lease_name.to_string());
+    let spec = lease.spec.get_or_insert_with(LeaseSpec::default);
+    spec.holder_identity = Some(identity.to_string());
+    spec.renew_time = Some(now_micro_time());
+    spec.lease_duration_seconds = Some(duration_secs);
+    spec
+}
+
+async fn get_lease_opt(
+    leases: &Api<Lease>,
+    lease_name: &str,
+) -> Result<Option<Lease>, kube::Error> {
+    match leases.get(lease_name).await {
+        Ok(lease) => Ok(Some(lease)),
+        Err(e) if api_code(&e) == Some(404) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+async fn get_if_held(
+    leases: &Api<Lease>,
+    lease_name: &str,
+    identity: &str,
+) -> Result<Option<Lease>, kube::Error> {
+    Ok(get_lease_opt(leases, lease_name)
+        .await?
+        .filter(|lease| lease_holder(lease) == identity))
+}
+
+async fn replace_cas(
+    leases: &Api<Lease>,
+    lease_name: &str,
+    updated: &Lease,
+) -> Result<bool, kube::Error> {
+    match leases
+        .replace(lease_name, &lease_post_params(), updated)
+        .await
+    {
+        Ok(_) => Ok(true),
+        Err(e) if matches!(api_code(&e), Some(404 | 409)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Attempt to acquire (or reclaim) the Lease using optimistic `resourceVersion` CAS.
 async fn try_acquire(
     leases: &Api<Lease>,
@@ -277,17 +342,10 @@ async fn try_acquire(
     observation: &mut Option<LeaseObservation>,
     timing: LeaseTiming,
 ) -> Result<bool, kube::Error> {
-    let pp = PostParams {
-        field_manager: Some(FIELD_MANAGER.to_string()),
-        ..Default::default()
-    };
-
-    match leases.get(lease_name).await {
-        Ok(existing) => {
+    match get_lease_opt(leases, lease_name).await? {
+        Some(existing) => {
+            let holder = lease_holder(&existing);
             let spec = existing.spec.as_ref();
-            let holder = spec
-                .and_then(|s| s.holder_identity.as_deref())
-                .unwrap_or("");
             let renew_time = spec.and_then(|s| s.renew_time.as_ref()).map(|t| t.0);
             let transitions = spec.and_then(|s| s.lease_transitions).unwrap_or(0);
             let duration_secs = spec
@@ -296,22 +354,19 @@ async fn try_acquire(
 
             if holder == identity {
                 let mut updated = existing;
-                updated.metadata.name = Some(lease_name.to_string());
-                let updated_spec = updated.spec.get_or_insert_with(LeaseSpec::default);
-                let now = now_micro_time();
-                updated_spec.holder_identity = Some(identity.to_string());
-                if updated_spec.acquire_time.is_none() {
-                    updated_spec.acquire_time = Some(now.clone());
-                }
-                updated_spec.renew_time = Some(now);
-                updated_spec.lease_duration_seconds = Some(timing.lease_duration_secs);
-                updated_spec.lease_transitions.get_or_insert(0);
-
-                return match leases.replace(lease_name, &pp, &updated).await {
-                    Ok(_) => Ok(true),
-                    Err(kube::Error::Api(ae)) if ae.code == 404 || ae.code == 409 => Ok(false),
-                    Err(e) => Err(e),
-                };
+                let spec = stamp_lease(
+                    &mut updated,
+                    lease_name,
+                    identity,
+                    timing.lease_duration_secs,
+                );
+                let now = spec
+                    .renew_time
+                    .clone()
+                    .expect("stamp_lease sets renew_time");
+                spec.acquire_time.get_or_insert(now);
+                spec.lease_transitions.get_or_insert(0);
+                return replace_cas(leases, lease_name, &updated).await;
             }
 
             if !LeaseObservation::can_take_over(
@@ -326,25 +381,26 @@ async fn try_acquire(
             }
 
             let mut updated = existing;
-            updated.metadata.name = Some(lease_name.to_string());
-            let updated_spec = updated.spec.get_or_insert_with(LeaseSpec::default);
-            let now = now_micro_time();
-            updated_spec.holder_identity = Some(identity.to_string());
-            updated_spec.acquire_time = Some(now.clone());
-            updated_spec.renew_time = Some(now);
-            updated_spec.lease_duration_seconds = Some(timing.lease_duration_secs);
-            updated_spec.lease_transitions = Some(transitions + 1);
+            let spec = stamp_lease(
+                &mut updated,
+                lease_name,
+                identity,
+                timing.lease_duration_secs,
+            );
+            let now = spec
+                .renew_time
+                .clone()
+                .expect("stamp_lease sets renew_time");
+            spec.acquire_time = Some(now);
+            spec.lease_transitions = Some(transitions + 1);
 
-            match leases.replace(lease_name, &pp, &updated).await {
-                Ok(_) => {
-                    *observation = None;
-                    Ok(true)
-                }
-                Err(kube::Error::Api(ae)) if ae.code == 404 || ae.code == 409 => Ok(false),
-                Err(e) => Err(e),
+            let won = replace_cas(leases, lease_name, &updated).await?;
+            if won {
+                *observation = None;
             }
+            Ok(won)
         }
-        Err(kube::Error::Api(ae)) if ae.code == 404 => {
+        None => {
             let now = now_micro_time();
             let lease = Lease {
                 metadata: ObjectMeta {
@@ -360,16 +416,15 @@ async fn try_acquire(
                     ..Default::default()
                 }),
             };
-            match leases.create(&pp, &lease).await {
+            match leases.create(&lease_post_params(), &lease).await {
                 Ok(_) => {
                     *observation = None;
                     Ok(true)
                 }
-                Err(kube::Error::Api(ae)) if ae.code == 409 => Ok(false),
+                Err(e) if api_code(&e) == Some(409) => Ok(false),
                 Err(e) => Err(e),
             }
         }
-        Err(e) => Err(e),
     }
 }
 
@@ -383,37 +438,16 @@ async fn try_renew(
     identity: &str,
     timing: LeaseTiming,
 ) -> Result<bool, kube::Error> {
-    let pp = PostParams {
-        field_manager: Some(FIELD_MANAGER.to_string()),
-        ..Default::default()
-    };
-
-    let existing = match leases.get(lease_name).await {
-        Ok(existing) => existing,
-        Err(kube::Error::Api(ae)) if ae.code == 404 => return Ok(false),
-        Err(e) => return Err(e),
-    };
-
-    let holder = existing
-        .spec
-        .as_ref()
-        .and_then(|s| s.holder_identity.as_deref())
-        .unwrap_or("");
-    if holder != identity {
+    let Some(mut updated) = get_if_held(leases, lease_name, identity).await? else {
         return Ok(false);
-    }
-
-    let mut updated = existing;
-    updated.metadata.name = Some(lease_name.to_string());
-    let spec = updated.spec.get_or_insert_with(LeaseSpec::default);
-    spec.renew_time = Some(now_micro_time());
-    spec.lease_duration_seconds = Some(timing.lease_duration_secs);
-
-    match leases.replace(lease_name, &pp, &updated).await {
-        Ok(_) => Ok(true),
-        Err(kube::Error::Api(ae)) if ae.code == 404 || ae.code == 409 => Ok(false),
-        Err(e) => Err(e),
-    }
+    };
+    stamp_lease(
+        &mut updated,
+        lease_name,
+        identity,
+        timing.lease_duration_secs,
+    );
+    replace_cas(leases, lease_name, &updated).await
 }
 
 /// Read-only ownership check used during voluntary shutdown so the outgoing
@@ -424,96 +458,7 @@ async fn check_lease_ownership(
     lease_name: &str,
     identity: &str,
 ) -> Result<bool, kube::Error> {
-    match leases.get(lease_name).await {
-        Ok(existing) => {
-            let holder = existing
-                .spec
-                .as_ref()
-                .and_then(|s| s.holder_identity.as_deref())
-                .unwrap_or("");
-            Ok(holder == identity)
-        }
-        Err(kube::Error::Api(ae)) if ae.code == 404 => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
-/// Release the Lease on graceful shutdown using CAS `replace()` so the successor
-/// can acquire it promptly without clobbering another leader's Lease.
-pub async fn release_lease(client: kube::Client, config: &LeaderElectionConfig) {
-    let leases: Api<Lease> = Api::namespaced(client, &config.namespace);
-    let release_fut = async {
-        let existing = match leases.get(&config.lease_name).await {
-            Ok(existing) => existing,
-            Err(kube::Error::Api(ae)) if ae.code == 404 => return,
-            Err(e) => {
-                log::warn!("leader election: could not read lease before release: {e}");
-                return;
-            }
-        };
-        let held_by_us = existing
-            .spec
-            .as_ref()
-            .and_then(|s| s.holder_identity.as_deref())
-            .is_some_and(|h| h == config.identity);
-        if !held_by_us {
-            return;
-        }
-
-        let mut released = existing;
-        released.metadata.name = Some(config.lease_name.clone());
-        let spec = released.spec.get_or_insert_with(LeaseSpec::default);
-        spec.holder_identity = Some(String::new());
-        spec.renew_time = Some(now_micro_time());
-        spec.lease_duration_seconds = Some(1);
-
-        let pp = PostParams {
-            field_manager: Some(FIELD_MANAGER.to_string()),
-            ..Default::default()
-        };
-        match leases.replace(&config.lease_name, &pp, &released).await {
-            Ok(_) => log::info!(
-                "leader election: released lease {}/{}",
-                config.namespace,
-                config.lease_name
-            ),
-            Err(kube::Error::Api(ae)) if ae.code == 404 || ae.code == 409 => {
-                log::debug!(
-                    "leader election: lease {}/{} changed before release completed ({})",
-                    config.namespace,
-                    config.lease_name,
-                    ae.code
-                );
-            }
-            Err(e) => log::warn!("leader election: failed to release lease: {e}"),
-        }
-    };
-
-    if tokio::time::timeout(RELEASE_LEASE_TIMEOUT, release_fut)
-        .await
-        .is_err()
-    {
-        log::warn!(
-            "leader election: timed out releasing lease {}/{}",
-            config.namespace,
-            config.lease_name
-        );
-    }
-}
-
-/// Remove any stale `minkgw.dev/leader` labels on sibling controller Pods and
-/// set `minkgw.dev/leader: "true"` on the active leader Pod.
-pub async fn sync_leader_pod_label(
-    client: &kube::Client,
-    config: &LeaderElectionConfig,
-) -> Result<(), kube::Error> {
-    match sync_leader_pod_label_inner(client, config).await {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            LEADER_METRICS.inc_label_sync_errors();
-            Err(err)
-        }
-    }
+    Ok(get_if_held(leases, lease_name, identity).await?.is_some())
 }
 
 async fn sync_leader_pod_label_inner(
@@ -575,7 +520,7 @@ async fn sync_leader_pod_label_inner(
                 config.namespace,
                 other_name
             ),
-            Err(kube::Error::Api(ae)) if ae.code == 404 => {}
+            Err(e) if api_code(&e) == Some(404) => {}
             Err(e) => {
                 log::warn!(
                     "leader election: failed to clear stale {} label from pod {}/{}: {}",
@@ -620,7 +565,7 @@ async fn sync_leader_pod_label_inner(
                 );
                 return Ok(());
             }
-            Err(kube::Error::Api(ae)) if ae.code == 409 && attempt == 0 => {
+            Err(e) if api_code(&e) == Some(409) && attempt == 0 => {
                 log::debug!(
                     "leader election: conflict setting {} label on pod {}/{}; retrying once",
                     LEADER_LABEL_KEY,
@@ -643,134 +588,6 @@ async fn sync_leader_pod_label_inner(
     unreachable!("self-pod label patch loop exits on attempt 0 or 1")
 }
 
-/// Remove `minkgw.dev/leader` from the active Pod during shutdown or leadership loss
-/// using the default timeout (`LABEL_CLEANUP_TIMEOUT`).
-pub async fn clear_leader_pod_label(client: &kube::Client, config: &LeaderElectionConfig) {
-    clear_leader_pod_label_with_timeout(client, config, LABEL_CLEANUP_TIMEOUT).await;
-}
-
-/// Remove `minkgw.dev/leader` from the active Pod with a caller-specified timeout.
-pub async fn clear_leader_pod_label_with_timeout(
-    client: &kube::Client,
-    config: &LeaderElectionConfig,
-    timeout: Duration,
-) {
-    let Some((pod_name, pod_selector)) = config.leader_label_target() else {
-        return;
-    };
-    let pods: Api<Pod> = Api::namespaced(client.clone(), &config.namespace);
-    let pp = PatchParams {
-        field_manager: Some(FIELD_MANAGER.to_string()),
-        ..Default::default()
-    };
-
-    let cleanup = async {
-        for attempt in 0..2 {
-            let self_pod = match pods.get(pod_name).await {
-                Ok(pod) => pod,
-                Err(kube::Error::Api(ae)) if ae.code == 404 => {
-                    log::debug!(
-                        "leader election: pod {}/{} already absent while clearing {} label",
-                        config.namespace,
-                        pod_name,
-                        LEADER_LABEL_KEY
-                    );
-                    return;
-                }
-                Err(e) => {
-                    LEADER_METRICS.inc_label_sync_errors();
-                    log::warn!(
-                        "leader election: failed to inspect pod {}/{} before clearing {} label: {}",
-                        config.namespace,
-                        pod_name,
-                        LEADER_LABEL_KEY,
-                        e
-                    );
-                    return;
-                }
-            };
-
-            if !pod_matches_equality_selector(&self_pod, pod_selector) {
-                log::warn!(
-                    "leader election: pod {}/{} does not match selector '{}'; skipping {} cleanup",
-                    config.namespace,
-                    pod_name,
-                    pod_selector,
-                    LEADER_LABEL_KEY
-                );
-                return;
-            }
-
-            // Issue the RV-conditioned clear unconditionally (even if GET did
-            // not yet show the label) so a cancelled in-flight sync PATCH that
-            // commits after this GET triggers 409 Conflict and gets cleared.
-            let mut metadata = serde_json::json!({
-                "labels": {
-                    LEADER_LABEL_KEY: serde_json::Value::Null
-                }
-            });
-            if let Some(rv) = self_pod.metadata.resource_version.as_deref() {
-                metadata["resourceVersion"] = serde_json::json!(rv);
-            }
-            let clear_patch = serde_json::json!({ "metadata": metadata });
-
-            match pods
-                .patch(pod_name, &pp, &Patch::Strategic(&clear_patch))
-                .await
-            {
-                Ok(_) => {
-                    log::info!(
-                        "leader election: cleared {} label from pod {}/{}",
-                        LEADER_LABEL_KEY,
-                        config.namespace,
-                        pod_name
-                    );
-                    return;
-                }
-                Err(kube::Error::Api(ae)) if ae.code == 404 => {
-                    log::debug!(
-                        "leader election: pod {}/{} already absent while clearing {} label",
-                        config.namespace,
-                        pod_name,
-                        LEADER_LABEL_KEY
-                    );
-                    return;
-                }
-                Err(kube::Error::Api(ae)) if ae.code == 409 && attempt == 0 => {
-                    log::debug!(
-                        "leader election: conflict clearing {} label on pod {}/{}; retrying once",
-                        LEADER_LABEL_KEY,
-                        config.namespace,
-                        pod_name
-                    );
-                    continue;
-                }
-                Err(e) => {
-                    LEADER_METRICS.inc_label_sync_errors();
-                    log::warn!(
-                        "leader election: failed to clear {} label from pod {}/{}: {}",
-                        LEADER_LABEL_KEY,
-                        config.namespace,
-                        pod_name,
-                        e
-                    );
-                    return;
-                }
-            }
-        }
-    };
-
-    if tokio::time::timeout(timeout, cleanup).await.is_err() {
-        LEADER_METRICS.inc_label_sync_errors();
-        log::warn!(
-            "leader election: timed out clearing {} label from pod {}/{}",
-            LEADER_LABEL_KEY,
-            config.namespace,
-            pod_name
-        );
-    }
-}
-
 /// Result of winning the controller Lease, carrying the monotonic timestamp of
 /// the winning attempt start and the already-validated gRPC TLS config.
 #[derive(Clone, Debug)]
@@ -779,300 +596,504 @@ pub struct LeaseAcquisition {
     pub grpc_tls: Option<ValidatedGrpcTls>,
 }
 
-/// Block interruptibly until this instance acquires the Lease or `shutdown` fires.
-///
-/// Returns `Some(LeaseAcquisition)` on Lease acquisition (anchored to the start
-/// of the winning API attempt) or `None` when interrupted by shutdown.
-pub async fn acquire_lease(
-    client: kube::Client,
-    config: &LeaderElectionConfig,
-    health: Arc<ControllerHealth>,
-    shutdown: ShutdownToken,
-    tls_paths: Option<GrpcTlsPaths>,
-) -> Option<LeaseAcquisition> {
-    acquire_lease_with_options(
-        client,
-        config,
-        health,
-        shutdown,
-        tls_paths,
-        LeaseTiming::default(),
-        &LEADER_METRICS,
-    )
-    .await
+enum FenceReason {
+    DeadlineExceeded,
+    DeadlineReachedBeforeAttempt,
+    Lost,
+    AttemptTimedOut { read_only: bool },
 }
 
-pub async fn acquire_lease_with_options(
-    client: kube::Client,
-    config: &LeaderElectionConfig,
-    health: Arc<ControllerHealth>,
-    shutdown: ShutdownToken,
-    tls_paths: Option<GrpcTlsPaths>,
-    timing: LeaseTiming,
-    metrics: &LeaderMetrics,
-) -> Option<LeaseAcquisition> {
-    let leases: Api<Lease> = Api::namespaced(client, &config.namespace);
-    let mut observation: Option<LeaseObservation> = None;
+async fn renew_until_lost(
+    elector: &LeaderElector,
+    leases: &Api<Lease>,
+    acquired_at: tokio::time::Instant,
+    stop_renewing: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Option<FenceReason> {
+    let mut last_renewed_ok = acquired_at;
+    let mut last_ok_probe = acquired_at;
+    let mut last_was_error = false;
+    let timing = elector.timing;
 
     loop {
         if shutdown.is_cancelled() {
             return None;
         }
+        let deadline = last_renewed_ok + timing.renew_deadline;
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Some(FenceReason::DeadlineExceeded);
+        }
 
-        let validated_tls = match preflight_grpc_tls(tls_paths.as_ref()) {
-            Ok(tls) => tls,
-            Err(msg) => {
-                health.set_standby_ready(false);
-                log::warn!("leader election: gRPC TLS preflight failed: {msg}; waiting...");
-                tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => return None,
-                    _ = tokio::time::sleep(timing.retry_period) => continue,
-                }
-            }
+        let next_attempt = if last_was_error {
+            (now + timing.retry_period).min(deadline)
+        } else {
+            (last_ok_probe + timing.retry_period).min(deadline)
         };
 
+        if next_attempt > now {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return None,
+                _ = tokio::time::sleep_until(next_attempt) => {}
+            }
+        }
+        if shutdown.is_cancelled() {
+            return None;
+        }
+
         let attempt_started = tokio::time::Instant::now();
+        if attempt_started >= deadline {
+            return Some(FenceReason::DeadlineReachedBeforeAttempt);
+        }
+
+        let read_only = stop_renewing.is_cancelled();
+        let kind = if read_only {
+            "ownership probe"
+        } else {
+            "renewal"
+        };
         let res = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return None,
-            res = tokio::time::timeout(
-                timing.renew_deadline,
-                try_acquire(
-                    &leases,
-                    &config.lease_name,
-                    &config.identity,
-                    &mut observation,
-                    timing,
-                ),
+            res = tokio::time::timeout_at(
+                deadline,
+                async {
+                    if read_only {
+                        check_lease_ownership(
+                            leases,
+                            &elector.config.lease_name,
+                            &elector.config.identity,
+                        )
+                        .await
+                    } else {
+                        try_renew(
+                            leases,
+                            &elector.config.lease_name,
+                            &elector.config.identity,
+                            timing,
+                        )
+                        .await
+                    }
+                },
             ) => res,
         };
 
         match res {
             Ok(Ok(true)) => {
-                health.set_standby_ready(true);
-                health.mark_lease_acquired();
-                metrics.set_is_leader(true);
-                log::info!(
-                    "leader election: acquired lease {}/{} (identity={})",
-                    config.namespace,
-                    config.lease_name,
-                    config.identity
-                );
-                return Some(LeaseAcquisition {
-                    acquired_at: attempt_started,
-                    grpc_tls: validated_tls,
-                });
-            }
-            Ok(Ok(false)) => {
-                health.set_standby_ready(true);
-                log::info!(
-                    "leader election: another instance holds lease {}/{}, waiting...",
-                    config.namespace,
-                    config.lease_name
+                last_ok_probe = attempt_started;
+                if !read_only {
+                    last_renewed_ok = attempt_started;
+                }
+                last_was_error = false;
+                log::debug!(
+                    "leader election: {} lease {}/{}",
+                    if read_only {
+                        "verified ownership of"
+                    } else {
+                        "renewed"
+                    },
+                    elector.config.namespace,
+                    elector.config.lease_name
                 );
             }
+            Ok(Ok(false)) => return Some(FenceReason::Lost),
             Ok(Err(e)) => {
-                health.set_standby_ready(false);
-                log::warn!("leader election: lease acquisition error: {e}, retrying...");
+                last_was_error = true;
+                elector.metrics.inc_renew_errors();
+                log::warn!(
+                    "leader election: transient {} error for {}/{}: {}; retrying before deadline",
+                    kind,
+                    elector.config.namespace,
+                    elector.config.lease_name,
+                    e
+                );
             }
             Err(_elapsed) => {
-                health.set_standby_ready(false);
-                log::warn!(
-                    "leader election: lease acquisition attempt timed out after {:?}, retrying...",
-                    timing.renew_deadline
-                );
+                elector.metrics.inc_renew_errors();
+                return Some(FenceReason::AttemptTimedOut { read_only });
             }
-        }
-
-        tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => return None,
-            _ = tokio::time::sleep(timing.retry_period) => {}
         }
     }
 }
 
-/// Spawn the monotonic-deadline Lease renewal loop.
-///
-/// Anchors `last_renewed_ok` to `attempt_started` so stalled or slow API responses
-/// cannot extend the renewal budget past `RENEW_DEADLINE_SECS` (`10s`). Flips
-/// the returned `watch::Receiver<bool>` to `false` immediately on Lease loss,
-/// CAS `409`, or deadline expiration.
-pub fn spawn_renewal_task(
+/// Stateful Kubernetes Lease election client consolidating acquisition,
+/// renewal/fencing, voluntary release, and leader pod label management.
+#[derive(Clone)]
+pub struct LeaderElector {
     client: kube::Client,
-    config: &LeaderElectionConfig,
-    acquired_at: tokio::time::Instant,
-    stop_renewing: ShutdownToken,
-    shutdown: ShutdownToken,
-) -> (
-    tokio::sync::watch::Receiver<bool>,
-    tokio::task::JoinHandle<()>,
-) {
-    spawn_renewal_task_with_options(
-        client,
-        config,
-        acquired_at,
-        stop_renewing,
-        shutdown,
-        LeaseTiming::default(),
-        Arc::clone(&LEADER_METRICS),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_renewal_task_with_options(
-    client: kube::Client,
-    config: &LeaderElectionConfig,
-    acquired_at: tokio::time::Instant,
-    stop_renewing: ShutdownToken,
-    shutdown: ShutdownToken,
+    config: LeaderElectionConfig,
     timing: LeaseTiming,
     metrics: Arc<LeaderMetrics>,
-) -> (
-    tokio::sync::watch::Receiver<bool>,
-    tokio::task::JoinHandle<()>,
-) {
-    let (leader_tx, leader_rx) = tokio::sync::watch::channel(true);
-    let namespace = config.namespace.clone();
-    let lease_name = config.lease_name.clone();
-    let identity = config.identity.clone();
+}
 
-    let handle = tokio::spawn(async move {
-        let leases: Api<Lease> = Api::namespaced(client, &namespace);
-        let mut last_renewed_ok = acquired_at;
-        let mut last_ok_probe = acquired_at;
-        let mut last_was_error = false;
+impl LeaderElector {
+    pub fn new(client: kube::Client, config: LeaderElectionConfig) -> Self {
+        Self::with_options(
+            client,
+            config,
+            LeaseTiming::default(),
+            Arc::clone(&LEADER_METRICS),
+        )
+    }
+
+    pub fn with_options(
+        client: kube::Client,
+        config: LeaderElectionConfig,
+        timing: LeaseTiming,
+        metrics: Arc<LeaderMetrics>,
+    ) -> Self {
+        Self {
+            client,
+            config,
+            timing,
+            metrics,
+        }
+    }
+
+    pub fn client(&self) -> &kube::Client {
+        &self.client
+    }
+
+    pub fn config(&self) -> &LeaderElectionConfig {
+        &self.config
+    }
+
+    pub fn metrics(&self) -> &Arc<LeaderMetrics> {
+        &self.metrics
+    }
+
+    /// Block interruptibly until this instance acquires the Lease or `shutdown` fires.
+    ///
+    /// Returns `Some(LeaseAcquisition)` on Lease acquisition (anchored to the start
+    /// of the winning API attempt) or `None` when interrupted by shutdown.
+    pub async fn acquire(
+        &self,
+        health: Arc<ControllerHealth>,
+        shutdown: CancellationToken,
+        tls_paths: Option<GrpcTlsPaths>,
+    ) -> Option<LeaseAcquisition> {
+        let leases: Api<Lease> = Api::namespaced(self.client.clone(), &self.config.namespace);
+        let mut observation: Option<LeaseObservation> = None;
 
         loop {
             if shutdown.is_cancelled() {
-                return;
-            }
-            let deadline = last_renewed_ok + timing.renew_deadline;
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                log::error!(
-                    "leader election: renewal deadline ({:?}) exceeded for {}/{}, fencing",
-                    timing.renew_deadline,
-                    namespace,
-                    lease_name
-                );
-                metrics.set_is_leader(false);
-                let _ = leader_tx.send(false);
-                return;
+                return None;
             }
 
-            let next_attempt = if last_was_error {
-                (now + timing.retry_period).min(deadline)
-            } else {
-                (last_ok_probe + timing.retry_period).min(deadline)
+            let validated_tls = match preflight_grpc_tls(tls_paths.as_ref()) {
+                Ok(tls) => tls,
+                Err(msg) => {
+                    health.set_standby_ready(false);
+                    log::warn!("leader election: gRPC TLS preflight failed: {msg}; waiting...");
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => return None,
+                        _ = tokio::time::sleep(self.timing.retry_period) => continue,
+                    }
+                }
             };
 
-            if next_attempt > now {
-                tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => return,
-                    _ = tokio::time::sleep_until(next_attempt) => {}
-                }
-            }
-            if shutdown.is_cancelled() {
-                return;
-            }
-
             let attempt_started = tokio::time::Instant::now();
-            if attempt_started >= deadline {
-                log::error!(
-                    "leader election: renewal deadline ({:?}) reached before attempt for {}/{}, fencing",
-                    timing.renew_deadline,
-                    namespace,
-                    lease_name
-                );
-                metrics.set_is_leader(false);
-                let _ = leader_tx.send(false);
-                return;
-            }
-
-            let read_only = stop_renewing.is_cancelled();
             let res = tokio::select! {
                 biased;
-                _ = shutdown.cancelled() => return,
-                res = tokio::time::timeout_at(
-                    deadline,
-                    async {
-                        if read_only {
-                            check_lease_ownership(&leases, &lease_name, &identity).await
-                        } else {
-                            try_renew(&leases, &lease_name, &identity, timing).await
-                        }
-                    },
+                _ = shutdown.cancelled() => return None,
+                res = tokio::time::timeout(
+                    self.timing.renew_deadline,
+                    try_acquire(
+                        &leases,
+                        &self.config.lease_name,
+                        &self.config.identity,
+                        &mut observation,
+                        self.timing,
+                    ),
                 ) => res,
             };
 
             match res {
                 Ok(Ok(true)) => {
-                    last_ok_probe = attempt_started;
-                    if !read_only {
-                        last_renewed_ok = attempt_started;
-                    }
-                    last_was_error = false;
-                    log::debug!(
-                        "leader election: {} lease {}/{}",
-                        if read_only {
-                            "verified ownership of"
-                        } else {
-                            "renewed"
-                        },
-                        namespace,
-                        lease_name
+                    health.set_standby_ready(true);
+                    health.mark_lease_acquired();
+                    self.metrics.set_is_leader(true);
+                    log::info!(
+                        "leader election: acquired lease {}/{} (identity={})",
+                        self.config.namespace,
+                        self.config.lease_name,
+                        self.config.identity
                     );
+                    return Some(LeaseAcquisition {
+                        acquired_at: attempt_started,
+                        grpc_tls: validated_tls,
+                    });
                 }
                 Ok(Ok(false)) => {
-                    log::error!(
-                        "leader election: lost lease {}/{} (held by another instance or CAS conflict), fencing",
-                        namespace,
-                        lease_name
+                    health.set_standby_ready(true);
+                    log::info!(
+                        "leader election: another instance holds lease {}/{}, waiting...",
+                        self.config.namespace,
+                        self.config.lease_name
                     );
-                    metrics.set_is_leader(false);
-                    let _ = leader_tx.send(false);
-                    return;
                 }
                 Ok(Err(e)) => {
-                    last_was_error = true;
-                    metrics.inc_renew_errors();
-                    log::warn!(
-                        "leader election: transient {} error for {}/{}: {}; retrying before deadline",
-                        if read_only {
-                            "ownership probe"
-                        } else {
-                            "renewal"
-                        },
-                        namespace,
-                        lease_name,
-                        e
-                    );
+                    health.set_standby_ready(false);
+                    log::warn!("leader election: lease acquisition error: {e}, retrying...");
                 }
                 Err(_elapsed) => {
-                    metrics.inc_renew_errors();
-                    log::error!(
+                    health.set_standby_ready(false);
+                    log::warn!(
+                        "leader election: lease acquisition attempt timed out after {:?}, retrying...",
+                        self.timing.renew_deadline
+                    );
+                }
+            }
+
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return None,
+                _ = tokio::time::sleep(self.timing.retry_period) => {}
+            }
+        }
+    }
+
+    /// Spawn the monotonic-deadline Lease renewal loop.
+    ///
+    /// Anchors `last_renewed_ok` to `attempt_started` so stalled or slow API responses
+    /// cannot extend the renewal budget past `RENEW_DEADLINE_SECS` (`10s`). Flips
+    /// the returned `watch::Receiver<bool>` to `false` immediately on Lease loss,
+    /// CAS `409`, or deadline expiration.
+    pub fn spawn_renewal(
+        &self,
+        acquired_at: tokio::time::Instant,
+        stop_renewing: CancellationToken,
+        shutdown: CancellationToken,
+    ) -> (
+        tokio::sync::watch::Receiver<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (leader_tx, leader_rx) = tokio::sync::watch::channel(true);
+        let elector = self.clone();
+
+        let handle = tokio::spawn(async move {
+            let leases: Api<Lease> =
+                Api::namespaced(elector.client.clone(), &elector.config.namespace);
+            if let Some(reason) =
+                renew_until_lost(&elector, &leases, acquired_at, &stop_renewing, &shutdown).await
+            {
+                match reason {
+                    FenceReason::DeadlineExceeded => log::error!(
+                        "leader election: renewal deadline ({:?}) exceeded for {}/{}, fencing",
+                        elector.timing.renew_deadline,
+                        elector.config.namespace,
+                        elector.config.lease_name
+                    ),
+                    FenceReason::DeadlineReachedBeforeAttempt => log::error!(
+                        "leader election: renewal deadline ({:?}) reached before attempt for {}/{}, fencing",
+                        elector.timing.renew_deadline,
+                        elector.config.namespace,
+                        elector.config.lease_name
+                    ),
+                    FenceReason::Lost => log::error!(
+                        "leader election: lost lease {}/{} (held by another instance or CAS conflict), fencing",
+                        elector.config.namespace,
+                        elector.config.lease_name
+                    ),
+                    FenceReason::AttemptTimedOut { read_only } => log::error!(
                         "leader election: {} attempt timed out at {:?} deadline for {}/{}, fencing",
                         if read_only {
                             "ownership probe"
                         } else {
                             "renewal"
                         },
-                        timing.renew_deadline,
-                        namespace,
-                        lease_name
-                    );
-                    metrics.set_is_leader(false);
-                    let _ = leader_tx.send(false);
-                    return;
+                        elector.timing.renew_deadline,
+                        elector.config.namespace,
+                        elector.config.lease_name
+                    ),
                 }
+                elector.metrics.set_is_leader(false);
+                let _ = leader_tx.send(false);
+            }
+        });
+
+        (leader_rx, handle)
+    }
+
+    /// Release the Lease on graceful shutdown using CAS `replace()` so the successor
+    /// can acquire it promptly without clobbering another leader's Lease.
+    pub async fn release(&self) {
+        let leases: Api<Lease> = Api::namespaced(self.client.clone(), &self.config.namespace);
+        let release_fut = async {
+            let mut released =
+                match get_if_held(&leases, &self.config.lease_name, &self.config.identity).await {
+                    Ok(Some(existing)) => existing,
+                    Ok(None) => return,
+                    Err(e) => {
+                        log::warn!("leader election: could not read lease before release: {e}");
+                        return;
+                    }
+                };
+            stamp_lease(&mut released, &self.config.lease_name, "", 1);
+            match replace_cas(&leases, &self.config.lease_name, &released).await {
+                Ok(true) => log::info!(
+                    "leader election: released lease {}/{}",
+                    self.config.namespace,
+                    self.config.lease_name
+                ),
+                Ok(false) => log::debug!(
+                    "leader election: lease {}/{} changed before release completed",
+                    self.config.namespace,
+                    self.config.lease_name
+                ),
+                Err(e) => log::warn!("leader election: failed to release lease: {e}"),
+            }
+        };
+
+        if tokio::time::timeout(RELEASE_LEASE_TIMEOUT, release_fut)
+            .await
+            .is_err()
+        {
+            log::warn!(
+                "leader election: timed out releasing lease {}/{}",
+                self.config.namespace,
+                self.config.lease_name
+            );
+        }
+    }
+
+    /// Remove any stale `minkgw.dev/leader` labels on sibling controller Pods and
+    /// set `minkgw.dev/leader: "true"` on the active leader Pod.
+    pub async fn sync_label(&self) -> Result<(), kube::Error> {
+        match sync_leader_pod_label_inner(&self.client, &self.config).await {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.metrics.inc_label_sync_errors();
+                Err(err)
             }
         }
-    });
+    }
 
-    (leader_rx, handle)
+    /// Remove `minkgw.dev/leader` from the active Pod during shutdown or leadership loss
+    /// using the default timeout (`LABEL_CLEANUP_TIMEOUT`).
+    pub async fn clear_label(&self) {
+        self.clear_label_with_timeout(LABEL_CLEANUP_TIMEOUT).await;
+    }
+
+    /// Remove `minkgw.dev/leader` from the active Pod with a caller-specified timeout.
+    pub async fn clear_label_with_timeout(&self, timeout: Duration) {
+        let Some((pod_name, pod_selector)) = self.config.leader_label_target() else {
+            return;
+        };
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.config.namespace);
+        let pp = PatchParams {
+            field_manager: Some(FIELD_MANAGER.to_string()),
+            ..Default::default()
+        };
+
+        let cleanup = async {
+            for attempt in 0..2 {
+                let self_pod = match pods.get(pod_name).await {
+                    Ok(pod) => pod,
+                    Err(e) if api_code(&e) == Some(404) => {
+                        log::debug!(
+                            "leader election: pod {}/{} already absent while clearing {} label",
+                            self.config.namespace,
+                            pod_name,
+                            LEADER_LABEL_KEY
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        self.metrics.inc_label_sync_errors();
+                        log::warn!(
+                            "leader election: failed to inspect pod {}/{} before clearing {} label: {}",
+                            self.config.namespace,
+                            pod_name,
+                            LEADER_LABEL_KEY,
+                            e
+                        );
+                        return;
+                    }
+                };
+
+                if !pod_matches_equality_selector(&self_pod, pod_selector) {
+                    log::warn!(
+                        "leader election: pod {}/{} does not match selector '{}'; skipping {} cleanup",
+                        self.config.namespace,
+                        pod_name,
+                        pod_selector,
+                        LEADER_LABEL_KEY
+                    );
+                    return;
+                }
+
+                // Issue the RV-conditioned clear unconditionally (even if GET did
+                // not yet show the label) so a cancelled in-flight sync PATCH that
+                // commits after this GET triggers 409 Conflict and gets cleared.
+                let mut metadata = serde_json::json!({
+                    "labels": {
+                        LEADER_LABEL_KEY: serde_json::Value::Null
+                    }
+                });
+                if let Some(rv) = self_pod.metadata.resource_version.as_deref() {
+                    metadata["resourceVersion"] = serde_json::json!(rv);
+                }
+                let clear_patch = serde_json::json!({ "metadata": metadata });
+
+                match pods
+                    .patch(pod_name, &pp, &Patch::Strategic(&clear_patch))
+                    .await
+                {
+                    Ok(_) => {
+                        log::info!(
+                            "leader election: cleared {} label from pod {}/{}",
+                            LEADER_LABEL_KEY,
+                            self.config.namespace,
+                            pod_name
+                        );
+                        return;
+                    }
+                    Err(e) if api_code(&e) == Some(404) => {
+                        log::debug!(
+                            "leader election: pod {}/{} already absent while clearing {} label",
+                            self.config.namespace,
+                            pod_name,
+                            LEADER_LABEL_KEY
+                        );
+                        return;
+                    }
+                    Err(e) if api_code(&e) == Some(409) && attempt == 0 => {
+                        log::debug!(
+                            "leader election: conflict clearing {} label on pod {}/{}; retrying once",
+                            LEADER_LABEL_KEY,
+                            self.config.namespace,
+                            pod_name
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        self.metrics.inc_label_sync_errors();
+                        log::warn!(
+                            "leader election: failed to clear {} label from pod {}/{}: {}",
+                            LEADER_LABEL_KEY,
+                            self.config.namespace,
+                            pod_name,
+                            e
+                        );
+                        return;
+                    }
+                }
+            }
+        };
+
+        if tokio::time::timeout(timeout, cleanup).await.is_err() {
+            self.metrics.inc_label_sync_errors();
+            log::warn!(
+                "leader election: timed out clearing {} label from pod {}/{}",
+                LEADER_LABEL_KEY,
+                self.config.namespace,
+                pod_name
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1080,250 +1101,10 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    fn test_cfg(identity: &str) -> LeaderElectionConfig {
-        LeaderElectionConfig {
-            lease_name: DEFAULT_LEASE_NAME.to_string(),
-            namespace: "minkgw-system".to_string(),
-            identity: identity.to_string(),
-            pod_name: None,
-            pod_selector: None,
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    enum StallMode {
-        None,
-        StallAllGets,
-        StallPutsAfter {
-            commit_delay: Duration,
-            response_delay: Duration,
-            stall_after_commits: usize,
-        },
-        DelayFirstPutThenStallAll {
-            commit_delay: Duration,
-            response_delay: Duration,
-        },
-    }
-
-    struct MockLeaseState {
-        live: Option<serde_json::Value>,
-        next_rv: u64,
-        put_count: usize,
-        commit_count: usize,
-        conflict_count: usize,
-        stall: StallMode,
-        conflict_next_put: bool,
-    }
-
-    impl MockLeaseState {
-        fn new(initial: Option<serde_json::Value>) -> Arc<Mutex<Self>> {
-            Arc::new(Mutex::new(Self {
-                live: initial,
-                next_rv: 10,
-                put_count: 0,
-                commit_count: 0,
-                conflict_count: 0,
-                stall: StallMode::None,
-                conflict_next_put: false,
-            }))
-        }
-    }
-
-    fn mock_lease_client(state: Arc<Mutex<MockLeaseState>>) -> kube::Client {
-        use kube::client::Body;
-
-        let svc = tower::service_fn(move |req: http::Request<Body>| {
-            let state = Arc::clone(&state);
-            async move {
-                let method = req.method().clone();
-                let path = req.uri().path().to_string();
-
-                let json_resp = |status: u16, val: &serde_json::Value| {
-                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                        http::Response::builder()
-                            .status(status)
-                            .header("content-type", "application/json")
-                            .body(Body::from(serde_json::to_vec(val).unwrap()))
-                            .unwrap(),
-                    )
-                };
-
-                if path == "/apis/coordination.k8s.io/v1/namespaces/minkgw-system/leases"
-                    && method == http::Method::POST
-                {
-                    let bytes = req.into_body().collect_bytes().await.unwrap();
-                    let mut obj: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                    let mut guard = state.lock().unwrap();
-                    if guard.live.is_some() {
-                        guard.conflict_count += 1;
-                        return json_resp(
-                            409,
-                            &serde_json::json!({
-                                "kind": "Status",
-                                "apiVersion": "v1",
-                                "status": "Failure",
-                                "reason": "AlreadyExists",
-                                "code": 409
-                            }),
-                        );
-                    }
-                    guard.next_rv += 1;
-                    let rv = guard.next_rv.to_string();
-                    obj["metadata"]["resourceVersion"] = serde_json::json!(rv);
-                    obj["metadata"]["namespace"] = serde_json::json!("minkgw-system");
-                    guard.live = Some(obj.clone());
-                    return json_resp(201, &obj);
-                }
-
-                if path
-                    == "/apis/coordination.k8s.io/v1/namespaces/minkgw-system/leases/minkgw-controller"
-                {
-                    if method == http::Method::GET {
-                        let stall = state.lock().unwrap().stall;
-                        if matches!(stall, StallMode::StallAllGets) {
-                            std::future::pending::<()>().await;
-                        }
-                        let guard = state.lock().unwrap();
-                        if let Some(ref obj) = guard.live {
-                            return json_resp(200, obj);
-                        }
-                        return json_resp(
-                            404,
-                            &serde_json::json!({
-                                "kind": "Status",
-                                "apiVersion": "v1",
-                                "status": "Failure",
-                                "reason": "NotFound",
-                                "code": 404
-                            }),
-                        );
-                    }
-
-                    if method == http::Method::PUT {
-                        let bytes = req.into_body().collect_bytes().await.unwrap();
-                        let mut obj: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                        let (stall, prior_commits) = {
-                            let mut guard = state.lock().unwrap();
-                            guard.put_count += 1;
-                            (guard.stall, guard.commit_count)
-                        };
-
-                        let (commit_delay, response_delay) = match stall {
-                            StallMode::StallPutsAfter {
-                                commit_delay,
-                                response_delay,
-                                stall_after_commits,
-                            } => {
-                                if prior_commits >= stall_after_commits {
-                                    std::future::pending::<()>().await;
-                                    unreachable!()
-                                }
-                                (commit_delay, response_delay)
-                            }
-                            StallMode::DelayFirstPutThenStallAll {
-                                commit_delay,
-                                response_delay,
-                            } => {
-                                if prior_commits >= 1 {
-                                    std::future::pending::<()>().await;
-                                    unreachable!()
-                                }
-                                (commit_delay, response_delay)
-                            }
-                            _ => (Duration::ZERO, Duration::ZERO),
-                        };
-
-                        if !commit_delay.is_zero() {
-                            tokio::time::sleep(commit_delay).await;
-                        }
-
-                        let resp_obj = {
-                            let mut guard = state.lock().unwrap();
-                            if guard.conflict_next_put {
-                                guard.conflict_next_put = false;
-                                guard.conflict_count += 1;
-                                return json_resp(
-                                    409,
-                                    &serde_json::json!({
-                                        "kind": "Status",
-                                        "apiVersion": "v1",
-                                        "status": "Failure",
-                                        "reason": "Conflict",
-                                        "code": 409
-                                    }),
-                                );
-                            }
-                            let sent_rv = obj
-                                .pointer("/metadata/resourceVersion")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let current_rv = guard
-                                .live
-                                .as_ref()
-                                .and_then(|l| l.pointer("/metadata/resourceVersion"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            if sent_rv != current_rv {
-                                guard.conflict_count += 1;
-                                return json_resp(
-                                    409,
-                                    &serde_json::json!({
-                                        "kind": "Status",
-                                        "apiVersion": "v1",
-                                        "status": "Failure",
-                                        "message": format!("stale rv {sent_rv} != {current_rv}"),
-                                        "reason": "Conflict",
-                                        "code": 409
-                                    }),
-                                );
-                            }
-                            guard.next_rv += 1;
-                            let next_rv = guard.next_rv.to_string();
-                            obj["metadata"]["resourceVersion"] = serde_json::json!(next_rv);
-                            guard.commit_count += 1;
-                            guard.live = Some(obj.clone());
-                            obj
-                        };
-
-                        if response_delay > commit_delay {
-                            tokio::time::sleep(response_delay - commit_delay).await;
-                        }
-                        return json_resp(200, &resp_obj);
-                    }
-                }
-
-                panic!("unexpected Lease API request: {method} {path}");
-            }
-        });
-
-        kube::Client::new(svc, "minkgw-system")
-    }
-
-    fn make_lease(
-        holder: &str,
-        renew_time: Timestamp,
-        transitions: i32,
-        rv: &str,
-    ) -> serde_json::Value {
-        serde_json::json!({
-            "apiVersion": "coordination.k8s.io/v1",
-            "kind": "Lease",
-            "metadata": {
-                "name": "minkgw-controller",
-                "namespace": "minkgw-system",
-                "resourceVersion": rv
-            },
-            "spec": {
-                "holderIdentity": holder,
-                "acquireTime": renew_time.to_string(),
-                "renewTime": renew_time.to_string(),
-                "leaseDurationSeconds": LEASE_DURATION_SECONDS,
-                "leaseTransitions": transitions
-            }
-        })
-    }
+    use crate::test_support::{
+        MISMATCHED_KEY_PEM, MockLeaseState, StallMode, http_get, json_response, make_lease,
+        mock_lease_client, pod_json, status_error, test_leader_config,
+    };
 
     #[test]
     fn test_config_defaults() {
@@ -1590,18 +1371,17 @@ mod tests {
             let client = mock_lease_client(Arc::clone(&state));
             let metrics = Arc::new(LeaderMetrics::default());
             metrics.set_is_leader(true);
-            let shutdown = ShutdownToken::new();
-            let acquired_at = tokio::time::Instant::now();
-
-            let (mut leader_lost_rx, renewal_handle) = spawn_renewal_task_with_options(
+            let elector = LeaderElector::with_options(
                 client,
-                &test_cfg("leader-a"),
-                acquired_at,
-                ShutdownToken::new(),
-                shutdown.clone(),
+                test_leader_config("leader-a", false),
                 LeaseTiming::default(),
                 Arc::clone(&metrics),
             );
+            let shutdown = CancellationToken::new();
+            let acquired_at = tokio::time::Instant::now();
+
+            let (mut leader_lost_rx, renewal_handle) =
+                elector.spawn_renewal(acquired_at, CancellationToken::new(), shutdown.clone());
 
             // At t = 9.9s (just before RENEW_DEADLINE_SECS = 10s), still leader.
             tokio::time::advance(Duration::from_millis(9_900)).await;
@@ -1638,46 +1418,37 @@ mod tests {
 
         let metrics_a = Arc::new(LeaderMetrics::default());
         let health_a = Arc::new(ControllerHealth::new());
-        let shutdown_a = ShutdownToken::new();
-
-        // Part 1: Delayed-success initial acquire_lease (t=0s start -> t=2s commit -> t=9s 200 OK -> t=10s fence).
-        let health_b = Arc::new(ControllerHealth::new());
-        let shutdown_b = ShutdownToken::new();
-        let metrics_b = Arc::new(LeaderMetrics::default());
-
-        let t0 = tokio::time::Instant::now();
-        let cfg_a = test_cfg("leader-a");
-        let acquired_a = acquire_lease_with_options(
-            client_a.clone(),
-            &cfg_a,
-            Arc::clone(&health_a),
-            shutdown_a.clone(),
-            None,
+        let shutdown_a = CancellationToken::new();
+        let elector_a = LeaderElector::with_options(
+            client_a,
+            test_leader_config("leader-a", false),
             LeaseTiming::default(),
-            &metrics_a,
+            Arc::clone(&metrics_a),
         );
 
-        let client_b_for_task = client_b.clone();
+        // Part 1: Delayed-success initial acquire (t=0s start -> t=2s commit -> t=9s 200 OK -> t=10s fence).
+        let health_b = Arc::new(ControllerHealth::new());
+        let shutdown_b = CancellationToken::new();
+        let metrics_b = Arc::new(LeaderMetrics::default());
+        let elector_b = LeaderElector::with_options(
+            client_b,
+            test_leader_config("standby-b", false),
+            LeaseTiming::default(),
+            Arc::clone(&metrics_b),
+        );
+
+        let t0 = tokio::time::Instant::now();
+        let acquired_a = elector_a.acquire(Arc::clone(&health_a), shutdown_a.clone(), None);
+
         let standby_task = tokio::spawn(async move {
-            let cfg_b = test_cfg("standby-b");
-            let acquired_b = acquire_lease_with_options(
-                client_b_for_task,
-                &cfg_b,
-                health_b,
-                shutdown_b,
-                None,
-                LeaseTiming::default(),
-                &metrics_b,
-            )
-            .await
-            .unwrap();
+            let acquired_b = elector_b.acquire(health_b, shutdown_b, None).await.unwrap();
             (acquired_b, tokio::time::Instant::now())
         });
 
         let acquired_a_at = acquired_a.await.unwrap().acquired_at;
         assert_eq!(
             acquired_a_at, t0,
-            "acquire_lease must anchor at attempt_started (t=0s)"
+            "acquire must anchor at attempt_started (t=0s)"
         );
         assert!(metrics_a.is_leader());
         assert_eq!(metrics_a.lease_transitions(), 1);
@@ -1689,15 +1460,8 @@ mod tests {
 
         // Spawn Leader A's renewal task using anchored acquired_a_at = t0.
         // Next deadline is t0 + 10s = t10! Subsequent PUTs stall.
-        let (mut leader_lost_rx, renewal_handle) = spawn_renewal_task_with_options(
-            client_a,
-            &test_cfg("leader-a"),
-            acquired_a_at,
-            ShutdownToken::new(),
-            shutdown_a,
-            LeaseTiming::default(),
-            Arc::clone(&metrics_a),
-        );
+        let (mut leader_lost_rx, renewal_handle) =
+            elector_a.spawn_renewal(acquired_a_at, CancellationToken::new(), shutdown_a);
 
         // At t = 9.9s Leader A has not fenced yet.
         tokio::time::advance(Duration::from_millis(900)).await;
@@ -1765,19 +1529,18 @@ mod tests {
         let client_a = mock_lease_client(Arc::clone(&state));
         let metrics_a = Arc::new(LeaderMetrics::default());
         metrics_a.set_is_leader(true);
-        let shutdown_a = ShutdownToken::new();
+        let shutdown_a = CancellationToken::new();
+        let elector_a = LeaderElector::with_options(
+            client_a,
+            test_leader_config("leader-a", false),
+            LeaseTiming::default(),
+            metrics_a,
+        );
 
         // Start Leader A renewal loop with retry=2s and deadline=10s.
         let t0 = tokio::time::Instant::now();
-        let (mut leader_lost_rx, renewal_handle) = spawn_renewal_task_with_options(
-            client_a,
-            &test_cfg("leader-a"),
-            t0,
-            ShutdownToken::new(),
-            shutdown_a,
-            LeaseTiming::default(),
-            Arc::clone(&metrics_a),
-        );
+        let (mut leader_lost_rx, renewal_handle) =
+            elector_a.spawn_renewal(t0, CancellationToken::new(), shutdown_a);
 
         // First renew starts at t = 2s, commits at t = 4s, returns 200 OK at t = 9s (< t0 + 10s deadline).
         // Advance in 1s steps so the t=2s wake, t=4s commit, and t=9s reply run at exact virtual instants.
@@ -1820,10 +1583,22 @@ mod tests {
 
         let health_b = Arc::new(ControllerHealth::new());
         let health_c = Arc::new(ControllerHealth::new());
-        let shutdown_b = ShutdownToken::new();
-        let shutdown_c = ShutdownToken::new();
+        let shutdown_b = CancellationToken::new();
+        let shutdown_c = CancellationToken::new();
         let metrics_b = Arc::new(LeaderMetrics::default());
         let metrics_c = Arc::new(LeaderMetrics::default());
+        let elector_b = LeaderElector::with_options(
+            client_b,
+            test_leader_config("standby-b", false),
+            LeaseTiming::default(),
+            metrics_b,
+        );
+        let elector_c = LeaderElector::with_options(
+            client_c,
+            test_leader_config("standby-c", false),
+            LeaseTiming::default(),
+            metrics_c,
+        );
 
         // Advance leader renewTime every 4s while keeping its timestamp 30s behind local wall clock!
         let state_renew = Arc::clone(&state);
@@ -1840,33 +1615,9 @@ mod tests {
         });
 
         let h_b = Arc::clone(&health_b);
-        let task_b = tokio::spawn(async move {
-            let cfg_b = test_cfg("standby-b");
-            acquire_lease_with_options(
-                client_b,
-                &cfg_b,
-                h_b,
-                shutdown_b,
-                None,
-                LeaseTiming::default(),
-                &metrics_b,
-            )
-            .await
-        });
+        let task_b = tokio::spawn(async move { elector_b.acquire(h_b, shutdown_b, None).await });
         let h_c = Arc::clone(&health_c);
-        let task_c = tokio::spawn(async move {
-            let cfg_c = test_cfg("standby-c");
-            acquire_lease_with_options(
-                client_c,
-                &cfg_c,
-                h_c,
-                shutdown_c,
-                None,
-                LeaseTiming::default(),
-                &metrics_c,
-            )
-            .await
-        });
+        let task_c = tokio::spawn(async move { elector_c.acquire(h_c, shutdown_c, None).await });
 
         // Drive through 12s while leader-a renews every 4s with skewed timestamps.
         for _ in 0..12 {
@@ -1929,28 +1680,22 @@ mod tests {
 
     #[tokio::test]
     async fn test_d_interruptible_acquire_tls_preflight_and_409_cas_conflicts() {
-        // 1. Interruptible standby acquire_lease exits cleanly on ShutdownToken
+        // 1. Interruptible standby acquire exits cleanly on CancellationToken
         let ts = Timestamp::now();
         let state = MockLeaseState::new(Some(make_lease("leader-a", ts, 0, "10")));
         let client = mock_lease_client(Arc::clone(&state));
         let health = Arc::new(ControllerHealth::new());
-        let shutdown = ShutdownToken::new();
-        let metrics = LeaderMetrics::default();
+        let shutdown = CancellationToken::new();
+        let elector = LeaderElector::with_options(
+            client,
+            test_leader_config("standby-1", false),
+            LeaseTiming::default(),
+            Arc::new(LeaderMetrics::default()),
+        );
 
         let shutdown_trigger = shutdown.clone();
         let h_clone = Arc::clone(&health);
-        let jh = tokio::spawn(async move {
-            acquire_lease_with_options(
-                client,
-                &test_cfg("standby-1"),
-                h_clone,
-                shutdown,
-                None,
-                LeaseTiming::default(),
-                &metrics,
-            )
-            .await
-        });
+        let jh = tokio::spawn(async move { elector.acquire(h_clone, shutdown, None).await });
 
         // Standby flips standby_ready=true quickly on first poll
         for _ in 0..20 {
@@ -1965,7 +1710,7 @@ mod tests {
         shutdown_trigger.cancel();
         let res = tokio::time::timeout(Duration::from_millis(200), jh)
             .await
-            .expect("interruptible acquire_lease must stop promptly on shutdown")
+            .expect("interruptible acquire must stop promptly on shutdown")
             .unwrap();
         assert!(res.is_none());
         assert!(start.elapsed() < Duration::from_millis(200));
@@ -1979,26 +1724,21 @@ mod tests {
         let tls_state = MockLeaseState::new(None);
         let tls_client = mock_lease_client(Arc::clone(&tls_state));
         let tls_health = Arc::new(ControllerHealth::new());
-        let tls_shutdown = ShutdownToken::new();
+        let tls_shutdown = CancellationToken::new();
         let tls_shutdown_trig = tls_shutdown.clone();
-        let tls_metrics = LeaderMetrics::default();
+        let tls_elector = LeaderElector::with_options(
+            tls_client,
+            test_leader_config("leader-bad-tls", false),
+            LeaseTiming {
+                lease_duration_secs: 15,
+                renew_deadline: Duration::from_secs(2),
+                retry_period: Duration::from_millis(20),
+            },
+            Arc::new(LeaderMetrics::default()),
+        );
         let h2 = Arc::clone(&tls_health);
-        let tls_handle = tokio::spawn(async move {
-            acquire_lease_with_options(
-                tls_client,
-                &test_cfg("leader-bad-tls"),
-                h2,
-                tls_shutdown,
-                bad_tls,
-                LeaseTiming {
-                    lease_duration_secs: 15,
-                    renew_deadline: Duration::from_secs(2),
-                    retry_period: Duration::from_millis(20),
-                },
-                &tls_metrics,
-            )
-            .await
-        });
+        let tls_handle =
+            tokio::spawn(async move { tls_elector.acquire(h2, tls_shutdown, bad_tls).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!tls_health.is_ready());
         assert!(tls_state.lock().unwrap().live.is_none());
@@ -2061,10 +1801,11 @@ mod tests {
         assert_eq!(renew_state.lock().unwrap().conflict_count, 1);
 
         // 3d: voluntary release uses CAS replace (PUT) and clears holderIdentity="" + duration=1
-        release_lease(
+        LeaderElector::new(
             mock_lease_client(Arc::clone(&renew_state)),
-            &test_cfg("self"),
+            test_leader_config("self", false),
         )
+        .release()
         .await;
         let final_lease = renew_state.lock().unwrap().live.clone().unwrap();
         assert_eq!(final_lease["spec"]["holderIdentity"], "");
@@ -2100,26 +1841,15 @@ mod tests {
                 if method == http::Method::GET
                     && path == "/api/v1/namespaces/minkgw-system/pods/ctrl-self"
                 {
-                    let self_pod = serde_json::json!({
-                        "apiVersion": "v1",
-                        "kind": "Pod",
-                        "metadata": {
-                            "name": "ctrl-self",
-                            "namespace": "minkgw-system",
-                            "resourceVersion": "42",
-                            "labels": {
-                                "app.kubernetes.io/name": "minkgw",
-                                "app.kubernetes.io/component": "controller"
-                            }
-                        }
-                    });
-                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                        http::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/json")
-                            .body(Body::from(serde_json::to_vec(&self_pod).unwrap()))
-                            .unwrap(),
+                    let self_pod = pod_json(
+                        "ctrl-self",
+                        Some("42"),
+                        Some(serde_json::json!({
+                            "app.kubernetes.io/name": "minkgw",
+                            "app.kubernetes.io/component": "controller"
+                        })),
                     );
+                    return json_response(200, &self_pod);
                 }
 
                 if method == http::Method::GET && path == "/api/v1/namespaces/minkgw-system/pods" {
@@ -2129,39 +1859,27 @@ mod tests {
                         "kind": "PodList",
                         "metadata": { "resourceVersion": "1" },
                         "items": [
-                            {
-                                "apiVersion": "v1",
-                                "kind": "Pod",
-                                "metadata": {
-                                    "name": "ctrl-stale",
-                                    "namespace": "minkgw-system",
-                                    "labels": {
-                                        "app.kubernetes.io/name": "minkgw",
-                                        "app.kubernetes.io/component": "controller",
-                                        "minkgw.dev/leader": "true"
-                                    }
-                                }
-                            },
-                            {
-                                "apiVersion": "v1",
-                                "kind": "Pod",
-                                "metadata": {
-                                    "name": "ctrl-self",
-                                    "namespace": "minkgw-system",
-                                    "labels": {
-                                        "app.kubernetes.io/name": "minkgw",
-                                        "app.kubernetes.io/component": "controller",
-                                        "minkgw.dev/leader": "true"
-                                    }
-                                }
-                            }
+                            pod_json(
+                                "ctrl-stale",
+                                None,
+                                Some(serde_json::json!({
+                                    "app.kubernetes.io/name": "minkgw",
+                                    "app.kubernetes.io/component": "controller",
+                                    "minkgw.dev/leader": "true"
+                                })),
+                            ),
+                            pod_json(
+                                "ctrl-self",
+                                None,
+                                Some(serde_json::json!({
+                                    "app.kubernetes.io/name": "minkgw",
+                                    "app.kubernetes.io/component": "controller",
+                                    "minkgw.dev/leader": "true"
+                                })),
+                            ),
                         ]
                     });
-                    return Ok(http::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/json")
-                        .body(Body::from(serde_json::to_vec(&list).unwrap()))
-                        .unwrap());
+                    return json_response(200, &list);
                 }
 
                 if method == http::Method::PATCH {
@@ -2180,34 +1898,21 @@ mod tests {
                         content_type,
                         body,
                     });
-                    let pod_resp = serde_json::json!({
-                        "apiVersion": "v1",
-                        "kind": "Pod",
-                        "metadata": { "name": pod_name, "namespace": "minkgw-system" }
-                    });
-                    return Ok(http::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/json")
-                        .body(Body::from(serde_json::to_vec(&pod_resp).unwrap()))
-                        .unwrap());
+                    return json_response(200, &pod_json(&pod_name, None, None));
                 }
 
                 panic!("unexpected API request: {method} {path}?{query}");
             }
         });
 
-        let client = kube::Client::new(svc, "minkgw-system");
-        let cfg = LeaderElectionConfig {
-            lease_name: DEFAULT_LEASE_NAME.into(),
-            namespace: "minkgw-system".into(),
-            identity: "ctrl-self".into(),
-            pod_name: Some("ctrl-self".into()),
-            pod_selector: Some(
-                "app.kubernetes.io/name=minkgw,app.kubernetes.io/component=controller".into(),
-            ),
-        };
+        let mut cfg = test_leader_config("ctrl-self", true);
+        cfg.pod_selector =
+            Some("app.kubernetes.io/name=minkgw,app.kubernetes.io/component=controller".into());
 
-        sync_leader_pod_label(&client, &cfg).await.unwrap();
+        LeaderElector::new(kube::Client::new(svc, "minkgw-system"), cfg)
+            .sync_label()
+            .await
+            .unwrap();
 
         let qs = list_queries.lock().unwrap();
         assert_eq!(qs.len(), 1);
@@ -2280,24 +1985,14 @@ mod tests {
                 if method == http::Method::GET
                     && path == "/api/v1/namespaces/minkgw-system/pods/ctrl-self"
                 {
-                    let self_pod = serde_json::json!({
-                        "apiVersion": "v1",
-                        "kind": "Pod",
-                        "metadata": {
-                            "name": "ctrl-self",
-                            "namespace": "minkgw-system",
-                            "labels": {
-                                "app.kubernetes.io/component": "controller"
-                            }
-                        }
-                    });
-                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                        http::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/json")
-                            .body(Body::from(serde_json::to_vec(&self_pod).unwrap()))
-                            .unwrap(),
+                    let self_pod = pod_json(
+                        "ctrl-self",
+                        None,
+                        Some(serde_json::json!({
+                            "app.kubernetes.io/component": "controller"
+                        })),
                     );
+                    return json_response(200, &self_pod);
                 }
 
                 if method == http::Method::GET && path == "/api/v1/namespaces/minkgw-system/pods" {
@@ -2305,67 +2000,47 @@ mod tests {
                         "apiVersion": "v1",
                         "kind": "PodList",
                         "metadata": { "resourceVersion": "1" },
-                        "items": [
-                            {
-                                "apiVersion": "v1",
-                                "kind": "Pod",
-                                "metadata": {
-                                    "name": "ctrl-stale",
-                                    "namespace": "minkgw-system",
-                                    "labels": {
-                                        "app.kubernetes.io/component": "controller",
-                                        "minkgw.dev/leader": "true"
-                                    }
-                                }
-                            }
-                        ]
+                        "items": [pod_json(
+                            "ctrl-stale",
+                            None,
+                            Some(serde_json::json!({
+                                "app.kubernetes.io/component": "controller",
+                                "minkgw.dev/leader": "true"
+                            })),
+                        )]
                     });
-                    return Ok(http::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/json")
-                        .body(Body::from(serde_json::to_vec(&list).unwrap()))
-                        .unwrap());
+                    return json_response(200, &list);
                 }
 
                 if method == http::Method::PATCH {
-                    patch_paths_srv.lock().unwrap().push(path.clone());
-                    let err_status = serde_json::json!({
-                        "kind": "Status",
-                        "apiVersion": "v1",
-                        "status": "Failure",
-                        "reason": "InternalError",
-                        "message": "simulated sibling patch failure",
-                        "code": 500
-                    });
-                    return Ok(http::Response::builder()
-                        .status(500)
-                        .header("content-type", "application/json")
-                        .body(Body::from(serde_json::to_vec(&err_status).unwrap()))
-                        .unwrap());
+                    patch_paths_srv.lock().unwrap().push(path);
+                    return json_response(
+                        500,
+                        &status_error(500, "InternalError", "simulated sibling patch failure"),
+                    );
                 }
 
                 panic!("unexpected API request: {method} {path}");
             }
         });
 
-        let client = kube::Client::new(svc, "minkgw-system");
-        let cfg = LeaderElectionConfig {
-            lease_name: DEFAULT_LEASE_NAME.into(),
-            namespace: "minkgw-system".into(),
-            identity: "ctrl-self".into(),
-            pod_name: Some("ctrl-self".into()),
-            pod_selector: Some("app.kubernetes.io/component=controller".into()),
-        };
+        let metrics = Arc::new(LeaderMetrics::default());
+        let elector = LeaderElector::with_options(
+            kube::Client::new(svc, "minkgw-system"),
+            test_leader_config("ctrl-self", true),
+            LeaseTiming::default(),
+            Arc::clone(&metrics),
+        );
 
-        let before_errs = LEADER_METRICS.label_sync_errors();
-        let err = sync_leader_pod_label(&client, &cfg)
+        let err = elector
+            .sync_label()
             .await
             .expect_err("sibling patch failure must fail sync");
         assert!(
             matches!(err, kube::Error::Api(ref ae) if ae.code == 500),
             "expected API 500 error, got {err:?}"
         );
-        assert!(LEADER_METRICS.label_sync_errors() > before_errs);
+        assert_eq!(metrics.label_sync_errors(), 1);
         let paths = patch_paths.lock().unwrap();
         assert_eq!(
             paths.as_slice(),
@@ -2413,8 +2088,9 @@ mod tests {
                 pod_name,
                 pod_selector,
             };
-            sync_leader_pod_label(&client, &cfg).await.unwrap();
-            clear_leader_pod_label(&client, &cfg).await;
+            let elector = LeaderElector::new(client.clone(), cfg);
+            elector.sync_label().await.unwrap();
+            elector.clear_label().await;
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
@@ -2446,41 +2122,22 @@ mod tests {
                     {
                         match mode {
                             Mode::MissingSelf => {
-                                let status = serde_json::json!({
-                                    "kind": "Status",
-                                    "apiVersion": "v1",
-                                    "status": "Failure",
-                                    "reason": "NotFound",
-                                    "code": 404
-                                });
-                                return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                                    http::Response::builder()
-                                        .status(404)
-                                        .header("content-type", "application/json")
-                                        .body(Body::from(serde_json::to_vec(&status).unwrap()))
-                                        .unwrap(),
+                                return json_response(
+                                    404,
+                                    &status_error(404, "NotFound", "pod not found"),
                                 );
                             }
                             Mode::MismatchedSelf => {
-                                let pod = serde_json::json!({
-                                    "apiVersion": "v1",
-                                    "kind": "Pod",
-                                    "metadata": {
-                                        "name": "ctrl-self",
-                                        "namespace": "minkgw-system",
-                                        "resourceVersion": "99",
-                                        "labels": {
-                                            "app.kubernetes.io/component": "controller",
-                                            "app.kubernetes.io/instance": "other-release",
-                                            "minkgw.dev/leader": "true"
-                                        }
-                                    }
-                                });
-                                return Ok(http::Response::builder()
-                                    .status(200)
-                                    .header("content-type", "application/json")
-                                    .body(Body::from(serde_json::to_vec(&pod).unwrap()))
-                                    .unwrap());
+                                let pod = pod_json(
+                                    "ctrl-self",
+                                    Some("99"),
+                                    Some(serde_json::json!({
+                                        "app.kubernetes.io/component": "controller",
+                                        "app.kubernetes.io/instance": "other-release",
+                                        "minkgw.dev/leader": "true"
+                                    })),
+                                );
+                                return json_response(200, &pod);
                             }
                         }
                     }
@@ -2489,19 +2146,14 @@ mod tests {
                 }
             });
 
-            let client = kube::Client::new(svc, "minkgw-system");
-            let cfg = LeaderElectionConfig {
-                lease_name: DEFAULT_LEASE_NAME.into(),
-                namespace: "minkgw-system".into(),
-                identity: "ctrl-self".into(),
-                pod_name: Some("ctrl-self".into()),
-                pod_selector: Some(
-                    "app.kubernetes.io/instance=minkgw,app.kubernetes.io/component=controller"
-                        .into(),
-                ),
-            };
+            let mut cfg = test_leader_config("ctrl-self", true);
+            cfg.pod_selector = Some(
+                "app.kubernetes.io/instance=minkgw,app.kubernetes.io/component=controller".into(),
+            );
+            let elector = LeaderElector::new(kube::Client::new(svc, "minkgw-system"), cfg);
 
-            let err = sync_leader_pod_label(&client, &cfg)
+            let err = elector
+                .sync_label()
                 .await
                 .expect_err("missing or mismatched self pod must fail before touching siblings");
             match mode {
@@ -2513,7 +2165,7 @@ mod tests {
                 }
             }
 
-            clear_leader_pod_label(&client, &cfg).await;
+            elector.clear_label().await;
 
             assert_eq!(
                 requests.lock().unwrap().as_slice(),
@@ -2546,42 +2198,17 @@ mod tests {
                 if method == http::Method::GET {
                     let g = get_calls_srv.fetch_add(1, Ordering::SeqCst);
                     if g < 2 {
-                        let pod = serde_json::json!({
-                            "apiVersion": "v1",
-                            "kind": "Pod",
-                            "metadata": {
-                                "name": "ctrl-0",
-                                "namespace": "minkgw-system",
-                                "resourceVersion": "7",
-                                "labels": {
-                                    "app.kubernetes.io/component": "controller",
-                                    "minkgw.dev/leader": "true"
-                                }
-                            }
-                        });
-                        return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                            http::Response::builder()
-                                .status(200)
-                                .header("content-type", "application/json")
-                                .body(Body::from(serde_json::to_vec(&pod).unwrap()))
-                                .unwrap(),
+                        let pod = pod_json(
+                            "ctrl-0",
+                            Some("7"),
+                            Some(serde_json::json!({
+                                "app.kubernetes.io/component": "controller",
+                                "minkgw.dev/leader": "true"
+                            })),
                         );
-                    } else {
-                        return Ok(http::Response::builder()
-                            .status(404)
-                            .header("content-type", "application/json")
-                            .body(Body::from(
-                                serde_json::to_vec(&serde_json::json!({
-                                    "kind": "Status",
-                                    "apiVersion": "v1",
-                                    "status": "Failure",
-                                    "reason": "NotFound",
-                                    "code": 404
-                                }))
-                                .unwrap(),
-                            ))
-                            .unwrap());
+                        return json_response(200, &pod);
                     }
+                    return json_response(404, &status_error(404, "NotFound", "pod gone"));
                 }
 
                 let n = patch_calls_srv.fetch_add(1, Ordering::SeqCst);
@@ -2598,165 +2225,58 @@ mod tests {
                 );
 
                 if n == 0 {
-                    Ok(http::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/json")
-                        .body(Body::from(
-                            serde_json::to_vec(&serde_json::json!({
-                                "apiVersion": "v1",
-                                "kind": "Pod",
-                                "metadata": { "name": "ctrl-0", "namespace": "minkgw-system" }
-                            }))
-                            .unwrap(),
-                        ))
-                        .unwrap())
+                    json_response(200, &pod_json("ctrl-0", None, None))
                 } else {
-                    Ok(http::Response::builder()
-                        .status(404)
-                        .header("content-type", "application/json")
-                        .body(Body::from(
-                            serde_json::to_vec(&serde_json::json!({
-                                "kind": "Status",
-                                "apiVersion": "v1",
-                                "status": "Failure",
-                                "reason": "NotFound",
-                                "code": 404
-                            }))
-                            .unwrap(),
-                        ))
-                        .unwrap())
+                    json_response(404, &status_error(404, "NotFound", "pod gone"))
                 }
             }
         });
 
-        let client = kube::Client::new(svc, "minkgw-system");
-        let cfg = LeaderElectionConfig {
-            lease_name: DEFAULT_LEASE_NAME.into(),
-            namespace: "minkgw-system".into(),
-            identity: "ctrl-0".into(),
-            pod_name: Some("ctrl-0".into()),
-            pod_selector: Some("app.kubernetes.io/component=controller".into()),
-        };
+        let elector = LeaderElector::new(
+            kube::Client::new(svc, "minkgw-system"),
+            test_leader_config("ctrl-0", true),
+        );
 
-        clear_leader_pod_label(&client, &cfg).await;
-        clear_leader_pod_label(&client, &cfg).await;
-        clear_leader_pod_label(&client, &cfg).await;
+        elector.clear_label().await;
+        elector.clear_label().await;
+        elector.clear_label().await;
         assert_eq!(get_calls.load(Ordering::SeqCst), 3);
         assert_eq!(patch_calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test(start_paused = true)]
     async fn try_renew_put_404_fences_immediately_without_wait() {
-        use kube::client::Body;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let put_count = Arc::new(AtomicUsize::new(0));
-        let created = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let put_count_srv = Arc::clone(&put_count);
-        let created_srv = Arc::clone(&created);
-
-        let svc = tower::service_fn(move |req: http::Request<Body>| {
-            let put_count = Arc::clone(&put_count_srv);
-            let created = Arc::clone(&created_srv);
-            async move {
-                let method = req.method().clone();
-                if method == http::Method::POST {
-                    created.store(true, Ordering::SeqCst);
-                    let lease = make_lease("leader-a", Timestamp::now(), 0, "10");
-                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                        http::Response::builder()
-                            .status(201)
-                            .header("content-type", "application/json")
-                            .body(Body::from(serde_json::to_vec(&lease).unwrap()))
-                            .unwrap(),
-                    );
-                }
-
-                if method == http::Method::GET {
-                    if !created.load(Ordering::SeqCst) {
-                        return Ok(http::Response::builder()
-                            .status(404)
-                            .header("content-type", "application/json")
-                            .body(Body::from(
-                                serde_json::to_vec(&serde_json::json!({
-                                    "kind": "Status",
-                                    "apiVersion": "v1",
-                                    "status": "Failure",
-                                    "reason": "NotFound",
-                                    "code": 404
-                                }))
-                                .unwrap(),
-                            ))
-                            .unwrap());
-                    }
-                    let lease = make_lease("leader-a", Timestamp::now(), 0, "10");
-                    return Ok(http::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/json")
-                        .body(Body::from(serde_json::to_vec(&lease).unwrap()))
-                        .unwrap());
-                }
-
-                if method == http::Method::PUT {
-                    put_count.fetch_add(1, Ordering::SeqCst);
-                    return Ok(http::Response::builder()
-                        .status(404)
-                        .header("content-type", "application/json")
-                        .body(Body::from(
-                            serde_json::to_vec(&serde_json::json!({
-                                "kind": "Status",
-                                "apiVersion": "v1",
-                                "status": "Failure",
-                                "reason": "NotFound",
-                                "code": 404
-                            }))
-                            .unwrap(),
-                        ))
-                        .unwrap());
-                }
-
-                panic!("unexpected method {method}");
-            }
-        });
-
-        let client = kube::Client::new(svc, "minkgw-system");
-        let cfg = test_cfg("leader-a");
+        let state = MockLeaseState::new(None);
+        state.lock().unwrap().put_status_override = Some(404);
+        let client = mock_lease_client(Arc::clone(&state));
         let health = Arc::new(ControllerHealth::new());
-        let shutdown = ShutdownToken::new();
+        let shutdown = CancellationToken::new();
         let metrics = Arc::new(LeaderMetrics::default());
-
-        let acq = acquire_lease_with_options(
-            client.clone(),
-            &cfg,
-            Arc::clone(&health),
-            shutdown.clone(),
-            None,
-            LeaseTiming::default(),
-            &metrics,
-        )
-        .await
-        .expect("should acquire initially");
-        assert!(metrics.is_leader());
-
-        let (mut leader_lost_rx, renewal_handle) = spawn_renewal_task_with_options(
+        let elector = LeaderElector::with_options(
             client,
-            &cfg,
-            acq.acquired_at,
-            ShutdownToken::new(),
-            shutdown.clone(),
+            test_leader_config("leader-a", false),
             LeaseTiming::default(),
             Arc::clone(&metrics),
         );
 
+        let acq = elector
+            .acquire(health, shutdown.clone(), None)
+            .await
+            .expect("should acquire initially");
+        assert!(metrics.is_leader());
+
+        let (mut leader_lost_rx, renewal_handle) =
+            elector.spawn_renewal(acq.acquired_at, CancellationToken::new(), shutdown);
+
         tokio::time::advance(Duration::from_millis(1_900)).await;
         tokio::task::yield_now().await;
         assert!(*leader_lost_rx.borrow());
-        assert_eq!(put_count.load(Ordering::SeqCst), 0);
+        assert_eq!(state.lock().unwrap().put_count, 0);
 
         tokio::time::advance(Duration::from_millis(200)).await;
         leader_lost_rx.changed().await.unwrap();
         assert!(!*leader_lost_rx.borrow());
-        assert_eq!(put_count.load(Ordering::SeqCst), 1);
+        assert_eq!(state.lock().unwrap().put_count, 1);
         assert!(!metrics.is_leader());
         assert_eq!(metrics.lease_transitions(), 2);
         assert_eq!(metrics.renew_errors(), 0);
@@ -2764,27 +2284,16 @@ mod tests {
         renewal_handle.await.unwrap();
     }
 
-    async fn read_http_status_line(addr: std::net::SocketAddr, path: &str) -> String {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-        stream.write_all(req.as_bytes()).await.unwrap();
-        let mut buf = String::new();
-        stream.read_to_string(&mut buf).await.unwrap();
-        buf.lines().next().unwrap_or("").to_string()
-    }
-
     async fn wait_http_status(addr: std::net::SocketAddr, path: &str, expected_code: &str) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
-            let line = read_http_status_line(addr, path).await;
-            if line.contains(expected_code) {
+            let (status, _) = http_get(addr, path).await;
+            if status.contains(expected_code) {
                 return;
             }
             if tokio::time::Instant::now() >= deadline {
                 panic!(
-                    "timed out waiting for {path} to return {expected_code}, last status: {line}"
+                    "timed out waiting for {path} to return {expected_code}, last status: {status}"
                 );
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
@@ -2793,130 +2302,56 @@ mod tests {
 
     #[tokio::test]
     async fn standby_health_probes_reflect_lease_observation_errors_and_timeouts() {
-        use kube::client::Body;
-        use std::sync::atomic::{AtomicU8, Ordering};
-
         // 0 = held lease 200, 1 = API 500 error, 2 = stalled GET timeout
-        let mode = Arc::new(AtomicU8::new(0));
-        let mode_srv = Arc::clone(&mode);
-
-        let svc = tower::service_fn(move |_req: http::Request<Body>| {
-            let mode = Arc::clone(&mode_srv);
-            async move {
-                match mode.load(Ordering::SeqCst) {
-                    0 => {
-                        let lease = make_lease("other-leader", Timestamp::now(), 1, "10");
-                        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                            http::Response::builder()
-                                .status(200)
-                                .header("content-type", "application/json")
-                                .body(Body::from(serde_json::to_vec(&lease).unwrap()))
-                                .unwrap(),
-                        )
-                    }
-                    1 => Ok(http::Response::builder()
-                        .status(500)
-                        .header("content-type", "application/json")
-                        .body(Body::from(
-                            serde_json::to_vec(&serde_json::json!({
-                                "kind": "Status",
-                                "apiVersion": "v1",
-                                "status": "Failure",
-                                "reason": "InternalError",
-                                "code": 500
-                            }))
-                            .unwrap(),
-                        ))
-                        .unwrap()),
-                    _ => {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                        let lease = make_lease("other-leader", Timestamp::now(), 1, "10");
-                        Ok(http::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/json")
-                            .body(Body::from(serde_json::to_vec(&lease).unwrap()))
-                            .unwrap())
-                    }
-                }
-            }
-        });
-
-        let client = kube::Client::new(svc, "minkgw-system");
-        let cfg = test_cfg("standby-pod");
+        let state =
+            MockLeaseState::new(Some(make_lease("other-leader", Timestamp::now(), 1, "10")));
+        let mode = Arc::clone(&state.lock().unwrap().get_mode);
+        let elector = LeaderElector::with_options(
+            mock_lease_client(state),
+            test_leader_config("standby-pod", false),
+            LeaseTiming {
+                renew_deadline: Duration::from_millis(120),
+                retry_period: Duration::from_millis(30),
+                ..LeaseTiming::default()
+            },
+            Arc::new(LeaderMetrics::default()),
+        );
         let health = Arc::new(ControllerHealth::new());
-        let shutdown = ShutdownToken::new();
-        let metrics = Arc::new(LeaderMetrics::default());
-        let timing = LeaseTiming {
-            renew_deadline: Duration::from_millis(120),
-            retry_period: Duration::from_millis(30),
-            ..LeaseTiming::default()
-        };
+        let shutdown = CancellationToken::new();
 
         let (health_addr, health_handle) =
             crate::health::spawn_health_server("127.0.0.1:0", Arc::clone(&health))
                 .await
                 .unwrap();
 
-        let acq_client = client.clone();
         let acq_health = Arc::clone(&health);
         let acq_shutdown = shutdown.clone();
-        let acq_metrics = Arc::clone(&metrics);
-        let acq_handle = tokio::spawn(async move {
-            acquire_lease_with_options(
-                acq_client,
-                &cfg,
-                acq_health,
-                acq_shutdown,
-                None,
-                timing,
-                &acq_metrics,
-            )
-            .await
-        });
+        let acq_handle =
+            tokio::spawn(async move { elector.acquire(acq_health, acq_shutdown, None).await });
 
         // 1. Held lease -> /readyz 200 and /healthz 200.
         wait_http_status(health_addr, "/readyz", "200").await;
-        assert!(
-            read_http_status_line(health_addr, "/healthz")
-                .await
-                .contains("200")
-        );
+        assert!(http_get(health_addr, "/healthz").await.0.contains("200"));
 
         // 2. API 500 -> /readyz 503 while /healthz stays 200.
         mode.store(1, Ordering::SeqCst);
         wait_http_status(health_addr, "/readyz", "503").await;
-        assert!(
-            read_http_status_line(health_addr, "/healthz")
-                .await
-                .contains("200")
-        );
+        assert!(http_get(health_addr, "/healthz").await.0.contains("200"));
 
         // 3. Recovery -> /readyz 200.
         mode.store(0, Ordering::SeqCst);
         wait_http_status(health_addr, "/readyz", "200").await;
-        assert!(
-            read_http_status_line(health_addr, "/healthz")
-                .await
-                .contains("200")
-        );
+        assert!(http_get(health_addr, "/healthz").await.0.contains("200"));
 
         // 4. Stalled GET timeout -> /readyz 503 while /healthz stays 200.
         mode.store(2, Ordering::SeqCst);
         wait_http_status(health_addr, "/readyz", "503").await;
-        assert!(
-            read_http_status_line(health_addr, "/healthz")
-                .await
-                .contains("200")
-        );
+        assert!(http_get(health_addr, "/healthz").await.0.contains("200"));
 
         // 5. Recovery -> /readyz 200.
         mode.store(0, Ordering::SeqCst);
         wait_http_status(health_addr, "/readyz", "200").await;
-        assert!(
-            read_http_status_line(health_addr, "/healthz")
-                .await
-                .contains("200")
-        );
+        assert!(http_get(health_addr, "/healthz").await.0.contains("200"));
 
         shutdown.cancel();
         let res = acq_handle.await.unwrap();
@@ -2953,14 +2388,22 @@ mod tests {
             crate::reconcilers::gateway::tests::TEST_CERT_PEM,
         )
         .unwrap();
-        std::fs::write(&key_path, crate::health::tests::MISMATCHED_KEY_PEM).unwrap();
+        std::fs::write(&key_path, MISMATCHED_KEY_PEM).unwrap();
 
         let state = MockLeaseState::new(None);
-        let client = mock_lease_client(Arc::clone(&state));
         let health = Arc::new(ControllerHealth::new());
-        let shutdown = ShutdownToken::new();
+        let shutdown = CancellationToken::new();
         let shutdown_trig = shutdown.clone();
-        let metrics = LeaderMetrics::default();
+        let elector = LeaderElector::with_options(
+            mock_lease_client(Arc::clone(&state)),
+            test_leader_config("bad-tls-pair", false),
+            LeaseTiming {
+                lease_duration_secs: 15,
+                renew_deadline: Duration::from_secs(2),
+                retry_period: Duration::from_millis(20),
+            },
+            Arc::new(LeaderMetrics::default()),
+        );
         let h_clone = Arc::clone(&health);
         let tls_paths = Some(GrpcTlsPaths {
             cert: cert_path.to_string_lossy().into_owned(),
@@ -2968,22 +2411,8 @@ mod tests {
             ca: None,
         });
 
-        let handle = tokio::spawn(async move {
-            acquire_lease_with_options(
-                client,
-                &test_cfg("bad-tls-pair"),
-                h_clone,
-                shutdown,
-                tls_paths,
-                LeaseTiming {
-                    lease_duration_secs: 15,
-                    renew_deadline: Duration::from_secs(2),
-                    retry_period: Duration::from_millis(20),
-                },
-                &metrics,
-            )
-            .await
-        });
+        let handle =
+            tokio::spawn(async move { elector.acquire(h_clone, shutdown, tls_paths).await });
 
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
@@ -3021,13 +2450,7 @@ mod tests {
                         "kind": "PodList",
                         "items": []
                     });
-                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                        http::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/json")
-                            .body(Body::from(serde_json::to_vec(&list).unwrap()))
-                            .unwrap(),
-                    );
+                    return json_response(200, &list);
                 }
 
                 if method == http::Method::GET
@@ -3035,23 +2458,14 @@ mod tests {
                 {
                     let g = gets_srv.fetch_add(1, Ordering::SeqCst);
                     let rv = if g == 0 { "5" } else { "6" };
-                    let pod = serde_json::json!({
-                        "apiVersion": "v1",
-                        "kind": "Pod",
-                        "metadata": {
-                            "name": "ctrl-self",
-                            "namespace": "minkgw-system",
-                            "resourceVersion": rv,
-                            "labels": {
-                                "app.kubernetes.io/component": "controller"
-                            }
-                        }
-                    });
-                    return Ok(http::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/json")
-                        .body(Body::from(serde_json::to_vec(&pod).unwrap()))
-                        .unwrap());
+                    let pod = pod_json(
+                        "ctrl-self",
+                        Some(rv),
+                        Some(serde_json::json!({
+                            "app.kubernetes.io/component": "controller"
+                        })),
+                    );
+                    return json_response(200, &pod);
                 }
 
                 if method == http::Method::PATCH
@@ -3069,57 +2483,26 @@ mod tests {
                             body.pointer("/metadata/resourceVersion"),
                             Some(&serde_json::json!("5"))
                         );
-                        return Ok(http::Response::builder()
-                            .status(409)
-                            .header("content-type", "application/json")
-                            .body(Body::from(
-                                serde_json::to_vec(&serde_json::json!({
-                                    "kind": "Status",
-                                    "apiVersion": "v1",
-                                    "status": "Failure",
-                                    "reason": "Conflict",
-                                    "code": 409
-                                }))
-                                .unwrap(),
-                            ))
-                            .unwrap());
+                        return json_response(409, &status_error(409, "Conflict", "stale rv"));
                     }
                     assert_eq!(
                         body.pointer("/metadata/resourceVersion"),
                         Some(&serde_json::json!("6"))
                     );
-                    return Ok(http::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/json")
-                        .body(Body::from(
-                            serde_json::to_vec(&serde_json::json!({
-                                "apiVersion": "v1",
-                                "kind": "Pod",
-                                "metadata": {
-                                    "name": "ctrl-self",
-                                    "namespace": "minkgw-system",
-                                    "resourceVersion": "7"
-                                }
-                            }))
-                            .unwrap(),
-                        ))
-                        .unwrap());
+                    return json_response(200, &pod_json("ctrl-self", Some("7"), None));
                 }
 
                 panic!("unexpected Pod request: {method} {path}");
             }
         });
 
-        let client = kube::Client::new(svc, "minkgw-system");
-        let cfg = LeaderElectionConfig {
-            lease_name: DEFAULT_LEASE_NAME.into(),
-            namespace: "minkgw-system".into(),
-            identity: "ctrl-self".into(),
-            pod_name: Some("ctrl-self".into()),
-            pod_selector: Some("app.kubernetes.io/component=controller".into()),
-        };
-
-        sync_leader_pod_label(&client, &cfg).await.unwrap();
+        LeaderElector::new(
+            kube::Client::new(svc, "minkgw-system"),
+            test_leader_config("ctrl-self", true),
+        )
+        .sync_label()
+        .await
+        .unwrap();
         assert_eq!(self_gets.load(Ordering::SeqCst), 2);
         assert_eq!(self_patches.load(Ordering::SeqCst), 2);
     }
@@ -3144,38 +2527,24 @@ mod tests {
                 if method == http::Method::GET {
                     let g = gets_srv.fetch_add(1, Ordering::SeqCst);
                     let pod = if g == 0 {
-                        serde_json::json!({
-                            "apiVersion": "v1",
-                            "kind": "Pod",
-                            "metadata": {
-                                "name": "ctrl-0",
-                                "namespace": "minkgw-system",
-                                "resourceVersion": "7",
-                                "labels": { "app.kubernetes.io/component": "controller" }
-                            }
-                        })
+                        pod_json(
+                            "ctrl-0",
+                            Some("7"),
+                            Some(
+                                serde_json::json!({ "app.kubernetes.io/component": "controller" }),
+                            ),
+                        )
                     } else {
-                        serde_json::json!({
-                            "apiVersion": "v1",
-                            "kind": "Pod",
-                            "metadata": {
-                                "name": "ctrl-0",
-                                "namespace": "minkgw-system",
-                                "resourceVersion": "8",
-                                "labels": {
-                                    "app.kubernetes.io/component": "controller",
-                                    "minkgw.dev/leader": "true"
-                                }
-                            }
-                        })
+                        pod_json(
+                            "ctrl-0",
+                            Some("8"),
+                            Some(serde_json::json!({
+                                "app.kubernetes.io/component": "controller",
+                                "minkgw.dev/leader": "true"
+                            })),
+                        )
                     };
-                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                        http::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/json")
-                            .body(Body::from(serde_json::to_vec(&pod).unwrap()))
-                            .unwrap(),
-                    );
+                    return json_response(200, &pod);
                 }
 
                 let p = patches_srv.fetch_add(1, Ordering::SeqCst);
@@ -3190,51 +2559,23 @@ mod tests {
                         body.pointer("/metadata/resourceVersion"),
                         Some(&serde_json::json!("7"))
                     );
-                    Ok(http::Response::builder()
-                        .status(409)
-                        .header("content-type", "application/json")
-                        .body(Body::from(
-                            serde_json::to_vec(&serde_json::json!({
-                                "kind": "Status",
-                                "apiVersion": "v1",
-                                "status": "Failure",
-                                "reason": "Conflict",
-                                "code": 409
-                            }))
-                            .unwrap(),
-                        ))
-                        .unwrap())
+                    json_response(409, &status_error(409, "Conflict", "stale rv"))
                 } else {
                     assert_eq!(
                         body.pointer("/metadata/resourceVersion"),
                         Some(&serde_json::json!("8"))
                     );
-                    Ok(http::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/json")
-                        .body(Body::from(
-                            serde_json::to_vec(&serde_json::json!({
-                                "apiVersion": "v1",
-                                "kind": "Pod",
-                                "metadata": { "name": "ctrl-0", "namespace": "minkgw-system" }
-                            }))
-                            .unwrap(),
-                        ))
-                        .unwrap())
+                    json_response(200, &pod_json("ctrl-0", None, None))
                 }
             }
         });
 
-        let client = kube::Client::new(svc, "minkgw-system");
-        let cfg = LeaderElectionConfig {
-            lease_name: DEFAULT_LEASE_NAME.into(),
-            namespace: "minkgw-system".into(),
-            identity: "ctrl-0".into(),
-            pod_name: Some("ctrl-0".into()),
-            pod_selector: Some("app.kubernetes.io/component=controller".into()),
-        };
-
-        clear_leader_pod_label(&client, &cfg).await;
+        LeaderElector::new(
+            kube::Client::new(svc, "minkgw-system"),
+            test_leader_config("ctrl-0", true),
+        )
+        .clear_label()
+        .await;
         assert_eq!(get_calls.load(Ordering::SeqCst), 2);
         assert_eq!(patch_calls.load(Ordering::SeqCst), 2);
     }

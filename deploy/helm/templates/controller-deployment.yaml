@@ -84,11 +84,7 @@ spec:
               {{- end }}
             {{- $pdb := .Values.dataplane.pdb | default dict }}
             - name: MINKGW_DATAPLANE_PDB_ENABLED
-              {{- if kindIs "invalid" $pdb.enabled }}
-              value: "true"
-              {{- else }}
-              value: {{ include "minkgw.boolValue" (list "dataplane.pdb.enabled" $pdb.enabled) | quote }}
-              {{- end }}
+              value: {{ include "minkgw.boolOrDefault" (list "dataplane.pdb.enabled" $pdb.enabled true) | quote }}
             - name: MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE
               {{- if kindIs "invalid" $pdb.maxUnavailable }}
               value: "1"
@@ -97,11 +93,7 @@ spec:
               {{- end }}
             {{- $ts := .Values.dataplane.topologySpread | default dict }}
             - name: MINKGW_DATAPLANE_TOPOLOGY_SPREAD_ENABLED
-              {{- if kindIs "invalid" $ts.enabled }}
-              value: "true"
-              {{- else }}
-              value: {{ include "minkgw.boolValue" (list "dataplane.topologySpread.enabled" $ts.enabled) | quote }}
-              {{- end }}
+              value: {{ include "minkgw.boolOrDefault" (list "dataplane.topologySpread.enabled" $ts.enabled true) | quote }}
             {{- $when := $ts.whenUnsatisfiable | default "ScheduleAnyway" }}
             {{- if not (kindIs "string" $when) }}
             {{- fail (printf "dataplane.topologySpread.whenUnsatisfiable must be a string (ScheduleAnyway or DoNotSchedule), got %s (%v)" (kindOf $when) $when) }}
@@ -222,6 +214,8 @@ spec:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: ScheduleAnyway
+          matchLabelKeys:
+            - pod-template-hash
           labelSelector:
             matchLabels:
               {{- include "minkgw.selectorLabels" . | nindent 14 }}
