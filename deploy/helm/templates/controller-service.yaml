@@ -15,6 +15,6 @@ spec:
   selector:
     {{- include "minkgw.selectorLabels" . | nindent 4 }}
     app.kubernetes.io/component: controller
-    {{- if .Values.controller.leaderSelector.enabled }}
+    {{- if eq (include "minkgw.controllerLeaderSelectorEnabled" .) "true" }}
     minkgw.dev/leader: "true"
     {{- end }}

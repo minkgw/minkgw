@@ -29,10 +29,23 @@ controller:
   gatewayClassName: minkgw
   controllerName: "github.com/minkgw/minkgw"
   # Route controller Service traffic strictly to the active leader Pod once
-  # all Gateways run Phase 1+ dataplanes. Stage 1 defaults to false while
-  # still publishing the minkgw.dev/leader=true label on promoted leaders.
+  # all Gateways run Phase 1+ dataplanes. Stage 2 defaults to true; set to
+  # false for Stage 1 upgrades from v0.5.0 (automatically selects Recreate).
   leaderSelector:
-    enabled: false
+    enabled: true
+  # Empty defaults automatically to RollingUpdate (maxSurge: 1, maxUnavailable: 0)
+  # when controller.leaderSelector.enabled is true, or Recreate when false.
+  updateStrategy: ""
+  pdb:
+    # null enables PodDisruptionBudget automatically when controller.replicas >= 2.
+    enabled: null
+    minAvailable: 1
+  # Empty defaults to soft hostname spreading when controller.replicas >= 2.
+  topologySpreadConstraints: []
+  affinity: {}
+  nodeSelector: {}
+  tolerations: []
+  priorityClassName: ""
 
 # The controller provisions a dedicated dataplane Deployment, Service and
 # PodDisruptionBudget for every Gateway (owned by the Gateway, garbage-collected

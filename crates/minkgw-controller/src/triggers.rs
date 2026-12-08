@@ -1088,7 +1088,9 @@ mod tests {
         writer.apply_watcher_event(&watcher::Event::InitDone);
         let reader = writer.as_reader();
 
-        let sync = crate::registry::ControllerSync::new("HTTPRoute", reader.clone(), true);
+        let (notifier, ready) = crate::registry::ReflectorReady::pair();
+        notifier.mark_ready();
+        let sync = crate::registry::ControllerSync::new("HTTPRoute", reader.clone(), ready, true);
         let stream = on_events_tracked(&store_, reader, sync.clone(), |event, _| match event {
             Event::Gateway(gw) => vec![ObjectRef::<HTTPRoute>::new("r").within(&gw.namespace)],
             _ => Vec::new(),
