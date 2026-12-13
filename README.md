@@ -3,7 +3,7 @@
 A minimalist Kubernetes Gateway API implementation in Rust, serving traffic on [Rama](https://github.com/plabayo/rama).
 
 <!-- badges -->
-[![Gateway API Conformance](https://img.shields.io/badge/Gateway%20API-v1.7.0%20%C2%B7%20146%2F146-blue)](https://gateway-api.sigs.k8s.io/)
+[![Gateway API Conformance](https://img.shields.io/badge/Gateway%20API-v1.7.0%20%C2%B7%20147%2F147-blue)](https://gateway-api.sigs.k8s.io/)
 [![Tests](https://github.com/minkgw/minkgw/raw/badges/main/tests.svg)](https://github.com/minkgw/minkgw/actions/workflows/ci-checks.yml?query=branch%3Amain)
 [![Coverage](https://github.com/minkgw/minkgw/raw/badges/main/coverage.svg)](https://github.com/minkgw/minkgw/actions/workflows/ci-checks.yml?query=branch%3Amain)
 [![Rust](https://img.shields.io/badge/rust-1.100.1%2B-orange)](https://www.rust-lang.org/)
@@ -87,26 +87,27 @@ curl -H "Host: app.example.com" http://$ADDR/
 
 ## Gateway API Conformance
 
-Gateway API **v1.7.0** (`experimental` channel) across all five conformance profiles (**146/146** tests, 0 failures, 0 skips):
+Gateway API **v1.7.0** (`experimental` channel) across all five conformance profiles (**147/147** tests, 0 failures, 0 skips):
 
 | Profile | Core | Extended |
 |---------|------|----------|
-| HTTP    | 40/40 | 63/63 |
-| GRPC    | 17/17 | 12/12 |
-| TLS     | 21/21 | 17/17 |
-| TCP     | 20/20 | 10/10 |
-| UDP     | 21/21 | 10/10 |
+| HTTP    | 40/40 | 64/64 |
+| GRPC    | 17/17 | 13/13 |
+| TLS     | 21/21 | 18/18 |
+| TCP     | 20/20 | 11/11 |
+| UDP     | 21/21 | 11/11 |
 
-*Per-profile counts overlap (shared Gateway, ReferenceGrant, ListenerSet, and Gateway infrastructure/address tests run in multiple profiles, so the table sums to 231 across profiles vs. 146 distinct tests). "0 skips" means zero skipped tests among claimed features; optional/Mesh features minkgw does not claim (24 optional top-level Go harness cases) are skipped by the Go harness.*
+*Per-profile counts overlap (shared Gateway, ReferenceGrant, ListenerSet, and Gateway infrastructure/address tests run in multiple profiles, so the table sums to 236 across profiles vs. 147 distinct tests). "0 skips" means zero skipped tests among claimed features; optional/Mesh features minkgw does not claim (23 optional top-level Go harness cases) are skipped by the Go harness.*
 
 Extended features covered: HTTPRoute method and query matching, request mirroring (multiple and
 percentage-based, with `BackendTLSPolicy` enforcement), path, host, and per-backend URL rewrite,
 route hostname intersection precedence, request and response header modification (HTTPRoute and
 GRPCRoute), H2C and WebSocket backends, destination port matching, request and backend timeouts,
-redirect status codes, CORS, ListenerSet, Gateway infrastructure metadata, HTTP listener isolation,
-misdirected-request detection, BackendTLSPolicy with SAN validation across HTTPRoute, GRPCRoute, and
-TLSRoute Terminate, frontend and backend mTLS, TLS terminate/passthrough/mixed mode, HTTPRoute retry
-codes and connection-error retries (with request/backend timeouts), TCPRoute, and UDPRoute.
+redirect status codes, CORS, ListenerSet, Gateway infrastructure metadata, Gateway static addresses,
+HTTP listener isolation, misdirected-request detection, BackendTLSPolicy with SAN validation across
+HTTPRoute, GRPCRoute, and TLSRoute Terminate, frontend and backend mTLS, TLS
+terminate/passthrough/mixed mode, HTTPRoute retry codes and connection-error retries (with
+request/backend timeouts), TCPRoute, and UDPRoute.
 
 Conformance runs in-cluster on k3s via `.github/workflows/conformance.yml` against the GHCR OCI
 chart and images (PRs labelled `run-conformance`, manual `workflow_dispatch` with an optional
@@ -148,6 +149,7 @@ helm upgrade --install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.6.0
 | `dataplane.accessLog` | `false` | One log line per request (`minkgw_dataplane::access`) |
 | `dataplane.tracing.endpoint` | `""` | OTLP/gRPC endpoint for OpenTelemetry spans; empty disables tracing |
 | `dataplane.service.type` | `LoadBalancer` | Per-Gateway Service type; use `ClusterIP` on k3d |
+| `dataplane.service.loadBalancerIpAnnotation` | `""` | Optional annotation key on `LoadBalancer` Services for static `Gateway.spec.addresses` IPs (e.g. `metallb.io/loadBalancerIPs`); empty uses `spec.loadBalancerIP` |
 | `dataplane.logLevel` | `info` | `RUST_LOG` |
 | `grpcTls.enabled` | `true` | mTLS on the config stream. The chart generates a CA and controller certificate on first install and keeps them across upgrades; the controller copies the Secret into each Gateway's namespace |
 | `grpcTls.secretName` | `""` | Bring your own Secret (`ca.crt`, `tls.crt`, `tls.key`) instead of the generated one |

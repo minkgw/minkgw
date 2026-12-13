@@ -51,6 +51,10 @@ spec:
               value: "${CONFORMANCE_TIMEOUT}"
             - name: CONFORMANCE_IMPL_VERSION
               value: "${CONFORMANCE_IMPL_VERSION}"
+            - name: CONFORMANCE_USABLE_ADDRESS
+              value: "${CONFORMANCE_USABLE_ADDRESS}"
+            - name: CONFORMANCE_UNUSABLE_ADDRESS
+              value: "${CONFORMANCE_UNUSABLE_ADDRESS}"
           resources:
             requests:
               cpu: 250m

@@ -42,7 +42,11 @@ use crate::status::{api_code, with_write_timeout};
 pub const FIELD_MANAGER: &str = "minkgw-provisioner";
 /// Temporary field manager used to hand off `Deployment.spec.replicas` ownership without deleting it.
 pub const REPLICAS_HANDOFF_FIELD_MANAGER: &str = "minkgw-provisioner-replicas-handoff";
+/// Field manager used when creating a Service with a static `spec.clusterIP` so
+/// `FIELD_MANAGER` never takes SSA ownership of immutable `spec.clusterIP`.
+pub const SERVICE_CREATE_FIELD_MANAGER: &str = "minkgw-provisioner-service-create";
 const MAX_REPLICAS_HANDOFF_ATTEMPTS: usize = 3;
+const MAX_SERVICE_APPLY_ATTEMPTS: usize = 3;
 /// Labels identifying the Gateway an object belongs to.
 pub const LABEL_GATEWAY_NAME: &str = "gateway.minkgw.dev/name";
 pub const LABEL_GATEWAY_NAMESPACE: &str = "gateway.minkgw.dev/namespace";
@@ -80,6 +84,9 @@ pub struct DataplaneTemplate {
     pub service_type: String,
     /// Extra annotations for the per-Gateway Service (cloud LB settings).
     pub service_annotations: BTreeMap<String, String>,
+    /// Optional annotation key used to request static LoadBalancer IPs
+    /// (e.g. `metallb.io/loadBalancerIPs`, `lbipam.cilium.io/ips`).
+    pub load_balancer_ip_annotation: Option<String>,
     /// `host:port` of the controller's gRPC config stream.
     pub controller_addr: String,
     /// Namespace the controller runs in: where `grpc_tls_secret` lives.
@@ -134,6 +141,12 @@ pub struct AutoscalingTemplate {
     pub max_replicas: i32,
     pub target_cpu_utilization_percentage: Option<i32>,
     pub target_memory_utilization_percentage: Option<i32>,
+}
+
+pub(crate) fn parse_load_balancer_ip_annotation(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 pub(crate) fn parse_stale_config_grace_secs(raw: Option<&str>) -> u64 {
@@ -398,6 +411,11 @@ impl DataplaneTemplate {
             service_type: var("MINKGW_DATAPLANE_SERVICE_TYPE")
                 .unwrap_or_else(|| "LoadBalancer".into()),
             service_annotations: kv_list("MINKGW_DATAPLANE_SERVICE_ANNOTATIONS"),
+            load_balancer_ip_annotation: parse_load_balancer_ip_annotation(
+                std::env::var("MINKGW_DATAPLANE_SERVICE_LB_IP_ANNOTATION")
+                    .ok()
+                    .as_deref(),
+            ),
             controller_addr: var("MINKGW_CONTROLLER_ADDR")
                 .unwrap_or_else(|| "minkgw-controller:50051".into()),
             controller_namespace: var("MINKGW_NAMESPACE").unwrap_or_else(|| "minkgw".into()),
@@ -538,6 +556,10 @@ pub enum ProvisionError {
         "dataplane Deployment {namespace}/{name} is missing resourceVersion for replicas handoff"
     )]
     MissingDeploymentResourceVersion { namespace: String, name: String },
+    #[error("dataplane Service {namespace}/{name} is missing uid or resourceVersion preconditions")]
+    MissingServicePreconditions { namespace: String, name: String },
+    #[error("{0}")]
+    AddressNotUsable(String),
 }
 
 /// The Gateway-owned copy of the controller's gRPC TLS Secret: only the three
@@ -598,6 +620,15 @@ pub struct ListenerPort {
     pub protocol: L4Protocol,
 }
 
+/// A parsed, valid static IP address requested in `Gateway.spec.addresses`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestedStaticAddress {
+    /// Exact `value` string from `Gateway.spec.addresses` (preserved for `status.addresses`).
+    pub value: String,
+    /// Parsed canonical IP address for equality checks and Service config.
+    pub ip: std::net::IpAddr,
+}
+
 /// The Gateway facts the builders need.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayRef {
@@ -609,6 +640,63 @@ pub struct GatewayRef {
     /// `spec.infrastructure.labels` / `annotations` to propagate.
     pub infra_labels: BTreeMap<String, String>,
     pub infra_annotations: BTreeMap<String, String>,
+    /// Static IP addresses requested via `Gateway.spec.addresses`.
+    pub static_addresses: Vec<RequestedStaticAddress>,
+}
+
+/// Validate non-empty entries in `Gateway.spec.addresses` against the configured
+/// Service provisioning mode (`ClusterIP`, `LoadBalancer`, or LB IP annotation).
+pub fn resolve_static_addresses(
+    addresses: &[GatewayAddress],
+    tpl: &DataplaneTemplate,
+) -> Result<Vec<RequestedStaticAddress>, String> {
+    let mut out: Vec<RequestedStaticAddress> = Vec::new();
+    for addr in addresses {
+        if addr.value.is_empty() {
+            continue;
+        }
+        let ty = addr.type_.as_deref().unwrap_or("IPAddress");
+        if ty == "Hostname" {
+            return Err(format!(
+                "static Hostname address '{}' cannot be assigned; only static IPAddress values are supported",
+                addr.value
+            ));
+        }
+        if ty != "IPAddress" {
+            return Err(format!("unsupported address type '{}'", ty));
+        }
+        let ip = addr.value.parse::<std::net::IpAddr>().map_err(|_| {
+            format!(
+                "static IPAddress '{}' is not a valid IP address",
+                addr.value
+            )
+        })?;
+        if !out.iter().any(|existing| existing.ip == ip) {
+            out.push(RequestedStaticAddress {
+                value: addr.value.clone(),
+                ip,
+            });
+        }
+    }
+    if out.len() > 1 {
+        let supports_multi_lb = tpl.service_type == "LoadBalancer"
+            && tpl
+                .load_balancer_ip_annotation
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        if !supports_multi_lb {
+            let ips = out
+                .iter()
+                .map(|a| a.value.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "multiple static IPAddresses ({ips}) cannot be assigned to a {} Service without dataplane.service.loadBalancerIpAnnotation",
+                tpl.service_type
+            ));
+        }
+    }
+    Ok(out)
 }
 
 /// Deterministic 64-bit FNV-1a hash used to derive stable, Kubernetes-safe
@@ -815,6 +903,31 @@ fn port_name(p: ListenerPort) -> String {
 pub fn desired_service(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Service {
     let mut annotations = gw.infra_annotations.clone();
     annotations.extend(tpl.service_annotations.clone());
+    let (cluster_ip, load_balancer_ip) = if !gw.static_addresses.is_empty() {
+        if tpl.service_type == "LoadBalancer" {
+            if let Some(key) = tpl
+                .load_balancer_ip_annotation
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let ips = gw
+                    .static_addresses
+                    .iter()
+                    .map(|a| a.ip.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                annotations.insert(key.to_string(), ips);
+                (None, None)
+            } else {
+                (None, gw.static_addresses.first().map(|a| a.ip.to_string()))
+            }
+        } else {
+            (gw.static_addresses.first().map(|a| a.ip.to_string()), None)
+        }
+    } else {
+        (None, None)
+    };
     let ports = service_ports(gw)
         .into_iter()
         .map(|p| ServicePort {
@@ -829,6 +942,8 @@ pub fn desired_service(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Service {
         metadata: metadata_with_name(gw, service_object_name(&gw.name, &gw.uid), annotations),
         spec: Some(ServiceSpec {
             type_: Some(tpl.service_type.clone()),
+            cluster_ip,
+            load_balancer_ip,
             selector: Some(pod_selector(gw)),
             // A Service with no ports is invalid; a Gateway with no accepted
             // listeners still gets an address via a placeholder port so status
@@ -1247,6 +1362,71 @@ pub fn addresses_from_service(svc: &Service) -> Vec<GatewayAddress> {
     out
 }
 
+/// Verify that every requested static IP address is actually assigned on `svc`.
+///
+/// For `LoadBalancer` Services this strictly inspects
+/// `status.loadBalancer.ingress` (never falling back to `spec.clusterIP`) so a
+/// pending or rejected bare-metal/cloud IP assignment reports
+/// `AddressNotUsable` instead of advertising an internal `ClusterIP`.
+pub fn match_static_addresses_on_service(
+    svc: &Service,
+    requested: &[RequestedStaticAddress],
+    service_type: &str,
+) -> Result<Vec<GatewayAddress>, String> {
+    let ns = svc.metadata.namespace.as_deref().unwrap_or("");
+    let name = svc.metadata.name.as_deref().unwrap_or("");
+
+    if service_type == "LoadBalancer" {
+        let assigned: Vec<std::net::IpAddr> = svc
+            .status
+            .as_ref()
+            .and_then(|s| s.load_balancer.as_ref())
+            .and_then(|lb| lb.ingress.as_ref())
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ip.as_deref())
+            .filter_map(|ip| ip.parse::<std::net::IpAddr>().ok())
+            .collect();
+        let missing: Vec<&str> = requested
+            .iter()
+            .filter(|req| !assigned.contains(&req.ip))
+            .map(|req| req.value.as_str())
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "requested static address(es) {} not assigned on LoadBalancer Service {ns}/{name}",
+                missing.join(", ")
+            ));
+        }
+    } else {
+        let assigned = svc
+            .spec
+            .as_ref()
+            .and_then(|s| s.cluster_ip.as_deref())
+            .filter(|ip| !ip.is_empty() && *ip != "None")
+            .and_then(|ip| ip.parse::<std::net::IpAddr>().ok());
+        let missing: Vec<&str> = requested
+            .iter()
+            .filter(|req| assigned != Some(req.ip))
+            .map(|req| req.value.as_str())
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "requested static address(es) {} not assigned as ClusterIP on Service {ns}/{name}",
+                missing.join(", ")
+            ));
+        }
+    }
+
+    Ok(requested
+        .iter()
+        .map(|req| GatewayAddress {
+            type_: Some("IPAddress".into()),
+            value: req.value.clone(),
+        })
+        .collect())
+}
+
 /// Whether the Service is still waiting for a LoadBalancer address.
 /// True once the store has seen at least one ready endpoint for `svc` (from
 /// its EndpointSlices). Until then the Service's ClusterIP is not yet a usable
@@ -1461,10 +1641,152 @@ async fn apply_deployment(
     unreachable!("apply_deployment loop returns on success or final error")
 }
 
+fn is_static_address_api_rejection(err: &kube::Error) -> Option<String> {
+    match err {
+        kube::Error::Api(ae) if ae.code == 422 => {
+            let lower = ae.message.to_ascii_lowercase();
+            if lower.contains("clusterip") || lower.contains("loadbalancerip") {
+                Some(ae.message.clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+async fn apply_service(
+    services: &Api<Service>,
+    ns: &str,
+    svc_name: &str,
+    gw: &GatewayRef,
+    tpl: &DataplaneTemplate,
+    pp: &PatchParams,
+) -> Result<Service, ProvisionError> {
+    let desired = desired_service(gw, tpl);
+    let desired_cluster_ip = desired.spec.as_ref().and_then(|s| s.cluster_ip.clone());
+
+    let Some(wanted_ip_str) = desired_cluster_ip else {
+        return match with_write_timeout(
+            "Gateway Service apply",
+            services.patch(svc_name, pp, &Patch::Apply(desired)),
+        )
+        .await
+        {
+            Ok(svc) => Ok(svc),
+            Err(e) if !gw.static_addresses.is_empty() => {
+                if let Some(msg) = is_static_address_api_rejection(&e) {
+                    Err(ProvisionError::AddressNotUsable(msg))
+                } else {
+                    Err(e.into())
+                }
+            }
+            Err(e) => Err(e.into()),
+        };
+    };
+
+    let wanted_ip = wanted_ip_str.parse::<std::net::IpAddr>().ok();
+    let mut ssa_svc = desired.clone();
+    if let Some(spec) = ssa_svc.spec.as_mut() {
+        spec.cluster_ip = None;
+    }
+
+    for attempt in 0..MAX_SERVICE_APPLY_ATTEMPTS {
+        let existing =
+            with_write_timeout("Gateway Service get", services.get_opt(svc_name)).await?;
+        if let Some(existing) = existing {
+            let existing_ip = existing
+                .spec
+                .as_ref()
+                .and_then(|s| s.cluster_ip.as_deref())
+                .filter(|ip| !ip.is_empty() && *ip != "None")
+                .and_then(|ip| ip.parse::<std::net::IpAddr>().ok());
+            if existing_ip.is_some() && existing_ip == wanted_ip {
+                return Ok(with_write_timeout(
+                    "Gateway Service apply",
+                    services.patch(svc_name, pp, &Patch::Apply(ssa_svc)),
+                )
+                .await?);
+            }
+            if !is_controlled_by_gateway(&existing.metadata, gw) {
+                return Err(ProvisionError::AddressNotUsable(format!(
+                    "Service {ns}/{svc_name} is not owned by Gateway {}/{} and cannot be recreated for static ClusterIP {wanted_ip_str}",
+                    gw.namespace, gw.name
+                )));
+            }
+            let uid = existing
+                .metadata
+                .uid
+                .clone()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| ProvisionError::MissingServicePreconditions {
+                    namespace: ns.to_string(),
+                    name: svc_name.to_string(),
+                })?;
+            let rv = existing
+                .metadata
+                .resource_version
+                .clone()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| ProvisionError::MissingServicePreconditions {
+                    namespace: ns.to_string(),
+                    name: svc_name.to_string(),
+                })?;
+            let dp = DeleteParams::default().preconditions(Preconditions {
+                uid: Some(uid),
+                resource_version: Some(rv),
+            });
+            match with_write_timeout("Gateway Service delete", services.delete(svc_name, &dp)).await
+            {
+                Ok(_) => {}
+                Err(e) if api_code(&e) == Some(404) => {}
+                Err(e)
+                    if matches!(api_code(&e), Some(409 | 412))
+                        && attempt + 1 < MAX_SERVICE_APPLY_ATTEMPTS =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        let create_pp = PostParams {
+            field_manager: Some(SERVICE_CREATE_FIELD_MANAGER.into()),
+            ..Default::default()
+        };
+        match with_write_timeout(
+            "Gateway Service create",
+            services.create(&create_pp, &desired),
+        )
+        .await
+        {
+            Ok(_) => {
+                return Ok(with_write_timeout(
+                    "Gateway Service apply",
+                    services.patch(svc_name, pp, &Patch::Apply(ssa_svc)),
+                )
+                .await?);
+            }
+            Err(e) if api_code(&e) == Some(409) && attempt + 1 < MAX_SERVICE_APPLY_ATTEMPTS => {
+                continue;
+            }
+            Err(e) => {
+                if let Some(msg) = is_static_address_api_rejection(&e) {
+                    return Err(ProvisionError::AddressNotUsable(msg));
+                }
+                return Err(e.into());
+            }
+        }
+    }
+
+    unreachable!("apply_service loop returns on success or final error")
+}
+
 /// Server-side-apply the generated objects for a Gateway and return the
-/// Service as the API server now has it (for address reporting). The TLS
-/// Secret copy is written before the Deployment so the pods never start
-/// against a missing volume.
+/// Service as the API server now has it (for address reporting). The Service is
+/// applied first so an unusable static ClusterIP fails fast without creating
+/// unused dataplane workloads, and the TLS Secret copy is written before the
+/// Deployment so the pods never start against a missing volume.
 pub async fn apply(
     client: &kube::Client,
     gw: &GatewayRef,
@@ -1473,6 +1795,10 @@ pub async fn apply(
     let pp = PatchParams::apply(FIELD_MANAGER).force();
     let ns = gw.namespace.as_str();
     let name = object_name(&gw.name, &gw.uid);
+
+    let svc_name = service_object_name(&gw.name, &gw.uid);
+    let services: Api<Service> = Api::namespaced(client.clone(), ns);
+    let svc = apply_service(&services, ns, &svc_name, gw, tpl, &pp).await?;
 
     if let Some(source_name) = &tpl.grpc_tls_secret {
         let source: Api<Secret> = Api::namespaced(client.clone(), &tpl.controller_namespace);
@@ -1511,13 +1837,7 @@ pub async fn apply(
         cleanup_owned_hpa(&hpas, ns, &name, gw).await?;
     }
 
-    let svc_name = service_object_name(&gw.name, &gw.uid);
-    let services: Api<Service> = Api::namespaced(client.clone(), ns);
-    Ok(with_write_timeout(
-        "Gateway Service apply",
-        services.patch(&svc_name, &pp, &Patch::Apply(desired_service(gw, tpl))),
-    )
-    .await?)
+    Ok(svc)
 }
 
 const MAX_PDB_CLEANUP_ATTEMPTS: usize = 3;
@@ -1638,6 +1958,7 @@ pub fn gateway_ref(gw: &Gateway, ports: Vec<ListenerPort>) -> Option<GatewayRef>
         infra_annotations: infra
             .and_then(|i| i.annotations.clone())
             .unwrap_or_default(),
+        static_addresses: Vec::new(),
     })
 }
 
@@ -1652,6 +1973,7 @@ mod tests {
             replicas: 2,
             service_type: "LoadBalancer".into(),
             service_annotations: BTreeMap::from([("lb/type".to_string(), "nlb".to_string())]),
+            load_balancer_ip_annotation: None,
             controller_addr: "minkgw-controller.minkgw:50051".into(),
             controller_namespace: "minkgw".into(),
             grpc_tls_secret: Some("minkgw-grpc-tls".into()),
@@ -1701,6 +2023,7 @@ mod tests {
             ports: [443, 80, 443, 8080, 0, 9090].into_iter().map(tcp).collect(),
             infra_labels: BTreeMap::from([("team".to_string(), "edge".to_string())]),
             infra_annotations: BTreeMap::from([("note".to_string(), "x".to_string())]),
+            static_addresses: Vec::new(),
         }
     }
 
@@ -4105,5 +4428,696 @@ mod tests {
             err,
             ProvisionError::MissingHpaPreconditions { .. }
         ));
+    }
+
+    #[test]
+    fn parse_load_balancer_ip_annotation_trims_and_ignores_empty() {
+        assert_eq!(parse_load_balancer_ip_annotation(None), None);
+        assert_eq!(parse_load_balancer_ip_annotation(Some("")), None);
+        assert_eq!(parse_load_balancer_ip_annotation(Some("   ")), None);
+        assert_eq!(
+            parse_load_balancer_ip_annotation(Some("  metallb.io/loadBalancerIPs  ")),
+            Some("metallb.io/loadBalancerIPs".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_static_addresses_matrix() {
+        let mut lb_tpl = tpl();
+        lb_tpl.service_type = "LoadBalancer".into();
+        lb_tpl.load_balancer_ip_annotation = None;
+
+        // Empty list and empty-value entries resolve to no static addresses.
+        assert!(resolve_static_addresses(&[], &lb_tpl).unwrap().is_empty());
+        assert!(
+            resolve_static_addresses(
+                &[
+                    GatewayAddress {
+                        type_: Some("IPAddress".into()),
+                        value: String::new(),
+                    },
+                    GatewayAddress {
+                        type_: Some("Hostname".into()),
+                        value: String::new(),
+                    },
+                ],
+                &lb_tpl,
+            )
+            .unwrap()
+            .is_empty()
+        );
+
+        // Single valid IPv4 & uncanonical IPv6 preserve original `value`.
+        let v4 = resolve_static_addresses(
+            &[GatewayAddress {
+                type_: None,
+                value: "10.43.250.10".into(),
+            }],
+            &lb_tpl,
+        )
+        .unwrap();
+        assert_eq!(v4.len(), 1);
+        assert_eq!(v4[0].value, "10.43.250.10");
+        assert_eq!(
+            v4[0].ip,
+            "10.43.250.10".parse::<std::net::IpAddr>().unwrap()
+        );
+
+        let v6_dedup = resolve_static_addresses(
+            &[
+                GatewayAddress {
+                    type_: Some("IPAddress".into()),
+                    value: "2001:0db8::1".into(),
+                },
+                GatewayAddress {
+                    type_: Some("IPAddress".into()),
+                    value: "2001:db8::1".into(),
+                },
+            ],
+            &lb_tpl,
+        )
+        .unwrap();
+        assert_eq!(v6_dedup.len(), 1);
+        assert_eq!(v6_dedup[0].value, "2001:0db8::1");
+
+        // Invalid IP, non-empty Hostname, and unsupported type are rejected.
+        assert!(
+            resolve_static_addresses(
+                &[GatewayAddress {
+                    type_: Some("IPAddress".into()),
+                    value: "not-an-ip".into(),
+                }],
+                &lb_tpl,
+            )
+            .unwrap_err()
+            .contains("not a valid IP")
+        );
+        assert!(
+            resolve_static_addresses(
+                &[GatewayAddress {
+                    type_: Some("Hostname".into()),
+                    value: "gw.example.com".into(),
+                }],
+                &lb_tpl,
+            )
+            .unwrap_err()
+            .contains("Hostname")
+        );
+        assert!(
+            resolve_static_addresses(
+                &[GatewayAddress {
+                    type_: Some("test/fake-invalid-type".into()),
+                    value: "1.2.3.4".into(),
+                }],
+                &lb_tpl,
+            )
+            .unwrap_err()
+            .contains("unsupported address type")
+        );
+
+        // Multiple distinct static IPs fail without LB annotation, under both ClusterIP and default LoadBalancer.
+        let dual = [
+            GatewayAddress {
+                type_: Some("IPAddress".into()),
+                value: "192.0.2.10".into(),
+            },
+            GatewayAddress {
+                type_: Some("IPAddress".into()),
+                value: "2001:db8::10".into(),
+            },
+        ];
+        assert!(
+            resolve_static_addresses(&dual, &lb_tpl)
+                .unwrap_err()
+                .contains("multiple static IPAddresses")
+        );
+        let mut cluster_tpl = tpl();
+        cluster_tpl.service_type = "ClusterIP".into();
+        assert!(
+            resolve_static_addresses(&dual, &cluster_tpl)
+                .unwrap_err()
+                .contains("ClusterIP")
+        );
+
+        // Dual-stack succeeds when LoadBalancer IP annotation key is configured.
+        lb_tpl.load_balancer_ip_annotation = Some("metallb.io/loadBalancerIPs".into());
+        let resolved_dual = resolve_static_addresses(&dual, &lb_tpl).unwrap();
+        assert_eq!(resolved_dual.len(), 2);
+        assert_eq!(resolved_dual[0].value, "192.0.2.10");
+        assert_eq!(resolved_dual[1].value, "2001:db8::10");
+    }
+
+    #[test]
+    fn desired_service_static_address_modes() {
+        let dyn_svc = desired_service(&gw(), &tpl());
+        let dyn_spec = dyn_svc.spec.unwrap();
+        assert_eq!(dyn_spec.cluster_ip, None);
+        assert_eq!(dyn_spec.load_balancer_ip, None);
+
+        // LoadBalancer default: sets spec.loadBalancerIP, leaves clusterIP None.
+        let mut g = gw();
+        g.static_addresses = vec![RequestedStaticAddress {
+            value: "192.0.2.50".into(),
+            ip: "192.0.2.50".parse().unwrap(),
+        }];
+        let lb_svc = desired_service(&g, &tpl());
+        let lb_spec = lb_svc.spec.unwrap();
+        assert_eq!(lb_spec.load_balancer_ip.as_deref(), Some("192.0.2.50"));
+        assert_eq!(lb_spec.cluster_ip, None);
+
+        // LoadBalancer with annotation: sets annotation with comma-separated IPs, clears spec.loadBalancerIP.
+        let mut annot_tpl = tpl();
+        annot_tpl.load_balancer_ip_annotation = Some("lbipam.cilium.io/ips".into());
+        g.static_addresses.push(RequestedStaticAddress {
+            value: "2001:0db8::50".into(),
+            ip: "2001:db8::50".parse().unwrap(),
+        });
+        let annot_svc = desired_service(&g, &annot_tpl);
+        let annot_spec = annot_svc.spec.unwrap();
+        assert_eq!(annot_spec.load_balancer_ip, None);
+        assert_eq!(annot_spec.cluster_ip, None);
+        let annots = annot_svc.metadata.annotations.unwrap();
+        assert_eq!(
+            annots.get("lbipam.cilium.io/ips").map(String::as_str),
+            Some("192.0.2.50,2001:db8::50")
+        );
+        assert_eq!(annots.get("lb/type").map(String::as_str), Some("nlb"));
+
+        // ClusterIP and NodePort: sets spec.clusterIP, leaves loadBalancerIP None.
+        for svc_type in ["ClusterIP", "NodePort"] {
+            let mut cip_tpl = tpl();
+            cip_tpl.service_type = svc_type.into();
+            g.static_addresses.truncate(1);
+            let cip_svc = desired_service(&g, &cip_tpl);
+            let cip_spec = cip_svc.spec.unwrap();
+            assert_eq!(cip_spec.cluster_ip.as_deref(), Some("192.0.2.50"));
+            assert_eq!(cip_spec.load_balancer_ip, None);
+        }
+    }
+
+    #[test]
+    fn match_static_addresses_on_service_matrix() {
+        use k8s_openapi::api::core::v1::{LoadBalancerIngress, LoadBalancerStatus, ServiceStatus};
+
+        let req_v4 = RequestedStaticAddress {
+            value: "192.0.2.50".into(),
+            ip: "192.0.2.50".parse().unwrap(),
+        };
+        let req_v6 = RequestedStaticAddress {
+            value: "2001:0db8::50".into(),
+            ip: "2001:db8::50".parse().unwrap(),
+        };
+
+        // LoadBalancer with ClusterIP only (no LB ingress) must fail (never fall back to ClusterIP).
+        let lb_no_ingress = Service {
+            metadata: ObjectMeta {
+                namespace: Some("infra".into()),
+                name: Some("gw-svc".into()),
+                ..Default::default()
+            },
+            spec: Some(ServiceSpec {
+                type_: Some("LoadBalancer".into()),
+                cluster_ip: Some("192.0.2.50".into()),
+                ..Default::default()
+            }),
+            status: Some(ServiceStatus {
+                load_balancer: Some(LoadBalancerStatus { ingress: None }),
+                ..Default::default()
+            }),
+        };
+        assert!(
+            match_static_addresses_on_service(
+                &lb_no_ingress,
+                std::slice::from_ref(&req_v4),
+                "LoadBalancer",
+            )
+            .is_err()
+        );
+
+        // LoadBalancer with matching ingress (including dual-stack and canonical IPv6 equality) succeeds.
+        let lb_with_ingress = Service {
+            status: Some(ServiceStatus {
+                load_balancer: Some(LoadBalancerStatus {
+                    ingress: Some(vec![
+                        LoadBalancerIngress {
+                            ip: Some("192.0.2.50".into()),
+                            ..Default::default()
+                        },
+                        LoadBalancerIngress {
+                            ip: Some("2001:db8::50".into()),
+                            ..Default::default()
+                        },
+                    ]),
+                }),
+                ..Default::default()
+            }),
+            ..lb_no_ingress.clone()
+        };
+        let matched = match_static_addresses_on_service(
+            &lb_with_ingress,
+            &[req_v4.clone(), req_v6.clone()],
+            "LoadBalancer",
+        )
+        .unwrap();
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[0].value, "192.0.2.50");
+        assert_eq!(matched[1].value, "2001:0db8::50");
+
+        // Partial match on dual-stack fails.
+        let req_missing = RequestedStaticAddress {
+            value: "192.0.2.99".into(),
+            ip: "192.0.2.99".parse().unwrap(),
+        };
+        assert!(
+            match_static_addresses_on_service(
+                &lb_with_ingress,
+                &[req_v4.clone(), req_missing],
+                "LoadBalancer",
+            )
+            .is_err()
+        );
+
+        // ClusterIP matching vs mismatching vs headless "None".
+        let cip_svc = Service {
+            metadata: ObjectMeta {
+                namespace: Some("infra".into()),
+                name: Some("gw-svc".into()),
+                ..Default::default()
+            },
+            spec: Some(ServiceSpec {
+                type_: Some("ClusterIP".into()),
+                cluster_ip: Some("10.43.250.10".into()),
+                ..Default::default()
+            }),
+            status: None,
+        };
+        let req_cip = RequestedStaticAddress {
+            value: "10.43.250.10".into(),
+            ip: "10.43.250.10".parse().unwrap(),
+        };
+        let matched_cip = match_static_addresses_on_service(
+            &cip_svc,
+            std::slice::from_ref(&req_cip),
+            "ClusterIP",
+        )
+        .unwrap();
+        assert_eq!(matched_cip[0].value, "10.43.250.10");
+        assert!(match_static_addresses_on_service(&cip_svc, &[req_v4], "ClusterIP").is_err());
+        let headless = Service {
+            spec: Some(ServiceSpec {
+                cluster_ip: Some("None".into()),
+                ..Default::default()
+            }),
+            ..cip_svc
+        };
+        assert!(match_static_addresses_on_service(&headless, &[req_cip], "ClusterIP").is_err());
+    }
+
+    #[tokio::test]
+    async fn apply_static_cluster_ip_lifecycle_and_errors() {
+        use kube::client::Body;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Debug)]
+        enum SvcAction {
+            Get,
+            Create {
+                field_manager: String,
+                cluster_ip: Option<String>,
+            },
+            Patch {
+                field_manager: String,
+                cluster_ip: Option<String>,
+                load_balancer_ip: Option<String>,
+            },
+            Delete {
+                uid: Option<String>,
+                rv: Option<String>,
+            },
+        }
+
+        #[derive(Default)]
+        struct MockState {
+            live_svc: Option<serde_json::Value>,
+            next_create_status_err: Option<(u16, String)>,
+            service_actions: Vec<SvcAction>,
+            other_resource_writes: Vec<String>,
+            next_rv: u64,
+        }
+
+        let mut t = tpl();
+        t.service_type = "ClusterIP".into();
+        t.grpc_tls_secret = None;
+        t.pdb_enabled = false;
+
+        let mut g = gw();
+        g.static_addresses = vec![RequestedStaticAddress {
+            value: "10.43.250.10".into(),
+            ip: "10.43.250.10".parse().unwrap(),
+        }];
+        let expected_svc_name = service_object_name(&g.name, &g.uid);
+
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let state_cb = Arc::clone(&state);
+        let svc_name_cb = expected_svc_name.clone();
+
+        let svc_fn = tower::service_fn(move |req: http::Request<Body>| {
+            let state_cb = Arc::clone(&state_cb);
+            let svc_name_cb = svc_name_cb.clone();
+            async move {
+                let method = req.method().clone();
+                let uri = req.uri().clone();
+                let path = uri.path().to_string();
+                let query = uri.query().unwrap_or("").to_string();
+                let body_bytes = req.into_body().collect_bytes().await.unwrap();
+
+                let field_manager = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("fieldManager="))
+                    .unwrap_or("")
+                    .to_string();
+
+                if path.contains("/services") {
+                    let mut st = state_cb.lock().unwrap();
+                    if method == http::Method::GET && path.ends_with(&svc_name_cb) {
+                        st.service_actions.push(SvcAction::Get);
+                        return match st.live_svc.clone() {
+                            Some(obj) => Ok::<_, std::convert::Infallible>(
+                                http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/json")
+                                    .body(Body::from(serde_json::to_vec(&obj).unwrap()))
+                                    .unwrap(),
+                            ),
+                            None => Ok(http::Response::builder()
+                                .status(404)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "NotFound",
+                                        "code": 404
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap()),
+                        };
+                    }
+
+                    if method == http::Method::POST {
+                        let mut val: serde_json::Value =
+                            serde_json::from_slice(&body_bytes).unwrap();
+                        let cip = val
+                            .pointer("/spec/clusterIP")
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned);
+                        st.service_actions.push(SvcAction::Create {
+                            field_manager,
+                            cluster_ip: cip,
+                        });
+                        if let Some((code, msg)) = st.next_create_status_err.take() {
+                            return Ok(http::Response::builder()
+                                .status(code)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "Invalid",
+                                        "message": msg,
+                                        "code": code
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap());
+                        }
+                        st.next_rv += 1;
+                        val["metadata"]["uid"] = serde_json::json!("svc-uid-1");
+                        val["metadata"]["resourceVersion"] =
+                            serde_json::json!(st.next_rv.to_string());
+                        st.live_svc = Some(val.clone());
+                        return Ok(http::Response::builder()
+                            .status(201)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                            .unwrap());
+                    }
+
+                    if method == http::Method::PATCH {
+                        let val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                        let cip = val
+                            .pointer("/spec/clusterIP")
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned);
+                        let lb_ip = val
+                            .pointer("/spec/loadBalancerIP")
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned);
+                        st.service_actions.push(SvcAction::Patch {
+                            field_manager,
+                            cluster_ip: cip,
+                            load_balancer_ip: lb_ip,
+                        });
+                        let mut resp_obj = st.live_svc.clone().unwrap_or_else(|| val.clone());
+                        if let Some(ip) = val.pointer("/spec/clusterIP") {
+                            resp_obj["spec"]["clusterIP"] = ip.clone();
+                        }
+                        if let Some(lb) = val.pointer("/spec/loadBalancerIP") {
+                            resp_obj["spec"]["loadBalancerIP"] = lb.clone();
+                        }
+                        st.next_rv += 1;
+                        resp_obj["metadata"]["resourceVersion"] =
+                            serde_json::json!(st.next_rv.to_string());
+                        st.live_svc = Some(resp_obj.clone());
+                        return Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&resp_obj).unwrap()))
+                            .unwrap());
+                    }
+
+                    if method == http::Method::DELETE {
+                        let dp: serde_json::Value = if body_bytes.is_empty() {
+                            serde_json::json!({})
+                        } else {
+                            serde_json::from_slice(&body_bytes).unwrap()
+                        };
+                        let uid = dp
+                            .pointer("/preconditions/uid")
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned);
+                        let rv = dp
+                            .pointer("/preconditions/resourceVersion")
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned);
+                        st.service_actions.push(SvcAction::Delete { uid, rv });
+                        st.live_svc = None;
+                        return Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Success"
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap());
+                    }
+                }
+
+                if path.contains("/poddisruptionbudgets")
+                    || path.contains("/horizontalpodautoscalers")
+                {
+                    if method == http::Method::GET {
+                        return Ok(http::Response::builder()
+                            .status(404)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Failure",
+                                    "reason": "NotFound",
+                                    "code": 404
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap());
+                    }
+                    state_cb
+                        .lock()
+                        .unwrap()
+                        .other_resource_writes
+                        .push(format!("{method} {path}"));
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body_bytes))
+                        .unwrap());
+                }
+
+                // Deployments PATCH
+                state_cb
+                    .lock()
+                    .unwrap()
+                    .other_resource_writes
+                    .push(format!("{method} {path}"));
+                Ok(http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body_bytes))
+                    .unwrap())
+            }
+        });
+
+        let client = kube::Client::new(svc_fn, "infra");
+
+        // 1. 422 mentioning clusterIP maps to AddressNotUsable and performs no Deployment writes.
+        state.lock().unwrap().next_create_status_err = Some((
+            422,
+            "Service \"gw\" is invalid: spec.clusterIPs[0]: Invalid value: \"198.51.100.1\": provided IP is not in the valid range".into(),
+        ));
+        let err = apply(&client, &g, &t).await.unwrap_err();
+        assert!(matches!(err, ProvisionError::AddressNotUsable(ref m) if m.contains("clusterIP")));
+        assert!(
+            state.lock().unwrap().other_resource_writes.is_empty(),
+            "failed static Service apply must not provision Deployment/PDB/HPA"
+        );
+        state.lock().unwrap().service_actions.clear();
+
+        // 2. Unrelated 422 (not mentioning clusterIP/loadBalancerIP) remains ProvisionError::Kube.
+        state.lock().unwrap().next_create_status_err = Some((
+            422,
+            "Service is invalid: spec.ports[0]: invalid port".into(),
+        ));
+        let err = apply(&client, &g, &t).await.unwrap_err();
+        assert!(matches!(err, ProvisionError::Kube(_)));
+        state.lock().unwrap().service_actions.clear();
+
+        // 3. Initial create uses SERVICE_CREATE_FIELD_MANAGER with clusterIP, then SSA PATCH with FIELD_MANAGER and cluster_ip == None.
+        let svc = apply(&client, &g, &t).await.unwrap();
+        assert_eq!(
+            svc.spec.unwrap().cluster_ip.as_deref(),
+            Some("10.43.250.10")
+        );
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.service_actions.len(), 3);
+            assert!(matches!(st.service_actions[0], SvcAction::Get));
+            assert!(matches!(
+                &st.service_actions[1],
+                SvcAction::Create { field_manager, cluster_ip }
+                    if field_manager == SERVICE_CREATE_FIELD_MANAGER
+                        && cluster_ip.as_deref() == Some("10.43.250.10")
+            ));
+            assert!(matches!(
+                &st.service_actions[2],
+                SvcAction::Patch { field_manager, cluster_ip, .. }
+                    if field_manager == FIELD_MANAGER && cluster_ip.is_none()
+            ));
+            assert_eq!(st.other_resource_writes.len(), 1);
+        }
+        state.lock().unwrap().service_actions.clear();
+        state.lock().unwrap().other_resource_writes.clear();
+
+        // 4. Subsequent reconcile with matching ClusterIP skips create/delete and SSA-patches with cluster_ip == None.
+        apply(&client, &g, &t).await.unwrap();
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.service_actions.len(), 2);
+            assert!(matches!(st.service_actions[0], SvcAction::Get));
+            assert!(matches!(
+                &st.service_actions[1],
+                SvcAction::Patch { field_manager, cluster_ip, .. }
+                    if field_manager == FIELD_MANAGER && cluster_ip.is_none()
+            ));
+        }
+        state.lock().unwrap().service_actions.clear();
+        state.lock().unwrap().other_resource_writes.clear();
+
+        // 5. Changing static ClusterIP deletes owned Service with UID+RV preconditions and recreates with new IP.
+        g.static_addresses = vec![RequestedStaticAddress {
+            value: "10.43.250.11".into(),
+            ip: "10.43.250.11".parse().unwrap(),
+        }];
+        let recreated = apply(&client, &g, &t).await.unwrap();
+        assert_eq!(
+            recreated.spec.unwrap().cluster_ip.as_deref(),
+            Some("10.43.250.11")
+        );
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.service_actions.len(), 4);
+            assert!(matches!(st.service_actions[0], SvcAction::Get));
+            assert!(matches!(
+                &st.service_actions[1],
+                SvcAction::Delete { uid, rv }
+                    if uid.as_deref() == Some("svc-uid-1") && rv.is_some()
+            ));
+            assert!(matches!(
+                &st.service_actions[2],
+                SvcAction::Create { cluster_ip, .. }
+                    if cluster_ip.as_deref() == Some("10.43.250.11")
+            ));
+            assert!(matches!(
+                &st.service_actions[3],
+                SvcAction::Patch { cluster_ip, .. } if cluster_ip.is_none()
+            ));
+        }
+        state.lock().unwrap().service_actions.clear();
+        state.lock().unwrap().other_resource_writes.clear();
+
+        // 6. Foreign Service (not owned by Gateway) with mismatched ClusterIP returns AddressNotUsable without deleting.
+        state.lock().unwrap().live_svc = Some(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": expected_svc_name,
+                "namespace": "infra",
+                "uid": "foreign-svc-uid",
+                "resourceVersion": "99",
+                "ownerReferences": [{
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "name": "other",
+                    "uid": "other-uid",
+                    "controller": true
+                }]
+            },
+            "spec": { "clusterIP": "10.43.0.77" }
+        }));
+        let err = apply(&client, &g, &t).await.unwrap_err();
+        assert!(matches!(err, ProvisionError::AddressNotUsable(_)));
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.service_actions.len(), 1);
+            assert!(matches!(st.service_actions[0], SvcAction::Get));
+            assert!(st.live_svc.is_some());
+        }
+        state.lock().unwrap().service_actions.clear();
+
+        // 7. LoadBalancer static IP uses a single SSA PATCH without GET/DELETE.
+        t.service_type = "LoadBalancer".into();
+        g.static_addresses = vec![RequestedStaticAddress {
+            value: "192.0.2.50".into(),
+            ip: "192.0.2.50".parse().unwrap(),
+        }];
+        apply(&client, &g, &t).await.unwrap();
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.service_actions.len(), 1);
+            assert!(matches!(
+                &st.service_actions[0],
+                SvcAction::Patch { field_manager, cluster_ip, load_balancer_ip }
+                    if field_manager == FIELD_MANAGER
+                        && cluster_ip.is_none()
+                        && load_balancer_ip.as_deref() == Some("192.0.2.50")
+            ));
+        }
     }
 }

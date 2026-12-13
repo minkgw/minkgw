@@ -98,10 +98,10 @@ fn gateway_accepted_condition(
             ),
         );
     }
-    // spec.addresses: an address with a supported type and no value asks the
-    // implementation to assign one (GatewayAddressEmpty) - the per-Gateway
-    // Service does exactly that. Requesting a specific value (static
-    // addresses) is not supported yet, nor are non-standard address types.
+    // spec.addresses: accept supported address types (IPAddress, Hostname)
+    // whether dynamic (empty value) or static (non-empty value). Usability of
+    // static values is evaluated during Service provisioning and surfaced on
+    // Programmed (Reason=AddressNotUsable).
     for addr in addresses {
         let ty = addr.type_.as_deref().unwrap_or("IPAddress");
         if !matches!(ty, "IPAddress" | "Hostname") {
@@ -111,16 +111,6 @@ fn gateway_accepted_condition(
                 format!(
                     "address type '{}' is not supported (IPAddress, Hostname)",
                     ty
-                ),
-            );
-        }
-        if !addr.value.is_empty() {
-            return (
-                false,
-                "AddressNotUsable",
-                format!(
-                    "static address {} '{}' cannot be assigned; leave the value empty to have one assigned",
-                    ty, addr.value
                 ),
             );
         }
@@ -143,6 +133,31 @@ fn gateway_accepted_condition(
         );
     }
     (true, "Accepted", "Gateway accepted".to_string())
+}
+
+/// Evaluate the Gateway-level `Programmed` condition: `(status, reason, message)`.
+///
+/// An unusable static address takes precedence over dataplane ack state so the
+/// Gateway accurately reports `Programmed=False` with `Reason=AddressNotUsable`.
+fn gateway_programmed_condition(
+    is_programmed: bool,
+    address_not_usable: Option<&str>,
+) -> (bool, &'static str, String) {
+    if let Some(msg) = address_not_usable {
+        (false, "AddressNotUsable", msg.to_string())
+    } else if is_programmed {
+        (
+            true,
+            "Programmed",
+            "Configuration applied by the data plane".to_string(),
+        )
+    } else {
+        (
+            false,
+            "Pending",
+            "Waiting for a data plane to apply the current configuration".to_string(),
+        )
+    }
 }
 
 /// True when a ReferenceGrant in `to_ns` allows `from_kind` objects in
@@ -1193,7 +1208,7 @@ pub async fn reconcile_gateway(
         })
         .collect();
 
-    // Build overall gateway conditions.
+    // Build overall gateway conditions and provision per-Gateway infrastructure.
     let is_programmed = ctx.store.is_programmed_for(&gateway_key);
     let accepted_listeners = per_listener_conditions
         .iter()
@@ -1215,21 +1230,212 @@ pub async fn reconcile_gateway(
         per_listener_conditions.len(),
         accepted_listeners,
     );
+
+    // Gateway addresses: the provisioner owns a Deployment, Service and PDB
+    // per Gateway and the Service's address is reported.
+    let template = dataplane_template();
+    // Set when a Gateway's address is being held back until its dataplane is
+    // reachable; drives a fast requeue.
+    let mut addresses_withheld = false;
+    let mut address_not_usable: Option<String> = None;
+    let addresses: Vec<serde_json::Value> = if gw_accepted {
+        match super::provisioner::resolve_static_addresses(&gw.spec.addresses, template) {
+            Err(msg) => {
+                log::warn!(
+                    "Gateway {}/{}: static address request unusable: {}",
+                    namespace,
+                    name,
+                    msg
+                );
+                address_not_usable = Some(msg);
+                Vec::new()
+            }
+            Ok(static_addrs) => {
+                use super::provisioner::{L4Protocol, ListenerPort};
+                let mut ports: Vec<ListenerPort> = gw
+                    .spec
+                    .listeners
+                    .iter()
+                    .map(|l| ListenerPort {
+                        port: l.port,
+                        protocol: L4Protocol::of_listener(&l.protocol),
+                    })
+                    .collect();
+                ports.extend(
+                    ctx.store
+                        .listener_sets
+                        .iter()
+                        .filter(|e| {
+                            let ls = e.value();
+                            ls.accepted
+                                && ls.parent_gateway.namespace == namespace
+                                && ls.parent_gateway.name == name
+                        })
+                        .flat_map(|e| {
+                            e.value()
+                                .listeners
+                                .iter()
+                                .map(|l| ListenerPort {
+                                    port: l.port,
+                                    protocol: L4Protocol::of_listener(&l.protocol),
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                );
+                match super::provisioner::gateway_ref(&gw, ports) {
+                    Some(mut gw_ref) => {
+                        gw_ref.static_addresses = static_addrs.clone();
+                        match super::provisioner::apply(&ctx.client, &gw_ref, template).await {
+                            Ok(svc) => {
+                                let matched_static = if !static_addrs.is_empty() {
+                                    match super::provisioner::match_static_addresses_on_service(
+                                        &svc,
+                                        &static_addrs,
+                                        &template.service_type,
+                                    ) {
+                                        Ok(addrs) => Some(addrs),
+                                        Err(msg) => {
+                                            log::info!(
+                                                "Gateway {}/{}: static address not assigned yet: {}",
+                                                namespace,
+                                                name,
+                                                msg
+                                            );
+                                            address_not_usable = Some(msg);
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+
+                                if !static_addrs.is_empty() && matched_static.is_none() {
+                                    Vec::new()
+                                } else {
+                                    // Publishing the ClusterIP before the node can route to it
+                                    // makes clients that dial at once hang on a never-DNAT'd
+                                    // conntrack entry. A ready endpoint is necessary (the
+                                    // EndpointSlice watch re-runs this reconcile) but not
+                                    // sufficient: kube-proxy programs the Service later still,
+                                    // so the controller also connects to the ClusterIP itself
+                                    // before it advertises it. Only done while unpublished.
+                                    let already_published = if let Some(ref addrs) = matched_static
+                                    {
+                                        let want: Vec<(String, String)> = addrs
+                                            .iter()
+                                            .map(|a| {
+                                                (
+                                                    a.type_
+                                                        .clone()
+                                                        .unwrap_or_else(|| "IPAddress".into()),
+                                                    a.value.clone(),
+                                                )
+                                            })
+                                            .collect();
+                                        gw.status.as_ref().is_some_and(|s| {
+                                            !super::provisioner::addresses_changed(
+                                                &s.addresses,
+                                                &want,
+                                            )
+                                        })
+                                    } else {
+                                        gw.status.as_ref().is_some_and(|s| !s.addresses.is_empty())
+                                    };
+                                    let reachable =
+                                        if !super::provisioner::service_has_ready_endpoints(
+                                            &ctx.store, &svc,
+                                        ) {
+                                            log::info!(
+                                                "Gateway {}/{}: dataplane Service has no ready endpoint yet; withholding status.addresses",
+                                                namespace,
+                                                name
+                                            );
+                                            false
+                                        } else if already_published {
+                                            true
+                                        } else {
+                                            match super::provisioner::probe_target(&svc) {
+                                                Some(target) => {
+                                                    let ok = super::provisioner::tcp_reachable(
+                                                        target,
+                                                        Duration::from_millis(1500),
+                                                    )
+                                                    .await;
+                                                    if !ok {
+                                                        log::info!(
+                                                            "Gateway {}/{}: dataplane Service {} not reachable yet; withholding status.addresses",
+                                                            namespace,
+                                                            name,
+                                                            target
+                                                        );
+                                                    }
+                                                    ok
+                                                }
+                                                None => true,
+                                            }
+                                        };
+                                    if !reachable {
+                                        addresses_withheld = true;
+                                        Vec::new()
+                                    } else if let Some(addrs) = matched_static {
+                                        addrs
+                                            .into_iter()
+                                            .map(|a| json!({"type": a.type_.unwrap_or_else(|| "IPAddress".into()), "value": a.value}))
+                                            .collect()
+                                    } else {
+                                        if super::provisioner::load_balancer_pending(&svc) {
+                                            log::info!(
+                                                "Gateway {}/{}: LoadBalancer address pending; reporting ClusterIP meanwhile",
+                                                namespace,
+                                                name
+                                            );
+                                        }
+                                        super::provisioner::addresses_from_service(&svc)
+                                            .into_iter()
+                                            .map(|a| json!({"type": a.type_.unwrap_or_else(|| "IPAddress".into()), "value": a.value}))
+                                            .collect()
+                                    }
+                                }
+                            }
+                            Err(super::provisioner::ProvisionError::AddressNotUsable(msg)) => {
+                                log::warn!(
+                                    "Gateway {}/{}: static address rejected by API server: {}",
+                                    namespace,
+                                    name,
+                                    msg
+                                );
+                                address_not_usable = Some(msg);
+                                Vec::new()
+                            }
+                            Err(e) => {
+                                log::error!(
+                                    "Gateway {}/{}: provisioning failed: {}",
+                                    namespace,
+                                    name,
+                                    e
+                                );
+                                return Err(e.into());
+                            }
+                        }
+                    }
+                    None => Vec::new(),
+                }
+            }
+        }
+    } else {
+        // A Gateway that is not accepted gets no dataplane and therefore no address.
+        Vec::new()
+    };
+
+    let (gw_programmed, gw_programmed_reason, gw_programmed_message) =
+        gateway_programmed_condition(is_programmed, address_not_usable.as_deref());
     let mut gateway_conditions = vec![
         status::build_condition("Accepted", gw_accepted, gw_reason, &gw_message, generation),
         status::build_condition(
             "Programmed",
-            is_programmed,
-            if is_programmed {
-                "Programmed"
-            } else {
-                "Pending"
-            },
-            if is_programmed {
-                "Configuration applied by the data plane"
-            } else {
-                "Waiting for a data plane to apply the current configuration"
-            },
+            gw_programmed,
+            gw_programmed_reason,
+            &gw_programmed_message,
             generation,
         ),
     ];
@@ -1254,117 +1460,6 @@ pub async fn reconcile_gateway(
             generation,
         ));
     }
-
-    // Gateway addresses: the provisioner owns a Deployment, Service and PDB
-    // per Gateway and the Service's address is reported.
-    let template = dataplane_template();
-    // Set when a Gateway's address is being held back until its dataplane is
-    // reachable; drives a fast requeue.
-    let mut addresses_withheld = false;
-    let addresses: Vec<serde_json::Value> = if gw_accepted {
-        use super::provisioner::{L4Protocol, ListenerPort};
-        let mut ports: Vec<ListenerPort> = gw
-            .spec
-            .listeners
-            .iter()
-            .map(|l| ListenerPort {
-                port: l.port,
-                protocol: L4Protocol::of_listener(&l.protocol),
-            })
-            .collect();
-        ports.extend(
-            ctx.store
-                .listener_sets
-                .iter()
-                .filter(|e| {
-                    let ls = e.value();
-                    ls.accepted
-                        && ls.parent_gateway.namespace == namespace
-                        && ls.parent_gateway.name == name
-                })
-                .flat_map(|e| {
-                    e.value()
-                        .listeners
-                        .iter()
-                        .map(|l| ListenerPort {
-                            port: l.port,
-                            protocol: L4Protocol::of_listener(&l.protocol),
-                        })
-                        .collect::<Vec<_>>()
-                }),
-        );
-        match super::provisioner::gateway_ref(&gw, ports) {
-            Some(gw_ref) => match super::provisioner::apply(&ctx.client, &gw_ref, template).await {
-                Ok(svc) => {
-                    // Publishing the ClusterIP before the node can route to it
-                    // makes clients that dial at once hang on a never-DNAT'd
-                    // conntrack entry. A ready endpoint is necessary (the
-                    // EndpointSlice watch re-runs this reconcile) but not
-                    // sufficient: kube-proxy programs the Service later still,
-                    // so the controller also connects to the ClusterIP itself
-                    // before it advertises it. Only done while unpublished.
-                    let already_published =
-                        gw.status.as_ref().is_some_and(|s| !s.addresses.is_empty());
-                    let reachable = if !super::provisioner::service_has_ready_endpoints(
-                        &ctx.store, &svc,
-                    ) {
-                        log::info!(
-                            "Gateway {}/{}: dataplane Service has no ready endpoint yet; withholding status.addresses",
-                            namespace,
-                            name
-                        );
-                        false
-                    } else if already_published {
-                        true
-                    } else {
-                        match super::provisioner::probe_target(&svc) {
-                            Some(target) => {
-                                let ok = super::provisioner::tcp_reachable(
-                                    target,
-                                    Duration::from_millis(1500),
-                                )
-                                .await;
-                                if !ok {
-                                    log::info!(
-                                        "Gateway {}/{}: dataplane Service {} not reachable yet; withholding status.addresses",
-                                        namespace,
-                                        name,
-                                        target
-                                    );
-                                }
-                                ok
-                            }
-                            None => true,
-                        }
-                    };
-                    if !reachable {
-                        addresses_withheld = true;
-                        Vec::new()
-                    } else {
-                        if super::provisioner::load_balancer_pending(&svc) {
-                            log::info!(
-                                "Gateway {}/{}: LoadBalancer address pending; reporting ClusterIP meanwhile",
-                                namespace,
-                                name
-                            );
-                        }
-                        super::provisioner::addresses_from_service(&svc)
-                            .into_iter()
-                            .map(|a| json!({"type": a.type_.unwrap_or_else(|| "IPAddress".into()), "value": a.value}))
-                            .collect()
-                    }
-                }
-                Err(e) => {
-                    log::error!("Gateway {}/{}: provisioning failed: {}", namespace, name, e);
-                    return Err(e.into());
-                }
-            },
-            None => Vec::new(),
-        }
-    } else {
-        // A Gateway that is not accepted gets no dataplane and therefore no address.
-        Vec::new()
-    };
 
     // Count accepted ListenerSets whose parent Gateway is this one. The
     // count is reported as `attachedListenerSets` in status per Gateway API
@@ -1642,15 +1737,39 @@ pub(crate) mod tests {
         let (ok, reason, _) = gateway_accepted_condition(true, "", None, &weird, 1, 1);
         assert!(!ok);
         assert_eq!(reason, "UnsupportedAddress");
-        // a specific value we cannot honour → False/AddressNotUsable
+        // static IPAddress and Hostname values are accepted (usability is checked during provisioning)
         let fixed = [GatewayAddress {
             type_: Some("IPAddress".into()),
             value: "203.0.113.9".into(),
         }];
-        let (ok, reason, msg) = gateway_accepted_condition(true, "", None, &fixed, 1, 1);
+        let (ok, reason, _) = gateway_accepted_condition(true, "", None, &fixed, 1, 1);
+        assert!(ok);
+        assert_eq!(reason, "Accepted");
+        let fixed_host = [GatewayAddress {
+            type_: Some("Hostname".into()),
+            value: "gw.example.com".into(),
+        }];
+        let (ok, reason, _) = gateway_accepted_condition(true, "", None, &fixed_host, 1, 1);
+        assert!(ok);
+        assert_eq!(reason, "Accepted");
+    }
+
+    #[test]
+    fn gateway_programmed_condition_matrix() {
+        let (ok, reason, _) = gateway_programmed_condition(true, None);
+        assert!(ok);
+        assert_eq!(reason, "Programmed");
+
+        let (ok, reason, _) = gateway_programmed_condition(false, None);
+        assert!(!ok);
+        assert_eq!(reason, "Pending");
+
+        // AddressNotUsable takes precedence even when dataplane already acked.
+        let (ok, reason, msg) =
+            gateway_programmed_condition(true, Some("198.51.100.1 not in ServiceCIDR"));
         assert!(!ok);
         assert_eq!(reason, "AddressNotUsable");
-        assert!(msg.contains("203.0.113.9"));
+        assert!(msg.contains("198.51.100.1"));
     }
     use std::sync::atomic::Ordering;
 

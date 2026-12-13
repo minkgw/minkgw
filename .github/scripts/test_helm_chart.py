@@ -130,6 +130,7 @@ class HelmStaticContractTests(unittest.TestCase):
             "nodeSelector: {}",
             "tolerations: []",
             'priorityClassName: ""',
+            'loadBalancerIpAnnotation: ""',
         ):
             self.assertIn(expected, text, f"missing {expected!r} in deploy/helm/values.yaml")
 
@@ -234,6 +235,13 @@ class HelmStaticContractTests(unittest.TestCase):
         )
         self.assertEqual(dp_props["tolerations"], {"type": "array", "items": {"type": "object"}})
         self.assertEqual(dp_props["priorityClassName"], {"type": "string"})
+        self.assertEqual(
+            dp_props["service"],
+            {
+                "type": "object",
+                "properties": {"loadBalancerIpAnnotation": {"type": "string"}},
+            },
+        )
 
     def test_controller_templates_preserve_zero_false_and_helpers(self) -> None:
         text = CONTROLLER_DEPLOY_YAML.read_text(encoding="utf-8")
@@ -778,8 +786,18 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             "MINKGW_DATAPLANE_AUTOSCALING_MAX_REPLICAS",
             "MINKGW_DATAPLANE_AUTOSCALING_TARGET_CPU_UTILIZATION",
             "MINKGW_DATAPLANE_AUTOSCALING_TARGET_MEMORY_UTILIZATION",
+            "MINKGW_DATAPLANE_SERVICE_LB_IP_ANNOTATION",
         ):
             self.assertNotIn(omitted_env, defaults)
+
+        lb_annot = self._template_controller_env(
+            "--set",
+            "dataplane.service.loadBalancerIpAnnotation=metallb.io/loadBalancerIPs",
+        )
+        self.assertEqual(
+            lb_annot["MINKGW_DATAPLANE_SERVICE_LB_IP_ANNOTATION"],
+            "metallb.io/loadBalancerIPs",
+        )
 
         unmanaged = self._template_controller_env("--set", "dataplane.manageReplicas=false")
         self.assertEqual(unmanaged["MINKGW_DATAPLANE_MANAGE_REPLICAS"], "false")

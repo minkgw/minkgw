@@ -1,6 +1,6 @@
 # minkgw Compliance and Feature Matrix
 
-**Living document.** Last verified against conformance suite: 2026-12-06 (Gateway API v1.7.0 experimental channel; 146/146 tests, 0 failures, 0 skips, in-cluster run, one dataplane per Gateway).
+**Living document.** Last verified against conformance suite: 2026-12-06 (Gateway API v1.7.0 experimental channel; 147/147 tests with `GatewayStaticAddresses` implemented, 0 failures, 0 skips, in-cluster run, one dataplane per Gateway).
 
 This document captures what minkgw supports today, what we plan to build, and what we've decided not to build. If something is marked "Supported" here, it means we have both an implementation and passing conformance tests (where applicable). If it's marked "Planned," there's a realistic path to implementation but no code yet.
 
@@ -8,11 +8,11 @@ This document captures what minkgw supports today, what we plan to build, and wh
 
 ## 1. Gateway API Conformance
 
-minkgw passes **146 of 146** Gateway API **v1.7.0** conformance tests across the HTTP, GRPC, TLS, TCP and UDP profiles with **0 failures and 0 skips** among claimed profile tests (with 24 optional/Mesh Go harness tests skipped outside our claimed feature set), covering mTLS (features `GatewayFrontendClientCertificateValidation`, `...InsecureFallback`, and `GatewayBackendClientCertificate`, tested by `GatewayTLSBackendClientCertificate`), `ListenerSet`, `GatewayHTTPListenerIsolation`, `GatewayHTTPSListenerDetectMisdirectedRequests` (test `HTTPRouteHTTPSListenerDetectMisdirectedRequests`), `BackendTLSPolicy` across `HTTPRoute` (including `RequestMirror`), `GRPCRoute` (test `BackendTLSPolicyGRPCRoute`), and `TLSRoute` Terminate (test `BackendTLSPolicyTLSRouteTerminate`), `BackendTLSPolicySANValidation`, `HTTPRouteBackendURLRewrite`, `HTTPRouteRetryConnectionError`, `GRPCRouteRequestHeaderModifier`, `GatewayRouteHostnameIntersectionPrecedence`, `TCPRoute`, `UDPRoute`, plus tests `GatewayNameMaximumLength`, foreign condition/status preservation (`GatewayPreserveForeignConditions`, `HTTPRoutePreserveForeignStatus`, `BackendTLSPolicyPreserveForeignStatus`), `HTTPRouteMultipleGateways`, and `GRPCRouteMultipleGateways` (each Gateway gets its own dataplane and address). The conformance report lives at `tests/conformance/conformance-report.yaml`; it is produced by the in-cluster runner (`make conformance-run`).
+minkgw passes **147 of 147** Gateway API **v1.7.0** conformance tests across the HTTP, GRPC, TLS, TCP and UDP profiles with **0 failures and 0 skips** among claimed profile tests (with 23 optional/Mesh Go harness tests skipped outside our claimed feature set), covering mTLS (features `GatewayFrontendClientCertificateValidation`, `...InsecureFallback`, and `GatewayBackendClientCertificate`, tested by `GatewayTLSBackendClientCertificate`), `ListenerSet`, `GatewayStaticAddresses`, `GatewayHTTPListenerIsolation`, `GatewayHTTPSListenerDetectMisdirectedRequests` (test `HTTPRouteHTTPSListenerDetectMisdirectedRequests`), `BackendTLSPolicy` across `HTTPRoute` (including `RequestMirror`), `GRPCRoute` (test `BackendTLSPolicyGRPCRoute`), and `TLSRoute` Terminate (test `BackendTLSPolicyTLSRouteTerminate`), `BackendTLSPolicySANValidation`, `HTTPRouteBackendURLRewrite`, `HTTPRouteRetryConnectionError`, `GRPCRouteRequestHeaderModifier`, `GatewayRouteHostnameIntersectionPrecedence`, `TCPRoute`, `UDPRoute`, plus tests `GatewayNameMaximumLength`, foreign condition/status preservation (`GatewayPreserveForeignConditions`, `HTTPRoutePreserveForeignStatus`, `BackendTLSPolicyPreserveForeignStatus`), `HTTPRouteMultipleGateways`, and `GRPCRouteMultipleGateways` (each Gateway gets its own dataplane and address). The conformance report lives at `tests/conformance/conformance-report.yaml`; it is produced by the in-cluster runner (`make conformance-run`).
 
-> **Roadmap:** Tier 1 and Tier 2 **Gateway API v1.7.0** conformance targets (**146/146**) are complete; details are tracked in [`conformance-1.7-task-plan.md`](./conformance-1.7-task-plan.md). Envoy `ext_authz` v3 authentication via **GEP-5224** + **GEP-1494** (`protocol: GRPC`; optional `protocol: HTTP` deferred) is implemented per [`auth-design.md`](./auth-design.md) and [`auth-task-plan.md`](./auth-task-plan.md).
+> **Roadmap:** Tier 1 and Tier 2 **Gateway API v1.7.0** conformance targets (**147/147**) are complete; details are tracked in [`conformance-1.7-task-plan.md`](./conformance-1.7-task-plan.md). Envoy `ext_authz` v3 authentication via **GEP-5224** + **GEP-1494** (`protocol: GRPC`; optional `protocol: HTTP` deferred) is implemented per [`auth-design.md`](./auth-design.md) and [`auth-task-plan.md`](./auth-task-plan.md).
 
-### Core HTTP Features (40/40 core, 63/63 extended)
+### Core HTTP Features (40/40 core, 64/64 extended)
 
 These are the request routing and traffic management features defined in the Gateway API HTTPRoute spec. Every core feature is required for conformance; extended features are opt-in declarations.
 
@@ -76,7 +76,7 @@ These are the request routing and traffic management features defined in the Gat
 | Secret (TLS certificates) | Supported | Reconciler watches Secrets, feeds cert PEM to dataplane. |
 | EndpointSlice resolution | Supported | Watches EndpointSlices for backend IP resolution. |
 | Gateway address assignment (`GatewayAddressEmpty`) | Supported | Extended. A `spec.addresses` entry with type `IPAddress`/`Hostname` and no value is assigned by the per-Gateway Service. Unsupported types → `Accepted=False/UnsupportedAddress`. |
-| Gateway static addresses | Not supported | A fixed `spec.addresses` value → `Accepted=False/AddressNotUsable`. Would need `loadBalancerIP`/cloud annotation plumbing on the per-Gateway Service. |
+| Gateway static addresses (`GatewayStaticAddresses`) | Supported | Extended (`GatewayStaticAddresses`). Static `IPAddress` entries in `spec.addresses` bind via `Service.spec.loadBalancerIP` (or `dataplane.service.loadBalancerIpAnnotation` for bare-metal multi/dual-stack annotations) on `LoadBalancer` Services, or `Service.spec.clusterIP` on `ClusterIP`/`NodePort` Services. Unusable, conflicting, or unassigned static addresses report `Accepted=True` and `Programmed=False` (`Reason=AddressNotUsable`) without falling back to `ClusterIP`. |
 | Gateway infrastructure propagation | Supported | Extended (`GatewayInfrastructure`, tested by `GatewayInfrastructureMetadata`). `spec.infrastructure.labels/annotations` land on the generated Deployment, Service, PDB and pods, which also carry `gateway.networking.k8s.io/gateway-name` (verbatim up to 63 chars; encoded for longer names — see below). |
 | Gateway 253-character name (`GatewayNameMaximumLength`) | Supported | Core in v1.7.0 (test `GatewayNameMaximumLength`). Provisioned object names are `minkgw-<name>-<first 8 alnum chars of uid>` truncated to 63 characters (with RFC 1035 DNS-label sanitization for Services). Both `gateway.minkgw.dev/name` (used in the pod selector) and `gateway.networking.k8s.io/gateway-name` keep Gateway names verbatim up to 63 characters and encode longer names up to 253 characters as `<first <=46 chars>_<16-hex FNV-1a-64>` (`gw_` fallback prefix if the truncated prefix has no alphanumeric characters), so `-l gateway.networking.k8s.io/gateway-name=<name>` and `-l gateway.minkgw.dev/name=<name>` will not match objects of Gateways with names over 63 characters. |
 | Gateway preserve foreign conditions | Supported | Core provisional (`GatewayPreserveForeignConditions`, `HTTPRoutePreserveForeignStatus`) and Extended provisional (`BackendTLSPolicyPreserveForeignStatus`, requiring `BackendTLSPolicy`) in v1.7.0. Atomic status patches merge owned condition types/entries while preserving foreign controller conditions without reconcile loops. |
@@ -88,7 +88,7 @@ These are the request routing and traffic management features defined in the Gat
 | Frontend client cert validation | Supported | Extended (`GatewayFrontendClientCertificateValidation`, `...InsecureFallback`). `spec.tls.frontend.default` / `perPort` CA ConfigMaps; per-port rustls client verifier, strict or insecure-fallback mode. |
 | Backend client certificate | Supported | Extended (`GatewayBackendClientCertificate`). `spec.tls.backend.clientCertificateRef` TLS Secret presented to TLS backends. |
 
-### GRPC Features (17/17 core, 12/12 extended)
+### GRPC Features (17/17 core, 13/13 extended)
 
 | Feature | Status | Notes |
 |---------|--------|-------|
@@ -100,7 +100,7 @@ These are the request routing and traffic management features defined in the Gat
 | GRPCRoute named rules | Supported | Extended (`GRPCRouteNamedRouteRule`), passing. |
 | GRPCRoute backend protocol | Supported | Forces HTTP/2 for gRPC backends automatically. |
 
-### TLS Features (21/21 core, 17/17 extended)
+### TLS Features (21/21 core, 18/18 extended)
 
 | Feature | Status | Notes |
 |---------|--------|-------|
@@ -114,14 +114,14 @@ These are the request routing and traffic management features defined in the Gat
 | Per-listener scoped routing | Supported | Most-specific listener match first, then route lookup within that listener's scope. |
 | Certificate from Secret | Supported | TLS certs loaded from Kubernetes Secrets, updated on reconciliation. |
 
-### TCP Features (20/20 core, 10/10 extended)
+### TCP Features (20/20 core, 11/11 extended)
 
 | Feature | Status | Notes |
 |---------|--------|-------|
 | TCPRoute | Supported | Raw bidirectional byte copying; weighted backendRefs; oldest route wins per listener. |
 | TCP proxy (L4) | Supported | Runs as a separate async task alongside the HTTP proxy. |
 
-### UDP Features (21/21 core, 10/10 extended)
+### UDP Features (21/21 core, 11/11 extended)
 
 | Feature | Status | Notes |
 |---------|--------|-------|

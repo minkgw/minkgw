@@ -173,6 +173,10 @@ spec:
             - name: MINKGW_DATAPLANE_SERVICE_ANNOTATIONS
               value: {{ range $k, $v := .Values.dataplane.service.annotations }}{{ $k }}={{ $v }},{{ end }}
             {{- end }}
+            {{- if .Values.dataplane.service.loadBalancerIpAnnotation }}
+            - name: MINKGW_DATAPLANE_SERVICE_LB_IP_ANNOTATION
+              value: {{ .Values.dataplane.service.loadBalancerIpAnnotation | quote }}
+            {{- end }}
             - name: MINKGW_CONTROLLER_ADDR
               value: {{ .Values.dataplane.controllerUrl | default (printf "%s.%s:%d" (include "minkgw.controllerServiceName" .) .Release.Namespace (.Values.controller.grpcPort | int)) | quote }}
             {{- if .Values.grpcTls.enabled }}
