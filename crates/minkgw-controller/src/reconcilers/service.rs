@@ -163,6 +163,9 @@ pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
     if removed {
         store.notify_change();
     }
+    store
+        .service_replacements
+        .retain(|_, st| !st.should_clear_on_service_delete(namespace, name));
     if removed || !store.static_address_conflicts.is_empty() {
         store.publish(Event::Service(NamespacedName {
             namespace: namespace.to_string(),

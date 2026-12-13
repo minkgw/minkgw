@@ -94,6 +94,12 @@ pub struct ConfigStore {
     /// mapped to `(observed_generation, consecutive_attempts)`. Used for
     /// exponential backoff and to wake Gateways on Service deletions.
     pub static_address_conflicts: DashMap<NamespacedName, (i64, u32)>,
+    /// Per-Gateway Service replacement state persisted across reconciles:
+    /// remembers terminating deletion snapshots (`NodePort` + prior Service)
+    /// across multi-reconcile waits and suppresses watch-triggered delete-restore
+    /// loops after failed replacements during backoff.
+    pub service_replacements:
+        DashMap<NamespacedName, crate::reconcilers::provisioner::ServiceReplacementState>,
 }
 
 /// How many events a slow subscriber may fall behind before it is told it
@@ -213,6 +219,7 @@ impl ConfigStore {
             event_publish_lock: std::sync::Mutex::new(()),
             events: broadcast::channel(EVENT_CAPACITY).0,
             static_address_conflicts: DashMap::new(),
+            service_replacements: DashMap::new(),
         }
     }
 
