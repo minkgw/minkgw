@@ -26,6 +26,10 @@ import dataclasses
 import http.client
 import json
 import os
+import re
+import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -69,6 +73,9 @@ class LoadStats:
     rps: float
     max_continuous_outage_secs: float
     error_samples: list[str]
+    max_connect_ms: float = 0.0
+    max_response_ms: float = 0.0
+    slow_samples: list[str] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -510,6 +517,165 @@ def compute_max_continuous_outage(samples: list[tuple[float, bool]]) -> float:
     return max_span
 
 
+_LINUX_TCP_STATES = {
+    1: "ESTABLISHED",
+    2: "SYN_SENT",
+    3: "SYN_RECV",
+    4: "FIN_WAIT1",
+    5: "FIN_WAIT2",
+    6: "TIME_WAIT",
+    7: "CLOSE",
+    8: "CLOSE_WAIT",
+    9: "LAST_ACK",
+    10: "LISTEN",
+    11: "CLOSING",
+}
+
+
+_IP_LOCAL_PORT_RANGE = 51
+
+
+def _read_ip_local_port_range(
+    path: str = "/proc/sys/net/ipv4/ip_local_port_range",
+) -> tuple[int, int]:
+    default = (32768, 60999)
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            parts = f.read().split()
+        if len(parts) != 2:
+            return default
+        lo, hi = int(parts[0]), int(parts[1])
+        if 1024 <= lo < hi <= 65535:
+            return lo, hi
+    except (OSError, ValueError):
+        pass
+    return default
+
+
+def _resolve_disjoint_port_ranges(
+    port_range: tuple[int, int] | None = None,
+) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
+    lo, hi = port_range if port_range is not None else _read_ip_local_port_range()
+    if hi - lo < 64:
+        return None, None
+    split = lo + (hi - lo) // 3
+    return (lo, split), (split + 1, hi)
+
+
+def _apply_local_port_range(
+    sock: socket.socket,
+    port_range: tuple[int, int] | None,
+) -> bool:
+    if port_range is None or sock.family != socket.AF_INET:
+        return False
+    lo, hi = port_range
+    try:
+        sock.setsockopt(socket.IPPROTO_IP, _IP_LOCAL_PORT_RANGE, struct.pack("HH", lo, hi))
+        return True
+    except OSError:
+        return False
+
+
+def _supports_local_port_range(port_range: tuple[int, int] | None) -> bool:
+    if port_range is None:
+        return False
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            return _apply_local_port_range(probe, port_range)
+    except OSError:
+        return False
+
+
+def _flush_stale_syn_sent_conntrack(cluster_ip: str) -> None:
+    if shutil.which("conntrack") is None:
+        return
+    try:
+        subprocess.run(
+            ["sudo", "-n", "conntrack", "-D", "-p", "tcp", "--dst", cluster_ip, "--state", "SYN_SENT"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+class _InspectableHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection subclass preserving the socket for TCP_INFO diagnostics and optional IP_LOCAL_PORT_RANGE."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
+        source_address: tuple[str, int] | None = None,
+        blocksize: int = 8192,
+        *,
+        local_port_range: tuple[int, int] | None = None,
+    ) -> None:
+        super().__init__(
+            host,
+            port=port,
+            timeout=timeout,
+            source_address=source_address,
+            blocksize=blocksize,
+        )
+        self._local_port_range = local_port_range
+
+    def connect(self) -> None:
+        last_err: OSError | None = None
+        for res in socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM):
+            af, socktype, proto, _canonname, sa = res
+            if self.sock is not None:
+                try:
+                    self.sock.close()
+                except OSError:
+                    pass
+                self.sock = None
+            sock: socket.socket | None = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT and self.timeout is not None:
+                    sock.settimeout(self.timeout)
+                if self.source_address:
+                    sock.bind(self.source_address)
+                _apply_local_port_range(sock, self._local_port_range)
+                self.sock = sock
+                sock.connect(sa)
+                if self._tunnel_host:
+                    self._tunnel()
+                return
+            except OSError as exc:
+                last_err = exc
+                if self.sock is None and sock is not None:
+                    self.sock = sock
+        if last_err is not None:
+            raise last_err
+        raise OSError("getaddrinfo returns an empty list")
+
+
+def _format_socket_tcp_info(sock: socket.socket | None) -> str:
+    """Decode Linux TCP_INFO from a live socket for diagnostics."""
+    if sock is None or not hasattr(socket, "TCP_INFO"):
+        return "none"
+    try:
+        raw = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 192)
+        if len(raw) < 104:
+            return "short"
+        fields = struct.unpack_from("8B24I", raw)
+        state_name = _LINUX_TCP_STATES.get(fields[0], str(fields[0]))
+        return (
+            f"state={state_name},retransmits={fields[2]},backoff={fields[4]},"
+            f"rto_ms={fields[8] // 1000},unacked={fields[12]},lost={fields[14]},"
+            f"retrans={fields[15]},tot_retrans={fields[31]},"
+            f"sent_ago={fields[17]}ms,recv_ago={fields[19]}ms,ack_ago={fields[20]}ms"
+        )
+    except (OSError, AttributeError, struct.error):
+        return "unavailable"
+
+
 class TimestampedClusterIpLoadRunner:
     """Concurrent HTTP request generator hitting a ClusterIP directly and recording timestamped outcomes."""
 
@@ -524,6 +690,8 @@ class TimestampedClusterIpLoadRunner:
         workers: int = 4,
         interval_ms: float = 25.0,
         timeout: float = 5.0,
+        slow_threshold_secs: float = 0.2,
+        local_port_range: tuple[int, int] | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -533,6 +701,8 @@ class TimestampedClusterIpLoadRunner:
         self.workers = workers
         self.interval_secs = interval_ms / 1000.0
         self.timeout = timeout
+        self.slow_threshold_secs = slow_threshold_secs
+        self.local_port_range = local_port_range
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._threads: list[threading.Thread] = []
@@ -540,8 +710,11 @@ class TimestampedClusterIpLoadRunner:
         self._total = 0
         self._succeeded = 0
         self._failed = 0
+        self._max_connect_ms = 0.0
+        self._max_response_ms = 0.0
         self._samples: list[tuple[float, bool]] = []
         self._error_samples: list[str] = []
+        self._slow_samples: list[str] = []
 
     def start(self) -> None:
         if self._threads:
@@ -557,11 +730,28 @@ class TimestampedClusterIpLoadRunner:
             t.start()
             self._threads.append(t)
 
-    def _record_ok(self, ts: float) -> None:
+    def _record_ok(
+        self,
+        ts: float,
+        connect_ms: float = 0.0,
+        response_ms: float = 0.0,
+        total_secs: float = 0.0,
+        offset: float = 0.0,
+        local_addr: str = "none",
+    ) -> None:
         with self._lock:
             self._total += 1
             self._succeeded += 1
+            if connect_ms > self._max_connect_ms:
+                self._max_connect_ms = connect_ms
+            if response_ms > self._max_response_ms:
+                self._max_response_ms = response_ms
             self._samples.append((ts, True))
+            if total_secs >= self.slow_threshold_secs and len(self._slow_samples) < 20:
+                self._slow_samples.append(
+                    f"t+{offset:.2f}s (total={total_secs * 1000.0:.0f}ms, "
+                    f"conn={connect_ms:.0f}ms, resp={response_ms:.0f}ms, local={local_addr})"
+                )
 
     def _record_err(self, ts: float, reason: str) -> None:
         with self._lock:
@@ -571,29 +761,86 @@ class TimestampedClusterIpLoadRunner:
             if len(self._error_samples) < 20:
                 self._error_samples.append(reason)
 
-    def _send_one(self) -> None:
-        with contextlib.closing(
-            http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
-        ) as conn:
-            conn.request("GET", self.path, headers={"Host": self.http_host, "Connection": "close"})
-            resp = conn.getresponse()
-            body = resp.read()
-        if resp.status != 200:
-            raise RuntimeError(f"HTTP {resp.status}: {body[:200]!r}")
-        payload = json.loads(body)
-        if payload.get("service") != self.expected_service:
-            raise RuntimeError(f"unexpected service payload: {payload!r}")
+    def _send_one(self, ctx: dict[str, Any] | None = None) -> tuple[float, float, str]:
+        state: dict[str, Any] = ctx if ctx is not None else {}
+        state["phase"] = "connect"
+        state["local_addr"] = "none"
+        state["local_port"] = None
+        state["tcp_info"] = "none"
+        conn = _InspectableHTTPConnection(
+            self.host,
+            self.port,
+            timeout=self.timeout,
+            local_port_range=self.local_port_range,
+        )
+        with contextlib.closing(conn):
+            try:
+                t0 = time.monotonic()
+                conn.connect()
+                connect_ms = (time.monotonic() - t0) * 1000.0
+                local_addr = "none"
+                local_port: int | None = None
+                if conn.sock is not None:
+                    try:
+                        sockname = conn.sock.getsockname()
+                        if isinstance(sockname, tuple) and len(sockname) >= 2:
+                            local_addr = f"{sockname[0]}:{sockname[1]}"
+                            local_port = int(sockname[1])
+                    except (OSError, ValueError, TypeError):
+                        pass
+                state["local_addr"] = local_addr
+                state["local_port"] = local_port
+
+                state["phase"] = "send"
+                conn.request("GET", self.path, headers={"Host": self.http_host, "Connection": "close"})
+
+                state["phase"] = "getresponse"
+                t_resp = time.monotonic()
+                resp = conn.getresponse()
+                with contextlib.closing(resp):
+                    state["phase"] = "read"
+                    body = resp.read()
+                    response_ms = (time.monotonic() - t_resp) * 1000.0
+
+                state["phase"] = "validate"
+                if resp.status != 200:
+                    raise RuntimeError(f"HTTP {resp.status}: {body[:200]!r}")
+                payload = json.loads(body)
+                if payload.get("service") != self.expected_service:
+                    raise RuntimeError(f"unexpected service payload: {payload!r}")
+                return connect_ms, response_ms, local_addr
+            except Exception:
+                if conn.sock is not None and state.get("local_addr", "none") == "none":
+                    try:
+                        sockname = conn.sock.getsockname()
+                        if isinstance(sockname, tuple) and len(sockname) >= 2:
+                            state["local_addr"] = f"{sockname[0]}:{sockname[1]}"
+                            state["local_port"] = int(sockname[1])
+                    except (OSError, ValueError, TypeError):
+                        pass
+                state["tcp_info"] = _format_socket_tcp_info(conn.sock)
+                raise
 
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
             ts = time.monotonic()
+            ctx: dict[str, Any] = {}
             try:
-                self._send_one()
-                self._record_ok(ts)
+                connect_ms, response_ms, local_addr = self._send_one(ctx)
+                total_secs = time.monotonic() - ts
+                offset = ts - (self._started_at or ts)
+                self._record_ok(ts, connect_ms, response_ms, total_secs, offset, local_addr)
             except Exception as exc:
                 elapsed = time.monotonic() - ts
                 offset = ts - (self._started_at or ts)
-                self._record_err(ts, f"t+{offset:.2f}s (dur={elapsed:.2f}s) {type(exc).__name__}: {exc}")
+                phase = ctx.get("phase", "unknown")
+                local_addr = ctx.get("local_addr", "none")
+                tcp_info = ctx.get("tcp_info", "none")
+                self._record_err(
+                    ts,
+                    f"t+{offset:.2f}s (dur={elapsed:.2f}s, phase={phase}, local={local_addr}, tcp={tcp_info}) "
+                    f"{type(exc).__name__}: {exc}",
+                )
             if self._stop_event.wait(self.interval_secs):
                 break
 
@@ -612,6 +859,9 @@ class TimestampedClusterIpLoadRunner:
                 rps=self._total / duration,
                 max_continuous_outage_secs=compute_max_continuous_outage(self._samples),
                 error_samples=list(self._error_samples),
+                max_connect_ms=self._max_connect_ms,
+                max_response_ms=self._max_response_ms,
+                slow_samples=list(self._slow_samples),
             )
 
 
@@ -783,8 +1033,137 @@ def _fetch_http_text(host: str, port: int, path: str, timeout: float = 3.0) -> s
         return resp.read().decode("utf-8", errors="replace")
 
 
-def _http_gateway_get(cluster_ip: str, path: str) -> tuple[int, dict[str, str], bytes]:
-    with contextlib.closing(http.client.HTTPConnection(cluster_ip, 80, timeout=3.0)) as conn:
+_SNMP_TCP_COLUMNS = frozenset(
+    {"RetransSegs", "AttemptFails", "EstabResets", "ActiveOpens", "InErrs", "OutRsts"}
+)
+_NETSTAT_TCPEXT_COLUMNS = frozenset(
+    {
+        "ListenOverflows",
+        "ListenDrops",
+        "TCPSynRetrans",
+        "TCPTimeouts",
+        "TCPAbortOnTimeout",
+        "TCPTimeWaitOverflow",
+        "TWRecycled",
+        "PAWSActive",
+        "PAWSEstab",
+    }
+)
+_DATAPLANE_METRIC_PREFIXES = (
+    "proxy_upstream_pool_events_total",
+    "http_requests_total",
+    "upstream_connect_errors_total",
+    "grpc_stream_connected",
+    "process_open_fds",
+)
+
+
+def _read_proc_text(path: str) -> str | None:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _parse_proc_net_kv(
+    text: str,
+    prefix: str,
+    wanted_keys: frozenset[str] | set[str],
+) -> dict[str, int]:
+    marker = f"{prefix}:"
+    matching = [line.strip() for line in text.splitlines() if line.strip().startswith(marker)]
+    out: dict[str, int] = {}
+    for idx in range(0, len(matching) - 1, 2):
+        headers = matching[idx][len(marker) :].split()
+        values = matching[idx + 1][len(marker) :].split()
+        for key, raw_val in zip(headers, values):
+            if key not in wanted_keys:
+                continue
+            try:
+                out[key] = int(raw_val)
+            except ValueError:
+                continue
+    return out
+
+
+def _capture_kernel_net_counters() -> dict[str, int]:
+    counters: dict[str, int] = {}
+    for key, path in (
+        ("conntrack_count", "/proc/sys/net/netfilter/nf_conntrack_count"),
+        ("conntrack_max", "/proc/sys/net/netfilter/nf_conntrack_max"),
+    ):
+        raw = _read_proc_text(path)
+        if raw is not None:
+            try:
+                counters[key] = int(raw.strip())
+            except ValueError:
+                pass
+    snmp = _read_proc_text("/proc/net/snmp")
+    if snmp is not None:
+        counters.update(_parse_proc_net_kv(snmp, "Tcp", _SNMP_TCP_COLUMNS))
+    netstat = _read_proc_text("/proc/net/netstat")
+    if netstat is not None:
+        counters.update(_parse_proc_net_kv(netstat, "TcpExt", _NETSTAT_TCPEXT_COLUMNS))
+    return counters
+
+
+def _format_net_counter_delta(before: dict[str, int], after: dict[str, int]) -> str:
+    if not before and not after:
+        return "<unavailable>"
+    parts: list[str] = []
+    if "conntrack_count" in after:
+        if "conntrack_max" in after:
+            parts.append(f"conntrack={after['conntrack_count']}/{after['conntrack_max']}")
+        else:
+            parts.append(f"conntrack={after['conntrack_count']}")
+    gauge_keys = {"conntrack_count", "conntrack_max"}
+    deltas: list[str] = []
+    for key in sorted(set(before) & set(after)):
+        if key in gauge_keys:
+            continue
+        diff = after[key] - before[key]
+        if diff != 0:
+            deltas.append(f"{key}={diff:+d}")
+    if deltas:
+        parts.extend(deltas)
+    else:
+        parts.append("all_deltas=0")
+    return ", ".join(parts)
+
+
+def _collect_dataplane_metrics_summary(dp_targets: list[tuple[str, str]]) -> str:
+    sections: list[str] = []
+    for name, ip in dp_targets:
+        try:
+            raw = _fetch_http_text(ip, 9090, "/metrics", timeout=2.0)
+        except Exception as exc:
+            sections.append(f"--- dataplane metrics ({name} {ip}): error={exc} ---")
+            continue
+        matched = [
+            line.strip()
+            for line in raw.splitlines()
+            if line.strip()
+            and not line.lstrip().startswith("#")
+            and any(line.strip().startswith(p) for p in _DATAPLANE_METRIC_PREFIXES)
+        ]
+        if not matched:
+            sections.append(f"--- dataplane metrics ({name} {ip}): <no matching metrics> ---")
+        else:
+            body = "\n".join(f"  {line}" for line in matched)
+            sections.append(f"--- dataplane metrics ({name} {ip}) ---\n{body}")
+    return "\n".join(sections)
+
+
+def _http_gateway_get(
+    cluster_ip: str,
+    path: str,
+    *,
+    local_port_range: tuple[int, int] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    with contextlib.closing(
+        _InspectableHTTPConnection(cluster_ip, 80, timeout=3.0, local_port_range=local_port_range)
+    ) as conn:
         conn.request("GET", path, headers={"Host": GATEWAY_HOST, "Connection": "close"})
         resp = conn.getresponse()
         headers = {k.lower(): v for k, v in resp.getheaders()}
@@ -797,6 +1176,7 @@ def _wait_clusterip_settled(
     consecutive_ok: int = 10,
     settle_secs: float = 2.0,
     timeout: float = 30.0,
+    local_port_range: tuple[int, int] | None = None,
 ) -> None:
     """Sleep `settle_secs` and verify `consecutive_ok` clean HTTP 200 responses through `cluster_ip`."""
     if settle_secs > 0:
@@ -804,7 +1184,10 @@ def _wait_clusterip_settled(
 
     def _probe_batch() -> None:
         for _ in range(consecutive_ok):
-            status, _, body = _http_gateway_get(cluster_ip, "/")
+            if local_port_range is not None:
+                status, _, body = _http_gateway_get(cluster_ip, "/", local_port_range=local_port_range)
+            else:
+                status, _, body = _http_gateway_get(cluster_ip, "/")
             assert status == 200, f"GET / -> HTTP {status}: {body[:200]!r}"
             payload = json.loads(body)
             assert payload.get("service") == BACKEND_NAME, f"unexpected echo payload: {payload!r}"
@@ -985,6 +1368,7 @@ def _wait_gateway_and_route_ready(
     path: str,
     expected_header: tuple[str, str] | None = None,
     timeout: float = 120.0,
+    local_port_range: tuple[int, int] | None = None,
 ) -> tuple[str, str]:
     def _gw_ready() -> str:
         gw = _kubectl_json(["get", "gateway", GATEWAY_NAME, "-n", APP_NS])
@@ -1015,7 +1399,10 @@ def _wait_gateway_and_route_ready(
     assert_eventually(f"HTTPRoute {route_name} Accepted/ResolvedRefs", _route_ready, timeout=timeout)
 
     def _http_ok() -> None:
-        status, headers, body = _http_gateway_get(cluster_ip, path)
+        if local_port_range is not None:
+            status, headers, body = _http_gateway_get(cluster_ip, path, local_port_range=local_port_range)
+        else:
+            status, headers, body = _http_gateway_get(cluster_ip, path)
         assert status == 200, f"GET {path} -> HTTP {status}: {body[:200]!r}"
         payload = json.loads(body)
         assert payload.get("service") == BACKEND_NAME, f"unexpected echo payload: {payload!r}"
@@ -1044,16 +1431,18 @@ def _delete_namespace(ns: str, *, verbose: bool) -> None:
 
 
 def _dump_namespace_diagnostics(ns: str) -> None:
-    """Capture dataplane pod logs and namespace resources before cleanup removes them."""
+    """Capture dataplane pod logs, metrics, socket states, and namespace resources before cleanup removes them."""
     print(f"==> Capturing pre-cleanup diagnostics for namespace {ns}...", flush=True)
-    for label, cmd in (
+    for label, cmd, max_lines in (
         (
             "namespace resources",
             ["kubectl", "get", "deploy,pods,svc,endpointslices,pdb,hpa", "-n", ns, "-o", "wide"],
+            None,
         ),
         (
             "namespace events",
             ["kubectl", "get", "events", "-n", ns, "--sort-by=.lastTimestamp"],
+            None,
         ),
         (
             "dataplane pod logs",
@@ -1066,14 +1455,61 @@ def _dump_namespace_diagnostics(ns: str) -> None:
                 f"gateway.networking.k8s.io/gateway-name={GATEWAY_NAME}",
                 "--tail=100",
             ],
+            None,
+        ),
+        (
+            "echo-upgrade pod logs",
+            [
+                "kubectl",
+                "logs",
+                "-n",
+                ns,
+                "-l",
+                f"app={BACKEND_NAME}",
+                "--tail=50",
+            ],
+            None,
+        ),
+        ("host socket summary (ss -s)", ["ss", "-s"], None),
+        (
+            "host sockets (ss -tan)",
+            ["ss", "-tan", "state", "connected", "exclude", "time-wait"],
+            60,
         ),
     ):
-        proc = _run_cmd(cmd, check=False)
+        try:
+            proc = _run_cmd(cmd, check=False)
+        except OSError as exc:
+            print(f"--- {label} (error={exc}) ---", flush=True)
+            continue
         print(f"--- {label} (rc={proc.returncode}) ---", flush=True)
         if proc.stdout:
-            print(proc.stdout.rstrip(), flush=True)
+            lines = proc.stdout.rstrip().splitlines()
+            if max_lines is not None and len(lines) > max_lines:
+                lines = [*lines[:max_lines], f"... ({len(lines) - max_lines} more lines omitted)"]
+            print("\n".join(lines), flush=True)
         if proc.stderr:
             print(proc.stderr.rstrip(), flush=True)
+
+    try:
+        dp_pods = _get_dataplane_pods(ready_only=False)
+        dp_targets = [
+            (str(p.get("metadata", {}).get("name", "?")), str(p.get("status", {}).get("podIP", "")))
+            for p in dp_pods
+            if p.get("status", {}).get("podIP")
+        ]
+        if dp_targets:
+            print(_collect_dataplane_metrics_summary(dp_targets), flush=True)
+    except Exception as exc:
+        print(f"--- dataplane metrics summary failed: {exc} ---", flush=True)
+
+    for label, path in (
+        ("nf_conntrack_count", "/proc/sys/net/netfilter/nf_conntrack_count"),
+        ("nf_conntrack_max", "/proc/sys/net/netfilter/nf_conntrack_max"),
+    ):
+        raw = _read_proc_text(path)
+        print(f"--- {label} ({path}) ---", flush=True)
+        print(raw.rstrip() if raw is not None else "<unavailable>", flush=True)
 
 
 def _assert_completion_gate(
@@ -1222,6 +1658,17 @@ def _assert_dep_infra_annotation(token: str) -> None:
 def run_suite(args: argparse.Namespace) -> None:
     verbose: bool = args.verbose
     base_sets: list[str] = list(args.target_helm_set or [])
+    cycles: int = max(1, int(args.controller_disruption_cycles))
+    load_workers: int = max(1, int(args.load_workers))
+    load_interval_ms: float = max(1.0, float(args.load_interval_ms))
+    upgrade_port_range, steady_port_range = _resolve_disjoint_port_ranges()
+    port_range_isolated = _supports_local_port_range(upgrade_port_range)
+    if verbose:
+        print(
+            f"==> Ephemeral port isolation: upgrade={upgrade_port_range}, "
+            f"steady={steady_port_range} (active={port_range_isolated})",
+            flush=True,
+        )
 
     # ------------------------------------------------------------------
     # Scenario 1: Single-step v0.5.0 -> target upgrade on >120s idle GW
@@ -1237,7 +1684,12 @@ def run_suite(args: argparse.Namespace) -> None:
         if verbose:
             print("==> Deploying Gateway + HTTPRoute + echo-upgrade on v0.5.0...", flush=True)
         _kubectl_apply(render_upgrade_manifests(echo_image=args.echo_image))
-        svc_name, cluster_ip = _wait_gateway_and_route_ready(ROUTE_NAME, path="/", timeout=180.0)
+        svc_name, cluster_ip = _wait_gateway_and_route_ready(
+            ROUTE_NAME,
+            path="/",
+            timeout=180.0,
+            local_port_range=upgrade_port_range,
+        )
 
         def _two_ready_dp_pods() -> list[dict[str, Any]]:
             pods = _get_dataplane_pods(ready_only=True)
@@ -1269,7 +1721,18 @@ def run_suite(args: argparse.Namespace) -> None:
         assert_eventually("0.5.0 dataplanes idle >= 120s", _idle_aged, timeout=30.0, interval=2.0)
 
         dp_targets_050 = [(p["metadata"]["name"], p["status"]["podIP"]) for p in dp_pods_050]
-        load_upgrade = TimestampedClusterIpLoadRunner(cluster_ip, path="/")
+        # Scenario 1a transitions the Service from 0 -> 1 ready endpoints while
+        # traffic is active; under kube-proxy iptables mode, `iptables-restore`
+        # commits `*filter` (removing REJECT) before `*nat` (restoring DNAT),
+        # leaving un-DNAT'ed [UNREPLIED] SYN_SENT conntrack entries (120s TTL)
+        # when timed-out sockets close. Isolating Scenario 1a and steady-state
+        # checks into disjoint IP_LOCAL_PORT_RANGE windows prevents ephemeral
+        # port wrap-around from colliding with those stale entries.
+        load_upgrade = TimestampedClusterIpLoadRunner(
+            cluster_ip,
+            path="/",
+            local_port_range=upgrade_port_range,
+        )
         poller_upgrade = ReadyzPoller(dp_targets_050, skip_terminating=True)
         poller_upgrade.start()
         load_upgrade.start()
@@ -1326,6 +1789,8 @@ def run_suite(args: argparse.Namespace) -> None:
         )
 
         # Scenario 1b: Subsequent controller rolling restart must produce 0 dataplane /readyz dips & 0 dropped requests
+        if not port_range_isolated:
+            _flush_stale_syn_sent_conntrack(cluster_ip)
         target_dp_pods = assert_eventually(
             "2 ready target dataplane pods",
             lambda: _two_ready_pods_or_fail(),
@@ -1340,50 +1805,70 @@ def run_suite(args: argparse.Namespace) -> None:
                 assert val == 1.0, f"target pod {name} grpc_stream_connected={val} != 1"
 
         assert_eventually("target dataplanes connected to controller gRPC", _grpc_connected, timeout=60.0)
-        _wait_clusterip_settled(cluster_ip)
+        _wait_clusterip_settled(cluster_ip, local_port_range=steady_port_range)
 
-        load_restart = TimestampedClusterIpLoadRunner(cluster_ip, path="/")
-        poller_restart = ReadyzPoller(dp_targets_target, skip_terminating=False)
-        poller_restart.start()
-        load_restart.start()
-        try:
-            if verbose:
-                print("==> Running subsequent controller rolling restart (must have 0 dips & 0 drops)...", flush=True)
-            _run_cmd(["kubectl", "rollout", "restart", f"deployment/{CONTROLLER_DEPLOY}", "-n", CONTROLLER_NS])
-            _run_cmd(
-                [
-                    "kubectl",
-                    "rollout",
-                    "status",
-                    f"deployment/{CONTROLLER_DEPLOY}",
-                    "-n",
-                    CONTROLLER_NS,
-                    "--timeout=180s",
-                ]
+        for cycle in range(1, cycles + 1):
+            net_before_restart = _capture_kernel_net_counters()
+            load_restart = TimestampedClusterIpLoadRunner(
+                cluster_ip,
+                path="/",
+                workers=load_workers,
+                interval_ms=load_interval_ms,
+                local_port_range=steady_port_range,
             )
-            assert_eventually(
-                "leader pod elected after rolling restart",
-                lambda: _probe_leader_and_standbys(1),
-                timeout=60.0,
-            )
-            time.sleep(2.0)
-        finally:
-            restart_stats = load_restart.stop()
-            readyz_restart = poller_restart.stop()
+            poller_restart = ReadyzPoller(dp_targets_target, skip_terminating=False)
+            poller_restart.start()
+            load_restart.start()
+            try:
+                if verbose:
+                    print(
+                        f"==> [cycle {cycle}/{cycles}] Running subsequent controller rolling restart (must have 0 dips & 0 drops)...",
+                        flush=True,
+                    )
+                _run_cmd(["kubectl", "rollout", "restart", f"deployment/{CONTROLLER_DEPLOY}", "-n", CONTROLLER_NS])
+                _run_cmd(
+                    [
+                        "kubectl",
+                        "rollout",
+                        "status",
+                        f"deployment/{CONTROLLER_DEPLOY}",
+                        "-n",
+                        CONTROLLER_NS,
+                        "--timeout=180s",
+                    ]
+                )
+                assert_eventually(
+                    "leader pod elected after rolling restart",
+                    lambda: _probe_leader_and_standbys(1),
+                    timeout=60.0,
+                )
+                time.sleep(2.0)
+            finally:
+                restart_stats = load_restart.stop()
+                readyz_restart = poller_restart.stop()
+                net_after_restart = _capture_kernel_net_counters()
 
-        print(
-            f"[Scenario 1b post-upgrade controller restart] requests={restart_stats.total}, "
-            f"failed={restart_stats.failed}, readyz_non200={readyz_restart.non_200_polls}/{readyz_restart.total_polls}",
-            flush=True,
-        )
-        assert restart_stats.total >= 50, f"expected >= 50 requests during controller restart, got {restart_stats.total}"
-        assert restart_stats.failed == 0, (
-            f"post-upgrade controller restart dropped {restart_stats.failed} requests: {restart_stats.error_samples}"
-        )
-        assert readyz_restart.total_polls > 0, "expected >= 1 /readyz poll during controller rolling restart"
-        assert readyz_restart.non_200_polls == 0, (
-            f"post-upgrade controller restart saw dataplane /readyz dips: {readyz_restart.error_samples}"
-        )
+            print(
+                f"[Scenario 1b post-upgrade controller restart] [cycle {cycle}/{cycles}] requests={restart_stats.total}, "
+                f"failed={restart_stats.failed}, readyz_non200={readyz_restart.non_200_polls}/{readyz_restart.total_polls}, "
+                f"max_conn={restart_stats.max_connect_ms:.0f}ms, max_resp={restart_stats.max_response_ms:.0f}ms, "
+                f"slow={len(restart_stats.slow_samples)}",
+                flush=True,
+            )
+            if restart_stats.slow_samples:
+                print(f"    slow_samples={restart_stats.slow_samples}", flush=True)
+            print(f"    net_delta: {_format_net_counter_delta(net_before_restart, net_after_restart)}", flush=True)
+            if cycle == cycles or restart_stats.failed or restart_stats.slow_samples:
+                print(_collect_dataplane_metrics_summary(dp_targets_target), flush=True)
+
+            assert restart_stats.total >= 50, f"expected >= 50 requests during controller restart, got {restart_stats.total}"
+            assert restart_stats.failed == 0, (
+                f"post-upgrade controller restart dropped {restart_stats.failed} requests: {restart_stats.error_samples}"
+            )
+            assert readyz_restart.total_polls > 0, "expected >= 1 /readyz poll during controller rolling restart"
+            assert readyz_restart.non_200_polls == 0, (
+                f"post-upgrade controller restart saw dataplane /readyz dips: {readyz_restart.error_samples}"
+            )
 
         # ------------------------------------------------------------------
         # Scenario 2: controller.replicas=2 failover & post-failover route
@@ -1409,112 +1894,156 @@ def run_suite(args: argparse.Namespace) -> None:
             f"missing controller Prometheus annotations: {ctrl_ann}"
         )
 
-        leader_name, _leader_ip, _ = assert_eventually(
-            "2 healthy controller pods (1 leader + 1 standby)",
-            lambda: _probe_leader_and_standbys(2),
-            timeout=60.0,
-        )
-
         # Graceful failover: delete active leader
-        load_graceful = TimestampedClusterIpLoadRunner(cluster_ip, path="/")
-        poller_graceful = ReadyzPoller(dp_targets_target, skip_terminating=False)
-        poller_graceful.start()
-        load_graceful.start()
-        try:
-            t0 = time.monotonic()
-            if verbose:
-                print(f"==> Deleting active leader pod {leader_name} gracefully...", flush=True)
-            _run_cmd(["kubectl", "delete", "pod", leader_name, "-n", CONTROLLER_NS, "--wait=false"])
-
-            def _graceful_promoted() -> str:
-                new_leader, _, new_standbys = _probe_leader_and_standbys(2)
-                assert new_leader != leader_name, (
-                    f"expected a replacement leader != {leader_name}, got leader={new_leader} standbys={new_standbys}"
-                )
-                assert len(new_standbys) == 1, f"expected 1 standby after failover, got {new_standbys}"
-                return new_leader
-
-            leader_after_graceful = assert_eventually(
-                "standby promotion + replacement after graceful delete",
-                _graceful_promoted,
-                timeout=45.0,
-                interval=1.0,
+        for cycle in range(1, cycles + 1):
+            leader_name, _leader_ip, _ = assert_eventually(
+                "2 healthy controller pods (1 leader + 1 standby)",
+                lambda: _probe_leader_and_standbys(2),
+                timeout=60.0,
             )
-            graceful_secs = time.monotonic() - t0
-            time.sleep(2.0)
-        finally:
-            graceful_stats = load_graceful.stop()
-            readyz_graceful = poller_graceful.stop()
+            net_before_graceful = _capture_kernel_net_counters()
+            load_graceful = TimestampedClusterIpLoadRunner(
+                cluster_ip,
+                path="/",
+                workers=load_workers,
+                interval_ms=load_interval_ms,
+                local_port_range=steady_port_range,
+            )
+            poller_graceful = ReadyzPoller(dp_targets_target, skip_terminating=False)
+            poller_graceful.start()
+            load_graceful.start()
+            try:
+                t0 = time.monotonic()
+                if verbose:
+                    print(f"==> [cycle {cycle}/{cycles}] Deleting active leader pod {leader_name} gracefully...", flush=True)
+                _run_cmd(["kubectl", "delete", "pod", leader_name, "-n", CONTROLLER_NS, "--wait=false"])
 
-        print(
-            f"[Scenario 2a graceful failover] leader={leader_name}->{leader_after_graceful} "
-            f"in {graceful_secs:.2f}s, requests={graceful_stats.total}, failed={graceful_stats.failed}, "
-            f"readyz_non200={readyz_graceful.non_200_polls}",
-            flush=True,
-        )
-        assert graceful_stats.total >= 50
-        assert graceful_stats.failed == 0, f"graceful failover dropped requests: {graceful_stats.error_samples}"
-        assert readyz_graceful.total_polls > 0, "expected >= 1 /readyz poll during graceful failover"
-        assert readyz_graceful.non_200_polls == 0, f"graceful failover /readyz dips: {readyz_graceful.error_samples}"
+                def _graceful_promoted() -> str:
+                    new_leader, _, new_standbys = _probe_leader_and_standbys(2)
+                    assert new_leader != leader_name, (
+                        f"expected a replacement leader != {leader_name}, got leader={new_leader} standbys={new_standbys}"
+                    )
+                    assert len(new_standbys) == 1, f"expected 1 standby after failover, got {new_standbys}"
+                    return new_leader
+
+                leader_after_graceful = assert_eventually(
+                    "standby promotion + replacement after graceful delete",
+                    _graceful_promoted,
+                    timeout=45.0,
+                    interval=1.0,
+                )
+                graceful_secs = time.monotonic() - t0
+                time.sleep(2.0)
+            finally:
+                graceful_stats = load_graceful.stop()
+                readyz_graceful = poller_graceful.stop()
+                net_after_graceful = _capture_kernel_net_counters()
+
+            print(
+                f"[Scenario 2a graceful failover] [cycle {cycle}/{cycles}] leader={leader_name}->{leader_after_graceful} "
+                f"in {graceful_secs:.2f}s, requests={graceful_stats.total}, failed={graceful_stats.failed}, "
+                f"readyz_non200={readyz_graceful.non_200_polls}, "
+                f"max_conn={graceful_stats.max_connect_ms:.0f}ms, max_resp={graceful_stats.max_response_ms:.0f}ms, "
+                f"slow={len(graceful_stats.slow_samples)}",
+                flush=True,
+            )
+            if graceful_stats.slow_samples:
+                print(f"    slow_samples={graceful_stats.slow_samples}", flush=True)
+            print(f"    net_delta: {_format_net_counter_delta(net_before_graceful, net_after_graceful)}", flush=True)
+            if cycle == cycles or graceful_stats.failed or graceful_stats.slow_samples:
+                print(_collect_dataplane_metrics_summary(dp_targets_target), flush=True)
+
+            assert graceful_stats.total >= 50
+            assert graceful_stats.failed == 0, f"graceful failover dropped requests: {graceful_stats.error_samples}"
+            assert readyz_graceful.total_polls > 0, "expected >= 1 /readyz poll during graceful failover"
+            assert readyz_graceful.non_200_polls == 0, f"graceful failover /readyz dips: {readyz_graceful.error_samples}"
 
         # Hard crash failover: force-delete active leader (--grace-period=0 --force)
-        leader_before_crash, _, _ = _probe_leader_and_standbys(2)
-        load_crash = TimestampedClusterIpLoadRunner(cluster_ip, path="/")
-        poller_crash = ReadyzPoller(dp_targets_target, skip_terminating=False)
-        poller_crash.start()
-        load_crash.start()
-        try:
-            t0 = time.monotonic()
-            if verbose:
-                print(f"==> Force-deleting active leader pod {leader_before_crash} (hard crash)...", flush=True)
-            _run_cmd(
-                [
-                    "kubectl",
-                    "delete",
-                    "pod",
-                    leader_before_crash,
-                    "-n",
-                    CONTROLLER_NS,
-                    "--grace-period=0",
-                    "--force",
-                ]
-            )
-
-            def _crash_promoted() -> str:
-                new_leader, _, new_standbys = _probe_leader_and_standbys(2)
-                assert new_leader != leader_before_crash, (
-                    f"expected a replacement leader != {leader_before_crash} after crash, got {new_leader}"
-                )
-                assert len(new_standbys) == 1, f"expected 1 standby after crash failover, got {new_standbys}"
-                return new_leader
-
-            leader_after_crash = assert_eventually(
-                "standby takeover after Lease expiry on hard crash",
-                _crash_promoted,
+        for cycle in range(1, cycles + 1):
+            leader_before_crash, _, _ = assert_eventually(
+                "2 healthy controller pods (1 leader + 1 standby)",
+                lambda: _probe_leader_and_standbys(2),
                 timeout=60.0,
-                interval=1.0,
             )
-            crash_secs = time.monotonic() - t0
-            time.sleep(2.0)
-        finally:
-            crash_stats = load_crash.stop()
-            readyz_crash = poller_crash.stop()
+            net_before_crash = _capture_kernel_net_counters()
+            load_crash = TimestampedClusterIpLoadRunner(
+                cluster_ip,
+                path="/",
+                workers=load_workers,
+                interval_ms=load_interval_ms,
+                local_port_range=steady_port_range,
+            )
+            poller_crash = ReadyzPoller(dp_targets_target, skip_terminating=False)
+            poller_crash.start()
+            load_crash.start()
+            try:
+                t0 = time.monotonic()
+                if verbose:
+                    print(
+                        f"==> [cycle {cycle}/{cycles}] Force-deleting active leader pod {leader_before_crash} (hard crash)...",
+                        flush=True,
+                    )
+                _run_cmd(
+                    [
+                        "kubectl",
+                        "delete",
+                        "pod",
+                        leader_before_crash,
+                        "-n",
+                        CONTROLLER_NS,
+                        "--grace-period=0",
+                        "--force",
+                    ]
+                )
 
-        print(
-            f"[Scenario 2b hard crash failover] leader={leader_before_crash}->{leader_after_crash} "
-            f"in {crash_secs:.2f}s, requests={crash_stats.total}, failed={crash_stats.failed}, "
-            f"readyz_non200={readyz_crash.non_200_polls}",
-            flush=True,
-        )
-        assert crash_stats.total >= 50
-        assert crash_stats.failed == 0, f"hard crash failover dropped requests: {crash_stats.error_samples}"
-        assert readyz_crash.total_polls > 0, "expected >= 1 /readyz poll during hard crash failover"
-        assert readyz_crash.non_200_polls == 0, f"hard crash failover /readyz dips: {readyz_crash.error_samples}"
+                def _crash_promoted() -> str:
+                    new_leader, _, new_standbys = _probe_leader_and_standbys(2)
+                    assert new_leader != leader_before_crash, (
+                        f"expected a replacement leader != {leader_before_crash} after crash, got {new_leader}"
+                    )
+                    assert len(new_standbys) == 1, f"expected 1 standby after crash failover, got {new_standbys}"
+                    return new_leader
+
+                leader_after_crash = assert_eventually(
+                    "standby takeover after Lease expiry on hard crash",
+                    _crash_promoted,
+                    timeout=60.0,
+                    interval=1.0,
+                )
+                crash_secs = time.monotonic() - t0
+                time.sleep(2.0)
+            finally:
+                crash_stats = load_crash.stop()
+                readyz_crash = poller_crash.stop()
+                net_after_crash = _capture_kernel_net_counters()
+
+            print(
+                f"[Scenario 2b hard crash failover] [cycle {cycle}/{cycles}] leader={leader_before_crash}->{leader_after_crash} "
+                f"in {crash_secs:.2f}s, requests={crash_stats.total}, failed={crash_stats.failed}, "
+                f"readyz_non200={readyz_crash.non_200_polls}, "
+                f"max_conn={crash_stats.max_connect_ms:.0f}ms, max_resp={crash_stats.max_response_ms:.0f}ms, "
+                f"slow={len(crash_stats.slow_samples)}",
+                flush=True,
+            )
+            if crash_stats.slow_samples:
+                print(f"    slow_samples={crash_stats.slow_samples}", flush=True)
+            print(f"    net_delta: {_format_net_counter_delta(net_before_crash, net_after_crash)}", flush=True)
+            if cycle == cycles or crash_stats.failed or crash_stats.slow_samples:
+                print(_collect_dataplane_metrics_summary(dp_targets_target), flush=True)
+
+            assert crash_stats.total >= 50
+            assert crash_stats.failed == 0, f"hard crash failover dropped requests: {crash_stats.error_samples}"
+            assert readyz_crash.total_polls > 0, "expected >= 1 /readyz poll during hard crash failover"
+            assert readyz_crash.non_200_polls == 0, f"hard crash failover /readyz dips: {readyz_crash.error_samples}"
 
         # Post-failover HTTPRoute reconciliation
         if verbose:
             print("==> Verifying post-failover HTTPRoute reconciliation within 30s...", flush=True)
-        pre_status, pre_headers, _ = _http_gateway_get(cluster_ip, "/post-failover")
+        pre_status, pre_headers, _ = _http_gateway_get(
+            cluster_ip,
+            "/post-failover",
+            local_port_range=steady_port_range,
+        )
         assert pre_status == 200, f"expected baseline GET /post-failover -> 200, got HTTP {pre_status}"
         assert pre_headers.get(POST_FAILOVER_HEADER_NAME.lower()) != POST_FAILOVER_HEADER_VALUE, (
             f"pre-failover GET /post-failover unexpectedly carried {POST_FAILOVER_HEADER_NAME}: {pre_headers!r}"
@@ -1525,6 +2054,7 @@ def run_suite(args: argparse.Namespace) -> None:
             path="/post-failover",
             expected_header=(POST_FAILOVER_HEADER_NAME, POST_FAILOVER_HEADER_VALUE),
             timeout=30.0,
+            local_port_range=steady_port_range,
         )
 
         # ------------------------------------------------------------------
@@ -1622,7 +2152,7 @@ def run_suite(args: argparse.Namespace) -> None:
             lambda: _assert_hpa_deleted_and_restored(dep_name=dep_name),
             timeout=120.0,
         )
-        status, _, _ = _http_gateway_get(cluster_ip, "/")
+        status, _, _ = _http_gateway_get(cluster_ip, "/", local_port_range=steady_port_range)
         assert status == 200, f"expected GET / -> 200 after Scenario 3, got HTTP {status}"
         print("[Scenario 3 manageReplicas & HPA] PASSED", flush=True)
     except Exception:
@@ -1731,6 +2261,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--echo-image",
         default=DEFAULT_ECHO_IMAGE,
         help=f"Backend echo container image (default: {DEFAULT_ECHO_IMAGE}).",
+    )
+    parser.add_argument(
+        "--controller-disruption-cycles",
+        type=int,
+        default=1,
+        help="Repeat Scenarios 1b, 2a, and 2b N times each (default: 1).",
+    )
+    parser.add_argument(
+        "--load-workers",
+        type=int,
+        default=4,
+        help="Number of concurrent HTTP workers in Scenarios 1b/2a/2b (default: 4).",
+    )
+    parser.add_argument(
+        "--load-interval-ms",
+        type=float,
+        default=25.0,
+        help="Per-worker sleep interval in ms in Scenarios 1b/2a/2b (default: 25.0).",
     )
     parser.add_argument("--verbose", action="store_true", help="Print verbose progress logs.")
     return parser.parse_args(argv)
