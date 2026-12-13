@@ -120,6 +120,11 @@ dataplane:
   service:
     type: LoadBalancer
     annotations: {}
+    # Optional annotation key on LoadBalancer Services for Gateway.spec.addresses
+    # static IPs (e.g. "metallb.io/loadBalancerIPs", "lbipam.cilium.io/ips",
+    # "kube-vip.io/loadbalancerIPs"). When empty, single static IPs use
+    # Service.spec.loadBalancerIP.
+    loadBalancerIpAnnotation: ""
 
 # mTLS on the controller -> dataplane config stream. It carries the compiled
 # routing config and Gateway TLS private keys, so it is on by default: the chart

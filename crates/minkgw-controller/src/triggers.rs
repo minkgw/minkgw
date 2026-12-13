@@ -480,7 +480,13 @@ pub fn gateways_for(
             .iter()
             .filter(|gw| {
                 let gw_ns = gw.meta().namespace.as_deref().unwrap_or_default();
-                listener_auth_services(&gw.spec.listeners, gw_ns).contains(svc)
+                let gw_name = gw.meta().name.as_deref().unwrap_or_default();
+                let key = NamespacedName {
+                    namespace: gw_ns.to_string(),
+                    name: gw_name.to_string(),
+                };
+                store.static_address_conflicts.contains_key(&key)
+                    || listener_auth_services(&gw.spec.listeners, gw_ns).contains(svc)
             })
             .map(|gw| ObjectRef::from_obj(gw.as_ref()))
             .collect(),
@@ -1517,5 +1523,44 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn service_event_wakes_gateways_with_static_address_conflicts() {
+        let store = ConfigStore::new();
+        let gws = vec![
+            Arc::new(gateway("infra", "gw-conflicted", "minkgw")),
+            Arc::new(gateway("infra", "gw-healthy", "minkgw")),
+        ];
+        store
+            .static_address_conflicts
+            .insert(nn("infra", "gw-conflicted"), (2, 1));
+
+        let mut rx = store.events.subscribe();
+        assert!(!crate::reconcilers::service::forget(
+            &store,
+            "other-ns",
+            "competing-svc"
+        ));
+        let (_, ev) = rx
+            .try_recv()
+            .expect("portless Service forget must publish Event::Service while conflict is active");
+        assert_eq!(ev, Event::Service(nn("other-ns", "competing-svc")));
+
+        assert_eq!(
+            names(gateways_for(&ev, &gws, &store)),
+            vec!["infra/gw-conflicted"]
+        );
+
+        store
+            .static_address_conflicts
+            .remove(&nn("infra", "gw-conflicted"));
+        assert!(gateways_for(&ev, &gws, &store).is_empty());
+        assert!(!crate::reconcilers::service::forget(
+            &store,
+            "other-ns",
+            "unrelated"
+        ));
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -66,6 +66,15 @@ The stream between controller and dataplanes carries the compiled routing config
 
 `dataplane.service.type` defaults to `LoadBalancer`, so every Gateway gets its own external address from the cloud provider. `dataplane.service.annotations` (rendered onto every generated Service) carries provider settings such as the load balancer type or scheme. Node security groups must allow every Gateway listener port from the VPC CIDR: ClusterIP traffic between nodes uses the node network, and a group that only allows the NodePort range shows up as intermittent 502s (same-node requests work, cross-node ones do not). The controller talks only to the Kubernetes API and needs no cloud IAM permissions; `serviceAccount.annotations` is there for clusters that require an identity on every pod.
 
+### Bare-Metal & Static Gateway Addresses
+
+`Gateway.spec.addresses` supports static `IPAddress` requests (`GatewayStaticAddresses`):
+
+- **Default (`dataplane.service.type: LoadBalancer`, empty `dataplane.service.loadBalancerIpAnnotation`):** Single static `IPAddress` values are placed on `Service.spec.loadBalancerIP`, which MetalLB, Cilium LB-IPAM, kube-vip, and most cloud providers honor.
+- **Provider annotation mode (`dataplane.service.loadBalancerIpAnnotation`):** Set e.g. `metallb.io/loadBalancerIPs`, `lbipam.cilium.io/ips`, `kube-vip.io/loadbalancerIPs`, or `networking.gke.io/load-balancer-ip-addresses` to emit static IP(s) via that Service annotation instead of deprecated `spec.loadBalancerIP`. In this mode multiple static IPs (e.g., dual-stack IPv4 + IPv6) are joined with commas.
+- **`ClusterIP` / `NodePort` mode:** Single static `IPAddress` values are written as `Service.spec.clusterIP` (validated against the cluster `ServiceCIDR`). Changing a static `ClusterIP` pre-checks the replacement IP before replacing the owned Service, keeping the working Service intact if validation or admission fails. In `NodePort` mode, unchanged `(port, protocol)` pairs carry their allocated `nodePort` values across replacement and rollback, falling back to freshly allocated node ports only if a previous `nodePort` is claimed concurrently during the brief delete/recreate window.
+- **Status reporting:** If a static IP is invalid, unsupported (e.g. static `Hostname`), rejected by the Kubernetes API (`422`), or not yet assigned on `Service.status.loadBalancer.ingress`, the Gateway reports `Accepted=True` and `Programmed=False` (`Reason=AddressNotUsable`) without falling back to `ClusterIP`.
+
 ### Helm values reference
 
 | Value | Default | Description |
@@ -106,6 +115,7 @@ The stream between controller and dataplanes carries the compiled routing config
 | `dataplane.controllerUrl` | `""` | `host:port` the dataplanes dial; empty means the controller Service (`<release>-minkgw-controller.<namespace>:<grpcPort>`) |
 | `dataplane.service.type` | `LoadBalancer` | Type of every per-Gateway Service; `ClusterIP` on k3d and for in-cluster clients |
 | `dataplane.service.annotations` | `{}` | Annotations on every per-Gateway Service |
+| `dataplane.service.loadBalancerIpAnnotation` | `""` | Optional annotation key on `LoadBalancer` Services for static `Gateway.spec.addresses` IPs (e.g. `metallb.io/loadBalancerIPs`); empty uses `spec.loadBalancerIP` |
 | `grpcTls.enabled` | `true` | mTLS on the config stream |
 | `grpcTls.secretName` | `""` | Your own Secret (`ca.crt`, `tls.crt`, `tls.key`); empty generates one |
 | `serviceAccount.create` / `.name` / `.annotations` | `true` / `""` / `{}` | Controller ServiceAccount |

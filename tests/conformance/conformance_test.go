@@ -3,10 +3,15 @@
 package conformance
 
 import (
+	"context"
+	"net/netip"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	v1 "sigs.k8s.io/gateway-api/apis/v1"
 	"sigs.k8s.io/gateway-api/conformance"
 	confv1 "sigs.k8s.io/gateway-api/conformance/apis/v1"
 	"sigs.k8s.io/gateway-api/conformance/utils/suite"
@@ -37,6 +42,7 @@ func TestConformance(t *testing.T) {
 		features.SupportGatewayHTTPListenerIsolation,
 		features.SupportGatewayInfrastructure,
 		features.SupportGatewayAddressEmpty,
+		features.SupportGatewayStaticAddresses,
 		features.SupportGatewayHTTPSListenerDetectMisdirectedRequests,
 		features.SupportGatewayRouteHostnameIntersectionPrecedence,
 		features.SupportListenerSet,
@@ -98,6 +104,63 @@ func TestConformance(t *testing.T) {
 		features.SupportTCPRoute,
 		features.SupportUDPRoute,
 	}
+
+	usableAddr := strings.TrimSpace(os.Getenv("CONFORMANCE_USABLE_ADDRESS"))
+	unusableAddr := strings.TrimSpace(os.Getenv("CONFORMANCE_UNUSABLE_ADDRESS"))
+	if usableAddr == "" || unusableAddr == "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		allocated := make(map[netip.Addr]struct{})
+		if svcs, err := opts.Clientset.CoreV1().Services("").List(ctx, metav1.ListOptions{}); err == nil {
+			for _, svc := range svcs.Items {
+				for _, rawIP := range svc.Spec.ClusterIPs {
+					if addr, parseErr := netip.ParseAddr(rawIP); parseErr == nil {
+						allocated[addr] = struct{}{}
+					}
+				}
+				if addr, parseErr := netip.ParseAddr(svc.Spec.ClusterIP); parseErr == nil {
+					allocated[addr] = struct{}{}
+				}
+			}
+		}
+
+		var cidrs []string
+		if sc, err := opts.Clientset.NetworkingV1().ServiceCIDRs().Get(ctx, "kubernetes", metav1.GetOptions{}); err == nil {
+			cidrs = append(cidrs, sc.Spec.CIDRs...)
+		} else if scList, listErr := opts.Clientset.NetworkingV1().ServiceCIDRs().List(ctx, metav1.ListOptions{}); listErr == nil {
+			for _, item := range scList.Items {
+				cidrs = append(cidrs, item.Spec.CIDRs...)
+			}
+		}
+
+		var fallbackClusterIP string
+		if k8sSvc, err := opts.Clientset.CoreV1().Services("default").Get(ctx, "kubernetes", metav1.GetOptions{}); err == nil {
+			fallbackClusterIP = k8sSvc.Spec.ClusterIP
+		}
+
+		autoUsable, autoUnusable, err := pickStaticTestAddresses(cidrs, fallbackClusterIP, allocated)
+		if err != nil {
+			t.Fatalf("failed to resolve static conformance test addresses: %v", err)
+		}
+		if usableAddr == "" {
+			usableAddr = autoUsable
+		}
+		if unusableAddr == "" {
+			unusableAddr = autoUnusable
+		}
+	}
+
+	ipAddrType := v1.IPAddressType
+	opts.UsableNetworkAddresses = []v1.GatewaySpecAddress{{
+		Type:  &ipAddrType,
+		Value: usableAddr,
+	}}
+	opts.UnusableNetworkAddresses = []v1.GatewaySpecAddress{{
+		Type:  &ipAddrType,
+		Value: unusableAddr,
+	}}
+	t.Logf("Using static test addresses: usable=%s unusable=%s", usableAddr, unusableAddr)
 
 	// Allow skipping profiles via env var
 	skip := map[suite.ConformanceProfileName]bool{

@@ -98,10 +98,10 @@ fn gateway_accepted_condition(
             ),
         );
     }
-    // spec.addresses: an address with a supported type and no value asks the
-    // implementation to assign one (GatewayAddressEmpty) - the per-Gateway
-    // Service does exactly that. Requesting a specific value (static
-    // addresses) is not supported yet, nor are non-standard address types.
+    // spec.addresses: accept supported address types (IPAddress, Hostname)
+    // whether dynamic (empty value) or static (non-empty value). Usability of
+    // static values is evaluated during Service provisioning and surfaced on
+    // Programmed (Reason=AddressNotUsable).
     for addr in addresses {
         let ty = addr.type_.as_deref().unwrap_or("IPAddress");
         if !matches!(ty, "IPAddress" | "Hostname") {
@@ -111,16 +111,6 @@ fn gateway_accepted_condition(
                 format!(
                     "address type '{}' is not supported (IPAddress, Hostname)",
                     ty
-                ),
-            );
-        }
-        if !addr.value.is_empty() {
-            return (
-                false,
-                "AddressNotUsable",
-                format!(
-                    "static address {} '{}' cannot be assigned; leave the value empty to have one assigned",
-                    ty, addr.value
                 ),
             );
         }
@@ -143,6 +133,32 @@ fn gateway_accepted_condition(
         );
     }
     (true, "Accepted", "Gateway accepted".to_string())
+}
+
+/// Evaluate the Gateway-level `Programmed` condition: `(status, reason, message)`.
+///
+/// Provisioning failures (such as `AddressNotUsable` or `NoResources`) take
+/// precedence over dataplane ack state so the Gateway accurately reports
+/// `Programmed=False`.
+fn gateway_programmed_condition(
+    is_programmed: bool,
+    programmed_failure: Option<(&'static str, &str)>,
+) -> (bool, &'static str, String) {
+    if let Some((reason, msg)) = programmed_failure {
+        (false, reason, msg.to_string())
+    } else if is_programmed {
+        (
+            true,
+            "Programmed",
+            "Configuration applied by the data plane".to_string(),
+        )
+    } else {
+        (
+            false,
+            "Pending",
+            "Waiting for a data plane to apply the current configuration".to_string(),
+        )
+    }
 }
 
 /// True when a ReferenceGrant in `to_ns` allows `from_kind` objects in
@@ -867,10 +883,32 @@ pub(crate) fn count_attached_tls_routes(
 /// How often a Gateway whose dataplane Service is not yet reachable re-probes
 /// it. kube-proxy programming a new ClusterIP produces no Kubernetes event.
 pub const ADDRESS_PROBE_INTERVAL: Duration = Duration::from_secs(1);
+/// Base backoff when requeuing a Gateway blocked on a retryable static address
+/// conflict (e.g. an already-allocated ClusterIP or colliding Service name).
+pub const STATIC_ADDRESS_CONFLICT_BASE_BACKOFF: Duration = Duration::from_secs(2);
+/// Maximum backoff when requeuing a Gateway blocked on a retryable static address conflict.
+pub const STATIC_ADDRESS_CONFLICT_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+pub(crate) fn static_address_conflict_backoff(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(4);
+    let secs = STATIC_ADDRESS_CONFLICT_BASE_BACKOFF
+        .as_secs()
+        .saturating_mul(1u64 << shift)
+        .min(STATIC_ADDRESS_CONFLICT_MAX_BACKOFF.as_secs());
+    Duration::from_secs(secs)
+}
 
 pub async fn reconcile_gateway(
     gw: Arc<Gateway>,
     ctx: Arc<ReconcileContext>,
+) -> Result<Action, ReconcileError> {
+    reconcile_gateway_with_template(gw, ctx, dataplane_template()).await
+}
+
+pub(crate) async fn reconcile_gateway_with_template(
+    gw: Arc<Gateway>,
+    ctx: Arc<ReconcileContext>,
+    template: &super::provisioner::DataplaneTemplate,
 ) -> Result<Action, ReconcileError> {
     let name = gw
         .metadata
@@ -895,6 +933,7 @@ pub async fn reconcile_gateway(
             name: name.to_string(),
         };
         ctx.store.gateway_tls.remove(&key);
+        ctx.store.static_address_conflicts.remove(&key);
         if let Some((_, gone)) = ctx.store.remove_and_notify(&ctx.store.gateways, &key) {
             let old_auth = crate::store::auth_backend_names(&gone.listeners);
             if !old_auth.is_empty() {
@@ -1193,7 +1232,7 @@ pub async fn reconcile_gateway(
         })
         .collect();
 
-    // Build overall gateway conditions.
+    // Build overall gateway conditions and provision per-Gateway infrastructure.
     let is_programmed = ctx.store.is_programmed_for(&gateway_key);
     let accepted_listeners = per_listener_conditions
         .iter()
@@ -1215,21 +1254,314 @@ pub async fn reconcile_gateway(
         per_listener_conditions.len(),
         accepted_listeners,
     );
+
+    // Gateway addresses: the provisioner owns a Deployment, Service and PDB
+    // per Gateway and the Service's address is reported.
+    // Set when a Gateway's address is being held back until its dataplane is
+    // reachable; drives a fast requeue.
+    let mut addresses_withheld = false;
+    let mut programmed_failure: Option<(&'static str, String)> = None;
+    let mut address_conflict_retryable = false;
+    let mut deferred_requeue: Option<Duration> = None;
+    let addresses: Vec<serde_json::Value> = if gw_accepted {
+        match super::provisioner::resolve_static_addresses(&gw.spec.addresses, template) {
+            Err(msg) => {
+                ctx.store.service_replacements.remove(&gateway_key);
+                log::warn!(
+                    "Gateway {}/{}: static address request unusable: {}",
+                    namespace,
+                    name,
+                    msg
+                );
+                programmed_failure = Some(("AddressNotUsable", msg));
+                Vec::new()
+            }
+            Ok(static_addrs) => {
+                use super::provisioner::{L4Protocol, ListenerPort};
+                let mut ports: Vec<ListenerPort> = gw
+                    .spec
+                    .listeners
+                    .iter()
+                    .map(|l| ListenerPort {
+                        port: l.port,
+                        protocol: L4Protocol::of_listener(&l.protocol),
+                    })
+                    .collect();
+                ports.extend(
+                    ctx.store
+                        .listener_sets
+                        .iter()
+                        .filter(|e| {
+                            let ls = e.value();
+                            ls.accepted
+                                && ls.parent_gateway.namespace == namespace
+                                && ls.parent_gateway.name == name
+                        })
+                        .flat_map(|e| {
+                            e.value()
+                                .listeners
+                                .iter()
+                                .map(|l| ListenerPort {
+                                    port: l.port,
+                                    protocol: L4Protocol::of_listener(&l.protocol),
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                );
+                match super::provisioner::gateway_ref(&gw, ports) {
+                    Some(mut gw_ref) => {
+                        gw_ref.static_addresses = static_addrs.clone();
+                        match Box::pin(super::provisioner::apply_with_store(
+                            &ctx.client,
+                            &ctx.store,
+                            &gw_ref,
+                            template,
+                        ))
+                        .await
+                        {
+                            Ok(svc) => {
+                                let matched_static = if !static_addrs.is_empty() {
+                                    match super::provisioner::match_static_addresses_on_service(
+                                        &svc,
+                                        &static_addrs,
+                                        &template.service_type,
+                                    ) {
+                                        Ok(addrs) => Some(addrs),
+                                        Err(msg) => {
+                                            log::info!(
+                                                "Gateway {}/{}: static address not assigned yet: {}",
+                                                namespace,
+                                                name,
+                                                msg
+                                            );
+                                            programmed_failure = Some(("AddressNotUsable", msg));
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+
+                                if !static_addrs.is_empty() && matched_static.is_none() {
+                                    Vec::new()
+                                } else {
+                                    // Publishing the ClusterIP before the node can route to it
+                                    // makes clients that dial at once hang on a never-DNAT'd
+                                    // conntrack entry. A ready endpoint is necessary (the
+                                    // EndpointSlice watch re-runs this reconcile) but not
+                                    // sufficient: kube-proxy programs the Service later still,
+                                    // so the controller also connects to the ClusterIP itself
+                                    // before it advertises it. Only done while unpublished.
+                                    let already_published = if let Some(ref addrs) = matched_static
+                                    {
+                                        let want: Vec<(String, String)> = addrs
+                                            .iter()
+                                            .map(|a| {
+                                                (
+                                                    a.type_
+                                                        .clone()
+                                                        .unwrap_or_else(|| "IPAddress".into()),
+                                                    a.value.clone(),
+                                                )
+                                            })
+                                            .collect();
+                                        gw.status.as_ref().is_some_and(|s| {
+                                            !super::provisioner::addresses_changed(
+                                                &s.addresses,
+                                                &want,
+                                            )
+                                        })
+                                    } else {
+                                        gw.status.as_ref().is_some_and(|s| !s.addresses.is_empty())
+                                    };
+                                    let reachable =
+                                        if !super::provisioner::service_has_ready_endpoints(
+                                            &ctx.store, &svc,
+                                        ) {
+                                            log::info!(
+                                                "Gateway {}/{}: dataplane Service has no ready endpoint yet; withholding status.addresses",
+                                                namespace,
+                                                name
+                                            );
+                                            false
+                                        } else if already_published {
+                                            true
+                                        } else {
+                                            match super::provisioner::probe_target(&svc) {
+                                                Some(target) => {
+                                                    let ok = super::provisioner::tcp_reachable(
+                                                        target,
+                                                        Duration::from_millis(1500),
+                                                    )
+                                                    .await;
+                                                    if !ok {
+                                                        log::info!(
+                                                            "Gateway {}/{}: dataplane Service {} not reachable yet; withholding status.addresses",
+                                                            namespace,
+                                                            name,
+                                                            target
+                                                        );
+                                                    }
+                                                    ok
+                                                }
+                                                None => true,
+                                            }
+                                        };
+                                    if !reachable {
+                                        addresses_withheld = true;
+                                        Vec::new()
+                                    } else if let Some(addrs) = matched_static {
+                                        addrs
+                                            .into_iter()
+                                            .map(|a| json!({"type": a.type_.unwrap_or_else(|| "IPAddress".into()), "value": a.value}))
+                                            .collect()
+                                    } else {
+                                        if super::provisioner::load_balancer_pending(&svc) {
+                                            log::info!(
+                                                "Gateway {}/{}: LoadBalancer address pending; reporting ClusterIP meanwhile",
+                                                namespace,
+                                                name
+                                            );
+                                        }
+                                        super::provisioner::addresses_from_service(&svc)
+                                            .into_iter()
+                                            .map(|a| json!({"type": a.type_.unwrap_or_else(|| "IPAddress".into()), "value": a.value}))
+                                            .collect()
+                                    }
+                                }
+                            }
+                            Err(super::provisioner::ProvisionError::AddressNotUsable {
+                                message,
+                                retryable,
+                            }) => {
+                                log::warn!(
+                                    "Gateway {}/{}: static address rejected by API server: {}",
+                                    namespace,
+                                    name,
+                                    message
+                                );
+                                programmed_failure = Some(("AddressNotUsable", message));
+                                address_conflict_retryable = retryable;
+                                Vec::new()
+                            }
+                            Err(super::provisioner::ProvisionError::ServiceNotOwned {
+                                message,
+                            }) => {
+                                log::warn!(
+                                    "Gateway {}/{}: dataplane Service name collision: {}",
+                                    namespace,
+                                    name,
+                                    message
+                                );
+                                programmed_failure = Some(("NoResources", message));
+                                address_conflict_retryable = true;
+                                Vec::new()
+                            }
+                            Err(super::provisioner::ProvisionError::ServiceTerminating {
+                                namespace: svc_ns,
+                                name: svc_name,
+                            }) => {
+                                log::info!(
+                                    "Gateway {}/{}: waiting for terminating Service {}/{} to finish deletion",
+                                    namespace,
+                                    name,
+                                    svc_ns,
+                                    svc_name
+                                );
+                                programmed_failure = Some((
+                                    "Pending",
+                                    format!(
+                                        "Waiting for terminating Service {svc_ns}/{svc_name} to finish deletion"
+                                    ),
+                                ));
+                                address_conflict_retryable = true;
+                                Vec::new()
+                            }
+                            Err(
+                                super::provisioner::ProvisionError::ServiceReplacementDeferred {
+                                    reason,
+                                    message,
+                                    requeue_after,
+                                    wake_on_service_event,
+                                },
+                            ) => {
+                                log::warn!(
+                                    "Gateway {}/{}: dataplane Service replacement failed ({}); retrying in {:?}",
+                                    namespace,
+                                    name,
+                                    message,
+                                    requeue_after
+                                );
+                                programmed_failure = Some((reason, message));
+                                address_conflict_retryable = wake_on_service_event;
+                                deferred_requeue = Some(requeue_after);
+                                Vec::new()
+                            }
+                            Err(super::provisioner::ProvisionError::Kube(ref ke))
+                                if matches!(crate::status::api_code(ke), Some(403 | 422)) =>
+                            {
+                                let message = ke.to_string();
+                                log::warn!(
+                                    "Gateway {}/{}: Service provisioning rejected by API server: {}",
+                                    namespace,
+                                    name,
+                                    message
+                                );
+                                programmed_failure = Some(("NoResources", message));
+                                deferred_requeue = Some(Duration::from_secs(30));
+                                Vec::new()
+                            }
+                            Err(e) => {
+                                log::error!(
+                                    "Gateway {}/{}: provisioning failed: {}",
+                                    namespace,
+                                    name,
+                                    e
+                                );
+                                return Err(e.into());
+                            }
+                        }
+                    }
+                    None => Vec::new(),
+                }
+            }
+        }
+    } else {
+        ctx.store.service_replacements.remove(&gateway_key);
+        // A Gateway that is not accepted gets no dataplane and therefore no address.
+        Vec::new()
+    };
+
+    let conflict_requeue = if address_conflict_retryable {
+        let mut entry = ctx
+            .store
+            .static_address_conflicts
+            .entry(gateway_key.clone())
+            .or_insert((generation, 0));
+        if entry.0 != generation {
+            *entry = (generation, 1);
+        } else {
+            entry.1 = entry.1.saturating_add(1);
+        }
+        Some(static_address_conflict_backoff(entry.1))
+    } else {
+        ctx.store.static_address_conflicts.remove(&gateway_key);
+        None
+    };
+
+    let (gw_programmed, gw_programmed_reason, gw_programmed_message) = gateway_programmed_condition(
+        is_programmed,
+        programmed_failure
+            .as_ref()
+            .map(|(reason, msg)| (*reason, msg.as_str())),
+    );
     let mut gateway_conditions = vec![
         status::build_condition("Accepted", gw_accepted, gw_reason, &gw_message, generation),
         status::build_condition(
             "Programmed",
-            is_programmed,
-            if is_programmed {
-                "Programmed"
-            } else {
-                "Pending"
-            },
-            if is_programmed {
-                "Configuration applied by the data plane"
-            } else {
-                "Waiting for a data plane to apply the current configuration"
-            },
+            gw_programmed,
+            gw_programmed_reason,
+            &gw_programmed_message,
             generation,
         ),
     ];
@@ -1254,117 +1586,6 @@ pub async fn reconcile_gateway(
             generation,
         ));
     }
-
-    // Gateway addresses: the provisioner owns a Deployment, Service and PDB
-    // per Gateway and the Service's address is reported.
-    let template = dataplane_template();
-    // Set when a Gateway's address is being held back until its dataplane is
-    // reachable; drives a fast requeue.
-    let mut addresses_withheld = false;
-    let addresses: Vec<serde_json::Value> = if gw_accepted {
-        use super::provisioner::{L4Protocol, ListenerPort};
-        let mut ports: Vec<ListenerPort> = gw
-            .spec
-            .listeners
-            .iter()
-            .map(|l| ListenerPort {
-                port: l.port,
-                protocol: L4Protocol::of_listener(&l.protocol),
-            })
-            .collect();
-        ports.extend(
-            ctx.store
-                .listener_sets
-                .iter()
-                .filter(|e| {
-                    let ls = e.value();
-                    ls.accepted
-                        && ls.parent_gateway.namespace == namespace
-                        && ls.parent_gateway.name == name
-                })
-                .flat_map(|e| {
-                    e.value()
-                        .listeners
-                        .iter()
-                        .map(|l| ListenerPort {
-                            port: l.port,
-                            protocol: L4Protocol::of_listener(&l.protocol),
-                        })
-                        .collect::<Vec<_>>()
-                }),
-        );
-        match super::provisioner::gateway_ref(&gw, ports) {
-            Some(gw_ref) => match super::provisioner::apply(&ctx.client, &gw_ref, template).await {
-                Ok(svc) => {
-                    // Publishing the ClusterIP before the node can route to it
-                    // makes clients that dial at once hang on a never-DNAT'd
-                    // conntrack entry. A ready endpoint is necessary (the
-                    // EndpointSlice watch re-runs this reconcile) but not
-                    // sufficient: kube-proxy programs the Service later still,
-                    // so the controller also connects to the ClusterIP itself
-                    // before it advertises it. Only done while unpublished.
-                    let already_published =
-                        gw.status.as_ref().is_some_and(|s| !s.addresses.is_empty());
-                    let reachable = if !super::provisioner::service_has_ready_endpoints(
-                        &ctx.store, &svc,
-                    ) {
-                        log::info!(
-                            "Gateway {}/{}: dataplane Service has no ready endpoint yet; withholding status.addresses",
-                            namespace,
-                            name
-                        );
-                        false
-                    } else if already_published {
-                        true
-                    } else {
-                        match super::provisioner::probe_target(&svc) {
-                            Some(target) => {
-                                let ok = super::provisioner::tcp_reachable(
-                                    target,
-                                    Duration::from_millis(1500),
-                                )
-                                .await;
-                                if !ok {
-                                    log::info!(
-                                        "Gateway {}/{}: dataplane Service {} not reachable yet; withholding status.addresses",
-                                        namespace,
-                                        name,
-                                        target
-                                    );
-                                }
-                                ok
-                            }
-                            None => true,
-                        }
-                    };
-                    if !reachable {
-                        addresses_withheld = true;
-                        Vec::new()
-                    } else {
-                        if super::provisioner::load_balancer_pending(&svc) {
-                            log::info!(
-                                "Gateway {}/{}: LoadBalancer address pending; reporting ClusterIP meanwhile",
-                                namespace,
-                                name
-                            );
-                        }
-                        super::provisioner::addresses_from_service(&svc)
-                            .into_iter()
-                            .map(|a| json!({"type": a.type_.unwrap_or_else(|| "IPAddress".into()), "value": a.value}))
-                            .collect()
-                    }
-                }
-                Err(e) => {
-                    log::error!("Gateway {}/{}: provisioning failed: {}", namespace, name, e);
-                    return Err(e.into());
-                }
-            },
-            None => Vec::new(),
-        }
-    } else {
-        // A Gateway that is not accepted gets no dataplane and therefore no address.
-        Vec::new()
-    };
 
     // Count accepted ListenerSets whose parent Gateway is this one. The
     // count is reported as `attachedListenerSets` in status per Gateway API
@@ -1527,11 +1748,15 @@ pub async fn reconcile_gateway(
     // Everything this status derives from re-runs the Gateway through the
     // store's events (its class, routes and ListenerSets, data plane acks,
     // Secrets/ConfigMaps/ReferenceGrants its TLS refs name, Namespace labels);
-    // see `triggers::gateways_for`. The one thing with no event is kube-proxy
-    // programming the ClusterIP: while the address is withheld pending the
-    // reachability probe, poll for it.
+    // see `triggers::gateways_for`. Two cases without an immediate Gateway event:
+    // kube-proxy programming the ClusterIP (polls while withheld) and external
+    // static IP contention (exponential backoff in addition to Service events).
     if addresses_withheld {
         Ok(Action::requeue(ADDRESS_PROBE_INTERVAL))
+    } else if let Some(delay) = deferred_requeue {
+        Ok(Action::requeue(delay))
+    } else if let Some(backoff) = conflict_requeue {
+        Ok(Action::requeue(backoff))
     } else {
         Ok(Action::await_change())
     }
@@ -1642,15 +1867,53 @@ pub(crate) mod tests {
         let (ok, reason, _) = gateway_accepted_condition(true, "", None, &weird, 1, 1);
         assert!(!ok);
         assert_eq!(reason, "UnsupportedAddress");
-        // a specific value we cannot honour → False/AddressNotUsable
+        // static IPAddress and Hostname values are accepted (usability is checked during provisioning)
         let fixed = [GatewayAddress {
             type_: Some("IPAddress".into()),
             value: "203.0.113.9".into(),
         }];
-        let (ok, reason, msg) = gateway_accepted_condition(true, "", None, &fixed, 1, 1);
+        let (ok, reason, _) = gateway_accepted_condition(true, "", None, &fixed, 1, 1);
+        assert!(ok);
+        assert_eq!(reason, "Accepted");
+        let fixed_host = [GatewayAddress {
+            type_: Some("Hostname".into()),
+            value: "gw.example.com".into(),
+        }];
+        let (ok, reason, _) = gateway_accepted_condition(true, "", None, &fixed_host, 1, 1);
+        assert!(ok);
+        assert_eq!(reason, "Accepted");
+    }
+
+    #[test]
+    fn gateway_programmed_condition_matrix() {
+        let (ok, reason, _) = gateway_programmed_condition(true, None);
+        assert!(ok);
+        assert_eq!(reason, "Programmed");
+
+        let (ok, reason, _) = gateway_programmed_condition(false, None);
+        assert!(!ok);
+        assert_eq!(reason, "Pending");
+
+        // AddressNotUsable takes precedence even when dataplane already acked.
+        let (ok, reason, msg) = gateway_programmed_condition(
+            true,
+            Some(("AddressNotUsable", "198.51.100.1 not in ServiceCIDR")),
+        );
         assert!(!ok);
         assert_eq!(reason, "AddressNotUsable");
-        assert!(msg.contains("203.0.113.9"));
+        assert!(msg.contains("198.51.100.1"));
+
+        // Service ownership collision in dynamic mode surfaces NoResources.
+        let (ok, reason, msg) = gateway_programmed_condition(
+            true,
+            Some((
+                "NoResources",
+                "Service infra/minkgw-gw is not owned by Gateway infra/gw",
+            )),
+        );
+        assert!(!ok);
+        assert_eq!(reason, "NoResources");
+        assert!(msg.contains("not owned"));
     }
     use std::sync::atomic::Ordering;
 
@@ -3871,5 +4134,1793 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         assert!(st_ok.listeners[0].accepted);
         assert!(st_ok.listeners[0].resolved_refs);
         assert!(!st_ok.listeners[0].external_auth_filters[0].fail_closed_invalid);
+    }
+
+    #[test]
+    fn static_address_conflict_backoff_progression() {
+        assert_eq!(static_address_conflict_backoff(0), Duration::from_secs(2));
+        assert_eq!(static_address_conflict_backoff(1), Duration::from_secs(2));
+        assert_eq!(static_address_conflict_backoff(2), Duration::from_secs(4));
+        assert_eq!(static_address_conflict_backoff(3), Duration::from_secs(8));
+        assert_eq!(static_address_conflict_backoff(4), Duration::from_secs(16));
+        assert_eq!(static_address_conflict_backoff(5), Duration::from_secs(30));
+        assert_eq!(static_address_conflict_backoff(10), Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn reconcile_gateway_static_cluster_ip_retains_working_service_and_recovers() {
+        use crate::gateway_types::{GatewayAddress, GatewaySpec, Listener};
+        use crate::store::{GatewayClassState, ServiceKey};
+        use kube::client::Body;
+        use minkgw_types::BackendEndpoint;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct ApiState {
+            live_svc: Option<serde_json::Value>,
+            competing_svcs: Vec<serde_json::Value>,
+            gw_status: Option<serde_json::Value>,
+            next_rv: u64,
+        }
+
+        let mut tpl = super::super::provisioner::DataplaneTemplate::from_env();
+        tpl.service_type = "ClusterIP".into();
+        tpl.grpc_tls_secret = None;
+        tpl.pdb_enabled = false;
+        tpl.manage_replicas = true;
+
+        let gw_uid = "gw-static-recover-uid";
+        let expected_svc_name = super::super::provisioner::service_object_name("gw", gw_uid);
+
+        let api_state = Arc::new(Mutex::new(ApiState::default()));
+        let api_state_cb = Arc::clone(&api_state);
+        let svc_name_cb = expected_svc_name.clone();
+
+        let svc_fn = tower::service_fn(move |req: http::Request<Body>| {
+            let api_state_cb = Arc::clone(&api_state_cb);
+            let svc_name_cb = svc_name_cb.clone();
+            async move {
+                let method = req.method().clone();
+                let uri = req.uri().clone();
+                let path = uri.path().to_string();
+                let query = uri.query().unwrap_or("").to_string();
+                let is_merge_patch = req
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.contains("merge-patch"));
+                let body_bytes = req.into_body().collect_bytes().await.unwrap();
+                let field_manager = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("fieldManager="))
+                    .unwrap_or("")
+                    .to_string();
+                let dry_run = query.split('&').any(|kv| kv == "dryRun=All");
+
+                let mut st = api_state_cb.lock().unwrap();
+                if path == "/api/v1/services" && method == http::Method::GET {
+                    let mut items = st.competing_svcs.clone();
+                    if let Some(live) = st.live_svc.clone() {
+                        items.push(live);
+                    }
+                    return Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "apiVersion": "v1",
+                                    "kind": "ServiceList",
+                                    "items": items
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap(),
+                    );
+                }
+
+                if path.ends_with(&format!("/services/{svc_name_cb}"))
+                    && method == http::Method::GET
+                {
+                    return match st.live_svc.clone() {
+                        Some(obj) => Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&obj).unwrap()))
+                            .unwrap()),
+                        None => Ok(http::Response::builder()
+                            .status(404)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Failure",
+                                    "reason": "NotFound",
+                                    "code": 404
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap()),
+                    };
+                }
+
+                if path.ends_with("/services") && method == http::Method::POST {
+                    let mut val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                    if dry_run {
+                        val["metadata"]["name"] = serde_json::json!("minkgw-ip-probe-dryrun");
+                        val["metadata"]["uid"] = serde_json::json!("dryrun-uid");
+                        return Ok(http::Response::builder()
+                            .status(201)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                            .unwrap());
+                    }
+                    st.next_rv += 1;
+                    val["metadata"]["uid"] = serde_json::json!("svc-uid-1");
+                    val["metadata"]["resourceVersion"] = serde_json::json!(st.next_rv.to_string());
+                    val["metadata"]["managedFields"] = serde_json::json!([{
+                        "manager": field_manager,
+                        "operation": "Update",
+                        "apiVersion": "v1"
+                    }]);
+                    st.live_svc = Some(val.clone());
+                    return Ok(http::Response::builder()
+                        .status(201)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                        .unwrap());
+                }
+
+                if path.ends_with(&format!("/services/{svc_name_cb}"))
+                    && method == http::Method::PATCH
+                {
+                    let val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                    let mut resp_obj = st.live_svc.clone().unwrap_or_else(|| val.clone());
+                    if is_merge_patch {
+                        resp_obj["metadata"]["managedFields"] = val
+                            .pointer("/metadata/managedFields")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!([]));
+                    } else {
+                        let mut mf = resp_obj
+                            .pointer("/metadata/managedFields")
+                            .and_then(|m| m.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        mf.push(serde_json::json!({
+                            "manager": field_manager,
+                            "operation": "Apply",
+                            "apiVersion": "v1"
+                        }));
+                        resp_obj["metadata"]["managedFields"] = serde_json::Value::Array(mf);
+                    }
+                    st.next_rv += 1;
+                    resp_obj["metadata"]["resourceVersion"] =
+                        serde_json::json!(st.next_rv.to_string());
+                    st.live_svc = Some(resp_obj.clone());
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&resp_obj).unwrap()))
+                        .unwrap());
+                }
+
+                if path.ends_with(&format!("/services/{svc_name_cb}"))
+                    && method == http::Method::DELETE
+                {
+                    st.live_svc = None;
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&serde_json::json!({
+                                "kind": "Status",
+                                "apiVersion": "v1",
+                                "status": "Success"
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap());
+                }
+
+                if path.ends_with("/gateways/gw/status") && method == http::Method::PATCH {
+                    let mut val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                    st.gw_status = val.get("status").cloned();
+                    val["spec"] = serde_json::json!({
+                        "gatewayClassName": "minkgw",
+                        "listeners": []
+                    });
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                        .unwrap());
+                }
+
+                if path.contains("/poddisruptionbudgets")
+                    || path.contains("/horizontalpodautoscalers")
+                {
+                    if method == http::Method::GET {
+                        return Ok(http::Response::builder()
+                            .status(404)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Failure",
+                                    "reason": "NotFound",
+                                    "code": 404
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap());
+                    }
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body_bytes))
+                        .unwrap());
+                }
+
+                // Deployments PATCH
+                Ok(http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body_bytes))
+                    .unwrap())
+            }
+        });
+
+        let client = kube::Client::new(svc_fn, "default");
+        let store = Arc::new(ConfigStore::new());
+        store.gateway_classes.insert(
+            "minkgw".into(),
+            GatewayClassState {
+                accepted: true,
+                generation: 1,
+            },
+        );
+        store.endpoints.insert(
+            ServiceKey {
+                namespace: "default".into(),
+                name: expected_svc_name.clone(),
+                port: 5353,
+            },
+            vec![BackendEndpoint {
+                address: "10.0.0.5".into(),
+                port: 5353,
+            }],
+        );
+        let ctx = Arc::new(ReconcileContext {
+            store: Arc::clone(&store),
+            client,
+        });
+
+        let mk_gw = |generation: i64, ip: &str| {
+            Arc::new(Gateway {
+                metadata: kube::api::ObjectMeta {
+                    name: Some("gw".into()),
+                    namespace: Some("default".into()),
+                    uid: Some(gw_uid.into()),
+                    generation: Some(generation),
+                    ..Default::default()
+                },
+                spec: GatewaySpec {
+                    gateway_class_name: "minkgw".into(),
+                    listeners: vec![Listener {
+                        name: "udp".into(),
+                        port: 5353,
+                        protocol: "UDP".into(),
+                        ..Default::default()
+                    }],
+                    addresses: vec![GatewayAddress {
+                        type_: Some("IPAddress".into()),
+                        value: ip.into(),
+                    }],
+                    infrastructure: None,
+                    tls: None,
+                    allowed_listeners: None,
+                },
+                status: None,
+            })
+        };
+
+        // 1. Reconcile gen=1 on 10.96.0.41 -> succeeds cleanly.
+        let act1 = reconcile_gateway_with_template(mk_gw(1, "10.96.0.41"), Arc::clone(&ctx), &tpl)
+            .await
+            .unwrap();
+        assert_eq!(act1, Action::await_change());
+        assert!(store.static_address_conflicts.is_empty());
+        {
+            let st = api_state.lock().unwrap();
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/spec/clusterIP")
+                    .and_then(|v| v.as_str()),
+                Some("10.96.0.41")
+            );
+            assert_eq!(
+                st.gw_status
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/addresses/0/value")
+                    .and_then(|v| v.as_str()),
+                Some("10.96.0.41")
+            );
+        }
+
+        // 2. Competing Service holds 10.96.0.42. Updating Gateway gen=2 to 10.96.0.42 retains 10.96.0.41,
+        //    sets Programmed=False/AddressNotUsable, and requeues with 2s then 4s backoff.
+        api_state.lock().unwrap().competing_svcs = vec![serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "other-svc", "namespace": "other-ns" },
+            "spec": { "clusterIP": "10.96.0.42", "clusterIPs": ["10.96.0.42"] }
+        })];
+        let gw_gen2 = mk_gw(2, "10.96.0.42");
+        let act2 = reconcile_gateway_with_template(Arc::clone(&gw_gen2), Arc::clone(&ctx), &tpl)
+            .await
+            .unwrap();
+        assert_eq!(act2, Action::requeue(Duration::from_secs(2)));
+        {
+            let st = api_state.lock().unwrap();
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/spec/clusterIP")
+                    .and_then(|v| v.as_str()),
+                Some("10.96.0.41")
+            );
+            let prog = st
+                .gw_status
+                .as_ref()
+                .unwrap()
+                .pointer("/conditions")
+                .and_then(|c| c.as_array())
+                .unwrap()
+                .iter()
+                .find(|c| c.get("type").and_then(|t| t.as_str()) == Some("Programmed"))
+                .unwrap()
+                .clone();
+            assert_eq!(prog.get("status").and_then(|v| v.as_str()), Some("False"));
+            assert_eq!(
+                prog.get("reason").and_then(|v| v.as_str()),
+                Some("AddressNotUsable")
+            );
+        }
+        let act3 = reconcile_gateway_with_template(Arc::clone(&gw_gen2), Arc::clone(&ctx), &tpl)
+            .await
+            .unwrap();
+        assert_eq!(act3, Action::requeue(Duration::from_secs(4)));
+
+        // 3. Free competing Service without editing Gateway (still gen=2):
+        //    reconcile completes swap to 10.96.0.42 and clears conflict state.
+        api_state.lock().unwrap().competing_svcs.clear();
+        let act4 = reconcile_gateway_with_template(gw_gen2, Arc::clone(&ctx), &tpl)
+            .await
+            .unwrap();
+        assert_eq!(act4, Action::await_change());
+        assert!(store.static_address_conflicts.is_empty());
+        {
+            let st = api_state.lock().unwrap();
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/spec/clusterIP")
+                    .and_then(|v| v.as_str()),
+                Some("10.96.0.42")
+            );
+            assert_eq!(
+                st.gw_status
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/addresses/0/value")
+                    .and_then(|v| v.as_str()),
+                Some("10.96.0.42")
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MINKGW_TEST_APISERVER_URL and Gateway API CRDs"]
+    async fn real_apiserver_static_cluster_ip_review_scenarios() {
+        use crate::gateway_types::{GatewayInfrastructure, Listener};
+        use crate::reconcilers::provisioner::{self, FIELD_MANAGER, SERVICE_CREATE_FIELD_MANAGER};
+        use crate::store::{GatewayClassState, ServiceKey};
+        use k8s_openapi::api::apps::v1::Deployment;
+        use k8s_openapi::api::core::v1::Service;
+        use kube::api::{DeleteParams, Patch, PatchParams, PostParams};
+        use minkgw_types::BackendEndpoint;
+        use std::collections::BTreeMap;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let url = std::env::var("MINKGW_TEST_APISERVER_URL")
+            .expect("MINKGW_TEST_APISERVER_URL must be set");
+        let token = std::env::var("MINKGW_TEST_APISERVER_TOKEN")
+            .unwrap_or_else(|_| "static-token".to_string());
+
+        let kubeconfig_yaml = format!(
+            "apiVersion: v1\nkind: Config\nclusters:\n- name: test\n  cluster:\n    server: {url}\n    insecure-skip-tls-verify: true\nusers:\n- name: admin\n  user:\n    token: {token}\ncontexts:\n- name: test\n  context:\n    cluster: test\n    user: admin\ncurrent-context: test\n"
+        );
+        let kc = kube::config::Kubeconfig::from_yaml(&kubeconfig_yaml).unwrap();
+        let cfg =
+            kube::Config::from_custom_kubeconfig(kc, &kube::config::KubeConfigOptions::default())
+                .await
+                .unwrap();
+        let client = kube::Client::try_from(cfg).unwrap();
+
+        let ns = "infra";
+        let gws_api: Api<Gateway> = Api::namespaced(client.clone(), ns);
+        let svcs_api: Api<Service> = Api::namespaced(client.clone(), ns);
+        let deps_api: Api<Deployment> = Api::namespaced(client.clone(), ns);
+
+        let mut tpl = provisioner::DataplaneTemplate::from_env();
+        tpl.service_type = "ClusterIP".into();
+        tpl.grpc_tls_secret = None;
+        tpl.pdb_enabled = false;
+        tpl.manage_replicas = true;
+
+        let store = Arc::new(ConfigStore::new());
+        store.gateway_classes.insert(
+            "minkgw".into(),
+            GatewayClassState {
+                accepted: true,
+                generation: 1,
+            },
+        );
+        let ctx = Arc::new(ReconcileContext {
+            store: Arc::clone(&store),
+            client: client.clone(),
+        });
+
+        let pp = PatchParams::apply("test-driver").force();
+        let create_pp = PostParams::default();
+        use k8s_openapi::api::admissionregistration::v1::{
+            ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding,
+        };
+        let vap_api: Api<ValidatingAdmissionPolicy> = Api::all(client.clone());
+        let vapb_api: Api<ValidatingAdmissionPolicyBinding> = Api::all(client.clone());
+        let dry_probe_pp = PostParams {
+            dry_run: true,
+            ..Default::default()
+        };
+
+        // --- Scenario 1: Unowned Service at generated name is untouched in static AND dynamic modes ---
+        Box::pin(async {
+        let mut gw1 = gws_api
+            .patch(
+                "gw-unowned",
+                &pp,
+                &Patch::Apply(serde_json::json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "metadata": { "name": "gw-unowned", "namespace": ns },
+                    "spec": {
+                        "gatewayClassName": "minkgw",
+                        "addresses": [{ "type": "IPAddress", "value": "10.96.0.43" }],
+                        "listeners": [
+                            { "name": "p80", "port": 80, "protocol": "HTTP" },
+                            { "name": "p81", "port": 81, "protocol": "HTTP" }
+                        ]
+                    }
+                })),
+            )
+            .await
+            .unwrap();
+        let gw1_uid = gw1.metadata.uid.clone().unwrap();
+        let svc1_name = provisioner::service_object_name("gw-unowned", &gw1_uid);
+
+        let foreign_created = svcs_api
+            .create(
+                &create_pp,
+                &serde_json::from_value(serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": { "name": svc1_name, "namespace": ns },
+                    "spec": {
+                        "type": "ClusterIP",
+                        "clusterIP": "10.96.0.43",
+                        "selector": { "owner": "elsewhere" },
+                        "ports": [{ "name": "foreign-9000", "port": 9000, "targetPort": 9000, "protocol": "TCP" }]
+                    }
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let foreign_uid = foreign_created.metadata.uid.clone().unwrap();
+        let foreign_rv = foreign_created.metadata.resource_version.clone().unwrap();
+
+        let act = reconcile_gateway_with_template(Arc::new(gw1), Arc::clone(&ctx), &tpl)
+            .await
+            .unwrap();
+        assert_eq!(act, Action::requeue(Duration::from_secs(2)));
+
+        let live_foreign = svcs_api.get(&svc1_name).await.unwrap();
+        assert_eq!(
+            live_foreign.metadata.uid.as_deref(),
+            Some(foreign_uid.as_str())
+        );
+        assert_eq!(
+            live_foreign.metadata.resource_version.as_deref(),
+            Some(foreign_rv.as_str())
+        );
+        assert!(live_foreign.metadata.owner_references.is_none());
+        assert_eq!(
+            live_foreign.spec.as_ref().unwrap().selector.as_ref(),
+            Some(&BTreeMap::from([("owner".into(), "elsewhere".into())]))
+        );
+        let foreign_ports: Vec<i32> = live_foreign
+            .spec
+            .as_ref()
+            .unwrap()
+            .ports
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|p| p.port)
+            .collect();
+        assert_eq!(foreign_ports, vec![9000]);
+
+        let live_gw1 = gws_api.get("gw-unowned").await.unwrap();
+        let prog1 = live_gw1
+            .status
+            .as_ref()
+            .unwrap()
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "Programmed")
+            .unwrap();
+        assert_eq!(prog1.status, "False");
+        assert_eq!(prog1.reason, "AddressNotUsable");
+
+        // Clearing spec.addresses must STILL keep ownership check, leave foreign Service completely untouched,
+        // update Programmed=False/NoResources at the new generation, and recover when the foreign Service is deleted.
+        gw1 = gws_api
+            .patch(
+                "gw-unowned",
+                &pp,
+                &Patch::Apply(serde_json::json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "metadata": { "name": "gw-unowned", "namespace": ns },
+                    "spec": {
+                        "gatewayClassName": "minkgw",
+                        "listeners": [
+                            { "name": "p80", "port": 80, "protocol": "HTTP" },
+                            { "name": "p81", "port": 81, "protocol": "HTTP" }
+                        ]
+                    }
+                })),
+            )
+            .await
+            .unwrap();
+        assert!(gw1.spec.addresses.is_empty());
+        let dyn_gen = gw1.metadata.generation.unwrap();
+        let act_dyn =
+            reconcile_gateway_with_template(Arc::new(gw1.clone()), Arc::clone(&ctx), &tpl)
+                .await
+                .unwrap();
+        assert_eq!(act_dyn, Action::requeue(Duration::from_secs(2)));
+
+        let live_foreign_after = svcs_api.get(&svc1_name).await.unwrap();
+        assert_eq!(
+            live_foreign_after.metadata.uid.as_deref(),
+            Some(foreign_uid.as_str())
+        );
+        assert_eq!(
+            live_foreign_after.metadata.resource_version.as_deref(),
+            Some(foreign_rv.as_str())
+        );
+        assert!(live_foreign_after.metadata.owner_references.is_none());
+        assert_eq!(
+            live_foreign_after.spec.as_ref().unwrap().selector.as_ref(),
+            Some(&BTreeMap::from([("owner".into(), "elsewhere".into())]))
+        );
+        let foreign_ports_after: Vec<i32> = live_foreign_after
+            .spec
+            .as_ref()
+            .unwrap()
+            .ports
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|p| p.port)
+            .collect();
+        assert_eq!(foreign_ports_after, vec![9000]);
+
+        let live_gw1_dyn = gws_api.get("gw-unowned").await.unwrap();
+        let prog1_dyn = live_gw1_dyn
+            .status
+            .as_ref()
+            .unwrap()
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "Programmed")
+            .unwrap();
+        assert_eq!(prog1_dyn.status, "False");
+        assert_eq!(prog1_dyn.reason, "NoResources");
+        assert_eq!(prog1_dyn.observed_generation, Some(dyn_gen));
+
+        svcs_api
+            .delete(&svc1_name, &DeleteParams::default())
+            .await
+            .unwrap();
+        let mut rx1 = store.events.subscribe();
+        crate::reconcilers::service::forget(&store, ns, &svc1_name);
+        let (_, ev1) = rx1.try_recv().unwrap();
+        assert_eq!(
+            crate::triggers::gateways_for(&ev1, &[Arc::new(gw1.clone())], &store).len(),
+            1
+        );
+        let act_recovered1 =
+            reconcile_gateway_with_template(Arc::new(live_gw1_dyn), Arc::clone(&ctx), &tpl)
+                .await
+                .unwrap();
+        assert_eq!(act_recovered1, Action::requeue(Duration::from_secs(1)));
+        assert!(store.static_address_conflicts.is_empty());
+        let owned_svc1 = svcs_api.get(&svc1_name).await.unwrap();
+        assert_ne!(
+            owned_svc1.metadata.uid.as_deref(),
+            Some(foreign_uid.as_str())
+        );
+        assert_eq!(
+            owned_svc1
+                .metadata
+                .owner_references
+                .as_ref()
+                .and_then(|r| r.first())
+                .map(|r| r.uid.as_str()),
+            Some(gw1_uid.as_str())
+        );
+        let owned_ports1: Vec<i32> = owned_svc1
+            .spec
+            .as_ref()
+            .unwrap()
+            .ports
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|p| p.port)
+            .collect();
+        assert_eq!(owned_ports1, vec![80, 81]);
+
+        let dep1_name = provisioner::object_name("gw-unowned", &gw1_uid);
+        let _ = deps_api.delete(&dep1_name, &DeleteParams::default()).await;
+        let _ = svcs_api.delete(&svc1_name, &DeleteParams::default()).await;
+        let _ = gws_api.delete("gw-unowned", &DeleteParams::default()).await;
+            store.static_address_conflicts.clear();
+        })
+        .await;
+
+        // --- Scenario 2: Removing ports and annotations on static Service prunes them cleanly ---
+        Box::pin(async {
+            let gw2_created = gws_api
+                .patch(
+                    "gw-prune",
+                    &pp,
+                    &Patch::Apply(serde_json::json!({
+                        "apiVersion": "gateway.networking.k8s.io/v1",
+                        "kind": "Gateway",
+                        "metadata": { "name": "gw-prune", "namespace": ns },
+                        "spec": {
+                            "gatewayClassName": "minkgw",
+                            "addresses": [{ "type": "IPAddress", "value": "10.96.0.45" }],
+                            "infrastructure": {
+                                "annotations": { "example.com/keep": "1" }
+                            },
+                            "listeners": [
+                                { "name": "p80", "port": 80, "protocol": "HTTP" },
+                                { "name": "p81", "port": 81, "protocol": "HTTP" }
+                            ]
+                        }
+                    })),
+                )
+                .await
+                .unwrap();
+            let mut gw2_ref = provisioner::gateway_ref(
+                &gw2_created,
+                vec![
+                    provisioner::ListenerPort {
+                        port: 80,
+                        protocol: provisioner::L4Protocol::Tcp,
+                    },
+                    provisioner::ListenerPort {
+                        port: 81,
+                        protocol: provisioner::L4Protocol::Tcp,
+                    },
+                ],
+            )
+            .unwrap();
+            gw2_ref.static_addresses =
+                provisioner::resolve_static_addresses(&gw2_created.spec.addresses, &tpl).unwrap();
+
+            let svc2 = provisioner::apply(&client, &gw2_ref, &tpl).await.unwrap();
+            let svc2_name = svc2.metadata.name.clone().unwrap();
+            let managers2: Vec<&str> = svc2
+                .metadata
+                .managed_fields
+                .iter()
+                .flatten()
+                .filter_map(|e| e.manager.as_deref())
+                .collect();
+            assert!(!managers2.contains(&SERVICE_CREATE_FIELD_MANAGER));
+            assert!(managers2.contains(&FIELD_MANAGER));
+            assert_eq!(
+                svc2.metadata
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.get("example.com/keep"))
+                    .map(String::as_str),
+                Some("1")
+            );
+
+            // Update listeners to 80/82 and remove annotation.
+            let mut gw2_upd = gw2_created.clone();
+            gw2_upd.spec.infrastructure = Some(GatewayInfrastructure {
+                labels: None,
+                annotations: None,
+                parameters_ref: None,
+            });
+            gw2_upd.spec.listeners = vec![
+                Listener {
+                    name: "p80".into(),
+                    port: 80,
+                    protocol: "HTTP".into(),
+                    ..Default::default()
+                },
+                Listener {
+                    name: "p82".into(),
+                    port: 82,
+                    protocol: "HTTP".into(),
+                    ..Default::default()
+                },
+            ];
+            let mut gw2_ref_upd = provisioner::gateway_ref(
+                &gw2_upd,
+                vec![
+                    provisioner::ListenerPort {
+                        port: 80,
+                        protocol: provisioner::L4Protocol::Tcp,
+                    },
+                    provisioner::ListenerPort {
+                        port: 82,
+                        protocol: provisioner::L4Protocol::Tcp,
+                    },
+                ],
+            )
+            .unwrap();
+            gw2_ref_upd.static_addresses =
+                provisioner::resolve_static_addresses(&gw2_upd.spec.addresses, &tpl).unwrap();
+
+            provisioner::apply(&client, &gw2_ref_upd, &tpl)
+                .await
+                .unwrap();
+            let live_svc2 = svcs_api.get(&svc2_name).await.unwrap();
+            let live_ports2: Vec<i32> = live_svc2
+                .spec
+                .as_ref()
+                .unwrap()
+                .ports
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|p| p.port)
+                .collect();
+            assert_eq!(live_ports2, vec![80, 82], "port 81 must be pruned");
+            assert!(
+                live_svc2
+                    .metadata
+                    .annotations
+                    .as_ref()
+                    .is_none_or(|a| !a.contains_key("example.com/keep")),
+                "removed annotation must be pruned"
+            );
+            assert_eq!(
+                live_svc2.spec.as_ref().unwrap().cluster_ip.as_deref(),
+                Some("10.96.0.45")
+            );
+
+            // Dynamic transition keeps 10.96.0.45 and prunes port 82 when only port 80 remains.
+            gw2_ref_upd.ports = vec![provisioner::ListenerPort {
+                port: 80,
+                protocol: provisioner::L4Protocol::Tcp,
+            }];
+            gw2_ref_upd.static_addresses.clear();
+            provisioner::apply(&client, &gw2_ref_upd, &tpl)
+                .await
+                .unwrap();
+            let dyn_svc2 = svcs_api.get(&svc2_name).await.unwrap();
+            let dyn_ports2: Vec<i32> = dyn_svc2
+                .spec
+                .as_ref()
+                .unwrap()
+                .ports
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|p| p.port)
+                .collect();
+            assert_eq!(dyn_ports2, vec![80]);
+            assert_eq!(
+                dyn_svc2.spec.as_ref().unwrap().cluster_ip.as_deref(),
+                Some("10.96.0.45")
+            );
+
+            let dep2_name =
+                provisioner::object_name("gw-prune", gw2_created.metadata.uid.as_deref().unwrap());
+            let _ = deps_api.delete(&dep2_name, &DeleteParams::default()).await;
+            let _ = svcs_api.delete(&svc2_name, &DeleteParams::default()).await;
+            let _ = gws_api.delete("gw-prune", &DeleteParams::default()).await;
+        })
+        .await;
+
+        // --- Scenario 3: Conflicting replacement IP keeps working Service and recovers automatically when freed ---
+        Box::pin(async {
+            svcs_api
+                .create(
+                    &create_pp,
+                    &serde_json::from_value(serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "Service",
+                        "metadata": { "name": "competing-svc", "namespace": ns },
+                        "spec": {
+                            "type": "ClusterIP",
+                            "clusterIP": "10.96.0.46",
+                            "ports": [{ "name": "http", "port": 80, "protocol": "TCP" }]
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            let gw3 = gws_api
+                .patch(
+                    "gw-swap",
+                    &pp,
+                    &Patch::Apply(serde_json::json!({
+                        "apiVersion": "gateway.networking.k8s.io/v1",
+                        "kind": "Gateway",
+                        "metadata": { "name": "gw-swap", "namespace": ns },
+                        "spec": {
+                            "gatewayClassName": "minkgw",
+                            "addresses": [{ "type": "IPAddress", "value": "10.96.0.47" }],
+                            "listeners": [
+                                { "name": "udp", "port": 5353, "protocol": "UDP" }
+                            ]
+                        }
+                    })),
+                )
+                .await
+                .unwrap();
+            let gw3_uid = gw3.metadata.uid.as_deref().unwrap().to_string();
+            let svc3_name = provisioner::service_object_name("gw-swap", &gw3_uid);
+            store.endpoints.insert(
+                ServiceKey {
+                    namespace: ns.into(),
+                    name: svc3_name.clone(),
+                    port: 5353,
+                },
+                vec![BackendEndpoint {
+                    address: "10.0.0.5".into(),
+                    port: 5353,
+                }],
+            );
+
+            let act_init = reconcile_gateway_with_template(Arc::new(gw3), Arc::clone(&ctx), &tpl)
+                .await
+                .unwrap();
+            assert_eq!(act_init, Action::await_change());
+            assert_eq!(
+                svcs_api
+                    .get(&svc3_name)
+                    .await
+                    .unwrap()
+                    .spec
+                    .unwrap()
+                    .cluster_ip
+                    .as_deref(),
+                Some("10.96.0.47")
+            );
+
+            // Update Gateway to already-allocated 10.96.0.46.
+            let gw3_gen2 = gws_api
+                .patch(
+                    "gw-swap",
+                    &pp,
+                    &Patch::Apply(serde_json::json!({
+                        "apiVersion": "gateway.networking.k8s.io/v1",
+                        "kind": "Gateway",
+                        "metadata": { "name": "gw-swap", "namespace": ns },
+                        "spec": {
+                            "gatewayClassName": "minkgw",
+                            "addresses": [{ "type": "IPAddress", "value": "10.96.0.46" }],
+                            "listeners": [
+                                { "name": "udp", "port": 5353, "protocol": "UDP" }
+                            ]
+                        }
+                    })),
+                )
+                .await
+                .unwrap();
+
+            let act_conflict =
+                reconcile_gateway_with_template(Arc::new(gw3_gen2.clone()), Arc::clone(&ctx), &tpl)
+                    .await
+                    .unwrap();
+            assert_eq!(act_conflict, Action::requeue(Duration::from_secs(2)));
+
+            // Working Service 10.96.0.47 MUST still exist while Gateway shows AddressNotUsable!
+            let working_svc3 = svcs_api.get(&svc3_name).await.unwrap();
+            assert_eq!(
+                working_svc3.spec.as_ref().unwrap().cluster_ip.as_deref(),
+                Some("10.96.0.47")
+            );
+            let live_gw3 = gws_api.get("gw-swap").await.unwrap();
+            let prog3 = live_gw3
+                .status
+                .as_ref()
+                .unwrap()
+                .conditions
+                .iter()
+                .find(|c| c.type_ == "Programmed")
+                .unwrap();
+            assert_eq!(prog3.status, "False");
+            assert_eq!(prog3.reason, "AddressNotUsable");
+
+            // Free competing Service without editing Gateway -> Service deletion triggers recovery!
+            svcs_api
+                .delete("competing-svc", &DeleteParams::default())
+                .await
+                .unwrap();
+            let mut rx = store.events.subscribe();
+            crate::reconcilers::service::forget(&store, ns, "competing-svc");
+            let (_, ev) = rx.try_recv().unwrap();
+            let gw_slice = [Arc::new(gw3_gen2.clone())];
+            let woken = crate::triggers::gateways_for(&ev, &gw_slice, &store);
+            assert_eq!(woken.len(), 1);
+
+            let act_recovered =
+                reconcile_gateway_with_template(Arc::new(live_gw3), Arc::clone(&ctx), &tpl)
+                    .await
+                    .unwrap();
+            assert_eq!(act_recovered, Action::await_change());
+            assert!(store.static_address_conflicts.is_empty());
+
+            let recovered_svc3 = svcs_api.get(&svc3_name).await.unwrap();
+            assert_eq!(
+                recovered_svc3.spec.as_ref().unwrap().cluster_ip.as_deref(),
+                Some("10.96.0.46")
+            );
+
+            let dep3_name = provisioner::object_name("gw-swap", &gw3_uid);
+            let _ = deps_api.delete(&dep3_name, &DeleteParams::default()).await;
+            let _ = svcs_api.delete(&svc3_name, &DeleteParams::default()).await;
+            let _ = gws_api.delete("gw-swap", &DeleteParams::default()).await;
+        })
+        .await;
+
+        // --- Scenario 4: ValidatingAdmissionPolicy 403 on dry-run preflight preserves working Service UID and IP ---
+        Box::pin(async {
+            let vap_name = "minkgw-deny-service-ip-10-96-0-44";
+        let vapb_name = "minkgw-deny-service-ip-10-96-0-44-binding";
+
+        let vap: ValidatingAdmissionPolicy = serde_json::from_value(serde_json::json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicy",
+            "metadata": { "name": vap_name },
+            "spec": {
+                "failurePolicy": "Fail",
+                "matchConstraints": {
+                    "resourceRules": [{
+                        "apiGroups": [""],
+                        "apiVersions": ["v1"],
+                        "operations": ["CREATE"],
+                        "resources": ["services"]
+                    }]
+                },
+                "validations": [{
+                    "expression": "!(has(object.spec.clusterIP) && object.spec.clusterIP == '10.96.0.44')",
+                    "message": "clusterIP 10.96.0.44 denied by admission policy",
+                    "reason": "Forbidden"
+                }]
+            }
+        }))
+        .unwrap();
+        vap_api.create(&create_pp, &vap).await.unwrap();
+        let vapb: ValidatingAdmissionPolicyBinding = serde_json::from_value(serde_json::json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "metadata": { "name": vapb_name },
+            "spec": {
+                "policyName": vap_name,
+                "validationActions": ["Deny"]
+            }
+        }))
+        .unwrap();
+        vapb_api.create(&create_pp, &vapb).await.unwrap();
+
+        // Wait briefly for apiserver admission plugin to synchronize the ValidatingAdmissionPolicy.
+        let policy_probe: Service = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "generateName": "vap-ready-", "namespace": ns },
+            "spec": {
+                "type": "ClusterIP",
+                "clusterIP": "10.96.0.44",
+                "ports": [{ "port": 80, "protocol": "TCP" }]
+            }
+        }))
+        .unwrap();
+        let mut policy_active = false;
+        for _ in 0..50 {
+            match svcs_api.create(&dry_probe_pp, &policy_probe).await {
+                Err(kube::Error::Api(ae)) if ae.code == 403 => {
+                    policy_active = true;
+                    break;
+                }
+                _ => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+        assert!(
+            policy_active,
+            "ValidatingAdmissionPolicy did not become active in time"
+        );
+
+        let gw4 = gws_api
+            .patch(
+                "gw-admission",
+                &pp,
+                &Patch::Apply(serde_json::json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "metadata": { "name": "gw-admission", "namespace": ns },
+                    "spec": {
+                        "gatewayClassName": "minkgw",
+                        "addresses": [{ "type": "IPAddress", "value": "10.96.0.41" }],
+                        "listeners": [{ "name": "p80", "port": 80, "protocol": "HTTP" }]
+                    }
+                })),
+            )
+            .await
+            .unwrap();
+        let gw4_uid = gw4.metadata.uid.as_deref().unwrap().to_string();
+        let svc4_name = provisioner::service_object_name("gw-admission", &gw4_uid);
+        let mut gw4_ref = provisioner::gateway_ref(
+            &gw4,
+            vec![provisioner::ListenerPort {
+                port: 80,
+                protocol: provisioner::L4Protocol::Tcp,
+            }],
+        )
+        .unwrap();
+        gw4_ref.static_addresses =
+            provisioner::resolve_static_addresses(&gw4.spec.addresses, &tpl).unwrap();
+        let svc4_orig = provisioner::apply(&client, &gw4_ref, &tpl).await.unwrap();
+        let svc4_orig_uid = svc4_orig.metadata.uid.clone().unwrap();
+        assert_eq!(
+            svc4_orig.spec.as_ref().unwrap().cluster_ip.as_deref(),
+            Some("10.96.0.41")
+        );
+
+        // Request 10.96.0.44 while ValidatingAdmissionPolicy denies CREATE for that IP:
+        // must fail cleanly with 403 without deleting the working 10.96.0.41 Service.
+        gw4_ref.static_addresses = vec![provisioner::RequestedStaticAddress {
+            value: "10.96.0.44".into(),
+            ip: "10.96.0.44".parse().unwrap(),
+        }];
+        let adm_err = provisioner::apply(&client, &gw4_ref, &tpl)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            adm_err,
+            provisioner::ProvisionError::Kube(kube::Error::Api(ref ae)) if ae.code == 403
+        ));
+        let svc4_after = svcs_api.get(&svc4_name).await.unwrap();
+        assert_eq!(
+            svc4_after.metadata.uid.as_deref(),
+            Some(svc4_orig_uid.as_str()),
+            "working Service must NOT be deleted when dry-run admission denies replacement with 403"
+        );
+        assert_eq!(
+            svc4_after.spec.as_ref().unwrap().cluster_ip.as_deref(),
+            Some("10.96.0.41")
+        );
+
+        let dep4_name = provisioner::object_name("gw-admission", &gw4_uid);
+        let _ = deps_api.delete(&dep4_name, &DeleteParams::default()).await;
+        let _ = svcs_api.delete(&svc4_name, &DeleteParams::default()).await;
+        let _ = gws_api
+            .delete("gw-admission", &DeleteParams::default())
+            .await;
+        let _ = vapb_api.delete(vapb_name, &DeleteParams::default()).await;
+        let _ = vap_api.delete(vap_name, &DeleteParams::default()).await;
+
+        // Wait briefly for policy removal before Scenario 5 uses 10.96.0.44.
+            for _ in 0..50 {
+                if svcs_api.create(&dry_probe_pp, &policy_probe).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+
+        // --- Scenario 5: NodePort replacement preserves allocated nodePorts across IP change and port pruning ---
+        Box::pin(async {
+            let mut tpl_np = tpl.clone();
+            tpl_np.service_type = "NodePort".into();
+            let gw5 = gws_api
+                .patch(
+                    "gw-nodeport",
+                    &pp,
+                    &Patch::Apply(serde_json::json!({
+                        "apiVersion": "gateway.networking.k8s.io/v1",
+                        "kind": "Gateway",
+                        "metadata": { "name": "gw-nodeport", "namespace": ns },
+                        "spec": {
+                            "gatewayClassName": "minkgw",
+                            "addresses": [{ "type": "IPAddress", "value": "10.96.0.42" }],
+                            "listeners": [
+                                { "name": "p80", "port": 80, "protocol": "HTTP" },
+                                { "name": "p82", "port": 82, "protocol": "HTTP" }
+                            ]
+                        }
+                    })),
+                )
+                .await
+                .unwrap();
+            let gw5_uid = gw5.metadata.uid.as_deref().unwrap().to_string();
+            let svc5_name = provisioner::service_object_name("gw-nodeport", &gw5_uid);
+            let mut gw5_ref = provisioner::gateway_ref(
+                &gw5,
+                vec![
+                    provisioner::ListenerPort {
+                        port: 80,
+                        protocol: provisioner::L4Protocol::Tcp,
+                    },
+                    provisioner::ListenerPort {
+                        port: 82,
+                        protocol: provisioner::L4Protocol::Tcp,
+                    },
+                ],
+            )
+            .unwrap();
+            gw5_ref.static_addresses = vec![provisioner::RequestedStaticAddress {
+                value: "10.96.0.42".into(),
+                ip: "10.96.0.42".parse().unwrap(),
+            }];
+
+            let svc5_init = provisioner::apply(&client, &gw5_ref, &tpl_np)
+                .await
+                .unwrap();
+            assert_eq!(
+                svc5_init.spec.as_ref().unwrap().cluster_ip.as_deref(),
+                Some("10.96.0.42")
+            );
+            let init_ports = svc5_init.spec.as_ref().unwrap().ports.as_ref().unwrap();
+            let np80 = init_ports
+                .iter()
+                .find(|p| p.port == 80)
+                .and_then(|p| p.node_port)
+                .expect("listener 80 must get a nodePort");
+            let np82 = init_ports
+                .iter()
+                .find(|p| p.port == 82)
+                .and_then(|p| p.node_port)
+                .expect("listener 82 must get a nodePort");
+
+            // Switch static IP .42 -> .44: nodePorts for ports 80 and 82 must stay identical.
+            gw5_ref.static_addresses = vec![provisioner::RequestedStaticAddress {
+                value: "10.96.0.44".into(),
+                ip: "10.96.0.44".parse().unwrap(),
+            }];
+            let svc5_swapped = provisioner::apply(&client, &gw5_ref, &tpl_np)
+                .await
+                .unwrap();
+            assert_eq!(
+                svc5_swapped.spec.as_ref().unwrap().cluster_ip.as_deref(),
+                Some("10.96.0.44")
+            );
+            let swapped_ports = svc5_swapped.spec.as_ref().unwrap().ports.as_ref().unwrap();
+            assert_eq!(
+                swapped_ports
+                    .iter()
+                    .find(|p| p.port == 80)
+                    .and_then(|p| p.node_port),
+                Some(np80)
+            );
+            assert_eq!(
+                swapped_ports
+                    .iter()
+                    .find(|p| p.port == 82)
+                    .and_then(|p| p.node_port),
+                Some(np82)
+            );
+
+            // Drop port 82 while keeping 10.96.0.44: port 82 is pruned and port 80 retains np80.
+            gw5_ref.ports = vec![provisioner::ListenerPort {
+                port: 80,
+                protocol: provisioner::L4Protocol::Tcp,
+            }];
+            let svc5_pruned = provisioner::apply(&client, &gw5_ref, &tpl_np)
+                .await
+                .unwrap();
+            let pruned_ports = svc5_pruned.spec.as_ref().unwrap().ports.as_ref().unwrap();
+            assert_eq!(pruned_ports.len(), 1);
+            assert_eq!(pruned_ports[0].port, 80);
+            assert_eq!(pruned_ports[0].node_port, Some(np80));
+
+            let dep5_name = provisioner::object_name("gw-nodeport", &gw5_uid);
+            let _ = deps_api.delete(&dep5_name, &DeleteParams::default()).await;
+            let _ = svcs_api.delete(&svc5_name, &DeleteParams::default()).await;
+            let _ = gws_api
+                .delete("gw-nodeport", &DeleteParams::default())
+                .await;
+        })
+        .await;
+
+        // --- Scenario 6: Admission rejection targeting generated Service name + new port restores prior IP, ports, and selector ---
+        Box::pin(async {
+        let vap6_name = "minkgw-deny-sample-port-82";
+        let vapb6_name = "minkgw-deny-sample-port-82-binding";
+        let vap6: ValidatingAdmissionPolicy = serde_json::from_value(serde_json::json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicy",
+            "metadata": { "name": vap6_name },
+            "spec": {
+                "failurePolicy": "Fail",
+                "matchConstraints": {
+                    "resourceRules": [{
+                        "apiGroups": [""],
+                        "apiVersions": ["v1"],
+                        "operations": ["CREATE"],
+                        "resources": ["services"]
+                    }]
+                },
+                "validations": [{
+                    "expression": "!(object.metadata.name.startsWith('minkgw-sample-') && object.spec.ports.exists(p, p.port == 82))",
+                    "message": "minkgw-sample Service with port 82 denied by admission policy",
+                    "reason": "Forbidden"
+                }]
+            }
+        }))
+        .unwrap();
+        vap_api.create(&create_pp, &vap6).await.unwrap();
+        let vapb6: ValidatingAdmissionPolicyBinding = serde_json::from_value(serde_json::json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "metadata": { "name": vapb6_name },
+            "spec": {
+                "policyName": vap6_name,
+                "validationActions": ["Deny"]
+            }
+        }))
+        .unwrap();
+        vapb_api.create(&create_pp, &vapb6).await.unwrap();
+
+        let policy6_probe: Service = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "minkgw-sample-policy-probe", "namespace": ns },
+            "spec": {
+                "type": "ClusterIP",
+                "ports": [{ "port": 82, "protocol": "TCP" }]
+            }
+        }))
+        .unwrap();
+        let mut policy6_active = false;
+        for _ in 0..50 {
+            match svcs_api.create(&dry_probe_pp, &policy6_probe).await {
+                Err(kube::Error::Api(ae)) if ae.code == 403 => {
+                    policy6_active = true;
+                    break;
+                }
+                _ => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+        assert!(
+            policy6_active,
+            "ValidatingAdmissionPolicy for Scenario 6 did not become active in time"
+        );
+
+        let gw6 = gws_api
+            .patch(
+                "sample",
+                &pp,
+                &Patch::Apply(serde_json::json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "metadata": { "name": "sample", "namespace": ns },
+                    "spec": {
+                        "gatewayClassName": "minkgw",
+                        "addresses": [{ "type": "IPAddress", "value": "10.96.0.41" }],
+                        "listeners": [
+                            { "name": "p80", "port": 80, "protocol": "HTTP" },
+                            { "name": "p81", "port": 81, "protocol": "HTTP" }
+                        ]
+                    }
+                })),
+            )
+            .await
+            .unwrap();
+        let gw6_gen1 = gw6.metadata.generation.unwrap();
+        let gw6_uid = gw6.metadata.uid.as_deref().unwrap().to_string();
+        let svc6_name = provisioner::service_object_name("sample", &gw6_uid);
+        let act6_init = reconcile_gateway_with_template(Arc::new(gw6), Arc::clone(&ctx), &tpl)
+            .await
+            .unwrap();
+        assert_eq!(act6_init, Action::requeue(Duration::from_secs(1)));
+        let svc6_orig = svcs_api.get(&svc6_name).await.unwrap();
+        assert_eq!(
+            svc6_orig.spec.as_ref().unwrap().cluster_ip.as_deref(),
+            Some("10.96.0.41")
+        );
+
+        // Update both IP (.41 -> .44) and listeners (80/81 -> 80/82):
+        // probe passes (generateName doesn't match), real POST gets 403 -> rollback restores 10.96.0.41 + ports 80/81 + selector,
+        // updates Programmed=False/NoResources at gen2, and suppresses repeat deletes on re-reconciles!
+        let gw6_gen2 = gws_api
+            .patch(
+                "sample",
+                &pp,
+                &Patch::Apply(serde_json::json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "metadata": { "name": "sample", "namespace": ns },
+                    "spec": {
+                        "gatewayClassName": "minkgw",
+                        "addresses": [{ "type": "IPAddress", "value": "10.96.0.44" }],
+                        "listeners": [
+                            { "name": "p80", "port": 80, "protocol": "HTTP" },
+                            { "name": "p82", "port": 82, "protocol": "HTTP" }
+                        ]
+                    }
+                })),
+            )
+            .await
+            .unwrap();
+        let gen6_2 = gw6_gen2.metadata.generation.unwrap();
+        assert!(gen6_2 > gw6_gen1);
+
+        let act6_fail = reconcile_gateway_with_template(Arc::new(gw6_gen2), Arc::clone(&ctx), &tpl)
+            .await
+            .unwrap();
+        assert_eq!(
+            act6_fail,
+            Action::requeue(Duration::from_secs(30)),
+            "expected 30s backoff requeue after admission 403 rollback, got {act6_fail:?}"
+        );
+
+        let svc6_restored = svcs_api.get(&svc6_name).await.unwrap();
+        let restored6_uid = svc6_restored.metadata.uid.clone().unwrap();
+        assert_eq!(
+            svc6_restored.spec.as_ref().unwrap().cluster_ip.as_deref(),
+            Some("10.96.0.41")
+        );
+        let restored_ports6: Vec<i32> = svc6_restored
+            .spec
+            .as_ref()
+            .unwrap()
+            .ports
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|p| p.port)
+            .collect();
+        assert_eq!(restored_ports6, vec![80, 81]);
+        assert_eq!(
+            svc6_restored.spec.as_ref().unwrap().selector.as_ref(),
+            svc6_orig.spec.as_ref().unwrap().selector.as_ref()
+        );
+        let managers6: Vec<&str> = svc6_restored
+            .metadata
+            .managed_fields
+            .iter()
+            .flatten()
+            .filter_map(|e| e.manager.as_deref())
+            .collect();
+        assert!(!managers6.contains(&SERVICE_CREATE_FIELD_MANAGER));
+        assert!(managers6.contains(&FIELD_MANAGER));
+
+        let live_gw6_gen2 = gws_api.get("sample").await.unwrap();
+        let prog6 = live_gw6_gen2
+            .status
+            .as_ref()
+            .unwrap()
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "Programmed")
+            .unwrap();
+        assert_eq!(prog6.status, "False");
+        assert_eq!(prog6.reason, "NoResources");
+        assert_eq!(prog6.observed_generation, Some(gen6_2));
+
+        // Reprocessing the restored Service 5 times (watch burst) MUST keep its UID completely stable!
+        for _ in 0..5 {
+            let gw6_cur = gws_api.get("sample").await.unwrap();
+            let act_suppressed =
+                reconcile_gateway_with_template(Arc::new(gw6_cur), Arc::clone(&ctx), &tpl)
+                    .await
+                    .unwrap();
+            assert_ne!(
+                act_suppressed,
+                Action::await_change(),
+                "expected suppressed backoff requeue, got {act_suppressed:?}"
+            );
+            assert_ne!(
+                act_suppressed,
+                Action::requeue(Duration::from_secs(1)),
+                "expected backoff delay rather than 1s probe requeue, got {act_suppressed:?}"
+            );
+            assert!(
+                matches!(
+                    ctx.store
+                        .service_replacements
+                        .get(&NamespacedName {
+                            namespace: ns.to_string(),
+                            name: "sample".to_string(),
+                        })
+                        .as_deref(),
+                    Some(provisioner::ServiceReplacementState::RestoredBackoff {
+                        restored_uid,
+                        attempts: 1,
+                        ..
+                    }) if restored_uid == &restored6_uid
+                ),
+                "expected RestoredBackoff attempts=1 targeting restored UID during watch burst"
+            );
+            let cur_svc6 = svcs_api.get(&svc6_name).await.unwrap();
+            assert_eq!(
+                cur_svc6.metadata.uid.as_deref(),
+                Some(restored6_uid.as_str()),
+                "reprocessing restored Service must NOT delete and recreate it during backoff"
+            );
+            assert_eq!(
+                cur_svc6.spec.as_ref().unwrap().cluster_ip.as_deref(),
+                Some("10.96.0.41")
+            );
+        }
+
+        // Fix Gateway by dropping denied port 82 while keeping 10.96.0.44 -> recovers immediately!
+        let gw6_gen3 = gws_api
+            .patch(
+                "sample",
+                &pp,
+                &Patch::Apply(serde_json::json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "metadata": { "name": "sample", "namespace": ns },
+                    "spec": {
+                        "gatewayClassName": "minkgw",
+                        "addresses": [{ "type": "IPAddress", "value": "10.96.0.44" }],
+                        "listeners": [
+                            { "name": "p80", "port": 80, "protocol": "HTTP" },
+                            { "name": "p81", "port": 81, "protocol": "HTTP" }
+                        ]
+                    }
+                })),
+            )
+            .await
+            .unwrap();
+        let act6_fixed =
+            reconcile_gateway_with_template(Arc::new(gw6_gen3), Arc::clone(&ctx), &tpl)
+                .await
+                .unwrap();
+        assert_eq!(act6_fixed, Action::requeue(Duration::from_secs(1)));
+        assert!(store.service_replacements.is_empty());
+        let svc6_fixed = svcs_api.get(&svc6_name).await.unwrap();
+        assert_eq!(
+            svc6_fixed.spec.as_ref().unwrap().cluster_ip.as_deref(),
+            Some("10.96.0.44")
+        );
+
+        let dep6_name = provisioner::object_name("sample", &gw6_uid);
+        let _ = deps_api.delete(&dep6_name, &DeleteParams::default()).await;
+        let _ = svcs_api.delete(&svc6_name, &DeleteParams::default()).await;
+        let _ = gws_api.delete("sample", &DeleteParams::default()).await;
+        let _ = vapb_api.delete(vapb6_name, &DeleteParams::default()).await;
+        let _ = vap_api.delete(vap6_name, &DeleteParams::default()).await;
+            store.service_replacements.clear();
+        })
+        .await;
+
+        // --- Scenario 7: Delayed NodePort deletion (finalizer cleared 1s after deletionTimestamp) preserves both nodePorts ---
+        Box::pin(async {
+            let mut tpl7 = tpl.clone();
+            tpl7.service_type = "NodePort".into();
+            let gw7 = gws_api
+                .patch(
+                    "gw-np-delay",
+                    &pp,
+                    &Patch::Apply(serde_json::json!({
+                        "apiVersion": "gateway.networking.k8s.io/v1",
+                        "kind": "Gateway",
+                        "metadata": { "name": "gw-np-delay", "namespace": ns },
+                        "spec": {
+                            "gatewayClassName": "minkgw",
+                            "addresses": [{ "type": "IPAddress", "value": "10.96.0.42" }],
+                            "listeners": [
+                                { "name": "p80", "port": 80, "protocol": "HTTP" },
+                                { "name": "p81", "port": 81, "protocol": "HTTP" }
+                            ]
+                        }
+                    })),
+                )
+                .await
+                .unwrap();
+            let gw7_uid = gw7.metadata.uid.as_deref().unwrap().to_string();
+            let svc7_name = provisioner::service_object_name("gw-np-delay", &gw7_uid);
+            let mut gw7_ref = provisioner::gateway_ref(
+                &gw7,
+                vec![
+                    provisioner::ListenerPort {
+                        port: 80,
+                        protocol: provisioner::L4Protocol::Tcp,
+                    },
+                    provisioner::ListenerPort {
+                        port: 81,
+                        protocol: provisioner::L4Protocol::Tcp,
+                    },
+                ],
+            )
+            .unwrap();
+            gw7_ref.static_addresses = vec![provisioner::RequestedStaticAddress {
+                value: "10.96.0.42".into(),
+                ip: "10.96.0.42".parse().unwrap(),
+            }];
+            let svc7_init = provisioner::apply(&client, &gw7_ref, &tpl7).await.unwrap();
+            let svc7_init_uid = svc7_init.metadata.uid.clone().unwrap();
+            let init7_ports = svc7_init.spec.as_ref().unwrap().ports.as_ref().unwrap();
+            let np7_80 = init7_ports
+                .iter()
+                .find(|p| p.port == 80)
+                .and_then(|p| p.node_port)
+                .unwrap();
+            let np7_81 = init7_ports
+                .iter()
+                .find(|p| p.port == 81)
+                .and_then(|p| p.node_port)
+                .unwrap();
+
+            svcs_api
+                .patch(
+                    &svc7_name,
+                    &PatchParams::default(),
+                    &Patch::Merge(serde_json::json!({
+                        "metadata": { "finalizers": ["minkgw.dev/test-hold"] }
+                    })),
+                )
+                .await
+                .unwrap();
+
+            let svcs_bg = svcs_api.clone();
+            let svc7_name_bg = svc7_name.clone();
+            let releaser = tokio::spawn(async move {
+                loop {
+                    if let Ok(Some(s)) = svcs_bg.get_opt(&svc7_name_bg).await
+                        && s.metadata.deletion_timestamp.is_some()
+                    {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        svcs_bg
+                            .patch(
+                                &svc7_name_bg,
+                                &PatchParams::default(),
+                                &Patch::Merge(serde_json::json!({
+                                    "metadata": { "finalizers": [] }
+                                })),
+                            )
+                            .await
+                            .unwrap();
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+
+            gw7_ref.static_addresses = vec![provisioner::RequestedStaticAddress {
+                value: "10.96.0.44".into(),
+                ip: "10.96.0.44".parse().unwrap(),
+            }];
+            let svc7_swapped = provisioner::apply(&client, &gw7_ref, &tpl7).await.unwrap();
+            releaser.await.unwrap();
+
+            assert_ne!(
+                svc7_swapped.metadata.uid.as_deref(),
+                Some(svc7_init_uid.as_str())
+            );
+            assert_eq!(
+                svc7_swapped.spec.as_ref().unwrap().cluster_ip.as_deref(),
+                Some("10.96.0.44")
+            );
+            let swapped7_ports = svc7_swapped.spec.as_ref().unwrap().ports.as_ref().unwrap();
+            assert_eq!(
+                swapped7_ports
+                    .iter()
+                    .find(|p| p.port == 80)
+                    .and_then(|p| p.node_port),
+                Some(np7_80)
+            );
+            assert_eq!(
+                swapped7_ports
+                    .iter()
+                    .find(|p| p.port == 81)
+                    .and_then(|p| p.node_port),
+                Some(np7_81)
+            );
+
+            let dep7_name = provisioner::object_name("gw-np-delay", &gw7_uid);
+            let _ = deps_api.delete(&dep7_name, &DeleteParams::default()).await;
+            let _ = svcs_api.delete(&svc7_name, &DeleteParams::default()).await;
+            let _ = gws_api
+                .delete("gw-np-delay", &DeleteParams::default())
+                .await;
+        })
+        .await;
+
+        // --- Scenario 8: Cross-reconcile delayed NodePort deletion finishes (GET 404) and still preserves both nodePorts ---
+        Box::pin(async {
+            let store8 = crate::store::ConfigStore::new();
+            let mut tpl8 = tpl.clone();
+            tpl8.service_type = "NodePort".into();
+            let gw8 = gws_api
+                .patch(
+                    "gw-np-xrec",
+                    &pp,
+                    &Patch::Apply(serde_json::json!({
+                        "apiVersion": "gateway.networking.k8s.io/v1",
+                        "kind": "Gateway",
+                        "metadata": { "name": "gw-np-xrec", "namespace": ns },
+                        "spec": {
+                            "gatewayClassName": "minkgw",
+                            "addresses": [{ "type": "IPAddress", "value": "10.96.0.45" }],
+                            "listeners": [
+                                { "name": "p80", "port": 80, "protocol": "HTTP" },
+                                { "name": "p81", "port": 81, "protocol": "HTTP" }
+                            ]
+                        }
+                    })),
+                )
+                .await
+                .unwrap();
+            let gw8_uid = gw8.metadata.uid.as_deref().unwrap().to_string();
+            let svc8_name = provisioner::service_object_name("gw-np-xrec", &gw8_uid);
+            let mut gw8_ref = provisioner::gateway_ref(
+                &gw8,
+                vec![
+                    provisioner::ListenerPort {
+                        port: 80,
+                        protocol: provisioner::L4Protocol::Tcp,
+                    },
+                    provisioner::ListenerPort {
+                        port: 81,
+                        protocol: provisioner::L4Protocol::Tcp,
+                    },
+                ],
+            )
+            .unwrap();
+            gw8_ref.static_addresses = vec![provisioner::RequestedStaticAddress {
+                value: "10.96.0.45".into(),
+                ip: "10.96.0.45".parse().unwrap(),
+            }];
+            let svc8_init = provisioner::apply_with_store(&client, &store8, &gw8_ref, &tpl8)
+                .await
+                .unwrap();
+            let svc8_init_uid = svc8_init.metadata.uid.clone().unwrap();
+            let init8_ports = svc8_init.spec.as_ref().unwrap().ports.as_ref().unwrap();
+            let np8_80 = init8_ports
+                .iter()
+                .find(|p| p.port == 80)
+                .and_then(|p| p.node_port)
+                .unwrap();
+            let np8_81 = init8_ports
+                .iter()
+                .find(|p| p.port == 81)
+                .and_then(|p| p.node_port)
+                .unwrap();
+
+            svcs_api
+                .patch(
+                    &svc8_name,
+                    &PatchParams::default(),
+                    &Patch::Merge(serde_json::json!({
+                        "metadata": { "finalizers": ["minkgw.dev/test-hold"] }
+                    })),
+                )
+                .await
+                .unwrap();
+
+            gw8_ref.static_addresses = vec![provisioner::RequestedStaticAddress {
+                value: "10.96.0.46".into(),
+                ip: "10.96.0.46".parse().unwrap(),
+            }];
+            let term_res = provisioner::apply_with_store_delete_wait(
+                &client,
+                &store8,
+                &gw8_ref,
+                &tpl8,
+                Duration::from_millis(200),
+                Duration::from_millis(50),
+            )
+            .await;
+            assert!(
+                matches!(
+                    term_res,
+                    Err(provisioner::ProvisionError::ServiceTerminating { .. })
+                ),
+                "expected ServiceTerminating when finalizer outlives delete wait, got {term_res:?}"
+            );
+            assert!(
+                !store8.service_replacements.is_empty(),
+                "PendingDeletion state must remain in store after ServiceTerminating"
+            );
+
+            // Now clear the finalizer and wait until the old Service completely disappears (GET -> 404).
+            svcs_api
+                .patch(
+                    &svc8_name,
+                    &PatchParams::default(),
+                    &Patch::Merge(serde_json::json!({
+                        "metadata": { "finalizers": [] }
+                    })),
+                )
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if svcs_api.get_opt(&svc8_name).await.unwrap().is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("old Service should finish deleting after finalizer removal");
+
+            let svc8_swapped = provisioner::apply_with_store(&client, &store8, &gw8_ref, &tpl8)
+                .await
+                .unwrap();
+            assert_ne!(
+                svc8_swapped.metadata.uid.as_deref(),
+                Some(svc8_init_uid.as_str())
+            );
+            assert_eq!(
+                svc8_swapped.spec.as_ref().unwrap().cluster_ip.as_deref(),
+                Some("10.96.0.46")
+            );
+            let swapped8_ports = svc8_swapped.spec.as_ref().unwrap().ports.as_ref().unwrap();
+            assert_eq!(
+                swapped8_ports
+                    .iter()
+                    .find(|p| p.port == 80)
+                    .and_then(|p| p.node_port),
+                Some(np8_80)
+            );
+            assert_eq!(
+                swapped8_ports
+                    .iter()
+                    .find(|p| p.port == 81)
+                    .and_then(|p| p.node_port),
+                Some(np8_81)
+            );
+            assert!(
+                store8.service_replacements.is_empty(),
+                "PendingDeletion state should be cleared after replacement succeeds"
+            );
+
+            let dep8_name = provisioner::object_name("gw-np-xrec", &gw8_uid);
+            let _ = deps_api.delete(&dep8_name, &DeleteParams::default()).await;
+            let _ = svcs_api.delete(&svc8_name, &DeleteParams::default()).await;
+            let _ = gws_api.delete("gw-np-xrec", &DeleteParams::default()).await;
+        })
+        .await;
     }
 }
