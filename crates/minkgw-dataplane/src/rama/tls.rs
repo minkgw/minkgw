@@ -152,6 +152,7 @@ fn build_upstream_tls(info: &BackendTlsInfo) -> UpstreamTls {
     for der in info.ca_certs_der.iter() {
         der.hash(&mut hasher);
     }
+    info.hostname.hash(&mut hasher);
     info.subject_alt_names.hash(&mut hasher);
     let key = hasher.finish();
 
@@ -259,6 +260,12 @@ mod tests {
             subject_alt_names: Arc::new(vec![]),
             stack: Default::default(),
         };
+        let vc_host = BackendTlsInfo {
+            ca_certs_der: Arc::new(chain.clone()),
+            hostname: Arc::from("other.example.com"),
+            subject_alt_names: Arc::new(vec![]),
+            stack: Default::default(),
+        };
         let va = upstream_tls_for(&a);
         assert!(Arc::ptr_eq(&va, &upstream_tls_for(&a)));
         assert!(va.verifier.is_some(), "required SANs install the verifier");
@@ -267,6 +274,11 @@ mod tests {
         assert_ne!(
             va.key, vb.key,
             "different SAN requirements never share a pooled connection"
+        );
+        let vc = upstream_tls_for(&vc_host);
+        assert_ne!(
+            vb.key, vc.key,
+            "different SNI hostnames never share a pooled connection"
         );
 
         let id = ClientIdentity::new(chain, key);

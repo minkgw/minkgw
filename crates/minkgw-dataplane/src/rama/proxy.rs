@@ -1132,11 +1132,16 @@ impl ProxyService {
         let ext = req.extensions();
         let mut tls_key: u64 = 0;
         if use_tls {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+
+            let mut hasher = DefaultHasher::new();
             let sni = plan
                 .backend_tls
                 .as_ref()
                 .map(|b| b.hostname.as_ref())
                 .unwrap_or(plan.upstream_sni.as_ref());
+            sni.hash(&mut hasher);
             if !sni.is_empty()
                 && let Ok(host) = Host::try_from(sni)
             {
@@ -1149,22 +1154,28 @@ impl ProxyService {
                     if let Some(verifier) = &view.verifier {
                         ext.insert(RustlsServerCertVerifier(Arc::clone(verifier)));
                     }
-                    tls_key ^= view.key;
+                    1u8.hash(&mut hasher);
+                    view.key.hash(&mut hasher);
                 }
                 None if !plan.upstream_verify => {
                     ext.insert(TlsServerVerify(ServerVerifyMode::Disable));
-                    tls_key ^= 1;
+                    2u8.hash(&mut hasher);
                 }
-                None => {}
+                None => {
+                    3u8.hash(&mut hasher);
+                }
             }
             if let Some(identity) = plan.client_identity.as_ref() {
                 if let Some(auth) = client_auth_for(identity).as_ref() {
                     ext.insert(TlsClientAuth(auth.clone()));
                 }
-                tls_key ^= (Arc::as_ptr(identity) as usize as u64).rotate_left(17);
+                1u8.hash(&mut hasher);
+                (Arc::as_ptr(identity) as usize).hash(&mut hasher);
+            } else {
+                0u8.hash(&mut hasher);
             }
             // Plaintext and TLS never share a key even when nothing else differs.
-            tls_key |= 1 << 63;
+            tls_key = hasher.finish() | (1 << 63);
         }
         (
             req,
@@ -5968,5 +5979,140 @@ mod tests {
         );
         let body = resp_hop.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body.as_ref(), b"ok");
+    }
+
+    #[tokio::test]
+    async fn upstream_request_keys_tls_pool_shards_by_sni_and_verify_mode() {
+        use minkgw_dataplane_core::router::BackendTlsInfo;
+        use minkgw_dataplane_core::tls::generate_self_signed_cert;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (cert_pem, _) = generate_self_signed_cert().unwrap();
+        let chain: Vec<Vec<u8>> = rustls_pemfile::certs(&mut cert_pem.as_bytes())
+            .map(|c| c.unwrap().to_vec())
+            .collect();
+
+        let backend: SocketAddr = "10.0.0.10:443".parse().unwrap();
+        let (proxy, _) = test_proxy_and_plan(backend, None, None, 0, vec![]);
+        let mk_plan = || test_proxy_and_plan(backend, None, None, 0, vec![]).1;
+        let mk_incoming = || Incoming {
+            method: Method::GET,
+            version: Version::HTTP_11,
+            uri: "http://app.example.com/".parse().unwrap(),
+        };
+
+        // 1. Same BackendTLSPolicy CA cert + empty SANs, differing only in SNI hostname.
+        let btls_abc = Arc::new(BackendTlsInfo {
+            ca_certs_der: Arc::new(chain.clone()),
+            hostname: Arc::from("abc.example.com"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        });
+        let btls_other = Arc::new(BackendTlsInfo {
+            ca_certs_der: Arc::new(chain),
+            hostname: Arc::from("other.example.com"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        });
+
+        let mut plan_abc = mk_plan();
+        plan_abc.backend_tls = Some(Arc::clone(&btls_abc));
+        let mut plan_other = mk_plan();
+        plan_other.backend_tls = Some(btls_other);
+
+        let (req_abc_1, target_abc_1) = proxy.upstream_request(
+            &mk_incoming(),
+            "http://app.example.com/".parse().unwrap(),
+            HeaderMap::new(),
+            &plan_abc,
+            backend,
+            Body::empty(),
+        );
+        let (_, target_abc_2) = proxy.upstream_request(
+            &mk_incoming(),
+            "http://app.example.com/".parse().unwrap(),
+            HeaderMap::new(),
+            &plan_abc,
+            backend,
+            Body::empty(),
+        );
+        let (req_other, target_other) = proxy.upstream_request(
+            &mk_incoming(),
+            "http://app.example.com/".parse().unwrap(),
+            HeaderMap::new(),
+            &plan_other,
+            backend,
+            Body::empty(),
+        );
+
+        assert_eq!(target_abc_1, target_abc_2);
+        assert_ne!(
+            target_abc_1.tls_key, target_other.tls_key,
+            "different BackendTLSPolicy SNIs must map to separate TLS pool shards"
+        );
+        assert_eq!(
+            req_abc_1
+                .extensions()
+                .get_ref::<TlsServerName>()
+                .map(|s| s.0.to_string()),
+            Some("abc.example.com".to_string())
+        );
+        assert_eq!(
+            req_other
+                .extensions()
+                .get_ref::<TlsServerName>()
+                .map(|s| s.0.to_string()),
+            Some("other.example.com".to_string())
+        );
+
+        // 2. Plain upstream_tls without BackendTLSPolicy: distinct upstream_sni must differ.
+        let mut plan_sni_a = mk_plan();
+        plan_sni_a.upstream_tls = true;
+        plan_sni_a.upstream_verify = true;
+        plan_sni_a.upstream_sni = Arc::from("a.example.com");
+
+        let mut plan_sni_b = mk_plan();
+        plan_sni_b.upstream_tls = true;
+        plan_sni_b.upstream_verify = true;
+        plan_sni_b.upstream_sni = Arc::from("b.example.com");
+
+        let mut plan_sni_a_noverify = mk_plan();
+        plan_sni_a_noverify.upstream_tls = true;
+        plan_sni_a_noverify.upstream_verify = false;
+        plan_sni_a_noverify.upstream_sni = Arc::from("a.example.com");
+
+        let (_, target_sni_a) = proxy.upstream_request(
+            &mk_incoming(),
+            "http://app.example.com/".parse().unwrap(),
+            HeaderMap::new(),
+            &plan_sni_a,
+            backend,
+            Body::empty(),
+        );
+        let (_, target_sni_b) = proxy.upstream_request(
+            &mk_incoming(),
+            "http://app.example.com/".parse().unwrap(),
+            HeaderMap::new(),
+            &plan_sni_b,
+            backend,
+            Body::empty(),
+        );
+        let (_, target_sni_a_noverify) = proxy.upstream_request(
+            &mk_incoming(),
+            "http://app.example.com/".parse().unwrap(),
+            HeaderMap::new(),
+            &plan_sni_a_noverify,
+            backend,
+            Body::empty(),
+        );
+
+        assert_ne!(
+            target_sni_a.tls_key, target_sni_b.tls_key,
+            "different upstream_sni values must map to separate TLS pool shards"
+        );
+        assert_ne!(
+            target_sni_a.tls_key, target_sni_a_noverify.tls_key,
+            "verified and unverified upstream TLS must map to separate pool shards"
+        );
     }
 }
