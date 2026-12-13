@@ -560,6 +560,8 @@ pub enum ProvisionError {
     MissingServicePreconditions { namespace: String, name: String },
     #[error("{message}")]
     AddressNotUsable { message: String, retryable: bool },
+    #[error("{message}")]
+    ServiceNotOwned { message: String },
 }
 
 /// The Gateway-owned copy of the controller's gRPC TLS Secret: only the three
@@ -1666,6 +1668,56 @@ fn is_static_address_api_rejection(err: &kube::Error) -> Option<StaticAddressRej
     }
 }
 
+fn is_node_port_api_rejection(err: &kube::Error) -> bool {
+    matches!(
+        err,
+        kube::Error::Api(ae)
+            if ae.code == 422 && ae.message.to_ascii_lowercase().contains("nodeport")
+    )
+}
+
+fn existing_node_ports(svc: &Service) -> BTreeMap<(i32, String), i32> {
+    let mut preserved = BTreeMap::new();
+    let Some(spec) = svc.spec.as_ref() else {
+        return preserved;
+    };
+    if spec.type_.as_deref() != Some("NodePort") {
+        return preserved;
+    }
+    for port in spec.ports.iter().flatten() {
+        if let Some(np) = port.node_port.filter(|&n| n > 0) {
+            let proto = port.protocol.as_deref().unwrap_or("TCP").to_string();
+            preserved.insert((port.port, proto), np);
+        }
+    }
+    preserved
+}
+
+fn with_preserved_node_ports(svc: &Service, preserved: &BTreeMap<(i32, String), i32>) -> Service {
+    let mut out = svc.clone();
+    if preserved.is_empty() {
+        return out;
+    }
+    if let Some(spec) = out.spec.as_mut()
+        && spec.type_.as_deref() == Some("NodePort")
+    {
+        for port in spec.ports.iter_mut().flatten() {
+            if port.node_port.is_none() {
+                let proto = port.protocol.as_deref().unwrap_or("TCP").to_string();
+                if let Some(&np) = preserved.get(&(port.port, proto)) {
+                    port.node_port = Some(np);
+                }
+            }
+        }
+    }
+    out
+}
+
+struct PreviousStaticService {
+    cluster_ip: String,
+    node_ports: BTreeMap<(i32, String), i32>,
+}
+
 fn service_holds_cluster_ip(svc: &Service, wanted: std::net::IpAddr) -> bool {
     let Some(spec) = svc.spec.as_ref() else {
         return false;
@@ -1813,7 +1865,8 @@ async fn handoff_existing_service_and_patch(
 
 enum CreateServiceOutcome {
     Ready(Box<Service>),
-    RetryLoop,
+    Retryable(ProvisionError),
+    CreateFailed(ProvisionError),
 }
 
 async fn create_and_handoff_service(
@@ -1823,7 +1876,7 @@ async fn create_and_handoff_service(
     desired: &Service,
     ssa_svc: &Service,
     pp: &PatchParams,
-    allow_409_retry: bool,
+    map_static_422: bool,
 ) -> Result<CreateServiceOutcome, ProvisionError> {
     let create_pp = PostParams {
         field_manager: Some(SERVICE_CREATE_FIELD_MANAGER.into()),
@@ -1836,10 +1889,29 @@ async fn create_and_handoff_service(
     .await
     {
         Ok(svc) => svc,
-        Err(e) if allow_409_retry && api_code(&e) == Some(409) => {
-            return Ok(CreateServiceOutcome::RetryLoop);
+        Err(e) if api_code(&e) == Some(409) => {
+            return Ok(CreateServiceOutcome::Retryable(e.into()));
         }
         Err(e) => {
+            if map_static_422 && let Some(rej) = is_static_address_api_rejection(&e) {
+                return Ok(CreateServiceOutcome::CreateFailed(
+                    ProvisionError::AddressNotUsable {
+                        message: rej.message,
+                        retryable: rej.retryable,
+                    },
+                ));
+            }
+            return Ok(CreateServiceOutcome::CreateFailed(e.into()));
+        }
+    };
+
+    let rv1 = required_service_rv(&created.metadata, ns, svc_name)?;
+    let applied = match apply_ssa_with_rv(services, svc_name, ssa_svc, rv1, pp).await {
+        Ok(svc) => svc,
+        Err(e) if matches!(api_code(&e), Some(404 | 409 | 412)) => {
+            return Ok(CreateServiceOutcome::Retryable(e.into()));
+        }
+        Err(e) if map_static_422 => {
             if let Some(rej) = is_static_address_api_rejection(&e) {
                 return Err(ProvisionError::AddressNotUsable {
                     message: rej.message,
@@ -1848,20 +1920,12 @@ async fn create_and_handoff_service(
             }
             return Err(e.into());
         }
-    };
-
-    let rv1 = required_service_rv(&created.metadata, ns, svc_name)?;
-    let applied = match apply_ssa_with_rv(services, svc_name, ssa_svc, rv1, pp).await {
-        Ok(svc) => svc,
-        Err(e) if matches!(api_code(&e), Some(404 | 409 | 412)) => {
-            return Ok(CreateServiceOutcome::RetryLoop);
-        }
         Err(e) => return Err(e.into()),
     };
     let dropped = match drop_service_create_manager(services, ns, svc_name, &applied).await {
         Ok(svc) => svc,
-        Err(ProvisionError::Kube(ref e)) if matches!(api_code(e), Some(404 | 409 | 412)) => {
-            return Ok(CreateServiceOutcome::RetryLoop);
+        Err(ProvisionError::Kube(e)) if matches!(api_code(&e), Some(404 | 409 | 412)) => {
+            return Ok(CreateServiceOutcome::Retryable(e.into()));
         }
         Err(e) => return Err(e),
     };
@@ -1876,35 +1940,58 @@ async fn restore_previous_static_service(
     gw: &GatewayRef,
     desired: &Service,
     ssa_svc: &Service,
-    previous_ip: &str,
+    prev: &PreviousStaticService,
     pp: &PatchParams,
 ) {
-    let mut restore_desired = desired.clone();
-    if let Some(spec) = restore_desired.spec.as_mut() {
-        spec.cluster_ip = Some(previous_ip.to_string());
+    let mut restore_base = desired.clone();
+    if let Some(spec) = restore_base.spec.as_mut() {
+        spec.cluster_ip = Some(prev.cluster_ip.clone());
     }
-    match create_and_handoff_service(services, ns, svc_name, &restore_desired, ssa_svc, pp, false)
-        .await
+    let restore_desired = with_preserved_node_ports(&restore_base, &prev.node_ports);
+    let mut outcome =
+        create_and_handoff_service(services, ns, svc_name, &restore_desired, ssa_svc, pp, true)
+            .await;
+    if !prev.node_ports.is_empty()
+        && matches!(
+            &outcome,
+            Ok(CreateServiceOutcome::CreateFailed(ProvisionError::Kube(e)))
+                if is_node_port_api_rejection(e)
+        )
     {
+        log::warn!(
+            "Gateway {}/{}: preserved nodePort conflicted while restoring ClusterIP {} on Service {ns}/{svc_name}; retrying with auto-assigned nodePort",
+            gw.namespace,
+            gw.name,
+            prev.cluster_ip
+        );
+        outcome =
+            create_and_handoff_service(services, ns, svc_name, &restore_base, ssa_svc, pp, true)
+                .await;
+    }
+
+    match outcome {
         Ok(CreateServiceOutcome::Ready(_)) => {
             log::info!(
-                "Gateway {}/{}: restored previous static ClusterIP {previous_ip} on Service {ns}/{svc_name} after failed replacement",
+                "Gateway {}/{}: restored previous static ClusterIP {} on Service {ns}/{svc_name} after failed replacement",
                 gw.namespace,
-                gw.name
+                gw.name,
+                prev.cluster_ip
             );
         }
-        Ok(CreateServiceOutcome::RetryLoop) => {
+        Ok(CreateServiceOutcome::Retryable(err) | CreateServiceOutcome::CreateFailed(err)) => {
             log::warn!(
-                "Gateway {}/{}: concurrent modification while restoring previous static ClusterIP {previous_ip} on Service {ns}/{svc_name}",
+                "Gateway {}/{}: failed to restore previous static ClusterIP {} on Service {ns}/{svc_name}: {err}",
                 gw.namespace,
-                gw.name
+                gw.name,
+                prev.cluster_ip
             );
         }
         Err(restore_err) => {
             log::warn!(
-                "Gateway {}/{}: failed to restore previous static ClusterIP {previous_ip} on Service {ns}/{svc_name}: {restore_err}",
+                "Gateway {}/{}: failed to restore previous static ClusterIP {} on Service {ns}/{svc_name}: {restore_err}",
                 gw.namespace,
-                gw.name
+                gw.name,
+                prev.cluster_ip
             );
         }
     }
@@ -1955,17 +2042,17 @@ async fn ensure_static_cluster_ip_allocatable(
         }
     }
 
-    let mut probe_spec = desired.spec.clone().unwrap_or_default();
-    probe_spec.selector = None;
-    let probe = Service {
-        metadata: ObjectMeta {
-            generate_name: Some("minkgw-ip-probe-".into()),
-            namespace: Some(ns.to_string()),
-            ..Default::default()
-        },
-        spec: Some(probe_spec),
-        ..Default::default()
-    };
+    let mut probe = desired.clone();
+    probe.metadata.name = None;
+    probe.metadata.generate_name = Some("minkgw-ip-probe-".into());
+    probe.metadata.resource_version = None;
+    probe.metadata.uid = None;
+    if let Some(spec) = probe.spec.as_mut() {
+        spec.cluster_ip = Some(wanted_ip_str.to_string());
+        for port in spec.ports.iter_mut().flatten() {
+            port.node_port = None;
+        }
+    }
     let dry_pp = PostParams {
         dry_run: true,
         field_manager: Some(SERVICE_CREATE_FIELD_MANAGER.into()),
@@ -1977,14 +2064,6 @@ async fn ensure_static_cluster_ip_allocatable(
     .await
     {
         Ok(_) => Ok(()),
-        Err(e) if api_code(&e) == Some(403) => {
-            log::warn!(
-                "Gateway {}/{}: static ClusterIP preflight dry-run forbidden ({e}); proceeding with guarded replacement",
-                gw.namespace,
-                gw.name
-            );
-            Ok(())
-        }
         Err(e) => {
             if let Some(rej) = is_static_address_api_rejection(&e) {
                 return Err(ProvisionError::AddressNotUsable {
@@ -2008,85 +2087,38 @@ async fn apply_service(
 ) -> Result<Service, ProvisionError> {
     let desired = desired_service(gw, tpl);
     let desired_cluster_ip = desired.spec.as_ref().and_then(|s| s.cluster_ip.clone());
-
-    let Some(wanted_ip_str) = desired_cluster_ip else {
-        let applied = match with_write_timeout(
-            "Gateway Service apply",
-            services.patch(svc_name, pp, &Patch::Apply(desired.clone())),
-        )
-        .await
-        {
-            Ok(svc) => svc,
-            Err(e) if !gw.static_addresses.is_empty() => {
-                if let Some(rej) = is_static_address_api_rejection(&e) {
-                    return Err(ProvisionError::AddressNotUsable {
-                        message: rej.message,
-                        retryable: rej.retryable,
-                    });
-                }
-                return Err(e.into());
-            }
-            Err(e) => return Err(e.into()),
-        };
-
-        if !has_service_create_manager(&applied.metadata) {
-            return Ok(applied);
-        }
-
-        let mut live = applied;
-        for attempt in 0..MAX_SERVICE_APPLY_ATTEMPTS {
-            let dropped = match drop_service_create_manager(services, ns, svc_name, &live).await {
-                Ok(svc) => svc,
-                Err(ProvisionError::Kube(ref e))
-                    if matches!(api_code(e), Some(404 | 409 | 412))
-                        && attempt + 1 < MAX_SERVICE_APPLY_ATTEMPTS =>
-                {
-                    live =
-                        with_write_timeout("Gateway Service get", services.get(svc_name)).await?;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let rv = required_service_rv(&dropped.metadata, ns, svc_name)?;
-            match apply_ssa_with_rv(services, svc_name, &desired, rv, pp).await {
-                Ok(svc) => return Ok(svc),
-                Err(e)
-                    if matches!(api_code(&e), Some(404 | 409 | 412))
-                        && attempt + 1 < MAX_SERVICE_APPLY_ATTEMPTS =>
-                {
-                    live =
-                        with_write_timeout("Gateway Service get", services.get(svc_name)).await?;
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        return Ok(with_write_timeout(
-            "Gateway Service apply",
-            services.patch(svc_name, pp, &Patch::Apply(desired)),
-        )
-        .await?);
-    };
-
-    let wanted_ip = wanted_ip_str.parse::<std::net::IpAddr>().ok();
+    let wanted_ip = desired_cluster_ip
+        .as_deref()
+        .and_then(|ip| ip.parse::<std::net::IpAddr>().ok());
+    let map_static_422 = !gw.static_addresses.is_empty();
     let mut ssa_svc = desired.clone();
     if let Some(spec) = ssa_svc.spec.as_mut() {
         spec.cluster_ip = None;
     }
 
     for attempt in 0..MAX_SERVICE_APPLY_ATTEMPTS {
+        let can_retry = attempt + 1 < MAX_SERVICE_APPLY_ATTEMPTS;
         let existing =
             with_write_timeout("Gateway Service get", services.get_opt(svc_name)).await?;
-        let mut previous_ip: Option<String> = None;
+        let mut previous_service: Option<PreviousStaticService> = None;
+        let mut preserved_node_ports = BTreeMap::new();
 
         if let Some(existing) = existing {
             if !is_controlled_by_gateway(&existing.metadata, gw) {
-                return Err(ProvisionError::AddressNotUsable {
+                if let Some(wanted_ip_str) = desired_cluster_ip.as_deref() {
+                    return Err(ProvisionError::AddressNotUsable {
+                        message: format!(
+                            "Service {ns}/{svc_name} is not owned by Gateway {}/{} and cannot be managed for static ClusterIP {wanted_ip_str}",
+                            gw.namespace, gw.name
+                        ),
+                        retryable: true,
+                    });
+                }
+                return Err(ProvisionError::ServiceNotOwned {
                     message: format!(
-                        "Service {ns}/{svc_name} is not owned by Gateway {}/{} and cannot be managed for static ClusterIP {wanted_ip_str}",
+                        "Service {ns}/{svc_name} is not owned by Gateway {}/{}",
                         gw.namespace, gw.name
                     ),
-                    retryable: true,
                 });
             }
             let (uid, rv) = required_service_preconditions(&existing.metadata, ns, svc_name)?;
@@ -2099,8 +2131,10 @@ async fn apply_service(
             let existing_ip = existing_ip_str
                 .as_deref()
                 .and_then(|ip| ip.parse::<std::net::IpAddr>().ok());
+            let needs_replace = desired_cluster_ip.is_some()
+                && !(existing_ip.is_some() && existing_ip == wanted_ip);
 
-            if existing_ip.is_some() && existing_ip == wanted_ip {
+            if !needs_replace {
                 match handoff_existing_service_and_patch(
                     services, ns, svc_name, &ssa_svc, &existing, &rv, pp,
                 )
@@ -2108,27 +2142,41 @@ async fn apply_service(
                 {
                     Ok(svc) => return Ok(svc),
                     Err(ProvisionError::Kube(ref e))
-                        if matches!(api_code(e), Some(404 | 409 | 412))
-                            && attempt + 1 < MAX_SERVICE_APPLY_ATTEMPTS =>
+                        if can_retry && matches!(api_code(e), Some(404 | 409 | 412)) =>
                     {
                         continue;
+                    }
+                    Err(ProvisionError::Kube(e)) if map_static_422 => {
+                        if let Some(rej) = is_static_address_api_rejection(&e) {
+                            return Err(ProvisionError::AddressNotUsable {
+                                message: rej.message,
+                                retryable: rej.retryable,
+                            });
+                        }
+                        return Err(e.into());
                     }
                     Err(e) => return Err(e),
                 }
             }
 
-            ensure_static_cluster_ip_allocatable(
-                client,
-                services,
-                ns,
-                svc_name,
-                gw,
-                &desired,
-                &wanted_ip_str,
-            )
-            .await?;
+            if let Some(wanted_ip_str) = desired_cluster_ip.as_deref() {
+                ensure_static_cluster_ip_allocatable(
+                    client,
+                    services,
+                    ns,
+                    svc_name,
+                    gw,
+                    &desired,
+                    wanted_ip_str,
+                )
+                .await?;
+            }
 
-            previous_ip = existing_ip_str;
+            preserved_node_ports = existing_node_ports(&existing);
+            previous_service = existing_ip_str.map(|cluster_ip| PreviousStaticService {
+                cluster_ip,
+                node_ports: preserved_node_ports.clone(),
+            });
             let dp = DeleteParams::default().preconditions(Preconditions {
                 uid: Some(uid),
                 resource_version: Some(rv),
@@ -2137,39 +2185,65 @@ async fn apply_service(
             {
                 Ok(_) => {}
                 Err(e) if api_code(&e) == Some(404) => {}
-                Err(e)
-                    if matches!(api_code(&e), Some(409 | 412))
-                        && attempt + 1 < MAX_SERVICE_APPLY_ATTEMPTS =>
-                {
+                Err(e) if can_retry && matches!(api_code(&e), Some(409 | 412)) => {
                     continue;
                 }
                 Err(e) => return Err(e.into()),
             }
         }
 
-        match create_and_handoff_service(
+        let create_desired = with_preserved_node_ports(&desired, &preserved_node_ports);
+        let mut outcome = create_and_handoff_service(
             services,
             ns,
             svc_name,
-            &desired,
+            &create_desired,
             &ssa_svc,
             pp,
-            attempt + 1 < MAX_SERVICE_APPLY_ATTEMPTS,
+            map_static_422,
         )
-        .await
+        .await?;
+        if !preserved_node_ports.is_empty()
+            && matches!(
+                &outcome,
+                CreateServiceOutcome::CreateFailed(ProvisionError::Kube(e))
+                    if is_node_port_api_rejection(e)
+            )
         {
-            Ok(CreateServiceOutcome::Ready(svc)) => return Ok(*svc),
-            Ok(CreateServiceOutcome::RetryLoop) => continue,
-            Err(err @ ProvisionError::AddressNotUsable { .. }) => {
-                if let Some(prev_ip) = previous_ip.as_deref() {
+            log::warn!(
+                "Gateway {}/{}: preserved nodePort conflicted on replacement Service {ns}/{svc_name}; retrying with auto-assigned nodePort",
+                gw.namespace,
+                gw.name
+            );
+            outcome = create_and_handoff_service(
+                services,
+                ns,
+                svc_name,
+                &desired,
+                &ssa_svc,
+                pp,
+                map_static_422,
+            )
+            .await?;
+        }
+
+        match outcome {
+            CreateServiceOutcome::Ready(svc) => return Ok(*svc),
+            CreateServiceOutcome::Retryable(err) => {
+                if can_retry {
+                    continue;
+                }
+                return Err(err);
+            }
+            CreateServiceOutcome::CreateFailed(err) => {
+                if let Some(prev) = previous_service.as_ref() {
                     restore_previous_static_service(
-                        services, ns, svc_name, gw, &desired, &ssa_svc, prev_ip, pp,
+                        services, ns, svc_name, gw, &desired, &ssa_svc, prev, pp,
                     )
                     .await;
                 }
                 return Err(err);
             }
-            Err(e) => return Err(e),
         }
     }
 
@@ -3618,7 +3692,9 @@ mod tests {
         t.grpc_tls_secret = None;
         let g = gw();
         let pdb_name = object_name(&g.name, &g.uid);
-        let svc_obj = desired_service(&g, &t);
+        let mut svc_obj = desired_service(&g, &t);
+        svc_obj.metadata.uid = Some("svc-uid-1".into());
+        svc_obj.metadata.resource_version = Some("1".into());
 
         let controlled_pdb = |uid: &str, rv: &str| {
             let mut val = serde_json::to_value(desired_pdb(&g, &tpl()).unwrap()).unwrap();
@@ -4191,7 +4267,9 @@ mod tests {
         t.pdb_enabled = false;
         t.replicas = 5;
         let dep_name = object_name(&g.name, &g.uid);
-        let svc_obj = desired_service(&g, &t);
+        let mut svc_obj = desired_service(&g, &t);
+        svc_obj.metadata.uid = Some("svc-uid-1".into());
+        svc_obj.metadata.resource_version = Some("1".into());
 
         #[derive(Clone, Debug)]
         enum DepAction {
@@ -5164,6 +5242,7 @@ mod tests {
             next_create_status_err: Option<(u16, String)>,
             next_dry_run_err: Option<(u16, String)>,
             next_patch_swap_svc: Option<serde_json::Value>,
+            next_post_conflict_swap_svc: Option<serde_json::Value>,
             service_actions: Vec<SvcAction>,
             other_resource_writes: Vec<String>,
             next_rv: u64,
@@ -5295,6 +5374,24 @@ mod tests {
                                 .status(201)
                                 .header("content-type", "application/json")
                                 .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                                .unwrap());
+                        }
+                        if let Some(swapped) = st.next_post_conflict_swap_svc.take() {
+                            st.live_svc = Some(swapped);
+                            return Ok(http::Response::builder()
+                                .status(409)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "AlreadyExists",
+                                        "message": "services already exists",
+                                        "code": 409
+                                    }))
+                                    .unwrap(),
+                                ))
                                 .unwrap());
                         }
                         if let Some((code, msg)) = st.next_create_status_err.take() {
@@ -5706,6 +5803,68 @@ mod tests {
         }
         state.lock().unwrap().service_actions.clear();
 
+        // 7b. Admission-denied 403 on dry-run preflight fails BEFORE delete, preserving original UID, RV, and ClusterIP.
+        let orig_uid = state
+            .lock()
+            .unwrap()
+            .live_svc
+            .as_ref()
+            .and_then(|v| v.pointer("/metadata/uid"))
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        let orig_rv = state
+            .lock()
+            .unwrap()
+            .live_svc
+            .as_ref()
+            .and_then(|v| v.pointer("/metadata/resourceVersion"))
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        state.lock().unwrap().next_dry_run_err = Some((
+            403,
+            "services \"minkgw-ip-probe\" is forbidden: ValidatingAdmissionPolicy denied IP 10.43.250.11".into(),
+        ));
+        let err = apply(&client, &g, &t).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ProvisionError::Kube(kube::Error::Api(ref ae)) if ae.code == 403
+        ));
+        {
+            let st = state.lock().unwrap();
+            assert!(
+                !st.service_actions
+                    .iter()
+                    .any(|a| matches!(a, SvcAction::Delete { .. }))
+            );
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/metadata/uid")
+                    .and_then(|v| v.as_str()),
+                Some(orig_uid.as_str())
+            );
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/metadata/resourceVersion")
+                    .and_then(|v| v.as_str()),
+                Some(orig_rv.as_str())
+            );
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/spec/clusterIP")
+                    .and_then(|v| v.as_str()),
+                Some("10.43.250.10")
+            );
+        }
+        state.lock().unwrap().service_actions.clear();
+
         // 8. TOCTOU race: pre-flight passes, then POST fails with 422 already allocated -> restores 10.43.250.10!
         state.lock().unwrap().next_create_status_err = Some((
             422,
@@ -5733,6 +5892,29 @@ mod tests {
                 st.service_actions.last().unwrap(),
                 SvcAction::MergeManagedFields { managers, .. } if managers == &vec![FIELD_MANAGER.to_string()]
             ));
+        }
+        state.lock().unwrap().service_actions.clear();
+
+        // 8b. TOCTOU 403 on real POST after DELETE also restores previous 10.43.250.10 Service.
+        state.lock().unwrap().next_create_status_err = Some((
+            403,
+            "services \"gw\" is forbidden: policy activated during replacement".into(),
+        ));
+        let err = apply(&client, &g, &t).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ProvisionError::Kube(kube::Error::Api(ref ae)) if ae.code == 403
+        ));
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/spec/clusterIP")
+                    .and_then(|v| v.as_str()),
+                Some("10.43.250.10")
+            );
         }
         state.lock().unwrap().service_actions.clear();
 
@@ -5881,7 +6063,88 @@ mod tests {
         }
         state.lock().unwrap().service_actions.clear();
 
+        // 12b. Finding #2: clearing static_addresses on a foreign Service keeps ownership check,
+        // returns ServiceNotOwned with ONLY a GET, and never mutates the foreign Service.
+        let unowned_service = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": expected_svc_name,
+                "namespace": "infra",
+                "uid": "foreign-svc-uid-2",
+                "resourceVersion": "101"
+            },
+            "spec": {
+                "clusterIP": "10.43.250.11",
+                "selector": { "owner": "elsewhere" },
+                "ports": [{ "port": 9000, "protocol": "TCP" }]
+            }
+        });
+        state.lock().unwrap().live_svc = Some(unowned_service.clone());
+        let err = apply(&client, &g, &t).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ProvisionError::AddressNotUsable {
+                retryable: true,
+                ..
+            }
+        ));
+        state.lock().unwrap().service_actions.clear();
+
+        g.static_addresses.clear();
+        let err = apply(&client, &g, &t).await.unwrap_err();
+        assert!(matches!(err, ProvisionError::ServiceNotOwned { .. }));
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.service_actions.len(), 1);
+            assert!(matches!(st.service_actions[0], SvcAction::Get));
+            assert_eq!(st.live_svc.as_ref(), Some(&unowned_service));
+        }
+        state.lock().unwrap().service_actions.clear();
+
+        // 12c. Dynamic mode when Service is absent uses create-only POST -> RV-guarded SSA PATCH -> MERGE;
+        // and a POST 409 race with a concurrent foreign Service returns ServiceNotOwned cleanly.
+        state.lock().unwrap().live_svc = None;
+        let dyn_created = apply(&client, &g, &t).await.unwrap();
+        assert!(!has_service_create_manager(&dyn_created.metadata));
+        assert!(has_apply_manager(&dyn_created.metadata, FIELD_MANAGER));
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.service_actions.len(), 4);
+            assert!(matches!(st.service_actions[0], SvcAction::Get));
+            assert!(matches!(
+                &st.service_actions[1],
+                SvcAction::Create { field_manager, cluster_ip, dry_run: false }
+                    if field_manager == SERVICE_CREATE_FIELD_MANAGER && cluster_ip.is_none()
+            ));
+            assert!(matches!(
+                &st.service_actions[2],
+                SvcAction::Patch { field_manager, rv, cluster_ip, .. }
+                    if field_manager == FIELD_MANAGER && rv.is_some() && cluster_ip.is_none()
+            ));
+            assert!(matches!(
+                &st.service_actions[3],
+                SvcAction::MergeManagedFields { rv, managers }
+                    if rv.is_some() && managers == &vec![FIELD_MANAGER.to_string()]
+            ));
+        }
+        state.lock().unwrap().service_actions.clear();
+
+        state.lock().unwrap().live_svc = None;
+        state.lock().unwrap().next_post_conflict_swap_svc = Some(unowned_service.clone());
+        let race_err = apply(&client, &g, &t).await.unwrap_err();
+        assert!(matches!(race_err, ProvisionError::ServiceNotOwned { .. }));
+        assert_eq!(
+            state.lock().unwrap().live_svc.as_ref(),
+            Some(&unowned_service)
+        );
+        state.lock().unwrap().service_actions.clear();
+
         // 13. Crash recovery: owned Service with leftover SERVICE_CREATE_FIELD_MANAGER drops it before returning.
+        g.static_addresses = vec![RequestedStaticAddress {
+            value: "10.43.250.11".into(),
+            ip: "10.43.250.11".parse().unwrap(),
+        }];
         state.lock().unwrap().live_svc = Some(serde_json::json!({
             "apiVersion": "v1",
             "kind": "Service",
@@ -5910,7 +6173,7 @@ mod tests {
         state.lock().unwrap().service_actions.clear();
         state.lock().unwrap().other_resource_writes.clear();
 
-        // 14. Static -> dynamic transition preserves ClusterIP and completes in one SSA PATCH.
+        // 14. Static -> dynamic transition checks ownership via GET, preserves ClusterIP, and completes with RV-guarded SSA PATCH.
         g.static_addresses.clear();
         let dyn_svc = apply(&client, &g, &t).await.unwrap();
         assert_eq!(
@@ -5919,16 +6182,18 @@ mod tests {
         );
         {
             let st = state.lock().unwrap();
-            assert_eq!(st.service_actions.len(), 1);
+            assert_eq!(st.service_actions.len(), 2);
+            assert!(matches!(st.service_actions[0], SvcAction::Get));
             assert!(matches!(
-                &st.service_actions[0],
-                SvcAction::Patch { field_manager, cluster_ip, .. }
-                    if field_manager == FIELD_MANAGER && cluster_ip.is_none()
+                &st.service_actions[1],
+                SvcAction::Patch { field_manager, rv, cluster_ip, .. }
+                    if field_manager == FIELD_MANAGER && rv.is_some() && cluster_ip.is_none()
             ));
         }
         state.lock().unwrap().service_actions.clear();
 
-        // 15. LoadBalancer static IP uses a single SSA PATCH without GET/DELETE.
+        // 15. LoadBalancer static IP checks ownership via GET and uses RV-guarded SSA PATCH without DELETE;
+        // a 422 mentioning loadBalancerIP maps to AddressNotUsable.
         t.service_type = "LoadBalancer".into();
         g.static_addresses = vec![RequestedStaticAddress {
             value: "192.0.2.50".into(),
@@ -5937,14 +6202,584 @@ mod tests {
         apply(&client, &g, &t).await.unwrap();
         {
             let st = state.lock().unwrap();
-            assert_eq!(st.service_actions.len(), 1);
+            assert_eq!(st.service_actions.len(), 2);
+            assert!(matches!(st.service_actions[0], SvcAction::Get));
             assert!(matches!(
-                &st.service_actions[0],
-                SvcAction::Patch { field_manager, cluster_ip, load_balancer_ip, .. }
+                &st.service_actions[1],
+                SvcAction::Patch { field_manager, rv, cluster_ip, load_balancer_ip }
                     if field_manager == FIELD_MANAGER
+                        && rv.is_some()
                         && cluster_ip.is_none()
                         && load_balancer_ip.as_deref() == Some("192.0.2.50")
             ));
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_service_exhausted_handoff_retries_returns_error_without_panic() {
+        use kube::client::Body;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Copy)]
+        enum FinalAttemptMode {
+            Patch,
+            Merge,
+            Post,
+        }
+
+        for mode in [
+            FinalAttemptMode::Patch,
+            FinalAttemptMode::Merge,
+            FinalAttemptMode::Post,
+        ] {
+            let mut t = tpl();
+            t.service_type = "ClusterIP".into();
+            t.grpc_tls_secret = None;
+            t.pdb_enabled = false;
+            let mut g = gw();
+            g.static_addresses = vec![RequestedStaticAddress {
+                value: "10.43.250.20".into(),
+                ip: "10.43.250.20".parse().unwrap(),
+            }];
+            let svc_name = service_object_name(&g.name, &g.uid);
+
+            let post_attempts = Arc::new(Mutex::new(0usize));
+            let post_attempts_cb = Arc::clone(&post_attempts);
+            let svc_name_cb = svc_name.clone();
+
+            let svc_fn = tower::service_fn(move |req: http::Request<Body>| {
+                let post_attempts_cb = Arc::clone(&post_attempts_cb);
+                let svc_name_cb = svc_name_cb.clone();
+                async move {
+                    let method = req.method().clone();
+                    let path = req.uri().path().to_string();
+                    let query = req.uri().query().unwrap_or("").to_string();
+                    let is_merge_patch = req
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|ct| ct.contains("merge-patch"));
+                    let field_manager = query
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix("fieldManager="))
+                        .unwrap_or("")
+                        .to_string();
+                    let body_bytes = req.into_body().collect_bytes().await.unwrap();
+
+                    if method == http::Method::GET && path.ends_with(&svc_name_cb) {
+                        return Ok::<_, std::convert::Infallible>(
+                            http::Response::builder()
+                                .status(404)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "NotFound",
+                                        "code": 404
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap(),
+                        );
+                    }
+
+                    if method == http::Method::POST {
+                        let mut attempt = post_attempts_cb.lock().unwrap();
+                        *attempt += 1;
+                        let current = *attempt;
+                        drop(attempt);
+                        if current < MAX_SERVICE_APPLY_ATTEMPTS
+                            || matches!(mode, FinalAttemptMode::Post)
+                        {
+                            return Ok(http::Response::builder()
+                                .status(409)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "AlreadyExists",
+                                        "message": "services already exists",
+                                        "code": 409
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap());
+                        }
+                        let mut val: serde_json::Value =
+                            serde_json::from_slice(&body_bytes).unwrap();
+                        val["metadata"]["uid"] = serde_json::json!("svc-uid-final");
+                        val["metadata"]["resourceVersion"] = serde_json::json!("50");
+                        val["metadata"]["managedFields"] = serde_json::json!([{
+                            "manager": field_manager,
+                            "operation": "Update",
+                            "apiVersion": "v1"
+                        }]);
+                        return Ok(http::Response::builder()
+                            .status(201)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                            .unwrap());
+                    }
+
+                    if method == http::Method::PATCH {
+                        if (!is_merge_patch && matches!(mode, FinalAttemptMode::Patch))
+                            || (is_merge_patch && matches!(mode, FinalAttemptMode::Merge))
+                        {
+                            return Ok(http::Response::builder()
+                                .status(409)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "Conflict",
+                                        "message": "final attempt conflict",
+                                        "code": 409
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap());
+                        }
+                        let mut val: serde_json::Value =
+                            serde_json::from_slice(&body_bytes).unwrap();
+                        val["metadata"]["uid"] = serde_json::json!("svc-uid-final");
+                        val["metadata"]["resourceVersion"] = serde_json::json!("51");
+                        val["metadata"]["managedFields"] = serde_json::json!([
+                            { "manager": SERVICE_CREATE_FIELD_MANAGER, "operation": "Update", "apiVersion": "v1" },
+                            { "manager": FIELD_MANAGER, "operation": "Apply", "apiVersion": "v1" }
+                        ]);
+                        return Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                            .unwrap());
+                    }
+
+                    unreachable!("unexpected request {method} {path}")
+                }
+            });
+
+            let client = kube::Client::new(svc_fn, "infra");
+            let err = apply(&client, &g, &t).await.unwrap_err();
+            assert!(
+                matches!(err, ProvisionError::Kube(ref e) if api_code(e) == Some(409)),
+                "exhausted retry budget must return 409 Kube error instead of panicking, got {err:?}"
+            );
+            assert_eq!(*post_attempts.lock().unwrap(), MAX_SERVICE_APPLY_ATTEMPTS);
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_static_node_port_preserves_allocated_node_ports_on_replace_and_rollback() {
+        use kube::client::Body;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Debug)]
+        struct CreatePortLog {
+            dry_run: bool,
+            cluster_ip: Option<String>,
+            node_ports: Vec<(i32, Option<i32>)>,
+        }
+
+        #[derive(Default)]
+        struct NpState {
+            live_svc: Option<serde_json::Value>,
+            creates: Vec<CreatePortLog>,
+            next_create_err: Option<(u16, String)>,
+            reject_explicit_node_port_once: bool,
+            next_rv: u64,
+            next_auto_base: i32,
+        }
+
+        let mut t = tpl();
+        t.service_type = "NodePort".into();
+        t.grpc_tls_secret = None;
+        t.pdb_enabled = false;
+        let mut g = gw();
+        g.ports = vec![
+            ListenerPort {
+                port: 80,
+                protocol: L4Protocol::Tcp,
+            },
+            ListenerPort {
+                port: 82,
+                protocol: L4Protocol::Tcp,
+            },
+        ];
+        g.static_addresses = vec![RequestedStaticAddress {
+            value: "10.43.250.30".into(),
+            ip: "10.43.250.30".parse().unwrap(),
+        }];
+        let svc_name = service_object_name(&g.name, &g.uid);
+
+        let state = Arc::new(Mutex::new(NpState {
+            next_auto_base: 31956,
+            ..Default::default()
+        }));
+        let state_cb = Arc::clone(&state);
+        let svc_name_cb = svc_name.clone();
+
+        let svc_fn = tower::service_fn(move |req: http::Request<Body>| {
+            let state_cb = Arc::clone(&state_cb);
+            let svc_name_cb = svc_name_cb.clone();
+            async move {
+                let method = req.method().clone();
+                let uri = req.uri().clone();
+                let path = uri.path().to_string();
+                let query = uri.query().unwrap_or("").to_string();
+                let is_merge_patch = req
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.contains("merge-patch"));
+                let field_manager = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("fieldManager="))
+                    .unwrap_or("")
+                    .to_string();
+                let dry_run = query.split('&').any(|kv| kv == "dryRun=All");
+                let body_bytes = req.into_body().collect_bytes().await.unwrap();
+
+                if path == "/api/v1/services" && method == http::Method::GET {
+                    let items = state_cb
+                        .lock()
+                        .unwrap()
+                        .live_svc
+                        .clone()
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                    return Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "apiVersion": "v1",
+                                    "kind": "ServiceList",
+                                    "items": items
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap(),
+                    );
+                }
+
+                if path.contains("/services") {
+                    let mut st = state_cb.lock().unwrap();
+                    if method == http::Method::GET && path.ends_with(&svc_name_cb) {
+                        return match st.live_svc.clone() {
+                            Some(obj) => Ok(http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Body::from(serde_json::to_vec(&obj).unwrap()))
+                                .unwrap()),
+                            None => Ok(http::Response::builder()
+                                .status(404)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "NotFound",
+                                        "code": 404
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap()),
+                        };
+                    }
+
+                    if method == http::Method::POST {
+                        let mut val: serde_json::Value =
+                            serde_json::from_slice(&body_bytes).unwrap();
+                        let cluster_ip = val
+                            .pointer("/spec/clusterIP")
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned);
+                        let node_ports: Vec<(i32, Option<i32>)> = val
+                            .pointer("/spec/ports")
+                            .and_then(|v| v.as_array())
+                            .into_iter()
+                            .flatten()
+                            .map(|p| {
+                                (
+                                    p.get("port").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+                                    p.get("nodePort").and_then(|x| x.as_i64()).map(|x| x as i32),
+                                )
+                            })
+                            .collect();
+                        st.creates.push(CreatePortLog {
+                            dry_run,
+                            cluster_ip,
+                            node_ports: node_ports.clone(),
+                        });
+                        if dry_run {
+                            val["metadata"]["name"] = serde_json::json!("minkgw-ip-probe-dryrun");
+                            val["metadata"]["uid"] = serde_json::json!("dryrun-uid");
+                            return Ok(http::Response::builder()
+                                .status(201)
+                                .header("content-type", "application/json")
+                                .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                                .unwrap());
+                        }
+                        if st.reject_explicit_node_port_once
+                            && node_ports.iter().any(|(_, np)| np.is_some())
+                        {
+                            st.reject_explicit_node_port_once = false;
+                            return Ok(http::Response::builder()
+                                .status(422)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "Invalid",
+                                        "message": "Service \"gw\" is invalid: spec.ports[0].nodePort: Invalid value: 31956: provided port is already allocated",
+                                        "code": 422
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap());
+                        }
+                        if let Some((code, msg)) = st.next_create_err.take() {
+                            return Ok(http::Response::builder()
+                                .status(code)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "Invalid",
+                                        "message": msg,
+                                        "code": code
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap());
+                        }
+                        let mut auto_base = st.next_auto_base;
+                        let mut allocated_any = false;
+                        if let Some(ports) = val
+                            .pointer_mut("/spec/ports")
+                            .and_then(|p| p.as_array_mut())
+                        {
+                            for p in ports.iter_mut() {
+                                if p.get("nodePort").is_none_or(|x| x.is_null()) {
+                                    p["nodePort"] = serde_json::json!(auto_base);
+                                    auto_base += 1;
+                                    allocated_any = true;
+                                }
+                            }
+                        }
+                        if allocated_any {
+                            st.next_auto_base = 32100;
+                        }
+                        st.next_rv += 1;
+                        val["metadata"]["uid"] = serde_json::json!("svc-uid-np");
+                        val["metadata"]["resourceVersion"] =
+                            serde_json::json!(st.next_rv.to_string());
+                        val["metadata"]["managedFields"] = serde_json::json!([{
+                            "manager": field_manager,
+                            "operation": "Update",
+                            "apiVersion": "v1"
+                        }]);
+                        st.live_svc = Some(val.clone());
+                        return Ok(http::Response::builder()
+                            .status(201)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                            .unwrap());
+                    }
+
+                    if method == http::Method::PATCH {
+                        let val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                        let mut resp_obj = st.live_svc.clone().unwrap_or_else(|| val.clone());
+                        if is_merge_patch {
+                            resp_obj["metadata"]["managedFields"] = val
+                                .pointer("/metadata/managedFields")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!([]));
+                        } else {
+                            let mut mf = resp_obj
+                                .pointer("/metadata/managedFields")
+                                .and_then(|m| m.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            if !mf.iter().any(|e| {
+                                e.get("manager").and_then(|m| m.as_str())
+                                    == Some(field_manager.as_str())
+                            }) {
+                                mf.push(serde_json::json!({
+                                    "manager": field_manager,
+                                    "operation": "Apply",
+                                    "apiVersion": "v1"
+                                }));
+                            }
+                            resp_obj["metadata"]["managedFields"] = serde_json::Value::Array(mf);
+                        }
+                        st.next_rv += 1;
+                        resp_obj["metadata"]["resourceVersion"] =
+                            serde_json::json!(st.next_rv.to_string());
+                        st.live_svc = Some(resp_obj.clone());
+                        return Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&resp_obj).unwrap()))
+                            .unwrap());
+                    }
+
+                    if method == http::Method::DELETE {
+                        st.live_svc = None;
+                        return Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Success"
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap());
+                    }
+                }
+
+                if path.contains("/poddisruptionbudgets")
+                    || path.contains("/horizontalpodautoscalers")
+                {
+                    if method == http::Method::GET {
+                        return Ok(http::Response::builder()
+                            .status(404)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Failure",
+                                    "reason": "NotFound",
+                                    "code": 404
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap());
+                    }
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body_bytes))
+                        .unwrap());
+                }
+
+                Ok(http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body_bytes))
+                    .unwrap())
+            }
+        });
+
+        let client = kube::Client::new(svc_fn, "infra");
+
+        // 1. Initial NodePort create allocates 31956 (port 80) and 31957 (port 82).
+        let init = apply(&client, &g, &t).await.unwrap();
+        let init_nps: Vec<(i32, Option<i32>)> = init
+            .spec
+            .as_ref()
+            .unwrap()
+            .ports
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|p| (p.port, p.node_port))
+            .collect();
+        assert_eq!(init_nps, vec![(80, Some(31956)), (82, Some(31957))]);
+        state.lock().unwrap().creates.clear();
+
+        // 2. Replacing static IP .30 -> .31 strips nodePort on dry-run probe and preserves 31956/31957 on replacement.
+        g.static_addresses = vec![RequestedStaticAddress {
+            value: "10.43.250.31".into(),
+            ip: "10.43.250.31".parse().unwrap(),
+        }];
+        let swapped = apply(&client, &g, &t).await.unwrap();
+        assert_eq!(
+            swapped.spec.as_ref().unwrap().cluster_ip.as_deref(),
+            Some("10.43.250.31")
+        );
+        let swapped_nps: Vec<(i32, Option<i32>)> = swapped
+            .spec
+            .as_ref()
+            .unwrap()
+            .ports
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|p| (p.port, p.node_port))
+            .collect();
+        assert_eq!(swapped_nps, vec![(80, Some(31956)), (82, Some(31957))]);
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.creates.len(), 2);
+            assert!(st.creates[0].dry_run);
+            assert_eq!(st.creates[0].node_ports, vec![(80, None), (82, None)]);
+            assert!(!st.creates[1].dry_run);
+            assert_eq!(st.creates[1].cluster_ip.as_deref(), Some("10.43.250.31"));
+            assert_eq!(
+                st.creates[1].node_ports,
+                vec![(80, Some(31956)), (82, Some(31957))]
+            );
+        }
+        state.lock().unwrap().creates.clear();
+
+        // 3. Failed TOCTOU replacement (.31 -> .32) restores both previous clusterIP .31 AND nodePorts 31956/31957.
+        g.static_addresses = vec![RequestedStaticAddress {
+            value: "10.43.250.32".into(),
+            ip: "10.43.250.32".parse().unwrap(),
+        }];
+        state.lock().unwrap().next_create_err = Some((
+            422,
+            "Service is invalid: spec.clusterIPs: provided IP is already allocated".into(),
+        ));
+        let err = apply(&client, &g, &t).await.unwrap_err();
+        assert!(matches!(err, ProvisionError::AddressNotUsable { .. }));
+        {
+            let st = state.lock().unwrap();
+            let restored = st.creates.last().unwrap();
+            assert!(!restored.dry_run);
+            assert_eq!(restored.cluster_ip.as_deref(), Some("10.43.250.31"));
+            assert_eq!(
+                restored.node_ports,
+                vec![(80, Some(31956)), (82, Some(31957))]
+            );
+        }
+        state.lock().unwrap().creates.clear();
+
+        // 4. If a concurrent Service grabs a preserved nodePort (422 mentioning nodePort), fallback retries cleanly without explicit nodePorts.
+        state.lock().unwrap().reject_explicit_node_port_once = true;
+        let fallback = apply(&client, &g, &t).await.unwrap();
+        let fallback_nps: Vec<(i32, Option<i32>)> = fallback
+            .spec
+            .as_ref()
+            .unwrap()
+            .ports
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|p| (p.port, p.node_port))
+            .collect();
+        assert_eq!(fallback_nps, vec![(80, Some(32100)), (82, Some(32101))]);
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.creates.len(), 3);
+            assert_eq!(st.creates[2].node_ports, vec![(80, None), (82, None)]);
         }
     }
 }
