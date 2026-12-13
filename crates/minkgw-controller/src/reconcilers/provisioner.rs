@@ -47,6 +47,8 @@ pub const REPLICAS_HANDOFF_FIELD_MANAGER: &str = "minkgw-provisioner-replicas-ha
 pub const SERVICE_CREATE_FIELD_MANAGER: &str = "minkgw-provisioner-service-create";
 const MAX_REPLICAS_HANDOFF_ATTEMPTS: usize = 3;
 const MAX_SERVICE_APPLY_ATTEMPTS: usize = 5;
+const SERVICE_DELETE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const SERVICE_DELETE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 /// Labels identifying the Gateway an object belongs to.
 pub const LABEL_GATEWAY_NAME: &str = "gateway.minkgw.dev/name";
 pub const LABEL_GATEWAY_NAMESPACE: &str = "gateway.minkgw.dev/namespace";
@@ -562,6 +564,8 @@ pub enum ProvisionError {
     AddressNotUsable { message: String, retryable: bool },
     #[error("{message}")]
     ServiceNotOwned { message: String },
+    #[error("dataplane Service {namespace}/{name} is still terminating and cannot be replaced yet")]
+    ServiceTerminating { namespace: String, name: String },
 }
 
 /// The Gateway-owned copy of the controller's gRPC TLS Secret: only the three
@@ -1716,6 +1720,75 @@ fn with_preserved_node_ports(svc: &Service, preserved: &BTreeMap<(i32, String), 
 struct PreviousStaticService {
     cluster_ip: String,
     node_ports: BTreeMap<(i32, String), i32>,
+    create_svc: Service,
+    ssa_svc: Service,
+}
+
+impl PreviousStaticService {
+    fn from_existing(ns: &str, svc_name: &str, existing: &Service) -> Option<Self> {
+        let existing_spec = existing.spec.as_ref()?;
+        let cluster_ip = existing_spec
+            .cluster_ip
+            .as_deref()
+            .filter(|ip| !ip.is_empty() && *ip != "None")?
+            .to_string();
+        let node_ports = existing_node_ports(existing);
+        let clean_meta = ObjectMeta {
+            name: Some(svc_name.to_string()),
+            namespace: Some(ns.to_string()),
+            labels: existing.metadata.labels.clone(),
+            annotations: existing.metadata.annotations.clone(),
+            owner_references: existing.metadata.owner_references.clone(),
+            ..Default::default()
+        };
+        let mut create_spec = existing_spec.clone();
+        create_spec.cluster_ip = Some(cluster_ip.clone());
+        create_spec.cluster_ips = None;
+        create_spec.health_check_node_port = None;
+        let create_svc = Service {
+            metadata: clean_meta.clone(),
+            spec: Some(create_spec),
+            status: None,
+        };
+        let ssa_ports = existing_spec.ports.as_ref().map(|ports| {
+            ports
+                .iter()
+                .cloned()
+                .map(|mut p| {
+                    p.node_port = None;
+                    p
+                })
+                .collect()
+        });
+        let ssa_svc = Service {
+            metadata: clean_meta,
+            spec: Some(ServiceSpec {
+                type_: existing_spec.type_.clone(),
+                cluster_ip: None,
+                load_balancer_ip: existing_spec.load_balancer_ip.clone(),
+                selector: existing_spec.selector.clone(),
+                ports: ssa_ports,
+                ..Default::default()
+            }),
+            status: None,
+        };
+        Some(Self {
+            cluster_ip,
+            node_ports,
+            create_svc,
+            ssa_svc,
+        })
+    }
+
+    fn create_svc_without_node_ports(&self) -> Service {
+        let mut out = self.create_svc.clone();
+        if let Some(spec) = out.spec.as_mut() {
+            for port in spec.ports.iter_mut().flatten() {
+                port.node_port = None;
+            }
+        }
+        out
+    }
 }
 
 fn service_holds_cluster_ip(svc: &Service, wanted: std::net::IpAddr) -> bool {
@@ -1932,25 +2005,24 @@ async fn create_and_handoff_service(
     Ok(CreateServiceOutcome::Ready(Box::new(dropped)))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn restore_previous_static_service(
     services: &Api<Service>,
     ns: &str,
     svc_name: &str,
     gw: &GatewayRef,
-    desired: &Service,
-    ssa_svc: &Service,
     prev: &PreviousStaticService,
     pp: &PatchParams,
 ) {
-    let mut restore_base = desired.clone();
-    if let Some(spec) = restore_base.spec.as_mut() {
-        spec.cluster_ip = Some(prev.cluster_ip.clone());
-    }
-    let restore_desired = with_preserved_node_ports(&restore_base, &prev.node_ports);
-    let mut outcome =
-        create_and_handoff_service(services, ns, svc_name, &restore_desired, ssa_svc, pp, true)
-            .await;
+    let mut outcome = create_and_handoff_service(
+        services,
+        ns,
+        svc_name,
+        &prev.create_svc,
+        &prev.ssa_svc,
+        pp,
+        true,
+    )
+    .await;
     if !prev.node_ports.is_empty()
         && matches!(
             &outcome,
@@ -1964,9 +2036,17 @@ async fn restore_previous_static_service(
             gw.name,
             prev.cluster_ip
         );
-        outcome =
-            create_and_handoff_service(services, ns, svc_name, &restore_base, ssa_svc, pp, true)
-                .await;
+        let fallback_create = prev.create_svc_without_node_ports();
+        outcome = create_and_handoff_service(
+            services,
+            ns,
+            svc_name,
+            &fallback_create,
+            &prev.ssa_svc,
+            pp,
+            true,
+        )
+        .await;
     }
 
     match outcome {
@@ -1993,6 +2073,53 @@ async fn restore_previous_static_service(
                 gw.name,
                 prev.cluster_ip
             );
+        }
+    }
+}
+
+enum ServiceGoneStatus {
+    AlreadyGone,
+    DisappearedAfterWait,
+    Replaced,
+    StillTerminating,
+}
+
+async fn wait_for_service_uid_gone(
+    services: &Api<Service>,
+    svc_name: &str,
+    deleted_uid: &str,
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+) -> Result<ServiceGoneStatus, ProvisionError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut waited = false;
+    loop {
+        match with_write_timeout("Gateway Service deletion check", services.get_opt(svc_name))
+            .await?
+        {
+            None => {
+                return Ok(if waited {
+                    ServiceGoneStatus::DisappearedAfterWait
+                } else {
+                    ServiceGoneStatus::AlreadyGone
+                });
+            }
+            Some(svc) if svc.metadata.uid.as_deref() != Some(deleted_uid) => {
+                return Ok(ServiceGoneStatus::Replaced);
+            }
+            Some(_) => {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Ok(ServiceGoneStatus::StillTerminating);
+                }
+                waited = true;
+                let delay = if poll_interval.is_zero() {
+                    deadline.saturating_duration_since(now)
+                } else {
+                    poll_interval.min(deadline.saturating_duration_since(now))
+                };
+                tokio::time::sleep(delay).await;
+            }
         }
     }
 }
@@ -2085,6 +2212,32 @@ async fn apply_service(
     tpl: &DataplaneTemplate,
     pp: &PatchParams,
 ) -> Result<Service, ProvisionError> {
+    apply_service_with_delete_wait(
+        client,
+        services,
+        ns,
+        svc_name,
+        gw,
+        tpl,
+        pp,
+        SERVICE_DELETE_WAIT_TIMEOUT,
+        SERVICE_DELETE_POLL_INTERVAL,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_service_with_delete_wait(
+    client: &kube::Client,
+    services: &Api<Service>,
+    ns: &str,
+    svc_name: &str,
+    gw: &GatewayRef,
+    tpl: &DataplaneTemplate,
+    pp: &PatchParams,
+    delete_wait_timeout: std::time::Duration,
+    delete_poll_interval: std::time::Duration,
+) -> Result<Service, ProvisionError> {
     let desired = desired_service(gw, tpl);
     let desired_cluster_ip = desired.spec.as_ref().and_then(|s| s.cluster_ip.clone());
     let wanted_ip = desired_cluster_ip
@@ -2096,12 +2249,14 @@ async fn apply_service(
         spec.cluster_ip = None;
     }
 
+    let mut saved_previous: Option<PreviousStaticService> = None;
+    let mut saved_node_ports: BTreeMap<(i32, String), i32> = BTreeMap::new();
+    let mut deleted_uid: Option<String> = None;
+
     for attempt in 0..MAX_SERVICE_APPLY_ATTEMPTS {
         let can_retry = attempt + 1 < MAX_SERVICE_APPLY_ATTEMPTS;
         let existing =
             with_write_timeout("Gateway Service get", services.get_opt(svc_name)).await?;
-        let mut previous_service: Option<PreviousStaticService> = None;
-        let mut preserved_node_ports = BTreeMap::new();
 
         if let Some(existing) = existing {
             if !is_controlled_by_gateway(&existing.metadata, gw) {
@@ -2134,7 +2289,56 @@ async fn apply_service(
             let needs_replace = desired_cluster_ip.is_some()
                 && !(existing_ip.is_some() && existing_ip == wanted_ip);
 
-            if !needs_replace {
+            if existing.metadata.deletion_timestamp.is_some() {
+                if let Some(wanted_ip_str) = desired_cluster_ip.as_deref()
+                    && !(existing_ip.is_some() && existing_ip == wanted_ip)
+                {
+                    ensure_static_cluster_ip_allocatable(
+                        client,
+                        services,
+                        ns,
+                        svc_name,
+                        gw,
+                        &desired,
+                        wanted_ip_str,
+                    )
+                    .await?;
+                }
+                if saved_node_ports.is_empty() {
+                    saved_node_ports = existing_node_ports(&existing);
+                }
+                if desired_cluster_ip.is_some() && saved_previous.is_none() {
+                    saved_previous = PreviousStaticService::from_existing(ns, svc_name, &existing);
+                }
+                match wait_for_service_uid_gone(
+                    services,
+                    svc_name,
+                    &uid,
+                    delete_wait_timeout,
+                    delete_poll_interval,
+                )
+                .await?
+                {
+                    ServiceGoneStatus::AlreadyGone | ServiceGoneStatus::DisappearedAfterWait => {
+                        deleted_uid = Some(uid);
+                    }
+                    ServiceGoneStatus::Replaced => {
+                        if can_retry {
+                            continue;
+                        }
+                        return Err(ProvisionError::ServiceTerminating {
+                            namespace: ns.to_string(),
+                            name: svc_name.to_string(),
+                        });
+                    }
+                    ServiceGoneStatus::StillTerminating => {
+                        return Err(ProvisionError::ServiceTerminating {
+                            namespace: ns.to_string(),
+                            name: svc_name.to_string(),
+                        });
+                    }
+                }
+            } else if !needs_replace {
                 match handoff_existing_service_and_patch(
                     services, ns, svc_name, &ssa_svc, &existing, &rv, pp,
                 )
@@ -2157,42 +2361,90 @@ async fn apply_service(
                     }
                     Err(e) => return Err(e),
                 }
-            }
-
-            if let Some(wanted_ip_str) = desired_cluster_ip.as_deref() {
-                ensure_static_cluster_ip_allocatable(
-                    client,
-                    services,
-                    ns,
-                    svc_name,
-                    gw,
-                    &desired,
-                    wanted_ip_str,
-                )
-                .await?;
-            }
-
-            preserved_node_ports = existing_node_ports(&existing);
-            previous_service = existing_ip_str.map(|cluster_ip| PreviousStaticService {
-                cluster_ip,
-                node_ports: preserved_node_ports.clone(),
-            });
-            let dp = DeleteParams::default().preconditions(Preconditions {
-                uid: Some(uid),
-                resource_version: Some(rv),
-            });
-            match with_write_timeout("Gateway Service delete", services.delete(svc_name, &dp)).await
-            {
-                Ok(_) => {}
-                Err(e) if api_code(&e) == Some(404) => {}
-                Err(e) if can_retry && matches!(api_code(&e), Some(409 | 412)) => {
-                    continue;
+            } else {
+                if let Some(wanted_ip_str) = desired_cluster_ip.as_deref() {
+                    ensure_static_cluster_ip_allocatable(
+                        client,
+                        services,
+                        ns,
+                        svc_name,
+                        gw,
+                        &desired,
+                        wanted_ip_str,
+                    )
+                    .await?;
                 }
-                Err(e) => return Err(e.into()),
+
+                saved_node_ports = existing_node_ports(&existing);
+                saved_previous = PreviousStaticService::from_existing(ns, svc_name, &existing);
+                let had_finalizers = existing
+                    .metadata
+                    .finalizers
+                    .as_ref()
+                    .is_some_and(|f| !f.is_empty());
+                let dp = DeleteParams::default().preconditions(Preconditions {
+                    uid: Some(uid.clone()),
+                    resource_version: Some(rv),
+                });
+                let mut needs_wait_gone = had_finalizers;
+                match with_write_timeout("Gateway Service delete", services.delete(svc_name, &dp))
+                    .await
+                {
+                    Ok(either) => {
+                        if let Some(del_svc) = either.left()
+                            && (del_svc.metadata.deletion_timestamp.is_some()
+                                || del_svc
+                                    .metadata
+                                    .finalizers
+                                    .as_ref()
+                                    .is_some_and(|f| !f.is_empty()))
+                        {
+                            needs_wait_gone = true;
+                        }
+                    }
+                    Err(e) if api_code(&e) == Some(404) => {
+                        needs_wait_gone = false;
+                    }
+                    Err(e) if can_retry && matches!(api_code(&e), Some(409 | 412)) => {
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+
+                deleted_uid = Some(uid.clone());
+                if needs_wait_gone {
+                    match wait_for_service_uid_gone(
+                        services,
+                        svc_name,
+                        &uid,
+                        delete_wait_timeout,
+                        delete_poll_interval,
+                    )
+                    .await?
+                    {
+                        ServiceGoneStatus::AlreadyGone
+                        | ServiceGoneStatus::DisappearedAfterWait => {}
+                        ServiceGoneStatus::Replaced => {
+                            if can_retry {
+                                continue;
+                            }
+                            return Err(ProvisionError::ServiceTerminating {
+                                namespace: ns.to_string(),
+                                name: svc_name.to_string(),
+                            });
+                        }
+                        ServiceGoneStatus::StillTerminating => {
+                            return Err(ProvisionError::ServiceTerminating {
+                                namespace: ns.to_string(),
+                                name: svc_name.to_string(),
+                            });
+                        }
+                    }
+                }
             }
         }
 
-        let create_desired = with_preserved_node_ports(&desired, &preserved_node_ports);
+        let create_desired = with_preserved_node_ports(&desired, &saved_node_ports);
         let mut outcome = create_and_handoff_service(
             services,
             ns,
@@ -2203,28 +2455,79 @@ async fn apply_service(
             map_static_422,
         )
         .await?;
-        if !preserved_node_ports.is_empty()
+
+        if !saved_node_ports.is_empty()
             && matches!(
                 &outcome,
                 CreateServiceOutcome::CreateFailed(ProvisionError::Kube(e))
                     if is_node_port_api_rejection(e)
             )
         {
-            log::warn!(
-                "Gateway {}/{}: preserved nodePort conflicted on replacement Service {ns}/{svc_name}; retrying with auto-assigned nodePort",
-                gw.namespace,
-                gw.name
-            );
-            outcome = create_and_handoff_service(
-                services,
-                ns,
-                svc_name,
-                &desired,
-                &ssa_svc,
-                pp,
-                map_static_422,
-            )
-            .await?;
+            let try_fallback = if let Some(ref old_uid) = deleted_uid {
+                match wait_for_service_uid_gone(
+                    services,
+                    svc_name,
+                    old_uid,
+                    delete_wait_timeout,
+                    delete_poll_interval,
+                )
+                .await?
+                {
+                    ServiceGoneStatus::DisappearedAfterWait => {
+                        outcome = create_and_handoff_service(
+                            services,
+                            ns,
+                            svc_name,
+                            &create_desired,
+                            &ssa_svc,
+                            pp,
+                            map_static_422,
+                        )
+                        .await?;
+                        matches!(
+                            &outcome,
+                            CreateServiceOutcome::CreateFailed(ProvisionError::Kube(e))
+                                if is_node_port_api_rejection(e)
+                        )
+                    }
+                    ServiceGoneStatus::AlreadyGone => true,
+                    ServiceGoneStatus::Replaced => {
+                        if can_retry {
+                            continue;
+                        }
+                        return Err(ProvisionError::ServiceTerminating {
+                            namespace: ns.to_string(),
+                            name: svc_name.to_string(),
+                        });
+                    }
+                    ServiceGoneStatus::StillTerminating => {
+                        return Err(ProvisionError::ServiceTerminating {
+                            namespace: ns.to_string(),
+                            name: svc_name.to_string(),
+                        });
+                    }
+                }
+            } else {
+                true
+            };
+
+            if try_fallback {
+                log::warn!(
+                    "Gateway {}/{}: preserved nodePort conflicted on replacement Service {ns}/{svc_name}; retrying with auto-assigned nodePort",
+                    gw.namespace,
+                    gw.name
+                );
+                outcome = create_and_handoff_service(
+                    services,
+                    ns,
+                    svc_name,
+                    &desired,
+                    &ssa_svc,
+                    pp,
+                    map_static_422,
+                )
+                .await?;
+            }
         }
 
         match outcome {
@@ -2236,11 +2539,8 @@ async fn apply_service(
                 return Err(err);
             }
             CreateServiceOutcome::CreateFailed(err) => {
-                if let Some(prev) = previous_service.as_ref() {
-                    restore_previous_static_service(
-                        services, ns, svc_name, gw, &desired, &ssa_svc, prev, pp,
-                    )
-                    .await;
+                if let Some(prev) = saved_previous.as_ref() {
+                    restore_previous_static_service(services, ns, svc_name, gw, prev, pp).await;
                 }
                 return Err(err);
             }
@@ -6781,5 +7081,759 @@ mod tests {
             assert_eq!(st.creates.len(), 3);
             assert_eq!(st.creates[2].node_ports, vec![(80, None), (82, None)]);
         }
+    }
+
+    #[tokio::test]
+    async fn apply_static_cluster_ip_rollback_restores_prior_service_spec_and_metadata() {
+        use kube::client::Body;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct RbState {
+            live_svc: Option<serde_json::Value>,
+            posts: Vec<(bool, serde_json::Value)>,
+            patches: Vec<(bool, serde_json::Value)>,
+            next_rv: u64,
+            next_uid: u64,
+        }
+
+        let mut t = tpl();
+        t.service_type = "ClusterIP".into();
+        t.grpc_tls_secret = None;
+        t.pdb_enabled = false;
+
+        let mut g = gw();
+        g.ports = vec![
+            ListenerPort {
+                port: 80,
+                protocol: L4Protocol::Tcp,
+            },
+            ListenerPort {
+                port: 81,
+                protocol: L4Protocol::Tcp,
+            },
+        ];
+        g.infra_annotations = BTreeMap::from([("example.com/old".into(), "yes".into())]);
+        g.static_addresses = vec![RequestedStaticAddress {
+            value: "10.43.250.10".into(),
+            ip: "10.43.250.10".parse().unwrap(),
+        }];
+        let svc_name = service_object_name(&g.name, &g.uid);
+
+        let state = Arc::new(Mutex::new(RbState::default()));
+        let state_cb = Arc::clone(&state);
+        let svc_name_cb = svc_name.clone();
+
+        let svc_fn = tower::service_fn(move |req: http::Request<Body>| {
+            let state_cb = Arc::clone(&state_cb);
+            let svc_name_cb = svc_name_cb.clone();
+            async move {
+                let method = req.method().clone();
+                let uri = req.uri().clone();
+                let path = uri.path().to_string();
+                let query = uri.query().unwrap_or("").to_string();
+                let is_merge_patch = req
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.contains("merge-patch"));
+                let field_manager = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("fieldManager="))
+                    .unwrap_or("")
+                    .to_string();
+                let dry_run = query.split('&').any(|kv| kv == "dryRun=All");
+                let body_bytes = req.into_body().collect_bytes().await.unwrap();
+
+                if path == "/api/v1/services" && method == http::Method::GET {
+                    let items = state_cb
+                        .lock()
+                        .unwrap()
+                        .live_svc
+                        .clone()
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                    return Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "apiVersion": "v1",
+                                    "kind": "ServiceList",
+                                    "items": items
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap(),
+                    );
+                }
+
+                if path.contains("/services") {
+                    let mut st = state_cb.lock().unwrap();
+                    if method == http::Method::GET && path.ends_with(&svc_name_cb) {
+                        return match st.live_svc.clone() {
+                            Some(obj) => Ok(http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Body::from(serde_json::to_vec(&obj).unwrap()))
+                                .unwrap()),
+                            None => Ok(http::Response::builder()
+                                .status(404)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "NotFound",
+                                        "code": 404
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap()),
+                        };
+                    }
+
+                    if method == http::Method::POST {
+                        let mut val: serde_json::Value =
+                            serde_json::from_slice(&body_bytes).unwrap();
+                        st.posts.push((dry_run, val.clone()));
+                        if dry_run {
+                            val["metadata"]["name"] = serde_json::json!("minkgw-ip-probe-dryrun");
+                            val["metadata"]["uid"] = serde_json::json!("dryrun-uid");
+                            return Ok(http::Response::builder()
+                                .status(201)
+                                .header("content-type", "application/json")
+                                .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                                .unwrap());
+                        }
+                        let has_port_82 = val
+                            .pointer("/spec/ports")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|ports| {
+                                ports
+                                    .iter()
+                                    .any(|p| p.get("port").and_then(|x| x.as_i64()) == Some(82))
+                            });
+                        if val.pointer("/metadata/name").and_then(|v| v.as_str())
+                            == Some(&svc_name_cb)
+                            && has_port_82
+                        {
+                            return Ok(http::Response::builder()
+                                .status(403)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "Forbidden",
+                                        "message": "services forbidden: port 82 denied for generated service name",
+                                        "code": 403
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap());
+                        }
+                        st.next_rv += 1;
+                        st.next_uid += 1;
+                        let cip = val
+                            .pointer("/spec/clusterIP")
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned);
+                        if let Some(ip) = cip {
+                            val["spec"]["clusterIPs"] = serde_json::json!([ip]);
+                        }
+                        val["metadata"]["uid"] =
+                            serde_json::json!(format!("svc-uid-{}", st.next_uid));
+                        val["metadata"]["resourceVersion"] =
+                            serde_json::json!(st.next_rv.to_string());
+                        val["metadata"]["managedFields"] = serde_json::json!([{
+                            "manager": field_manager,
+                            "operation": "Update",
+                            "apiVersion": "v1"
+                        }]);
+                        st.live_svc = Some(val.clone());
+                        return Ok(http::Response::builder()
+                            .status(201)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                            .unwrap());
+                    }
+
+                    if method == http::Method::PATCH {
+                        let val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                        st.patches.push((is_merge_patch, val.clone()));
+                        let mut resp_obj = st.live_svc.clone().unwrap_or_else(|| val.clone());
+                        if is_merge_patch {
+                            resp_obj["metadata"]["managedFields"] = val
+                                .pointer("/metadata/managedFields")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!([]));
+                        } else {
+                            if let Some(ann) = val.pointer("/metadata/annotations") {
+                                resp_obj["metadata"]["annotations"] = ann.clone();
+                            }
+                            if let Some(ports) = val.pointer("/spec/ports") {
+                                resp_obj["spec"]["ports"] = ports.clone();
+                            }
+                            if let Some(sel) = val.pointer("/spec/selector") {
+                                resp_obj["spec"]["selector"] = sel.clone();
+                            }
+                            let mut mf = resp_obj
+                                .pointer("/metadata/managedFields")
+                                .and_then(|m| m.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            if !mf.iter().any(|e| {
+                                e.get("manager").and_then(|m| m.as_str())
+                                    == Some(field_manager.as_str())
+                            }) {
+                                mf.push(serde_json::json!({
+                                    "manager": field_manager,
+                                    "operation": "Apply",
+                                    "apiVersion": "v1"
+                                }));
+                            }
+                            resp_obj["metadata"]["managedFields"] = serde_json::Value::Array(mf);
+                        }
+                        st.next_rv += 1;
+                        resp_obj["metadata"]["resourceVersion"] =
+                            serde_json::json!(st.next_rv.to_string());
+                        st.live_svc = Some(resp_obj.clone());
+                        return Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&resp_obj).unwrap()))
+                            .unwrap());
+                    }
+
+                    if method == http::Method::DELETE {
+                        st.live_svc = None;
+                        return Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Success"
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap());
+                    }
+                }
+
+                if path.contains("/poddisruptionbudgets")
+                    || path.contains("/horizontalpodautoscalers")
+                {
+                    if method == http::Method::GET {
+                        return Ok(http::Response::builder()
+                            .status(404)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Failure",
+                                    "reason": "NotFound",
+                                    "code": 404
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap());
+                    }
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body_bytes))
+                        .unwrap());
+                }
+
+                Ok(http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body_bytes))
+                    .unwrap())
+            }
+        });
+
+        let client = kube::Client::new(svc_fn, "infra");
+
+        // 1. Provision initial Service on 10.43.250.10 with ports [80, 81] and old annotation.
+        let init = apply(&client, &g, &t).await.unwrap();
+        assert_eq!(
+            init.spec.as_ref().unwrap().cluster_ip.as_deref(),
+            Some("10.43.250.10")
+        );
+        {
+            let mut st = state.lock().unwrap();
+            st.posts.clear();
+            st.patches.clear();
+        }
+
+        // 2. Simultaneously update static IP (.10 -> .11), ports ([80, 81] -> [80, 82]), and annotations.
+        //    Dry-run passes on generateName, real POST gets 403 -> rollback must use the PRIOR snapshot ([80, 81], old annotation).
+        g.static_addresses = vec![RequestedStaticAddress {
+            value: "10.43.250.11".into(),
+            ip: "10.43.250.11".parse().unwrap(),
+        }];
+        g.ports = vec![
+            ListenerPort {
+                port: 80,
+                protocol: L4Protocol::Tcp,
+            },
+            ListenerPort {
+                port: 82,
+                protocol: L4Protocol::Tcp,
+            },
+        ];
+        g.infra_annotations = BTreeMap::from([("example.com/new".into(), "yes".into())]);
+
+        let err = apply(&client, &g, &t).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ProvisionError::Kube(kube::Error::Api(ref ae)) if ae.code == 403
+        ));
+
+        let st = state.lock().unwrap();
+        let live_json = st
+            .live_svc
+            .as_ref()
+            .expect("prior Service must be restored after 403 on real create");
+        let live: Service = serde_json::from_value(live_json.clone()).unwrap();
+        assert_eq!(
+            live.spec.as_ref().unwrap().cluster_ip.as_deref(),
+            Some("10.43.250.10")
+        );
+        let live_ports: Vec<i32> = live
+            .spec
+            .as_ref()
+            .unwrap()
+            .ports
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|p| p.port)
+            .collect();
+        assert_eq!(live_ports, vec![80, 81]);
+        assert_eq!(
+            live.spec.as_ref().unwrap().selector.as_ref(),
+            Some(&pod_selector(&g))
+        );
+        assert_eq!(
+            live.metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get("example.com/old"))
+                .map(String::as_str),
+            Some("yes")
+        );
+        assert!(
+            live.metadata
+                .annotations
+                .as_ref()
+                .is_none_or(|a| !a.contains_key("example.com/new"))
+        );
+        assert!(!has_service_create_manager(&live.metadata));
+        assert!(has_apply_manager(&live.metadata, FIELD_MANAGER));
+
+        let rollback_post = &st.posts.last().unwrap().1;
+        assert!(rollback_post.pointer("/metadata/uid").is_none());
+        assert!(rollback_post.pointer("/metadata/resourceVersion").is_none());
+        assert!(rollback_post.pointer("/metadata/managedFields").is_none());
+        assert!(rollback_post.pointer("/spec/clusterIPs").is_none());
+    }
+
+    #[tokio::test]
+    async fn apply_static_node_port_waits_for_delayed_deletion_and_preserves_node_ports() {
+        use kube::client::Body;
+        use std::sync::{Arc, Mutex};
+
+        type RecordedPost = (Option<String>, Vec<(i32, Option<i32>)>);
+
+        #[derive(Default)]
+        struct DelayState {
+            live_svc: Option<serde_json::Value>,
+            remaining_terminating_gets: Option<usize>,
+            real_posts: Vec<RecordedPost>,
+            deletes: usize,
+            next_rv: u64,
+        }
+
+        let mut t = tpl();
+        t.service_type = "NodePort".into();
+        t.grpc_tls_secret = None;
+        t.pdb_enabled = false;
+
+        let mut g = gw();
+        g.ports = vec![
+            ListenerPort {
+                port: 80,
+                protocol: L4Protocol::Tcp,
+            },
+            ListenerPort {
+                port: 81,
+                protocol: L4Protocol::Tcp,
+            },
+        ];
+        g.static_addresses = vec![RequestedStaticAddress {
+            value: "10.43.250.30".into(),
+            ip: "10.43.250.30".parse().unwrap(),
+        }];
+        let svc_name = service_object_name(&g.name, &g.uid);
+
+        let initial_svc = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": svc_name,
+                "namespace": "infra",
+                "uid": "svc-uid-delay-1",
+                "resourceVersion": "1",
+                "finalizers": ["example.com/hold"],
+                "ownerReferences": [{
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "name": g.name,
+                    "uid": g.uid,
+                    "controller": true
+                }],
+                "managedFields": [{
+                    "manager": FIELD_MANAGER,
+                    "operation": "Apply",
+                    "apiVersion": "v1"
+                }]
+            },
+            "spec": {
+                "type": "NodePort",
+                "clusterIP": "10.43.250.30",
+                "selector": pod_selector(&g),
+                "ports": [
+                    { "name": "tcp-80", "port": 80, "targetPort": 80, "protocol": "TCP", "nodePort": 30866 },
+                    { "name": "tcp-81", "port": 81, "targetPort": 81, "protocol": "TCP", "nodePort": 32464 }
+                ]
+            }
+        });
+
+        let state = Arc::new(Mutex::new(DelayState {
+            live_svc: Some(initial_svc),
+            remaining_terminating_gets: Some(2),
+            next_rv: 2,
+            ..Default::default()
+        }));
+        let state_cb = Arc::clone(&state);
+        let svc_name_cb = svc_name.clone();
+
+        let svc_fn = tower::service_fn(move |req: http::Request<Body>| {
+            let state_cb = Arc::clone(&state_cb);
+            let svc_name_cb = svc_name_cb.clone();
+            async move {
+                let method = req.method().clone();
+                let uri = req.uri().clone();
+                let path = uri.path().to_string();
+                let query = uri.query().unwrap_or("").to_string();
+                let is_merge_patch = req
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.contains("merge-patch"));
+                let field_manager = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("fieldManager="))
+                    .unwrap_or("")
+                    .to_string();
+                let dry_run = query.split('&').any(|kv| kv == "dryRun=All");
+                let body_bytes = req.into_body().collect_bytes().await.unwrap();
+
+                if path == "/api/v1/services" && method == http::Method::GET {
+                    let items = state_cb
+                        .lock()
+                        .unwrap()
+                        .live_svc
+                        .clone()
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                    return Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "apiVersion": "v1",
+                                    "kind": "ServiceList",
+                                    "items": items
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap(),
+                    );
+                }
+
+                if path.contains("/services") {
+                    let mut st = state_cb.lock().unwrap();
+                    if method == http::Method::GET && path.ends_with(&svc_name_cb) {
+                        if let Some(ref svc) = st.live_svc
+                            && svc.pointer("/metadata/deletionTimestamp").is_some()
+                            && let Some(rem) = st.remaining_terminating_gets.as_mut()
+                        {
+                            if *rem > 0 {
+                                *rem -= 1;
+                            } else {
+                                st.live_svc = None;
+                            }
+                        }
+                        return match st.live_svc.clone() {
+                            Some(obj) => Ok(http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Body::from(serde_json::to_vec(&obj).unwrap()))
+                                .unwrap()),
+                            None => Ok(http::Response::builder()
+                                .status(404)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "NotFound",
+                                        "code": 404
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap()),
+                        };
+                    }
+
+                    if method == http::Method::POST {
+                        let mut val: serde_json::Value =
+                            serde_json::from_slice(&body_bytes).unwrap();
+                        if dry_run {
+                            val["metadata"]["name"] = serde_json::json!("minkgw-ip-probe-dryrun");
+                            val["metadata"]["uid"] = serde_json::json!("dryrun-uid");
+                            return Ok(http::Response::builder()
+                                .status(201)
+                                .header("content-type", "application/json")
+                                .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                                .unwrap());
+                        }
+                        let cluster_ip = val
+                            .pointer("/spec/clusterIP")
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned);
+                        let node_ports: Vec<(i32, Option<i32>)> = val
+                            .pointer("/spec/ports")
+                            .and_then(|v| v.as_array())
+                            .into_iter()
+                            .flatten()
+                            .map(|p| {
+                                (
+                                    p.get("port").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+                                    p.get("nodePort").and_then(|x| x.as_i64()).map(|x| x as i32),
+                                )
+                            })
+                            .collect();
+                        st.real_posts.push((cluster_ip, node_ports));
+                        if st.live_svc.is_some() {
+                            return Ok(http::Response::builder()
+                                .status(422)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "Invalid",
+                                        "message": "spec.ports[0].nodePort: provided port is already allocated",
+                                        "code": 422
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap());
+                        }
+                        st.next_rv += 1;
+                        val["metadata"]["uid"] = serde_json::json!("svc-uid-delay-new");
+                        val["metadata"]["resourceVersion"] =
+                            serde_json::json!(st.next_rv.to_string());
+                        val["metadata"]["managedFields"] = serde_json::json!([{
+                            "manager": field_manager,
+                            "operation": "Update",
+                            "apiVersion": "v1"
+                        }]);
+                        st.live_svc = Some(val.clone());
+                        return Ok(http::Response::builder()
+                            .status(201)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                            .unwrap());
+                    }
+
+                    if method == http::Method::PATCH {
+                        let val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                        let mut resp_obj = st.live_svc.clone().unwrap_or_else(|| val.clone());
+                        if is_merge_patch {
+                            resp_obj["metadata"]["managedFields"] = val
+                                .pointer("/metadata/managedFields")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!([]));
+                        } else {
+                            let mut mf = resp_obj
+                                .pointer("/metadata/managedFields")
+                                .and_then(|m| m.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            if !mf.iter().any(|e| {
+                                e.get("manager").and_then(|m| m.as_str())
+                                    == Some(field_manager.as_str())
+                            }) {
+                                mf.push(serde_json::json!({
+                                    "manager": field_manager,
+                                    "operation": "Apply",
+                                    "apiVersion": "v1"
+                                }));
+                            }
+                            resp_obj["metadata"]["managedFields"] = serde_json::Value::Array(mf);
+                        }
+                        st.next_rv += 1;
+                        resp_obj["metadata"]["resourceVersion"] =
+                            serde_json::json!(st.next_rv.to_string());
+                        st.live_svc = Some(resp_obj.clone());
+                        return Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&resp_obj).unwrap()))
+                            .unwrap());
+                    }
+
+                    if method == http::Method::DELETE {
+                        st.deletes += 1;
+                        let mut terminating = st.live_svc.clone().unwrap();
+                        st.next_rv += 1;
+                        terminating["metadata"]["resourceVersion"] =
+                            serde_json::json!(st.next_rv.to_string());
+                        terminating["metadata"]["deletionTimestamp"] =
+                            serde_json::json!("2026-12-13T00:00:00Z");
+                        st.live_svc = Some(terminating.clone());
+                        return Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&terminating).unwrap()))
+                            .unwrap());
+                    }
+                }
+
+                unreachable!("unexpected path {method} {path}");
+            }
+        });
+
+        let client = kube::Client::new(svc_fn, "infra");
+        let services: Api<Service> = Api::namespaced(client.clone(), "infra");
+        let pp = PatchParams::apply(FIELD_MANAGER).force();
+
+        // Part A: Delayed deletion clears after 2 terminating GETs -> waits for UID gone, preserves 30866/32464 with zero wasted POSTs.
+        g.static_addresses = vec![RequestedStaticAddress {
+            value: "10.43.250.31".into(),
+            ip: "10.43.250.31".parse().unwrap(),
+        }];
+        let swapped = apply_service_with_delete_wait(
+            &client,
+            &services,
+            "infra",
+            &svc_name,
+            &g,
+            &t,
+            &pp,
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            swapped.spec.as_ref().unwrap().cluster_ip.as_deref(),
+            Some("10.43.250.31")
+        );
+        let nps: Vec<(i32, Option<i32>)> = swapped
+            .spec
+            .as_ref()
+            .unwrap()
+            .ports
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|p| (p.port, p.node_port))
+            .collect();
+        assert_eq!(nps, vec![(80, Some(30866)), (81, Some(32464))]);
+        assert_eq!(state.lock().unwrap().real_posts.len(), 1);
+
+        // Part B: Lingering finalizer that stays past timeout returns ServiceTerminating without sending POST or discarding nodePorts.
+        {
+            let mut st = state.lock().unwrap();
+            st.real_posts.clear();
+            st.deletes = 0;
+            st.remaining_terminating_gets = None;
+            let live = st.live_svc.as_mut().unwrap();
+            live["metadata"]["finalizers"] = serde_json::json!(["example.com/hold"]);
+        }
+        g.static_addresses = vec![RequestedStaticAddress {
+            value: "10.43.250.32".into(),
+            ip: "10.43.250.32".parse().unwrap(),
+        }];
+        let term_err = apply_service_with_delete_wait(
+            &client,
+            &services,
+            "infra",
+            &svc_name,
+            &g,
+            &t,
+            &pp,
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            term_err,
+            ProvisionError::ServiceTerminating { .. }
+        ));
+        assert!(state.lock().unwrap().real_posts.is_empty());
+
+        // Part C: Next reconcile sees Service already terminating (deletionTimestamp set), skips DELETE, waits for UID gone, and preserves 30866/32464.
+        {
+            let mut st = state.lock().unwrap();
+            st.deletes = 0;
+            st.remaining_terminating_gets = Some(1);
+        }
+        let recovered = apply_service_with_delete_wait(
+            &client,
+            &services,
+            "infra",
+            &svc_name,
+            &g,
+            &t,
+            &pp,
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            recovered.spec.as_ref().unwrap().cluster_ip.as_deref(),
+            Some("10.43.250.32")
+        );
+        let recovered_nps: Vec<(i32, Option<i32>)> = recovered
+            .spec
+            .as_ref()
+            .unwrap()
+            .ports
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|p| (p.port, p.node_port))
+            .collect();
+        assert_eq!(recovered_nps, vec![(80, Some(30866)), (81, Some(32464))]);
+        assert_eq!(state.lock().unwrap().deletes, 0);
     }
 }

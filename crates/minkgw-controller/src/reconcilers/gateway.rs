@@ -5286,5 +5286,305 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         let _ = gws_api
             .delete("gw-nodeport", &DeleteParams::default())
             .await;
+
+        // --- Scenario 6: Admission rejection targeting generated Service name + new port restores prior IP, ports, and selector ---
+        let vap6_name = "minkgw-deny-sample-port-82";
+        let vapb6_name = "minkgw-deny-sample-port-82-binding";
+        let vap6: ValidatingAdmissionPolicy = serde_json::from_value(serde_json::json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicy",
+            "metadata": { "name": vap6_name },
+            "spec": {
+                "failurePolicy": "Fail",
+                "matchConstraints": {
+                    "resourceRules": [{
+                        "apiGroups": [""],
+                        "apiVersions": ["v1"],
+                        "operations": ["CREATE"],
+                        "resources": ["services"]
+                    }]
+                },
+                "validations": [{
+                    "expression": "!(object.metadata.name.startsWith('minkgw-sample-') && object.spec.ports.exists(p, p.port == 82))",
+                    "message": "minkgw-sample Service with port 82 denied by admission policy",
+                    "reason": "Forbidden"
+                }]
+            }
+        }))
+        .unwrap();
+        vap_api.create(&create_pp, &vap6).await.unwrap();
+        let vapb6: ValidatingAdmissionPolicyBinding = serde_json::from_value(serde_json::json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicyBinding",
+            "metadata": { "name": vapb6_name },
+            "spec": {
+                "policyName": vap6_name,
+                "validationActions": ["Deny"]
+            }
+        }))
+        .unwrap();
+        vapb_api.create(&create_pp, &vapb6).await.unwrap();
+
+        let policy6_probe: Service = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "minkgw-sample-policy-probe", "namespace": ns },
+            "spec": {
+                "type": "ClusterIP",
+                "ports": [{ "port": 82, "protocol": "TCP" }]
+            }
+        }))
+        .unwrap();
+        let mut policy6_active = false;
+        for _ in 0..50 {
+            match svcs_api.create(&dry_probe_pp, &policy6_probe).await {
+                Err(kube::Error::Api(ae)) if ae.code == 403 => {
+                    policy6_active = true;
+                    break;
+                }
+                _ => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+        assert!(
+            policy6_active,
+            "ValidatingAdmissionPolicy for Scenario 6 did not become active in time"
+        );
+
+        let gw6 = gws_api
+            .patch(
+                "sample",
+                &pp,
+                &Patch::Apply(serde_json::json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "metadata": { "name": "sample", "namespace": ns },
+                    "spec": {
+                        "gatewayClassName": "minkgw",
+                        "addresses": [{ "type": "IPAddress", "value": "10.96.0.41" }],
+                        "listeners": [
+                            { "name": "p80", "port": 80, "protocol": "HTTP" },
+                            { "name": "p81", "port": 81, "protocol": "HTTP" }
+                        ]
+                    }
+                })),
+            )
+            .await
+            .unwrap();
+        let gw6_uid = gw6.metadata.uid.as_deref().unwrap().to_string();
+        let svc6_name = provisioner::service_object_name("sample", &gw6_uid);
+        let mut gw6_ref = provisioner::gateway_ref(
+            &gw6,
+            vec![
+                provisioner::ListenerPort {
+                    port: 80,
+                    protocol: provisioner::L4Protocol::Tcp,
+                },
+                provisioner::ListenerPort {
+                    port: 81,
+                    protocol: provisioner::L4Protocol::Tcp,
+                },
+            ],
+        )
+        .unwrap();
+        gw6_ref.static_addresses = vec![provisioner::RequestedStaticAddress {
+            value: "10.96.0.41".into(),
+            ip: "10.96.0.41".parse().unwrap(),
+        }];
+        let svc6_orig = provisioner::apply(&client, &gw6_ref, &tpl).await.unwrap();
+        assert_eq!(
+            svc6_orig.spec.as_ref().unwrap().cluster_ip.as_deref(),
+            Some("10.96.0.41")
+        );
+
+        // Update both IP (.41 -> .44) and listeners (80/81 -> 80/82):
+        // probe passes (generateName doesn't match), real POST gets 403 -> rollback restores 10.96.0.41 + ports 80/81 + selector.
+        gw6_ref.static_addresses = vec![provisioner::RequestedStaticAddress {
+            value: "10.96.0.44".into(),
+            ip: "10.96.0.44".parse().unwrap(),
+        }];
+        gw6_ref.ports = vec![
+            provisioner::ListenerPort {
+                port: 80,
+                protocol: provisioner::L4Protocol::Tcp,
+            },
+            provisioner::ListenerPort {
+                port: 82,
+                protocol: provisioner::L4Protocol::Tcp,
+            },
+        ];
+        let err6 = provisioner::apply(&client, &gw6_ref, &tpl)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err6,
+            provisioner::ProvisionError::Kube(kube::Error::Api(ref ae)) if ae.code == 403
+        ));
+
+        let svc6_restored = svcs_api.get(&svc6_name).await.unwrap();
+        assert_eq!(
+            svc6_restored.spec.as_ref().unwrap().cluster_ip.as_deref(),
+            Some("10.96.0.41")
+        );
+        let restored_ports6: Vec<i32> = svc6_restored
+            .spec
+            .as_ref()
+            .unwrap()
+            .ports
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|p| p.port)
+            .collect();
+        assert_eq!(restored_ports6, vec![80, 81]);
+        assert_eq!(
+            svc6_restored.spec.as_ref().unwrap().selector.as_ref(),
+            svc6_orig.spec.as_ref().unwrap().selector.as_ref()
+        );
+        let managers6: Vec<&str> = svc6_restored
+            .metadata
+            .managed_fields
+            .iter()
+            .flatten()
+            .filter_map(|e| e.manager.as_deref())
+            .collect();
+        assert!(!managers6.contains(&SERVICE_CREATE_FIELD_MANAGER));
+        assert!(managers6.contains(&FIELD_MANAGER));
+
+        let dep6_name = provisioner::object_name("sample", &gw6_uid);
+        let _ = deps_api.delete(&dep6_name, &DeleteParams::default()).await;
+        let _ = svcs_api.delete(&svc6_name, &DeleteParams::default()).await;
+        let _ = gws_api.delete("sample", &DeleteParams::default()).await;
+        let _ = vapb_api.delete(vapb6_name, &DeleteParams::default()).await;
+        let _ = vap_api.delete(vap6_name, &DeleteParams::default()).await;
+
+        // --- Scenario 7: Delayed NodePort deletion (finalizer cleared 1s after deletionTimestamp) preserves both nodePorts ---
+        let mut tpl7 = tpl.clone();
+        tpl7.service_type = "NodePort".into();
+        let gw7 = gws_api
+            .patch(
+                "gw-np-delay",
+                &pp,
+                &Patch::Apply(serde_json::json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "metadata": { "name": "gw-np-delay", "namespace": ns },
+                    "spec": {
+                        "gatewayClassName": "minkgw",
+                        "addresses": [{ "type": "IPAddress", "value": "10.96.0.42" }],
+                        "listeners": [
+                            { "name": "p80", "port": 80, "protocol": "HTTP" },
+                            { "name": "p81", "port": 81, "protocol": "HTTP" }
+                        ]
+                    }
+                })),
+            )
+            .await
+            .unwrap();
+        let gw7_uid = gw7.metadata.uid.as_deref().unwrap().to_string();
+        let svc7_name = provisioner::service_object_name("gw-np-delay", &gw7_uid);
+        let mut gw7_ref = provisioner::gateway_ref(
+            &gw7,
+            vec![
+                provisioner::ListenerPort {
+                    port: 80,
+                    protocol: provisioner::L4Protocol::Tcp,
+                },
+                provisioner::ListenerPort {
+                    port: 81,
+                    protocol: provisioner::L4Protocol::Tcp,
+                },
+            ],
+        )
+        .unwrap();
+        gw7_ref.static_addresses = vec![provisioner::RequestedStaticAddress {
+            value: "10.96.0.42".into(),
+            ip: "10.96.0.42".parse().unwrap(),
+        }];
+        let svc7_init = provisioner::apply(&client, &gw7_ref, &tpl7).await.unwrap();
+        let svc7_init_uid = svc7_init.metadata.uid.clone().unwrap();
+        let init7_ports = svc7_init.spec.as_ref().unwrap().ports.as_ref().unwrap();
+        let np7_80 = init7_ports
+            .iter()
+            .find(|p| p.port == 80)
+            .and_then(|p| p.node_port)
+            .unwrap();
+        let np7_81 = init7_ports
+            .iter()
+            .find(|p| p.port == 81)
+            .and_then(|p| p.node_port)
+            .unwrap();
+
+        svcs_api
+            .patch(
+                &svc7_name,
+                &PatchParams::default(),
+                &Patch::Merge(serde_json::json!({
+                    "metadata": { "finalizers": ["minkgw.dev/test-hold"] }
+                })),
+            )
+            .await
+            .unwrap();
+
+        let svcs_bg = svcs_api.clone();
+        let svc7_name_bg = svc7_name.clone();
+        let releaser = tokio::spawn(async move {
+            loop {
+                if let Ok(Some(s)) = svcs_bg.get_opt(&svc7_name_bg).await
+                    && s.metadata.deletion_timestamp.is_some()
+                {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    svcs_bg
+                        .patch(
+                            &svc7_name_bg,
+                            &PatchParams::default(),
+                            &Patch::Merge(serde_json::json!({
+                                "metadata": { "finalizers": [] }
+                            })),
+                        )
+                        .await
+                        .unwrap();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+
+        gw7_ref.static_addresses = vec![provisioner::RequestedStaticAddress {
+            value: "10.96.0.44".into(),
+            ip: "10.96.0.44".parse().unwrap(),
+        }];
+        let svc7_swapped = provisioner::apply(&client, &gw7_ref, &tpl7).await.unwrap();
+        releaser.await.unwrap();
+
+        assert_ne!(
+            svc7_swapped.metadata.uid.as_deref(),
+            Some(svc7_init_uid.as_str())
+        );
+        assert_eq!(
+            svc7_swapped.spec.as_ref().unwrap().cluster_ip.as_deref(),
+            Some("10.96.0.44")
+        );
+        let swapped7_ports = svc7_swapped.spec.as_ref().unwrap().ports.as_ref().unwrap();
+        assert_eq!(
+            swapped7_ports
+                .iter()
+                .find(|p| p.port == 80)
+                .and_then(|p| p.node_port),
+            Some(np7_80)
+        );
+        assert_eq!(
+            swapped7_ports
+                .iter()
+                .find(|p| p.port == 81)
+                .and_then(|p| p.node_port),
+            Some(np7_81)
+        );
+
+        let dep7_name = provisioner::object_name("gw-np-delay", &gw7_uid);
+        let _ = deps_api.delete(&dep7_name, &DeleteParams::default()).await;
+        let _ = svcs_api.delete(&svc7_name, &DeleteParams::default()).await;
+        let _ = gws_api
+            .delete("gw-np-delay", &DeleteParams::default())
+            .await;
     }
 }
