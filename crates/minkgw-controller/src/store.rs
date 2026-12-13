@@ -89,6 +89,11 @@ pub struct ConfigStore {
     /// status from that state (see `triggers`). Publishing after the write is
     /// what makes a dependent reconcile see the new state; there are no timed requeues.
     pub events: broadcast::Sender<(u64, Event)>,
+    /// Gateways currently blocked on a retryable static-address conflict
+    /// (ClusterIP already allocated by another Service or colliding foreign Service),
+    /// mapped to `(observed_generation, consecutive_attempts)`. Used for
+    /// exponential backoff and to wake Gateways on Service deletions.
+    pub static_address_conflicts: DashMap<NamespacedName, (i64, u32)>,
 }
 
 /// How many events a slow subscriber may fall behind before it is told it
@@ -207,6 +212,7 @@ impl ConfigStore {
             event_seq: AtomicU64::new(0),
             event_publish_lock: std::sync::Mutex::new(()),
             events: broadcast::channel(EVENT_CAPACITY).0,
+            static_address_conflicts: DashMap::new(),
         }
     }
 

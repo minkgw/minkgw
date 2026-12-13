@@ -307,6 +307,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     name: name.to_string(),
                 };
                 store.gateway_tls.remove(&key);
+                store.static_address_conflicts.remove(&key);
                 match store.remove_and_notify(&store.gateways, &key) {
                     Some((_, gone)) => {
                         let old_auth = store::auth_backend_names(&gone.listeners);

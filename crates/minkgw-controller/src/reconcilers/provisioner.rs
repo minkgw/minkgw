@@ -33,7 +33,7 @@ use k8s_openapi::api::policy::v1::{PodDisruptionBudget, PodDisruptionBudgetSpec}
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta, OwnerReference};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-use kube::api::{Api, DeleteParams, Patch, PatchParams, PostParams, Preconditions};
+use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions};
 
 use crate::gateway_types::{Gateway, GatewayAddress};
 use crate::status::{api_code, with_write_timeout};
@@ -46,7 +46,7 @@ pub const REPLICAS_HANDOFF_FIELD_MANAGER: &str = "minkgw-provisioner-replicas-ha
 /// `FIELD_MANAGER` never takes SSA ownership of immutable `spec.clusterIP`.
 pub const SERVICE_CREATE_FIELD_MANAGER: &str = "minkgw-provisioner-service-create";
 const MAX_REPLICAS_HANDOFF_ATTEMPTS: usize = 3;
-const MAX_SERVICE_APPLY_ATTEMPTS: usize = 3;
+const MAX_SERVICE_APPLY_ATTEMPTS: usize = 5;
 /// Labels identifying the Gateway an object belongs to.
 pub const LABEL_GATEWAY_NAME: &str = "gateway.minkgw.dev/name";
 pub const LABEL_GATEWAY_NAMESPACE: &str = "gateway.minkgw.dev/namespace";
@@ -558,8 +558,8 @@ pub enum ProvisionError {
     MissingDeploymentResourceVersion { namespace: String, name: String },
     #[error("dataplane Service {namespace}/{name} is missing uid or resourceVersion preconditions")]
     MissingServicePreconditions { namespace: String, name: String },
-    #[error("{0}")]
-    AddressNotUsable(String),
+    #[error("{message}")]
+    AddressNotUsable { message: String, retryable: bool },
 }
 
 /// The Gateway-owned copy of the controller's gRPC TLS Secret: only the three
@@ -1641,12 +1641,23 @@ async fn apply_deployment(
     unreachable!("apply_deployment loop returns on success or final error")
 }
 
-fn is_static_address_api_rejection(err: &kube::Error) -> Option<String> {
+struct StaticAddressRejection {
+    message: String,
+    retryable: bool,
+}
+
+fn is_static_address_api_rejection(err: &kube::Error) -> Option<StaticAddressRejection> {
     match err {
         kube::Error::Api(ae) if ae.code == 422 => {
             let lower = ae.message.to_ascii_lowercase();
             if lower.contains("clusterip") || lower.contains("loadbalancerip") {
-                Some(ae.message.clone())
+                let retryable = lower.contains("already allocated")
+                    || lower.contains("already in use")
+                    || lower.contains("in use");
+                Some(StaticAddressRejection {
+                    message: ae.message.clone(),
+                    retryable,
+                })
             } else {
                 None
             }
@@ -1655,7 +1666,339 @@ fn is_static_address_api_rejection(err: &kube::Error) -> Option<String> {
     }
 }
 
+fn service_holds_cluster_ip(svc: &Service, wanted: std::net::IpAddr) -> bool {
+    let Some(spec) = svc.spec.as_ref() else {
+        return false;
+    };
+    if spec
+        .cluster_ip
+        .as_deref()
+        .filter(|ip| !ip.is_empty() && *ip != "None")
+        .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
+        == Some(wanted)
+    {
+        return true;
+    }
+    spec.cluster_ips.as_ref().is_some_and(|ips| {
+        ips.iter().any(|raw| {
+            !raw.is_empty() && raw != "None" && raw.parse::<std::net::IpAddr>().ok() == Some(wanted)
+        })
+    })
+}
+
+fn has_service_create_manager(meta: &ObjectMeta) -> bool {
+    meta.managed_fields.as_ref().is_some_and(|entries| {
+        entries
+            .iter()
+            .any(|entry| entry.manager.as_deref() == Some(SERVICE_CREATE_FIELD_MANAGER))
+    })
+}
+
+fn has_apply_manager(meta: &ObjectMeta, manager: &str) -> bool {
+    meta.managed_fields.as_ref().is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            entry.manager.as_deref() == Some(manager)
+                && entry.operation.as_deref() == Some("Apply")
+                && entry.subresource.as_deref().unwrap_or("").is_empty()
+        })
+    })
+}
+
+fn required_service_rv<'a>(
+    meta: &'a ObjectMeta,
+    ns: &str,
+    svc_name: &str,
+) -> Result<&'a str, ProvisionError> {
+    meta.resource_version
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| ProvisionError::MissingServicePreconditions {
+            namespace: ns.to_string(),
+            name: svc_name.to_string(),
+        })
+}
+
+fn required_service_preconditions(
+    meta: &ObjectMeta,
+    ns: &str,
+    svc_name: &str,
+) -> Result<(String, String), ProvisionError> {
+    let uid = meta.uid.clone().filter(|v| !v.is_empty()).ok_or_else(|| {
+        ProvisionError::MissingServicePreconditions {
+            namespace: ns.to_string(),
+            name: svc_name.to_string(),
+        }
+    })?;
+    let rv = meta
+        .resource_version
+        .clone()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| ProvisionError::MissingServicePreconditions {
+            namespace: ns.to_string(),
+            name: svc_name.to_string(),
+        })?;
+    Ok((uid, rv))
+}
+
+async fn apply_ssa_with_rv(
+    services: &Api<Service>,
+    svc_name: &str,
+    ssa_svc: &Service,
+    rv: &str,
+    pp: &PatchParams,
+) -> Result<Service, kube::Error> {
+    let mut patch_obj = ssa_svc.clone();
+    patch_obj.metadata.resource_version = Some(rv.to_string());
+    with_write_timeout(
+        "Gateway Service apply",
+        services.patch(svc_name, pp, &Patch::Apply(patch_obj)),
+    )
+    .await
+}
+
+async fn drop_service_create_manager(
+    services: &Api<Service>,
+    ns: &str,
+    svc_name: &str,
+    live: &Service,
+) -> Result<Service, ProvisionError> {
+    if !has_service_create_manager(&live.metadata) {
+        return Ok(live.clone());
+    }
+    let rv = required_service_rv(&live.metadata, ns, svc_name)?;
+    let kept: Vec<_> = live
+        .metadata
+        .managed_fields
+        .iter()
+        .flatten()
+        .filter(|entry| entry.manager.as_deref() != Some(SERVICE_CREATE_FIELD_MANAGER))
+        .cloned()
+        .collect();
+    let patch = serde_json::json!({
+        "metadata": {
+            "resourceVersion": rv,
+            "managedFields": kept,
+        }
+    });
+    let merge_pp = PatchParams::default();
+    Ok(with_write_timeout(
+        "Gateway Service managedFields prune",
+        services.patch(svc_name, &merge_pp, &Patch::Merge(patch)),
+    )
+    .await?)
+}
+
+async fn handoff_existing_service_and_patch(
+    services: &Api<Service>,
+    ns: &str,
+    svc_name: &str,
+    ssa_svc: &Service,
+    existing: &Service,
+    rv: &str,
+    pp: &PatchParams,
+) -> Result<Service, ProvisionError> {
+    if !has_service_create_manager(&existing.metadata) {
+        return Ok(apply_ssa_with_rv(services, svc_name, ssa_svc, rv, pp).await?);
+    }
+    if has_apply_manager(&existing.metadata, FIELD_MANAGER) {
+        let dropped = drop_service_create_manager(services, ns, svc_name, existing).await?;
+        let dropped_rv = required_service_rv(&dropped.metadata, ns, svc_name)?;
+        return Ok(apply_ssa_with_rv(services, svc_name, ssa_svc, dropped_rv, pp).await?);
+    }
+    let applied = apply_ssa_with_rv(services, svc_name, ssa_svc, rv, pp).await?;
+    let dropped = drop_service_create_manager(services, ns, svc_name, &applied).await?;
+    let dropped_rv = required_service_rv(&dropped.metadata, ns, svc_name)?;
+    Ok(apply_ssa_with_rv(services, svc_name, ssa_svc, dropped_rv, pp).await?)
+}
+
+enum CreateServiceOutcome {
+    Ready(Box<Service>),
+    RetryLoop,
+}
+
+async fn create_and_handoff_service(
+    services: &Api<Service>,
+    ns: &str,
+    svc_name: &str,
+    desired: &Service,
+    ssa_svc: &Service,
+    pp: &PatchParams,
+    allow_409_retry: bool,
+) -> Result<CreateServiceOutcome, ProvisionError> {
+    let create_pp = PostParams {
+        field_manager: Some(SERVICE_CREATE_FIELD_MANAGER.into()),
+        ..Default::default()
+    };
+    let created = match with_write_timeout(
+        "Gateway Service create",
+        services.create(&create_pp, desired),
+    )
+    .await
+    {
+        Ok(svc) => svc,
+        Err(e) if allow_409_retry && api_code(&e) == Some(409) => {
+            return Ok(CreateServiceOutcome::RetryLoop);
+        }
+        Err(e) => {
+            if let Some(rej) = is_static_address_api_rejection(&e) {
+                return Err(ProvisionError::AddressNotUsable {
+                    message: rej.message,
+                    retryable: rej.retryable,
+                });
+            }
+            return Err(e.into());
+        }
+    };
+
+    let rv1 = required_service_rv(&created.metadata, ns, svc_name)?;
+    let applied = match apply_ssa_with_rv(services, svc_name, ssa_svc, rv1, pp).await {
+        Ok(svc) => svc,
+        Err(e) if matches!(api_code(&e), Some(404 | 409 | 412)) => {
+            return Ok(CreateServiceOutcome::RetryLoop);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let dropped = match drop_service_create_manager(services, ns, svc_name, &applied).await {
+        Ok(svc) => svc,
+        Err(ProvisionError::Kube(ref e)) if matches!(api_code(e), Some(404 | 409 | 412)) => {
+            return Ok(CreateServiceOutcome::RetryLoop);
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(CreateServiceOutcome::Ready(Box::new(dropped)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn restore_previous_static_service(
+    services: &Api<Service>,
+    ns: &str,
+    svc_name: &str,
+    gw: &GatewayRef,
+    desired: &Service,
+    ssa_svc: &Service,
+    previous_ip: &str,
+    pp: &PatchParams,
+) {
+    let mut restore_desired = desired.clone();
+    if let Some(spec) = restore_desired.spec.as_mut() {
+        spec.cluster_ip = Some(previous_ip.to_string());
+    }
+    match create_and_handoff_service(services, ns, svc_name, &restore_desired, ssa_svc, pp, false)
+        .await
+    {
+        Ok(CreateServiceOutcome::Ready(_)) => {
+            log::info!(
+                "Gateway {}/{}: restored previous static ClusterIP {previous_ip} on Service {ns}/{svc_name} after failed replacement",
+                gw.namespace,
+                gw.name
+            );
+        }
+        Ok(CreateServiceOutcome::RetryLoop) => {
+            log::warn!(
+                "Gateway {}/{}: concurrent modification while restoring previous static ClusterIP {previous_ip} on Service {ns}/{svc_name}",
+                gw.namespace,
+                gw.name
+            );
+        }
+        Err(restore_err) => {
+            log::warn!(
+                "Gateway {}/{}: failed to restore previous static ClusterIP {previous_ip} on Service {ns}/{svc_name}: {restore_err}",
+                gw.namespace,
+                gw.name
+            );
+        }
+    }
+}
+
+async fn ensure_static_cluster_ip_allocatable(
+    client: &kube::Client,
+    services: &Api<Service>,
+    ns: &str,
+    svc_name: &str,
+    gw: &GatewayRef,
+    desired: &Service,
+    wanted_ip_str: &str,
+) -> Result<(), ProvisionError> {
+    if let Ok(wanted_ip) = wanted_ip_str.parse::<std::net::IpAddr>() {
+        let all_services: Api<Service> = Api::all(client.clone());
+        match with_write_timeout(
+            "Cluster Services list",
+            all_services.list(&ListParams::default()),
+        )
+        .await
+        {
+            Ok(list) => {
+                for other in &list.items {
+                    let other_ns = other.metadata.namespace.as_deref().unwrap_or("");
+                    let other_name = other.metadata.name.as_deref().unwrap_or("");
+                    if other_ns == ns && other_name == svc_name {
+                        continue;
+                    }
+                    if service_holds_cluster_ip(other, wanted_ip) {
+                        return Err(ProvisionError::AddressNotUsable {
+                            message: format!(
+                                "static ClusterIP {wanted_ip_str} is already allocated to Service {other_ns}/{other_name}"
+                            ),
+                            retryable: true,
+                        });
+                    }
+                }
+            }
+            Err(e) if api_code(&e) == Some(403) => {
+                log::warn!(
+                    "Gateway {}/{}: cluster Service list forbidden ({e}); proceeding with dry-run preflight",
+                    gw.namespace,
+                    gw.name
+                );
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    let mut probe_spec = desired.spec.clone().unwrap_or_default();
+    probe_spec.selector = None;
+    let probe = Service {
+        metadata: ObjectMeta {
+            generate_name: Some("minkgw-ip-probe-".into()),
+            namespace: Some(ns.to_string()),
+            ..Default::default()
+        },
+        spec: Some(probe_spec),
+        ..Default::default()
+    };
+    let dry_pp = PostParams {
+        dry_run: true,
+        field_manager: Some(SERVICE_CREATE_FIELD_MANAGER.into()),
+    };
+    match with_write_timeout(
+        "Gateway Service static IP preflight",
+        services.create(&dry_pp, &probe),
+    )
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) if api_code(&e) == Some(403) => {
+            log::warn!(
+                "Gateway {}/{}: static ClusterIP preflight dry-run forbidden ({e}); proceeding with guarded replacement",
+                gw.namespace,
+                gw.name
+            );
+            Ok(())
+        }
+        Err(e) => {
+            if let Some(rej) = is_static_address_api_rejection(&e) {
+                return Err(ProvisionError::AddressNotUsable {
+                    message: rej.message,
+                    retryable: rej.retryable,
+                });
+            }
+            Err(e.into())
+        }
+    }
+}
+
 async fn apply_service(
+    client: &kube::Client,
     services: &Api<Service>,
     ns: &str,
     svc_name: &str,
@@ -1667,22 +2010,62 @@ async fn apply_service(
     let desired_cluster_ip = desired.spec.as_ref().and_then(|s| s.cluster_ip.clone());
 
     let Some(wanted_ip_str) = desired_cluster_ip else {
-        return match with_write_timeout(
+        let applied = match with_write_timeout(
             "Gateway Service apply",
-            services.patch(svc_name, pp, &Patch::Apply(desired)),
+            services.patch(svc_name, pp, &Patch::Apply(desired.clone())),
         )
         .await
         {
-            Ok(svc) => Ok(svc),
+            Ok(svc) => svc,
             Err(e) if !gw.static_addresses.is_empty() => {
-                if let Some(msg) = is_static_address_api_rejection(&e) {
-                    Err(ProvisionError::AddressNotUsable(msg))
-                } else {
-                    Err(e.into())
+                if let Some(rej) = is_static_address_api_rejection(&e) {
+                    return Err(ProvisionError::AddressNotUsable {
+                        message: rej.message,
+                        retryable: rej.retryable,
+                    });
                 }
+                return Err(e.into());
             }
-            Err(e) => Err(e.into()),
+            Err(e) => return Err(e.into()),
         };
+
+        if !has_service_create_manager(&applied.metadata) {
+            return Ok(applied);
+        }
+
+        let mut live = applied;
+        for attempt in 0..MAX_SERVICE_APPLY_ATTEMPTS {
+            let dropped = match drop_service_create_manager(services, ns, svc_name, &live).await {
+                Ok(svc) => svc,
+                Err(ProvisionError::Kube(ref e))
+                    if matches!(api_code(e), Some(404 | 409 | 412))
+                        && attempt + 1 < MAX_SERVICE_APPLY_ATTEMPTS =>
+                {
+                    live =
+                        with_write_timeout("Gateway Service get", services.get(svc_name)).await?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let rv = required_service_rv(&dropped.metadata, ns, svc_name)?;
+            match apply_ssa_with_rv(services, svc_name, &desired, rv, pp).await {
+                Ok(svc) => return Ok(svc),
+                Err(e)
+                    if matches!(api_code(&e), Some(404 | 409 | 412))
+                        && attempt + 1 < MAX_SERVICE_APPLY_ATTEMPTS =>
+                {
+                    live =
+                        with_write_timeout("Gateway Service get", services.get(svc_name)).await?;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        return Ok(with_write_timeout(
+            "Gateway Service apply",
+            services.patch(svc_name, pp, &Patch::Apply(desired)),
+        )
+        .await?);
     };
 
     let wanted_ip = wanted_ip_str.parse::<std::net::IpAddr>().ok();
@@ -1694,44 +2077,58 @@ async fn apply_service(
     for attempt in 0..MAX_SERVICE_APPLY_ATTEMPTS {
         let existing =
             with_write_timeout("Gateway Service get", services.get_opt(svc_name)).await?;
+        let mut previous_ip: Option<String> = None;
+
         if let Some(existing) = existing {
-            let existing_ip = existing
+            if !is_controlled_by_gateway(&existing.metadata, gw) {
+                return Err(ProvisionError::AddressNotUsable {
+                    message: format!(
+                        "Service {ns}/{svc_name} is not owned by Gateway {}/{} and cannot be managed for static ClusterIP {wanted_ip_str}",
+                        gw.namespace, gw.name
+                    ),
+                    retryable: true,
+                });
+            }
+            let (uid, rv) = required_service_preconditions(&existing.metadata, ns, svc_name)?;
+            let existing_ip_str = existing
                 .spec
                 .as_ref()
                 .and_then(|s| s.cluster_ip.as_deref())
                 .filter(|ip| !ip.is_empty() && *ip != "None")
+                .map(ToOwned::to_owned);
+            let existing_ip = existing_ip_str
+                .as_deref()
                 .and_then(|ip| ip.parse::<std::net::IpAddr>().ok());
+
             if existing_ip.is_some() && existing_ip == wanted_ip {
-                return Ok(with_write_timeout(
-                    "Gateway Service apply",
-                    services.patch(svc_name, pp, &Patch::Apply(ssa_svc)),
+                match handoff_existing_service_and_patch(
+                    services, ns, svc_name, &ssa_svc, &existing, &rv, pp,
                 )
-                .await?);
+                .await
+                {
+                    Ok(svc) => return Ok(svc),
+                    Err(ProvisionError::Kube(ref e))
+                        if matches!(api_code(e), Some(404 | 409 | 412))
+                            && attempt + 1 < MAX_SERVICE_APPLY_ATTEMPTS =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
-            if !is_controlled_by_gateway(&existing.metadata, gw) {
-                return Err(ProvisionError::AddressNotUsable(format!(
-                    "Service {ns}/{svc_name} is not owned by Gateway {}/{} and cannot be recreated for static ClusterIP {wanted_ip_str}",
-                    gw.namespace, gw.name
-                )));
-            }
-            let uid = existing
-                .metadata
-                .uid
-                .clone()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| ProvisionError::MissingServicePreconditions {
-                    namespace: ns.to_string(),
-                    name: svc_name.to_string(),
-                })?;
-            let rv = existing
-                .metadata
-                .resource_version
-                .clone()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| ProvisionError::MissingServicePreconditions {
-                    namespace: ns.to_string(),
-                    name: svc_name.to_string(),
-                })?;
+
+            ensure_static_cluster_ip_allocatable(
+                client,
+                services,
+                ns,
+                svc_name,
+                gw,
+                &desired,
+                &wanted_ip_str,
+            )
+            .await?;
+
+            previous_ip = existing_ip_str;
             let dp = DeleteParams::default().preconditions(Preconditions {
                 uid: Some(uid),
                 resource_version: Some(rv),
@@ -1750,32 +2147,29 @@ async fn apply_service(
             }
         }
 
-        let create_pp = PostParams {
-            field_manager: Some(SERVICE_CREATE_FIELD_MANAGER.into()),
-            ..Default::default()
-        };
-        match with_write_timeout(
-            "Gateway Service create",
-            services.create(&create_pp, &desired),
+        match create_and_handoff_service(
+            services,
+            ns,
+            svc_name,
+            &desired,
+            &ssa_svc,
+            pp,
+            attempt + 1 < MAX_SERVICE_APPLY_ATTEMPTS,
         )
         .await
         {
-            Ok(_) => {
-                return Ok(with_write_timeout(
-                    "Gateway Service apply",
-                    services.patch(svc_name, pp, &Patch::Apply(ssa_svc)),
-                )
-                .await?);
-            }
-            Err(e) if api_code(&e) == Some(409) && attempt + 1 < MAX_SERVICE_APPLY_ATTEMPTS => {
-                continue;
-            }
-            Err(e) => {
-                if let Some(msg) = is_static_address_api_rejection(&e) {
-                    return Err(ProvisionError::AddressNotUsable(msg));
+            Ok(CreateServiceOutcome::Ready(svc)) => return Ok(*svc),
+            Ok(CreateServiceOutcome::RetryLoop) => continue,
+            Err(err @ ProvisionError::AddressNotUsable { .. }) => {
+                if let Some(prev_ip) = previous_ip.as_deref() {
+                    restore_previous_static_service(
+                        services, ns, svc_name, gw, &desired, &ssa_svc, prev_ip, pp,
+                    )
+                    .await;
                 }
-                return Err(e.into());
+                return Err(err);
             }
+            Err(e) => return Err(e),
         }
     }
 
@@ -1798,7 +2192,7 @@ pub async fn apply(
 
     let svc_name = service_object_name(&gw.name, &gw.uid);
     let services: Api<Service> = Api::namespaced(client.clone(), ns);
-    let svc = apply_service(&services, ns, &svc_name, gw, tpl, &pp).await?;
+    let svc = apply_service(client, &services, ns, &svc_name, gw, tpl, &pp).await?;
 
     if let Some(source_name) = &tpl.grpc_tls_secret {
         let source: Api<Secret> = Api::namespaced(client.clone(), &tpl.controller_namespace);
@@ -4741,14 +5135,21 @@ mod tests {
         #[derive(Clone, Debug)]
         enum SvcAction {
             Get,
+            ListAll,
             Create {
                 field_manager: String,
                 cluster_ip: Option<String>,
+                dry_run: bool,
             },
             Patch {
                 field_manager: String,
+                rv: Option<String>,
                 cluster_ip: Option<String>,
                 load_balancer_ip: Option<String>,
+            },
+            MergeManagedFields {
+                rv: Option<String>,
+                managers: Vec<String>,
             },
             Delete {
                 uid: Option<String>,
@@ -4759,7 +5160,10 @@ mod tests {
         #[derive(Default)]
         struct MockState {
             live_svc: Option<serde_json::Value>,
+            competing_svcs: Vec<serde_json::Value>,
             next_create_status_err: Option<(u16, String)>,
+            next_dry_run_err: Option<(u16, String)>,
+            next_patch_swap_svc: Option<serde_json::Value>,
             service_actions: Vec<SvcAction>,
             other_resource_writes: Vec<String>,
             next_rv: u64,
@@ -4789,6 +5193,11 @@ mod tests {
                 let uri = req.uri().clone();
                 let path = uri.path().to_string();
                 let query = uri.query().unwrap_or("").to_string();
+                let is_merge_patch = req
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.contains("merge-patch"));
                 let body_bytes = req.into_body().collect_bytes().await.unwrap();
 
                 let field_manager = query
@@ -4796,6 +5205,30 @@ mod tests {
                     .find_map(|kv| kv.strip_prefix("fieldManager="))
                     .unwrap_or("")
                     .to_string();
+                let dry_run = query.split('&').any(|kv| kv == "dryRun=All");
+
+                if path == "/api/v1/services" && method == http::Method::GET {
+                    let mut st = state_cb.lock().unwrap();
+                    st.service_actions.push(SvcAction::ListAll);
+                    let mut items = st.competing_svcs.clone();
+                    if let Some(live) = st.live_svc.clone() {
+                        items.push(live);
+                    }
+                    return Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "apiVersion": "v1",
+                                    "kind": "ServiceList",
+                                    "items": items
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap(),
+                    );
+                }
 
                 if path.contains("/services") {
                     let mut st = state_cb.lock().unwrap();
@@ -4834,9 +5267,36 @@ mod tests {
                             .and_then(|v| v.as_str())
                             .map(ToOwned::to_owned);
                         st.service_actions.push(SvcAction::Create {
-                            field_manager,
+                            field_manager: field_manager.clone(),
                             cluster_ip: cip,
+                            dry_run,
                         });
+                        if dry_run {
+                            if let Some((code, msg)) = st.next_dry_run_err.take() {
+                                return Ok(http::Response::builder()
+                                    .status(code)
+                                    .header("content-type", "application/json")
+                                    .body(Body::from(
+                                        serde_json::to_vec(&serde_json::json!({
+                                            "kind": "Status",
+                                            "apiVersion": "v1",
+                                            "status": "Failure",
+                                            "reason": "Invalid",
+                                            "message": msg,
+                                            "code": code
+                                        }))
+                                        .unwrap(),
+                                    ))
+                                    .unwrap());
+                            }
+                            val["metadata"]["name"] = serde_json::json!("minkgw-ip-probe-dryrun");
+                            val["metadata"]["uid"] = serde_json::json!("dryrun-uid");
+                            return Ok(http::Response::builder()
+                                .status(201)
+                                .header("content-type", "application/json")
+                                .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                                .unwrap());
+                        }
                         if let Some((code, msg)) = st.next_create_status_err.take() {
                             return Ok(http::Response::builder()
                                 .status(code)
@@ -4858,6 +5318,11 @@ mod tests {
                         val["metadata"]["uid"] = serde_json::json!("svc-uid-1");
                         val["metadata"]["resourceVersion"] =
                             serde_json::json!(st.next_rv.to_string());
+                        val["metadata"]["managedFields"] = serde_json::json!([{
+                            "manager": field_manager,
+                            "operation": "Update",
+                            "apiVersion": "v1"
+                        }]);
                         st.live_svc = Some(val.clone());
                         return Ok(http::Response::builder()
                             .status(201)
@@ -4868,6 +5333,87 @@ mod tests {
 
                     if method == http::Method::PATCH {
                         let val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                        let patch_rv = val
+                            .pointer("/metadata/resourceVersion")
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned);
+
+                        if let Some(swapped) = st.next_patch_swap_svc.take() {
+                            st.live_svc = Some(swapped);
+                            return Ok(http::Response::builder()
+                                .status(409)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "kind": "Status",
+                                        "apiVersion": "v1",
+                                        "status": "Failure",
+                                        "reason": "Conflict",
+                                        "message": "Operation cannot be fulfilled on services: resourceVersion conflict",
+                                        "code": 409
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap());
+                        }
+
+                        if let Some(ref want_rv) = patch_rv {
+                            let cur_rv = st
+                                .live_svc
+                                .as_ref()
+                                .and_then(|o| o.pointer("/metadata/resourceVersion"))
+                                .and_then(|v| v.as_str());
+                            if cur_rv != Some(want_rv.as_str()) {
+                                return Ok(http::Response::builder()
+                                    .status(409)
+                                    .header("content-type", "application/json")
+                                    .body(Body::from(
+                                        serde_json::to_vec(&serde_json::json!({
+                                            "kind": "Status",
+                                            "apiVersion": "v1",
+                                            "status": "Failure",
+                                            "reason": "Conflict",
+                                            "message": "stale resourceVersion",
+                                            "code": 409
+                                        }))
+                                        .unwrap(),
+                                    ))
+                                    .unwrap());
+                            }
+                        }
+
+                        if is_merge_patch {
+                            let mut resp_obj = st.live_svc.clone().unwrap_or_else(|| val.clone());
+                            let mf = val
+                                .pointer("/metadata/managedFields")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!([]));
+                            let managers: Vec<String> = mf
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|e| {
+                                    e.get("manager")
+                                        .and_then(|m| m.as_str())
+                                        .map(ToOwned::to_owned)
+                                })
+                                .collect();
+                            st.service_actions.push(SvcAction::MergeManagedFields {
+                                rv: patch_rv,
+                                managers,
+                            });
+                            resp_obj["metadata"]["managedFields"] = mf;
+                            st.next_rv += 1;
+                            resp_obj["metadata"]["resourceVersion"] =
+                                serde_json::json!(st.next_rv.to_string());
+                            st.live_svc = Some(resp_obj.clone());
+                            return Ok(http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Body::from(serde_json::to_vec(&resp_obj).unwrap()))
+                                .unwrap());
+                        }
+
                         let cip = val
                             .pointer("/spec/clusterIP")
                             .and_then(|v| v.as_str())
@@ -4877,7 +5423,8 @@ mod tests {
                             .and_then(|v| v.as_str())
                             .map(ToOwned::to_owned);
                         st.service_actions.push(SvcAction::Patch {
-                            field_manager,
+                            field_manager: field_manager.clone(),
+                            rv: patch_rv,
                             cluster_ip: cip,
                             load_balancer_ip: lb_ip,
                         });
@@ -4888,6 +5435,23 @@ mod tests {
                         if let Some(lb) = val.pointer("/spec/loadBalancerIP") {
                             resp_obj["spec"]["loadBalancerIP"] = lb.clone();
                         }
+                        let mut mf = resp_obj
+                            .pointer("/metadata/managedFields")
+                            .and_then(|m| m.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        if !mf.iter().any(|e| {
+                            e.get("manager").and_then(|m| m.as_str())
+                                == Some(field_manager.as_str())
+                                && e.get("operation").and_then(|o| o.as_str()) == Some("Apply")
+                        }) {
+                            mf.push(serde_json::json!({
+                                "manager": field_manager,
+                                "operation": "Apply",
+                                "apiVersion": "v1"
+                            }));
+                        }
+                        resp_obj["metadata"]["managedFields"] = serde_json::Value::Array(mf);
                         st.next_rv += 1;
                         resp_obj["metadata"]["resourceVersion"] =
                             serde_json::json!(st.next_rv.to_string());
@@ -4977,20 +5541,39 @@ mod tests {
 
         let client = kube::Client::new(svc_fn, "infra");
 
-        // 1. 422 mentioning clusterIP maps to AddressNotUsable and performs no Deployment writes.
+        // 1. 422 mentioning clusterIP out-of-range maps to non-retryable AddressNotUsable with no Deployment writes.
         state.lock().unwrap().next_create_status_err = Some((
             422,
             "Service \"gw\" is invalid: spec.clusterIPs[0]: Invalid value: \"198.51.100.1\": provided IP is not in the valid range".into(),
         ));
         let err = apply(&client, &g, &t).await.unwrap_err();
-        assert!(matches!(err, ProvisionError::AddressNotUsable(ref m) if m.contains("clusterIP")));
+        assert!(matches!(
+            err,
+            ProvisionError::AddressNotUsable { ref message, retryable: false }
+                if message.contains("clusterIP")
+        ));
         assert!(
             state.lock().unwrap().other_resource_writes.is_empty(),
             "failed static Service apply must not provision Deployment/PDB/HPA"
         );
         state.lock().unwrap().service_actions.clear();
 
-        // 2. Unrelated 422 (not mentioning clusterIP/loadBalancerIP) remains ProvisionError::Kube.
+        // 2. 422 "already allocated" maps to retryable AddressNotUsable.
+        state.lock().unwrap().next_create_status_err = Some((
+            422,
+            "Service \"gw\" is invalid: spec.clusterIPs: provided IP is already allocated".into(),
+        ));
+        let err = apply(&client, &g, &t).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ProvisionError::AddressNotUsable {
+                retryable: true,
+                ..
+            }
+        ));
+        state.lock().unwrap().service_actions.clear();
+
+        // 3. Unrelated 422 (not mentioning clusterIP/loadBalancerIP) remains ProvisionError::Kube.
         state.lock().unwrap().next_create_status_err = Some((
             422,
             "Service is invalid: spec.ports[0]: invalid port".into(),
@@ -4999,56 +5582,12 @@ mod tests {
         assert!(matches!(err, ProvisionError::Kube(_)));
         state.lock().unwrap().service_actions.clear();
 
-        // 3. Initial create uses SERVICE_CREATE_FIELD_MANAGER with clusterIP, then SSA PATCH with FIELD_MANAGER and cluster_ip == None.
+        // 4. Initial create uses SERVICE_CREATE_FIELD_MANAGER, RV-guarded SSA PATCH with FIELD_MANAGER (cluster_ip == None),
+        //    and RV-guarded merge patch dropping SERVICE_CREATE_FIELD_MANAGER from managedFields.
         let svc = apply(&client, &g, &t).await.unwrap();
         assert_eq!(
-            svc.spec.unwrap().cluster_ip.as_deref(),
+            svc.spec.as_ref().unwrap().cluster_ip.as_deref(),
             Some("10.43.250.10")
-        );
-        {
-            let st = state.lock().unwrap();
-            assert_eq!(st.service_actions.len(), 3);
-            assert!(matches!(st.service_actions[0], SvcAction::Get));
-            assert!(matches!(
-                &st.service_actions[1],
-                SvcAction::Create { field_manager, cluster_ip }
-                    if field_manager == SERVICE_CREATE_FIELD_MANAGER
-                        && cluster_ip.as_deref() == Some("10.43.250.10")
-            ));
-            assert!(matches!(
-                &st.service_actions[2],
-                SvcAction::Patch { field_manager, cluster_ip, .. }
-                    if field_manager == FIELD_MANAGER && cluster_ip.is_none()
-            ));
-            assert_eq!(st.other_resource_writes.len(), 1);
-        }
-        state.lock().unwrap().service_actions.clear();
-        state.lock().unwrap().other_resource_writes.clear();
-
-        // 4. Subsequent reconcile with matching ClusterIP skips create/delete and SSA-patches with cluster_ip == None.
-        apply(&client, &g, &t).await.unwrap();
-        {
-            let st = state.lock().unwrap();
-            assert_eq!(st.service_actions.len(), 2);
-            assert!(matches!(st.service_actions[0], SvcAction::Get));
-            assert!(matches!(
-                &st.service_actions[1],
-                SvcAction::Patch { field_manager, cluster_ip, .. }
-                    if field_manager == FIELD_MANAGER && cluster_ip.is_none()
-            ));
-        }
-        state.lock().unwrap().service_actions.clear();
-        state.lock().unwrap().other_resource_writes.clear();
-
-        // 5. Changing static ClusterIP deletes owned Service with UID+RV preconditions and recreates with new IP.
-        g.static_addresses = vec![RequestedStaticAddress {
-            value: "10.43.250.11".into(),
-            ip: "10.43.250.11".parse().unwrap(),
-        }];
-        let recreated = apply(&client, &g, &t).await.unwrap();
-        assert_eq!(
-            recreated.spec.unwrap().cluster_ip.as_deref(),
-            Some("10.43.250.11")
         );
         {
             let st = state.lock().unwrap();
@@ -5056,23 +5595,258 @@ mod tests {
             assert!(matches!(st.service_actions[0], SvcAction::Get));
             assert!(matches!(
                 &st.service_actions[1],
-                SvcAction::Delete { uid, rv }
-                    if uid.as_deref() == Some("svc-uid-1") && rv.is_some()
+                SvcAction::Create { field_manager, cluster_ip, dry_run: false }
+                    if field_manager == SERVICE_CREATE_FIELD_MANAGER
+                        && cluster_ip.as_deref() == Some("10.43.250.10")
             ));
             assert!(matches!(
                 &st.service_actions[2],
-                SvcAction::Create { cluster_ip, .. }
-                    if cluster_ip.as_deref() == Some("10.43.250.11")
+                SvcAction::Patch { field_manager, rv, cluster_ip, .. }
+                    if field_manager == FIELD_MANAGER && rv.is_some() && cluster_ip.is_none()
             ));
             assert!(matches!(
                 &st.service_actions[3],
-                SvcAction::Patch { cluster_ip, .. } if cluster_ip.is_none()
+                SvcAction::MergeManagedFields { rv, managers }
+                    if rv.is_some() && managers == &vec![FIELD_MANAGER.to_string()]
+            ));
+            assert!(!has_service_create_manager(&svc.metadata));
+            assert!(has_apply_manager(&svc.metadata, FIELD_MANAGER));
+            assert_eq!(st.other_resource_writes.len(), 1);
+        }
+        state.lock().unwrap().service_actions.clear();
+        state.lock().unwrap().other_resource_writes.clear();
+
+        // 5. Subsequent reconcile with matching ClusterIP skips create/delete/merge and uses RV-guarded SSA PATCH.
+        apply(&client, &g, &t).await.unwrap();
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.service_actions.len(), 2);
+            assert!(matches!(st.service_actions[0], SvcAction::Get));
+            assert!(matches!(
+                &st.service_actions[1],
+                SvcAction::Patch { field_manager, rv, cluster_ip, .. }
+                    if field_manager == FIELD_MANAGER && rv.is_some() && cluster_ip.is_none()
             ));
         }
         state.lock().unwrap().service_actions.clear();
         state.lock().unwrap().other_resource_writes.clear();
 
-        // 6. Foreign Service (not owned by Gateway) with mismatched ClusterIP returns AddressNotUsable without deleting.
+        // 6. Replacement to 10.43.250.11 when a competing Service already holds it:
+        //    pre-flight catches the conflict WITHOUT deleting the working 10.43.250.10 Service.
+        {
+            let mut st = state.lock().unwrap();
+            st.competing_svcs = vec![serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": { "name": "other-svc", "namespace": "other-ns" },
+                "spec": { "clusterIP": "10.43.250.11", "clusterIPs": ["10.43.250.11"] }
+            })];
+        }
+        g.static_addresses = vec![RequestedStaticAddress {
+            value: "10.43.250.11".into(),
+            ip: "10.43.250.11".parse().unwrap(),
+        }];
+        let err = apply(&client, &g, &t).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ProvisionError::AddressNotUsable {
+                retryable: true,
+                ..
+            }
+        ));
+        {
+            let st = state.lock().unwrap();
+            assert!(
+                !st.service_actions
+                    .iter()
+                    .any(|a| matches!(a, SvcAction::Delete { .. }))
+            );
+            assert!(matches!(st.service_actions[0], SvcAction::Get));
+            assert!(matches!(st.service_actions[1], SvcAction::ListAll));
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/spec/clusterIP")
+                    .and_then(|v| v.as_str()),
+                Some("10.43.250.10")
+            );
+        }
+        state.lock().unwrap().service_actions.clear();
+
+        // 7. Out-of-range dry-run rejection before delete retains working 10.43.250.10 Service.
+        state.lock().unwrap().competing_svcs.clear();
+        state.lock().unwrap().next_dry_run_err = Some((
+            422,
+            "Service is invalid: spec.clusterIPs: provided IP is not in the valid range".into(),
+        ));
+        let err = apply(&client, &g, &t).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ProvisionError::AddressNotUsable {
+                retryable: false,
+                ..
+            }
+        ));
+        {
+            let st = state.lock().unwrap();
+            assert!(
+                !st.service_actions
+                    .iter()
+                    .any(|a| matches!(a, SvcAction::Delete { .. }))
+            );
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/spec/clusterIP")
+                    .and_then(|v| v.as_str()),
+                Some("10.43.250.10")
+            );
+        }
+        state.lock().unwrap().service_actions.clear();
+
+        // 8. TOCTOU race: pre-flight passes, then POST fails with 422 already allocated -> restores 10.43.250.10!
+        state.lock().unwrap().next_create_status_err = Some((
+            422,
+            "Service is invalid: spec.clusterIPs: provided IP is already allocated".into(),
+        ));
+        let err = apply(&client, &g, &t).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ProvisionError::AddressNotUsable {
+                retryable: true,
+                ..
+            }
+        ));
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/spec/clusterIP")
+                    .and_then(|v| v.as_str()),
+                Some("10.43.250.10")
+            );
+            assert!(matches!(
+                st.service_actions.last().unwrap(),
+                SvcAction::MergeManagedFields { managers, .. } if managers == &vec![FIELD_MANAGER.to_string()]
+            ));
+        }
+        state.lock().unwrap().service_actions.clear();
+
+        // 9. Once conflict clears, changing static ClusterIP runs preflight, deletes owned Service with UID+RV, and recreates on 10.43.250.11.
+        let recreated = apply(&client, &g, &t).await.unwrap();
+        assert_eq!(
+            recreated.spec.unwrap().cluster_ip.as_deref(),
+            Some("10.43.250.11")
+        );
+        {
+            let st = state.lock().unwrap();
+            assert!(
+                st.service_actions
+                    .iter()
+                    .any(|a| matches!(a, SvcAction::ListAll))
+            );
+            assert!(
+                st.service_actions
+                    .iter()
+                    .any(|a| matches!(a, SvcAction::Create { dry_run: true, .. }))
+            );
+            assert!(st.service_actions.iter().any(|a| matches!(
+                a,
+                SvcAction::Delete { uid, rv } if uid.as_deref() == Some("svc-uid-1") && rv.is_some()
+            )));
+            assert!(st.service_actions.iter().any(|a| matches!(
+                a,
+                SvcAction::Create { cluster_ip, dry_run: false, .. }
+                    if cluster_ip.as_deref() == Some("10.43.250.11")
+            )));
+        }
+        state.lock().unwrap().service_actions.clear();
+        state.lock().unwrap().other_resource_writes.clear();
+
+        // 10. Race between GET and PATCH when live Service is swapped to a foreign Service:
+        //     409 Conflict triggers retry GET which catches foreign ownership and aborts without mutation.
+        let foreign_same_ip = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": expected_svc_name,
+                "namespace": "infra",
+                "uid": "foreign-svc-uid",
+                "resourceVersion": "901"
+            },
+            "spec": {
+                "clusterIP": "10.43.250.11",
+                "selector": { "app": "foreign" },
+                "ports": [{ "port": 9000, "protocol": "TCP" }]
+            }
+        });
+        state.lock().unwrap().next_patch_swap_svc = Some(foreign_same_ip.clone());
+        let err = apply(&client, &g, &t).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ProvisionError::AddressNotUsable {
+                retryable: true,
+                ..
+            }
+        ));
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/metadata/ownerReferences"),
+                None,
+                "foreign Service must never receive Gateway ownerReferences"
+            );
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/spec/ports/0/port")
+                    .and_then(|v| v.as_i64()),
+                Some(9000)
+            );
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/spec/selector/app")
+                    .and_then(|v| v.as_str()),
+                Some("foreign")
+            );
+        }
+        state.lock().unwrap().service_actions.clear();
+
+        // 11. Unowned foreign Service at the generated name WITH matching IP returns AddressNotUsable with ONLY a GET.
+        let err = apply(&client, &g, &t).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ProvisionError::AddressNotUsable {
+                retryable: true,
+                ..
+            }
+        ));
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.service_actions.len(), 1);
+            assert!(matches!(st.service_actions[0], SvcAction::Get));
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/spec/ports/0/port")
+                    .and_then(|v| v.as_i64()),
+                Some(9000)
+            );
+        }
+        state.lock().unwrap().service_actions.clear();
+
+        // 12. Foreign Service (not owned by Gateway) with mismatched ClusterIP returns AddressNotUsable without deleting.
         state.lock().unwrap().live_svc = Some(serde_json::json!({
             "apiVersion": "v1",
             "kind": "Service",
@@ -5092,7 +5866,13 @@ mod tests {
             "spec": { "clusterIP": "10.43.0.77" }
         }));
         let err = apply(&client, &g, &t).await.unwrap_err();
-        assert!(matches!(err, ProvisionError::AddressNotUsable(_)));
+        assert!(matches!(
+            err,
+            ProvisionError::AddressNotUsable {
+                retryable: true,
+                ..
+            }
+        ));
         {
             let st = state.lock().unwrap();
             assert_eq!(st.service_actions.len(), 1);
@@ -5101,7 +5881,54 @@ mod tests {
         }
         state.lock().unwrap().service_actions.clear();
 
-        // 7. LoadBalancer static IP uses a single SSA PATCH without GET/DELETE.
+        // 13. Crash recovery: owned Service with leftover SERVICE_CREATE_FIELD_MANAGER drops it before returning.
+        state.lock().unwrap().live_svc = Some(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": expected_svc_name,
+                "namespace": "infra",
+                "uid": "svc-uid-1",
+                "resourceVersion": "100",
+                "ownerReferences": [{
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "name": g.name,
+                    "uid": g.uid,
+                    "controller": true
+                }],
+                "managedFields": [
+                    { "manager": SERVICE_CREATE_FIELD_MANAGER, "operation": "Update" },
+                    { "manager": FIELD_MANAGER, "operation": "Apply" }
+                ]
+            },
+            "spec": { "clusterIP": "10.43.250.11" }
+        }));
+        let recovered = apply(&client, &g, &t).await.unwrap();
+        assert!(!has_service_create_manager(&recovered.metadata));
+        assert!(has_apply_manager(&recovered.metadata, FIELD_MANAGER));
+        state.lock().unwrap().service_actions.clear();
+        state.lock().unwrap().other_resource_writes.clear();
+
+        // 14. Static -> dynamic transition preserves ClusterIP and completes in one SSA PATCH.
+        g.static_addresses.clear();
+        let dyn_svc = apply(&client, &g, &t).await.unwrap();
+        assert_eq!(
+            dyn_svc.spec.unwrap().cluster_ip.as_deref(),
+            Some("10.43.250.11")
+        );
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.service_actions.len(), 1);
+            assert!(matches!(
+                &st.service_actions[0],
+                SvcAction::Patch { field_manager, cluster_ip, .. }
+                    if field_manager == FIELD_MANAGER && cluster_ip.is_none()
+            ));
+        }
+        state.lock().unwrap().service_actions.clear();
+
+        // 15. LoadBalancer static IP uses a single SSA PATCH without GET/DELETE.
         t.service_type = "LoadBalancer".into();
         g.static_addresses = vec![RequestedStaticAddress {
             value: "192.0.2.50".into(),
@@ -5113,7 +5940,7 @@ mod tests {
             assert_eq!(st.service_actions.len(), 1);
             assert!(matches!(
                 &st.service_actions[0],
-                SvcAction::Patch { field_manager, cluster_ip, load_balancer_ip }
+                SvcAction::Patch { field_manager, cluster_ip, load_balancer_ip, .. }
                     if field_manager == FIELD_MANAGER
                         && cluster_ip.is_none()
                         && load_balancer_ip.as_deref() == Some("192.0.2.50")
