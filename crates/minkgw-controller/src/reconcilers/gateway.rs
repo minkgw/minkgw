@@ -4528,6 +4528,538 @@ mlMFuOUI1YNH4Hyldg8G3cWE
     }
 
     #[tokio::test]
+    async fn reconcile_gateway_restored_service_watch_events_preserve_uid_and_recover() {
+        use crate::gateway_types::{GatewayAddress, GatewaySpec, GatewayStatus, Listener};
+        use crate::reconcilers::provisioner::ServiceReplacementState;
+        use crate::store::{GatewayClassState, ServiceKey};
+        use kube::client::Body;
+        use minkgw_types::BackendEndpoint;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct WatchApiState {
+            live_svc: Option<serde_json::Value>,
+            gw_status: Option<serde_json::Value>,
+            deletes: usize,
+            real_posts: usize,
+            next_rv: u64,
+            next_uid: u64,
+        }
+
+        let mut tpl = super::super::provisioner::DataplaneTemplate::from_env();
+        tpl.service_type = "ClusterIP".into();
+        tpl.grpc_tls_secret = None;
+        tpl.pdb_enabled = false;
+        tpl.manage_replicas = true;
+
+        let gw_uid = "gw-watch-loop-uid";
+        let expected_svc_name = super::super::provisioner::service_object_name("gw", gw_uid);
+
+        let api_state = Arc::new(Mutex::new(WatchApiState::default()));
+        let api_state_cb = Arc::clone(&api_state);
+        let svc_name_cb = expected_svc_name.clone();
+
+        let svc_fn = tower::service_fn(move |req: http::Request<Body>| {
+            let api_state_cb = Arc::clone(&api_state_cb);
+            let svc_name_cb = svc_name_cb.clone();
+            async move {
+                let method = req.method().clone();
+                let uri = req.uri().clone();
+                let path = uri.path().to_string();
+                let query = uri.query().unwrap_or("").to_string();
+                let is_merge_patch = req
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.contains("merge-patch"));
+                let body_bytes = req.into_body().collect_bytes().await.unwrap();
+                let field_manager = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("fieldManager="))
+                    .unwrap_or("")
+                    .to_string();
+                let dry_run = query.split('&').any(|kv| kv == "dryRun=All");
+
+                let mut st = api_state_cb.lock().unwrap();
+                if path == "/api/v1/services" && method == http::Method::GET {
+                    let items: Vec<_> = st.live_svc.clone().into_iter().collect();
+                    return Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "apiVersion": "v1",
+                                    "kind": "ServiceList",
+                                    "items": items
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap(),
+                    );
+                }
+
+                if path.ends_with(&format!("/services/{svc_name_cb}"))
+                    && method == http::Method::GET
+                {
+                    return match st.live_svc.clone() {
+                        Some(obj) => Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&obj).unwrap()))
+                            .unwrap()),
+                        None => Ok(http::Response::builder()
+                            .status(404)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Failure",
+                                    "reason": "NotFound",
+                                    "code": 404
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap()),
+                    };
+                }
+
+                if path.ends_with("/services") && method == http::Method::POST {
+                    let mut val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                    if dry_run {
+                        val["metadata"]["name"] = serde_json::json!("minkgw-ip-probe-dryrun");
+                        val["metadata"]["uid"] = serde_json::json!("dryrun-uid");
+                        return Ok(http::Response::builder()
+                            .status(201)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                            .unwrap());
+                    }
+                    st.real_posts += 1;
+                    let has_port_82 = val
+                        .pointer("/spec/ports")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|ports| {
+                            ports
+                                .iter()
+                                .any(|p| p.get("port").and_then(|x| x.as_i64()) == Some(82))
+                        });
+                    if val.pointer("/metadata/name").and_then(|v| v.as_str()) == Some(&svc_name_cb)
+                        && has_port_82
+                    {
+                        return Ok(http::Response::builder()
+                            .status(403)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Failure",
+                                    "reason": "Forbidden",
+                                    "message": "services forbidden: port 82 denied",
+                                    "code": 403
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap());
+                    }
+                    st.next_rv += 1;
+                    st.next_uid += 1;
+                    val["metadata"]["uid"] = serde_json::json!(format!("svc-uid-{}", st.next_uid));
+                    val["metadata"]["resourceVersion"] = serde_json::json!(st.next_rv.to_string());
+                    val["metadata"]["managedFields"] = serde_json::json!([{
+                        "manager": field_manager,
+                        "operation": "Update",
+                        "apiVersion": "v1"
+                    }]);
+                    st.live_svc = Some(val.clone());
+                    return Ok(http::Response::builder()
+                        .status(201)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                        .unwrap());
+                }
+
+                if path.ends_with(&format!("/services/{svc_name_cb}"))
+                    && method == http::Method::PATCH
+                {
+                    let val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                    let mut resp_obj = st.live_svc.clone().unwrap_or_else(|| val.clone());
+                    if is_merge_patch {
+                        resp_obj["metadata"]["managedFields"] = val
+                            .pointer("/metadata/managedFields")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!([]));
+                    } else {
+                        if let Some(ports) = val.pointer("/spec/ports") {
+                            resp_obj["spec"]["ports"] = ports.clone();
+                        }
+                        let mut mf = resp_obj
+                            .pointer("/metadata/managedFields")
+                            .and_then(|m| m.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        if !mf.iter().any(|e| {
+                            e.get("manager").and_then(|m| m.as_str())
+                                == Some(field_manager.as_str())
+                        }) {
+                            mf.push(serde_json::json!({
+                                "manager": field_manager,
+                                "operation": "Apply",
+                                "apiVersion": "v1"
+                            }));
+                        }
+                        resp_obj["metadata"]["managedFields"] = serde_json::Value::Array(mf);
+                    }
+                    st.next_rv += 1;
+                    resp_obj["metadata"]["resourceVersion"] =
+                        serde_json::json!(st.next_rv.to_string());
+                    st.live_svc = Some(resp_obj.clone());
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&resp_obj).unwrap()))
+                        .unwrap());
+                }
+
+                if path.ends_with(&format!("/services/{svc_name_cb}"))
+                    && method == http::Method::DELETE
+                {
+                    st.deletes += 1;
+                    st.live_svc = None;
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&serde_json::json!({
+                                "kind": "Status",
+                                "apiVersion": "v1",
+                                "status": "Success"
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap());
+                }
+
+                if path.ends_with("/gateways/gw/status") && method == http::Method::PATCH {
+                    let mut val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                    st.gw_status = val.get("status").cloned();
+                    val["spec"] = serde_json::json!({
+                        "gatewayClassName": "minkgw",
+                        "listeners": []
+                    });
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                        .unwrap());
+                }
+
+                if path.contains("/poddisruptionbudgets")
+                    || path.contains("/horizontalpodautoscalers")
+                {
+                    if method == http::Method::GET {
+                        return Ok(http::Response::builder()
+                            .status(404)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Failure",
+                                    "reason": "NotFound",
+                                    "code": 404
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap());
+                    }
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body_bytes))
+                        .unwrap());
+                }
+
+                Ok(http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body_bytes))
+                    .unwrap())
+            }
+        });
+
+        let client = kube::Client::new(svc_fn, "infra");
+        let store = Arc::new(ConfigStore::new());
+        store.gateway_classes.insert(
+            "minkgw".into(),
+            GatewayClassState {
+                accepted: true,
+                generation: 1,
+            },
+        );
+        let gw_key = NamespacedName {
+            namespace: "infra".into(),
+            name: "gw".into(),
+        };
+        store
+            .compiled_fingerprint
+            .store(1, std::sync::atomic::Ordering::Release);
+        store.set_compiled_slice(&gw_key, 1);
+        assert!(store.record_applied("dp-1", gw_key.clone(), 1));
+        store.endpoints.insert(
+            ServiceKey {
+                namespace: "infra".into(),
+                name: expected_svc_name.clone(),
+                port: 80,
+            },
+            vec![BackendEndpoint {
+                address: "10.0.0.5".into(),
+                port: 80,
+            }],
+        );
+        let ctx = Arc::new(ReconcileContext {
+            store: Arc::clone(&store),
+            client,
+        });
+
+        let mk_gw =
+            |generation: i64, ip: &str, ports: &[u16], status_json: Option<serde_json::Value>| {
+                let status: Option<GatewayStatus> =
+                    status_json.map(|v| serde_json::from_value(v).unwrap());
+                Arc::new(Gateway {
+                    metadata: kube::api::ObjectMeta {
+                        name: Some("gw".into()),
+                        namespace: Some("infra".into()),
+                        uid: Some(gw_uid.into()),
+                        generation: Some(generation),
+                        ..Default::default()
+                    },
+                    spec: GatewaySpec {
+                        gateway_class_name: "minkgw".into(),
+                        listeners: ports
+                            .iter()
+                            .map(|&port| Listener {
+                                name: format!("p{port}"),
+                                port,
+                                protocol: "UDP".into(),
+                                ..Default::default()
+                            })
+                            .collect(),
+                        addresses: vec![GatewayAddress {
+                            type_: Some("IPAddress".into()),
+                            value: ip.into(),
+                        }],
+                        infrastructure: None,
+                        tls: None,
+                        allowed_listeners: None,
+                    },
+                    status,
+                })
+            };
+
+        // 1. Gen 1 (10.96.0.41, ports 80/81) creates svc-uid-1 and publishes Programmed=True at gen 1.
+        let act1 = reconcile_gateway_with_template(
+            mk_gw(1, "10.96.0.41", &[80, 81], None),
+            Arc::clone(&ctx),
+            &tpl,
+        )
+        .await
+        .unwrap();
+        assert_eq!(act1, Action::await_change());
+        assert!(store.service_replacements.is_empty());
+        let gen1_status = {
+            let st = api_state.lock().unwrap();
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/metadata/uid")
+                    .and_then(|v| v.as_str()),
+                Some("svc-uid-1")
+            );
+            let gs = st.gw_status.clone().unwrap();
+            let prog = gs
+                .pointer("/conditions")
+                .and_then(|c| c.as_array())
+                .unwrap()
+                .iter()
+                .find(|c| c.get("type").and_then(|t| t.as_str()) == Some("Programmed"))
+                .unwrap();
+            assert_eq!(prog.get("status").and_then(|v| v.as_str()), Some("True"));
+            assert_eq!(
+                prog.get("observedGeneration").and_then(|v| v.as_i64()),
+                Some(1)
+            );
+            gs
+        };
+
+        // 2. Gen 2 (10.96.0.44, ports 80/82): real POST returns 403 -> rollback restores 10.96.0.41
+        //    (ports 80/81) as svc-uid-2, updates status to Programmed=False/NoResources at gen 2,
+        //    and returns Action::requeue(30s).
+        let act2 = reconcile_gateway_with_template(
+            mk_gw(2, "10.96.0.44", &[80, 82], Some(gen1_status)),
+            Arc::clone(&ctx),
+            &tpl,
+        )
+        .await
+        .unwrap();
+        assert_eq!(act2, Action::requeue(Duration::from_secs(30)));
+        let gen2_status = {
+            let mut st = api_state.lock().unwrap();
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/metadata/uid")
+                    .and_then(|v| v.as_str()),
+                Some("svc-uid-2")
+            );
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/spec/clusterIP")
+                    .and_then(|v| v.as_str()),
+                Some("10.96.0.41")
+            );
+            let gs = st.gw_status.clone().unwrap();
+            let prog = gs
+                .pointer("/conditions")
+                .and_then(|c| c.as_array())
+                .unwrap()
+                .iter()
+                .find(|c| c.get("type").and_then(|t| t.as_str()) == Some("Programmed"))
+                .unwrap();
+            assert_eq!(prog.get("status").and_then(|v| v.as_str()), Some("False"));
+            assert_eq!(
+                prog.get("reason").and_then(|v| v.as_str()),
+                Some("NoResources")
+            );
+            assert_eq!(
+                prog.get("observedGeneration").and_then(|v| v.as_i64()),
+                Some(2)
+            );
+            st.deletes = 0;
+            st.real_posts = 0;
+            gs
+        };
+
+        // 3. Own Service event (`service::forget`) and 5 watch-triggered reconciles at gen 2 must NOT
+        //    clear RestoredBackoff or delete/recreate svc-uid-2 during backoff.
+        super::super::service::forget(&store, "infra", &expected_svc_name);
+        let gw_key = NamespacedName {
+            namespace: "infra".into(),
+            name: "gw".into(),
+        };
+        assert!(store.service_replacements.contains_key(&gw_key));
+        for _ in 0..5 {
+            let cur_status = api_state.lock().unwrap().gw_status.clone();
+            let act_watch = reconcile_gateway_with_template(
+                mk_gw(2, "10.96.0.44", &[80, 82], cur_status),
+                Arc::clone(&ctx),
+                &tpl,
+            )
+            .await
+            .unwrap();
+            assert_ne!(act_watch, Action::await_change());
+            assert_ne!(act_watch, Action::requeue(Duration::from_secs(1)));
+            assert!(matches!(
+                store.service_replacements.get(&gw_key).as_deref(),
+                Some(ServiceReplacementState::RestoredBackoff {
+                    restored_uid,
+                    attempts: 1,
+                    ..
+                }) if restored_uid == "svc-uid-2"
+            ));
+        }
+        {
+            let st = api_state.lock().unwrap();
+            assert_eq!(st.deletes, 0);
+            assert_eq!(st.real_posts, 0);
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/metadata/uid")
+                    .and_then(|v| v.as_str()),
+                Some("svc-uid-2")
+            );
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/spec/clusterIP")
+                    .and_then(|v| v.as_str()),
+                Some("10.96.0.41")
+            );
+            let gs = st.gw_status.as_ref().unwrap();
+            let prog = gs
+                .pointer("/conditions")
+                .and_then(|c| c.as_array())
+                .unwrap()
+                .iter()
+                .find(|c| c.get("type").and_then(|t| t.as_str()) == Some("Programmed"))
+                .unwrap();
+            assert_eq!(prog.get("status").and_then(|v| v.as_str()), Some("False"));
+            assert_eq!(
+                prog.get("reason").and_then(|v| v.as_str()),
+                Some("NoResources")
+            );
+            assert_eq!(
+                prog.get("observedGeneration").and_then(|v| v.as_i64()),
+                Some(2)
+            );
+        }
+
+        // 4. Gen 3 drops denied port 82 while keeping 10.96.0.44 -> recovers immediately during backoff!
+        let act3 = reconcile_gateway_with_template(
+            mk_gw(3, "10.96.0.44", &[80, 81], Some(gen2_status)),
+            Arc::clone(&ctx),
+            &tpl,
+        )
+        .await
+        .unwrap();
+        assert_eq!(act3, Action::await_change());
+        assert!(store.service_replacements.is_empty());
+        {
+            let st = api_state.lock().unwrap();
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/spec/clusterIP")
+                    .and_then(|v| v.as_str()),
+                Some("10.96.0.44")
+            );
+            assert_eq!(
+                st.gw_status
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/addresses/0/value")
+                    .and_then(|v| v.as_str()),
+                Some("10.96.0.44")
+            );
+            let prog = st
+                .gw_status
+                .as_ref()
+                .unwrap()
+                .pointer("/conditions")
+                .and_then(|c| c.as_array())
+                .unwrap()
+                .iter()
+                .find(|c| c.get("type").and_then(|t| t.as_str()) == Some("Programmed"))
+                .unwrap();
+            assert_eq!(prog.get("status").and_then(|v| v.as_str()), Some("True"));
+            assert_eq!(
+                prog.get("observedGeneration").and_then(|v| v.as_i64()),
+                Some(3)
+            );
+        }
+    }
+
+    #[tokio::test]
     #[ignore = "requires MINKGW_TEST_APISERVER_URL and Gateway API CRDs"]
     async fn real_apiserver_static_cluster_ip_review_scenarios() {
         use crate::gateway_types::{GatewayInfrastructure, Listener};
