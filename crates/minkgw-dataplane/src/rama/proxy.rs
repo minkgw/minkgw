@@ -16,7 +16,9 @@ use rama::Service;
 use rama::error::BoxError;
 use rama::extensions::ExtensionsRef;
 use rama::http::body::util::{BodyExt, Full};
-use rama::http::header::{CONNECTION, CONTENT_LENGTH, HOST, UPGRADE, X_FORWARDED_FOR, X_REAL_IP};
+use rama::http::header::{
+    CONNECTION, CONTENT_LENGTH, HOST, TE, TRANSFER_ENCODING, UPGRADE, X_FORWARDED_FOR, X_REAL_IP,
+};
 use rama::http::io::upgrade::handle_upgrade;
 use rama::http::{
     Body, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, StreamingBody,
@@ -760,9 +762,10 @@ impl ProxyService {
         let is_upgrade = req.version() <= Version::HTTP_11
             && req
                 .headers()
-                .get(CONNECTION)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| {
+                .get_all(CONNECTION)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .any(|v| {
                     v.split(',')
                         .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
                 })
@@ -781,6 +784,9 @@ impl ProxyService {
         let version = parts.version;
         let uri = parts.uri;
         let mut headers = parts.headers;
+
+        let h2_upstream = matches!(plan.protocol, BackendProtocol::Grpc | BackendProtocol::H2c);
+        strip_hop_by_hop_headers(&mut headers, is_upgrade && !h2_upstream, h2_upstream);
 
         // Headers the backend sees: forwarded-for, host rewrite and the
         // route's mutations, applied once; retries reuse the result.
@@ -818,11 +824,9 @@ impl ProxyService {
                 return Ok(status_response(StatusCode::PAYLOAD_TOO_LARGE));
             }
             if buf.has_trailers() {
-                headers.remove(rama::http::header::TRANSFER_ENCODING);
+                headers.remove(TRANSFER_ENCODING);
                 headers.remove(CONTENT_LENGTH);
-            } else if headers
-                .remove(rama::http::header::TRANSFER_ENCODING)
-                .is_some()
+            } else if headers.remove(TRANSFER_ENCODING).is_some()
                 && let Ok(len_val) = HeaderValue::from_str(&buf.bytes.len().to_string())
             {
                 headers.insert(CONTENT_LENGTH, len_val);
@@ -850,7 +854,7 @@ impl ProxyService {
                         let trailers = collected.trailers().cloned();
                         let bytes = collected.to_bytes();
                         if trailers.as_ref().is_some_and(|t| !t.is_empty()) {
-                            headers.remove(rama::http::header::TRANSFER_ENCODING);
+                            headers.remove(TRANSFER_ENCODING);
                             headers.remove(CONTENT_LENGTH);
                         }
                         buffered = Some(BufferedBody { bytes, trailers });
@@ -914,7 +918,7 @@ impl ProxyService {
             let (upstream, target) =
                 self.upstream_request(&incoming, attempt_uri, attempt_headers, plan, backend, body);
             match self.attempt(upstream, target, attempt_deadline).await {
-                Ok(resp) => {
+                Ok(mut resp) => {
                     let status = resp.status().as_u16();
                     if let Some(out) = self.outliers.responded(pool, &backend, status) {
                         self.note_ejection(
@@ -931,6 +935,9 @@ impl ProxyService {
                             plan.service_name
                         );
                         continue;
+                    }
+                    if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+                        strip_hop_by_hop_headers(resp.headers_mut(), false, false);
                     }
                     break (resp, attempt_deadline);
                 }
@@ -1125,11 +1132,16 @@ impl ProxyService {
         let ext = req.extensions();
         let mut tls_key: u64 = 0;
         if use_tls {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+
+            let mut hasher = DefaultHasher::new();
             let sni = plan
                 .backend_tls
                 .as_ref()
                 .map(|b| b.hostname.as_ref())
                 .unwrap_or(plan.upstream_sni.as_ref());
+            sni.hash(&mut hasher);
             if !sni.is_empty()
                 && let Ok(host) = Host::try_from(sni)
             {
@@ -1142,22 +1154,28 @@ impl ProxyService {
                     if let Some(verifier) = &view.verifier {
                         ext.insert(RustlsServerCertVerifier(Arc::clone(verifier)));
                     }
-                    tls_key ^= view.key;
+                    1u8.hash(&mut hasher);
+                    view.key.hash(&mut hasher);
                 }
                 None if !plan.upstream_verify => {
                     ext.insert(TlsServerVerify(ServerVerifyMode::Disable));
-                    tls_key ^= 1;
+                    2u8.hash(&mut hasher);
                 }
-                None => {}
+                None => {
+                    3u8.hash(&mut hasher);
+                }
             }
             if let Some(identity) = plan.client_identity.as_ref() {
                 if let Some(auth) = client_auth_for(identity).as_ref() {
                     ext.insert(TlsClientAuth(auth.clone()));
                 }
-                tls_key ^= (Arc::as_ptr(identity) as usize as u64).rotate_left(17);
+                1u8.hash(&mut hasher);
+                (Arc::as_ptr(identity) as usize).hash(&mut hasher);
+            } else {
+                0u8.hash(&mut hasher);
             }
             // Plaintext and TLS never share a key even when nothing else differs.
-            tls_key |= 1 << 63;
+            tls_key = hasher.finish() | (1 << 63);
         }
         (
             req,
@@ -1327,6 +1345,72 @@ fn status_response(status: StatusCode) -> Response {
     resp.headers_mut()
         .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
     resp
+}
+
+const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
+const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
+
+/// Strip RFC 9110 §7.6.1 hop-by-hop headers (plus `Proxy-Connection`) so
+/// downstream `Connection: close` does not poison upstream keep-alive pooling
+/// or emit invalid connection headers on HTTP/2. Framing headers (`Host`,
+/// `Content-Length`, `Transfer-Encoding`) are left to body/framing handling.
+fn strip_hop_by_hop_headers(
+    headers: &mut HeaderMap,
+    preserve_upgrade: bool,
+    preserve_te_trailers: bool,
+) {
+    let mut nominated: Option<Vec<HeaderName>> = None;
+    for value in headers.get_all(CONNECTION) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for token in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            if token.eq_ignore_ascii_case("close")
+                || token.eq_ignore_ascii_case("keep-alive")
+                || token.eq_ignore_ascii_case("connection")
+                || token.eq_ignore_ascii_case("proxy-connection")
+                || token.eq_ignore_ascii_case("te")
+                || token.eq_ignore_ascii_case("upgrade")
+                || token.eq_ignore_ascii_case("host")
+                || token.eq_ignore_ascii_case("content-length")
+                || token.eq_ignore_ascii_case("transfer-encoding")
+            {
+                continue;
+            }
+            if let Ok(name) = HeaderName::from_bytes(token.as_bytes()) {
+                nominated.get_or_insert_with(Vec::new).push(name);
+            }
+        }
+    }
+    if let Some(names) = nominated {
+        for name in names {
+            headers.remove(&name);
+        }
+    }
+
+    headers.remove(CONNECTION);
+    if preserve_upgrade {
+        headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+    }
+    headers.remove(KEEP_ALIVE);
+    headers.remove(PROXY_CONNECTION);
+    if !preserve_upgrade {
+        headers.remove(UPGRADE);
+    }
+
+    let keep_trailers = preserve_te_trailers
+        && headers
+            .get_all(TE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|raw| {
+                raw.split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("trailers"))
+            });
+    headers.remove(TE);
+    if keep_trailers {
+        headers.insert(TE, HeaderValue::from_static("trailers"));
+    }
 }
 
 #[cfg(test)]
@@ -5651,5 +5735,384 @@ mod tests {
 
         assert_eq!(auth_hits.load(Ordering::SeqCst), 5);
         assert_eq!(backend_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn strip_hop_by_hop_headers_handles_nominated_upgrade_te_and_framing_guards() {
+        // 1. Standard request/response stripping + multi-value Connection nominations + framing guards.
+        let mut h = HeaderMap::new();
+        h.insert(HOST, HeaderValue::from_static("app.example.com"));
+        h.insert(CONTENT_LENGTH, HeaderValue::from_static("5"));
+        h.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        h.append(
+            CONNECTION,
+            HeaderValue::from_static("close, x-hop-a, host, Content-Length, Transfer-Encoding"),
+        );
+        h.append(CONNECTION, HeaderValue::from_static("keep-alive, x-hop-b"));
+        h.insert(KEEP_ALIVE, HeaderValue::from_static("timeout=5"));
+        h.insert(PROXY_CONNECTION, HeaderValue::from_static("keep-alive"));
+        h.insert(TE, HeaderValue::from_static("trailers"));
+        h.insert(UPGRADE, HeaderValue::from_static("websocket"));
+        h.insert("x-hop-a", HeaderValue::from_static("drop-me"));
+        h.insert("x-hop-b", HeaderValue::from_static("drop-me-too"));
+        h.insert("x-request-id", HeaderValue::from_static("keep-me"));
+
+        strip_hop_by_hop_headers(&mut h, false, false);
+
+        assert!(!h.contains_key(CONNECTION));
+        assert!(!h.contains_key(KEEP_ALIVE));
+        assert!(!h.contains_key(PROXY_CONNECTION));
+        assert!(!h.contains_key(TE));
+        assert!(!h.contains_key(UPGRADE));
+        assert!(!h.contains_key("x-hop-a"));
+        assert!(!h.contains_key("x-hop-b"));
+        assert_eq!(
+            h.get(HOST).and_then(|v| v.to_str().ok()),
+            Some("app.example.com")
+        );
+        assert_eq!(
+            h.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+        assert_eq!(
+            h.get(TRANSFER_ENCODING).and_then(|v| v.to_str().ok()),
+            Some("chunked")
+        );
+        assert_eq!(
+            h.get("x-request-id").and_then(|v| v.to_str().ok()),
+            Some("keep-me")
+        );
+
+        // 2. WebSocket / HTTP upgrade normalizes Connection to `upgrade` while stripping Keep-Alive.
+        let mut up = HeaderMap::new();
+        up.insert(CONNECTION, HeaderValue::from_static("keep-alive, Upgrade"));
+        up.insert(KEEP_ALIVE, HeaderValue::from_static("timeout=10"));
+        up.insert(UPGRADE, HeaderValue::from_static("websocket"));
+        strip_hop_by_hop_headers(&mut up, true, false);
+        assert_eq!(
+            up.get(CONNECTION).and_then(|v| v.to_str().ok()),
+            Some("upgrade")
+        );
+        assert_eq!(
+            up.get(UPGRADE).and_then(|v| v.to_str().ok()),
+            Some("websocket")
+        );
+        assert!(!up.contains_key(KEEP_ALIVE));
+
+        // 3. HTTP/2 TE normalization preserves only `trailers`.
+        let mut h2_te = HeaderMap::new();
+        h2_te.insert(TE, HeaderValue::from_static("gzip, Trailers"));
+        strip_hop_by_hop_headers(&mut h2_te, false, true);
+        assert_eq!(
+            h2_te.get(TE).and_then(|v| v.to_str().ok()),
+            Some("trailers")
+        );
+
+        let mut h2_te_no_trailers = HeaderMap::new();
+        h2_te_no_trailers.insert(TE, HeaderValue::from_static("gzip"));
+        strip_hop_by_hop_headers(&mut h2_te_no_trailers, false, true);
+        assert!(!h2_te_no_trailers.contains_key(TE));
+    }
+
+    #[tokio::test]
+    async fn upstream_strips_client_connection_close_reuses_pool_and_strips_response_hop_by_hop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Mutex;
+
+        type HeaderPairs = Vec<(String, String)>;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted_conns = Arc::new(AtomicUsize::new(0));
+        let seen_headers: Arc<Mutex<Vec<HeaderPairs>>> = Arc::new(Mutex::new(Vec::new()));
+        let accepted_bg = Arc::clone(&accepted_conns);
+        let seen_bg = Arc::clone(&seen_headers);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepted_bg.fetch_add(1, Ordering::SeqCst);
+                let seen_conn = Arc::clone(&seen_bg);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    loop {
+                        let header_end = loop {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(pos + 4);
+                            }
+                            let mut chunk = [0u8; 4096];
+                            let n = match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => break None,
+                                Ok(n) => n,
+                            };
+                            buf.extend_from_slice(&chunk[..n]);
+                        };
+                        let Some(end) = header_end else {
+                            break;
+                        };
+                        let raw_head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                        buf.drain(..end);
+
+                        let mut lines = raw_head.split("\r\n");
+                        let req_line = lines.next().unwrap_or_default().to_string();
+                        let mut parsed_headers = Vec::new();
+                        let mut client_asked_close = false;
+                        for line in lines {
+                            if line.is_empty() {
+                                continue;
+                            }
+                            if let Some((name, val)) = line.split_once(':') {
+                                let lower = name.trim().to_ascii_lowercase();
+                                let trimmed = val.trim().to_string();
+                                if lower == "connection"
+                                    && trimmed
+                                        .split(',')
+                                        .any(|t| t.trim().eq_ignore_ascii_case("close"))
+                                {
+                                    client_asked_close = true;
+                                }
+                                parsed_headers.push((lower, trimmed));
+                            }
+                        }
+                        seen_conn.lock().await.push(parsed_headers);
+
+                        let close_after = req_line.contains("/resp-hop") || client_asked_close;
+                        let resp_bytes = if req_line.contains("/resp-hop") {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close, x-resp-hop\r\nX-Resp-Hop: drop\r\nKeep-Alive: timeout=5\r\nProxy-Connection: close\r\nTE: gzip\r\nUpgrade: h2c\r\nX-Upstream-Ok: yes\r\n\r\nok".as_slice()
+                        } else if client_asked_close {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno"
+                                .as_slice()
+                        } else {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Upstream-Ok: yes\r\n\r\nok"
+                                .as_slice()
+                        };
+                        if stream.write_all(resp_bytes).await.is_err()
+                            || stream.flush().await.is_err()
+                        {
+                            break;
+                        }
+                        if close_after {
+                            let _ = stream.shutdown().await;
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let (proxy, plan) = test_proxy_and_plan(addr, None, None, 0, vec![]);
+
+        for path in ["/one", "/two", "/three"] {
+            let req = Request::builder()
+                .method("GET")
+                .version(Version::HTTP_11)
+                .uri(format!("http://app.example.com{path}"))
+                .header("host", "app.example.com")
+                .header("connection", "close, x-hop-secret")
+                .header("x-hop-secret", "secret")
+                .header("keep-alive", "timeout=5")
+                .header("proxy-connection", "close")
+                .header("te", "gzip")
+                .header("upgrade", "h2c")
+                .header("x-e2e-trace", "keep")
+                .body(Body::empty())
+                .unwrap();
+            let resp = proxy.forward(req, &plan, None, None).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body.as_ref(), b"ok");
+        }
+
+        assert_eq!(
+            accepted_conns.load(Ordering::SeqCst),
+            1,
+            "all three downstream Connection: close requests must reuse a single pooled upstream socket"
+        );
+        let captured = seen_headers.lock().await;
+        assert_eq!(captured.len(), 3);
+        for req_headers in captured.iter() {
+            assert!(
+                !req_headers.iter().any(|(k, _)| k == "connection"
+                    || k == "x-hop-secret"
+                    || k == "keep-alive"
+                    || k == "proxy-connection"
+                    || k == "te"
+                    || k == "upgrade"),
+                "hop-by-hop headers leaked upstream: {req_headers:?}"
+            );
+            assert!(
+                req_headers
+                    .iter()
+                    .any(|(k, v)| k == "x-e2e-trace" && v == "keep"),
+                "end-to-end header missing upstream: {req_headers:?}"
+            );
+        }
+        drop(captured);
+
+        // Upstream response hop-by-hop headers must also be stripped before returning downstream.
+        let req_resp_hop = Request::builder()
+            .method("GET")
+            .version(Version::HTTP_11)
+            .uri("http://app.example.com/resp-hop")
+            .header("host", "app.example.com")
+            .header("connection", "close")
+            .body(Body::empty())
+            .unwrap();
+        let resp_hop = proxy.forward(req_resp_hop, &plan, None, None).await;
+        assert_eq!(resp_hop.status(), StatusCode::OK);
+        assert!(!resp_hop.headers().contains_key(CONNECTION));
+        assert!(!resp_hop.headers().contains_key("x-resp-hop"));
+        assert!(!resp_hop.headers().contains_key(KEEP_ALIVE));
+        assert!(!resp_hop.headers().contains_key(PROXY_CONNECTION));
+        assert!(!resp_hop.headers().contains_key(TE));
+        assert!(!resp_hop.headers().contains_key(UPGRADE));
+        assert_eq!(
+            resp_hop
+                .headers()
+                .get("x-upstream-ok")
+                .and_then(|v| v.to_str().ok()),
+            Some("yes")
+        );
+        let body = resp_hop.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), b"ok");
+    }
+
+    #[tokio::test]
+    async fn upstream_request_keys_tls_pool_shards_by_sni_and_verify_mode() {
+        use minkgw_dataplane_core::router::BackendTlsInfo;
+        use minkgw_dataplane_core::tls::generate_self_signed_cert;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (cert_pem, _) = generate_self_signed_cert().unwrap();
+        let chain: Vec<Vec<u8>> = rustls_pemfile::certs(&mut cert_pem.as_bytes())
+            .map(|c| c.unwrap().to_vec())
+            .collect();
+
+        let backend: SocketAddr = "10.0.0.10:443".parse().unwrap();
+        let (proxy, _) = test_proxy_and_plan(backend, None, None, 0, vec![]);
+        let mk_plan = || test_proxy_and_plan(backend, None, None, 0, vec![]).1;
+        let mk_incoming = || Incoming {
+            method: Method::GET,
+            version: Version::HTTP_11,
+            uri: "http://app.example.com/".parse().unwrap(),
+        };
+
+        // 1. Same BackendTLSPolicy CA cert + empty SANs, differing only in SNI hostname.
+        let btls_abc = Arc::new(BackendTlsInfo {
+            ca_certs_der: Arc::new(chain.clone()),
+            hostname: Arc::from("abc.example.com"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        });
+        let btls_other = Arc::new(BackendTlsInfo {
+            ca_certs_der: Arc::new(chain),
+            hostname: Arc::from("other.example.com"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        });
+
+        let mut plan_abc = mk_plan();
+        plan_abc.backend_tls = Some(Arc::clone(&btls_abc));
+        let mut plan_other = mk_plan();
+        plan_other.backend_tls = Some(btls_other);
+
+        let (req_abc_1, target_abc_1) = proxy.upstream_request(
+            &mk_incoming(),
+            "http://app.example.com/".parse().unwrap(),
+            HeaderMap::new(),
+            &plan_abc,
+            backend,
+            Body::empty(),
+        );
+        let (_, target_abc_2) = proxy.upstream_request(
+            &mk_incoming(),
+            "http://app.example.com/".parse().unwrap(),
+            HeaderMap::new(),
+            &plan_abc,
+            backend,
+            Body::empty(),
+        );
+        let (req_other, target_other) = proxy.upstream_request(
+            &mk_incoming(),
+            "http://app.example.com/".parse().unwrap(),
+            HeaderMap::new(),
+            &plan_other,
+            backend,
+            Body::empty(),
+        );
+
+        assert_eq!(target_abc_1, target_abc_2);
+        assert_ne!(
+            target_abc_1.tls_key, target_other.tls_key,
+            "different BackendTLSPolicy SNIs must map to separate TLS pool shards"
+        );
+        assert_eq!(
+            req_abc_1
+                .extensions()
+                .get_ref::<TlsServerName>()
+                .map(|s| s.0.to_string()),
+            Some("abc.example.com".to_string())
+        );
+        assert_eq!(
+            req_other
+                .extensions()
+                .get_ref::<TlsServerName>()
+                .map(|s| s.0.to_string()),
+            Some("other.example.com".to_string())
+        );
+
+        // 2. Plain upstream_tls without BackendTLSPolicy: distinct upstream_sni must differ.
+        let mut plan_sni_a = mk_plan();
+        plan_sni_a.upstream_tls = true;
+        plan_sni_a.upstream_verify = true;
+        plan_sni_a.upstream_sni = Arc::from("a.example.com");
+
+        let mut plan_sni_b = mk_plan();
+        plan_sni_b.upstream_tls = true;
+        plan_sni_b.upstream_verify = true;
+        plan_sni_b.upstream_sni = Arc::from("b.example.com");
+
+        let mut plan_sni_a_noverify = mk_plan();
+        plan_sni_a_noverify.upstream_tls = true;
+        plan_sni_a_noverify.upstream_verify = false;
+        plan_sni_a_noverify.upstream_sni = Arc::from("a.example.com");
+
+        let (_, target_sni_a) = proxy.upstream_request(
+            &mk_incoming(),
+            "http://app.example.com/".parse().unwrap(),
+            HeaderMap::new(),
+            &plan_sni_a,
+            backend,
+            Body::empty(),
+        );
+        let (_, target_sni_b) = proxy.upstream_request(
+            &mk_incoming(),
+            "http://app.example.com/".parse().unwrap(),
+            HeaderMap::new(),
+            &plan_sni_b,
+            backend,
+            Body::empty(),
+        );
+        let (_, target_sni_a_noverify) = proxy.upstream_request(
+            &mk_incoming(),
+            "http://app.example.com/".parse().unwrap(),
+            HeaderMap::new(),
+            &plan_sni_a_noverify,
+            backend,
+            Body::empty(),
+        );
+
+        assert_ne!(
+            target_sni_a.tls_key, target_sni_b.tls_key,
+            "different upstream_sni values must map to separate TLS pool shards"
+        );
+        assert_ne!(
+            target_sni_a.tls_key, target_sni_a_noverify.tls_key,
+            "verified and unverified upstream TLS must map to separate pool shards"
+        );
     }
 }
