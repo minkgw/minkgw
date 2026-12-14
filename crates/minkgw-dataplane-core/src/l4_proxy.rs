@@ -199,14 +199,34 @@ pub fn classify_client_hello(buf: &[u8]) -> ClientHelloPeek {
 /// Peek the ClientHello from a fresh connection without consuming it, waiting
 /// (up to `CLIENT_HELLO_DEADLINE`) for TCP segmentation to deliver all of it.
 ///
+/// Returns `TimedOut` if the peer sends no bytes before the deadline, or
+/// `ClientHelloPeek::Incomplete` if partial bytes arrived without completing
+/// the ClientHello before the deadline.
+///
 /// `TcpStream::readable()` fires immediately while any bytes are queued, so a
 /// short sleep paces the re-peek when no new bytes have arrived.
 pub async fn peek_client_hello(stream: &tokio::net::TcpStream) -> std::io::Result<ClientHelloPeek> {
+    peek_client_hello_within(stream, CLIENT_HELLO_DEADLINE).await
+}
+
+async fn peek_client_hello_within(
+    stream: &tokio::net::TcpStream,
+    budget: std::time::Duration,
+) -> std::io::Result<ClientHelloPeek> {
     let mut buf = vec![0u8; CLIENT_HELLO_PEEK_BUF];
-    let deadline = tokio::time::Instant::now() + CLIENT_HELLO_DEADLINE;
+    let deadline = tokio::time::Instant::now() + budget;
     let mut last_n = 0usize;
     loop {
-        let n = stream.peek(&mut buf).await?;
+        let n = match tokio::time::timeout_at(deadline, stream.peek(&mut buf)).await {
+            Ok(res) => res?,
+            Err(_) if last_n > 0 => return Ok(ClientHelloPeek::Incomplete),
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out waiting for ClientHello",
+                ));
+            }
+        };
         if n == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -214,11 +234,14 @@ pub async fn peek_client_hello(stream: &tokio::net::TcpStream) -> std::io::Resul
             ));
         }
         match classify_client_hello(&buf[..n]) {
-            ClientHelloPeek::Incomplete
-                if n < buf.len() && tokio::time::Instant::now() < deadline =>
-            {
+            ClientHelloPeek::Incomplete if n < buf.len() => {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return Ok(ClientHelloPeek::Incomplete);
+                }
                 if n == last_n {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    let remaining = deadline.saturating_duration_since(now);
+                    tokio::time::sleep(std::time::Duration::from_millis(5).min(remaining)).await;
                 }
                 last_n = n;
             }
@@ -2313,6 +2336,18 @@ mod tests {
     }
 
     fn build_x25519mlkem768_client_hello(hostname: &str) -> Vec<u8> {
+        build_x25519mlkem768_client_hello_with(
+            hostname,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            None,
+        )
+    }
+
+    fn build_x25519mlkem768_client_hello_with(
+        hostname: &str,
+        alpn_protocols: Vec<Vec<u8>>,
+        max_fragment_size: Option<usize>,
+    ) -> Vec<u8> {
         let mut provider = rustls::crypto::aws_lc_rs::default_provider();
         provider.kx_groups = vec![
             rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
@@ -2323,7 +2358,8 @@ mod tests {
             .unwrap()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
-        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        cfg.alpn_protocols = alpn_protocols;
+        cfg.max_fragment_size = max_fragment_size;
         let name = rustls_pki_types::ServerName::try_from(hostname.to_string()).unwrap();
         let mut conn = rustls::ClientConnection::new(Arc::new(cfg), name).unwrap();
         let mut out = Vec::new();
@@ -2640,6 +2676,139 @@ mod tests {
         let mut buf = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Pad: ".to_vec();
         buf.resize(6144, b'a');
         assert_eq!(classify_client_hello(&buf), ClientHelloPeek::NotTls);
+    }
+
+    #[tokio::test]
+    async fn peek_client_hello_times_out_for_silent_peer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let client = tokio::spawn(async move {
+            let _c = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let _ = done_rx.await;
+        });
+
+        let (server, _) = listener.accept().await.unwrap();
+        let started = std::time::Instant::now();
+        let err = peek_client_hello_within(&server, std::time::Duration::from_millis(80))
+            .await
+            .expect_err("silent peer must time out instead of blocking indefinitely");
+        let elapsed = started.elapsed();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(elapsed >= std::time::Duration::from_millis(70));
+        assert!(elapsed < std::time::Duration::from_secs(1));
+        let _ = done_tx.send(());
+        client.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn peek_client_hello_returns_incomplete_for_stalled_partial_client_hello() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hello = build_client_hello("stalled.example.com");
+        let head = hello[..16].to_vec();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let client = tokio::spawn(async move {
+            let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+            c.set_nodelay(true).unwrap();
+            c.write_all(&head).await.unwrap();
+            c.flush().await.unwrap();
+            let _ = done_rx.await;
+        });
+
+        let (server, _) = listener.accept().await.unwrap();
+        let started = std::time::Instant::now();
+        let result = peek_client_hello_within(&server, std::time::Duration::from_millis(80))
+            .await
+            .unwrap();
+        assert_eq!(result, ClientHelloPeek::Incomplete);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let _ = done_tx.send(());
+        client.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn classify_and_peek_real_rustls_multi_record_x25519mlkem768_over_4096_bytes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let alpn_protocols = (0..20)
+            .map(|i| format!("proto-{i:02}-{}", "x".repeat(210)).into_bytes())
+            .collect();
+        let hello = build_x25519mlkem768_client_hello_with(
+            "Multi-PQ.Example.COM",
+            alpn_protocols,
+            Some(1024),
+        );
+        assert!(
+            hello.len() > 4096 && hello.len() < CLIENT_HELLO_PEEK_BUF,
+            "unexpected multi-record rustls ClientHello length {}",
+            hello.len()
+        );
+
+        let mut offset = 0usize;
+        let mut record_count = 0usize;
+        let mut first_record_end = 0usize;
+        while offset < hello.len() {
+            assert_eq!(hello[offset], 0x16);
+            let frag_len = u16::from_be_bytes([hello[offset + 3], hello[offset + 4]]) as usize;
+            offset += 5 + frag_len;
+            record_count += 1;
+            if record_count == 1 {
+                first_record_end = offset;
+            }
+        }
+        assert_eq!(offset, hello.len());
+        assert!(
+            record_count >= 4,
+            "expected multi-record framing from max_fragment_size, got {record_count} records"
+        );
+
+        assert_eq!(
+            classify_client_hello(&hello),
+            ClientHelloPeek::Complete(Some("multi-pq.example.com".to_string()))
+        );
+        assert_eq!(
+            classify_client_hello(&hello[..first_record_end]),
+            ClientHelloPeek::Incomplete
+        );
+        assert_eq!(
+            classify_client_hello(&hello[..4096]),
+            ClientHelloPeek::Incomplete
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let segments: Vec<Vec<u8>> = hello.chunks(1448).map(|c| c.to_vec()).collect();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let client = tokio::spawn(async move {
+            let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+            c.set_nodelay(true).unwrap();
+            for (idx, seg) in segments.iter().enumerate() {
+                if idx > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                c.write_all(seg).await.unwrap();
+                c.flush().await.unwrap();
+            }
+            let _ = done_rx.await;
+        });
+
+        let (mut server, _) = listener.accept().await.unwrap();
+        let result = peek_client_hello(&server).await.unwrap();
+        assert_eq!(
+            result,
+            ClientHelloPeek::Complete(Some("multi-pq.example.com".to_string()))
+        );
+        let mut got = vec![0u8; hello.len()];
+        server.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, hello);
+        let _ = done_tx.send(());
+        client.await.unwrap();
     }
 
     // --- Idle-aware bidirectional copy (B2) ---
