@@ -5,7 +5,7 @@
 - **Status:** Draft
 - **Created:** 2026-12-14
 - **Affected Components:** `minkgw-types`, `minkgw-controller`, `minkgw-dataplane-core`, `minkgw-dataplane`, `deploy/helm`
-- **Schema Impact:** Major bump `3.0.0` → `4.0.0` activated only once both `enforce` and `audit` modes are supported (`GatewayTlsCryptoPolicy` on `CompiledConfig` is fail-closed; prevents `3.x` and incapable `4.x` dataplanes from silently ignoring active algorithm blocks)
+- **Schema Impact:** Major bump `3.0.0` → `4.0.0` in **Phase 1** together with the dataplane capability gate (`has_unsupported_tls_crypto_policy`), preventing already-released `3.0.0` (`v0.7.0`) dataplanes from silently ignoring `GatewayTlsCryptoPolicy` on `CompiledConfig` while supporting independent `enforce` and `audit` rule sets
 
 ---
 
@@ -17,37 +17,37 @@
 - Listener certificates (`Secret`s referenced by `certificateRefs`), frontend mTLS client CAs (`Gateway.spec.tls.frontend`), `BackendTLSPolicy` CA bundles, and Gateway backend client certificates (`Gateway.spec.tls.backend.clientCertificateRef`) stream over `StreamConfig` and hot-swap atomically via `ArcSwap` ([`ReloadableCertResolver::swap_map`](../crates/minkgw-dataplane-core/src/tls.rs), [`PortServerConfigs::store`](../crates/minkgw-dataplane-core/src/tls.rs), [`apply_config`](../crates/minkgw-dataplane-core/src/config_receiver.rs)).
 - Upstream HTTP/1 connection pools shard by TLS policy fingerprint ([`UpstreamTarget::tls_key`](../crates/minkgw-dataplane/src/rama/client.rs), [`ext_authz::tls_fingerprint`](../crates/minkgw-dataplane-core/src/ext_authz.rs)), so a backend TLS change isolates new requests onto fresh TLS connections while in-flight requests drain cleanly.
 
-However, rotating certificates is only **half** of cryptographic agility. When an operator needs to **block a cryptographic algorithm** (for example, deprecating NIST `P-256` / `secp256r1` for compliance or incident response, raising minimum TLS to `1.3`, or transitioning toward post-quantum key exchange like `X25519MLKEM768`) **with zero dataplane downtime**, the current implementation has **five concrete gaps**:
+However, rotating certificates is only **half** of cryptographic agility. When an operator needs to **block a cryptographic algorithm** (for example, deprecating NIST `P-256` / `secp256r1` for compliance or incident response, raising minimum TLS to `1.3`, or prioritizing post-quantum key exchange like `X25519MLKEM768`) **with zero dataplane downtime**, the current implementation has **five concrete gaps**:
 
-### Gap 1: Hardcoded `aws_lc_rs::default_provider()` Across Every TLS Stack Boundary
-- Process-wide defaults are installed once at startup in [`crates/minkgw-dataplane/src/main.rs`](../crates/minkgw-dataplane/src/main.rs) and [`crates/minkgw-controller/src/main.rs`](../crates/minkgw-controller/src/main.rs).
-- Every `ServerConfig`, `ClientConfig`, and verifier builder constructs `rustls::crypto::aws_lc_rs::default_provider()` and hardcodes TLS 1.2 + TLS 1.3 directly:
-  - Frontend HTTPS (no client auth): [`build_reloadable_tls_config`](../crates/minkgw-dataplane-core/src/tls.rs)
-  - Frontend HTTPS (mTLS): [`build_client_cert_verifier`](../crates/minkgw-dataplane-core/src/tls.rs) and [`build_client_auth_tls_config`](../crates/minkgw-dataplane-core/src/tls.rs)
-  - `TLSRoute` Terminate (downstream): [`handle_tls_terminate`](../crates/minkgw-dataplane-core/src/l4_proxy.rs) (also constructs a new `ServerConfig` per connection)
-  - Upstream `TLSRoute` Terminate, `RequestMirror`, and `ext_authz` gRPC: [`build_backend_tls_client_config`](../crates/minkgw-dataplane-core/src/tls.rs)
-  - Upstream HTTP/gRPC via Rama: [`Upstream::new`](../crates/minkgw-dataplane/src/rama/client.rs) (`TlsClientConfig::default_http()`) and [`build_upstream_tls`](../crates/minkgw-dataplane/src/rama/tls.rs)
-- `aws_lc_rs::default_provider()` always enables `SECP256R1` (`P-256`) key exchange and `ECDSA_NISTP256_*` signature schemes. There is no runtime mechanism to disable any key exchange group, signature algorithm, cipher suite, or TLS 1.2.
+### Gap 1: Hardcoded `aws_lc_rs` Provider Defaults Across Every TLS Stack Boundary
+- Process-wide defaults are installed once at startup via `install_default()` in [`crates/minkgw-dataplane/src/main.rs`](../crates/minkgw-dataplane/src/main.rs) and [`crates/minkgw-controller/src/main.rs`](../crates/minkgw-controller/src/main.rs). Note that `ring` is also linked into `minkgw-dataplane` through `rama`'s `ring` Cargo feature, so `main.rs`'s `install_default()` is what currently routes process-default builders to `aws-lc-rs`.
+- Every `ServerConfig`, `ClientConfig`, and verifier builder hardcodes TLS 1.2 + TLS 1.3 and either calls `aws_lc_rs::default_provider()` explicitly or relies on that process default — Phase 2 must replace every one explicitly:
+  - Frontend HTTPS (no client auth): [`build_reloadable_tls_config`](../crates/minkgw-dataplane-core/src/tls.rs) *(process default)*
+  - Frontend HTTPS (mTLS): [`build_client_cert_verifier`](../crates/minkgw-dataplane-core/src/tls.rs) *(explicit `aws_lc_rs::default_provider()`)* and [`build_client_auth_tls_config`](../crates/minkgw-dataplane-core/src/tls.rs) *(process default)*
+  - `TLSRoute` Terminate (downstream): [`handle_tls_terminate`](../crates/minkgw-dataplane-core/src/l4_proxy.rs) *(explicit `aws_lc_rs::default_provider()`, constructed per connection)*
+  - Upstream `TLSRoute` Terminate, `RequestMirror`, and `ext_authz` gRPC: [`build_backend_tls_client_config`](../crates/minkgw-dataplane-core/src/tls.rs) *(explicit `aws_lc_rs::default_provider()`)*
+  - Upstream HTTP/gRPC via Rama: [`Upstream::new`](../crates/minkgw-dataplane/src/rama/client.rs) (`TlsClientConfig::default_http()`, *process default*) and [`build_upstream_tls`](../crates/minkgw-dataplane/src/rama/tls.rs) *(process default via `WebPkiServerVerifier::builder`)*
+- `aws_lc_rs::default_provider()` always enables `SECP256R1` (`P-256`) key exchange and `ECDSA_NISTP256_*` signature schemes, and (because `rustls` is built without `prefer-post-quantum`) places `X25519MLKEM768` **last** in `DEFAULT_KX_GROUPS`. There is no runtime mechanism to disable any key exchange group, signature algorithm, cipher suite, or TLS 1.2.
 
-### Gap 2: Asynchronous Cert Reload & Immutable Default Frontend `ServerConfig`
-- In [`crates/minkgw-dataplane-core/src/bootstrap.rs`](../crates/minkgw-dataplane-core/src/bootstrap.rs), [`FrontendTls`](../crates/minkgw-dataplane-core/src/bootstrap.rs) holds `server_config: Arc<ServerConfig>` constructed once during startup rather than an `ArcSwap<ServerConfig>`.
-- Even worse for enforcement synchronization, [`apply_config`](../crates/minkgw-dataplane-core/src/config_receiver.rs) notifies a separate [`start_tls_cert_hot_reload`](../crates/minkgw-dataplane-core/src/tls.rs) worker thread asynchronously and then immediately advances the applied fingerprint and sends `ReportApplied` without waiting for HTTPS configs to rebuild (and skips rebuilding when `entries.is_empty()`). Also, `Upstream::h2` in [`crates/minkgw-dataplane/src/rama/client.rs`](../crates/minkgw-dataplane/src/rama/client.rs) retains retired target keys indefinitely until broken.
+### Gap 2: Asynchronous Cert Reload, Dual Empty-Entries Gates & Immutable Default `ServerConfig`
+- In [`crates/minkgw-dataplane-core/src/bootstrap.rs`](../crates/minkgw-dataplane-core/src/bootstrap.rs), [`FrontendTls`](../crates/minkgw-dataplane-core/src/bootstrap.rs) holds `server_config: Arc<ServerConfig>` constructed once during startup (with a `P-256` placeholder from [`generate_self_signed_cert`](../crates/minkgw-dataplane-core/src/tls.rs)) rather than an `ArcSwap<ServerConfig>`.
+- Even worse for enforcement synchronization, [`apply_config`](../crates/minkgw-dataplane-core/src/config_receiver.rs) gates writing `TlsCertData` behind `!tls_entries.is_empty()` (`config_receiver.rs:1529-1541`), wakes a separate [`start_tls_cert_hot_reload`](../crates/minkgw-dataplane-core/src/tls.rs) worker (which has a second `entries.is_empty()` skip) asynchronously, and immediately advances the applied fingerprint and sends `ReportApplied` without waiting for HTTPS configs to rebuild. Also, `Upstream::h2` in [`crates/minkgw-dataplane/src/rama/client.rs`](../crates/minkgw-dataplane/src/rama/client.rs) retains retired target keys indefinitely until broken.
 
 ### Gap 3: No X.509 Key-Algorithm or Local-Signing Enforcement — and Why Blocking a CA Does Not Suffice
 - Controller Secret checks in [`crates/minkgw-controller/src/reconcilers/gateway.rs`](../crates/minkgw-controller/src/reconcilers/gateway.rs) only confirm that `tls.crt` and `tls.key` parse as PEM; [`load_certified_key_from_pem`](../crates/minkgw-dataplane-core/src/tls.rs) accepts any key supported by `aws-lc-rs`; [`SanCheckingVerifier`](../crates/minkgw-dataplane-core/src/tls.rs) checks only `SubjectAltName` values.
 - **Why simply removing a CA from `caCertificateRefs` is insufficient:**
-  1. **Key exchange is independent of the CA:** Even when all leaf and CA certs are RSA-4096 or `P-384`, clients and upstreams still negotiate `ECDHE` over `secp256r1` (`P-256`) unless the `CryptoProvider` excludes it.
+  1. **Key exchange is independent of the CA:** Even when all leaf and CA certs are RSA-3072 or `P-384`, clients and upstreams still negotiate `ECDHE` over `secp256r1` (`P-256`) unless the `CryptoProvider` excludes it.
   2. **Mixed-algorithm leaves under one CA:** Public and enterprise CAs (including cert-manager/Vault setups) routinely issue `P-256`, `P-384`, and `RSA` leaf certificates under the same root CA. Removing the root CA breaks compliant peers; keeping it allows `P-256` leaves.
-  3. **No intermediate or trust-anchor key/signature enforcement:** `RootCertStore` + `webpki` verify issuer chains against `WebPkiSupportedAlgorithms::all`, so a `P-384` leaf signed directly by an omitted `P-256` root still validates unless trust anchors and path issuer signatures are also filtered.
+  3. **No intermediate or trust-anchor key/signature enforcement:** `RootCertStore` + `webpki` verify issuer chains against `WebPkiSupportedAlgorithms::all`, so a `P-384` leaf signed directly by an omitted `P-256` root still validates unless trust anchors and verified-path issuer signatures/SPKIs are also constrained.
   4. **Local signing & server/backend-client certs are unchecked:** `caCertificateRefs` does not prevent a Gateway listener `Secret` or `spec.tls.backend.clientCertificateRef` from holding a `P-256` key, nor does a client-cert verifier govern `SigningKey::choose_scheme` for RSA/ECDSA signatures produced by `minkgw` itself.
 
-### Gap 4: No Policy Control Surface, Startup/Failover Ordering, or Unresolved-Policy Isolation
+### Gap 4: No Policy Control Surface, Startup Ordering, or Durable Failover Persistence
 - [`GatewayClassSpec`](../crates/minkgw-controller/src/gateway_types.rs) already defines `parameters_ref: Option<ParametersReference>`, but [`crates/minkgw-controller/src/reconcilers/gateway_class.rs`](../crates/minkgw-controller/src/reconcilers/gateway_class.rs) ignores it and [`GatewayClassState`](../crates/minkgw-controller/src/store.rs) does not store policy state.
-- [`GatewayState`](../crates/minkgw-controller/src/store.rs) does not record `gateway_class_name`, [`promotion.rs`](../crates/minkgw-controller/src/promotion.rs) settles `GatewayClass` in parallel with `ConfigMap` in Stage 0, and [`reconcilers/gateway.rs`](../crates/minkgw-controller/src/reconcilers/gateway.rs) has no distinction between an explicit default policy and an unresolved/deleted class.
+- [`GatewayState`](../crates/minkgw-controller/src/store.rs) does not record `gateway_class_name`, `gc_ctrl` starts without an event stream or `ConfigMap` sync guard ([`crates/minkgw-controller/src/main.rs`](../crates/minkgw-controller/src/main.rs)), [`promotion.rs`](../crates/minkgw-controller/src/promotion.rs) settles `GatewayClass` in parallel with `ConfigMap` in Stage 0, and controller restarts or MIP-0001 cold standbys have no persisted last-known-good policy across leader changes.
 - [`proto/minkgw/v1/config.proto`](../proto/minkgw/v1/config.proto) carries no TLS cryptographic policy message, and [`crates/minkgw-controller/src/compiler.rs`](../crates/minkgw-controller/src/compiler.rs) reads only `listener.tls_cert_refs[0]` (multi-cert support is deferred per §8.2).
 
 ### Gap 5: No Cryptographic Compliance Telemetry or Per-Endpoint Cutover Proof
-- Neither dataplane metrics ([`crates/minkgw-dataplane-core/src/metrics.rs`](../crates/minkgw-dataplane-core/src/metrics.rs)) nor controller metrics ([`crates/minkgw-controller/src/health.rs`](../crates/minkgw-controller/src/health.rs)) report negotiated TLS parameters, non-compliant loaded Secrets, or rejected/audited connections.
+- Neither dataplane metrics ([`crates/minkgw-dataplane-core/src/metrics.rs`](../crates/minkgw-dataplane-core/src/metrics.rs)) nor controller metrics ([`crates/minkgw-controller/src/health.rs`](../crates/minkgw-controller/src/health.rs)) report negotiated TLS parameters, non-compliant loaded Secrets/CA ConfigMaps, live stale-policy connections, or rejected/audited connections.
 - Nor does `Programmed=True` ([`ConfigStore::is_programmed_for`](../crates/minkgw-controller/src/store.rs)) prove every serving replica has installed the target policy, because `is_programmed_for` checks only a single replica and permits a `PROGRAMMED_GRACE` window.
 
 ---
@@ -57,15 +57,16 @@ However, rotating certificates is only **half** of cryptographic agility. When a
 #### Goals
 1. **Standard, CRD-free control surface:** Configure deployment-wide (and per-class) cryptographic policy via `GatewayClass.spec.parametersRef` pointing to a core `ConfigMap`, using RBAC permissions `minkgw-controller` already holds.
 2. **Zero dataplane downtime & graceful connection preservation:** Policy changes propagate over `StreamConfig`, build synchronously before `ArcSwap` publication and `ReportApplied` ACK, and swap atomically with no pod restarts. **Existing TLS connections finish serving cleanly**; only **new handshakes** (including session resumptions) enforce the updated policy.
-3. **End-to-end semantic enforcement:** A single rule such as `blockedKeyAlgorithms: ["P-256"]` enforces consistently across TLS key exchange (`NamedGroup`, including hybrid PQ groups containing a blocked component), local and peer TLS handshake `SignatureScheme`s, and the full verified X.509 chain (leaf, intermediates, and omitted root trust anchors) on both frontend and backend TLS paths.
-4. **Compliance observability & verifiable cutover:** Provide an `audit` dry-run mode, bounded-cardinality Prometheus metrics, rate-limited structured logs, and per-endpoint policy digest reporting before and after enforcement cutover.
-5. **Fail-closed upgrade & capability safety:** Gate wire capability checks in Phase 1 and reserve the `SCHEMA_VERSION` `3.0.0` → `4.0.0` bump until both `enforce` and `audit` modes work end-to-end, ensuring older or incapable dataplanes never advertise enforcement prematurely.
+3. **Independent `enforce` and `audit` staging:** Operators can keep an active `enforce` baseline (e.g., `minTlsVersion: "1.3"`) live while dry-running stricter candidate rules (e.g., `blockedKeyAlgorithms: ["P-256"]`) under `audit` on the same `GatewayClass` and traffic.
+4. **End-to-end semantic enforcement:** A rule such as `blockedKeyAlgorithms: ["P-256"]` enforces consistently across TLS key exchange (`NamedGroup`, including hybrid PQ groups containing a blocked component), local and peer TLS handshake `SignatureScheme`s, and the full verified X.509 path (leaf, intermediates, and omitted root trust anchors) on both frontend and backend TLS paths.
+5. **Compliance observability & verifiable cutover:** Provide accurate `ClientHello`-aware `audit` reporting, bounded-cardinality Prometheus metrics (including `minkgw_tls_connections_stale_policy` to measure open pre-policy connection drain), rate-limited structured logs, Gateway/Listener status diagnostics, and per-endpoint policy digest reporting before and after cutover.
+6. **Fail-closed upgrade & durable failover safety:** Bump `SCHEMA_VERSION` `3.0.0` → `4.0.0` in Phase 1 alongside `has_unsupported_tls_crypto_policy`, and persist last-known-good class policy on per-Gateway `Deployment` annotations so controller restarts/failovers never drop serving traffic or freeze scale-ups on malformed `ConfigMap` edits.
 
 #### Non-Goals
 - Introducing custom `minkgw.dev` CRDs.
 - Per-listener `listeners[].tls.options` or per-service `BackendTLSPolicy.spec.options` in this MIP (composes cleanly as an additive Tier 2 in a future MIP via monotonic intersection).
 - Multi-certificate dual-algorithm selection on a single listener (`certificateRefs[0..N]`; deferred per §8.2).
-- Forcibly resetting already-established HTTP/2, gRPC, WebSocket, or L4 TLS connections on policy updates.
+- Automatically resetting already-established HTTP/2, gRPC, WebSocket, or L4 TLS connections on policy updates (instead, `minkgw_tls_connections_stale_policy` tracks remaining pre-policy connections, and `kubectl rollout restart deployment/<gateway>` gives operators an explicit hard cutover for urgent incident response using existing graceful drain).
 - Inspecting or blocking `TLSRoute` `Passthrough` connections (where `minkgw` never terminates TLS and clients routinely offer multiple groups including `secp256r1` alongside `X25519`).
 - Controlling the shared controller ↔ dataplane `grpcTls` config stream from per-`GatewayClass` `ConfigMap`s (deferred per §8.4).
 - CRL/OCSP certificate revocation checking or FIPS-140-3 validated module build packaging (though the design composes cleanly with `aws-lc-rs` FIPS builds).
@@ -85,7 +86,9 @@ However, rotating certificates is only **half** of cryptographic agility. When a
 
 ### 2.2 `GatewayClass.spec.parametersRef` and `ConfigMap` Schema
 
-`GatewayClass` is cluster-scoped and owned by cluster administrators; application teams owning `Gateway`, `ListenerSet`, and `BackendTLSPolicy` resources cannot weaken it. Because `GatewayClass` sits at the root of the resource graph, referencing a `ConfigMap` in the controller namespace requires no `ReferenceGrant`.
+`GatewayClass` is cluster-scoped and owned by cluster administrators; application teams owning `Gateway`, `ListenerSet`, and `BackendTLSPolicy` resources cannot weaken it. Because `GatewayClass` sits at the root of the resource graph, referencing a `ConfigMap` in the controller namespace requires no `ReferenceGrant`. Note also that **`Gateway.spec.infrastructure.parametersRef` remains rejected with `InvalidParameters`** ([`reconcilers/gateway.rs`](../crates/minkgw-controller/src/reconcilers/gateway.rs)): `GatewayClass` cryptographic policy is an **admin-owned security floor**, deliberately not per-Gateway overridable defaults.
+
+Following the Kubernetes Pod Security Admission (`enforce` / `audit`) and CSP `Report-Only` pattern, `tlsPolicy.yaml` defines two **independent optional rule sets** (`enforce:` and `audit:`), each using the same rule schema:
 
 ```yaml
 apiVersion: gateway.networking.k8s.io/v1
@@ -107,96 +110,119 @@ metadata:
   namespace: minkgw
 data:
   tlsPolicy.yaml: |
-    # "enforce" (default) rejects non-compliant new handshakes;
-    # "audit" allows handshakes while emitting compliance metrics and warning logs.
-    enforcementMode: enforce
-    # "1.2" (default) or "1.3"
-    minTlsVersion: "1.2"
-    # Semantic key-algorithm denylist applied across kxGroups (including hybrid groups
-    # containing a blocked component), local/peer signatureSchemes, and X.509 SPKI keys/anchors.
-    blockedKeyAlgorithms:
-      - P-256
-    # Optional minimum RSA modulus bit length (e.g., 2048 or 3072).
-    # minRsaBits: 2048
-    # Optional explicit allowlists (intersected with minTlsVersion and blockedKeyAlgorithms):
-    # kxGroups: ["X25519MLKEM768", "X25519", "secp384r1"]
-    # signatureAlgorithms: ["ecdsa_secp384r1_sha384", "rsa_pss_rsae_sha384", "ed25519"]
-    # cipherSuites: ["TLS13_AES_256_GCM_SHA384", "TLS13_CHACHA20_POLY1305_SHA256"]
-    # Scope controls (both default to true):
-    scope:
-      frontend: true   # HTTPS listeners + TLSRoute Terminate downstream
-      backend: true    # BackendTLSPolicy (HTTP/gRPC/TLSRoute/Mirror/ext_authz) + Gateway backend client cert
+    # Active enforcement baseline (rejects non-compliant new handshakes & certs):
+    enforce:
+      # "1.2" (default) or "1.3"
+      minTlsVersion: "1.2"
+      # Semantic key-algorithm denylist applied across kxGroups (including hybrid groups
+      # containing a blocked component), local/peer signatureSchemes, and verified X.509 chains.
+      blockedKeyAlgorithms:
+        - P-256
+      # Optional minimum RSA modulus bit length (0/unset = 2048 webpki floor; 3072+ enforces stricter RSA):
+      # minRsaBits: 3072
+      # Optional explicit allowlists (intersected with minTlsVersion and blockedKeyAlgorithms).
+      # kxGroups list ORDER defines preference order (critical for X25519MLKEM768 because
+      # minkgw-dataplane's rustls is built without prefer-post-quantum):
+      # kxGroups: ["X25519MLKEM768", "X25519", "secp384r1"]
+      # signatureAlgorithms: ["ecdsa_secp384r1_sha384", "rsa_pss_rsae_sha384", "ed25519"]
+      # cipherSuites: ["TLS13_AES_256_GCM_SHA384", "TLS13_CHACHA20_POLY1305_SHA256"]
+      scope:
+        frontend: true   # HTTPS listeners + TLSRoute Terminate downstream
+        backend: true    # BackendTLSPolicy (HTTP/gRPC/TLSRoute/Mirror/ext_authz) + Gateway backend client cert
+    # Optional independent dry-run rule set (audited simultaneously while enforce remains active):
+    # audit:
+    #   minTlsVersion: "1.3"
+    #   blockedKeyAlgorithms: ["P-256", "RSA"]
+    #   minRsaBits: 3072
 ```
 
-#### Semantic Mapping of `blockedKeyAlgorithms` (Including Hybrid Groups)
+- **Why independent `enforce:` + `audit:` rule sets matter:** A class already enforcing `minTlsVersion: "1.3"` (or `blockedKeyAlgorithms: ["P-256"]`) can stage a stricter next rule (e.g., adding `RSA` or `minRsaBits: 3072`) in `audit:` without relaxing `enforce:` or migrating Gateways onto a second `GatewayClass`.
+- **`kxGroups` preference order:** In `rustls` `0.23` without the `prefer-post-quantum` Cargo feature, `aws_lc_rs::default_provider().kx_groups` places `X25519MLKEM768` **last** — meaning upstream dials send only an `X25519` key share unless the server triggers a `HelloRetryRequest`. `CompiledTlsPolicy` therefore builds `provider.kx_groups` in the **exact order listed in `kxGroups`** (subtracting any group blocked by `blockedKeyAlgorithms`), rather than filtering `DEFAULT_KX_GROUPS` in place. On the server side, `rustls` still selects in the client's preference order among enabled groups.
+- **`minRsaBits` behavior:** `rustls-webpki`'s RSA verification algorithms already enforce a 2048-bit floor, so `minRsaBits: 2048` changes nothing; setting `3072` or `4096` enforces stricter RSA key sizes via `inspect_cert_spki`.
 
-Blocking a single canonical algorithm name ensures no layer silently bypasses the policy. For key exchange, **`blockedKeyAlgorithms` excludes every group that uses a blocked component — including hybrid post-quantum groups — in both `enforce` and `audit` modes**:
-- Blocking `X25519` blocks **both** standalone `X25519` and hybrid `X25519MLKEM768` (since `aws_lc_rs::kx_group::X25519MLKEM768` performs an X25519 share internally).
+#### Semantic Mapping of `blockedKeyAlgorithms` (Including Hybrid Groups & TLS 1.2 Caveat)
+
+Blocking a canonical key algorithm name ensures no layer silently bypasses policy. For key exchange, **`blockedKeyAlgorithms` excludes every group that uses a blocked component — including hybrid post-quantum groups — in both `enforce` and `audit`**:
+- Blocking `X25519` blocks **both** standalone `X25519` and hybrid `X25519MLKEM768` (since `aws_lc_rs::kx_group::X25519MLKEM768` performs an X25519 exchange internally).
 - Blocking `MLKEM768` (or `X25519MLKEM768`) blocks `X25519MLKEM768` while leaving standalone `X25519` allowed.
 - Operators who want to **require** hybrid PQ key exchange (dropping classical-only `X25519`) use the allowlist `kxGroups: ["X25519MLKEM768"]` rather than `blockedKeyAlgorithms: ["X25519"]`.
 
-| Canonical Name | Blocked TLS Key Exchange (`NamedGroup`) | Blocked TLS `SignatureScheme`s | Blocked X.509 SPKI Key Types & Anchors |
+| Canonical Name | Blocked TLS Key Exchange (`NamedGroup`) | Blocked TLS `SignatureScheme`s | Blocked X.509 SPKI Key Types & Verification Algorithms |
 |---|---|---|---|
-| `P-256` (`secp256r1`, `prime256v1`) | `secp256r1` | `ECDSA_NISTP256_SHA256` | EC (`1.2.840.10045.2.1`) with named curve `secp256r1` (`1.2.840.10045.3.1.7`) |
-| `P-384` (`secp384r1`) | `secp384r1` | `ECDSA_NISTP384_SHA384` | EC (`1.2.840.10045.2.1`) with named curve `secp384r1` (`1.3.132.0.34`) |
-| `P-521` (`secp521r1`) | — *(not in `aws_lc_rs` default `kx_groups`)* | `ECDSA_NISTP521_SHA512` | EC (`1.2.840.10045.2.1`) with named curve `secp521r1` (`1.3.132.0.35`) |
+| `P-256` (`secp256r1`, `prime256v1`) | `secp256r1` | `ECDSA_NISTP256_SHA256` | EC (`1.2.840.10045.2.1`) curve `secp256r1` (`1.2.840.10045.3.1.7`); all `ECDSA_P256_*` `SignatureVerificationAlgorithm`s |
+| `P-384` (`secp384r1`) | `secp384r1` | `ECDSA_NISTP384_SHA384` | EC (`1.2.840.10045.2.1`) curve `secp384r1` (`1.3.132.0.34`); all `ECDSA_P384_*` `SignatureVerificationAlgorithm`s |
+| `P-521` (`secp521r1`) | — *(not in `aws_lc_rs` default `kx_groups`)* | `ECDSA_NISTP521_SHA512` | EC (`1.2.840.10045.2.1`) curve `secp521r1` (`1.3.132.0.35`); all `ECDSA_P521_*` `SignatureVerificationAlgorithm`s |
 | `X25519` | `X25519`, `X25519MLKEM768` *(hybrid contains X25519)* | — | — |
 | `MLKEM768` / `X25519MLKEM768` | `X25519MLKEM768` | — | — |
-| `RSA` | — | All `RSA_PKCS1_*` and `RSA_PSS_*` | RSA (`1.2.840.113549.1.1.1` / `1.2.840.113549.1.1.10`) |
-| `RSA-SHA1` / `SHA1` | — | `RSA_PKCS1_SHA1`, `ECDSA_SHA1_Legacy` | — *(or explicit `signatureAlgorithms`)* |
-| `Ed25519` | — | `ED25519` | Ed25519 (`1.3.101.112`) |
+| `RSA` | — | All `RSA_PKCS1_*` and `RSA_PSS_*` | RSA (`1.2.840.113549.1.1.1` / `1.2.840.113549.1.1.10`); all `RSA_*` `SignatureVerificationAlgorithm`s |
+| `Ed25519` | — | `ED25519` | Ed25519 (`1.3.101.112`); `ED25519` `SignatureVerificationAlgorithm` |
 
-> **X.509 Signature Algorithm vs. SPKI Key Curve Note:** In X.509 certificates, `ecdsa-with-SHA256` (`1.2.840.10045.4.3.2`) does not uniquely identify a `P-256` key (a `P-384` issuer may also sign with SHA-256). Therefore, certificate enforcement inspects both (a) **SPKI public key algorithm/curve/RSA bit length** across the entire verified path (leaf, intermediates, and omitted root trust anchor) and (b) **issuer signatures** in `webpki` path validation (see §3.3), while `SignatureScheme` filtering enforces local `SigningKey::choose_scheme` and peer `verify_tls12_signature` / `verify_tls13_signature`.
+> **TLS 1.2 `SignatureScheme` vs. Curve Binding Note:** In **TLS 1.2**, `SignatureScheme` fixes the hash algorithm and **not** the EC curve — `rustls` maps `ECDSA_NISTP384_SHA384` to P-256, P-384, and P-521 verification algorithms (`aws_lc_rs` scheme mapping), so a `P-256` key can sign TLS 1.2 under `ECDSA_NISTP384_SHA384`, and blocking `ECDSA_NISTP256_SHA256` also blocks a `P-384` key signing with SHA-256. Similarly, X.509 `ecdsa-with-SHA256` does not identify curve size. **Layer 3** (SPKI checks on the verified chain + filtering `webpki` `SignatureVerificationAlgorithm`s by `public_key_alg_id()`) is therefore what guarantees key-algorithm/curve enforcement; **Layer 2** (`supported_verify_schemes()`) provides `CertificateRequest` / `ClientHello` advertisement filtering and the strict TLS 1.3 curve-scheme binding.
 
-### 2.3 Validation, `GatewayClass` Policy State Machine & Fail-Closed Failover
+### 2.3 Validation, Durable `Retained` Persistence & Fail-Closed Failover
 
-Parsing `tlsPolicy.yaml` in [`reconcilers/gateway_class.rs`](../crates/minkgw-controller/src/reconcilers/gateway_class.rs) enforces strict validation while distinguishing **explicit defaults** from **unresolved policy**:
+Parsing `tlsPolicy.yaml` in [`reconcilers/gateway_class.rs`](../crates/minkgw-controller/src/reconcilers/gateway_class.rs) validates `enforce` and `audit` strictly while separating **new Gateway admission** from **durable continued service**:
 
-1. **Strict schema validation (`#[serde(deny_unknown_fields)]`):**
-   - Reject unknown YAML keys, missing `tlsPolicy.yaml` key, unrecognized `enforcementMode`, `minTlsVersion`, `blockedKeyAlgorithms`, `kxGroups`, `signatureAlgorithms`, or `cipherSuites`.
-   - Reject policies whose intersection leaves zero valid `kxGroups`, zero valid `signatureAlgorithms`, or zero valid `cipherSuites` for the enabled TLS versions (for example, `minTlsVersion: "1.3"` combined with a TLS 1.2-only `cipherSuites` list).
+1. **Strict schema validation (`#[serde(deny_unknown_fields)]` on top-level and rule sets):**
+   - Reject unknown YAML keys, missing `tlsPolicy.yaml` key, non-zero `minRsaBits < 2048` (e.g. `1024`), or unrecognized `minTlsVersion`, `blockedKeyAlgorithms`, `kxGroups`, `signatureAlgorithms`, or `cipherSuites`.
+   - Reject any rule set whose intersection leaves zero valid `kxGroups`, zero valid `signatureAlgorithms`, or zero valid `cipherSuites` for its enabled TLS versions (e.g., `minTlsVersion: "1.3"` combined with a TLS 1.2-only `cipherSuites` list).
    - Reject `parametersRef` targeting any `group`/`kind` other than `("", "ConfigMap")` or omitting `namespace` / `name` (`GatewayClass` is cluster-scoped, so `namespace` is mandatory).
 
-2. **Four-state `GatewayClassPolicyState` in [`store.rs`](../crates/minkgw-controller/src/store.rs) (per §8.1):**
+2. **Durable last-known-good persistence (zero new RBAC, zero pod restarts):**
+   - Whenever a Gateway's class is `Active` (non-default policy), the controller persists the resolved canonical policy (`enforce`, `audit`, source `ConfigMap` `resourceVersion`, `enforce_policy_digest`, `audit_policy_digest`, `gateway_class_name`) in `metadata.annotations["minkgw.dev/last-applied-tls-policy"]` on the Gateway's provisioned **`Deployment` metadata** (managed by [`provisioner.rs`](../crates/minkgw-controller/src/reconcilers/provisioner.rs), which already holds `deployments` `get/list/watch/create/patch/update/delete` in [`controller-rbac.yaml`](../deploy/helm/templates/controller-rbac.yaml)).
+   - Patching top-level `Deployment.metadata.annotations` (never `spec.template.metadata.annotations`) triggers **zero pod restarts**.
+   - On controller restart, upgrade, or MIP-0001 cold standby failover while a `ConfigMap` is malformed or missing, the new leader reads existing per-Gateway `Deployment` annotations from the Stage 0 `Deployment` informer cache and re-enters **`Retained`** directly instead of losing history into `Unresolved` — so existing Gateways keep serving and scaling normally even if the broken `ConfigMap` has been present for days!
 
-   | State | Trigger | `GatewayClass.status` (`Accepted`) | Existing Gateways | New Gateways |
+3. **Status conditions (`minkgw.dev/ParametersValid`) and durable definition of "existing Gateway" (§8.1):**
+   - Add domain-prefixed **`minkgw.dev/ParametersValid`** to `OWNED_CONDITION_TYPES` in [`reconcilers/gateway_class.rs`](../crates/minkgw-controller/src/reconcilers/gateway_class.rs) (emitted only when `parametersRef` is configured, keeping default conformance classes untouched).
+   - A Gateway is **"existing"** if its provisioned per-Gateway `Deployment` already exists in the cluster with a valid `minkgw.dev/last-applied-tls-policy` annotation (or is already cached in `store.gateways` on the current leader pending its first annotation write).
+   - When a `GatewayClass` is `Retained` (`Accepted=False` / `InvalidParameters`):
+     - **Existing Gateways remain `Accepted=True` and `Programmed=True`** (decoupled from `!gc_accepted` in [`evaluate_gateway`](../crates/minkgw-controller/src/reconcilers/gateway.rs)), **continue reconciling spec, listener, `certificateRef`, route, and `EndpointSlice` updates normally**, and scale-ups / replacement pods start Ready under the retained policy.
+     - **New Gateways** (not yet provisioned / no persisted annotation) stop at `Accepted=False` (`Reason=InvalidGatewayClass`) until the `ConfigMap` is repaired.
+
+4. **Four-state `GatewayClassPolicyState` in [`store.rs`](../crates/minkgw-controller/src/store.rs):**
+
+   | State | Trigger | `GatewayClass.status` | Existing Gateways | New Gateways |
    |---|---|---|---|---|
-   | `Default` | Class exists; `parametersRef` omitted or explicit valid empty/default `tlsPolicy.yaml` | `Accepted=True` (`Accepted`) | Served with provider defaults | Accepted & provisioned |
-   | `Active { policy, cm_rv, digest }` | Class exists; `ConfigMap` resolved and valid | `Accepted=True` (`Accepted`) | Served with `GatewayTlsCryptoPolicy` | Accepted & provisioned |
-   | `Retained { policy, cm_rv, digest, reason, msg }` | Runtime invalid `ConfigMap` edit or deletion after `Active` on this leader | `Accepted=False` (`InvalidParameters`; message cites retained `cm_rv` and `digest`) | **Keep serving under retained `policy`** (zero listener drop) | **Paused** (`Accepted=False`, `InvalidGatewayClass`) until repaired |
-   | `Unresolved { reason, msg }` | Cold start / leader failover with empty store + invalid/missing `ConfigMap`, **or** `GatewayClass` deleted while Gateways remain cached | `Accepted=False` (`InvalidParameters`), or class absent | **Withhold `StreamConfig` updates** (§2.4): reconnecting pods retain last-known-good local snapshot | **Paused**; fresh pods stay unready (`/readyz = 503`) |
+   | `Default` | Class exists; `parametersRef` omitted or explicit valid empty `tlsPolicy.yaml` | `Accepted=True` (`Accepted`) | Served with provider defaults (`Accepted=True`) | Accepted & provisioned |
+   | `Active { policy, cm_rv, digests }` | Class exists; `ConfigMap` resolved and valid | `Accepted=True` (`Accepted`), `minkgw.dev/ParametersValid=True` | Served with `GatewayTlsCryptoPolicy` + persisted to `Deployment` annotation | Accepted & provisioned |
+   | `Retained { policy, cm_rv, digests, reason, msg }` | Runtime invalid/missing `ConfigMap` edit, **or** cold-start/failover recovery from persisted `Deployment` annotations | `Accepted=False` (`InvalidParameters`; cites retained `cm_rv`/digests), `minkgw.dev/ParametersValid=False` | **Keep serving & reconciling spec/route/endpoint/cert edits under retained policy (`Accepted=True`, `Programmed=True`); scale-ups start Ready** | **Paused** (`Accepted=False`, `InvalidGatewayClass`) until repaired |
+   | `Unresolved { reason, msg }` | Startup before `cm_sync` completes, cold start with **no** persisted `Deployment` annotations (never valid), **or** `GatewayClass` deleted while Gateways remain cached | `Accepted=False` (`InvalidParameters`), `minkgw.dev/ParametersValid=False` (or class absent) | **Withhold `StreamConfig` updates** (§2.4): running pods keep last local snapshot | **Paused**; fresh pods stay unready (`/readyz=503`, exiting after `FIRST_CONFIG_TIMEOUT`) |
 
-3. **Why `Unresolved` withholds updates instead of falling back to defaults:**
-   - On leader failover after a malformed `ConfigMap` edit, the new leader builds a fresh empty `ConfigStore` ([`crates/minkgw-controller/src/main.rs`](../crates/minkgw-controller/src/main.rs)) and has **no in-memory last-known-good policy**. Meanwhile [`StreamConfig`](../crates/minkgw-controller/src/grpc_server.rs) immediately streams a scoped snapshot to reconnecting dataplanes. Without withholding, an empty or default-policy snapshot would silently overwrite a reconnecting pod's `P-256` block!
-   - Similarly, deleting a `GatewayClass` currently causes [`reconcile_gateway`](../crates/minkgw-controller/src/reconcilers/gateway.rs) to return early without updating `store.gateways`, leaving cached listeners that could recompile under provider defaults if `GatewayClass` absence were treated as `Default`.
-   - **Rule:** Provider defaults are compiled **only** when the Gateway's class exists in `store.gateway_classes` in `Default` state. When a class is `Unresolved` or missing (`deleted`), `compile_config()` records that Gateway in `withheld_gateways`: `WatchStream` withholds initial and subsequent snapshots for withheld Gateways (keeping running pods on their local `ArcSwap` snapshot and keeping fresh pods unready), while **unrelated healthy `GatewayClass`es continue compiling and streaming normally**. Once the `ConfigMap` or `GatewayClass` is repaired, normal `StreamConfig` delivery resumes automatically.
+5. **Why `Unresolved` is strictly scoped and withholds updates instead of falling back to defaults:**
+   - Because `Withholding` freezes route, endpoint, and cert pushes for affected Gateways and causes fresh pods to exit after `FIRST_CONFIG_TIMEOUT` ([`bootstrap.rs`](../crates/minkgw-dataplane-core/src/bootstrap.rs), 60 s), `Unresolved` is strictly reserved for cases with **zero recoverable policy**: (a) a class that was **never valid** before controller startup, or (b) a **deleted `GatewayClass`** (where [`reconcile_gateway`](../crates/minkgw-controller/src/reconcilers/gateway.rs) returns early without updating `store.gateways`).
+   - In both cases, emitting provider defaults for cached listeners would silently drop a `P-256` block. Compiling into `withheld_gateways` keeps running pods on their local `ArcSwap` snapshot while **unrelated healthy `GatewayClass`es continue compiling, reconciling, and streaming normally**. Once the `ConfigMap` or `GatewayClass` is repaired, normal `StreamConfig` delivery resumes automatically.
 
-### 2.4 Controller Reconciliation, Ordered Promotion & Compilation Changes
+### 2.4 Controller Reconciliation, Ordered Promotion & Gateway/Cert Diagnostics
 
 - **Store ([`crates/minkgw-controller/src/store.rs`](../crates/minkgw-controller/src/store.rs)):**
-  - Replace `GatewayClassState`'s boolean acceptance with `GatewayClassPolicyState` (`Default`, `Active`, `Retained`, `Unresolved`) and `accepted: bool` (used for Gateway API status and new-Gateway admission).
-  - Add `gateway_class_name: String` to `GatewayState` ([`crates/minkgw-controller/src/reconcilers/gateway.rs`](../crates/minkgw-controller/src/reconcilers/gateway.rs)).
-  - In [`reconcilers/gateway.rs`](../crates/minkgw-controller/src/reconcilers/gateway.rs), decouple **new Gateway provisioning** from **continued service for existing already-programmed Gateways** when a class transitions from `Active` → `Retained` (`Accepted=False`, `InvalidParameters`): existing Gateways keep their compiled listeners under the retained policy, while new Gateways (not yet programmed) stop at `Accepted=False` (`InvalidGatewayClass`).
-- **Informer Watches & Event Triggers ([`crates/minkgw-controller/src/main.rs`](../crates/minkgw-controller/src/main.rs), [`crates/minkgw-controller/src/triggers.rs`](../crates/minkgw-controller/src/triggers.rs)):**
-  - Wire `.watches(Api::<ConfigMap>::all(client.clone()), Default::default(), cache_then(ctx.store.clone(), reconcile_configmap_inner, ...))` and `.reconcile_on(on_events_tracked(..., gateway_classes_for))` onto `gc_ctrl` (matching `gw_ctrl` and `btls_ctrl`), mapping `Event::ConfigMap` to any `GatewayClass` whose `parametersRef` targets `(namespace, name)`.
-  - Notice that `Gateway`s only need to re-reconcile via `Event::GatewayClass` when `GatewayClass.accepted` or existence flips; edits to `Active` policy fields update `store.gateway_classes` and call `store.notify_change()`, waking `compilation_loop` within `COMPILE_DEBOUNCE` (100 ms).
+  - Replace `GatewayClassState`'s boolean acceptance with `GatewayClassPolicyState` (`Default`, `Active`, `Retained`, `Unresolved`), `accepted: bool` (used for Gateway API `GatewayClass` status and **new**-Gateway admission), and `cm_synced: bool` startup flag.
+  - Add `gateway_class_name: String` and `persisted_tls_policy` (loaded from per-Gateway `Deployment` annotation) to `GatewayState` ([`reconcilers/gateway.rs`](../crates/minkgw-controller/src/reconcilers/gateway.rs)).
+  - In [`evaluate_gateway`](../crates/minkgw-controller/src/reconcilers/gateway.rs), allow an existing Gateway to stay `Accepted=True` when its class is `Retained` (only pausing new Gateways when `!gc_accepted`), and reject `Gateway.spec.infrastructure.parametersRef` as `InvalidParameters` (existing behavior).
+- **Informer Watches, `cm_sync` Startup Guard & Event Triggers ([`main.rs`](../crates/minkgw-controller/src/main.rs), [`triggers.rs`](../crates/minkgw-controller/src/triggers.rs)):**
+  - Wire `.watches(Api::<ConfigMap>::all(client.clone()), ...)` via `cache_then(ctx.store.clone(), reconcile_configmap_inner, ...)` and `.reconcile_on(on_events_tracked(..., gateway_classes_for))` onto `gc_ctrl` (matching `gw_ctrl` and `btls_ctrl`), mapping `Event::ConfigMap` to any `GatewayClass` whose `parametersRef` targets `(namespace, name)`.
+  - Ensure per-Gateway `Deployment` objects (already watched via `gw_ctrl.owns(...)` and `controller-rbac.yaml`) populate the controller store cache so persisted `minkgw.dev/last-applied-tls-policy` annotations are available synchronously at cold start.
+  - Guard [`reconcile_gateway_class`](../crates/minkgw-controller/src/reconcilers/gateway_class.rs) with an explicit **"unresolved until `cm_sync` (and `deploy_sync`)"** readiness flag so an initial `GatewayClass` reconcile running before the `ConfigMap` informer finishes listing never mistakes a not-yet-cached `ConfigMap` for `not_found`.
+  - Edits to `Active` policy fields update `store.gateway_classes` and call `store.notify_change()`, waking `compilation_loop` within `COMPILE_DEBOUNCE` (100 ms); `Event::GatewayClass` triggers `Gateway` re-reconciliation when `accepted` or existence flips (or when non-compliant cert status/events need recomputation).
 - **Ordered Startup Promotion ([`crates/minkgw-controller/src/promotion.rs`](../crates/minkgw-controller/src/promotion.rs)):**
-  - Today Stage 0 settles `GatewayClass` and `ConfigMap` **in parallel** at sequence `0`. If `GatewayClass` reconciles before its `ConfigMap` is cached, `ConfigMap` can settle while the `Event::ConfigMap`-triggered `GatewayClass` requeue is still pending, causing Stage 1 (`Gateway`) and initial compilation to observe an empty/missing policy slice!
-  - Fix by splitting Stage 0 into:
-    - **Stage 0 (leaf caches):** Settle `Namespace`, `Service`, `EndpointSlice`, `Secret`, `ConfigMap`, and `ReferenceGrant` at sequence `0`, then capture `seq_0 = store.event_seq()`.
+  - Split Stage 0 so initial promotion sees settled policy state on the very first compiled snapshot:
+    - **Stage 0 (leaf caches):** Settle `Namespace`, `Service`, `EndpointSlice`, `Secret`, `ConfigMap`, `ReferenceGrant`, and `Deployment` caches at sequence `0`, then mark `cm_sync = true` and capture `seq_0 = store.event_seq()`.
     - **Stage 0.5 (`GatewayClass`):** Settle `syncs.gateway_class.wait_initial_settled(gc_keys, seq_0)` so `GatewayClass` has processed all `ConfigMap` events before Gateways run, then capture `seq_gc = store.event_seq()`.
     - **Stage 1 (`Gateway`):** Run `syncs.gateway.wait_initial_settled(gw_keys, seq_gc)` (followed by existing Stages 2+ for `ListenerSet`, routes, and policies).
 - **Compiler & Scoping ([`crates/minkgw-controller/src/compiler.rs`](../crates/minkgw-controller/src/compiler.rs)):**
   - Emit `GatewayTlsCryptoPolicy` per Gateway (paralleling `compile_gateway_backend_tls`), preserving per-Gateway slice isolation inside `scope_config()` and including it in `config_fingerprint()` via commutative `wrapping_add`.
-  - Compute and populate `withheld_gateways: HashSet<NamespacedName>` for any Gateway whose class is `Unresolved` or deleted, enforced by [`grpc_server.rs`](../crates/minkgw-controller/src/grpc_server.rs) before pushing over `StreamConfig`.
-- **Controller-Side Secret Audit:**
-  - Add `x509-parser` (already a workspace dependency) to `minkgw-controller` to inspect Gateway/ListenerSet TLS `Secret`s and `spec.tls.backend.clientCertificateRef` against the class policy, populating `minkgw_controller_noncompliant_secrets` and emitting proactive `WARN` diagnostics (including warning on ignored `certificateRefs[1..]`, per §8.2).
+  - Populate `withheld_gateways: HashSet<NamespacedName>` for any Gateway whose class is `Unresolved` or deleted, enforced in [`grpc_server.rs`](../crates/minkgw-controller/src/grpc_server.rs) before pushing over `StreamConfig`.
+- **Controller-Side Cert/CA Audit & Gateway Status Surfacing:**
+  - Add `x509-parser` (already a workspace dependency) to `minkgw-controller` to inspect **both** `Secret`s (listener `certificateRefs` on Gateway/ListenerSet and `spec.tls.backend.clientCertificateRef`) **and** CA `ConfigMap`s (`Gateway.spec.tls.frontend` `caCertificateRefs` and `BackendTLSPolicy` `caCertificateRefs`), populating `minkgw_controller_noncompliant_certs{gateway_class, role}` (`role`: `listener | backend_client | frontend_ca | backend_ca`).
+  - Surface blocked certs/anchors directly where application teams look:
+    - **`enforce` rule violations:** Set listener `ResolvedRefs=False` (`InvalidCertificateRef`) for blocked listener `Secret`s, Gateway `ResolvedRefs=False` (`InvalidCertificateRef`) for blocked `clientCertificateRef`, and `ResolvedRefs=False` (`InvalidCACertificateRef`) on the Gateway listener or `BackendTLSPolicy` when CA filtering leaves zero compliant anchors (naming the blocked algorithm and `GatewayClass` policy in the condition message).
+    - **`audit`-only violations:** Emit Kubernetes `Warning` Events on the owning `Gateway` / `BackendTLSPolicy` naming the ref, algorithm, and class policy while keeping `ResolvedRefs=True` (default installs without policy are unaffected, preserving conformance). Also warn when unused `certificateRefs[1..]` entries are ignored per §8.2.
 
 ---
 
 ## 3. Wire Protocol & Data Plane Enforcement (`minkgw-types`, `minkgw-dataplane-core`, `minkgw-dataplane`)
 
-### 3.1 Protobuf Schema, Capability Gate & `SCHEMA_VERSION` Bump (`3.0.0` → `4.0.0`)
+### 3.1 Protobuf Schema, Capability Gate & Phase 1 `SCHEMA_VERSION` Bump (`3.0.0` → `4.0.0`)
 
 Extend [`proto/minkgw/v1/config.proto`](../proto/minkgw/v1/config.proto):
 
@@ -211,51 +237,54 @@ message CompiledConfig {
 
 message ConfigRequest {
   // ... existing fields 1..8 ...
-  // Digest of the TlsCryptoPolicy currently enforced by this pod ("default" when none).
-  string last_applied_policy_digest = 9;
+  // Digests of the enforce ("default" if none) and audit ("none" if none) rulesets installed on this pod.
+  string last_applied_enforce_digest = 9;
+  string last_applied_audit_digest = 10;
 }
 
 message AppliedReport {
   // ... existing fields 1..5 ...
-  // Digest of the TlsCryptoPolicy installed on every dataplane TLS path.
-  string applied_policy_digest = 6;
+  // Digests of the enforce ("default" if none) and audit ("none" if none) rulesets installed on all TLS paths.
+  string applied_enforce_digest = 6;
+  string applied_audit_digest = 7;
 }
 
 message GatewayTlsCryptoPolicy {
   string gateway_namespace = 1;
   string gateway_name = 2;
-  TlsCryptoPolicy policy = 3;
+  // Independent optional rulesets (omitted = not enforced / not audited).
+  TlsCryptoRuleSet enforce = 3;
+  TlsCryptoRuleSet audit = 4;
+  // Canonical 16-hex truncated SHA-256 digests ("default" / "none" when omitted).
+  string enforce_policy_digest = 5;
+  string audit_policy_digest = 6;
 }
 
-message TlsCryptoPolicy {
-  // "ENFORCE" or "AUDIT"
-  string enforcement_mode = 1;
-  // "TLS1_2" or "TLS1_3"
-  string min_tls_version = 2;
+message TlsCryptoRuleSet {
+  // Empty defaults to "TLS1_2"; recognized values: "TLS1_2", "TLS1_3".
+  string min_tls_version = 1;
   // Canonical names, e.g. ["P-256"]
-  repeated string blocked_key_algorithms = 3;
-  // Optional minimum RSA modulus bit length (0 = unset)
-  uint32 min_rsa_bits = 4;
-  // Optional explicit allowlists (empty = provider defaults minus blocked_key_algorithms)
-  repeated string kx_groups = 5;
-  repeated string signature_algorithms = 6;
-  repeated string cipher_suites = 7;
-  bool apply_frontend = 8;
-  bool apply_backend = 9;
-  // Canonical 16-hex truncated SHA-256 digest (used for AppliedReport + metrics).
-  string policy_digest = 10;
+  repeated string blocked_key_algorithms = 2;
+  // Optional minimum RSA modulus bit length (0 = unset; non-zero must be >= 2048).
+  uint32 min_rsa_bits = 3;
+  // Optional explicit allowlists (kx_groups list order = preference order).
+  repeated string kx_groups = 4;
+  repeated string signature_algorithms = 5;
+  repeated string cipher_suites = 6;
+  // Inverted scope booleans so proto zero values (..Default::default()) enforce on both paths.
+  bool exempt_frontend = 7;
+  bool exempt_backend = 8;
 }
 ```
 
-#### Phased Schema Versioning & Capability Gate (Preventing Premature Enforcement Claims)
+#### Phased Schema Versioning & Zero-Value Safety Rules
 
-Because [`grpc_server.rs`](../crates/minkgw-controller/src/grpc_server.rs) and [`config_receiver::is_schema_compatible`](../crates/minkgw-dataplane-core/src/config_receiver.rs) validate **major** schema version equality (`SCHEMA_MAJOR`), bumping to `"4.0.0"` prematurely in Phase 1 would allow a Phase 1 dataplane lacking Phase 2 `enforce` or Phase 3 `audit` support to pass handshake compatibility and `ReportApplied` ACK a policy it cannot enforce.
-
-To keep every intermediate PR safe by construction:
-1. **Reserve the `SCHEMA_VERSION` `"3.0.0"` → `"4.0.0"` bump until both `enforce` (Phase 2) and `audit` (Phase 3) are implemented** (keep `"3.0.0"` until Phase 3 lands, or land Phases 1–3 behind the same `"4.0.0"` release boundary).
-2. **Add `has_unsupported_tls_crypto_policy(config)` in Phase 1** (mirroring `has_unsupported_external_auth` in [`config_receiver.rs`](../crates/minkgw-dataplane-core/src/config_receiver.rs)):
-   - If a dataplane receives any `gateway_tls_crypto_policies` entry specifying a mode, rule, or field version it does not support (e.g., an older Phase 1 receiver receiving `ENFORCE` or `AUDIT`), it **fails closed** (installing fail-closed TLS rejection rather than provider defaults), increments `proxy_watcher_errors_total{watcher="unsupported_tls_crypto_policy"}`, and **withholds `ReportApplied` ACK and reconnect `last_applied_fingerprint` (`fingerprint = 0`, `applied_policy_digest = ""`)** while preserving `live_fingerprint` so rolling back a policy still updates cleanly.
-3. Once `"4.0.0"` ships, `3.x` dataplanes fail `StreamConfig` with `FailedPrecondition` rather than silently failing open, keeping their last-known-good snapshot until replaced. On rollback to `3.x`, clear or remove active policies before downgrading.
+1. **Bump `SCHEMA_VERSION` `"3.0.0"` → `"4.0.0"` in Phase 1 alongside `has_unsupported_tls_crypto_policy(config)`:** Already-released `3.0.0` (`v0.7.0`) dataplanes lack capability checking, pass a `"3.0.0"` major check, ignore unknown field `15`, and ACK fail-open. Bumping to `"4.0.0"` in Phase 1 immediately rejects `3.x` dataplanes with `FailedPrecondition` on `StreamConfig` (keeping running `3.x` pods on their last local snapshot until upgraded), while `has_unsupported_tls_crypto_policy` handles minor-version skew inside `4.x` (and incremental Phase 1 → 2 → 3 development):
+   - **Unsupported or unbuildable `enforce` (or unrecognized `min_tls_version`, unknown algorithm/group/scheme/suite name, `0 < min_rsa_bits < 2048`, or empty valid intersection):**
+     - On an **already-serving pod**: refuse the invalid/unsupported `CompiledConfig`, **keep the current working policy and listeners intact**, increment `proxy_watcher_errors_total{watcher="tls_crypto_policy"}`, and withhold `ReportApplied` + reconnect `last_applied_fingerprint` / digests.
+     - On a **fresh pod with no prior snapshot**: fail closed / stay unready (`/readyz = 503`) and withhold `ReportApplied` + reconnect `last_applied_fingerprint` (`fingerprint = 0`, digests `""`).
+   - **Unsupported `audit`-only (e.g., Phase 2 dataplane receiving an `audit` ruleset before Phase 3 lands, or `4.x` skew affecting only `audit`):** Keep serving under the supported `enforce` policy (or provider defaults) so a dry-run feature never causes an outage, increment `proxy_watcher_errors_total{watcher="unsupported_tls_crypto_audit"}`, and **withhold `ReportApplied` / `applied_audit_digest`** so `minkgw_controller_dataplane_policy_pending_pods` flags the un-upgraded replica.
+2. **Proto zero-value safety:** Setting `exempt_frontend = false` / `exempt_backend = false` (default) enforces both directions; an empty `min_tls_version` defaults to `"TLS1_2"`; any unrecognized non-empty `min_tls_version` or unknown allowlist/blocklist entry fails validation as above.
 
 ### 3.2 Zero-Downtime Synchronous Reload Pipeline
 
@@ -268,65 +297,70 @@ sequenceDiagram
     participant Existing as "Existing TLS Connections"
     participant NewConn as "New TLS Handshakes & Resumptions"
 
-    Op->>K8s: Update ConfigMap (blockedKeyAlgorithms: ["P-256"])
-    K8s-->>Ctrl: ConfigMap watch -> GatewayClass -> store.notify_change()
-    Ctrl->>Ctrl: compile_config() -> GatewayTlsCryptoPolicy + policy_digest
-    Ctrl-->>DP: StreamConfig (CompiledConfig vN)
-    DP->>DP: apply_config() builds ALL TLS state synchronously<br/>(CompiledTlsPolicy, Frontend ServerConfig w/ fresh ticketer,<br/>PortServerConfigs, L4Config, ProxySnapshot + Upstream Dialer)
-    DP->>DP: ArcSwap::store() atomically swaps every slot
-    DP-->>Ctrl: ReportApplied(fingerprint, applied_policy_digest) AFTER swap completes
-    Note over Existing,DP: Existing TLS streams finish serving with zero drops
+    Op->>K8s: Update ConfigMap (enforce/audit tlsPolicy.yaml)
+    K8s-->>Ctrl: ConfigMap watch -> GatewayClass -> Deployment annotation + compile_config()
+    Ctrl-->>DP: StreamConfig (CompiledConfig vN + enforce/audit digests)
+    DP->>DP: apply_config() builds ALL TLS state synchronously<br/>(CompiledTlsPolicy, Frontend ServerConfig w/ fresh ticketer,<br/>PortServerConfigs, L4Config, ProxySnapshot + tokio_rustls Connector)
+    DP->>DP: ArcSwap::store() atomically swaps every slot (even when tls_entries empty)
+    DP-->>Ctrl: ReportApplied(fingerprint, applied_enforce_digest, applied_audit_digest)
+    Note over Existing,DP: Existing TLS streams finish serving (tracked via stale_policy gauge)
     NewConn->>DP: New P-256 handshake OR pre-flip session ticket
-    DP-->>NewConn: Enforce: rejected + metric + rate-limited log<br/>Audit: allowed + audited metric + warning log
+    DP-->>NewConn: Enforce: rejected + failure/violation metrics + rate-limited log<br/>Audit: allowed (when ClientHello/peer offers no allowed option -> audited)
 ```
 
 ### 3.3 End-to-End Cryptographic Enforcement (`CompiledTlsPolicy`)
 
-In [`crates/minkgw-dataplane-core/src/tls.rs`](../crates/minkgw-dataplane-core/src/tls.rs), compile `TlsCryptoPolicy` synchronously inside `apply_config()` into an immutable `Arc<CompiledTlsPolicy>` enforcing across **four boundaries** (covering both peer verification and local signing):
+In [`crates/minkgw-dataplane-core/src/tls.rs`](../crates/minkgw-dataplane-core/src/tls.rs), `apply_config()` compiles `GatewayTlsCryptoPolicy` synchronously into an immutable `Arc<CompiledTlsPolicy>` enforcing across **four boundaries** (for both peer verification and local signing):
 
-1. **Key Exchange & Cipher Suites (Dynamic `CryptoProvider`):**
-   - In `rustls` `0.23`, `CryptoProvider.kx_groups` and `CryptoProvider.cipher_suites` are owned `Vec`s. Clone `rustls::crypto::aws_lc_rs::default_provider()` and retain only groups/suites allowed by `min_tls_version`, `blocked_key_algorithms` (including excluding `X25519MLKEM768` whenever `X25519` or `MLKEM768` is blocked), `kx_groups`, and `cipher_suites`.
-   - Select protocol versions `&[&rustls::version::TLS13]` when `min_tls_version == "TLS1_3"`, else `&[&rustls::version::TLS12, &rustls::version::TLS13]`.
+1. **Key Exchange & Cipher Suites (Preference-Ordered Dynamic `CryptoProvider`):**
+   - In `rustls` `0.23`, `CryptoProvider.kx_groups` and `CryptoProvider.cipher_suites` are owned `Vec`s.
+   - Start from `aws_lc_rs::default_provider()`. When `enforce.kx_groups` is specified, construct `provider.kx_groups` in the **exact user-specified order** (so listing `["X25519MLKEM768", "X25519", "secp384r1"]` puts `X25519MLKEM768` first despite `rustls` lacking `prefer-post-quantum`), then filter out every group excluded by `enforce.blocked_key_algorithms` (excluding `X25519MLKEM768` whenever `X25519` or `MLKEM768` is blocked).
+   - Filter `cipher_suites` by `enforce.min_tls_version` and `enforce.cipher_suites`; select `&[&rustls::version::TLS13]` when `enforce.min_tls_version == "TLS1_3"`, else `&[&rustls::version::TLS12, &rustls::version::TLS13]`.
 
-2. **Local Signing Enforcement (`PolicySigningKey` on Server & Backend-Client Keys):**
-   - A non-mTLS HTTPS server never invokes a `ClientCertVerifier` to constrain its own RSA/ECDSA signature scheme; instead, `rustls` calls `SigningKey::choose_scheme` directly on both server certificates and backend client auth identities. For example, with an RSA listener and `signatureAlgorithms: ["rsa_pss_rsae_sha384"]`, a client offering only `rsa_pss_rsae_sha256` would otherwise receive a SHA-256 server signature.
-   - Wrap every loaded frontend server `CertifiedKey` and Gateway backend `ClientIdentity` signing key in `PolicySigningKey(Arc<dyn SigningKey>, Arc<CompiledTlsPolicy>, TlsDirection)`:
-     - **`enforce` mode:** `choose_scheme(offered)` filters `offered` to schemes allowed by `CompiledTlsPolicy` before calling the inner `choose_scheme`. If no allowed scheme matches, return `None` and record `minkgw_tls_policy_violations_total{..., reason="signature_scheme", action="rejected"}`.
-     - **`audit` mode:** Delegate normally and inspect the returned `Signer::scheme()` directly inside `choose_scheme` to record `reason="signature_scheme", action="audited"` + rate-limited warning if disallowed (since post-handshake `ServerConnection` / `ClientConnection` getters do not expose which RSA/ECDSA signature scheme was signed).
+2. **Local Signing Enforcement & Backend Client Fail-Closed Guard (`PolicySigningKey`):**
+   - `rustls` invokes `SigningKey::choose_scheme` directly on both frontend server `CertifiedKey`s and backend Gateway `ClientIdentity` signing keys (a non-mTLS HTTPS server never consults a `ClientCertVerifier` to constrain its own RSA/ECDSA signature scheme). Wrap both in `PolicySigningKey`:
+   - **Frontend server signing:** In `enforce`, `choose_scheme(offered)` filters `offered` to schemes allowed by `enforce` before delegating; returning `None` aborts the TLS handshake in `rustls` (`reason="signature_scheme", action="rejected"`).
+   - **Backend client identity (`ClientAuthDetails::resolve` footgun fix):** In `rustls` `0.23` (`client/common.rs`), returning `None` from `choose_scheme` on a `ClientConfig` falls through to `ClientAuthDetails::Empty` — causing `rustls` to send an empty `Certificate` instead of aborting! Against a backend with **optional** client auth, the connection would succeed **unauthenticated**!
+     - **Fix:** First, reject blocked `clientCertificateRef` SPKIs (`enforce`) **before** dialing (`502`). Second, attach a per-dial `Arc<AtomicBool>` (`client_identity_withheld`) to the backend client `PolicySigningKey` (sharing heavy `Arc` verifier/provider/cert state); if `choose_scheme` filters out all server-offered schemes and returns `None`, set `client_identity_withheld = true`. Immediately after the TLS handshake completes, the upstream/mirror/`ext_authz` dial path inspects `client_identity_withheld` and, if `true`, **drops the connection before writing any request bytes**, increments `minkgw_tls_policy_violations_total{direction="backend", action="rejected", reason="signature_scheme"}`, and returns `502`.
+   - **`audit` mode:** When a handshake succeeds (or `enforce` allows signing), `choose_scheme` inspects the selected `Signer::scheme()` against `audit` and records `reason="signature_scheme", action="audited"` + rate-limited warning if disallowed.
 
-3. **Handshake & Chain-Wide Validation (`PolicyClientCertVerifier`, `PolicyServerCertVerifier`, and `rustls-webpki`):**
-   - A `P-384` leaf signed directly by a `P-256` root CA (with the root omitted from the wire, `X25519` key exchange, and a `P-384` handshake signature) would still pass standard `WebPkiClientVerifier` / `WebPkiServerVerifier` because `rustls`'s `WebPkiSupportedAlgorithms::all` field requires `'static` slices and includes `ECDSA_NISTP256_SHA256`.
-   - Solve this cleanly for **both frontend mTLS and backend TLS**:
-     1. **Trust-anchor SPKI filtering (`enforce` mode):** When constructing `RootCertStore` (frontend `caCertificateRefs` and backend `BackendTLSPolicy` CA bundles), inspect every anchor with `inspect_cert_spki` (`x509-parser`) and exclude anchors whose SPKI violates policy (incrementing a diagnostic gauge and warning; failing closed if zero compliant anchors remain).
-     2. **Policy-filtered `webpki` path validation (`rustls-webpki` `0.103`):** Inside `PolicyClientCertVerifier` and `PolicyServerCertVerifier`:
-        - Filter `supported_verify_schemes()` dynamically to advertise only policy-allowed `SignatureScheme`s in `CertificateRequest` / `ClientHello`.
-        - Reject disallowed `dss.scheme` in `verify_tls12_signature()` and `verify_tls13_signature()` in `enforce` mode; capture and classify peer `dss.scheme` directly in `audit` mode.
-        - Inside `verify_client_cert()` / `verify_server_cert()`, construct a policy-filtered borrowed slice `&[&'static dyn SignatureVerificationAlgorithm]` from `aws_lc_rs::default_provider().signature_verification_algorithms.all` and run `webpki::EndEntityCert::verify_for_usage` against the compliant trust anchors, then inspect every certificate on the returned `VerifiedPath` (leaf, selected intermediates, and chosen trust anchor) via `inspect_cert_spki` (plus SAN/hostname validation on backends).
-        - In `audit` mode, run validation against the full anchor and algorithm lists and inspect the returned `VerifiedPath` (including omitted root anchor SPKI and issuer signature algorithms) to emit accurate `action="audited"` metrics and logs without breaking traffic.
-   - **Placement relative to `InsecureFallbackVerifier` (per §8.3):** For `AllowInsecureFallback`, wrap `PolicyClientCertVerifier` **outside** `InsecureFallbackVerifier` (`crates/minkgw-dataplane-core/src/tls.rs`). In `enforce` mode, a client presenting a certificate whose key or signature violates policy is **rejected before fallback**, while missing certificates or ordinary trust/expiry failures on permitted keys preserve `AllowInsecureFallback` semantics. In `audit` mode, policy violations are logged/counted while preserving existing fallback behavior.
+3. **Composed Handshake & Chain Validation (`PolicyClientCertVerifier`, `PolicyServerCertVerifier`, `rustls-webpki` `0.103`):**
+   - Rather than replacing `WebPkiClientVerifier` / `WebPkiServerVerifier` (and losing stock key-usage selection, name checks, or future `rustls` revocation checks), **compose** with them: `PolicyClientCertVerifier` and `PolicyServerCertVerifier` wrap the stock `rustls` verifier (and `SanCheckingVerifier` when `subjectAltNames` is non-empty), accepting a peer certificate **only if both the stock verifier accepts AND the policy-filtered chain check succeeds**.
+   - **Signature & Trust-Anchor Enforcement:**
+     1. **Trust-anchor SPKI filtering:** Inspect every anchor in `caCertificateRefs` (`RootCertStore`) with `inspect_cert_spki` at config build time. Exclude `enforce`-blocked anchors (failing closed if zero compliant anchors remain), and count/warn on `audit`-blocked anchors.
+     2. **`public_key_alg_id()` filtering + `VerifiedPath` SPKI check (`rustls-webpki` pinned to `0.103`):** Filter `&aws_lc_rs::default_provider().signature_verification_algorithms.all` by **`alg.public_key_alg_id()`** (removing every verification algorithm keyed by a blocked algorithm — e.g., every `ECDSA_P256_SHA256/384/512` variant at once, covering both intermediate and anchor signatures). Run `webpki::EndEntityCert::verify_for_usage` using those filtered algorithms and the compliant `RootCertStore`, then inspect the SPKI bytes exposed on the returned `VerifiedPath` (leaf, selected intermediates, and chosen trust anchor) without a second full parse (`min_rsa_bits` + blocked curves). Because this inspects **`VerifiedPath`**, a peer sending a compliant cross-signed alternate chain intentionally succeeds while an omitted `P-256` root CA is reliably caught.
+     3. **Handshake scheme advertisement & `audit`:** Filter `supported_verify_schemes()` by `enforce` for `CertificateRequest` / `ClientHello`, enforce allowed `dss.scheme` in `verify_tls12_signature` / `verify_tls13_signature`, and inspect `dss.scheme` against `audit` directly inside those callbacks. As noted in §2.2, filtering `supported_verify_schemes()` alters what conforming peers send (`CertificateRequest` / `ClientHello`), causing P-256-only mTLS clients to send no cert (`no_client_cert`) and P-256-only backends to abort (`peer_alert`) rather than reaching `verify_*_cert()`; `audit` (unfiltered) is where exact `client_cert_key` / `backend_cert_key` attribution fires cleanly.
+   - **Placement relative to `InsecureFallbackVerifier` (§8.3):** For `AllowInsecureFallback`, wrap `PolicyClientCertVerifier` **outside** [`InsecureFallbackVerifier`](../crates/minkgw-dataplane-core/src/tls.rs) (`InsecureFallbackVerifier::verify_client_cert` converts inner errors to `Ok`, so policy must sit on the outside). Under `enforce`, this yields two explicit outcomes:
+     - Conforming P-256-only client sees P-256 excluded from `CertificateRequest`, sends no cert, and is accepted as anonymous (by design for `AllowInsecureFallback`).
+     - Client that presents a P-256 cert anyway (TLS 1.2 or non-conforming stack) is **rejected** before reaching `InsecureFallbackVerifier`. Missing certs and ordinary expiry/untrusted-CA failures on permitted keys preserve fallback behavior; in `audit`, violations are recorded while keeping existing fallback behavior.
 
-4. **Pre-Classified `CertifiedKey` SPKI & `audit` Inspection:**
-   - Pre-classify leaf and intermediate cert SPKIs (`P-256`, `P-384`, `P-521`, `RSA` + bits, `Ed25519`) during [`load_certified_key_from_pem`](../crates/minkgw-dataplane-core/src/tls.rs) and `build_backend_client_cert_from_proto` — zero ASN.1 parsing on the steady-state hot path.
-   - In `enforce` mode: if a listener's own `CertifiedKey` violates policy, `ReloadableCertResolver::resolve()` (and `TLSRoute` Terminate's resolver) returns `None` for **new** handshakes (`reason="server_cert_key", action="rejected"`); if the Gateway's `clientCertificateRef` violates `backend` policy, upstream dials fail closed (`502`).
-   - In `audit` mode: use permissive defaults and inspect connection parameters post-handshake (`protocol_version()`, `negotiated_key_exchange_group()`, `negotiated_cipher_suite()`, pre-classified cert keys) plus the callback-captured local/peer `SignatureScheme` and `VerifiedPath` anchor checks.
+4. **Pre-Classified Own Certs, Tombstones, Bootstrap Cert & Upfront `ClientHello` Classification:**
+   - **Pre-classified own certs:** Leaf and intermediate SPKIs (`P-256`, `P-384`, `P-521`, `RSA` + bits, `Ed25519`) are classified once during [`load_certified_key_from_pem`](../crates/minkgw-dataplane-core/src/tls.rs) and `build_backend_client_cert_from_proto` (and trust anchors when building `RootCertStore`). Thus "zero ASN.1 parsing on the handshake hot path" applies to **our own certificates**; peer chains (mTLS clients and backends) are parsed once per handshake, reusing `VerifiedPath` SPKI slices for policy checks.
+   - **Multi-cert-ready map value & SNI tombstones:** Store [`ReloadableCertResolver`](../crates/minkgw-dataplane-core/src/tls.rs) entries as `Vec<(CertKeyInfo, Arc<CertifiedKey>)>` (future-proofing Phase 2 for a follow-up multi-cert MIP without changing this MIP's single `certificateRefs[0]` rule). **Keep blocked listener certs in the cert map as explicit tombstones** (never deleting them): when a matching SNI hits a tombstone under `enforce`, `resolve()` returns `None` (producing TLS `access_denied`, recorded under `reason="server_cert_key", action="rejected"`) instead of silently falling through to a wildcard match or default certificate (`tls.rs:155-176`).
+   - **Compliant bootstrap placeholder cert:** Update [`generate_self_signed_cert`](../crates/minkgw-dataplane-core/src/tls.rs) (`tls.rs:552`, which currently uses `rcgen`'s P-256 default) to generate with a compliant algorithm (e.g., `P-384`), exempt the internal bootstrap placeholder from `minkgw_tls_noncompliant_certs`, and resolve `None` whenever it is the only cert under an active policy blocking its algorithm.
+   - **Upfront `ClientHello` classification (fixing `audit` over-reporting & `enforce` error attribution):** A `rustls 0.23` server picks `kx_group` in **client** preference order (`choose_suite_and_kx_group` walks `client_groups` and takes the first supported group). A client offering `[secp256r1, x25519]` would negotiate `secp256r1` under permissive `audit` defaults and falsely fail the §4.3 step 3 "zero audited violations" gate even though it would connect cleanly under `enforce`!
+     - Solve upfront inside [`DynamicConfigProvider::get_config`](../crates/minkgw-dataplane/src/rama/tls.rs) (`Fixed::get_config`, `rama/tls.rs:123`) and `TLSRoute` Terminate's acceptor/resolver by scanning `client_hello.named_groups()`, `signature_schemes()`, and `cipher_suites()` (a handful of `u16`s, before `into_stream` consumes the `ClientHello`):
+       - **For `audit`:** Record an `action="audited"` violation **only when the offered set contains NO `audit`-allowed member** (avoiding false positives on dual-capable clients; note that post-handshake `protocol_version()` stays right for `tls_version` audit since `rustls` picks the highest common version, and backend `audit` uses negotiated `kx_group`/`cipher_suite`/`tls_version`).
+       - **For `enforce` failure attribution:** Retain a lightweight `ClientHelloSummary` (offered groups, schemes, suites, versions, SNI) across the handshake attempt so when `TlsAcceptorService` fails with `rustls::Error::PeerIncompatible(_)` or `General(_)` (from `resolve() -> None`), `minkgw-dataplane` attributes exact `kx_group` / `tls_version` / `server_cert_key` failure counters and logs without attempting impossible post-`into_stream` re-inspection.
 
-### 3.4 Synchronous Hot-Swap, Pool Isolation, Resumption & Scope Boundaries
+### 3.4 Synchronous Hot-Swap, Unified Upstream Connector, Resumption & Scope Boundaries
 
 1. **Synchronous Build Before `ArcSwap::store()` and `ReportApplied` ACK:**
-   - Move `ServerConfig` / `PortServerConfigs` / `ReloadableCertResolver` construction **directly into `apply_config()`** (replacing the decoupled wake-and-forget `start_tls_cert_hot_reload` race), OR have `apply_config()` invoke and await the TLS rebuild completion barrier synchronously before advancing `applied.fingerprint`, `applied.applied_policy_digest`, or calling `ReportApplied`.
-   - Every `ServerConfig` rebuilt for a new `tls_policy_digest` allocates **fresh TLS 1.3 `ticketer` and TLS 1.2 `session_storage`** (never sharing resumption storage across policy digests), guaranteeing a session ticket issued under `audit` cannot resume past `enforce` without passing the new policy.
-   - Update [`FrontendTls`](../crates/minkgw-dataplane-core/src/bootstrap.rs) `server_config` from `Arc<ServerConfig>` to `Arc<ArcSwap<ServerConfig>>` (loaded per connection in [`PortTlsAcceptor`](../crates/minkgw-dataplane/src/rama/tls.rs)) and rebuild even when `entries.is_empty()`.
+   - Remove **both** empty-entries gates ([`config_receiver.rs:1529-1541`](../crates/minkgw-dataplane-core/src/config_receiver.rs) and [`tls.rs`](../crates/minkgw-dataplane-core/src/tls.rs)) so policy-only updates and Gateways with zero or all-blocked listener certs always rebuild unconditionally.
+   - Move `ServerConfig` / `PortServerConfigs` / `ReloadableCertResolver` construction **directly into `apply_config()`** (or wait synchronously on the rebuild barrier), advancing `applied.fingerprint` / digests and sending `ReportApplied` **only after** every `ArcSwap::store()` completes.
+   - **Session-cache isolation invariant:** Every `ServerConfig` rebuilt for a new policy digest **must never inherit `session_storage` or `ticketer` from its predecessor** (each uses `rustls`'s fresh default resumption state), guaranteeing neither TLS 1.2 session IDs nor TLS 1.3 tickets issued under `audit` (or permissive `enforce`) can resume across an `enforce` upgrade.
+   - Update [`FrontendTls.server_config`](../crates/minkgw-dataplane-core/src/bootstrap.rs) from `Arc<ServerConfig>` to `Arc<ArcSwap<ServerConfig>>` (loaded per connection in [`PortTlsAcceptor`](../crates/minkgw-dataplane/src/rama/tls.rs)).
 2. **Frontend `TLSRoute` Terminate ([`l4_proxy.rs`](../crates/minkgw-dataplane-core/src/l4_proxy.rs)):**
-   - Prebuild each `Terminate` listener's `Arc<ServerConfig>` inside [`build_l4_config_from_proto_with_lbs`](../crates/minkgw-dataplane-core/src/config_receiver.rs) with `CompiledTlsPolicy` and fresh resumption state instead of constructing `aws_lc_rs::default_provider()` per connection in `handle_tls_terminate`. Active `copy_bidirectional_idle` sessions finish undisturbed.
-3. **Backend HTTP/gRPC Snapshot Atomicity & H2 Pool Retirement ([`rama/client.rs`](../crates/minkgw-dataplane/src/rama/client.rs), [`rama/proxy.rs`](../crates/minkgw-dataplane/src/rama/proxy.rs)):**
-   - Store the upstream TLS dialer (`Arc<Dialer>` or `tokio_rustls::TlsConnector` config built with the snapshot's `CompiledTlsPolicy` and `PolicyServerCertVerifier`) and `tls_policy_digest` **on the same immutable `Arc<ProxySnapshot>`** used to compute `UpstreamTarget.tls_key`. A request reads `ProxySnapshot` once, guaranteeing its dialer and pool shard key can never skew.
-   - Ensure `PolicyServerCertVerifier` is always active on backend TLS dials whenever a backend policy applies — even if `BackendTLSPolicy.subjectAltNames` is empty or a route uses `upstream_tls` without a `BackendTLSPolicy`.
-   - **Retire superseded HTTP/2 pool entries:** Today `Upstream`'s 5s sweeper cleans only the HTTP/1 `Pool`, while `Upstream::h2` (`h2_pick` / `h2_add`) retains entries indefinitely until broken connections are looked up under the same key. On `ProxySnapshot` swap (and in the periodic sweep), remove `Upstream::h2` map entries whose `tls_policy` fingerprint is no longer present in the active snapshot (or whose targets are idle/superseded). Active gRPC/HTTP/2 streams hold `Arc<Conn>` via `Lease`/`GuardedBody` and drain cleanly, while the obsolete shard keys and idle senders are freed immediately.
-4. **Backend `TLSRoute` Terminate, `RequestMirror`, and `ext_authz` gRPC:**
-   - Thread `&CompiledTlsPolicy` into [`build_backend_tls_client_config`](../crates/minkgw-dataplane-core/src/tls.rs) and include `policy_digest` in [`ext_authz::tls_fingerprint`](../crates/minkgw-dataplane-core/src/ext_authz.rs) (evicting superseded `ext_authz` cached channels on TTL/sweep).
+   - Prebuild each `Terminate` listener's `Arc<ServerConfig>` inside [`build_l4_config_from_proto_with_lbs`](../crates/minkgw-dataplane-core/src/config_receiver.rs) with `CompiledTlsPolicy`, upfront `ClientHello` classification, and fresh resumption state instead of constructing `aws_lc_rs::default_provider()` per connection in `handle_tls_terminate`. Active `copy_bidirectional_idle` streams finish undisturbed.
+3. **Unified `tokio_rustls::TlsConnector` for Backend HTTP/gRPC, Snapshot Atomicity & H2 Retirement ([`rama/client.rs`](../crates/minkgw-dataplane/src/rama/client.rs), [`rama/proxy.rs`](../crates/minkgw-dataplane/src/rama/proxy.rs)):**
+   - In `rama-tls-rustls` `0.4.0`, Rama builds `ClientConfig` per dial from the process-default provider (no typed `CryptoProvider` hook outside `ModifyRustlsClientConfig`), and `ServerVerifyMode::Disable` ([`rama/proxy.rs:1161`](../crates/minkgw-dataplane/src/rama/proxy.rs), used for `upstream_tls` without `BackendTLSPolicy`) bypasses `RustlsServerCertVerifier` altogether.
+   - **Commit to one unified [`tokio_rustls::TlsConnector`](../crates/minkgw-dataplane-core/src/tls.rs) builder fed by `build_backend_tls_client_config`** across **all** upstream TLS paths (HTTP/1, HTTP/2, gRPC, `TLSRoute` Terminate, `RequestMirror`, and `ext_authz`), stored alongside `tls_policy_digest` on the immutable `Arc<ProxySnapshot>` used for `UpstreamTarget.tls_key`. For `upstream_tls` without a `BackendTLSPolicy` (`verify_cert == false`), wrap a no-chain-check delegate inside `PolicyServerCertVerifier` so cryptographic policy still enforces on key exchange, handshake signatures, and server SPKI keys.
+   - **Retire superseded HTTP/2 pool entries:** On `ProxySnapshot` swap (and in the periodic `Upstream` sweep), evict `Upstream::h2` (`h2_pick` / `h2_add`) map entries whose `tls_policy` fingerprint is no longer active. Active gRPC/HTTP/2 streams hold `Arc<Conn>` via `Lease`/`GuardedBody` and drain cleanly, while idle senders and obsolete keys are freed immediately.
+4. **Backend `ext_authz` gRPC & `RequestMirror`:**
+   - Thread `&CompiledTlsPolicy` and `client_identity_withheld` check into [`build_backend_tls_client_config`](../crates/minkgw-dataplane-core/src/tls.rs) and include both policy digests in [`ext_authz::tls_fingerprint`](../crates/minkgw-dataplane-core/src/ext_authz.rs) (evicting superseded cached channels on sweep).
 5. **Explicit Scope Boundaries:**
    - **`TLSRoute` Passthrough:** `Passthrough` only peeks SNI (`classify_client_hello`) and forwards encrypted TCP untouched; it remains out of enforcement scope.
-   - **Control-plane `grpcTls` config stream (per §8.4):** Kept separate from `GatewayClass` policy so the shared controller ↔ dataplane stream can always deliver corrective policies; `grpcTls` crypto settings remain governed by `grpcTls.secretName` (with any deployment-wide `GRPC_TLS_*` policy left to a separate design).
+   - **Control-plane `grpcTls` config stream (§8.4):** Kept strictly outside `GatewayClass` policy so the shared controller ↔ dataplane stream can always deliver a corrective policy. Both endpoints use `default_provider()` and negotiate **TLS 1.3 + `X25519`** today (verified by a Phase 2 test). Note for strict audits that the Helm chart's auto-generated [`grpc-tls-secret.yaml`](../deploy/helm/templates/grpc-tls-secret.yaml) uses sprig `genSignedCert` (**RSA-2048**), so deployments enforcing `blockedKeyAlgorithms: ["RSA"]` or `minRsaBits: 3072` must configure a BYO `grpcTls.secretName` (e.g., `P-384` or `RSA-3072`) for cluster-wide consistency.
 
 ---
 
@@ -335,15 +369,17 @@ In [`crates/minkgw-dataplane-core/src/tls.rs`](../crates/minkgw-dataplane-core/s
 ### 4.1 Prometheus Metrics
 
 #### Dataplane Metrics (`crates/minkgw-dataplane-core/src/metrics.rs`, `:9090/metrics`)
-All labels are strictly bounded enums (no peer IPs, hostnames, or SNIs) to prevent cardinality explosion:
+All labels are strictly bounded enums (no peer IPs, hostnames, or SNIs), with `with_label_values` handles pre-resolved once (as `Pool` already does for request counters) and IANA names used for protocol/group/suite labels:
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
-| `minkgw_tls_policy_applied_info` | Gauge | `enforcement_mode`, `digest` | Set to `1` for the pod's currently installed `(enforcement_mode, policy_digest)` after synchronous swap completes (`0` for previous digests). |
-| `minkgw_tls_handshakes_total` | Counter | `direction`, `protocol_version`, `kx_group`, `outcome` | All completed or failed dataplane TLS handshakes (`direction`: `frontend` \| `backend`; `outcome`: `ok` \| `rejected` \| `error`; bounded `"unknown"` for unnegotiated fields — `cipher_suite` omitted per §8.5). |
-| `minkgw_tls_negotiated_cipher_suites_total` | Counter | `direction`, `cipher_suite` | Optional low-cardinality inventory of successful TLS negotiations by cipher suite (`direction`: `frontend` \| `backend`). |
+| `minkgw_tls_policy_applied_info` | Gauge | `enforce_digest`, `audit_digest` | Set to `1` for the pod's currently installed `(enforce_digest, audit_digest)` after synchronous swap (`0` for previous values; `"default"` / `"none"` when omitted). |
+| `minkgw_tls_handshakes_total` | Counter | `direction`, `protocol_version`, `kx_group` | **Successful** dataplane TLS handshakes (`direction`: `frontend` \| `backend`; IANA `protocol_version` / `kx_group`; `cipher_suite` omitted per §8.5). |
+| `minkgw_tls_negotiated_cipher_suites_total` | Counter | `direction`, `cipher_suite` | **Successful** dataplane TLS negotiations by IANA `cipher_suite` name (`direction`: `frontend` \| `backend`) for baseline inventory prior to setting `cipherSuites`. |
+| `minkgw_tls_handshake_failures_total` | Counter | `direction`, `reason` | **Failed** dataplane TLS handshakes (`reason`: `kx_group` \| `signature_scheme` \| `tls_version` \| `cipher_suite` \| `server_cert_key` \| `client_cert_key` \| `backend_cert_key` \| `trust_anchor_key` \| `no_client_cert` \| `peer_alert` \| `other`), avoiding empty/unknown cross-product series on errors. |
 | `minkgw_tls_policy_violations_total` | Counter | `direction`, `action`, `reason`, `algorithm` | Policy violations (`action`: `rejected` \| `audited`; `reason`: `kx_group` \| `signature_scheme` \| `server_cert_key` \| `client_cert_key` \| `backend_cert_key` \| `trust_anchor_key` \| `tls_version` \| `cipher_suite`; e.g., `algorithm`: `p256`). |
-| `minkgw_tls_noncompliant_certs` | Gauge | `role`, `algorithm` | Currently loaded non-compliant certs held in the dataplane (`role`: `listener` \| `backend_client`). |
+| `minkgw_tls_noncompliant_certs` | Gauge | `role`, `algorithm` | Non-compliant certificates/anchors loaded in the dataplane (`role`: `listener` \| `backend_client` \| `frontend_ca` \| `backend_ca`; excludes the internal bootstrap placeholder). |
+| `minkgw_tls_connections_stale_policy` | Gauge | `direction` | Live TLS connections accepted/dialed under an **earlier** `enforce_policy_digest` (stamped on accept/connect, decremented on close) so operators know when pre-flip connections have finished draining. |
 
 #### Controller Metrics (`crates/minkgw-controller/src/health.rs`, `:8082/metrics`)
 
@@ -351,29 +387,29 @@ All labels are strictly bounded enums (no peer IPs, hostnames, or SNIs) to preve
 |---|---|---|---|
 | `minkgw_controller_tls_policy_invalid` | Gauge | `gateway_class` | `1` when `GatewayClass.spec.parametersRef` cannot be resolved or fails validation, `0` otherwise. |
 | `minkgw_controller_tls_policy_errors_total` | Counter | `gateway_class`, `reason` | Total policy resolution/validation errors (`invalid_kind`, `not_found`, `parse_error`, `empty_algorithms`). |
-| `minkgw_controller_noncompliant_secrets` | Gauge | `gateway_class`, `role` | Count of referenced Kubernetes `Secret`s (`listener` \| `backend_client`) violating the class's active policy. |
-| `minkgw_controller_dataplane_policy_pending_pods` | Gauge | `gateway_namespace`, `gateway_name` | Count of active `EndpointSlice` pods for a Gateway that have not yet ACKed the Gateway's current `policy_digest` (disconnected/missing report = pending). |
+| `minkgw_controller_noncompliant_certs` | Gauge | `gateway_class`, `role` | Count of referenced Kubernetes `Secret`s and CA `ConfigMap`s (`role`: `listener` \| `backend_client` \| `frontend_ca` \| `backend_ca`) violating the class's active `enforce` or `audit` policy. |
+| `minkgw_controller_dataplane_policy_pending_pods` | Gauge | `gateway_namespace`, `gateway_name` | Count of active `EndpointSlice` pods for a Gateway that have not yet ACKed both `applied_enforce_digest` and `applied_audit_digest` matching the compiled policy (disconnected/missing report = pending). |
 
-### 4.2 Structured Compliance Logs & Cold-Path Handshake Failure Attribution
+### 4.2 Structured Compliance Logs & Upfront Failure Attribution
 
 - **Log target:** `minkgw_dataplane::tls_compliance` at `WARN` level (visible under default `RUST_LOG=info`).
 - **Fields logged:** `direction`, `action` (`rejected` | `audited`), `reason`, `algorithm`, `listener_port` / `backend_service` + `backend_port`, `sni`, `peer_ip`, `tls_version`, `kx_group`, `signature_scheme`, `cert_serial`, `cert_subject_cn` (never private keys, PEM material, or request payloads).
-- **Cold-path ClientHello failure classification:** On the happy path there is zero extra parsing. When a frontend `rustls` handshake fails due to incompatible groups, ciphers, or versions, a cold-path helper inspects the peeked/buffered `ClientHello` extensions (`supported_groups`, `supported_versions`, `signature_algorithms`, `cipher_suites`) to attribute exact `reason="kx_group", algorithm="p256"` metrics and logs instead of generic TLS errors.
+- **Upfront `ClientHello` classification + error mapping:** Because Rama's `TlsAcceptorService` drops the buffered hello if `into_stream` fails, frontend compliance classifies `ClientHello::named_groups()`, `signature_schemes()`, and `cipher_suites()` inside `DynamicConfigProvider::get_config` (`Fixed::get_config`) / `TLSRoute` Terminate acceptor **before** the handshake executes. Disallowed offered sets drive `audit` violations (`minkgw_tls_policy_violations_total{action="audited"}`), while mapping `rustls::Error::PeerIncompatible(_)` (group/version/scheme/cipher mismatch) and `rustls::Error::General(_)` (produced by `ReloadableCertResolver::resolve() -> None`, TLS `access_denied`) attributes failures cleanly in `minkgw_tls_handshake_failures_total` and logs.
 - **Rate-limited logging (DoS protection):** Prometheus counters increment on every event without throttling, while `minkgw_dataplane::tls_compliance` log lines pass through a per-`(direction, reason, algorithm)` token bucket (e.g., burst 10, refill 1/s, emitting periodic `suppressed=N` summaries).
 
 ### 4.3 Zero-Downtime Cutover Runbook & Per-Endpoint Verification
 
-1. **Audit phase (`enforcementMode: audit`):** Attach the `ConfigMap` to `GatewayClass.spec.parametersRef` with `blockedKeyAlgorithms: ["P-256"]` and `enforcementMode: audit`.
-   - Monitor `minkgw_controller_noncompliant_secrets > 0` to locate every Gateway `Secret` still holding a `P-256` key.
-   - Monitor `sum by (direction, reason, algorithm) (rate(minkgw_tls_policy_violations_total{action="audited"}[5m]))` and `minkgw_dataplane::tls_compliance` logs for remaining `P-256` peers/backends.
-2. **Rotate credentials with zero downtime:** Replace non-compliant listener `Secret`s, `clientCertificateRef` `Secret`s, and backend TLS certs with `P-384` / `Ed25519` / `RSA-3072`.
-3. **Verify zero audited violations:** Confirm `sum(rate(minkgw_tls_policy_violations_total{action="audited"}[15m])) == 0` and `sum(minkgw_controller_noncompliant_secrets) == 0`.
-4. **Cut over (`enforcementMode: enforce`) and verify every active endpoint:**
-   - **Important:** `Gateway` `Programmed=True` ([`is_programmed_for`](../crates/minkgw-controller/src/store.rs)), container image version checks alone, and a zero violation rate are **not** sufficient proof of cutover — a disconnected `4.x` replica could still be serving `audit` mode indefinitely while peers hit another pod!
-   - Before declaring cutover complete, verify **both**:
-     1. `sum(minkgw_controller_dataplane_policy_pending_pods) == 0` (every active `EndpointSlice` target for every Gateway has reported `applied_policy_digest` matching the compiled policy), **and**
-     2. Every active dataplane pod's `:9090/metrics` exposes `minkgw_tls_policy_applied_info{enforcement_mode="enforce",digest="<expected>"} == 1` (treating any missing/disconnected pod as pending).
-   - Existing connections complete uninterrupted; any newly attempted `P-256` handshake, session resumption, or certificate is rejected immediately and tracked under `action="rejected"`.
+1. **Stage candidate rules under `audit:` (without relaxing existing `enforce:`):** Attach or update the `ConfigMap` on `GatewayClass.spec.parametersRef` with `blockedKeyAlgorithms: ["P-256"]` under `audit:` (keeping any existing `enforce:` block active).
+   - Monitor `minkgw_controller_noncompliant_certs > 0` (covering listener `Secret`s, `clientCertificateRef` `Secret`s, **and** CA `ConfigMap`s) plus `Warning` Events on Gateways/`BackendTLSPolicy`.
+   - Monitor `sum by (direction, reason, algorithm) (rate(minkgw_tls_policy_violations_total{action="audited"}[5m]))` and `minkgw_dataplane::tls_compliance` logs — note that `audit` runs unfiltered `CertificateRequest`/`ClientHello`, making it the reliable phase for diagnosing exact `client_cert_key` / `backend_cert_key` issues (before `enforce` scheme filtering turns them into `no_client_cert` / `peer_alert`).
+2. **Rotate credentials with zero downtime:** Replace non-compliant listener `Secret`s with `P-384` or `RSA-3072` (avoiding `Ed25519` for public/browser HTTPS listeners since `Ed25519` is disallowed by CA/B Baseline Requirements and unsupported in browsers; reserve `Ed25519` for internal mTLS and backend certs), and rotate non-compliant `clientCertificateRef`, backend server certs, and CA bundles. (If enforcing `RSA` / `minRsaBits: 3072` deployment-wide, also replace the chart's RSA-2048 `grpcTls` Secret via `grpcTls.secretName`.)
+3. **Verify zero audited violations:** Confirm `sum(rate(minkgw_tls_policy_violations_total{action="audited"}[15m])) == 0` and `sum(minkgw_controller_noncompliant_certs) == 0`.
+4. **Promote to `enforce:` and verify every active endpoint:** Move the validated rules into `enforce:` (removing or keeping only next-wave rules in `audit:`).
+   - **Important:** `Gateway` `Programmed=True` ([`is_programmed_for`](../crates/minkgw-controller/src/store.rs)), container image version checks alone, and a zero violation rate are **not** sufficient proof of cutover — a disconnected `4.x` replica could still be running the prior snapshot while peers hit another pod!
+   - Before declaring cutover complete, verify:
+     1. `sum(minkgw_controller_dataplane_policy_pending_pods) == 0` (every active `EndpointSlice` target for every Gateway has ACKed matching digests), **and**
+     2. Every active dataplane pod's `:9090/metrics` exposes `minkgw_tls_policy_applied_info{enforce_digest="<expected>",audit_digest="<expected>"} == 1` (treating missing pods as pending).
+   - Monitor `minkgw_tls_connections_stale_policy` draining to `0` as pre-flip HTTP/2, gRPC, WebSocket, and L4 sessions complete. Note: if a blocked listener cert remains under `enforce`, `resolve() -> None` produces TLS `access_denied` alerts alongside listener `ResolvedRefs=False`. For **urgent incident response** where long-lived pre-flip connections cannot wait to drain naturally, run `kubectl rollout restart deployment/<gateway-deployment>` to execute an immediate hard cutover using `minkgw`'s graceful pod drain.
 
 ---
 
@@ -381,14 +417,15 @@ All labels are strictly bounded enums (no peer IPs, hostnames, or SNIs) to preve
 
 | Scenario | Proposed Behavior (MIP-0002) |
 |---|---|
-| **`audit` → `enforce` live flip with active `P-256` connections + session tickets** | Existing TLS sessions finish serving cleanly; `ReportApplied` ACK waits until every HTTPS/L4/upstream path swaps synchronously; **new** handshakes and **pre-flip session tickets** are rejected against the new `enforce` policy. |
-| **One of two dataplane replicas disconnected during `audit` → `enforce`** | Disconnected replica keeps serving its last-known-good `audit` snapshot without readiness blackout; controller keeps `minkgw_controller_dataplane_policy_pending_pods >= 1` until it reconnects, swaps synchronously, and ACKs `applied_policy_digest`. |
-| **Listener `Secret` still holds a `P-256` cert when `enforce` activates** | Controller flags `minkgw_controller_noncompliant_secrets` and warns; existing connections stay alive; `ReloadableCertResolver::resolve()` returns `None` for **new** handshakes on that hostname until rotated. |
-| **Malformed `ConfigMap` edit while running (same leader)** | Class moves to `Retained` (`Accepted=False`, `InvalidParameters`, message cites retained `cm_rv`/`digest`); existing Gateways keep serving under the retained policy; new Gateways pause provisioning; `minkgw_controller_tls_policy_invalid=1`. |
-| **Leader failover after malformed `ConfigMap` edit, or deleted `GatewayClass`** | New leader classifies class as `Unresolved` (no in-memory last-known-good) and withholds `StreamConfig` pushes for affected Gateways: reconnecting pods retain their last local `ArcSwap` snapshot, fresh pods stay unready (`/readyz=503`), and unrelated classes keep running normally. |
-| **3.x or Phase-1-incapable dataplane receives policy snapshot** | `4.x` controller rejects `3.x` on `StreamConfig` (`FailedPrecondition`); incapable receiver fails `has_unsupported_tls_crypto_policy` closed and withholds `ReportApplied` + reconnect `last_applied_fingerprint`. |
-| **Legacy client retry storm against blocked `P-256`** | `minkgw_tls_policy_violations_total` records exact counts; `minkgw_dataplane::tls_compliance` logs are token-bucket rate-limited with `suppressed` summaries. |
-| **Frontend mTLS `AllowInsecureFallback` with blocked `P-256` client cert** | `PolicyClientCertVerifier` wraps **outside** `InsecureFallbackVerifier`: blocked `P-256` certs are **rejected** in `enforce` mode, while missing certs or ordinary trust errors on permitted keys keep fallback behavior (§8.3). |
+| **`audit` → `enforce` live flip with active `P-256` connections + session tickets** | Existing TLS sessions finish serving cleanly (tracked via `minkgw_tls_connections_stale_policy`; optional `kubectl rollout restart` for hard cutover); `ReportApplied` ACK waits until every HTTPS/L4/upstream path swaps synchronously; **new** handshakes and **pre-flip session tickets** are rejected against `enforce`. |
+| **One of two dataplane replicas disconnected during `audit` → `enforce`** | Disconnected replica keeps serving its last-known-good snapshot without readiness blackout; controller keeps `minkgw_controller_dataplane_policy_pending_pods >= 1` until it reconnects, swaps synchronously, and ACKs `applied_enforce_digest`. |
+| **Listener `Secret`, `clientCertificateRef`, or CA `ConfigMap` blocked by active policy** | Controller increments `minkgw_controller_noncompliant_certs`; under `enforce`, sets `ResolvedRefs=False` (`InvalidCertificateRef` / `InvalidCACertificateRef`) on the listener/Gateway/`BackendTLSPolicy`, keeps tombstone in cert map (no wildcard/default fall-through), and `resolve() -> None` yields TLS `access_denied` for **new** handshakes; under `audit`, preserves `ResolvedRefs=True` and emits a `Warning` Event. |
+| **Malformed `ConfigMap` edit while running, OR controller restart/failover with persisted `Deployment` annotations** | Class enters `Retained`: `GatewayClass` reports `Accepted=False` (`InvalidParameters`, citing retained `cm_rv`/digests) + `minkgw.dev/ParametersValid=False`; **existing Gateways stay `Accepted=True` / `Programmed=True`**, keep serving, scale up Ready, and continue reconciling spec/route/endpoint/cert edits using `minkgw.dev/last-applied-tls-policy` on their `Deployment` metadata; **new** Gateways pause at `Accepted=False` (`InvalidGatewayClass`); `minkgw_controller_tls_policy_invalid=1`. |
+| **Cold start with NO persisted annotation (never-valid class), OR deleted `GatewayClass` while Gateways cached** | Class enters `Unresolved`: controller withholds `StreamConfig` pushes for affected Gateways (unrelated classes run normally); running pods hold their last local `ArcSwap` snapshot, while cached endpoint/route/cert updates freeze and fresh pods stay unready (`/readyz=503`, exiting after 60 s `FIRST_CONFIG_TIMEOUT`) until repaired. |
+| **`3.x` dataplane, OR `4.x` dataplane unable to build a policy (minor skew / Phase 1–2 partial support)** | `4.0.0` controller rejects `3.x` on `StreamConfig` (`FailedPrecondition`). On a `4.x` dataplane: if `enforce` or an algorithm/version/rule is unrecognized, serving pods **keep current policy** and withhold `ReportApplied` + reconnect fingerprint, while cold-start pods fail closed (`/readyz=503`); if **only `audit`** is unsupported, pods keep serving under `enforce`/defaults (no dry-run outage) and withhold `applied_audit_digest` ACK. |
+| **Backend client `PolicySigningKey` filters all server-offered schemes (`choose_scheme -> None`)** | `PolicySigningKey` marks `client_identity_withheld = true`; immediately after handshake, dial path drops the connection before writing request bytes (preventing `rustls` `ClientAuthDetails::Empty` fallback on optional-client-auth backends) and returns `502`. |
+| **Frontend mTLS `AllowInsecureFallback` with blocked `P-256` client cert** | `PolicyClientCertVerifier` wraps **outside** `InsecureFallbackVerifier`: under `enforce`, (1) a conforming P-256-only client sees P-256 omitted from `CertificateRequest`, sends no cert, and is accepted as anonymous (expected fallback behavior); (2) a client sending a P-256 cert anyway (TLS 1.2 or non-conforming stack) is **rejected** before fallback. Missing certs and ordinary trust failures on permitted keys keep fallback behavior (§8.3). |
+| **Legacy client retry storm against blocked `P-256`** | `minkgw_tls_handshake_failures_total` & `minkgw_tls_policy_violations_total` record exact counts; `minkgw_dataplane::tls_compliance` logs are token-bucket rate-limited with `suppressed` summaries. |
 | **`TLSRoute` Passthrough traffic** | Unaffected: `Passthrough` never terminates TLS and continues forwarding ClientHellos untouched. |
 
 ---
@@ -409,20 +446,18 @@ controller:
     name: ""
 ```
 
-Optionally allow rendering a starter `ConfigMap` from `tlsPolicy.*` values (similar to `grpcTls`), decoupled from Deployment pod specs so `helm upgrade` or `kubectl patch configmap` updates cryptographic policy with **zero controller or dataplane pod restarts**.
+Optionally allow rendering a starter `ConfigMap` from `tlsPolicy.*` values (similar to `grpcTls`), decoupled from Deployment pod specs so `helm upgrade` or `kubectl patch configmap` updates cryptographic policy with **zero controller or dataplane pod restarts**. Document in chart values that [`grpc-tls-secret.yaml`](../deploy/helm/templates/grpc-tls-secret.yaml) generates an RSA-2048 secret by default, so classes blocking `RSA` or requiring `minRsaBits: 3072` should provide `grpcTls.secretName`.
 
 ---
 
 ## 7. Phased Implementation & Verification Plan
 
-Deliver across independently verifiable PRs while **holding the `SCHEMA_VERSION` `"3.0.0"` → `"4.0.0"` bump until Phase 3 completes both `enforce` and `audit`**:
-
 | Phase | Scope | Key Verification |
 |---|---|---|
-| **Phase 1: Schema Fields, Capability Gate & Controller Wiring** | Add `TlsCryptoPolicy` / `GatewayTlsCryptoPolicy` / `applied_policy_digest` in [`config.proto`](../proto/minkgw/v1/config.proto) (keeping `SCHEMA_VERSION = "3.0.0"` until Phase 3 lands); implement `has_unsupported_tls_crypto_policy` fail-closed gate (withholding `ReportApplied` + reconnect `last_applied_fingerprint`); add `GatewayClassPolicyState` (`Default`/`Active`/`Retained`/`Unresolved`), `cache_then` ConfigMap watch, Stage 0.5 `promotion.rs` ordering, withheld-Gateway `StreamConfig` gating, `scope_config` + `config_fingerprint`, and controller metrics (`x509-parser` Secret audit + `dataplane_policy_pending_pods`). | Unit & mock tests verifying: (a) mixed-build receiver fails closed and withholds `ReportApplied` + reconnect fingerprint on policy snapshot; (b) `promotion.rs` Stage 0.5 waits when `GatewayClass` requeue is delayed after `ConfigMap` settle so first slice carries policy; (c) runtime invalid edit keeps existing Gateways serving (`Accepted=False`/`Retained`) while pausing new Gateways; (d) leader failover to empty store + malformed ConfigMap & deleted `GatewayClass` withhold updates without overwriting reconnecting pods or stalling unrelated classes. |
-| **Phase 2: Dataplane Enforcement, Signing Keys, Chain Validation & Synchronous `ArcSwap`** | Implement `CompiledTlsPolicy`, `inspect_cert_spki`, `PolicySigningKey` (server & backend client), `PolicyClientCertVerifier` (wrapping outside `InsecureFallbackVerifier`) & `PolicyServerCertVerifier` with `webpki` filtered path + anchor SPKI checks; synchronous TLS rebuild inside `apply_config()` before `ArcSwap` + `ReportApplied`; fresh ticketer/session storage per digest; `FrontendTls.server_config` `ArcSwap`; prebuilt `TLSRoute` Terminate `ServerConfig`; unified `ProxySnapshot` upstream dialer + `UpstreamTarget.tls_key` + `Upstream::h2` obsolete key eviction. | Handshake & integration tests verifying: (a) `P-256` blocked across kx, handshake sig, mTLS client cert, `BackendTLSPolicy` cert (with empty `subjectAltNames`), listener cert, backend client cert, `AllowInsecureFallback`, and **omitted `P-256` root CA signing a `P-384` leaf** (plus compliant cross-signed path); (b) local RSA `SigningKey::choose_scheme` rejection when only `rsa_pss_rsae_sha384` allowed; (c) `blockedKeyAlgorithms: ["X25519"]` vs. `kxGroups: ["X25519MLKEM768"]` against hybrid peers; (d) paused TLS worker stalls `ReportApplied` ACK + reconnect fingerprint until installed; (e) **existing `P-256` connection finishes while new `P-256` handshake and pre-flip resumption ticket fail** across `audit` → `enforce`; (f) `Upstream::h2` key retirement across policy rotations with active gRPC streams. |
-| **Phase 3: `audit` Mode, Telemetry & `SCHEMA_VERSION` `4.0.0` Bump** | Implement callback-level + post-handshake `audit` capture (`PolicySigningKey`, verifiers, `VerifiedPath` anchor inspection, negotiated kx/version); add `minkgw_tls_policy_applied_info`, `minkgw_tls_handshakes_total` (no `cipher_suite`), `minkgw_tls_negotiated_cipher_suites_total`, `minkgw_tls_policy_violations_total`, `minkgw_tls_noncompliant_certs`, cold-path ClientHello failure classifier, and rate-limited `minkgw_dataplane::tls_compliance` logs; flip `SCHEMA_VERSION` to `"4.0.0"`. | Tests verifying `3.x` rejection by `4.0.0` controller, `audit` attribution for local signing (`rsa_pss_rsae_sha256` vs `384`), peer `dss.scheme`, omitted `P-256` root CA, hybrid `X25519MLKEM768`, ClientHello `kx_group` errors, `minkgw_tls_policy_applied_info` digest updates, and log rate-limit `suppressed` summaries. |
-| **Phase 4: Helm Integration, Live E2E & Docs** | Add optional `controller.parametersRef` (and optional chart `ConfigMap`) in `deploy/helm` + `test_helm_chart.py`; add live k3s e2e verifying zero-downtime `audit` → cert rotation → `enforce` cutover with one of two dataplane replicas temporarily disconnected (checking `dataplane_policy_pending_pods` until recovery and fresh enforcement on both pods); update [`architecture.md`](./architecture.md), [`deployment.md`](./deployment.md), and [`SECURITY.md`](../SECURITY.md); mark MIP-0002 `Implemented`. | `helm lint`, `test_helm_chart.py`, `test_docs_and_release_drift.py`, full `cargo test --workspace`, and live k3s crypto-agility e2e. |
+| **Phase 1: `"4.0.0"` Schema, Capability Gate & Durable Controller Wiring** | Bump `SCHEMA_VERSION` `"3.0.0"` → `"4.0.0"` and extend [`config.proto`](../proto/minkgw/v1/config.proto) (`GatewayTlsCryptoPolicy` with independent optional `enforce` & `audit` `TlsCryptoRuleSet`s, `exempt_frontend`/`exempt_backend`, and separate digests); implement `has_unsupported_tls_crypto_policy` (fail-closed / retain-current on unsupported `enforce` or unknown rules; keep serving + withhold `applied_audit_digest` ACK on unsupported `audit`-only); implement `GatewayClassPolicyState` (`Default`/`Active`/`Retained`/`Unresolved`) with `minkgw.dev/ParametersValid` in `OWNED_CONDITION_TYPES`, `cache_then` ConfigMap watch, `cm_sync` startup guard, Stage 0.5 `promotion.rs` ordering, Deployment-annotation persistence (`minkgw.dev/last-applied-tls-policy`) keeping existing Gateways `Accepted=True`/`Programmed=True` & reconciling edits in `Retained`, `withheld_gateways` gating for `Unresolved`, `x509-parser` Secret+CA-ConfigMap audit (`minkgw_controller_noncompliant_certs`), and Gateway/Listener/`BackendTLSPolicy` `ResolvedRefs=False` / `Warning` Event reporting. | Unit & mock tests verifying: (a) `4.0.0` controller rejects released `3.0.0` receivers (`FailedPrecondition`), Phase-1 receiver refuses `enforce`/unknown rules & withholds ACK (and does NOT outage `audit`-only); (b) `promotion.rs` Stage 0.5 + `cm_sync` guard handles delayed `ConfigMap` / `GatewayClass` sync; (c) runtime invalid edit + controller restart/failover recovers `Retained` from `Deployment` annotations, keeps existing Gateways `Accepted=True`, allows spec edits & scale-ups, and pauses new Gateways; (d) never-valid / deleted class withholds updates without affecting healthy classes; (e) blocked Secrets & CA `ConfigMap`s surface `ResolvedRefs=False` (`enforce`) and `Warning` Events (`audit`). |
+| **Phase 2: Dataplane `enforce`, Composed Verifiers, Tombstones & Unified Connector** | Replace all process-default & explicit `aws_lc_rs` builders (`tls.rs`, `l4_proxy.rs`, `bootstrap.rs`, `rama`); implement `CompiledTlsPolicy` (`kxGroups` list preference order, hybrid blocking), `PolicySigningKey` (server + backend `client_identity_withheld` post-handshake fail-closed guard), composed `PolicyClientCertVerifier` (wrapping outside `InsecureFallbackVerifier`) & `PolicyServerCertVerifier` using `rustls-webpki 0.103` `public_key_alg_id()` filtering + `VerifiedPath` SPKIs + SPKI-filtered `RootCertStore`; `Vec<(CertKeyInfo, Arc<CertifiedKey>)>` cert map with tombstone `None` (`access_denied`, no wildcard/default fall-through); `P-384`/exempt bootstrap cert; remove both empty-entries gates; synchronous rebuild inside `apply_config()` before `ArcSwap` + `ReportApplied`; fresh `ticketer`/`session_storage` per digest; `FrontendTls.server_config` `ArcSwap`; prebuilt `TLSRoute` Terminate `ServerConfig`; unified `tokio_rustls::TlsConnector` on `ProxySnapshot` (with no-chain-check delegate when `verify_cert == false`) + `Upstream::h2` eviction. | Handshake & integration tests verifying: (a) `P-256` blocked across kx, sigs, mTLS cert, `BackendTLSPolicy` cert (empty SANs), `upstream_tls` without policy, listener cert, backend client cert, omitted `P-256` root CA signing `P-384` leaf (plus compliant cross-signed path); (b) both `AllowInsecureFallback` outcomes under `enforce` (anonymous when no cert sent; rejected when P-256 cert sent); (c) backend `PolicySigningKey` with `choose_scheme -> None` fails closed (`502`) against **optional-client-auth** backend; (d) blocked listener tombstone does NOT fall through to wildcard/default cert (`access_denied`), and bootstrap cert on HTTP-only Gateway stays out of noncompliant gauge; (e) `kxGroups` order sends `X25519MLKEM768` upfront & `blockedKeyAlgorithms: ["X25519"]` drops hybrid; (f) synchronous ACK barrier + fresh resumption cache stops pre-flip tickets; (g) `grpcTls` negotiates TLS 1.3 + X25519; (h) `Upstream::h2` key retirement across rotations with active gRPC streams. |
+| **Phase 3: Upfront `audit` Mode, Failure Attribution & Compliance Telemetry** | Implement concurrent `enforce` + `audit` evaluation: upfront `ClientHello` classification in `Fixed::get_config` / `TLSRoute` Terminate acceptor (no over-reporting `[secp256r1, x25519]` clients), callback `audit` in `PolicySigningKey` / verifiers / `VerifiedPath` anchors; add `minkgw_tls_policy_applied_info`, `minkgw_tls_handshakes_total` + `minkgw_tls_negotiated_cipher_suites_total` (successful only, IANA names, pre-resolved handles), `minkgw_tls_handshake_failures_total` (`no_client_cert`, `peer_alert`, `PeerIncompatible`/`General`), `minkgw_tls_policy_violations_total`, `minkgw_tls_noncompliant_certs`, `minkgw_tls_connections_stale_policy`, and rate-limited `minkgw_dataplane::tls_compliance` logs. | Tests verifying: (a) `[secp256r1, x25519]` ClientHello is NOT flagged in `audit` while `secp256r1`-only IS audited; (b) concurrent `enforce: {minTlsVersion: "1.3"}` + `audit: {blockedKeyAlgorithms: ["P-256"]}` enforces 1.3 while auditing P-256; (c) callback `audit` for `rsa_pss_rsae_sha256` vs `384`, peer `dss.scheme`, and omitted `P-256` root; (d) `minkgw_tls_connections_stale_policy` increments on pre-flip stream and returns to `0` on close; (e) IANA metric labels, failure counter reasons, and log rate-limit `suppressed` summaries. |
+| **Phase 4: Helm Integration, Live E2E & Docs** | Add optional `controller.parametersRef` (and optional chart `ConfigMap`) in `deploy/helm` + `test_helm_chart.py`; add live k3s e2e verifying zero-downtime `audit` → cert rotation → `enforce` cutover with one of two dataplane replicas disconnected (checking `dataplane_policy_pending_pods` and `connections_stale_policy`); update [`architecture.md`](./architecture.md), [`deployment.md`](./deployment.md) (explicitly documenting per Gateway API v1.7 that `GatewayClass` parameter changes propagate **live** to existing Gateways), and [`SECURITY.md`](../SECURITY.md); mark MIP-0002 `Implemented`. | `helm lint`, `test_helm_chart.py`, `test_docs_and_release_drift.py`, full `cargo test --workspace`, and live k3s crypto-agility e2e. |
 
 ---
 
@@ -430,8 +465,8 @@ Deliver across independently verifiable PRs while **holding the `SCHEMA_VERSION`
 
 All five open design questions from initial review were resolved for MIP-0002:
 
-1. **`GatewayClass` status & failover handling on invalid `ConfigMap`:** On missing or malformed `parametersRef`, set `GatewayClass` `Accepted=False` with `Reason=InvalidParameters` (matching Gateway API v1.7 guidance) and pause new Gateway provisioning. Separate that from continued service: when a previously valid class enters `Retained`, existing Gateways keep serving under the retained last-known-good policy (reporting the retained `ConfigMap` `resourceVersion` and `digest` in the condition message); when a cold-start/failover leader or deleted class enters `Unresolved`, withhold `StreamConfig` pushes for affected Gateways so reconnecting pods retain their local snapshot and fresh pods stay unready without affecting other classes.
-2. **Multi-certificate listeners (`certificateRefs[0..N]`):** Defer to a follow-up MIP. Phase 2 enforces on `certificateRefs[0]` and surfaces clear warnings/status diagnostics when unused `certificateRefs[1..]` entries are present, rather than bundling multi-cert selection order and partial-rotation semantics into MIP-0002.
-3. **`AllowInsecureFallback` vs. blocked client certificate key algorithms:** Reject a presented blocked key/signature in `enforce` mode by wrapping `PolicyClientCertVerifier` **outside** `InsecureFallbackVerifier` ([`crates/minkgw-dataplane-core/src/tls.rs`](../crates/minkgw-dataplane-core/src/tls.rs)), while keeping fallback for missing certificates and ordinary trust/expiry failures on permitted keys. In `audit` mode, log/count the violation and preserve existing behavior.
-4. **Control-plane `grpcTls` config stream scope:** Keep `grpcTls` strictly separate from `GatewayClass` policy so the shared config stream can always deliver a corrective policy even during a broken edit or rollback. Deployment-wide `grpcTls` algorithm controls (covering controller, dataplanes, upgrade order, and recovery) are deferred to a dedicated design.
-5. **`minkgw_tls_handshakes_total` label cardinality:** Omit `cipher_suite` from `minkgw_tls_handshakes_total` (keep `{direction, protocol_version, kx_group, outcome}` with bounded `"unknown"` for unnegotiated fields). Keep `cipher_suite` on `minkgw_tls_policy_violations_total` and track successful cipher negotiations in a separate low-cardinality `minkgw_tls_negotiated_cipher_suites_total{direction, cipher_suite}` counter.
+1. **`GatewayClass` status & failover handling on invalid `ConfigMap`:** On missing or malformed `parametersRef`, set `GatewayClass` `Accepted=False` (`Reason=InvalidParameters`, citing retained `cm_rv` and digests) plus `minkgw.dev/ParametersValid=False` (added to `OWNED_CONDITION_TYPES`) and pause new Gateway provisioning (`InvalidGatewayClass`). Decouple existing Gateways from `!gc_accepted` and persist resolved class policies in `minkgw.dev/last-applied-tls-policy` on each per-Gateway `Deployment` metadata: when a class enters `Retained` (either via runtime invalid edit or cold-start/failover recovery), existing Gateways keep `Accepted=True`/`Programmed=True`, scale Ready, and continue reconciling spec/route/endpoint/cert edits under the retained policy, while `Unresolved` `StreamConfig` withholding applies only to never-valid (zero persisted annotations) or deleted classes. `deployment.md` will explicitly document live parameter propagation in Phase 4, and `Gateway.spec.infrastructure.parametersRef` remains rejected (`InvalidParameters`).
+2. **Multi-certificate listeners (`certificateRefs[0..N]`):** Defer to a follow-up MIP. Phase 2 stores cert-map values as `Vec<(CertKeyInfo, Arc<CertifiedKey>)>` (avoiding rework later) while enforcing `certificateRefs[0]` and warning on unused `certificateRefs[1..]` entries. §4.3 notes `Ed25519` is for internal mTLS and backend certs only (CA/B Baseline Requirements and browsers exclude it).
+3. **`AllowInsecureFallback` vs. blocked client certificate key algorithms:** Wrap `PolicyClientCertVerifier` **outside** [`InsecureFallbackVerifier`](../crates/minkgw-dataplane-core/src/tls.rs) and document both `enforce` outcomes: conforming P-256-only clients see P-256 filtered from `CertificateRequest`, send no cert, and are accepted as anonymous, while clients presenting a P-256 cert anyway (TLS 1.2 or non-conforming stacks) are rejected before fallback.
+4. **Control-plane `grpcTls` config stream scope:** Keep `grpcTls` strictly separate from `GatewayClass` policy with no extra env knobs so the shared stream can always push corrective updates. Both ends negotiate TLS 1.3 + `X25519` today (verified by a Phase 2 test), and deployments blocking `RSA` or setting `minRsaBits: 3072` should supply a BYO `grpcTls.secretName` to replace the Helm chart's auto-generated RSA-2048 secret.
+5. **`minkgw_tls_handshakes_total` label cardinality:** Omit `cipher_suite` from `minkgw_tls_handshakes_total{direction, protocol_version, kx_group}` and track cipher baselines in a separate `minkgw_tls_negotiated_cipher_suites_total{direction, cipher_suite}` counter — scoped to **successful** handshakes using IANA names and pre-resolved handles — while splitting **failed** handshakes into `minkgw_tls_handshake_failures_total{direction, reason}` so error paths never create empty/unknown cross-product series.
