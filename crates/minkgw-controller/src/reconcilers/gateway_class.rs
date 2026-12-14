@@ -163,6 +163,62 @@ pub(crate) fn mirror_lkg_cache_remove(store: &ConfigStore, lkg_ns: &str, class_n
         .remove_if(&lkg_key, |_, keys| keys.is_empty());
 }
 
+enum ExpectedCachedLkgEntry<'a> {
+    Utf8(&'a str),
+    CorruptBinary,
+}
+
+impl<'a> ExpectedCachedLkgEntry<'a> {
+    fn from_bytes(bytes: &'a [u8]) -> Self {
+        match std::str::from_utf8(bytes) {
+            Ok(s) => Self::Utf8(s),
+            Err(_) => Self::CorruptBinary,
+        }
+    }
+
+    fn from_optional_bytes(bytes: Option<&'a [u8]>) -> Self {
+        match bytes {
+            Some(b) => Self::from_bytes(b),
+            None => Self::CorruptBinary,
+        }
+    }
+}
+
+fn mirror_lkg_cache_remove_if_matches(
+    store: &ConfigStore,
+    lkg_ns: &str,
+    class_name: &str,
+    expected: ExpectedCachedLkgEntry<'_>,
+) {
+    let lkg_key = NamespacedName {
+        namespace: lkg_ns.to_string(),
+        name: LKG_SECRET_NAME.to_string(),
+    };
+    let entry_key = tls_policy::lkg_entry_key(class_name);
+    match expected {
+        ExpectedCachedLkgEntry::Utf8(expected_str) => {
+            if let Some(mut sec) = store.secrets.get_mut(&lkg_key)
+                && sec
+                    .data
+                    .get(&entry_key)
+                    .is_some_and(|cur| cur == expected_str)
+            {
+                sec.data.remove(&entry_key);
+            }
+        }
+        ExpectedCachedLkgEntry::CorruptBinary => {
+            if let dashmap::mapref::entry::Entry::Occupied(mut entry) =
+                store.secret_invalid_utf8_keys.entry(lkg_key)
+            {
+                entry.get_mut().remove(&entry_key);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+        }
+    }
+}
+
 /// Evaluate a GatewayClass against `store` and return its new store state,
 /// Gateway API status conditions, LKG persistence action, and metric flags.
 pub fn evaluate_gateway_class_with_support(
@@ -984,10 +1040,11 @@ pub async fn cleanup_pending_lkg_entry(
     cleanup_pending_lkg_entry_with_check(client, store, class_name, req, || true).await
 }
 
-/// Verify `still_eligible()`, store state, and request currency **both** before API reads
-/// and immediately before patching `minkgw-tls-policy-lkg`, while verifying live
-/// `GatewayClass` ownership and record/Secret `resourceVersion`. Preserves `req` in
-/// `store.pending_lkg_cleanups` on transient API errors or `409 Conflict` so cleanup remains retryable.
+/// Verify `still_eligible()`, store state, and request currency before API reads,
+/// immediately before patching `minkgw-tls-policy-lkg`, and before mirroring cache
+/// removal after a successful `PATCH`, while verifying live `GatewayClass` ownership
+/// and record/Secret `resourceVersion`. Preserves `req` in `store.pending_lkg_cleanups`
+/// on transient API errors or `409 Conflict` so cleanup remains retryable.
 pub async fn cleanup_pending_lkg_entry_with_check<F>(
     client: &kube::Client,
     store: &ConfigStore,
@@ -1007,6 +1064,8 @@ where
         return Ok(LkgCleanupOutcome::Aborted);
     }
 
+    let expected_from_req =
+        ExpectedCachedLkgEntry::from_optional_bytes(req.expected_bytes.as_deref());
     let entry_key = tls_policy::lkg_entry_key(class_name);
     let secret_api: Api<k8s_openapi::api::core::v1::Secret> =
         Api::namespaced(client.clone(), &req.lkg_namespace);
@@ -1023,13 +1082,18 @@ where
         }
     };
 
-    let live_rv = match live_secret {
+    let (live_rv, cleaned_bytes) = match live_secret {
         None => {
             if !is_eligible() {
                 clear_pending_if_current(store, class_name, req);
                 return Ok(LkgCleanupOutcome::Aborted);
             }
-            mirror_lkg_cache_remove(store, &req.lkg_namespace, class_name);
+            mirror_lkg_cache_remove_if_matches(
+                store,
+                &req.lkg_namespace,
+                class_name,
+                expected_from_req,
+            );
             clear_pending_if_current(store, class_name, req);
             return Ok(LkgCleanupOutcome::Deleted);
         }
@@ -1045,7 +1109,12 @@ where
                     clear_pending_if_current(store, class_name, req);
                     return Ok(LkgCleanupOutcome::Aborted);
                 }
-                mirror_lkg_cache_remove(store, &req.lkg_namespace, class_name);
+                mirror_lkg_cache_remove_if_matches(
+                    store,
+                    &req.lkg_namespace,
+                    class_name,
+                    expected_from_req,
+                );
                 clear_pending_if_current(store, class_name, req);
                 return Ok(LkgCleanupOutcome::Deleted);
             };
@@ -1069,7 +1138,7 @@ where
                     return Ok(LkgCleanupOutcome::Aborted);
                 }
             }
-            rv
+            (rv, bytes.to_vec())
         }
     };
 
@@ -1110,7 +1179,14 @@ where
         return Err(e);
     }
 
-    mirror_lkg_cache_remove(store, &req.lkg_namespace, class_name);
+    if is_eligible() {
+        mirror_lkg_cache_remove_if_matches(
+            store,
+            &req.lkg_namespace,
+            class_name,
+            ExpectedCachedLkgEntry::from_bytes(&cleaned_bytes),
+        );
+    }
     clear_pending_if_current(store, class_name, req);
     Ok(LkgCleanupOutcome::Deleted)
 }
