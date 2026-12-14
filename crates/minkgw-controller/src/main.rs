@@ -306,20 +306,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     namespace: ns.unwrap_or_default().to_string(),
                     name: name.to_string(),
                 };
-                store.gateway_tls.remove(&key);
-                store.static_address_conflicts.remove(&key);
-                store.service_replacements.remove(&key);
-                match store.remove_and_notify(&store.gateways, &key) {
-                    Some((_, gone)) => {
-                        let old_auth = store::auth_backend_names(&gone.listeners);
-                        if !old_auth.is_empty() {
-                            store.publish(Event::AuthBackends(old_auth));
-                        }
-                        store.publish(Event::Gateway(key));
-                        true
-                    }
-                    None => false,
-                }
+                reconcilers::gateway::forget(store, &key)
             },
         )),
         gw_sync.clone(),

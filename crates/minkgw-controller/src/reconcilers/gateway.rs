@@ -898,6 +898,25 @@ pub(crate) fn static_address_conflict_backoff(attempt: u32) -> Duration {
     Duration::from_secs(secs)
 }
 
+/// Drop a Gateway that is gone (or going) from the store and tell everything
+/// that depends on it: the compiler, the routes and ListenerSets attached to
+/// it, and the policies following its `ExternalAuth` backends. Returns whether
+/// it was stored.
+pub fn forget(store: &ConfigStore, key: &NamespacedName) -> bool {
+    store.gateway_tls.remove(key);
+    store.static_address_conflicts.remove(key);
+    store.service_replacements.remove(key);
+    let Some((_, gone)) = store.remove_and_notify(&store.gateways, key) else {
+        return false;
+    };
+    let old_auth = crate::store::auth_backend_names(&gone.listeners);
+    if !old_auth.is_empty() {
+        store.publish(Event::AuthBackends(old_auth));
+    }
+    store.publish(Event::Gateway(key.clone()));
+    true
+}
+
 pub async fn reconcile_gateway(
     gw: Arc<Gateway>,
     ctx: Arc<ReconcileContext>,
@@ -932,14 +951,7 @@ pub(crate) async fn reconcile_gateway_with_template(
             namespace: namespace.to_string(),
             name: name.to_string(),
         };
-        ctx.store.gateway_tls.remove(&key);
-        ctx.store.static_address_conflicts.remove(&key);
-        if let Some((_, gone)) = ctx.store.remove_and_notify(&ctx.store.gateways, &key) {
-            let old_auth = crate::store::auth_backend_names(&gone.listeners);
-            if !old_auth.is_empty() {
-                ctx.store.publish(Event::AuthBackends(old_auth));
-            }
-        }
+        forget(&ctx.store, &key);
         return Ok(Action::await_change());
     }
 
@@ -1813,6 +1825,75 @@ pub(crate) mod tests {
     use super::*;
     use crate::store::ConfigStore;
     use crate::store::GatewayClassState;
+
+    /// A delete under a finalizer (foreground cascading delete) shows up as an
+    /// update carrying `deletionTimestamp`, and the Gateway leaves the store
+    /// then. Its routes and ListenerSets must be told at that moment: when the
+    /// object finally disappears the eviction hook finds nothing left to
+    /// remove and publishes nothing.
+    #[tokio::test]
+    async fn reconcile_gateway_being_deleted_tells_its_dependents() {
+        let store = Arc::new(ConfigStore::new());
+        let key = NamespacedName {
+            namespace: "infra".into(),
+            name: "gw".into(),
+        };
+        store.gateways.insert(
+            key.clone(),
+            GatewayState {
+                name: "gw".into(),
+                namespace: "infra".into(),
+                generation: 1,
+                ..Default::default()
+            },
+        );
+        let mut events = store.events.subscribe();
+        let gw: Gateway = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {
+                "name": "gw", "namespace": "infra", "generation": 1,
+                "deletionTimestamp": "2026-01-01T00:00:00Z",
+                "finalizers": ["foregroundDeletion"]
+            },
+            "spec": {"gatewayClassName": "minkgw", "listeners": []}
+        }))
+        .unwrap();
+        // The deletion path makes no API call; any request is a test failure.
+        let client = kube::Client::new(
+            tower::service_fn(|req: http::Request<kube::client::Body>| async move {
+                Err::<http::Response<kube::client::Body>, _>(std::io::Error::other(format!(
+                    "unexpected API call: {} {}",
+                    req.method(),
+                    req.uri()
+                )))
+            }),
+            "infra",
+        );
+        let ctx = Arc::new(ReconcileContext {
+            store: Arc::clone(&store),
+            client,
+        });
+
+        let action = reconcile_gateway_with_template(
+            Arc::new(gw),
+            ctx,
+            &super::super::provisioner::DataplaneTemplate::from_env(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(action, Action::await_change());
+        assert!(!store.gateways.contains_key(&key));
+        let published: Vec<Event> = std::iter::from_fn(|| events.try_recv().ok())
+            .map(|(_, e)| e)
+            .collect();
+        assert_eq!(published, vec![Event::Gateway(key.clone())]);
+
+        // The object's eventual removal has nothing more to say.
+        assert!(!forget(&store, &key));
+        assert!(events.try_recv().is_err());
+    }
 
     #[test]
     fn gateway_accepted_condition_matrix() {
