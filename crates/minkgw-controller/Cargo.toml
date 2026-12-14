@@ -29,10 +29,12 @@ schemars = { workspace = true }
 regex = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
+serde_yaml_ng = { workspace = true }
+x509-parser = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-serde_yaml_ng = { workspace = true }
 http = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
 criterion = { version = "0.5", features = ["html_reports"] }

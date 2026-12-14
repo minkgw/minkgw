@@ -213,7 +213,13 @@ impl PruneReaders {
             |key| store.evict_config_map(key),
         );
 
-        // GatewayClass is cluster-scoped and keyed by name.
+        // GatewayClass is cluster-scoped and keyed by name. Preserve LKG-backed
+        // deleted-class entries while live Gateways still reference them.
+        let lkg_ns = crate::tls_policy::controller_namespace();
+        let lkg_secret_key = NamespacedName {
+            namespace: lkg_ns.clone(),
+            name: crate::tls_policy::LKG_SECRET_NAME.to_string(),
+        };
         let live_gc: HashSet<String> = self
             .gateway_classes
             .state()
@@ -226,11 +232,34 @@ impl PruneReaders {
             .filter(|entry| !live_gc.contains(entry.key()))
             .map(|entry| entry.key().clone())
             .collect();
+        let mut pruned_gc = 0;
         for key in &stale {
-            store.gateway_classes.remove(key);
-            log::info!("pruned stale GatewayClass {key} from store");
+            let entry_key = crate::tls_policy::lkg_entry_key(key);
+            let has_lkg = store
+                .secrets
+                .get(&lkg_secret_key)
+                .is_some_and(|s| s.data.contains_key(&entry_key));
+            let referenced_by_live_gw = self
+                .gateways
+                .state()
+                .iter()
+                .any(|gw| gw.spec.gateway_class_name == *key);
+            if has_lkg && referenced_by_live_gw {
+                if store
+                    .gateway_classes
+                    .get(key)
+                    .is_none_or(|gc| !gc.policy_state.is_deleted_class())
+                {
+                    crate::reconcilers::gateway_class::on_deleted(store, key, &lkg_ns);
+                }
+                continue;
+            }
+            if crate::reconcilers::gateway_class::forget(store, key) {
+                pruned_gc += 1;
+                log::info!("pruned stale GatewayClass {key} from store");
+            }
         }
-        pruned + stale.len()
+        pruned + pruned_gc
     }
 }
 

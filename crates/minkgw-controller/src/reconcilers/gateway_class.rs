@@ -1,15 +1,22 @@
 use crate::gateway_types::{GatewayClass, GatewayClassStatus, SupportedFeature};
 use crate::reconcilers::{CONTROLLER_NAME, ReconcileContext, ReconcileError};
 use crate::status;
-use crate::store::{Event, GatewayClassState};
+use crate::store::{
+    ConfigStore, Event, GatewayClassPolicyState, GatewayClassState, NamespacedName, SecretState,
+};
+use crate::tls_policy::{
+    self, CONTROLLER_SUPPORTS_ENFORCE, LKG_SECRET_NAME, LkgPolicyRecord, TLS_POLICY_DATA_KEY,
+    TLS_POLICY_METRICS, ValidatedTlsPolicy,
+};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::api::Api;
 use kube::runtime::controller::Action;
+use minkgw_types::{DIGEST_DEFAULT, DIGEST_NONE};
 use serde_json::json;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
-/// Determine whether the GatewayClass should be accepted and return the store
-/// state + status conditions to write. Pure logic, no I/O.
 /// All Gateway API features supported by this implementation.
 /// Used in GatewayClass status.supportedFeatures so the conformance test
 /// suite knows which tests to run.
@@ -40,7 +47,25 @@ const SUPPORTED_FEATURES: &[&str] = &[
     "TLSRoute",
 ];
 
-const OWNED_CONDITION_TYPES: &[&str] = &["Accepted", "SupportedVersion"];
+const OWNED_CONDITION_TYPES: &[&str] =
+    &["Accepted", "SupportedVersion", "minkgw.dev/ParametersValid"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LkgAction {
+    None,
+    PersistActive(Vec<u8>),
+    DeleteIfPresent,
+}
+
+#[derive(Debug, Clone)]
+pub struct GatewayClassEvaluation {
+    pub state: GatewayClassState,
+    pub conditions: Vec<Condition>,
+    pub lkg_action: LkgAction,
+    pub metric_invalid: bool,
+    pub error_reason: Option<&'static str>,
+    pub hold_status_patch: bool,
+}
 
 fn supported_features_equal(current: &[SupportedFeature], desired: &[&str]) -> bool {
     current.len() == desired.len()
@@ -64,54 +89,599 @@ fn gateway_class_status_needs_patch(
         || !supported_features_equal(&cur.supported_features, desired_features)
 }
 
-fn evaluate_gateway_class(
-    _name: &str,
-    controller_name: &str,
-    generation: i64,
-) -> Option<(GatewayClassState, Vec<Condition>)> {
-    if controller_name != CONTROLLER_NAME {
+fn lkg_raw_entry(store: &ConfigStore, lkg_ns: &str, class_name: &str) -> Option<String> {
+    let lkg_key = NamespacedName {
+        namespace: lkg_ns.to_string(),
+        name: LKG_SECRET_NAME.to_string(),
+    };
+    store.secrets.get(&lkg_key).and_then(|sec| {
+        sec.data
+            .get(&tls_policy::lkg_entry_key(class_name))
+            .cloned()
+    })
+}
+
+fn mirror_lkg_cache_insert(store: &ConfigStore, lkg_ns: &str, class_name: &str, json_bytes: &[u8]) {
+    let Ok(val) = String::from_utf8(json_bytes.to_vec()) else {
+        return;
+    };
+    let lkg_key = NamespacedName {
+        namespace: lkg_ns.to_string(),
+        name: LKG_SECRET_NAME.to_string(),
+    };
+    let entry_key = tls_policy::lkg_entry_key(class_name);
+    store
+        .secrets
+        .entry(lkg_key)
+        .and_modify(|s| {
+            s.data.insert(entry_key.clone(), val.clone());
+        })
+        .or_insert_with(|| SecretState {
+            data: HashMap::from([(entry_key, val)]),
+        });
+}
+
+fn mirror_lkg_cache_remove(store: &ConfigStore, lkg_ns: &str, class_name: &str) {
+    let lkg_key = NamespacedName {
+        namespace: lkg_ns.to_string(),
+        name: LKG_SECRET_NAME.to_string(),
+    };
+    let entry_key = tls_policy::lkg_entry_key(class_name);
+    if let Some(mut sec) = store.secrets.get_mut(&lkg_key) {
+        sec.data.remove(&entry_key);
+    }
+}
+
+/// Evaluate a GatewayClass against `store` and return its new store state,
+/// Gateway API status conditions, LKG persistence action, and metric flags.
+pub fn evaluate_gateway_class_with_support(
+    gc: &GatewayClass,
+    store: &ConfigStore,
+    lkg_ns: &str,
+    supports_enforce: bool,
+) -> Option<GatewayClassEvaluation> {
+    if gc.spec.controller_name != CONTROLLER_NAME {
         return None;
     }
 
-    let state = GatewayClassState {
-        accepted: true,
-        generation,
+    let name = gc.metadata.name.as_deref().unwrap_or_default();
+    let generation = gc.metadata.generation.unwrap_or(0);
+    let existing_lkg_raw = lkg_raw_entry(store, lkg_ns, name);
+
+    let Some(pr) = gc.spec.parameters_ref.as_ref() else {
+        return Some(GatewayClassEvaluation {
+            state: GatewayClassState {
+                accepted: true,
+                generation,
+                policy_state: GatewayClassPolicyState::Default,
+            },
+            conditions: vec![
+                status::build_condition(
+                    "Accepted",
+                    true,
+                    "Accepted",
+                    "GatewayClass accepted by minkgw",
+                    generation,
+                ),
+                status::build_condition(
+                    "SupportedVersion",
+                    true,
+                    "SupportedVersion",
+                    "Gateway API v1 supported",
+                    generation,
+                ),
+            ],
+            lkg_action: if existing_lkg_raw.is_some() {
+                LkgAction::DeleteIfPresent
+            } else {
+                LkgAction::None
+            },
+            metric_invalid: false,
+            error_reason: None,
+            hold_status_patch: false,
+        });
     };
 
-    let conditions = vec![
-        status::build_condition(
-            "Accepted",
-            true,
-            "Accepted",
-            "GatewayClass accepted by minkgw",
-            generation,
-        ),
-        status::build_condition(
-            "SupportedVersion",
-            true,
-            "SupportedVersion",
-            "Gateway API v1 supported",
-            generation,
-        ),
-    ];
+    if !store.policy_inputs_synced() {
+        return Some(GatewayClassEvaluation {
+            state: GatewayClassState {
+                accepted: false,
+                generation,
+                policy_state: GatewayClassPolicyState::Unresolved {
+                    reason: "WaitingForPolicySync".to_string(),
+                    message: "Waiting for ConfigMap and Secret caches to sync".to_string(),
+                    pre_sync: true,
+                },
+            },
+            conditions: Vec::new(),
+            lkg_action: LkgAction::None,
+            metric_invalid: false,
+            error_reason: None,
+            hold_status_patch: true,
+        });
+    }
 
-    Some((state, conditions))
+    // Validate parametersRef and parse ConfigMap policy.
+    let err: (&'static str, String) = 'parse: {
+        if !pr.group.is_empty() || pr.kind != "ConfigMap" {
+            break 'parse (
+                "invalid_kind",
+                format!(
+                    "parametersRef {}/{} is unsupported; only core ConfigMap is supported",
+                    pr.group, pr.kind
+                ),
+            );
+        }
+        let Some(cm_ns) = pr
+            .namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            break 'parse (
+                "invalid_kind",
+                "parametersRef.namespace is required for cluster-scoped GatewayClass".to_string(),
+            );
+        };
+        if pr.name.trim().is_empty() {
+            break 'parse (
+                "invalid_kind",
+                "parametersRef.name must not be empty".to_string(),
+            );
+        }
+        let cm_key = NamespacedName {
+            namespace: cm_ns.to_string(),
+            name: pr.name.clone(),
+        };
+        let Some(cm) = store.config_maps.get(&cm_key) else {
+            break 'parse (
+                "not_found",
+                format!("referenced ConfigMap {cm_ns}/{} not found", pr.name),
+            );
+        };
+        let Some(raw_yaml) = cm.data.get(TLS_POLICY_DATA_KEY) else {
+            break 'parse (
+                "parse_error",
+                format!(
+                    "referenced ConfigMap {cm_ns}/{} missing key '{TLS_POLICY_DATA_KEY}'",
+                    pr.name
+                ),
+            );
+        };
+        let cm_rv = store
+            .config_map_rvs
+            .get(&cm_key)
+            .map(|r| r.clone())
+            .unwrap_or_default();
+
+        match tls_policy::validate_tls_policy_yaml_with_support(raw_yaml, supports_enforce) {
+            Ok(ValidatedTlsPolicy::Default) => {
+                return Some(GatewayClassEvaluation {
+                    state: GatewayClassState {
+                        accepted: true,
+                        generation,
+                        policy_state: GatewayClassPolicyState::Default,
+                    },
+                    conditions: vec![
+                        status::build_condition(
+                            "Accepted",
+                            true,
+                            "Accepted",
+                            "GatewayClass accepted by minkgw",
+                            generation,
+                        ),
+                        status::build_condition(
+                            "SupportedVersion",
+                            true,
+                            "SupportedVersion",
+                            "Gateway API v1 supported",
+                            generation,
+                        ),
+                        status::build_condition(
+                            "minkgw.dev/ParametersValid",
+                            true,
+                            "Valid",
+                            &format!(
+                                "ConfigMap {cm_ns}/{} (rv={}) specifies empty/default TLS policy",
+                                pr.name, cm_rv
+                            ),
+                            generation,
+                        ),
+                    ],
+                    lkg_action: if existing_lkg_raw.is_some() {
+                        LkgAction::DeleteIfPresent
+                    } else {
+                        LkgAction::None
+                    },
+                    metric_invalid: false,
+                    error_reason: None,
+                    hold_status_patch: false,
+                });
+            }
+            Ok(ValidatedTlsPolicy::Active(policy)) => {
+                let record = LkgPolicyRecord {
+                    version: LkgPolicyRecord::CURRENT_VERSION,
+                    gateway_class: name.to_string(),
+                    cm_namespace: cm_ns.to_string(),
+                    cm_name: pr.name.clone(),
+                    cm_rv: cm_rv.clone(),
+                    policy: (*policy).clone(),
+                };
+                let already_saved = existing_lkg_raw
+                    .as_deref()
+                    .and_then(|raw| tls_policy::parse_lkg_record(raw, name).ok())
+                    .is_some_and(|existing| existing == record);
+                let lkg_action = if already_saved {
+                    LkgAction::None
+                } else {
+                    match serde_json::to_vec(&record) {
+                        Ok(bytes) => LkgAction::PersistActive(bytes),
+                        Err(e) => {
+                            break 'parse (
+                                "parse_error",
+                                format!("failed to encode TLS policy LKG record: {e}"),
+                            );
+                        }
+                    }
+                };
+                let msg = format!(
+                    "ConfigMap {cm_ns}/{} (rv={}) active; enforce_digest={}, audit_digest={}",
+                    pr.name,
+                    if cm_rv.is_empty() { "-" } else { &cm_rv },
+                    policy.enforce_digest,
+                    policy.audit_digest
+                );
+                return Some(GatewayClassEvaluation {
+                    state: GatewayClassState {
+                        accepted: true,
+                        generation,
+                        policy_state: GatewayClassPolicyState::Active {
+                            policy: *policy,
+                            cm_namespace: cm_ns.to_string(),
+                            cm_name: pr.name.clone(),
+                            cm_rv,
+                        },
+                    },
+                    conditions: vec![
+                        status::build_condition(
+                            "Accepted",
+                            true,
+                            "Accepted",
+                            "GatewayClass accepted by minkgw",
+                            generation,
+                        ),
+                        status::build_condition(
+                            "SupportedVersion",
+                            true,
+                            "SupportedVersion",
+                            "Gateway API v1 supported",
+                            generation,
+                        ),
+                        status::build_condition(
+                            "minkgw.dev/ParametersValid",
+                            true,
+                            "Valid",
+                            &msg,
+                            generation,
+                        ),
+                    ],
+                    lkg_action,
+                    metric_invalid: false,
+                    error_reason: None,
+                    hold_status_patch: false,
+                });
+            }
+            Err(e) => break 'parse (e.metric_reason(), e.message().to_string()),
+        }
+    };
+
+    let (err_reason, err_msg) = err;
+    let in_memory_fallback =
+        store
+            .gateway_classes
+            .get(name)
+            .and_then(|cur| match &cur.policy_state {
+                GatewayClassPolicyState::Active { policy, cm_rv, .. } => Some((
+                    Some(policy.clone()),
+                    Some(cm_rv.clone()),
+                    policy.enforce_digest.clone(),
+                    policy.audit_digest.clone(),
+                )),
+                GatewayClassPolicyState::Retained {
+                    policy,
+                    cm_rv,
+                    enforce_digest,
+                    audit_digest,
+                    ..
+                } => Some((
+                    policy.clone(),
+                    cm_rv.clone(),
+                    enforce_digest.clone(),
+                    audit_digest.clone(),
+                )),
+                GatewayClassPolicyState::Default | GatewayClassPolicyState::Unresolved { .. } => {
+                    None
+                }
+            });
+
+    let (policy_state, retained_desc) = if let Some((policy, cm_rv, enforce_d, audit_d)) =
+        in_memory_fallback
+    {
+        let rv_str = cm_rv.as_deref().filter(|s| !s.is_empty()).unwrap_or("-");
+        let desc = format!(
+            "retaining prior policy (cm_rv={rv_str}, enforce_digest={enforce_d}, audit_digest={audit_d})"
+        );
+        (
+            GatewayClassPolicyState::Retained {
+                policy,
+                cm_rv,
+                enforce_digest: enforce_d,
+                audit_digest: audit_d,
+                reason: "InvalidParameters".to_string(),
+                message: format!("{err_msg}; {desc}"),
+                deleted_class: false,
+            },
+            desc,
+        )
+    } else if let Some(raw_lkg) = existing_lkg_raw.as_deref() {
+        match tls_policy::parse_lkg_record(raw_lkg, name) {
+            Ok(rec) => {
+                let rv_str = if rec.cm_rv.is_empty() {
+                    "-"
+                } else {
+                    rec.cm_rv.as_str()
+                };
+                let enforce_d = rec.policy.enforce_digest.clone();
+                let audit_d = rec.policy.audit_digest.clone();
+                let desc = format!(
+                    "retaining LKG policy from {LKG_SECRET_NAME} (cm_rv={rv_str}, enforce_digest={enforce_d}, audit_digest={audit_d})"
+                );
+                (
+                    GatewayClassPolicyState::Retained {
+                        policy: Some(rec.policy),
+                        cm_rv: Some(rec.cm_rv),
+                        enforce_digest: enforce_d,
+                        audit_digest: audit_d,
+                        reason: "InvalidParameters".to_string(),
+                        message: format!("{err_msg}; {desc}"),
+                        deleted_class: false,
+                    },
+                    desc,
+                )
+            }
+            Err(lkg_err) => {
+                let full_msg = format!(
+                    "{err_msg}; fallback LKG record in {LKG_SECRET_NAME} is corrupt: {lkg_err}"
+                );
+                return Some(GatewayClassEvaluation {
+                    state: GatewayClassState {
+                        accepted: false,
+                        generation,
+                        policy_state: GatewayClassPolicyState::Unresolved {
+                            reason: "InvalidParameters".to_string(),
+                            message: full_msg.clone(),
+                            pre_sync: false,
+                        },
+                    },
+                    conditions: vec![
+                        status::build_condition(
+                            "Accepted",
+                            false,
+                            "InvalidParameters",
+                            &full_msg,
+                            generation,
+                        ),
+                        status::build_condition(
+                            "SupportedVersion",
+                            true,
+                            "SupportedVersion",
+                            "Gateway API v1 supported",
+                            generation,
+                        ),
+                        status::build_condition(
+                            "minkgw.dev/ParametersValid",
+                            false,
+                            "InvalidParameters",
+                            &full_msg,
+                            generation,
+                        ),
+                    ],
+                    lkg_action: LkgAction::None,
+                    metric_invalid: true,
+                    error_reason: Some(err_reason),
+                    hold_status_patch: false,
+                });
+            }
+        }
+    } else {
+        let desc = format!(
+            "retaining default provider settings for existing Gateways (enforce_digest={DIGEST_DEFAULT}, audit_digest={DIGEST_NONE})"
+        );
+        (
+            GatewayClassPolicyState::Retained {
+                policy: None,
+                cm_rv: None,
+                enforce_digest: DIGEST_DEFAULT.to_string(),
+                audit_digest: DIGEST_NONE.to_string(),
+                reason: "InvalidParameters".to_string(),
+                message: format!("{err_msg}; {desc}"),
+                deleted_class: false,
+            },
+            desc,
+        )
+    };
+
+    let cond_msg = format!("{err_msg}; {retained_desc}");
+    Some(GatewayClassEvaluation {
+        state: GatewayClassState {
+            accepted: false,
+            generation,
+            policy_state,
+        },
+        conditions: vec![
+            status::build_condition(
+                "Accepted",
+                false,
+                "InvalidParameters",
+                &cond_msg,
+                generation,
+            ),
+            status::build_condition(
+                "SupportedVersion",
+                true,
+                "SupportedVersion",
+                "Gateway API v1 supported",
+                generation,
+            ),
+            status::build_condition(
+                "minkgw.dev/ParametersValid",
+                false,
+                "InvalidParameters",
+                &cond_msg,
+                generation,
+            ),
+        ],
+        lkg_action: LkgAction::None,
+        metric_invalid: true,
+        error_reason: Some(err_reason),
+        hold_status_patch: false,
+    })
+}
+
+/// Convenience helper for simple unit checks without ConfigMap/LKG inputs.
+#[cfg(test)]
+fn evaluate_gateway_class(
+    name: &str,
+    controller_name: &str,
+    generation: i64,
+) -> Option<(GatewayClassState, Vec<Condition>)> {
+    let store = ConfigStore::new();
+    let gc = GatewayClass {
+        metadata: kube::api::ObjectMeta {
+            name: Some(name.to_string()),
+            generation: Some(generation),
+            ..Default::default()
+        },
+        spec: crate::gateway_types::GatewayClassSpec {
+            controller_name: controller_name.to_string(),
+            parameters_ref: None,
+            description: None,
+        },
+        status: None,
+    };
+    evaluate_gateway_class_with_support(&gc, &store, "minkgw", CONTROLLER_SUPPORTS_ENFORCE)
+        .map(|eval| (eval.state, eval.conditions))
 }
 
 /// Drop a GatewayClass we no longer manage; its Gateways re-run and stop
 /// reporting status.
-pub fn forget(store: &crate::store::ConfigStore, name: &str) -> bool {
+pub fn forget(store: &ConfigStore, name: &str) -> bool {
     let removed = store.gateway_classes.remove(name).is_some();
+    TLS_POLICY_METRICS.clear_invalid(name);
     if removed {
+        store.sync_withheld_gateways();
         store.notify_change();
         store.publish(Event::GatewayClass(name.to_string()));
     }
     removed
 }
 
-pub async fn reconcile_gateway_class(
+fn synthetic_deleted_state_from_raw(
+    raw_lkg: &str,
+    name: &str,
+    generation: i64,
+) -> GatewayClassState {
+    match tls_policy::parse_lkg_record(raw_lkg, name) {
+        Ok(rec) => GatewayClassState {
+            accepted: false,
+            generation,
+            policy_state: GatewayClassPolicyState::Retained {
+                enforce_digest: rec.policy.enforce_digest.clone(),
+                audit_digest: rec.policy.audit_digest.clone(),
+                policy: Some(rec.policy),
+                cm_rv: Some(rec.cm_rv),
+                reason: "GatewayClassDeleted".to_string(),
+                message: format!(
+                    "GatewayClass '{name}' deleted; retaining LKG policy from {LKG_SECRET_NAME} for existing Gateways"
+                ),
+                deleted_class: true,
+            },
+        },
+        Err(e) => GatewayClassState {
+            accepted: false,
+            generation,
+            policy_state: GatewayClassPolicyState::Unresolved {
+                reason: "InvalidLkgRecord".to_string(),
+                message: format!(
+                    "GatewayClass '{name}' deleted and {LKG_SECRET_NAME} record is corrupt: {e}"
+                ),
+                pre_sync: false,
+            },
+        },
+    }
+}
+
+/// Handle `GatewayClass` deletion: when `<name>.json` exists in `minkgw-tls-policy-lkg`,
+/// transition to synthetic `Retained { deleted_class: true }` (or `Unresolved` if corrupt)
+/// so existing Gateways keep serving under the retained policy across restarts; otherwise forget.
+pub fn on_deleted(store: &ConfigStore, name: &str, lkg_ns: &str) -> bool {
+    if let Some(raw_lkg) = lkg_raw_entry(store, lkg_ns, name) {
+        let generation = store
+            .gateway_classes
+            .get(name)
+            .map(|gc| gc.generation)
+            .unwrap_or(0);
+        let state = synthetic_deleted_state_from_raw(&raw_lkg, name, generation);
+        let changed = store.insert_and_notify(&store.gateway_classes, name.to_string(), state);
+        store.sync_withheld_gateways();
+        if changed {
+            store.publish(Event::GatewayClass(name.to_string()));
+        }
+        return changed;
+    }
+    forget(store, name)
+}
+
+/// Stage 0.5 startup hook: synthesize `Retained { deleted_class: true }` entries
+/// for any `<class>.json` present in `minkgw-tls-policy-lkg` whose `GatewayClass`
+/// is absent from `live_gc_names`.
+pub fn synthesize_deleted_class_lkg_states(
+    store: &ConfigStore,
+    live_gc_names: &HashSet<String>,
+    lkg_ns: &str,
+) {
+    let lkg_key = NamespacedName {
+        namespace: lkg_ns.to_string(),
+        name: LKG_SECRET_NAME.to_string(),
+    };
+    let Some(secret) = store.secrets.get(&lkg_key) else {
+        return;
+    };
+    let entries: Vec<(String, String)> = secret
+        .data
+        .iter()
+        .filter_map(|(k, v)| {
+            k.strip_suffix(".json")
+                .filter(|class| !class.is_empty() && !live_gc_names.contains(*class))
+                .map(|class| (class.to_string(), v.clone()))
+        })
+        .collect();
+    drop(secret);
+
+    for (class_name, raw_lkg) in entries {
+        let state = synthetic_deleted_state_from_raw(&raw_lkg, &class_name, 0);
+        if store.insert_and_notify(&store.gateway_classes, class_name.clone(), state) {
+            store.publish(Event::GatewayClass(class_name));
+        }
+    }
+    store.sync_withheld_gateways();
+}
+
+pub async fn reconcile_gateway_class_with_support(
     gc: Arc<GatewayClass>,
     ctx: Arc<ReconcileContext>,
+    lkg_ns: &str,
+    supports_enforce: bool,
 ) -> Result<Action, ReconcileError> {
     let name = gc
         .metadata
@@ -119,76 +689,124 @@ pub async fn reconcile_gateway_class(
         .as_deref()
         .ok_or_else(|| ReconcileError::MissingField("metadata.name".to_string()))?;
 
-    // Skip reconciliation for objects being deleted
+    // Handle deletion using LKG Secret rules before clearing state.
     if gc.metadata.deletion_timestamp.is_some() {
-        forget(&ctx.store, name);
+        on_deleted(&ctx.store, name, lkg_ns);
         return Ok(Action::await_change());
     }
 
-    let generation = gc.metadata.generation.unwrap_or(0);
-    let controller_name = &gc.spec.controller_name;
-
-    match evaluate_gateway_class(name, controller_name, generation) {
-        None => {
-            // Not our GatewayClass -- remove from store if present
-            forget(&ctx.store, name);
-            Ok(Action::await_change())
+    let Some(eval) = evaluate_gateway_class_with_support(&gc, &ctx.store, lkg_ns, supports_enforce)
+    else {
+        // Not our GatewayClass (or reclaimed by another controller): drop any LKG entry and forget.
+        if lkg_raw_entry(&ctx.store, lkg_ns, name).is_some() {
+            if let Err(e) = tls_policy::delete_lkg_entry(&ctx.client, lkg_ns, name).await {
+                TLS_POLICY_METRICS.inc_error(name, "lkg_write_failed");
+                return Err(ReconcileError::Kube(e));
+            }
+            mirror_lkg_cache_remove(&ctx.store, lkg_ns, name);
         }
-        Some((state, mut desired_conditions)) => {
-            // Accept this GatewayClass; its Gateways re-run on the event.
-            if ctx
-                .store
-                .insert_and_notify(&ctx.store.gateway_classes, name.to_string(), state)
+        forget(&ctx.store, name);
+        return Ok(Action::await_change());
+    };
+
+    if eval.hold_status_patch {
+        if ctx
+            .store
+            .insert_and_notify(&ctx.store.gateway_classes, name.to_string(), eval.state)
+        {
+            ctx.store.publish(Event::GatewayClass(name.to_string()));
+        }
+        ctx.store.sync_withheld_gateways();
+        return Ok(Action::requeue(Duration::from_millis(200)));
+    }
+
+    // Persist/delete LKG entry BEFORE mutating store or calling notify_change().
+    match eval.lkg_action {
+        LkgAction::None => {}
+        LkgAction::PersistActive(bytes) => {
+            if let Err(e) =
+                tls_policy::persist_lkg_active(&ctx.client, lkg_ns, name, bytes.clone()).await
             {
-                ctx.store.publish(Event::GatewayClass(name.to_string()));
+                TLS_POLICY_METRICS.inc_error(name, "lkg_write_failed");
+                return Err(ReconcileError::Kube(e));
             }
-
-            if !gateway_class_status_needs_patch(
-                gc.status.as_ref(),
-                &desired_conditions,
-                SUPPORTED_FEATURES,
-            ) {
-                return Ok(Action::await_change());
+            mirror_lkg_cache_insert(&ctx.store, lkg_ns, name, &bytes);
+        }
+        LkgAction::DeleteIfPresent => {
+            if let Err(e) = tls_policy::delete_lkg_entry(&ctx.client, lkg_ns, name).await {
+                TLS_POLICY_METRICS.inc_error(name, "lkg_write_failed");
+                return Err(ReconcileError::Kube(e));
             }
-
-            // Preserve lastTransitionTime for conditions whose status hasn't changed.
-            if let Some(current_status) = gc.status.as_ref() {
-                for desired in &mut desired_conditions {
-                    if let Some(existing) = current_status
-                        .conditions
-                        .iter()
-                        .find(|c| c.type_ == desired.type_ && c.status == desired.status)
-                    {
-                        desired.last_transition_time = existing.last_transition_time.clone();
-                    }
-                }
-            }
-
-            let desired_status = json!({
-                "apiVersion": "gateway.networking.k8s.io/v1",
-                "kind": "GatewayClass",
-                "metadata": {
-                    "name": name,
-                },
-                "status": {
-                    "conditions": desired_conditions.iter().map(|c| json!({
-                        "type": c.type_,
-                        "status": c.status,
-                        "reason": c.reason,
-                        "message": c.message,
-                        "observedGeneration": c.observed_generation,
-                        "lastTransitionTime": c.last_transition_time.0.to_string(),
-                    })).collect::<Vec<_>>(),
-                    "supportedFeatures": SUPPORTED_FEATURES.iter().map(|f| json!({"name": f})).collect::<Vec<_>>(),
-                }
-            });
-
-            let api: Api<GatewayClass> = Api::all(ctx.client.clone());
-            status::apply_status(&api, name, desired_status).await?;
-
-            Ok(Action::await_change())
+            mirror_lkg_cache_remove(&ctx.store, lkg_ns, name);
         }
     }
+
+    if let Some(reason) = eval.error_reason {
+        TLS_POLICY_METRICS.inc_error(name, reason);
+    }
+    TLS_POLICY_METRICS.set_invalid(name, eval.metric_invalid);
+
+    if ctx
+        .store
+        .insert_and_notify(&ctx.store.gateway_classes, name.to_string(), eval.state)
+    {
+        ctx.store.publish(Event::GatewayClass(name.to_string()));
+    }
+    ctx.store.sync_withheld_gateways();
+
+    let mut desired_conditions = eval.conditions;
+    if !gateway_class_status_needs_patch(
+        gc.status.as_ref(),
+        &desired_conditions,
+        SUPPORTED_FEATURES,
+    ) {
+        return Ok(Action::await_change());
+    }
+
+    // Preserve lastTransitionTime for conditions whose status hasn't changed.
+    if let Some(current_status) = gc.status.as_ref() {
+        for desired in &mut desired_conditions {
+            if let Some(existing) = current_status
+                .conditions
+                .iter()
+                .find(|c| c.type_ == desired.type_ && c.status == desired.status)
+            {
+                desired.last_transition_time = existing.last_transition_time.clone();
+            }
+        }
+    }
+
+    let desired_status = json!({
+        "apiVersion": "gateway.networking.k8s.io/v1",
+        "kind": "GatewayClass",
+        "metadata": {
+            "name": name,
+        },
+        "status": {
+            "conditions": desired_conditions.iter().map(|c| json!({
+                "type": c.type_,
+                "status": c.status,
+                "reason": c.reason,
+                "message": c.message,
+                "observedGeneration": c.observed_generation,
+                "lastTransitionTime": c.last_transition_time.0.to_string(),
+            })).collect::<Vec<_>>(),
+            "supportedFeatures": SUPPORTED_FEATURES.iter().map(|f| json!({"name": f})).collect::<Vec<_>>(),
+        }
+    });
+
+    let api: Api<GatewayClass> = Api::all(ctx.client.clone());
+    status::apply_status(&api, name, desired_status).await?;
+
+    Ok(Action::await_change())
+}
+
+pub async fn reconcile_gateway_class(
+    gc: Arc<GatewayClass>,
+    ctx: Arc<ReconcileContext>,
+) -> Result<Action, ReconcileError> {
+    let lkg_ns = tls_policy::controller_namespace();
+    reconcile_gateway_class_with_support(gc, ctx, &lkg_ns, CONTROLLER_SUPPORTS_ENFORCE).await
 }
 
 #[cfg(test)]
@@ -233,6 +851,8 @@ mod tests {
             GatewayClassState {
                 accepted: true,
                 generation: 1,
+
+                ..Default::default()
             },
         );
         assert!(store.gateway_classes.get("changing").is_some());
@@ -479,6 +1099,535 @@ mod tests {
             patch_count.load(Ordering::SeqCst),
             1,
             "second reconcile with up-to-date sorted supportedFeatures must make no write"
+        );
+    }
+
+    #[tokio::test]
+    async fn mip0002_lkg_persistence_delete_and_policy_free_isolation() {
+        use k8s_openapi::ByteString;
+        use kube::client::Body;
+        use std::sync::{
+            Arc as StdArc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let lkg_ns = "minkgw-test-lkg-1";
+        let store = StdArc::new(ConfigStore::new());
+        let secret_data: StdArc<Mutex<Option<serde_json::Map<String, serde_json::Value>>>> =
+            StdArc::new(Mutex::new(None));
+        let secret_writes = StdArc::new(AtomicUsize::new(0));
+        let active_was_delayed_until_after_secret = StdArc::new(Mutex::new(None::<bool>));
+
+        let store_srv = StdArc::clone(&store);
+        let sec_srv = StdArc::clone(&secret_data);
+        let writes_srv = StdArc::clone(&secret_writes);
+        let order_srv = StdArc::clone(&active_was_delayed_until_after_secret);
+
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let store = StdArc::clone(&store_srv);
+            let sec_data = StdArc::clone(&sec_srv);
+            let writes = StdArc::clone(&writes_srv);
+            let order = StdArc::clone(&order_srv);
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                let bytes = req.into_body().collect_bytes().await.unwrap();
+
+                if path == format!("/api/v1/namespaces/{lkg_ns}/secrets/{LKG_SECRET_NAME}")
+                    && method == http::Method::PATCH
+                {
+                    writes.fetch_add(1, Ordering::SeqCst);
+                    // LKG Secret write MUST occur before store.gateway_classes flips Active.
+                    let already_active =
+                        store
+                            .gateway_classes
+                            .get("mip2-lkg-active")
+                            .is_some_and(|g| {
+                                matches!(g.policy_state, GatewayClassPolicyState::Active { .. })
+                            });
+                    let mut guard = order.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(!already_active);
+                    }
+
+                    let mut sec_guard = sec_data.lock().unwrap();
+                    let Some(map) = sec_guard.as_mut() else {
+                        return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                            http::Response::builder()
+                                .status(404)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    br#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}"#.to_vec(),
+                                ))
+                                .unwrap(),
+                        );
+                    };
+                    let patch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    if let Some(obj) = patch.get("data").and_then(|d| d.as_object()) {
+                        for (k, v) in obj {
+                            if v.is_null() {
+                                map.remove(k);
+                            } else {
+                                map.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                    let resp = json!({
+                        "apiVersion": "v1",
+                        "kind": "Secret",
+                        "metadata": { "name": LKG_SECRET_NAME, "namespace": lkg_ns },
+                        "data": serde_json::Value::Object(map.clone()),
+                    });
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&resp).unwrap()))
+                        .unwrap());
+                }
+
+                if path == format!("/api/v1/namespaces/{lkg_ns}/secrets")
+                    && method == http::Method::POST
+                {
+                    writes.fetch_add(1, Ordering::SeqCst);
+                    let created: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    let map = created
+                        .get("data")
+                        .and_then(|d| d.as_object())
+                        .cloned()
+                        .unwrap_or_default();
+                    *sec_data.lock().unwrap() = Some(map.clone());
+                    let resp = json!({
+                        "apiVersion": "v1",
+                        "kind": "Secret",
+                        "metadata": { "name": LKG_SECRET_NAME, "namespace": lkg_ns },
+                        "data": serde_json::Value::Object(map),
+                    });
+                    return Ok(http::Response::builder()
+                        .status(201)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&resp).unwrap()))
+                        .unwrap());
+                }
+
+                if path.ends_with("/status") && method == http::Method::PATCH {
+                    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    let gc_name = path.split('/').nth_back(1).unwrap_or("unknown");
+                    let resp = json!({
+                        "apiVersion": "gateway.networking.k8s.io/v1",
+                        "kind": "GatewayClass",
+                        "metadata": { "name": gc_name, "generation": 1 },
+                        "spec": { "controllerName": CONTROLLER_NAME },
+                        "status": body["status"],
+                    });
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&resp).unwrap()))
+                        .unwrap());
+                }
+
+                panic!("unexpected HTTP call: {method} {path}");
+            }
+        });
+
+        let client = kube::Client::new(svc, "default");
+        let ctx = StdArc::new(ReconcileContext {
+            store: StdArc::clone(&store),
+            client,
+        });
+
+        // 1. Policy-free class must NEVER create/write minkgw-tls-policy-lkg.
+        let free_gc: GatewayClass = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GatewayClass",
+            "metadata": { "name": "mip2-policy-free", "generation": 1 },
+            "spec": { "controllerName": CONTROLLER_NAME }
+        }))
+        .unwrap();
+        reconcile_gateway_class_with_support(
+            StdArc::new(free_gc),
+            StdArc::clone(&ctx),
+            lkg_ns,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(secret_writes.load(Ordering::SeqCst), 0);
+
+        // 2. Class with valid audit ConfigMap persists `<class>.json` BEFORE notifying store.
+        let cm_key = NamespacedName {
+            namespace: "minkgw".into(),
+            name: "policy-cm".into(),
+        };
+        store.config_maps.insert(
+            cm_key.clone(),
+            crate::store::SecretState {
+                data: HashMap::from([(
+                    TLS_POLICY_DATA_KEY.to_string(),
+                    "audit:\n  blockedKeyAlgorithms: [P-256]\n".to_string(),
+                )]),
+            },
+        );
+        store.config_map_rvs.insert(cm_key.clone(), "42".into());
+
+        let active_gc: GatewayClass = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GatewayClass",
+            "metadata": { "name": "mip2-lkg-active", "generation": 1 },
+            "spec": {
+                "controllerName": CONTROLLER_NAME,
+                "parametersRef": { "group": "", "kind": "ConfigMap", "namespace": "minkgw", "name": "policy-cm" }
+            }
+        }))
+        .unwrap();
+        reconcile_gateway_class_with_support(
+            StdArc::new(active_gc),
+            StdArc::clone(&ctx),
+            lkg_ns,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *active_was_delayed_until_after_secret.lock().unwrap(),
+            Some(true),
+            "LKG Secret write must happen before GatewayClassState::Active enters store"
+        );
+        let b64_val: ByteString = {
+            let sec_guard = secret_data.lock().unwrap();
+            let map = sec_guard.as_ref().expect("LKG Secret must be created");
+            serde_json::from_value(map.get("mip2-lkg-active.json").unwrap().clone()).unwrap()
+        };
+        let parsed = tls_policy::parse_lkg_record(
+            std::str::from_utf8(&b64_val.0).unwrap(),
+            "mip2-lkg-active",
+        )
+        .unwrap();
+        assert_eq!(parsed.cm_rv, "42");
+
+        // 3. Removing parametersRef deletes `<class>.json` while preserving Secret object.
+        let reverted_gc: GatewayClass = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GatewayClass",
+            "metadata": { "name": "mip2-lkg-active", "generation": 2 },
+            "spec": { "controllerName": CONTROLLER_NAME }
+        }))
+        .unwrap();
+        reconcile_gateway_class_with_support(
+            StdArc::new(reverted_gc),
+            StdArc::clone(&ctx),
+            lkg_ns,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !secret_data
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .contains_key("mip2-lkg-active.json"),
+            "reverting to Default must delete the class LKG key"
+        );
+    }
+
+    #[tokio::test]
+    async fn mip0002_lkg_write_failure_holds_transition_and_increments_metric() {
+        use kube::client::Body;
+        use std::sync::Arc as StdArc;
+
+        let lkg_ns = "minkgw-test-lkg-fail";
+        let store = StdArc::new(ConfigStore::new());
+        store.gateway_classes.insert(
+            "mip2-lkg-fail".into(),
+            GatewayClassState {
+                accepted: true,
+                generation: 1,
+                policy_state: GatewayClassPolicyState::Default,
+            },
+        );
+        let cm_key = NamespacedName {
+            namespace: "minkgw".into(),
+            name: "fail-cm".into(),
+        };
+        store.config_maps.insert(
+            cm_key,
+            crate::store::SecretState {
+                data: HashMap::from([(
+                    TLS_POLICY_DATA_KEY.to_string(),
+                    "audit:\n  blockedKeyAlgorithms: [P-256]\n".to_string(),
+                )]),
+            },
+        );
+        let _ = store.take_dirty();
+
+        let svc = tower::service_fn(move |_req: http::Request<Body>| async move {
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                http::Response::builder()
+                    .status(500)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        br#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"InternalError","code":500}"#.to_vec(),
+                    ))
+                    .unwrap(),
+            )
+        });
+        let client = kube::Client::new(svc, "default");
+        let ctx = StdArc::new(ReconcileContext {
+            store: StdArc::clone(&store),
+            client,
+        });
+
+        let gc: GatewayClass = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GatewayClass",
+            "metadata": { "name": "mip2-lkg-fail", "generation": 2 },
+            "spec": {
+                "controllerName": CONTROLLER_NAME,
+                "parametersRef": { "group": "", "kind": "ConfigMap", "namespace": "minkgw", "name": "fail-cm" }
+            }
+        }))
+        .unwrap();
+
+        let err = reconcile_gateway_class_with_support(StdArc::new(gc), ctx, lkg_ns, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ReconcileError::Kube(_)));
+        assert!(
+            !store.take_dirty(),
+            "LKG write failure must NOT call notify_change()"
+        );
+        assert_eq!(
+            store
+                .gateway_classes
+                .get("mip2-lkg-fail")
+                .unwrap()
+                .policy_state,
+            GatewayClassPolicyState::Default,
+            "previous GatewayClassState must stay intact when LKG persistence fails"
+        );
+        assert_eq!(
+            TLS_POLICY_METRICS.error_count("mip2-lkg-fail", "lkg_write_failed"),
+            1
+        );
+    }
+
+    #[test]
+    fn mip0002_phase1_enforce_guard_and_runtime_retention() {
+        let store = ConfigStore::new();
+        let cm_key = NamespacedName {
+            namespace: "minkgw".into(),
+            name: "guard-cm".into(),
+        };
+        store.config_maps.insert(
+            cm_key.clone(),
+            crate::store::SecretState {
+                data: HashMap::from([(
+                    TLS_POLICY_DATA_KEY.to_string(),
+                    "enforce:\n  blockedKeyAlgorithms: [P-256]\n".to_string(),
+                )]),
+            },
+        );
+        store.config_map_rvs.insert(cm_key.clone(), "7".into());
+
+        let gc: GatewayClass = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GatewayClass",
+            "metadata": { "name": "mip2-enforce-guard", "generation": 1 },
+            "spec": {
+                "controllerName": CONTROLLER_NAME,
+                "parametersRef": { "group": "", "kind": "ConfigMap", "namespace": "minkgw", "name": "guard-cm" }
+            }
+        }))
+        .unwrap();
+
+        // Phase-1 live guard (`supports_enforce = false`): first-adoption typo enters Retained(Default).
+        let eval_phase1 =
+            evaluate_gateway_class_with_support(&gc, &store, "minkgw-guard-ns", false).unwrap();
+        assert!(!eval_phase1.state.accepted);
+        assert!(matches!(
+            eval_phase1.state.policy_state,
+            GatewayClassPolicyState::Retained { policy: None, .. }
+        ));
+        let pv = eval_phase1
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "minkgw.dev/ParametersValid")
+            .unwrap();
+        assert_eq!(pv.status, "False");
+        assert_eq!(pv.reason, "InvalidParameters");
+
+        // With `supports_enforce = true`: Active -> runtime invalid YAML -> Retained citing retained rv & digests.
+        let eval_active =
+            evaluate_gateway_class_with_support(&gc, &store, "minkgw-guard-ns", true).unwrap();
+        assert!(eval_active.state.accepted);
+        let expected_enforce_digest = eval_active
+            .state
+            .policy_state
+            .effective_policy()
+            .unwrap()
+            .enforce_digest
+            .clone();
+        store
+            .gateway_classes
+            .insert("mip2-enforce-guard".into(), eval_active.state);
+
+        store.config_maps.insert(
+            cm_key.clone(),
+            crate::store::SecretState {
+                data: HashMap::from([(
+                    TLS_POLICY_DATA_KEY.to_string(),
+                    "enforce:\n  unknownField: true\n".to_string(),
+                )]),
+            },
+        );
+        let eval_retained =
+            evaluate_gateway_class_with_support(&gc, &store, "minkgw-guard-ns", true).unwrap();
+        assert!(!eval_retained.state.accepted);
+        assert!(matches!(
+            &eval_retained.state.policy_state,
+            GatewayClassPolicyState::Retained {
+                policy: Some(p),
+                cm_rv: Some(rv),
+                deleted_class: false,
+                ..
+            } if p.enforce_digest == expected_enforce_digest && rv == "7"
+        ));
+        let pv_ret = eval_retained
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "minkgw.dev/ParametersValid")
+            .unwrap();
+        assert!(pv_ret.message.contains("cm_rv=7"));
+        assert!(pv_ret.message.contains(&expected_enforce_digest));
+    }
+
+    #[tokio::test]
+    async fn mip0002_corrupt_lkg_fallback_valid_override_and_foreign_reclaim() {
+        use kube::client::Body;
+        use std::sync::{Arc as StdArc, Mutex};
+
+        let lkg_ns = "minkgw-test-corrupt";
+        let store = StdArc::new(ConfigStore::new());
+        let lkg_key = NamespacedName {
+            namespace: lkg_ns.into(),
+            name: LKG_SECRET_NAME.into(),
+        };
+        store.secrets.insert(
+            lkg_key.clone(),
+            crate::store::SecretState {
+                data: HashMap::from([(
+                    "mip2-corrupt.json".to_string(),
+                    "{not-valid-json".to_string(),
+                )]),
+            },
+        );
+
+        let cm_key = NamespacedName {
+            namespace: "minkgw".into(),
+            name: "corrupt-cm".into(),
+        };
+        store.config_maps.insert(
+            cm_key.clone(),
+            crate::store::SecretState {
+                data: HashMap::from([(
+                    TLS_POLICY_DATA_KEY.to_string(),
+                    "audit:\n  badField: 123\n".to_string(),
+                )]),
+            },
+        );
+
+        let gc: GatewayClass = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GatewayClass",
+            "metadata": { "name": "mip2-corrupt", "generation": 1 },
+            "spec": {
+                "controllerName": CONTROLLER_NAME,
+                "parametersRef": { "group": "", "kind": "ConfigMap", "namespace": "minkgw", "name": "corrupt-cm" }
+            }
+        }))
+        .unwrap();
+
+        // Bad ConfigMap + corrupt LKG -> Unresolved.
+        let eval_unresolved =
+            evaluate_gateway_class_with_support(&gc, &store, lkg_ns, false).unwrap();
+        assert!(!eval_unresolved.state.accepted);
+        assert!(matches!(
+            eval_unresolved.state.policy_state,
+            GatewayClassPolicyState::Unresolved {
+                pre_sync: false,
+                ..
+            }
+        ));
+
+        // Valid ConfigMap overwrites corrupt LKG -> Active and requests PersistActive.
+        store.config_maps.insert(
+            cm_key,
+            crate::store::SecretState {
+                data: HashMap::from([(
+                    TLS_POLICY_DATA_KEY.to_string(),
+                    "audit:\n  blockedKeyAlgorithms: [P-256]\n".to_string(),
+                )]),
+            },
+        );
+        let eval_fixed = evaluate_gateway_class_with_support(&gc, &store, lkg_ns, false).unwrap();
+        assert!(eval_fixed.state.accepted);
+        assert!(matches!(eval_fixed.lkg_action, LkgAction::PersistActive(_)));
+        store
+            .gateway_classes
+            .insert("mip2-corrupt".into(), eval_fixed.state);
+
+        // Foreign controller claiming the class deletes `<class>.json` and calls forget().
+        let deleted_keys = StdArc::new(Mutex::new(Vec::<String>::new()));
+        let dk_srv = StdArc::clone(&deleted_keys);
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let dk = StdArc::clone(&dk_srv);
+            async move {
+                let bytes = req.into_body().collect_bytes().await.unwrap();
+                let patch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                if let Some(obj) = patch.get("data").and_then(|d| d.as_object()) {
+                    for (k, v) in obj {
+                        if v.is_null() {
+                            dk.lock().unwrap().push(k.clone());
+                        }
+                    }
+                }
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&json!({
+                                "apiVersion": "v1",
+                                "kind": "Secret",
+                                "metadata": { "name": LKG_SECRET_NAME, "namespace": lkg_ns },
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+            }
+        });
+        let client = kube::Client::new(svc, "default");
+        let ctx = StdArc::new(ReconcileContext {
+            store: StdArc::clone(&store),
+            client,
+        });
+        let foreign_gc: GatewayClass = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GatewayClass",
+            "metadata": { "name": "mip2-corrupt", "generation": 2 },
+            "spec": { "controllerName": "example.com/other-controller" }
+        }))
+        .unwrap();
+        reconcile_gateway_class_with_support(StdArc::new(foreign_gc), ctx, lkg_ns, false)
+            .await
+            .unwrap();
+        assert!(!store.gateway_classes.contains_key("mip2-corrupt"));
+        assert_eq!(
+            *deleted_keys.lock().unwrap(),
+            vec!["mip2-corrupt.json".to_string()]
         );
     }
 }

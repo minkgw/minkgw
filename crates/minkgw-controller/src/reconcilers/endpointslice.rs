@@ -39,8 +39,76 @@ pub fn reconcile_endpointslice_inner(
         None => return Ok(()), // Not service-backed, skip
     };
 
-    // Process each port in the EndpointSlice
+    let slice_name = eps.metadata.name.as_deref().unwrap_or("");
+    let svc_pods_key = (namespace.to_string(), service_name.clone());
     let mut changed = false;
+
+    if eps.metadata.deletion_timestamp.is_some() {
+        if !slice_name.is_empty() {
+            let mut removed_slice = false;
+            if let Some(mut slices) = store.service_ready_pods.get_mut(&svc_pods_key) {
+                removed_slice = slices.remove(slice_name).is_some();
+            }
+            if removed_slice {
+                store
+                    .service_ready_pods
+                    .remove_if(&svc_pods_key, |_, m| m.is_empty());
+                store.refresh_policy_pending_pods();
+            }
+        }
+        return Ok(());
+    }
+
+    if !slice_name.is_empty() {
+        let mut ready_pods: Vec<String> = Vec::new();
+        for endpoint in eps.endpoints.iter().flatten() {
+            let is_ready = endpoint
+                .conditions
+                .as_ref()
+                .and_then(|c| c.ready)
+                .unwrap_or(true);
+            if !is_ready {
+                continue;
+            }
+            if let Some(target) = endpoint.target_ref.as_ref()
+                && target.kind.as_deref() == Some("Pod")
+                && let Some(pod_name) = target.name.as_deref()
+            {
+                ready_pods.push(pod_name.to_string());
+            }
+        }
+        ready_pods.sort();
+        ready_pods.dedup();
+
+        let pods_changed = if ready_pods.is_empty() {
+            let mut removed = false;
+            if let Some(mut slices) = store.service_ready_pods.get_mut(&svc_pods_key) {
+                removed = slices.remove(slice_name).is_some();
+            }
+            if removed {
+                store
+                    .service_ready_pods
+                    .remove_if(&svc_pods_key, |_, m| m.is_empty());
+            }
+            removed
+        } else {
+            let mut entry = store
+                .service_ready_pods
+                .entry(svc_pods_key.clone())
+                .or_default();
+            if entry.get(slice_name) != Some(&ready_pods) {
+                entry.insert(slice_name.to_string(), ready_pods);
+                true
+            } else {
+                false
+            }
+        };
+        if pods_changed {
+            store.refresh_policy_pending_pods();
+        }
+    }
+
+    // Process each port in the EndpointSlice
     let ports = eps.ports.as_deref().unwrap_or(&[]);
     for ep_port in ports {
         let port_number = match ep_port.port {

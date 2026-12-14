@@ -47,11 +47,21 @@ pub fn reconcile_configmap_inner(
         .map(|d| d.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
         .unwrap_or_default();
 
+    let rv = cm.metadata.resource_version.clone().unwrap_or_default();
+    let rv_changed = if rv.is_empty() {
+        false
+    } else {
+        store
+            .config_map_rvs
+            .insert(key.clone(), rv)
+            .is_some_and(|old| old != cm.metadata.resource_version.as_deref().unwrap_or_default())
+    };
     let is_new_or_changed = store
         .config_maps
         .get(&key)
         .map(|existing| existing.data != data)
-        .unwrap_or(true);
+        .unwrap_or(true)
+        || rv_changed;
     store.config_maps.insert(key.clone(), SecretState { data });
     // Only notify when data actually changed to avoid flooding the compilation loop
     // with irrelevant ConfigMap updates (kube-system, helm releases, etc.)

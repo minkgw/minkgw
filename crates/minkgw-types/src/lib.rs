@@ -71,14 +71,18 @@ pub use prost_types;
 // Re-export for convenience
 pub use proto::minkgw::config::v1::*;
 
+pub mod tls_policy_schema;
+pub use tls_policy_schema::*;
+
 /// Current controller <-> dataplane config stream schema version.
 ///
-/// Major version 3 adds fail-closed `ExternalAuthConfig` on `Listener` (GEP-5224)
-/// and `RouteConfig` (GEP-1494) on top of major version 2's `BackendTlsConfig.invalid`
-/// and namespaced backend identity, so `1.x` and `2.x` dataplanes must reject `3.0.0`
-/// snapshots and `3.0.0` controllers must reject `1.x` and `2.x` dataplanes.
-pub const SCHEMA_VERSION: &str = "3.0.0";
-pub const SCHEMA_MAJOR: &str = "3";
+/// Major version 4 adds fail-closed `GatewayTlsCryptoPolicy` on `CompiledConfig`
+/// alongside blocked cert markers and policy digest reporting on top of major
+/// version 3 (`ExternalAuthConfig`), so `<= 3.x` dataplanes must reject `4.0.0`
+/// snapshots and `4.0.0` controllers must reject `<= 3.x` dataplanes rather than
+/// silently dropping cryptographic policy fields as unknown proto3 fields.
+pub const SCHEMA_VERSION: &str = "4.0.0";
+pub const SCHEMA_MAJOR: &str = "4";
 
 /// Hostname specificity score used by `GatewayRouteHostnameIntersectionPrecedence`
 /// across the controller and dataplane:
@@ -99,9 +103,100 @@ mod tests {
     use prost::Message;
 
     #[test]
-    fn schema_version_is_3_0_0() {
-        assert_eq!(SCHEMA_VERSION, "3.0.0");
-        assert_eq!(SCHEMA_MAJOR, "3");
+    fn schema_version_is_4_0_0() {
+        assert_eq!(SCHEMA_VERSION, "4.0.0");
+        assert_eq!(SCHEMA_MAJOR, "4");
+    }
+
+    #[test]
+    fn tls_crypto_policy_and_blocked_markers_round_trip() {
+        let enforce = TlsCryptoRuleSet {
+            min_tls_version: "TLS1_3".to_string(),
+            blocked_key_algorithms: vec!["P-256".to_string()],
+            min_rsa_bits: 3072,
+            kx_groups: vec!["X25519MLKEM768".to_string(), "X25519".to_string()],
+            signature_algorithms: vec!["ecdsa_secp384r1_sha384".to_string()],
+            cipher_suites: vec!["TLS13_AES_256_GCM_SHA384".to_string()],
+            exempt_frontend: false,
+            exempt_backend: true,
+        };
+        let audit = TlsCryptoRuleSet {
+            min_tls_version: "TLS1_3".to_string(),
+            blocked_key_algorithms: vec!["P-256".to_string(), "RSA".to_string()],
+            min_rsa_bits: 0,
+            kx_groups: vec![],
+            signature_algorithms: vec![],
+            cipher_suites: vec![],
+            exempt_frontend: false,
+            exempt_backend: false,
+        };
+        let policy = GatewayTlsCryptoPolicy {
+            gateway_namespace: "infra".to_string(),
+            gateway_name: "edge".to_string(),
+            enforce: Some(enforce.clone()),
+            audit: Some(audit.clone()),
+            enforce_policy_digest: "0123456789abcdef".to_string(),
+            audit_policy_digest: "fedcba9876543210".to_string(),
+        };
+        let cfg = CompiledConfig {
+            schema_version: SCHEMA_VERSION.to_string(),
+            listeners: vec![Listener {
+                name: "https".to_string(),
+                port: 443,
+                protocol: "HTTPS".to_string(),
+                tls_cert_blocked: true,
+                ..Default::default()
+            }],
+            tls_passthrough_routes: vec![TlsPassthroughRoute {
+                listener_name: "tls-term".to_string(),
+                tls_mode: "Terminate".to_string(),
+                tls_cert_blocked: true,
+                ..Default::default()
+            }],
+            gateway_backend_tls: vec![GatewayBackendTls {
+                gateway_namespace: "infra".to_string(),
+                gateway_name: "edge".to_string(),
+                cert_blocked: true,
+                ..Default::default()
+            }],
+            gateway_tls_crypto_policies: vec![policy],
+            ..Default::default()
+        };
+
+        let decoded = CompiledConfig::decode(cfg.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded.gateway_tls_crypto_policies.len(), 1);
+        let dp = &decoded.gateway_tls_crypto_policies[0];
+        assert_eq!(dp.enforce.as_ref().unwrap(), &enforce);
+        assert_eq!(dp.audit.as_ref().unwrap(), &audit);
+        assert_eq!(dp.enforce_policy_digest, "0123456789abcdef");
+        assert_eq!(dp.audit_policy_digest, "fedcba9876543210");
+        assert!(decoded.listeners[0].tls_cert_blocked);
+        assert!(decoded.tls_passthrough_routes[0].tls_cert_blocked);
+        assert!(decoded.gateway_backend_tls[0].cert_blocked);
+
+        let req = ConfigRequest {
+            node_id: "dp-1".to_string(),
+            schema_version: SCHEMA_VERSION.to_string(),
+            last_applied_enforce_digest: "0123456789abcdef".to_string(),
+            last_applied_audit_digest: "fedcba9876543210".to_string(),
+            ..Default::default()
+        };
+        let decoded_req = ConfigRequest::decode(req.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded_req.last_applied_enforce_digest, "0123456789abcdef");
+        assert_eq!(decoded_req.last_applied_audit_digest, "fedcba9876543210");
+
+        let report = AppliedReport {
+            node_id: "dp-1".to_string(),
+            fingerprint: 42,
+            version: 1,
+            gateway_namespace: "infra".to_string(),
+            gateway_name: "edge".to_string(),
+            applied_enforce_digest: "0123456789abcdef".to_string(),
+            applied_audit_digest: "fedcba9876543210".to_string(),
+        };
+        let decoded_report = AppliedReport::decode(report.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded_report.applied_enforce_digest, "0123456789abcdef");
+        assert_eq!(decoded_report.applied_audit_digest, "fedcba9876543210");
     }
 
     #[test]

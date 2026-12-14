@@ -203,6 +203,12 @@ pub fn scope_config(config: &CompiledConfig, namespace: &str, name: &str) -> Com
         .filter(|g| owned(&g.gateway_namespace, &g.gateway_name))
         .cloned()
         .collect();
+    let gateway_tls_crypto_policies: Vec<GatewayTlsCryptoPolicy> = config
+        .gateway_tls_crypto_policies
+        .iter()
+        .filter(|p| owned(&p.gateway_namespace, &p.gateway_name))
+        .cloned()
+        .collect();
 
     let mut scoped = CompiledConfig {
         schema_version: config.schema_version.clone(),
@@ -216,6 +222,7 @@ pub fn scope_config(config: &CompiledConfig, namespace: &str, name: &str) -> Com
         udp_proxy_routes,
         tls_passthrough_listener_hostnames,
         gateway_backend_tls,
+        gateway_tls_crypto_policies,
     };
     scoped.fingerprint = config_fingerprint(&scoped);
     scoped
@@ -268,6 +275,15 @@ fn compile_gateway_backend_tls(store: &ConfigStore) -> Vec<GatewayBackendTls> {
         .gateway_tls
         .iter()
         .filter_map(|entry| {
+            if entry.value().backend_client_cert_blocked {
+                return Some(GatewayBackendTls {
+                    gateway_namespace: entry.key().namespace.clone(),
+                    gateway_name: entry.key().name.clone(),
+                    cert_pem: String::new(),
+                    key_pem: String::new(),
+                    cert_blocked: true,
+                });
+            }
             let secret_key = entry.value().backend_client_cert_ref.as_ref()?;
             let secret = store.secrets.get(secret_key)?;
             let cert_pem = secret.data.get("tls.crt")?.clone();
@@ -277,7 +293,27 @@ fn compile_gateway_backend_tls(store: &ConfigStore) -> Vec<GatewayBackendTls> {
                 gateway_name: entry.key().name.clone(),
                 cert_pem,
                 key_pem,
+                cert_blocked: false,
             })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        (&a.gateway_namespace, &a.gateway_name).cmp(&(&b.gateway_namespace, &b.gateway_name))
+    });
+    out
+}
+
+/// Per-Gateway cryptographic policy (`GatewayTlsCryptoPolicy`), emitted for
+/// every Gateway whose `GatewayClass` has an active or retained policy.
+fn compile_gateway_tls_crypto_policies(store: &ConfigStore) -> Vec<GatewayTlsCryptoPolicy> {
+    let mut out: Vec<GatewayTlsCryptoPolicy> = store
+        .gateways
+        .iter()
+        .filter_map(|entry| {
+            let gw = entry.value();
+            let gc = store.gateway_classes.get(&gw.gateway_class_name)?;
+            let policy = gc.policy_state.effective_policy()?;
+            Some(policy.to_proto(&gw.namespace, &gw.name))
         })
         .collect();
     out.sort_by(|a, b| {
@@ -409,7 +445,9 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     .any(|f| f.fail_closed_invalid);
             if listener.accepted || has_fail_closed_auth {
                 // For HTTPS/TLS Terminate listeners, resolve cert data from Secrets
-                let tls_cert_ref = if matches!(listener.protocol.as_str(), "HTTPS" | "TLS")
+                // unless active TLS policy enforce blocks the leaf/chain SPKI.
+                let tls_cert_ref = if !listener.tls_cert_blocked
+                    && matches!(listener.protocol.as_str(), "HTTPS" | "TLS")
                     && !listener.tls_cert_refs.is_empty()
                 {
                     // Use the first certificate reference (primary cert)
@@ -463,6 +501,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     gateway_name: gw_name.clone(),
                     client_validation,
                     external_auth_filters,
+                    tls_cert_blocked: listener.tls_cert_blocked,
                 });
             }
         }
@@ -1162,7 +1201,8 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                     .unwrap_or_else(|| "Passthrough".to_string());
 
                 // For Terminate mode, resolve cert data from the listener's certificateRef Secret
-                let (cert_pem, key_pem) = if tls_mode == "Terminate" {
+                let tls_cert_blocked = tls_mode == "Terminate" && listener.tls_cert_blocked;
+                let (cert_pem, key_pem) = if tls_mode == "Terminate" && !tls_cert_blocked {
                     listener
                         .tls_cert_refs
                         .first()
@@ -1206,6 +1246,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                         gateway_namespace: parent_ref.gateway_namespace.clone(),
                         gateway_name: parent_ref.gateway_name.clone(),
                         backend_namespace: backend.namespace.clone(),
+                        tls_cert_blocked,
                     });
                 } else {
                     // No backend but route has effective hostnames — register SNI so the
@@ -1224,6 +1265,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
                         gateway_namespace: parent_ref.gateway_namespace.clone(),
                         gateway_name: parent_ref.gateway_name.clone(),
                         backend_namespace: String::new(),
+                        tls_cert_blocked,
                     });
                 }
             }
@@ -1369,6 +1411,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         udp_proxy_routes,
         tls_passthrough_listener_hostnames,
         gateway_backend_tls: compile_gateway_backend_tls(store),
+        gateway_tls_crypto_policies: compile_gateway_tls_crypto_policies(store),
         ..Default::default()
     }
 }
@@ -2187,6 +2230,9 @@ pub(crate) fn config_fingerprint(config: &CompiledConfig) -> u64 {
     for g in &config.gateway_backend_tls {
         fp = fp.wrapping_add(hash_msg(g));
     }
+    for p in &config.gateway_tls_crypto_policies {
+        fp = fp.wrapping_add(hash_msg(p));
+    }
     fp
 }
 
@@ -2276,6 +2322,7 @@ pub async fn compilation_loop_until<F>(
         // Order-independent fingerprint for change detection. No clone needed —
         // wrapping-add of per-element hashes is immune to DashMap iteration order.
         let fp = config_fingerprint(&config);
+        store.sync_withheld_gateways();
 
         // Refresh per-Gateway slice fingerprints on every compile, not only
         // when the global config changed. A Gateway that contributes nothing to
@@ -2299,7 +2346,26 @@ pub async fn compilation_loop_until<F>(
                 store.remove_compiled_slice(&key);
             }
             for key in live {
-                let slice_fp = scope_config(&config, &key.namespace, &key.name).fingerprint;
+                let scoped = scope_config(&config, &key.namespace, &key.name);
+                let digests = scoped
+                    .gateway_tls_crypto_policies
+                    .first()
+                    .map(|p| {
+                        (
+                            p.enforce_policy_digest.clone(),
+                            p.audit_policy_digest.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            minkgw_types::DIGEST_DEFAULT.to_string(),
+                            minkgw_types::DIGEST_NONE.to_string(),
+                        )
+                    });
+                store
+                    .compiled_gateway_policy_digests
+                    .insert(key.clone(), digests);
+                let slice_fp = scoped.fingerprint;
                 if store.set_compiled_slice(&key, slice_fp) {
                     let store = Arc::clone(&store);
                     tokio::spawn(async move {
@@ -2308,6 +2374,7 @@ pub async fn compilation_loop_until<F>(
                     });
                 }
             }
+            store.refresh_policy_pending_pods();
         }
 
         if fp == last_fingerprint && version > 0 {
@@ -2392,10 +2459,12 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: None,
                     external_auth_filters: vec![],
+                    tls_cert_blocked: false,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
         ParentRefState {
@@ -2752,6 +2821,7 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+                        tls_cert_blocked: false,
                     },
                     ListenerState {
                         name: "https".to_string(),
@@ -2768,11 +2838,13 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+                        tls_cert_blocked: false,
                     },
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
 
@@ -3201,6 +3273,7 @@ mod tests {
                 tls_cert_refs: vec![],
                 tls_mode: Some("Passthrough".to_string()),
                 external_auth_filters: vec![],
+                tls_cert_blocked: false,
             }],
         );
     }
@@ -3378,10 +3451,12 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: None,
                     external_auth_filters: vec![],
+                    tls_cert_blocked: false,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
 
@@ -3466,11 +3541,13 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+                        tls_cert_blocked: false,
                     })
                     .collect(),
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
     }
@@ -3803,6 +3880,7 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+                        tls_cert_blocked: false,
                     },
                     ListenerState {
                         name: "tcp".into(),
@@ -3819,11 +3897,13 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+                        tls_cert_blocked: false,
                     },
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
         l4_route(
@@ -4170,6 +4250,7 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: None,
                     external_auth_filters: vec![],
+                    tls_cert_blocked: false,
                 })
                 .collect(),
             ..Default::default()
@@ -4308,10 +4389,12 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: None,
                     external_auth_filters: vec![],
+                    tls_cert_blocked: false,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
 
@@ -5037,6 +5120,7 @@ mod tests {
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
     }
@@ -5057,6 +5141,7 @@ mod tests {
             tls_cert_refs: vec![],
             tls_mode: None,
             external_auth_filters: vec![],
+            tls_cert_blocked: false,
         }
     }
 
@@ -6108,10 +6193,12 @@ mod tests {
                     tls_cert_refs: vec![("default".to_string(), "my-tls-secret".to_string())],
                     tls_mode: None,
                     external_auth_filters: vec![],
+                    tls_cert_blocked: false,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
 
@@ -6166,10 +6253,12 @@ mod tests {
                     tls_cert_refs: vec![("default".to_string(), "missing-secret".to_string())],
                     tls_mode: None,
                     external_auth_filters: vec![],
+                    tls_cert_blocked: false,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
 
@@ -6825,10 +6914,12 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: None,
                     external_auth_filters: vec![],
+                    tls_cert_blocked: false,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
 
@@ -6906,10 +6997,12 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: None,
                     external_auth_filters: vec![],
+                    tls_cert_blocked: false,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
 
@@ -7002,10 +7095,12 @@ mod tests {
                     tls_cert_refs: vec![("default".to_string(), "tls-secret".to_string())],
                     tls_mode: Some("Terminate".to_string()),
                     external_auth_filters: vec![],
+                    tls_cert_blocked: false,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
 
@@ -7080,10 +7175,12 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: Some("Passthrough".to_string()),
                     external_auth_filters: vec![],
+                    tls_cert_blocked: false,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
 
@@ -7178,6 +7275,7 @@ mod tests {
                         )],
                         tls_mode: Some("Terminate".to_string()),
                         external_auth_filters: vec![],
+                        tls_cert_blocked: false,
                     },
                     ListenerState {
                         name: "tls-passthrough".to_string(),
@@ -7194,11 +7292,13 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: Some("Passthrough".to_string()),
                         external_auth_filters: vec![],
+                        tls_cert_blocked: false,
                     },
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
 
@@ -7352,6 +7452,7 @@ mod tests {
                 tls_cert_refs: vec![],
                 tls_mode: Some("Passthrough".to_string()),
                 external_auth_filters: vec![],
+                tls_cert_blocked: false,
             }
         }
 
@@ -7728,10 +7829,12 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: Some("Passthrough".to_string()),
                     external_auth_filters: vec![],
+                    tls_cert_blocked: false,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
         store.tls_routes.insert(
@@ -7843,6 +7946,7 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: Some("Terminate".to_string()),
                     external_auth_filters: vec![],
+                    tls_cert_blocked: false,
                 },
                 ListenerState {
                     name: "https-with-hostname".to_string(),
@@ -7859,6 +7963,7 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: Some("Terminate".to_string()),
                     external_auth_filters: vec![],
+                    tls_cert_blocked: false,
                 },
             ],
         );
@@ -8104,6 +8209,7 @@ mod tests {
                     valid_refs("per-port-ca", "AllowInsecureFallback"),
                 )]),
                 backend_client_cert_ref: None,
+                backend_client_cert_blocked: false,
             },
         );
 
@@ -8176,6 +8282,7 @@ mod tests {
                     },
                 )]),
                 backend_client_cert_ref: None,
+                backend_client_cert_blocked: false,
             },
         );
         let config = compile_config(&store);
@@ -8439,10 +8546,12 @@ mod tests {
                         resolved_refs: true,
                         conflicted: false,
                         external_auth_filters: vec![],
+                        tls_cert_blocked: false,
                     }],
                     generation: 1,
                     allowed_listener_namespaces_from: None,
                     allowed_listener_match_labels: Vec::new(),
+                    ..Default::default()
                 },
             );
             store.secrets.insert(
@@ -8669,10 +8778,12 @@ mod tests {
                         resolved_refs: true,
                         conflicted: false,
                         external_auth_filters: vec![],
+                        tls_cert_blocked: false,
                     }],
                     generation: 1,
                     allowed_listener_namespaces_from: None,
                     allowed_listener_match_labels: Vec::new(),
+                    ..Default::default()
                 },
             );
         };
@@ -8925,10 +9036,12 @@ mod tests {
                     resolved_refs: true,
                     conflicted: false,
                     external_auth_filters: vec![],
+                    tls_cert_blocked: false,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
         store.endpoints.insert(
@@ -9883,6 +9996,7 @@ mod tests {
             tls_cert_refs: vec![],
             tls_mode: Some("Passthrough".to_string()),
             external_auth_filters: vec![],
+            tls_cert_blocked: false,
         };
         store.gateways.insert(
             NamespacedName {
@@ -9900,6 +10014,7 @@ mod tests {
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
 
@@ -10000,7 +10115,9 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: None,
                     external_auth_filters: vec![],
+                    tls_cert_blocked: false,
                 }],
+                ..Default::default()
             },
         );
 
@@ -10300,10 +10417,12 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: None,
                     external_auth_filters: vec![mk_auth_ea("ns-a")],
+                    tls_cert_blocked: false,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
         store.gateways.insert(
@@ -10329,10 +10448,12 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: None,
                     external_auth_filters: vec![],
+                    tls_cert_blocked: false,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
 
@@ -10519,10 +10640,12 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: None,
                     external_auth_filters: vec![valid_cross_ns.clone()],
+                    tls_cert_blocked: false,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
         store.gateways.insert(
@@ -10537,6 +10660,7 @@ mod tests {
                 generation: 1,
                 allowed_listener_namespaces_from: Some("All".to_string()),
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
         store.listener_sets.insert(
@@ -10566,6 +10690,7 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: None,
                     external_auth_filters: vec![valid_cross_ns.clone()],
+                    tls_cert_blocked: false,
                 }],
                 accepted: true,
                 generation: 1,
@@ -10649,6 +10774,7 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+                        tls_cert_blocked: false,
                     },
                     ListenerState {
                         name: "bad-auth".to_string(),
@@ -10665,6 +10791,7 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![ExternalAuthFilterState::fail_closed_sentinel()],
+                        tls_cert_blocked: false,
                     },
                     ListenerState {
                         name: "conflicted-auth".to_string(),
@@ -10681,11 +10808,13 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![ExternalAuthFilterState::fail_closed_sentinel()],
+                        tls_cert_blocked: false,
                     },
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: Some("All".to_string()),
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
 
@@ -10717,6 +10846,7 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: None,
                     external_auth_filters: vec![ExternalAuthFilterState::fail_closed_sentinel()],
+                    tls_cert_blocked: false,
                 }],
                 accepted: false,
                 generation: 1,
@@ -10751,6 +10881,7 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: None,
                     external_auth_filters: vec![ExternalAuthFilterState::fail_closed_sentinel()],
+                    tls_cert_blocked: false,
                 }],
                 accepted: false,
                 generation: 1,
@@ -10944,5 +11075,254 @@ mod tests {
             .find(|r| r.paths[0].path == "/all-broken")
             .unwrap();
         assert!(all_broken.external_auth_filters[0].fail_closed_invalid);
+    }
+
+    #[test]
+    fn mip0002_policy_per_gateway_isolation_fingerprint_and_redacted_keys() {
+        let store = empty_store();
+        let active_policy = crate::tls_policy::CanonicalTlsPolicy::from_rule_sets(
+            Some(crate::tls_policy::CanonicalRuleSet {
+                min_tls_version: minkgw_types::TLS1_3.to_string(),
+                blocked_key_algorithms: vec!["P-256".to_string()],
+                min_rsa_bits: 3072,
+                kx_groups: vec!["X25519".to_string()],
+                signature_algorithms: vec![],
+                cipher_suites: vec![],
+                exempt_frontend: false,
+                exempt_backend: false,
+            }),
+            Some(crate::tls_policy::CanonicalRuleSet {
+                min_tls_version: minkgw_types::TLS1_2.to_string(),
+                blocked_key_algorithms: vec!["RSA".to_string()],
+                min_rsa_bits: 0,
+                kx_groups: vec![],
+                signature_algorithms: vec![],
+                cipher_suites: vec![],
+                exempt_frontend: false,
+                exempt_backend: false,
+            }),
+        )
+        .unwrap();
+
+        store.gateway_classes.insert(
+            "hardened".to_string(),
+            GatewayClassState {
+                accepted: true,
+                generation: 1,
+                policy_state: GatewayClassPolicyState::Active {
+                    policy: active_policy.clone(),
+                    cm_namespace: "minkgw".into(),
+                    cm_name: "policy".into(),
+                    cm_rv: "10".into(),
+                },
+            },
+        );
+        store.gateway_classes.insert(
+            "default-gc".to_string(),
+            GatewayClassState {
+                accepted: true,
+                generation: 1,
+                policy_state: GatewayClassPolicyState::Default,
+            },
+        );
+
+        let blocked_cert = crate::tls_policy::tests::test_cert_pem_p256();
+        let key_pem = crate::reconcilers::gateway::tests::TEST_KEY_PEM.to_string();
+        store.secrets.insert(
+            NamespacedName {
+                namespace: "infra".into(),
+                name: "blocked-secret".into(),
+            },
+            SecretState {
+                data: HashMap::from([
+                    ("tls.crt".to_string(), blocked_cert.clone()),
+                    ("tls.key".to_string(), key_pem.clone()),
+                ]),
+            },
+        );
+        store.secrets.insert(
+            NamespacedName {
+                namespace: "infra".into(),
+                name: "client-blocked".into(),
+            },
+            SecretState {
+                data: HashMap::from([
+                    ("tls.crt".to_string(), blocked_cert),
+                    ("tls.key".to_string(), key_pem),
+                ]),
+            },
+        );
+
+        let allowed_all = AllowedRoutesState {
+            namespaces_from: "All".into(),
+            namespace_selector: None,
+        };
+        store.gateways.insert(
+            NamespacedName {
+                namespace: "infra".into(),
+                name: "gw-hardened".into(),
+            },
+            GatewayState {
+                name: "gw-hardened".into(),
+                namespace: "infra".into(),
+                gateway_class_name: "hardened".into(),
+                listeners: vec![
+                    ListenerState {
+                        name: "https-blocked".into(),
+                        port: 443,
+                        protocol: "HTTPS".into(),
+                        hostname: Some("app.example.com".into()),
+                        accepted: true,
+                        conflicted: false,
+                        resolved_refs: false,
+                        allowed_routes: allowed_all.clone(),
+                        tls_cert_refs: vec![("infra".into(), "blocked-secret".into())],
+                        tls_mode: None,
+                        external_auth_filters: vec![],
+                        tls_cert_blocked: true,
+                    },
+                    ListenerState {
+                        name: "tls-term-blocked".into(),
+                        port: 8443,
+                        protocol: "TLS".into(),
+                        hostname: Some("tls.example.com".into()),
+                        accepted: true,
+                        conflicted: false,
+                        resolved_refs: false,
+                        allowed_routes: allowed_all.clone(),
+                        tls_cert_refs: vec![("infra".into(), "blocked-secret".into())],
+                        tls_mode: Some("Terminate".into()),
+                        external_auth_filters: vec![],
+                        tls_cert_blocked: true,
+                    },
+                ],
+                generation: 1,
+                allowed_listener_namespaces_from: None,
+                allowed_listener_match_labels: vec![],
+            },
+        );
+        store.gateway_tls.insert(
+            NamespacedName {
+                namespace: "infra".into(),
+                name: "gw-hardened".into(),
+            },
+            GatewayTlsState {
+                frontend_default: None,
+                frontend_per_port: HashMap::new(),
+                backend_client_cert_ref: Some(NamespacedName {
+                    namespace: "infra".into(),
+                    name: "client-blocked".into(),
+                }),
+                backend_client_cert_blocked: true,
+            },
+        );
+        store.tls_routes.insert(
+            NamespacedName {
+                namespace: "infra".into(),
+                name: "tr-term".into(),
+            },
+            TLSRouteState {
+                namespace: "infra".into(),
+                hostnames: vec!["tls.example.com".into()],
+                parent_refs: vec![ParentRefState {
+                    parent_kind: ParentKind::Gateway,
+                    gateway_namespace: "infra".into(),
+                    gateway_name: "gw-hardened".into(),
+                    section_name: Some("tls-term-blocked".into()),
+                    port: Some(8443),
+                    accepted: true,
+                    resolved_refs: true,
+                    reject_reason: None,
+                }],
+                backend_refs: vec![],
+                generation: 1,
+                creation_timestamp: None,
+                resolved_reason: String::new(),
+            },
+        );
+
+        store.gateways.insert(
+            NamespacedName {
+                namespace: "infra".into(),
+                name: "gw-default".into(),
+            },
+            GatewayState {
+                name: "gw-default".into(),
+                namespace: "infra".into(),
+                gateway_class_name: "default-gc".into(),
+                listeners: vec![ListenerState {
+                    name: "http".into(),
+                    port: 80,
+                    protocol: "HTTP".into(),
+                    hostname: None,
+                    accepted: true,
+                    conflicted: false,
+                    resolved_refs: true,
+                    allowed_routes: allowed_all,
+                    tls_cert_refs: vec![],
+                    tls_mode: None,
+                    external_auth_filters: vec![],
+                    tls_cert_blocked: false,
+                }],
+                generation: 1,
+                allowed_listener_namespaces_from: None,
+                allowed_listener_match_labels: vec![],
+            },
+        );
+
+        let cfg = compile_config(&store);
+        assert_eq!(cfg.gateway_tls_crypto_policies.len(), 1);
+        assert_eq!(
+            cfg.gateway_tls_crypto_policies[0].gateway_name,
+            "gw-hardened"
+        );
+        assert_eq!(
+            cfg.gateway_tls_crypto_policies[0].enforce_policy_digest,
+            active_policy.enforce_digest
+        );
+        assert_eq!(
+            cfg.gateway_tls_crypto_policies[0].audit_policy_digest,
+            active_policy.audit_digest
+        );
+
+        let https_listener = cfg
+            .listeners
+            .iter()
+            .find(|l| l.name == "https-blocked")
+            .unwrap();
+        assert!(https_listener.tls_cert_blocked);
+        assert!(
+            https_listener.tls_cert_ref.is_none(),
+            "blocked HTTPS listener must not include private key material"
+        );
+
+        let tls_route = cfg
+            .tls_passthrough_routes
+            .iter()
+            .find(|r| r.listener_name == "tls-term-blocked")
+            .unwrap();
+        assert!(tls_route.tls_cert_blocked);
+        assert!(tls_route.cert_pem.is_empty());
+        assert!(tls_route.key_pem.is_empty());
+
+        let gw_backend = cfg
+            .gateway_backend_tls
+            .iter()
+            .find(|g| g.gateway_name == "gw-hardened")
+            .unwrap();
+        assert!(gw_backend.cert_blocked);
+        assert!(gw_backend.cert_pem.is_empty());
+        assert!(gw_backend.key_pem.is_empty());
+
+        // Scoping isolates policy per Gateway.
+        let scoped_hardened = scope_config(&cfg, "infra", "gw-hardened");
+        assert_eq!(scoped_hardened.gateway_tls_crypto_policies.len(), 1);
+        let scoped_default = scope_config(&cfg, "infra", "gw-default");
+        assert!(scoped_default.gateway_tls_crypto_policies.is_empty());
+
+        // Fingerprint must reflect gateway_tls_crypto_policies changes.
+        let mut modified = cfg.clone();
+        modified.gateway_tls_crypto_policies[0].enforce_policy_digest = "deadbeefcafebabe".into();
+        assert_ne!(config_fingerprint(&cfg), config_fingerprint(&modified));
     }
 }

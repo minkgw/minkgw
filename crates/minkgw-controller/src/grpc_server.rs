@@ -5,7 +5,6 @@ use minkgw_types::proto::minkgw::config::v1::config_distribution_server::ConfigD
 use minkgw_types::{AppliedAck, AppliedReport, CompiledConfig, ConfigRequest};
 use std::pin::Pin;
 use tokio::sync::watch;
-use tokio_stream::wrappers::WatchStream;
 use tonic::{Request, Response, Status};
 
 use tokio_util::sync::CancellationToken;
@@ -116,8 +115,13 @@ impl ConfigDistribution for ConfigServer {
         if self.store.accepts_data_plane(&req.node_id) {
             // A reconnecting data plane tells us what it is running right now;
             // that is a Programmed ACK for that content.
-            self.store
-                .record_applied(&req.node_id, gateway.clone(), req.last_applied_fingerprint);
+            self.store.record_applied_with_digests(
+                &req.node_id,
+                gateway.clone(),
+                req.last_applied_fingerprint,
+                req.last_applied_enforce_digest.clone(),
+                req.last_applied_audit_digest.clone(),
+            );
         } else {
             log::warn!(
                 "rejecting data plane registration for node_id '{}': max {} nodes reached",
@@ -126,32 +130,65 @@ impl ConfigDistribution for ConfigServer {
             );
         }
 
-        // WatchStream::new yields the current value immediately, then yields
-        // on each subsequent change. This replaces the old broadcast+initial-config
-        // pattern — the data plane always gets the latest config on connect, and
-        // can never miss an update (watch never lags).
         let rx = self.tx.subscribe();
+        let store_for_stream = Arc::clone(&self.store);
         let session = DataPlaneSession {
             store: Arc::clone(&self.store),
             node_id: req.node_id.clone(),
         };
         let shutdown = self.shutdown.clone();
-        // Stream only this Gateway's slice, with the slice's own fingerprint so
-        // unrelated Gateways never churn it.
-        let stream: Self::StreamConfigStream = Box::pin(with_session_until(
-            Box::pin(WatchStream::new(rx).map(move |cfg| {
-                if cfg.version == 0 {
-                    return Ok(cfg); // sentinel "no config yet"
+        // Stream only this Gateway's slice, withholding real (`version > 0`) configs
+        // while `withheld_gateways` marks its GatewayClass Unresolved.
+        let inner_stream = Box::pin(futures::stream::unfold(
+            (rx, store_for_stream, gateway, true),
+            |(mut rx, store, gateway, mut pending_delivery)| async move {
+                enum Step {
+                    Yield(Box<CompiledConfig>),
+                    Continue,
+                    Stop,
                 }
-                Ok(crate::compiler::scope_config(
-                    &cfg,
-                    &gateway.namespace,
-                    &gateway.name,
-                ))
-            })),
-            session,
-            shutdown,
+                loop {
+                    let step = if pending_delivery {
+                        let notified = store.withheld_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        let cfg = rx.borrow_and_update().clone();
+                        if cfg.version == 0 {
+                            Step::Yield(Box::new(cfg))
+                        } else if !store.is_gateway_withheld(&gateway) {
+                            Step::Yield(Box::new(crate::compiler::scope_config(
+                                &cfg,
+                                &gateway.namespace,
+                                &gateway.name,
+                            )))
+                        } else {
+                            tokio::select! {
+                                _ = &mut notified => Step::Continue,
+                                res = rx.changed() => {
+                                    if res.is_err() {
+                                        Step::Stop
+                                    } else {
+                                        Step::Continue
+                                    }
+                                }
+                            }
+                        }
+                    } else if rx.changed().await.is_err() {
+                        Step::Stop
+                    } else {
+                        pending_delivery = true;
+                        Step::Continue
+                    };
+                    match step {
+                        Step::Yield(out) => return Some((Ok(*out), (rx, store, gateway, false))),
+                        Step::Continue => {}
+                        Step::Stop => return None,
+                    }
+                }
+            },
         ));
+        let stream: Self::StreamConfigStream =
+            Box::pin(with_session_until(inner_stream, session, shutdown));
 
         Ok(Response::new(stream))
     }
@@ -173,10 +210,13 @@ impl ConfigDistribution for ConfigServer {
                 "AppliedReport must name the Gateway this data plane serves (gateway_namespace/gateway_name)",
             ));
         };
-        if !self
-            .store
-            .record_applied(&report.node_id, gateway, report.fingerprint)
-        {
+        if !self.store.record_applied_with_digests(
+            &report.node_id,
+            gateway,
+            report.fingerprint,
+            report.applied_enforce_digest,
+            report.applied_audit_digest,
+        ) {
             return Err(Status::resource_exhausted(format!(
                 "max {} data plane nodes reached",
                 ConfigStore::MAX_DATA_PLANE_NODES
@@ -215,6 +255,8 @@ mod tests {
             last_applied_fingerprint: 0,
             gateway_namespace: "ns".to_string(),
             gateway_name: "gw".to_string(),
+            last_applied_enforce_digest: String::new(),
+            last_applied_audit_digest: String::new(),
         });
 
         let response = server.stream_config(request).await.unwrap();
@@ -273,6 +315,8 @@ mod tests {
             last_applied_fingerprint: 0x5150,
             gateway_namespace: "ns".to_string(),
             gateway_name: "gw".to_string(),
+            last_applied_enforce_digest: String::new(),
+            last_applied_audit_digest: String::new(),
         });
 
         let _response = server.stream_config(request).await.unwrap();
@@ -307,6 +351,8 @@ mod tests {
             last_applied_fingerprint: 0,
             gateway_namespace: "ns".to_string(),
             gateway_name: "a".to_string(),
+            last_applied_enforce_digest: String::new(),
+            last_applied_audit_digest: String::new(),
         });
         let mut stream = server.stream_config(request).await.unwrap().into_inner();
         let sentinel = futures::StreamExt::next(&mut stream)
@@ -382,6 +428,8 @@ mod tests {
             last_applied_fingerprint: 0x77,
             gateway_namespace: "ns".to_string(),
             gateway_name: "gw".to_string(),
+            last_applied_enforce_digest: String::new(),
+            last_applied_audit_digest: String::new(),
         });
         let mut stream = server.stream_config(request).await.unwrap().into_inner();
         let _ = futures::StreamExt::next(&mut stream).await;
@@ -426,6 +474,8 @@ mod tests {
                 version: 3,
                 gateway_namespace: "ns".into(),
                 gateway_name: "gw".into(),
+                applied_enforce_digest: String::new(),
+                applied_audit_digest: String::new(),
             }))
             .await
             .unwrap();
@@ -439,6 +489,8 @@ mod tests {
                 version: 4,
                 gateway_namespace: "ns".into(),
                 gateway_name: "gw".into(),
+                applied_enforce_digest: String::new(),
+                applied_audit_digest: String::new(),
             }))
             .await
             .unwrap();
@@ -452,6 +504,8 @@ mod tests {
                 version: 5,
                 gateway_namespace: String::new(),
                 gateway_name: String::new(),
+                applied_enforce_digest: String::new(),
+                applied_audit_digest: String::new(),
             }))
             .await
             .expect_err("rejected");
@@ -465,6 +519,8 @@ mod tests {
                 version: 4,
                 gateway_namespace: "ns".into(),
                 gateway_name: "gw".into(),
+                applied_enforce_digest: String::new(),
+                applied_audit_digest: String::new(),
             }))
             .await
             .unwrap_err();
@@ -488,6 +544,8 @@ mod tests {
             last_applied_fingerprint: 0,
             gateway_namespace: String::new(),
             gateway_name: String::new(),
+            last_applied_enforce_digest: String::new(),
+            last_applied_audit_digest: String::new(),
         });
         let err = server
             .stream_config(request)
@@ -508,7 +566,9 @@ mod tests {
             shutdown: CancellationToken::new(),
         };
 
-        for bad_version in ["1.0.0", "1.9.0", "2.0.0", "2.1.0", "", "4.0.0"] {
+        for bad_version in [
+            "1.0.0", "1.9.0", "2.0.0", "2.1.0", "3.0.0", "3.1.0", "", "5.0.0",
+        ] {
             let request = Request::new(ConfigRequest {
                 node_id: format!("dp-{bad_version}"),
                 last_known_version: 0,
@@ -517,6 +577,8 @@ mod tests {
                 last_applied_fingerprint: 0,
                 gateway_namespace: "ns".to_string(),
                 gateway_name: "gw".to_string(),
+                last_applied_enforce_digest: String::new(),
+                last_applied_audit_digest: String::new(),
             });
             let err = server
                 .stream_config(request)
@@ -531,7 +593,7 @@ mod tests {
         }
         assert!(store.data_plane_applied.is_empty());
 
-        for ok_version in ["3.0.0", "3.1.0"] {
+        for ok_version in ["4.0.0", "4.1.0"] {
             let request = Request::new(ConfigRequest {
                 node_id: format!("dp-{ok_version}"),
                 last_known_version: 0,
@@ -540,6 +602,8 @@ mod tests {
                 last_applied_fingerprint: 0,
                 gateway_namespace: "ns".to_string(),
                 gateway_name: "gw".to_string(),
+                last_applied_enforce_digest: String::new(),
+                last_applied_audit_digest: String::new(),
             });
             assert!(
                 server.stream_config(request).await.is_ok(),
@@ -567,6 +631,8 @@ mod tests {
             last_applied_fingerprint: 0x5150,
             gateway_namespace: "ns".to_string(),
             gateway_name: "gw".to_string(),
+            last_applied_enforce_digest: String::new(),
+            last_applied_audit_digest: String::new(),
         });
         let mut stream = server.stream_config(request).await.unwrap().into_inner();
         let _ = futures::StreamExt::next(&mut stream)
@@ -598,6 +664,8 @@ mod tests {
                 last_applied_fingerprint: 0,
                 gateway_namespace: "ns".to_string(),
                 gateway_name: "gw".to_string(),
+                last_applied_enforce_digest: String::new(),
+                last_applied_audit_digest: String::new(),
             }))
             .await
             .err()
@@ -611,9 +679,199 @@ mod tests {
                 version: 1,
                 gateway_namespace: "ns".into(),
                 gateway_name: "gw".into(),
+                applied_enforce_digest: String::new(),
+                applied_audit_digest: String::new(),
             }))
             .await
             .expect_err("post-shutdown report_applied must fail");
         assert_eq!(report_err.code(), tonic::Code::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn mip0002_withheld_gateways_blocks_until_sync_releases() {
+        let initial = CompiledConfig {
+            version: 1,
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            fingerprint: 0x1111,
+            ..Default::default()
+        };
+        let (tx, _rx) = watch::channel(initial);
+        let store = Arc::new(ConfigStore::new());
+        let gw_key = NamespacedName {
+            namespace: "ns-withhold".into(),
+            name: "gw-withhold".into(),
+        };
+        store.gateway_classes.insert(
+            "cls-withhold".into(),
+            crate::store::GatewayClassState {
+                accepted: false,
+                generation: 1,
+                policy_state: crate::store::GatewayClassPolicyState::Unresolved {
+                    reason: "InvalidLkg".into(),
+                    message: "corrupt LKG".into(),
+                    pre_sync: false,
+                },
+            },
+        );
+        store.gateways.insert(
+            gw_key.clone(),
+            crate::store::GatewayState {
+                name: "gw-withhold".into(),
+                namespace: "ns-withhold".into(),
+                gateway_class_name: "cls-withhold".into(),
+                ..Default::default()
+            },
+        );
+        store.sync_withheld_gateways();
+        assert!(store.is_gateway_withheld(&gw_key));
+
+        let server = ConfigServer {
+            tx,
+            store: Arc::clone(&store),
+            shutdown: CancellationToken::new(),
+        };
+        let req = Request::new(ConfigRequest {
+            node_id: "dp-withhold".into(),
+            last_known_version: 0,
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            last_applied_version: 0,
+            last_applied_fingerprint: 0,
+            gateway_namespace: "ns-withhold".into(),
+            gateway_name: "gw-withhold".into(),
+            last_applied_enforce_digest: String::new(),
+            last_applied_audit_digest: String::new(),
+        });
+        let mut stream = server.stream_config(req).await.unwrap().into_inner();
+
+        // Real config must stay withheld while GatewayClass is Unresolved.
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(80),
+                futures::StreamExt::next(&mut stream)
+            )
+            .await
+            .is_err(),
+            "StreamConfig must withhold real config while Gateway is in withheld_gateways"
+        );
+
+        // Resolving GatewayClass removes withheld state and wakes the stream immediately.
+        store.gateway_classes.insert(
+            "cls-withhold".into(),
+            crate::store::GatewayClassState {
+                accepted: true,
+                generation: 2,
+                policy_state: crate::store::GatewayClassPolicyState::Default,
+            },
+        );
+        store.sync_withheld_gateways();
+        assert!(!store.is_gateway_withheld(&gw_key));
+
+        let delivered = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            futures::StreamExt::next(&mut stream),
+        )
+        .await
+        .expect("stream must deliver released config")
+        .unwrap()
+        .unwrap();
+        assert_eq!(delivered.version, 1);
+    }
+
+    #[tokio::test]
+    async fn mip0002_pending_pods_tracks_endpointslice_vs_acked_digests() {
+        let (tx, _rx) = watch::channel(CompiledConfig::default());
+        let store = Arc::new(ConfigStore::new());
+        let gw_key = NamespacedName {
+            namespace: "ns-pending".into(),
+            name: "gw-pending".into(),
+        };
+        let svc_key = (
+            "ns-pending".to_string(),
+            "minkgw-gw-pending-nouid".to_string(),
+        );
+        store
+            .gateway_dataplane_service
+            .insert(gw_key.clone(), svc_key.clone());
+        let mut slices = std::collections::HashMap::new();
+        slices.insert(
+            "slice-1".to_string(),
+            vec!["pod-a".to_string(), "pod-b".to_string()],
+        );
+        store.service_ready_pods.insert(svc_key, slices);
+        store.compiled_gateway_policy_digests.insert(
+            gw_key.clone(),
+            ("default".to_string(), "0123456789abcdef".to_string()),
+        );
+        store.refresh_policy_pending_pods();
+        assert_eq!(
+            crate::tls_policy::TLS_POLICY_METRICS.pending_pods("ns-pending", "gw-pending"),
+            2
+        );
+
+        let server = ConfigServer {
+            tx,
+            store: Arc::clone(&store),
+            shutdown: CancellationToken::new(),
+        };
+
+        // pod-a sends audit-only fallback (empty audit digest) -> still pending!
+        server
+            .report_applied(Request::new(AppliedReport {
+                node_id: "pod-a".into(),
+                fingerprint: 100,
+                version: 1,
+                gateway_namespace: "ns-pending".into(),
+                gateway_name: "gw-pending".into(),
+                applied_enforce_digest: "default".into(),
+                applied_audit_digest: String::new(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::tls_policy::TLS_POLICY_METRICS.pending_pods("ns-pending", "gw-pending"),
+            2
+        );
+
+        // pod-a reports matching digests -> drops to 1; pod-b reports matching digests -> drops to 0.
+        server
+            .report_applied(Request::new(AppliedReport {
+                node_id: "pod-a".into(),
+                fingerprint: 101,
+                version: 2,
+                gateway_namespace: "ns-pending".into(),
+                gateway_name: "gw-pending".into(),
+                applied_enforce_digest: "default".into(),
+                applied_audit_digest: "0123456789abcdef".into(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::tls_policy::TLS_POLICY_METRICS.pending_pods("ns-pending", "gw-pending"),
+            1
+        );
+
+        server
+            .report_applied(Request::new(AppliedReport {
+                node_id: "pod-b".into(),
+                fingerprint: 101,
+                version: 2,
+                gateway_namespace: "ns-pending".into(),
+                gateway_name: "gw-pending".into(),
+                applied_enforce_digest: "default".into(),
+                applied_audit_digest: "0123456789abcdef".into(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::tls_policy::TLS_POLICY_METRICS.pending_pods("ns-pending", "gw-pending"),
+            0
+        );
+
+        // Pod disconnect restores pending count.
+        store.forget_data_plane("pod-b");
+        assert_eq!(
+            crate::tls_policy::TLS_POLICY_METRICS.pending_pods("ns-pending", "gw-pending"),
+            1
+        );
     }
 }

@@ -85,6 +85,13 @@ pub fn reconcile_inner(
     policy: &BackendTLSPolicy,
     store: &ConfigStore,
 ) -> Result<Vec<Condition>, ReconcileError> {
+    reconcile_inner_with_events(policy, store).map(|(conditions, _)| conditions)
+}
+
+pub fn reconcile_inner_with_events(
+    policy: &BackendTLSPolicy,
+    store: &ConfigStore,
+) -> Result<(Vec<Condition>, Vec<crate::tls_policy::PolicyWarningEvent>), ReconcileError> {
     let name = policy
         .metadata
         .name
@@ -140,6 +147,82 @@ pub fn reconcile_inner(
             resolved_refs_message = "All references resolved".to_string();
         }
     }
+
+    let mut warning_events = Vec::new();
+    let mut metric_counts: std::collections::BTreeMap<(String, &'static str), u64> =
+        std::collections::BTreeMap::new();
+    if resolved_refs_ok && !ca_cert_pem.is_empty() {
+        let ancestors = collect_ancestor_gateways(policy, store);
+        let mut class_policies: std::collections::BTreeMap<
+            String,
+            crate::tls_policy::CanonicalTlsPolicy,
+        > = std::collections::BTreeMap::new();
+        for (gw_ns, gw_name) in &ancestors {
+            let gw_key = NamespacedName {
+                namespace: gw_ns.clone(),
+                name: gw_name.clone(),
+            };
+            if let Some(gw) = store.gateways.get(&gw_key)
+                && !gw.gateway_class_name.is_empty()
+                && let Some(gc) = store.gateway_classes.get(&gw.gateway_class_name)
+                && let Some(cls_policy) = gc.policy_state.effective_policy()
+            {
+                class_policies
+                    .entry(gw.gateway_class_name.clone())
+                    .or_insert_with(|| cls_policy.clone());
+            }
+        }
+        for (class_name, cls_policy) in &class_policies {
+            if let Some(rs) = cls_policy.effective_enforce_rule_set(false)
+                && let Ok(ca_audit) = crate::tls_policy::audit_ca_bundle_pem(&ca_cert_pem, rs)
+                && !ca_audit.blocked_algorithms.is_empty()
+            {
+                let blocked = ca_audit.blocked_algorithms.join(", ");
+                metric_counts.insert((class_name.clone(), "backend_ca"), 1);
+                warning_events.push(crate::tls_policy::PolicyWarningEvent {
+                    object_api_version: "gateway.networking.k8s.io/v1",
+                    object_kind: "BackendTLSPolicy",
+                    object_namespace: namespace.to_string(),
+                    object_name: name.to_string(),
+                    reason: "TlsPolicyNonCompliant",
+                    discriminator: format!("backend-ca:{class_name}"),
+                    message: format!(
+                        "BackendTLSPolicy caCertificateRefs bundle contains CA certificate(s) blocked by GatewayClass '{class_name}' enforce policy ({blocked})"
+                    ),
+                });
+                if ca_audit.compliant_certs == 0 && resolved_refs_ok {
+                    resolved_refs_ok = false;
+                    resolved_refs_reason = "InvalidCACertificateRef".to_string();
+                    resolved_refs_message = format!(
+                        "BackendTLSPolicy caCertificateRefs has no compliant CA certificates under GatewayClass '{class_name}' enforce policy (blocked: {blocked})"
+                    );
+                }
+            } else if let Some(rs) = cls_policy.effective_audit_rule_set(false)
+                && let Ok(ca_audit) = crate::tls_policy::audit_ca_bundle_pem(&ca_cert_pem, &rs)
+                && !ca_audit.blocked_algorithms.is_empty()
+            {
+                let blocked = ca_audit.blocked_algorithms.join(", ");
+                metric_counts.insert((class_name.clone(), "backend_ca"), 1);
+                warning_events.push(crate::tls_policy::PolicyWarningEvent {
+                    object_api_version: "gateway.networking.k8s.io/v1",
+                    object_kind: "BackendTLSPolicy",
+                    object_namespace: namespace.to_string(),
+                    object_name: name.to_string(),
+                    reason: "TlsPolicyAuditViolation",
+                    discriminator: format!("backend-ca:{class_name}"),
+                    message: format!(
+                        "BackendTLSPolicy caCertificateRefs bundle contains CA certificate(s) flagged by GatewayClass '{class_name}' audit policy ({blocked})"
+                    ),
+                });
+            }
+        }
+    }
+    crate::tls_policy::TLS_POLICY_METRICS.set_owner_noncompliant(
+        "BackendTLSPolicy",
+        namespace,
+        name,
+        metric_counts,
+    );
 
     // Build SAN list
     let subject_alt_names: Vec<SubjectAltNameState> = validation
@@ -251,7 +334,7 @@ pub fn reconcile_inner(
         generation,
     ));
 
-    Ok(conditions)
+    Ok((conditions, warning_events))
 }
 
 fn service_matches_target(
@@ -642,12 +725,42 @@ pub async fn reconcile_backend_tls_policy(
     policy: Arc<BackendTLSPolicy>,
     ctx: Arc<ReconcileContext>,
 ) -> Result<Action, ReconcileError> {
+    if policy.metadata.deletion_timestamp.is_some() {
+        let name = policy.metadata.name.as_deref().unwrap_or_default();
+        let namespace = policy.metadata.namespace.as_deref().unwrap_or_default();
+        let key = NamespacedName {
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+        };
+        if let Some((_, gone)) = ctx
+            .store
+            .remove_and_notify(&ctx.store.backend_tls_policies, &key)
+        {
+            ctx.store.publish(crate::store::Event::Policy {
+                kind: "BackendTLSPolicy",
+                key,
+                target: gone.target,
+            });
+        }
+        crate::tls_policy::TLS_POLICY_METRICS.clear_owner_noncompliant(
+            "BackendTLSPolicy",
+            namespace,
+            name,
+        );
+        return Ok(Action::await_change());
+    }
+
+    let mut warning_events = Vec::new();
     let desired_conditions = super::policy_common::reconcile_publishing(
         &ctx.store,
         &ctx.store.backend_tls_policies,
         "BackendTLSPolicy",
         &policy.metadata,
-        || reconcile_inner(&policy, &ctx.store),
+        || {
+            let (conds, events) = reconcile_inner_with_events(&policy, &ctx.store)?;
+            warning_events = events;
+            Ok(conds)
+        },
     )?;
 
     let name = policy.metadata.name.as_deref().unwrap_or_default();
@@ -730,6 +843,8 @@ pub async fn reconcile_backend_tls_policy(
         }
     }
 
+    crate::tls_policy::emit_policy_warning_events(&ctx.client, &warning_events).await;
+
     // Siblings on the same target and data plane acks re-run this policy
     // through the store's events.
     Ok(Action::await_change())
@@ -742,7 +857,10 @@ mod tests {
         BackendTLSPolicySpec, BackendTLSPolicySubjectAltName, BackendTLSPolicyTargetRef,
         BackendTLSPolicyValidation, LocalObjectReference,
     };
-    use crate::store::{ConfigStore, SecretState};
+    use crate::store::{
+        AllowedRoutesState, BackendRefState, ConfigStore, GatewayState, HTTPRouteRuleState,
+        HTTPRouteState, ListenerState, ParentKind, ParentRefState, SecretState,
+    };
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
     use std::collections::HashMap;
 
@@ -1181,6 +1299,8 @@ mod tests {
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
         store.gateways.insert(
@@ -1195,6 +1315,8 @@ mod tests {
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
 
@@ -1271,6 +1393,8 @@ mod tests {
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
         store.gateways.insert(
@@ -1285,6 +1409,8 @@ mod tests {
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
 
@@ -1320,6 +1446,8 @@ mod tests {
                     generation: 1,
                     allowed_listener_namespaces_from: None,
                     allowed_listener_match_labels: Vec::new(),
+
+                    ..Default::default()
                 },
             );
             parent_refs.push(ParentRefState {
@@ -1968,6 +2096,8 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: Some("Terminate".to_string()),
                         external_auth_filters: vec![],
+
+                        tls_cert_blocked: false,
                     },
                     ListenerState {
                         name: "tls".to_string(),
@@ -1981,11 +2111,15 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: Some("Terminate".to_string()),
                         external_auth_filters: vec![],
+
+                        tls_cert_blocked: false,
                     },
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
 
@@ -2106,6 +2240,8 @@ mod tests {
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
         // Multi-port Service: grpc on 8443, admin on 9443.
@@ -2339,10 +2475,14 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: None,
                     external_auth_filters: vec![auth_ea(9001)],
+
+                    tls_cert_blocked: false,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: vec![],
+
+                ..Default::default()
             },
         );
         // Unaccepted Gateway listener -> ignored.
@@ -2369,10 +2509,14 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: None,
                     external_auth_filters: vec![auth_ea(9001)],
+
+                    tls_cert_blocked: false,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: vec![],
+
+                ..Default::default()
             },
         );
         // Accepted ListenerSet -> resolves to parent gw-ls.
@@ -2403,6 +2547,8 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: None,
                     external_auth_filters: vec![auth_ea(9001)],
+
+                    tls_cert_blocked: false,
                 }],
                 accepted: true,
                 generation: 1,
@@ -2438,6 +2584,8 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: None,
                     external_auth_filters: vec![auth_ea(9001)],
+
+                    tls_cert_blocked: false,
                 }],
                 accepted: false,
                 generation: 1,
@@ -2517,5 +2665,223 @@ mod tests {
             "auth.internal",
         );
         assert!(find_ancestor_gateways(&wrong_port, &store).is_empty());
+    }
+
+    #[test]
+    fn mip0002_backend_tls_policy_ca_bundle_enforce_and_audit() {
+        let store = ConfigStore::new();
+        let class_enforce = "mip2-btls-enforce";
+        let class_audit = "mip2-btls-audit";
+
+        let enforce_policy = crate::tls_policy::CanonicalTlsPolicy::from_rule_sets(
+            Some(crate::tls_policy::CanonicalRuleSet {
+                min_tls_version: minkgw_types::TLS1_2.into(),
+                blocked_key_algorithms: vec!["P-256".into()],
+                min_rsa_bits: 0,
+                kx_groups: vec![],
+                signature_algorithms: vec![],
+                cipher_suites: vec![],
+                exempt_frontend: false,
+                exempt_backend: false,
+            }),
+            None,
+        )
+        .unwrap();
+        let audit_policy = crate::tls_policy::CanonicalTlsPolicy::from_rule_sets(
+            None,
+            Some(crate::tls_policy::CanonicalRuleSet {
+                min_tls_version: minkgw_types::TLS1_2.into(),
+                blocked_key_algorithms: vec!["P-256".into()],
+                min_rsa_bits: 0,
+                kx_groups: vec![],
+                signature_algorithms: vec![],
+                cipher_suites: vec![],
+                exempt_frontend: false,
+                exempt_backend: false,
+            }),
+        )
+        .unwrap();
+
+        store.gateway_classes.insert(
+            class_enforce.into(),
+            crate::store::GatewayClassState {
+                accepted: true,
+                generation: 1,
+                policy_state: crate::store::GatewayClassPolicyState::Active {
+                    policy: enforce_policy,
+                    cm_namespace: "minkgw".into(),
+                    cm_name: "p-enf".into(),
+                    cm_rv: "1".into(),
+                },
+            },
+        );
+        store.gateway_classes.insert(
+            class_audit.into(),
+            crate::store::GatewayClassState {
+                accepted: true,
+                generation: 1,
+                policy_state: crate::store::GatewayClassPolicyState::Active {
+                    policy: audit_policy,
+                    cm_namespace: "minkgw".into(),
+                    cm_name: "p-aud".into(),
+                    cm_rv: "1".into(),
+                },
+            },
+        );
+
+        let make_ancestor_gw = |gw_name: &str, class_name: &str, route_name: &str, svc: &str| {
+            store.gateways.insert(
+                NamespacedName {
+                    namespace: "apps".into(),
+                    name: gw_name.into(),
+                },
+                GatewayState {
+                    name: gw_name.into(),
+                    namespace: "apps".into(),
+                    gateway_class_name: class_name.into(),
+                    listeners: vec![ListenerState {
+                        name: "http".into(),
+                        port: 80,
+                        protocol: "HTTP".into(),
+                        hostname: None,
+                        accepted: true,
+                        conflicted: false,
+                        resolved_refs: true,
+                        allowed_routes: AllowedRoutesState {
+                            namespaces_from: "All".into(),
+                            namespace_selector: None,
+                        },
+                        tls_cert_refs: vec![],
+                        tls_mode: None,
+                        external_auth_filters: vec![],
+                        tls_cert_blocked: false,
+                    }],
+                    generation: 1,
+                    allowed_listener_namespaces_from: None,
+                    allowed_listener_match_labels: vec![],
+                },
+            );
+            store.http_routes.insert(
+                NamespacedName {
+                    namespace: "apps".into(),
+                    name: route_name.into(),
+                },
+                HTTPRouteState {
+                    namespace: "apps".into(),
+                    hostnames: vec![],
+                    parent_refs: vec![ParentRefState {
+                        parent_kind: ParentKind::Gateway,
+                        gateway_namespace: "apps".into(),
+                        gateway_name: gw_name.into(),
+                        section_name: None,
+                        port: None,
+                        accepted: true,
+                        resolved_refs: true,
+                        reject_reason: None,
+                    }],
+                    rules: vec![HTTPRouteRuleState {
+                        matches: vec![],
+                        filters: vec![],
+                        backend_refs: vec![BackendRefState {
+                            namespace: "apps".into(),
+                            name: svc.into(),
+                            port: 443,
+                            weight: 1,
+                            filters: vec![],
+                        }],
+                        request_timeout_ms: None,
+                        backend_request_timeout_ms: None,
+                        retry: None,
+                    }],
+                    generation: 1,
+                    creation_timestamp: None,
+                },
+            );
+        };
+
+        make_ancestor_gw("gw-enf", class_enforce, "hr-enf", "svc-enf");
+        make_ancestor_gw("gw-enf-mixed", class_enforce, "hr-enf-mixed", "svc-mixed");
+        make_ancestor_gw("gw-aud", class_audit, "hr-aud", "svc-aud");
+
+        let p256_ca = crate::tls_policy::tests::test_cert_pem_p256();
+        let p384_ca = crate::tls_policy::tests::test_cert_pem_p384();
+        make_ca_configmap(&store, "apps", "ca-p256-only", &p256_ca);
+        make_ca_configmap(&store, "apps", "ca-mixed", &format!("{p256_ca}\n{p384_ca}"));
+
+        // Enforce: zero compliant anchors -> ResolvedRefs=False/InvalidCACertificateRef + Accepted=False/NoValidCACertificate.
+        let btls_enf = make_policy(
+            "btls-enf",
+            "apps",
+            "svc-enf",
+            None,
+            "ca-p256-only",
+            "svc-enf.apps.svc",
+        );
+        let (conds_enf, events_enf) = reconcile_inner_with_events(&btls_enf, &store).unwrap();
+        let rr_enf = conds_enf
+            .iter()
+            .find(|c| c.type_ == "ResolvedRefs")
+            .unwrap();
+        assert_eq!(rr_enf.status, "False");
+        assert_eq!(rr_enf.reason, "InvalidCACertificateRef");
+        let acc_enf = conds_enf.iter().find(|c| c.type_ == "Accepted").unwrap();
+        assert_eq!(acc_enf.status, "False");
+        assert_eq!(acc_enf.reason, "NoValidCACertificate");
+        assert_eq!(events_enf.len(), 1);
+        assert_eq!(events_enf[0].reason, "TlsPolicyNonCompliant");
+        assert_eq!(
+            crate::tls_policy::TLS_POLICY_METRICS.noncompliant_count(class_enforce, "backend_ca"),
+            1
+        );
+
+        // Enforce: mixed bundle with P-384 + P-256 -> Accepted=True/ResolvedRefs=True, still flags metric + Warning Event.
+        let btls_mixed = make_policy(
+            "btls-mixed",
+            "apps",
+            "svc-mixed",
+            None,
+            "ca-mixed",
+            "svc-mixed.apps.svc",
+        );
+        let (conds_mixed, events_mixed) = reconcile_inner_with_events(&btls_mixed, &store).unwrap();
+        assert!(
+            conds_mixed
+                .iter()
+                .any(|c| c.type_ == "ResolvedRefs" && c.status == "True")
+        );
+        assert!(
+            conds_mixed
+                .iter()
+                .any(|c| c.type_ == "Accepted" && c.status == "True")
+        );
+        assert_eq!(events_mixed.len(), 1);
+        assert_eq!(events_mixed[0].reason, "TlsPolicyNonCompliant");
+
+        // Audit: P-256-only CA keeps Accepted=True/ResolvedRefs=True while emitting Warning Event & metric.
+        let btls_aud = make_policy(
+            "btls-aud",
+            "apps",
+            "svc-aud",
+            None,
+            "ca-p256-only",
+            "svc-aud.apps.svc",
+        );
+        let (conds_aud, events_aud) = reconcile_inner_with_events(&btls_aud, &store).unwrap();
+        assert!(
+            conds_aud
+                .iter()
+                .any(|c| c.type_ == "Accepted" && c.status == "True")
+        );
+        assert!(
+            conds_aud
+                .iter()
+                .any(|c| c.type_ == "ResolvedRefs" && c.status == "True")
+        );
+        assert_eq!(events_aud.len(), 1);
+        assert_eq!(events_aud[0].reason, "TlsPolicyAuditViolation");
+        assert_eq!(
+            crate::tls_policy::TLS_POLICY_METRICS.noncompliant_count(class_audit, "backend_ca"),
+            1
+        );
     }
 }

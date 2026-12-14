@@ -159,6 +159,8 @@ pub(crate) fn bind_to_parents(
             generation: 0,
             allowed_listener_namespaces_from: None,
             allowed_listener_match_labels: Vec::new(),
+
+            ..Default::default()
         };
         let _ = gw_ns_for_allowedroutes;
 
@@ -1251,6 +1253,8 @@ mod tests {
             generation: 1,
             allowed_listener_namespaces_from: None,
             allowed_listener_match_labels: Vec::new(),
+
+            ..Default::default()
         };
         (key, state)
     }
@@ -1277,6 +1281,8 @@ mod tests {
             tls_cert_refs: vec![],
             tls_mode: None,
             external_auth_filters: vec![],
+
+            tls_cert_blocked: false,
         }
     }
 

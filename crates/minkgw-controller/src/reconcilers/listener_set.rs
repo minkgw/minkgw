@@ -53,6 +53,13 @@ pub fn is_allowed(
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ListenerSetAudit {
+    pub gateway_class_name: Option<String>,
+    pub noncompliant_listeners: std::collections::HashSet<(String, String)>,
+    pub warning_events: Vec<crate::tls_policy::PolicyWarningEvent>,
+}
+
 /// Build the ListenerSetState from a ListenerSet CR. Returns the state
 /// plus a set of per-listener (name, conditions, supported_kinds) tuples
 /// for status writing.
@@ -64,6 +71,21 @@ pub fn evaluate_listener_set(
     ListenerSetState,
     Vec<Condition>,
     super::PerListenerConditions,
+) {
+    let (state, top_conditions, per_listener, _audit) =
+        evaluate_listener_set_with_audit(ls, store, ls_namespace_labels);
+    (state, top_conditions, per_listener)
+}
+
+pub fn evaluate_listener_set_with_audit(
+    ls: &ListenerSet,
+    store: &ConfigStore,
+    ls_namespace_labels: &std::collections::BTreeMap<String, String>,
+) -> (
+    ListenerSetState,
+    Vec<Condition>,
+    super::PerListenerConditions,
+    ListenerSetAudit,
 ) {
     let name = ls.metadata.name.clone().unwrap_or_default();
     let namespace = ls.metadata.namespace.clone().unwrap_or_default();
@@ -89,6 +111,19 @@ pub fn evaluate_listener_set(
 
     // Look up the parent Gateway
     let gateway_entry = store.gateways.get(&parent_key);
+    let parent_class_name = gateway_entry
+        .as_ref()
+        .map(|gw| gw.gateway_class_name.clone())
+        .filter(|c| !c.is_empty());
+    let policy = parent_class_name
+        .as_deref()
+        .and_then(|c| store.gateway_classes.get(c))
+        .and_then(|gc| gc.policy_state.effective_policy().cloned());
+    let mut audit = ListenerSetAudit {
+        gateway_class_name: parent_class_name.clone(),
+        ..Default::default()
+    };
+
     let (attach_allowed, reason, message) = match gateway_entry.as_ref() {
         None => (false, "Invalid", "parent Gateway not found"),
         Some(gw) => {
@@ -277,6 +312,8 @@ pub fn evaluate_listener_set(
         // ReferenceGrant(from: ListenerSet ns → to: Secret). Missing grant →
         // listener ResolvedRefs=False reason=RefNotPermitted.
         let mut ref_not_permitted = false;
+        let mut tls_cert_blocked = false;
+        let mut policy_cert_error: Option<String> = None;
         if matches!(l.protocol.as_str(), "HTTPS" | "TLS") {
             let mode = l
                 .tls
@@ -306,6 +343,97 @@ pub fn evaluate_listener_set(
                         if !has_grant {
                             ref_not_permitted = true;
                             break;
+                        }
+                    }
+                }
+                if !ref_not_permitted && let Some(cls_policy) = policy.as_ref() {
+                    let class_label = parent_class_name.as_deref().unwrap_or("");
+                    if tls_config.certificate_refs.len() > 1 && !name.is_empty() {
+                        audit.warning_events.push(
+                            crate::tls_policy::PolicyWarningEvent {
+                                object_api_version: "gateway.networking.k8s.io/v1",
+                                object_kind: "ListenerSet",
+                                object_namespace: namespace.clone(),
+                                object_name: name.clone(),
+                                reason: "UnusedCertificateRefs",
+                                discriminator: format!("listener-extra-certs:{}", l.name),
+                                message: format!(
+                                    "Listener '{}' specifies {} certificateRefs; minkgw serves and audits only certificateRefs[0] and ignores certificateRefs[1..]",
+                                    l.name,
+                                    tls_config.certificate_refs.len()
+                                ),
+                            },
+                        );
+                    }
+                    if let Some(cert_ref) = tls_config.certificate_refs.first() {
+                        let group = cert_ref.group.as_deref().unwrap_or("");
+                        let kind = cert_ref.kind.as_deref().unwrap_or("Secret");
+                        if group.is_empty() && kind == "Secret" {
+                            let cert_ns = cert_ref.namespace.as_deref().unwrap_or(&namespace);
+                            let secret_key = NamespacedName {
+                                namespace: cert_ns.to_string(),
+                                name: cert_ref.name.clone(),
+                            };
+                            if let Some(secret) = store.secrets.get(&secret_key)
+                                && let Some(cert_pem) = secret.data.get("tls.crt")
+                            {
+                                if let Some(rs) = cls_policy.effective_enforce_rule_set(true)
+                                    && let Some(blocked) =
+                                        crate::tls_policy::first_blocked_cert_in_pem(cert_pem, rs)
+                                {
+                                    tls_cert_blocked = true;
+                                    let msg = format!(
+                                        "Listener '{}' certificate Secret {}/{} uses key algorithm {} blocked by GatewayClass '{}' enforce policy",
+                                        l.name, cert_ns, cert_ref.name, blocked, class_label
+                                    );
+                                    policy_cert_error = Some(msg.clone());
+                                    audit
+                                        .noncompliant_listeners
+                                        .insert((cert_ns.to_string(), cert_ref.name.clone()));
+                                    if !name.is_empty() {
+                                        audit.warning_events.push(
+                                            crate::tls_policy::PolicyWarningEvent {
+                                                object_api_version: "gateway.networking.k8s.io/v1",
+                                                object_kind: "ListenerSet",
+                                                object_namespace: namespace.clone(),
+                                                object_name: name.clone(),
+                                                reason: "TlsPolicyNonCompliant",
+                                                discriminator: format!(
+                                                    "listener-cert:{}:{cert_ns}:{}",
+                                                    l.name, cert_ref.name
+                                                ),
+                                                message: msg,
+                                            },
+                                        );
+                                    }
+                                } else if let Some(rs) = cls_policy.effective_audit_rule_set(true)
+                                    && let Some(blocked) =
+                                        crate::tls_policy::first_blocked_cert_in_pem(cert_pem, &rs)
+                                {
+                                    audit
+                                        .noncompliant_listeners
+                                        .insert((cert_ns.to_string(), cert_ref.name.clone()));
+                                    if !name.is_empty() {
+                                        audit.warning_events.push(
+                                            crate::tls_policy::PolicyWarningEvent {
+                                                object_api_version: "gateway.networking.k8s.io/v1",
+                                                object_kind: "ListenerSet",
+                                                object_namespace: namespace.clone(),
+                                                object_name: name.clone(),
+                                                reason: "TlsPolicyAuditViolation",
+                                                discriminator: format!(
+                                                    "listener-cert:{}:{cert_ns}:{}",
+                                                    l.name, cert_ref.name
+                                                ),
+                                                message: format!(
+                                                    "Listener '{}' certificate Secret {}/{} uses key algorithm {} flagged by GatewayClass '{}' audit policy",
+                                                    l.name, cert_ns, cert_ref.name, blocked, class_label
+                                                ),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -345,17 +473,18 @@ pub fn evaluate_listener_set(
                 store,
             );
 
-        let resolved_refs = !invalid_route_kinds
+        let base_resolved_refs = !invalid_route_kinds
             && !ref_not_permitted
             && frontend_validation_error.is_none()
             && filter_resolved_err.is_none();
+        let resolved_refs = base_resolved_refs && policy_cert_error.is_none();
         let l_accepted = attach_allowed
             && protocol_supported
             && !conflicted
-            && resolved_refs
+            && base_resolved_refs
             && !no_valid_ca
             && filter_accepted_err.is_none();
-        let l_programmed = l_accepted;
+        let l_programmed = l_accepted && resolved_refs;
 
         listener_states.push(ListenerState {
             name: l.name.clone(),
@@ -369,6 +498,7 @@ pub fn evaluate_listener_set(
             tls_cert_refs,
             tls_mode,
             external_auth_filters,
+            tls_cert_blocked,
         });
 
         // Accepted/reason depends on what went wrong (priority: NotAllowed >
@@ -450,6 +580,8 @@ pub fn evaluate_listener_set(
             (reason.as_str(), message.as_str())
         } else if let Some((reason, message)) = filter_resolved_err.as_ref() {
             (*reason, message.as_str())
+        } else if let Some(msg) = policy_cert_error.as_ref() {
+            ("InvalidCertificateRef", msg.as_str())
         } else {
             ("ResolvedRefs", "All refs resolved")
         };
@@ -545,7 +677,7 @@ pub fn evaluate_listener_set(
         creation_timestamp: my_creation_ts,
     };
 
-    (state, top_conditions, per_listener)
+    (state, top_conditions, per_listener, audit)
 }
 
 pub async fn reconcile_listener_set(
@@ -571,6 +703,11 @@ pub async fn reconcile_listener_set(
             namespace: namespace.clone(),
             name: name.clone(),
         };
+        crate::tls_policy::TLS_POLICY_METRICS.clear_owner_noncompliant(
+            "ListenerSet",
+            &namespace,
+            &name,
+        );
         if let Some((_, gone)) = ctx.store.remove_and_notify(&ctx.store.listener_sets, &key) {
             if gone.accepted {
                 let old_auth = crate::store::auth_backend_names(&gone.listeners);
@@ -597,7 +734,25 @@ pub async fn reconcile_listener_set(
         .map(|v| v.value().clone())
         .unwrap_or_default();
 
-    let (state, top_conditions, per_listener) = evaluate_listener_set(&ls, &ctx.store, &ns_labels);
+    let (state, top_conditions, per_listener, audit) =
+        evaluate_listener_set_with_audit(&ls, &ctx.store, &ns_labels);
+
+    let mut metric_counts: std::collections::BTreeMap<(String, &'static str), u64> =
+        std::collections::BTreeMap::new();
+    if let Some(class_name) = audit.gateway_class_name.as_ref()
+        && !audit.noncompliant_listeners.is_empty()
+    {
+        metric_counts.insert(
+            (class_name.clone(), "listener"),
+            audit.noncompliant_listeners.len() as u64,
+        );
+    }
+    crate::tls_policy::TLS_POLICY_METRICS.set_owner_noncompliant(
+        "ListenerSet",
+        &namespace,
+        &name,
+        metric_counts,
+    );
 
     let key = NamespacedName {
         namespace: namespace.clone(),
@@ -797,6 +952,8 @@ pub async fn reconcile_listener_set(
         .await?;
     }
 
+    crate::tls_policy::emit_policy_warning_events(&ctx.client, &audit.warning_events).await;
+
     // Parent Gateway, siblings, attached routes, Namespace labels and data
     // plane acks all re-run this ListenerSet through the store's events.
     Ok(Action::await_change())
@@ -903,6 +1060,8 @@ mod tests {
             generation: 1,
             allowed_listener_namespaces_from: Some("All".to_string()),
             allowed_listener_match_labels: Vec::new(),
+
+            ..Default::default()
         }
     }
 
@@ -1486,6 +1645,8 @@ mod tests {
                 generation: 1,
                 allowed_listener_namespaces_from: Some("All".into()),
                 allowed_listener_match_labels: vec![],
+
+                ..Default::default()
             },
         );
         store.service_port_map.insert(

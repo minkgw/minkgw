@@ -360,6 +360,8 @@ mod parent_known_tests {
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
         assert!(parent_known(

@@ -5,11 +5,15 @@ use crate::store::{
     AllowedRoutesState, ClientValidationOutcome, ClientValidationRefs, ConfigStore, Event,
     GatewayState, GatewayTlsState, ListenerState, NamespacedName,
 };
+use crate::tls_policy::{
+    CanonicalTlsPolicy, PolicyWarningEvent, TLS_POLICY_METRICS, audit_ca_bundle_pem,
+    emit_policy_warning_events, first_blocked_cert_in_pem,
+};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::api::Api;
 use kube::runtime::controller::Action;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -194,10 +198,42 @@ fn reference_grant_allows(
 /// certificates. A reference that fails makes the listener `ResolvedRefs=False`
 /// with the reason the spec prescribes; when no reference is usable the
 /// listener is also not accepted (`NoValidCACertificate`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GatewayTlsPolicyAudit {
+    pub noncompliant_listeners: HashSet<(String, String)>,
+    pub noncompliant_frontend_cas: HashSet<(String, String)>,
+    pub noncompliant_backend_client: HashSet<(String, String)>,
+    pub warning_events: Vec<PolicyWarningEvent>,
+}
+
+/// Resolve one `FrontendTLSValidation` block against `store` without policy audit.
+#[cfg(test)]
 pub(crate) fn resolve_frontend_validation(
     validation: &crate::gateway_types::FrontendTLSValidation,
     gateway_namespace: &str,
     store: &ConfigStore,
+) -> ClientValidationOutcome {
+    let mut audit = GatewayTlsPolicyAudit::default();
+    resolve_frontend_validation_with_policy(
+        validation,
+        "",
+        gateway_namespace,
+        "",
+        None,
+        store,
+        &mut audit,
+    )
+}
+
+/// Resolve one `FrontendTLSValidation` block against `store` and active TLS policy.
+pub(crate) fn resolve_frontend_validation_with_policy(
+    validation: &crate::gateway_types::FrontendTLSValidation,
+    gateway_name: &str,
+    gateway_namespace: &str,
+    gateway_class_name: &str,
+    policy: Option<&CanonicalTlsPolicy>,
+    store: &ConfigStore,
+    audit: &mut GatewayTlsPolicyAudit,
 ) -> ClientValidationOutcome {
     let mode = validation
         .mode
@@ -218,6 +254,12 @@ pub(crate) fn resolve_frontend_validation(
         };
     }
 
+    let enforce_rs = policy.and_then(|p| p.effective_enforce_rule_set(true));
+    let audit_rs = policy.and_then(|p| p.effective_audit_rule_set(true));
+
+    type CaConfigMapOutcome<'a> =
+        Result<(NamespacedName, Option<(String, String)>), (&'a str, String)>;
+
     let mut ca_config_maps = Vec::new();
     let mut first_error: Option<(String, String)> = None;
     for ca_ref in &validation.ca_certificate_refs {
@@ -226,9 +268,7 @@ pub(crate) fn resolve_frontend_validation(
         } else {
             ca_ref.kind.as_str()
         };
-        let outcome: Result<NamespacedName, (&str, String)> = if !ca_ref.group.is_empty()
-            || kind != "ConfigMap"
-        {
+        let outcome: CaConfigMapOutcome<'_> = if !ca_ref.group.is_empty() || kind != "ConfigMap" {
             Err((
                 "InvalidCACertificateKind",
                 format!(
@@ -270,9 +310,7 @@ pub(crate) fn resolve_frontend_validation(
                         let has_cert = rustls_pemfile::certs(&mut pem.as_bytes())
                             .next()
                             .is_some_and(|c| c.is_ok());
-                        if has_cert {
-                            Ok(key)
-                        } else {
+                        if !has_cert {
                             Err((
                                 "InvalidCACertificateRef",
                                 format!(
@@ -280,13 +318,78 @@ pub(crate) fn resolve_frontend_validation(
                                     ns, ca_ref.name
                                 ),
                             ))
+                        } else if let Some(rs) = enforce_rs
+                            && let Ok(ca_audit) = audit_ca_bundle_pem(pem, rs)
+                            && !ca_audit.blocked_algorithms.is_empty()
+                        {
+                            let blocked = ca_audit.blocked_algorithms.join(", ");
+                            audit
+                                .noncompliant_frontend_cas
+                                .insert((ns.to_string(), ca_ref.name.clone()));
+                            if !gateway_name.is_empty() {
+                                audit.warning_events.push(PolicyWarningEvent {
+                                        object_api_version: "gateway.networking.k8s.io/v1",
+                                        object_kind: "Gateway",
+                                        object_namespace: gateway_namespace.to_string(),
+                                        object_name: gateway_name.to_string(),
+                                        reason: "TlsPolicyNonCompliant",
+                                        discriminator: format!("frontend-ca:{ns}:{}", ca_ref.name),
+                                        message: format!(
+                                            "Frontend caCertificateRef ConfigMap {}/{} contains CA certificate(s) blocked by GatewayClass '{}' enforce policy ({})",
+                                            ns, ca_ref.name, gateway_class_name, blocked
+                                        ),
+                                    });
+                            }
+                            if ca_audit.compliant_certs == 0 {
+                                Err((
+                                    "InvalidCACertificateRef",
+                                    format!(
+                                        "ConfigMap {}/{} has no compliant CA certificates under active TLS policy '{}' enforce rule (blocked: {})",
+                                        ns, ca_ref.name, gateway_class_name, blocked
+                                    ),
+                                ))
+                            } else {
+                                Ok((key, None))
+                            }
+                        } else if let Some(rs) = audit_rs.as_ref()
+                            && let Ok(ca_audit) = audit_ca_bundle_pem(pem, rs)
+                            && !ca_audit.blocked_algorithms.is_empty()
+                        {
+                            let blocked = ca_audit.blocked_algorithms.join(", ");
+                            audit
+                                .noncompliant_frontend_cas
+                                .insert((ns.to_string(), ca_ref.name.clone()));
+                            if !gateway_name.is_empty() {
+                                audit.warning_events.push(PolicyWarningEvent {
+                                        object_api_version: "gateway.networking.k8s.io/v1",
+                                        object_kind: "Gateway",
+                                        object_namespace: gateway_namespace.to_string(),
+                                        object_name: gateway_name.to_string(),
+                                        reason: "TlsPolicyAuditViolation",
+                                        discriminator: format!("frontend-ca:{ns}:{}", ca_ref.name),
+                                        message: format!(
+                                            "Frontend caCertificateRef ConfigMap {}/{} contains CA certificate(s) flagged by GatewayClass '{}' audit policy ({})",
+                                            ns, ca_ref.name, gateway_class_name, blocked
+                                        ),
+                                    });
+                            }
+                            Ok((key, None))
+                        } else {
+                            Ok((key, None))
                         }
                     }
                 }
             }
         };
         match outcome {
-            Ok(key) => ca_config_maps.push(key),
+            Ok((key, warning_err)) => {
+                ca_config_maps.push(key);
+                if let Some((reason, message)) = warning_err
+                    && first_error.is_none()
+                {
+                    first_error = Some((reason, message));
+                }
+            }
             Err((reason, message)) => {
                 if first_error.is_none() {
                     first_error = Some((reason.to_string(), message));
@@ -376,26 +479,56 @@ pub(crate) fn resolve_backend_client_cert(
 /// Resolve `Gateway.spec.tls` into the store's [`GatewayTlsState`] plus the
 /// Gateway-level `ResolvedRefs` condition (only reported when a backend client
 /// certificate is configured): `(status, reason, message)`.
+#[cfg(test)]
 pub(crate) fn resolve_gateway_tls(
     tls: Option<&crate::gateway_types::GatewayTLS>,
     gateway_namespace: &str,
     store: &ConfigStore,
+) -> (GatewayTlsState, Option<(bool, &'static str, String)>) {
+    let mut audit = GatewayTlsPolicyAudit::default();
+    resolve_gateway_tls_with_policy(tls, "", gateway_namespace, "", None, store, &mut audit)
+}
+
+/// Resolve `Gateway.spec.tls` into [`GatewayTlsState`] and Gateway-level `ResolvedRefs`,
+/// auditing frontend CA ConfigMaps and backend client certificates against `policy`.
+pub(crate) fn resolve_gateway_tls_with_policy(
+    tls: Option<&crate::gateway_types::GatewayTLS>,
+    gateway_name: &str,
+    gateway_namespace: &str,
+    gateway_class_name: &str,
+    policy: Option<&CanonicalTlsPolicy>,
+    store: &ConfigStore,
+    audit: &mut GatewayTlsPolicyAudit,
 ) -> (GatewayTlsState, Option<(bool, &'static str, String)>) {
     let mut state = GatewayTlsState::default();
     let Some(tls) = tls else {
         return (state, None);
     };
     if let Some(frontend) = tls.frontend.as_ref() {
-        state.frontend_default = frontend
-            .default
-            .validation
-            .as_ref()
-            .map(|v| resolve_frontend_validation(v, gateway_namespace, store));
+        state.frontend_default = frontend.default.validation.as_ref().map(|v| {
+            resolve_frontend_validation_with_policy(
+                v,
+                gateway_name,
+                gateway_namespace,
+                gateway_class_name,
+                policy,
+                store,
+                audit,
+            )
+        });
         for pp in &frontend.per_port {
             if let Some(v) = pp.tls.validation.as_ref() {
                 state.frontend_per_port.insert(
                     pp.port,
-                    resolve_frontend_validation(v, gateway_namespace, store),
+                    resolve_frontend_validation_with_policy(
+                        v,
+                        gateway_name,
+                        gateway_namespace,
+                        gateway_class_name,
+                        policy,
+                        store,
+                        audit,
+                    ),
                 );
             }
         }
@@ -407,12 +540,79 @@ pub(crate) fn resolve_gateway_tls(
         .map(
             |cert_ref| match resolve_backend_client_cert(cert_ref, gateway_namespace, store) {
                 Ok(key) => {
-                    state.backend_client_cert_ref = Some(key);
-                    (
-                        true,
-                        "ResolvedRefs",
-                        "Backend client certificate resolved".to_string(),
-                    )
+                    state.backend_client_cert_ref = Some(key.clone());
+                    let cert_pem = store
+                        .secrets
+                        .get(&key)
+                        .and_then(|s| s.data.get("tls.crt").cloned())
+                        .unwrap_or_default();
+                    if let Some(rs) = policy.and_then(|p| p.effective_enforce_rule_set(false))
+                        && let Some(blocked) = first_blocked_cert_in_pem(&cert_pem, rs)
+                    {
+                        state.backend_client_cert_blocked = true;
+                        audit
+                            .noncompliant_backend_client
+                            .insert((key.namespace.clone(), key.name.clone()));
+                        if !gateway_name.is_empty() {
+                            audit.warning_events.push(PolicyWarningEvent {
+                                object_api_version: "gateway.networking.k8s.io/v1",
+                                object_kind: "Gateway",
+                                object_namespace: gateway_namespace.to_string(),
+                                object_name: gateway_name.to_string(),
+                                reason: "TlsPolicyNonCompliant",
+                                discriminator: format!(
+                                    "backend-client:{}:{}",
+                                    key.namespace, key.name
+                                ),
+                                message: format!(
+                                    "Backend client certificate Secret {}/{} uses key algorithm {} blocked by GatewayClass '{}' enforce policy",
+                                    key.namespace, key.name, blocked, gateway_class_name
+                                ),
+                            });
+                        }
+                        (
+                            false,
+                            "InvalidCertificateRef",
+                            format!(
+                                "Backend client certificate Secret {}/{} uses key algorithm {} blocked by GatewayClass '{}' enforce policy",
+                                key.namespace, key.name, blocked, gateway_class_name
+                            ),
+                        )
+                    } else if let Some(rs) = policy.and_then(|p| p.effective_audit_rule_set(false))
+                        && let Some(blocked) = first_blocked_cert_in_pem(&cert_pem, &rs)
+                    {
+                        audit
+                            .noncompliant_backend_client
+                            .insert((key.namespace.clone(), key.name.clone()));
+                        if !gateway_name.is_empty() {
+                            audit.warning_events.push(PolicyWarningEvent {
+                                object_api_version: "gateway.networking.k8s.io/v1",
+                                object_kind: "Gateway",
+                                object_namespace: gateway_namespace.to_string(),
+                                object_name: gateway_name.to_string(),
+                                reason: "TlsPolicyAuditViolation",
+                                discriminator: format!(
+                                    "backend-client:{}:{}",
+                                    key.namespace, key.name
+                                ),
+                                message: format!(
+                                    "Backend client certificate Secret {}/{} uses key algorithm {} flagged by GatewayClass '{}' audit policy",
+                                    key.namespace, key.name, blocked, gateway_class_name
+                                ),
+                            });
+                        }
+                        (
+                            true,
+                            "ResolvedRefs",
+                            "Backend client certificate resolved".to_string(),
+                        )
+                    } else {
+                        (
+                            true,
+                            "ResolvedRefs",
+                            "Backend client certificate resolved".to_string(),
+                        )
+                    }
                 }
                 Err((reason, message)) => (false, reason, message),
             },
@@ -421,6 +621,7 @@ pub(crate) fn resolve_gateway_tls(
 }
 
 /// Returns None if the GatewayClass is not accepted (Gateway should be rejected).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)] // mirrors the Gateway spec fields it evaluates
 pub(crate) fn evaluate_gateway(
     name: &str,
@@ -433,12 +634,46 @@ pub(crate) fn evaluate_gateway(
     allowed_listener_match_labels: Vec<(String, String)>,
     store: &ConfigStore,
 ) -> (GatewayState, super::PerListenerConditions, bool) {
-    // Check GatewayClass exists and is accepted
-    let gc_accepted = store
+    let (gc_accepted, policy) = store
         .gateway_classes
         .get(gateway_class_name)
-        .map(|gc| gc.accepted)
-        .unwrap_or(false);
+        .map(|gc| (gc.accepted, gc.policy_state.effective_policy().cloned()))
+        .unwrap_or((false, None));
+    let mut audit = GatewayTlsPolicyAudit::default();
+    evaluate_gateway_with_policy(
+        name,
+        namespace,
+        generation,
+        gateway_class_name,
+        gc_accepted,
+        policy.as_ref(),
+        listeners,
+        gateway_tls,
+        allowed_listener_namespaces_from,
+        allowed_listener_match_labels,
+        store,
+        &mut audit,
+    )
+}
+
+/// Evaluate a Gateway with explicit `gc_accepted` and optional active TLS policy.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_gateway_with_policy(
+    name: &str,
+    namespace: &str,
+    generation: i64,
+    gateway_class_name: &str,
+    gc_accepted: bool,
+    policy: Option<&CanonicalTlsPolicy>,
+    listeners: &[crate::gateway_types::Listener],
+    gateway_tls: &GatewayTlsState,
+    allowed_listener_namespaces_from: Option<String>,
+    allowed_listener_match_labels: Vec<(String, String)>,
+    store: &ConfigStore,
+    audit_report: &mut GatewayTlsPolicyAudit,
+) -> (GatewayState, super::PerListenerConditions, bool) {
+    let frontend_enforce = policy.and_then(|p| p.effective_enforce_rule_set(true));
+    let frontend_audit = policy.and_then(|p| p.effective_audit_rule_set(true));
 
     // Extract listener info for conflict detection
     let listener_tuples: Vec<(String, u16, String, Option<String>)> = listeners
@@ -473,6 +708,8 @@ pub(crate) fn evaluate_gateway(
         let mut resolved_refs = true;
         let mut resolved_refs_reason = "ResolvedRefs";
         let mut resolved_refs_message = "All references resolved";
+        let mut resolved_refs_message_owned: Option<String> = None;
+        let mut tls_cert_blocked = false;
         let conflicted = *conflicts.get(&l.name).unwrap_or(&false);
         let mut tls_cert_refs: Vec<(String, String)> = Vec::new();
 
@@ -589,15 +826,35 @@ pub(crate) fn evaluate_gateway(
                         resolved_refs_message =
                             "No certificateRefs specified for Terminate mode listener";
                     } else {
-                        for cert_ref in &tls_config.certificate_refs {
+                        if policy.is_some()
+                            && tls_config.certificate_refs.len() > 1
+                            && !name.is_empty()
+                        {
+                            audit_report.warning_events.push(PolicyWarningEvent {
+                                object_api_version: "gateway.networking.k8s.io/v1",
+                                object_kind: "Gateway",
+                                object_namespace: namespace.to_string(),
+                                object_name: name.to_string(),
+                                reason: "UnusedCertificateRefs",
+                                discriminator: format!("listener-extra-certs:{}", l.name),
+                                message: format!(
+                                    "Listener '{}' specifies {} certificateRefs; minkgw serves and audits only certificateRefs[0] and ignores certificateRefs[1..]",
+                                    l.name,
+                                    tls_config.certificate_refs.len()
+                                ),
+                            });
+                        }
+                        for (idx, cert_ref) in tls_config.certificate_refs.iter().enumerate() {
                             let group = cert_ref.group.as_deref().unwrap_or("");
                             let kind = cert_ref.kind.as_deref().unwrap_or("Secret");
                             // Only core group Secrets are supported
                             if !group.is_empty() || kind != "Secret" {
-                                resolved_refs = false;
-                                resolved_refs_reason = "InvalidCertificateRef";
-                                resolved_refs_message =
-                                    "CertificateRef must reference a core Secret";
+                                if resolved_refs {
+                                    resolved_refs = false;
+                                    resolved_refs_reason = "InvalidCertificateRef";
+                                    resolved_refs_message =
+                                        "CertificateRef must reference a core Secret";
+                                }
                                 break;
                             }
                             // Check cross-namespace reference permission
@@ -621,9 +878,11 @@ pub(crate) fn evaluate_gateway(
                                         })
                                 });
                                 if !has_grant {
-                                    resolved_refs = false;
-                                    resolved_refs_reason = "RefNotPermitted";
-                                    resolved_refs_message = "Cross-namespace certificate reference not permitted by ReferenceGrant";
+                                    if resolved_refs {
+                                        resolved_refs = false;
+                                        resolved_refs_reason = "RefNotPermitted";
+                                        resolved_refs_message = "Cross-namespace certificate reference not permitted by ReferenceGrant";
+                                    }
                                     break;
                                 }
                             }
@@ -634,9 +893,11 @@ pub(crate) fn evaluate_gateway(
                             };
                             let secret_entry = store.secrets.get(&secret_key);
                             if secret_entry.is_none() {
-                                resolved_refs = false;
-                                resolved_refs_reason = "InvalidCertificateRef";
-                                resolved_refs_message = "Referenced Secret not found";
+                                if resolved_refs {
+                                    resolved_refs = false;
+                                    resolved_refs_reason = "InvalidCertificateRef";
+                                    resolved_refs_message = "Referenced Secret not found";
+                                }
                                 break;
                             }
                             // Validate that the PEM data in the Secret is well-formed
@@ -659,10 +920,68 @@ pub(crate) fn evaluate_gateway(
                                 .flatten()
                                 .is_some();
                             if !cert_valid || !key_valid {
-                                resolved_refs = false;
-                                resolved_refs_reason = "InvalidCertificateRef";
-                                resolved_refs_message = "Referenced Secret contains malformed TLS certificate or key data";
+                                if resolved_refs {
+                                    resolved_refs = false;
+                                    resolved_refs_reason = "InvalidCertificateRef";
+                                    resolved_refs_message = "Referenced Secret contains malformed TLS certificate or key data";
+                                }
                                 break;
+                            }
+                            if idx == 0 {
+                                if let Some(rs) = frontend_enforce
+                                    && let Some(blocked) = first_blocked_cert_in_pem(cert_pem, rs)
+                                {
+                                    tls_cert_blocked = true;
+                                    resolved_refs = false;
+                                    resolved_refs_reason = "InvalidCertificateRef";
+                                    resolved_refs_message_owned = Some(format!(
+                                        "Listener '{}' certificate Secret {}/{} uses key algorithm {} blocked by GatewayClass '{}' enforce policy",
+                                        l.name, cert_ns, cert_ref.name, blocked, gateway_class_name
+                                    ));
+                                    audit_report
+                                        .noncompliant_listeners
+                                        .insert((cert_ns.to_string(), cert_ref.name.clone()));
+                                    if !name.is_empty() {
+                                        audit_report.warning_events.push(PolicyWarningEvent {
+                                            object_api_version: "gateway.networking.k8s.io/v1",
+                                            object_kind: "Gateway",
+                                            object_namespace: namespace.to_string(),
+                                            object_name: name.to_string(),
+                                            reason: "TlsPolicyNonCompliant",
+                                            discriminator: format!(
+                                                "listener-cert:{}:{cert_ns}:{}",
+                                                l.name, cert_ref.name
+                                            ),
+                                            message: format!(
+                                                "Listener '{}' certificate Secret {}/{} uses key algorithm {} blocked by GatewayClass '{}' enforce policy",
+                                                l.name, cert_ns, cert_ref.name, blocked, gateway_class_name
+                                            ),
+                                        });
+                                    }
+                                } else if let Some(rs) = frontend_audit.as_ref()
+                                    && let Some(blocked) = first_blocked_cert_in_pem(cert_pem, rs)
+                                {
+                                    audit_report
+                                        .noncompliant_listeners
+                                        .insert((cert_ns.to_string(), cert_ref.name.clone()));
+                                    if !name.is_empty() {
+                                        audit_report.warning_events.push(PolicyWarningEvent {
+                                            object_api_version: "gateway.networking.k8s.io/v1",
+                                            object_kind: "Gateway",
+                                            object_namespace: namespace.to_string(),
+                                            object_name: name.to_string(),
+                                            reason: "TlsPolicyAuditViolation",
+                                            discriminator: format!(
+                                                "listener-cert:{}:{cert_ns}:{}",
+                                                l.name, cert_ref.name
+                                            ),
+                                            message: format!(
+                                                "Listener '{}' certificate Secret {}/{} uses key algorithm {} flagged by GatewayClass '{}' audit policy",
+                                                l.name, cert_ns, cert_ref.name, blocked, gateway_class_name
+                                            ),
+                                        });
+                                    }
+                                }
                             }
                             tls_cert_refs.push((cert_ns.to_string(), cert_ref.name.clone()));
                         }
@@ -777,11 +1096,14 @@ pub(crate) fn evaluate_gateway(
         }
 
         // ResolvedRefs condition
+        let final_resolved_refs_message = resolved_refs_message_owned
+            .as_deref()
+            .unwrap_or(resolved_refs_message);
         conditions.push(status::build_condition(
             "ResolvedRefs",
             resolved_refs,
             resolved_refs_reason,
-            resolved_refs_message,
+            final_resolved_refs_message,
             generation,
         ));
 
@@ -833,6 +1155,7 @@ pub(crate) fn evaluate_gateway(
             tls_cert_refs,
             tls_mode,
             external_auth_filters,
+            tls_cert_blocked,
         });
 
         per_listener_conditions.push((l.name.clone(), conditions, supported_kinds));
@@ -841,6 +1164,7 @@ pub(crate) fn evaluate_gateway(
     let gateway_state = GatewayState {
         name: name.to_string(),
         namespace: namespace.to_string(),
+        gateway_class_name: gateway_class_name.to_string(),
         listeners: listener_states,
         generation,
         allowed_listener_namespaces_from,
@@ -934,12 +1258,17 @@ pub(crate) async fn reconcile_gateway_with_template(
         };
         ctx.store.gateway_tls.remove(&key);
         ctx.store.static_address_conflicts.remove(&key);
+        ctx.store.gateway_dataplane_service.remove(&key);
+        ctx.store.refresh_policy_pending_pods();
+        TLS_POLICY_METRICS.clear_owner_noncompliant("Gateway", namespace, name);
+        TLS_POLICY_METRICS.remove_pending_pods(namespace, name);
         if let Some((_, gone)) = ctx.store.remove_and_notify(&ctx.store.gateways, &key) {
             let old_auth = crate::store::auth_backend_names(&gone.listeners);
             if !old_auth.is_empty() {
                 ctx.store.publish(Event::AuthBackends(old_auth));
             }
         }
+        ctx.store.sync_withheld_gateways();
         return Ok(Action::await_change());
     }
 
@@ -948,11 +1277,12 @@ pub(crate) async fn reconcile_gateway_with_template(
     // class appear later (or be ours but not cached yet at startup), its
     // `Event::GatewayClass` re-runs this Gateway.
     let gateway_class_name = &gw.spec.gateway_class_name;
-    if !ctx
+    let Some(gc_state) = ctx
         .store
         .gateway_classes
-        .contains_key(gateway_class_name.as_str())
-    {
+        .get(gateway_class_name.as_str())
+        .map(|e| e.value().clone())
+    else {
         log::info!(
             "Gateway {}/{} references GatewayClass '{}', which is not ours (yet)",
             namespace,
@@ -960,14 +1290,65 @@ pub(crate) async fn reconcile_gateway_with_template(
             gateway_class_name
         );
         return Ok(Action::await_change());
+    };
+
+    if matches!(
+        gc_state.policy_state,
+        crate::store::GatewayClassPolicyState::Unresolved { pre_sync: true, .. }
+    ) {
+        log::debug!(
+            "Gateway {}/{}: GatewayClass '{}' is awaiting policy input sync",
+            namespace,
+            name,
+            gateway_class_name
+        );
+        return Ok(Action::await_change());
     }
 
+    let key = NamespacedName {
+        namespace: namespace.to_string(),
+        name: name.to_string(),
+    };
+    let effective_gc_accepted = if gc_state.accepted {
+        true
+    } else if gc_state.policy_state.is_retained_or_unresolved() {
+        let mut is_existing = ctx.store.gateways.contains_key(&key);
+        if !is_existing {
+            let uid = gw.metadata.uid.as_deref().unwrap_or("");
+            let deploy_name = super::provisioner::object_name(name, uid);
+            let deploy_api: Api<k8s_openapi::api::apps::v1::Deployment> =
+                Api::namespaced(ctx.client.clone(), namespace);
+            is_existing = deploy_api.get_opt(&deploy_name).await?.is_some();
+        }
+        if gc_state.policy_state.is_deleted_class() && !is_existing {
+            log::info!(
+                "Gateway {}/{}: GatewayClass '{}' is deleted and no dataplane Deployment exists; skipping without status write",
+                namespace,
+                name,
+                gateway_class_name
+            );
+            ctx.store.gateway_tls.remove(&key);
+            ctx.store.static_address_conflicts.remove(&key);
+            ctx.store.gateway_dataplane_service.remove(&key);
+            ctx.store.remove_and_notify(&ctx.store.gateways, &key);
+            ctx.store.refresh_policy_pending_pods();
+            ctx.store.sync_withheld_gateways();
+            TLS_POLICY_METRICS.clear_owner_noncompliant("Gateway", namespace, name);
+            TLS_POLICY_METRICS.remove_pending_pods(namespace, name);
+            return Ok(Action::await_change());
+        }
+        is_existing
+    } else {
+        false
+    };
+
     log::info!(
-        "reconciling Gateway {}/{} (class={}, gen={:?})",
+        "reconciling Gateway {}/{} (class={}, gen={:?}, effective_gc_accepted={})",
         namespace,
         name,
         gateway_class_name,
-        gw.metadata.generation
+        gw.metadata.generation,
+        effective_gc_accepted
     );
 
     // Kubernetes sets metadata.generation ≥ 1 on creation, but the informer
@@ -992,29 +1373,59 @@ pub(crate) async fn reconcile_gateway_with_template(
         .map(|ml| ml.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
         .unwrap_or_default();
 
+    let policy = gc_state.policy_state.effective_policy();
+    let mut audit = GatewayTlsPolicyAudit::default();
+
     // spec.tls (mTLS): frontend validation per port and the backend client
     // certificate reference, resolved once; the listener evaluation consumes
     // the outcomes and the Gateway-level ResolvedRefs condition the result.
-    let (gateway_tls, backend_resolved_refs) =
-        resolve_gateway_tls(gw.spec.tls.as_ref(), namespace, &ctx.store);
-    let (state, per_listener_conditions, _gc_accepted) = evaluate_gateway(
+    let (gateway_tls, backend_resolved_refs) = resolve_gateway_tls_with_policy(
+        gw.spec.tls.as_ref(),
+        name,
+        namespace,
+        gateway_class_name,
+        policy,
+        &ctx.store,
+        &mut audit,
+    );
+    let (state, per_listener_conditions, _gc_accepted) = evaluate_gateway_with_policy(
         name,
         namespace,
         generation,
         gateway_class_name,
+        effective_gc_accepted,
+        policy,
         &gw.spec.listeners,
         &gateway_tls,
         allowed_listener_namespaces_from,
         allowed_listener_match_labels,
         &ctx.store,
+        &mut audit,
     );
+
+    let mut metric_counts: BTreeMap<(String, &'static str), u64> = BTreeMap::new();
+    if !audit.noncompliant_listeners.is_empty() {
+        metric_counts.insert(
+            (gateway_class_name.clone(), "listener"),
+            audit.noncompliant_listeners.len() as u64,
+        );
+    }
+    if !audit.noncompliant_frontend_cas.is_empty() {
+        metric_counts.insert(
+            (gateway_class_name.clone(), "frontend_ca"),
+            audit.noncompliant_frontend_cas.len() as u64,
+        );
+    }
+    if !audit.noncompliant_backend_client.is_empty() {
+        metric_counts.insert(
+            (gateway_class_name.clone(), "backend_client"),
+            audit.noncompliant_backend_client.len() as u64,
+        );
+    }
+    TLS_POLICY_METRICS.set_owner_noncompliant("Gateway", namespace, name, metric_counts);
 
     // Store the Gateway; wake the compiler and the dependents (routes bound to
     // it, its ListenerSets) only when something actually changed.
-    let key = NamespacedName {
-        namespace: namespace.to_string(),
-        name: name.to_string(),
-    };
     let tls_changed = if gateway_tls == GatewayTlsState::default() {
         ctx.store.gateway_tls.remove(&key).is_some()
     } else {
@@ -1033,6 +1444,7 @@ pub(crate) async fn reconcile_gateway_with_template(
     let state_changed = ctx
         .store
         .insert_and_notify(&ctx.store.gateways, key.clone(), state);
+    ctx.store.sync_withheld_gateways();
     if tls_changed && !state_changed {
         ctx.store.notify_change();
     }
@@ -1264,9 +1676,13 @@ pub(crate) async fn reconcile_gateway_with_template(
     let mut address_conflict_retryable = false;
     let mut deferred_requeue: Option<Duration> = None;
     let addresses: Vec<serde_json::Value> = if gw_accepted {
+        let uid = gw.metadata.uid.as_deref().unwrap_or("");
         match super::provisioner::resolve_static_addresses(&gw.spec.addresses, template) {
             Err(msg) => {
                 ctx.store.service_replacements.remove(&gateway_key);
+                ctx.store.gateway_dataplane_service.remove(&gateway_key);
+                ctx.store.refresh_policy_pending_pods();
+                TLS_POLICY_METRICS.remove_pending_pods(namespace, name);
                 log::warn!(
                     "Gateway {}/{}: static address request unusable: {}",
                     namespace,
@@ -1320,6 +1736,13 @@ pub(crate) async fn reconcile_gateway_with_template(
                         .await
                         {
                             Ok(svc) => {
+                                let svc_name = svc.metadata.name.clone().unwrap_or_else(|| {
+                                    super::provisioner::service_object_name(name, uid)
+                                });
+                                ctx.store
+                                    .gateway_dataplane_service
+                                    .insert(gateway_key.clone(), (namespace.to_string(), svc_name));
+                                ctx.store.refresh_policy_pending_pods();
                                 let matched_static = if !static_addrs.is_empty() {
                                     match super::provisioner::match_static_addresses_on_service(
                                         &svc,
@@ -1528,6 +1951,9 @@ pub(crate) async fn reconcile_gateway_with_template(
         }
     } else {
         ctx.store.service_replacements.remove(&gateway_key);
+        ctx.store.gateway_dataplane_service.remove(&gateway_key);
+        ctx.store.refresh_policy_pending_pods();
+        TLS_POLICY_METRICS.remove_pending_pods(namespace, name);
         // A Gateway that is not accepted gets no dataplane and therefore no address.
         Vec::new()
     };
@@ -1744,6 +2170,8 @@ pub(crate) async fn reconcile_gateway_with_template(
             name
         );
     }
+
+    emit_policy_warning_events(&ctx.client, &audit.warning_events).await;
 
     // Everything this status derives from re-runs the Gateway through the
     // store's events (its class, routes and ListenerSets, data plane acks,
@@ -2149,6 +2577,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             GatewayClassState {
                 accepted: true,
                 generation: 1,
+
+                ..Default::default()
             },
         );
         store
@@ -2285,6 +2715,9 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                     name: "my-gw".to_string(),
                 },
                 fingerprint: 0xbad,
+
+                enforce_digest: String::new(),
+                audit_digest: String::new(),
             },
         );
         let (_, conditions, _) = evaluate_gateway(
@@ -2329,6 +2762,9 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                     name: "my-gw".to_string(),
                 },
                 fingerprint: 0xf00d,
+
+                enforce_digest: String::new(),
+                audit_digest: String::new(),
             },
         );
         let listeners = vec![make_listener_spec("http", 80, "HTTP", None)];
@@ -2700,6 +3136,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             tls_cert_refs: vec![],
             tls_mode: None,
             external_auth_filters: vec![],
+
+            tls_cert_blocked: false,
         };
         let listener2 = crate::store::ListenerState {
             name: "listener-2".to_string(),
@@ -2720,6 +3158,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
 
@@ -2867,6 +3307,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             tls_cert_refs: vec![],
             tls_mode: None,
             external_auth_filters: vec![],
+
+            tls_cert_blocked: false,
         };
         store.gateways.insert(
             gw_key.clone(),
@@ -2877,6 +3319,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
 
@@ -2940,6 +3384,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             tls_cert_refs: vec![],
             tls_mode: Some("Terminate".to_string()),
             external_auth_filters: vec![],
+
+            tls_cert_blocked: false,
         };
 
         let listener_passthrough = crate::store::ListenerState {
@@ -2957,6 +3403,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             tls_cert_refs: vec![],
             tls_mode: Some("Passthrough".to_string()),
             external_auth_filters: vec![],
+
+            tls_cert_blocked: false,
         };
 
         store.gateways.insert(
@@ -2968,6 +3416,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
 
@@ -3073,6 +3523,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             tls_cert_refs: vec![],
             tls_mode: Some("Passthrough".to_string()),
             external_auth_filters: vec![],
+
+            tls_cert_blocked: false,
         };
 
         store.namespace_labels.insert(
@@ -4380,6 +4832,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             GatewayClassState {
                 accepted: true,
                 generation: 1,
+
+                ..Default::default()
             },
         );
         store.endpoints.insert(
@@ -4797,6 +5251,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             GatewayClassState {
                 accepted: true,
                 generation: 1,
+
+                ..Default::default()
             },
         );
         let gw_key = NamespacedName {
@@ -5105,6 +5561,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             GatewayClassState {
                 accepted: true,
                 generation: 1,
+
+                ..Default::default()
             },
         );
         let ctx = Arc::new(ReconcileContext {
@@ -6454,5 +6912,500 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             let _ = gws_api.delete("gw-np-xrec", &DeleteParams::default()).await;
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn mip0002_reconcile_gateway_existing_deployment_and_deleted_class_lkg() {
+        use kube::client::Body;
+        use std::sync::{Arc as StdArc, Mutex};
+
+        let store = StdArc::new(ConfigStore::new());
+        let deploy_exists = StdArc::new(std::sync::atomic::AtomicBool::new(false));
+        let status_patches = StdArc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let deploy_gets = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let de_srv = StdArc::clone(&deploy_exists);
+        let sp_srv = StdArc::clone(&status_patches);
+        let dg_srv = StdArc::clone(&deploy_gets);
+
+        let svc_fn = tower::service_fn(move |req: http::Request<Body>| {
+            let de = StdArc::clone(&de_srv);
+            let sp = StdArc::clone(&sp_srv);
+            let dg = StdArc::clone(&dg_srv);
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                let bytes = req.into_body().collect_bytes().await.unwrap();
+
+                if path.contains("/deployments/") && method == http::Method::GET {
+                    dg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if de.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Ok::<_, std::convert::Infallible>(
+                            http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    serde_json::to_vec(&json!({
+                                        "apiVersion": "apps/v1",
+                                        "kind": "Deployment",
+                                        "metadata": { "name": "minkgw-gw-test-nouid", "namespace": "ns-lkg-gw" },
+                                    }))
+                                    .unwrap(),
+                                ))
+                                .unwrap(),
+                        );
+                    }
+                    return Ok(http::Response::builder()
+                        .status(404)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            br#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}"#.to_vec(),
+                        ))
+                        .unwrap());
+                }
+
+                if path.ends_with("/status") && method == http::Method::PATCH {
+                    let mut val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    sp.lock().unwrap().push(val["status"].clone());
+                    val["spec"] = json!({ "gatewayClassName": "cls-ret", "listeners": [] });
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                        .unwrap());
+                }
+
+                if path.contains("/secrets/")
+                    || path.contains("/services/")
+                    || path.contains("/poddisruptionbudgets/")
+                    || path.contains("/horizontalpodautoscalers/")
+                {
+                    if method == http::Method::GET {
+                        return Ok(http::Response::builder()
+                            .status(404)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                br#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}"#.to_vec(),
+                            ))
+                            .unwrap());
+                    }
+                    let mut val: serde_json::Value =
+                        serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                    if path.contains("/services") {
+                        val["spec"]["clusterIP"] = json!("10.96.1.10");
+                    }
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                        .unwrap());
+                }
+
+                let mut val: serde_json::Value =
+                    serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                if path.ends_with("/services") {
+                    val["spec"]["clusterIP"] = json!("10.96.1.10");
+                }
+                Ok(http::Response::builder()
+                    .status(201)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                    .unwrap())
+            }
+        });
+
+        let client = kube::Client::new(svc_fn, "default");
+        let ctx = StdArc::new(ReconcileContext {
+            store: StdArc::clone(&store),
+            client,
+        });
+        let tpl = crate::reconcilers::provisioner::DataplaneTemplate::from_env();
+
+        let mk_gw = |name: &str, class_name: &str| -> StdArc<Gateway> {
+            StdArc::new(
+                serde_json::from_value(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "Gateway",
+                    "metadata": { "name": name, "namespace": "ns-lkg-gw", "generation": 1 },
+                    "spec": {
+                        "gatewayClassName": class_name,
+                        "listeners": [{ "name": "http", "port": 80, "protocol": "HTTP" }]
+                    }
+                }))
+                .unwrap(),
+            )
+        };
+
+        // 1. Deleted class + non-existing Gateway -> skipped without writing status.
+        store.gateway_classes.insert(
+            "cls-deleted".into(),
+            crate::store::GatewayClassState {
+                accepted: false,
+                generation: 0,
+                policy_state: crate::store::GatewayClassPolicyState::Retained {
+                    policy: None,
+                    cm_rv: None,
+                    enforce_digest: "default".into(),
+                    audit_digest: "none".into(),
+                    reason: "GatewayClassDeleted".into(),
+                    message: "deleted".into(),
+                    deleted_class: true,
+                },
+            },
+        );
+        deploy_exists.store(false, std::sync::atomic::Ordering::SeqCst);
+        reconcile_gateway_with_template(
+            mk_gw("gw-del-new", "cls-deleted"),
+            StdArc::clone(&ctx),
+            &tpl,
+        )
+        .await
+        .unwrap();
+        assert_eq!(deploy_gets.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            status_patches.lock().unwrap().is_empty(),
+            "new Gateway referencing deleted class must be skipped without status writes"
+        );
+        assert!(!store.gateways.contains_key(&NamespacedName {
+            namespace: "ns-lkg-gw".into(),
+            name: "gw-del-new".into(),
+        }));
+
+        // 2. Deleted class + existing Deployment -> adopted Accepted=True!
+        deploy_exists.store(true, std::sync::atomic::Ordering::SeqCst);
+        reconcile_gateway_with_template(
+            mk_gw("gw-del-exist", "cls-deleted"),
+            StdArc::clone(&ctx),
+            &tpl,
+        )
+        .await
+        .unwrap();
+        assert!(store.gateways.contains_key(&NamespacedName {
+            namespace: "ns-lkg-gw".into(),
+            name: "gw-del-exist".into(),
+        }));
+        let st_del = status_patches.lock().unwrap().pop().unwrap();
+        assert!(
+            st_del["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["type"] == "Accepted" && c["status"] == "True")
+        );
+
+        // 3. Retained (existing class InvalidParameters) + new Gateway -> Accepted=False/InvalidGatewayClass.
+        store.gateway_classes.insert(
+            "cls-ret".into(),
+            crate::store::GatewayClassState {
+                accepted: false,
+                generation: 2,
+                policy_state: crate::store::GatewayClassPolicyState::Retained {
+                    policy: None,
+                    cm_rv: None,
+                    enforce_digest: "default".into(),
+                    audit_digest: "none".into(),
+                    reason: "InvalidParameters".into(),
+                    message: "bad".into(),
+                    deleted_class: false,
+                },
+            },
+        );
+        deploy_exists.store(false, std::sync::atomic::Ordering::SeqCst);
+        reconcile_gateway_with_template(mk_gw("gw-ret-new", "cls-ret"), StdArc::clone(&ctx), &tpl)
+            .await
+            .unwrap();
+        let st_ret_new = status_patches.lock().unwrap().pop().unwrap();
+        assert!(
+            st_ret_new["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["type"] == "Accepted"
+                    && c["status"] == "False"
+                    && c["reason"] == "InvalidGatewayClass")
+        );
+
+        // 4. Retained + existing Deployment -> stays Accepted=True.
+        deploy_exists.store(true, std::sync::atomic::Ordering::SeqCst);
+        reconcile_gateway_with_template(
+            mk_gw("gw-ret-exist", "cls-ret"),
+            StdArc::clone(&ctx),
+            &tpl,
+        )
+        .await
+        .unwrap();
+        let st_ret_exist = status_patches.lock().unwrap().pop().unwrap();
+        assert!(
+            st_ret_exist["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["type"] == "Accepted" && c["status"] == "True")
+        );
+    }
+
+    #[test]
+    fn mip0002_gateway_x509_audit_listener_backend_client_and_frontend_ca() {
+        let store = ConfigStore::new();
+        let class_enf = "mip2-gw-audit-cls";
+        let class_aud = "mip2-gw-aud-only";
+
+        let enf_policy = crate::tls_policy::CanonicalTlsPolicy::from_rule_sets(
+            Some(crate::tls_policy::CanonicalRuleSet {
+                min_tls_version: minkgw_types::TLS1_2.into(),
+                blocked_key_algorithms: vec!["P-256".into()],
+                min_rsa_bits: 0,
+                kx_groups: vec![],
+                signature_algorithms: vec![],
+                cipher_suites: vec![],
+                exempt_frontend: false,
+                exempt_backend: false,
+            }),
+            None,
+        )
+        .unwrap();
+        let aud_policy = crate::tls_policy::CanonicalTlsPolicy::from_rule_sets(
+            None,
+            Some(crate::tls_policy::CanonicalRuleSet {
+                min_tls_version: minkgw_types::TLS1_2.into(),
+                blocked_key_algorithms: vec!["P-256".into()],
+                min_rsa_bits: 0,
+                kx_groups: vec![],
+                signature_algorithms: vec![],
+                cipher_suites: vec![],
+                exempt_frontend: false,
+                exempt_backend: false,
+            }),
+        )
+        .unwrap();
+
+        let p256_cert = crate::tls_policy::tests::test_cert_pem_p256();
+        let p384_cert = crate::tls_policy::tests::test_cert_pem_p384();
+
+        store.secrets.insert(
+            NamespacedName {
+                namespace: "ns-aud".into(),
+                name: "sec-p256".into(),
+            },
+            crate::store::SecretState {
+                data: HashMap::from([
+                    ("tls.crt".into(), p256_cert.clone()),
+                    ("tls.key".into(), TEST_KEY_PEM.into()),
+                ]),
+            },
+        );
+        store.secrets.insert(
+            NamespacedName {
+                namespace: "ns-aud".into(),
+                name: "sec-p384".into(),
+            },
+            crate::store::SecretState {
+                data: HashMap::from([
+                    ("tls.crt".into(), p384_cert.clone()),
+                    ("tls.key".into(), TEST_KEY_PEM.into()),
+                ]),
+            },
+        );
+        store.config_maps.insert(
+            NamespacedName {
+                namespace: "ns-aud".into(),
+                name: "ca-p256".into(),
+            },
+            crate::store::SecretState {
+                data: HashMap::from([("ca.crt".into(), p256_cert.clone())]),
+            },
+        );
+        store.config_maps.insert(
+            NamespacedName {
+                namespace: "ns-aud".into(),
+                name: "ca-mixed".into(),
+            },
+            crate::store::SecretState {
+                data: HashMap::from([("ca.crt".into(), format!("{p256_cert}\n{p384_cert}"))]),
+            },
+        );
+
+        let tls_spec: crate::gateway_types::GatewayTLS = serde_json::from_value(json!({
+            "frontend": {
+                "default": {
+                    "validation": {
+                        "caCertificateRefs": [{ "group": "", "kind": "ConfigMap", "name": "ca-p256" }]
+                    }
+                },
+                "perPort": [{
+                    "port": 8443,
+                    "tls": {
+                        "validation": {
+                            "caCertificateRefs": [{ "group": "", "kind": "ConfigMap", "name": "ca-mixed" }]
+                        }
+                    }
+                }]
+            },
+            "backend": {
+                "clientCertificateRef": { "name": "sec-p256" }
+            }
+        }))
+        .unwrap();
+
+        let listeners: Vec<crate::gateway_types::Listener> = serde_json::from_value(json!([
+            {
+                "name": "https-bad",
+                "port": 443,
+                "protocol": "HTTPS",
+                "tls": {
+                    "mode": "Terminate",
+                    "certificateRefs": [{ "name": "sec-p256" }, { "name": "sec-p384" }]
+                }
+            },
+            {
+                "name": "https-mixed-ca",
+                "port": 8443,
+                "protocol": "HTTPS",
+                "tls": {
+                    "mode": "Terminate",
+                    "certificateRefs": [{ "name": "sec-p384" }]
+                }
+            },
+            {
+                "name": "https-bad-ca",
+                "port": 9443,
+                "protocol": "HTTPS",
+                "tls": {
+                    "mode": "Terminate",
+                    "certificateRefs": [{ "name": "sec-p384" }]
+                }
+            }
+        ]))
+        .unwrap();
+
+        // 1. Enforce: listener sec-p256 -> tls_cert_blocked + ResolvedRefs=False + UnusedCertificateRefs warning;
+        //    backend clientCertificateRef -> blocked; default ca-p256 -> Invalid + NoValidCACertificate;
+        //    perPort 8443 ca-mixed -> Valid (keeps ResolvedRefs=True) with metric & Warning Event.
+        let mut audit_enf = GatewayTlsPolicyAudit::default();
+        let (gw_tls_enf, backend_rr) = resolve_gateway_tls_with_policy(
+            Some(&tls_spec),
+            "gw-enf",
+            "ns-aud",
+            class_enf,
+            Some(&enf_policy),
+            &store,
+            &mut audit_enf,
+        );
+        assert!(gw_tls_enf.backend_client_cert_blocked);
+        assert!(matches!(
+            backend_rr,
+            Some((false, "InvalidCertificateRef", _))
+        ));
+        assert!(matches!(
+            gw_tls_enf.frontend_default,
+            Some(ClientValidationOutcome::Invalid { ref reason, .. }) if reason == "InvalidCACertificateRef"
+        ));
+        assert!(matches!(
+            gw_tls_enf.frontend_validation_for_port(8443),
+            Some(ClientValidationOutcome::Valid(_))
+        ));
+
+        let (gw_state, per_l, _) = evaluate_gateway_with_policy(
+            "gw-enf",
+            "ns-aud",
+            1,
+            class_enf,
+            true,
+            Some(&enf_policy),
+            &listeners,
+            &gw_tls_enf,
+            None,
+            vec![],
+            &store,
+            &mut audit_enf,
+        );
+        assert_eq!(gw_state.gateway_class_name, class_enf);
+        assert!(gw_state.listeners[0].tls_cert_blocked);
+        assert!(!gw_state.listeners[0].resolved_refs);
+        assert!(gw_state.listeners[1].accepted);
+        assert!(gw_state.listeners[1].resolved_refs);
+        assert!(!gw_state.listeners[2].accepted);
+        assert!(
+            per_l[2]
+                .1
+                .iter()
+                .any(|c| c.type_ == "Accepted" && c.reason == "NoValidCACertificate")
+        );
+        assert!(
+            audit_enf
+                .warning_events
+                .iter()
+                .any(|e| e.reason == "UnusedCertificateRefs")
+        );
+        assert!(
+            audit_enf
+                .warning_events
+                .iter()
+                .any(|e| e.reason == "TlsPolicyNonCompliant")
+        );
+
+        let counts = BTreeMap::from([
+            (
+                (class_enf.to_string(), "listener"),
+                audit_enf.noncompliant_listeners.len() as u64,
+            ),
+            (
+                (class_enf.to_string(), "frontend_ca"),
+                audit_enf.noncompliant_frontend_cas.len() as u64,
+            ),
+            (
+                (class_enf.to_string(), "backend_client"),
+                audit_enf.noncompliant_backend_client.len() as u64,
+            ),
+        ]);
+        TLS_POLICY_METRICS.set_owner_noncompliant("Gateway", "ns-aud", "gw-enf", counts);
+        assert_eq!(
+            TLS_POLICY_METRICS.noncompliant_count(class_enf, "listener"),
+            1
+        );
+        assert_eq!(
+            TLS_POLICY_METRICS.noncompliant_count(class_enf, "frontend_ca"),
+            2
+        );
+        assert_eq!(
+            TLS_POLICY_METRICS.noncompliant_count(class_enf, "backend_client"),
+            1
+        );
+
+        // 2. Audit mode: keeps ResolvedRefs=True and emits TlsPolicyAuditViolation Warning Events.
+        let mut audit_aud = GatewayTlsPolicyAudit::default();
+        let (gw_tls_aud, backend_rr_aud) = resolve_gateway_tls_with_policy(
+            Some(&tls_spec),
+            "gw-aud",
+            "ns-aud",
+            class_aud,
+            Some(&aud_policy),
+            &store,
+            &mut audit_aud,
+        );
+        assert!(!gw_tls_aud.backend_client_cert_blocked);
+        assert!(matches!(backend_rr_aud, Some((true, "ResolvedRefs", _))));
+        let (gw_aud_state, _, _) = evaluate_gateway_with_policy(
+            "gw-aud",
+            "ns-aud",
+            1,
+            class_aud,
+            true,
+            Some(&aud_policy),
+            &listeners,
+            &gw_tls_aud,
+            None,
+            vec![],
+            &store,
+            &mut audit_aud,
+        );
+        assert!(!gw_aud_state.listeners[0].tls_cert_blocked);
+        assert!(gw_aud_state.listeners[0].resolved_refs);
+        assert!(
+            audit_aud
+                .warning_events
+                .iter()
+                .any(|e| e.reason == "TlsPolicyAuditViolation")
+        );
     }
 }

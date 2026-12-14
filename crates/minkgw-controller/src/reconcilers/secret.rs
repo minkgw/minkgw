@@ -130,10 +130,12 @@ mod tests {
                 tls_cert_refs: vec![(cert_ns.to_string(), cert_name.to_string())],
                 tls_mode: Some("Terminate".to_string()),
                 external_auth_filters: vec![],
+                tls_cert_blocked: false,
             }],
             generation: 1,
             allowed_listener_namespaces_from: None,
             allowed_listener_match_labels: Vec::new(),
+            ..Default::default()
         };
         (key, state)
     }
