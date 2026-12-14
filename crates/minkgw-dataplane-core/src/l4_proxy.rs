@@ -29,6 +29,18 @@ const DEFAULT_L4_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// arrive split across TCP segments; a single `peek()` sees only the first one.
 const CLIENT_HELLO_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Initial and maximum sleep durations between re-peeks when a fragmented
+/// ClientHello has not received additional bytes yet. Tokio's timer wheel has
+/// 1 ms granularity, so starting at 1 ms and doubling up to 5 ms avoids a full
+/// 5 ms penalty on back-to-back TCP segments while bounding work on stalled
+/// peers.
+const CLIENT_HELLO_PEEK_MIN_BACKOFF: std::time::Duration = std::time::Duration::from_millis(1);
+const CLIENT_HELLO_PEEK_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(5);
+
+fn next_peek_backoff(current: std::time::Duration) -> std::time::Duration {
+    current.saturating_mul(2).min(CLIENT_HELLO_PEEK_MAX_BACKOFF)
+}
+
 /// Upper bound on the ClientHello bytes we are willing to peek: a single
 /// maximum-size TLS plaintext record (5-byte record header + 16 KB fragment,
 /// RFC 8446 §5.1).
@@ -203,8 +215,9 @@ pub fn classify_client_hello(buf: &[u8]) -> ClientHelloPeek {
 /// `ClientHelloPeek::Incomplete` if partial bytes arrived without completing
 /// the ClientHello before the deadline.
 ///
-/// `TcpStream::readable()` fires immediately while any bytes are queued, so a
-/// short sleep paces the re-peek when no new bytes have arrived.
+/// `TcpStream::readable()` fires immediately while any bytes are queued, so
+/// when no new bytes have arrived re-peeks back off exponentially from `1 ms`
+/// to `5 ms`.
 pub async fn peek_client_hello(stream: &tokio::net::TcpStream) -> std::io::Result<ClientHelloPeek> {
     peek_client_hello_within(stream, CLIENT_HELLO_DEADLINE).await
 }
@@ -216,6 +229,7 @@ async fn peek_client_hello_within(
     let mut buf = vec![0u8; CLIENT_HELLO_PEEK_BUF];
     let deadline = tokio::time::Instant::now() + budget;
     let mut last_n = 0usize;
+    let mut backoff = CLIENT_HELLO_PEEK_MIN_BACKOFF;
     loop {
         let n = match tokio::time::timeout_at(deadline, stream.peek(&mut buf)).await {
             Ok(res) => res?,
@@ -241,7 +255,11 @@ async fn peek_client_hello_within(
                 }
                 if n == last_n {
                     let remaining = deadline.saturating_duration_since(now);
-                    tokio::time::sleep(std::time::Duration::from_millis(5).min(remaining)).await;
+                    tokio::time::sleep(backoff.min(remaining)).await;
+                    backoff = next_peek_backoff(backoff);
+                } else {
+                    backoff = CLIENT_HELLO_PEEK_MIN_BACKOFF;
+                    tokio::task::yield_now().await;
                 }
                 last_n = n;
             }
@@ -2817,6 +2835,21 @@ mod tests {
         assert_eq!(got, hello);
         let _ = done_tx.send(());
         client.await.unwrap();
+    }
+
+    #[test]
+    fn peek_backoff_doubles_from_1ms_to_5ms_cap() {
+        use std::time::Duration;
+        let b1 = CLIENT_HELLO_PEEK_MIN_BACKOFF;
+        let b2 = next_peek_backoff(b1);
+        let b3 = next_peek_backoff(b2);
+        let b4 = next_peek_backoff(b3);
+        let b5 = next_peek_backoff(b4);
+        assert_eq!(b1, Duration::from_millis(1));
+        assert_eq!(b2, Duration::from_millis(2));
+        assert_eq!(b3, Duration::from_millis(4));
+        assert_eq!(b4, Duration::from_millis(5));
+        assert_eq!(b5, Duration::from_millis(5));
     }
 
     // --- Idle-aware bidirectional copy (B2) ---
