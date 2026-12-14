@@ -96,6 +96,9 @@ pub struct ConfigStore {
     /// real snapshot pushes until resolved and notified via `withheld_notify`.
     pub withheld_gateways: DashMap<NamespacedName, ()>,
     pub withheld_notify: Notify,
+    /// Deleted `GatewayClass` LKG keys queued for CAS cleanup from `minkgw-tls-policy-lkg`
+    /// once the class and its last referencing `Gateway` are gone.
+    pub pending_lkg_cleanups: DashMap<String, PendingLkgCleanup>,
     /// Signaled when any reconciler writes new state (triggers compilation).
     pub change_notify: Notify,
     /// Set by `notify_change`, cleared by the compilation loop right before it
@@ -209,6 +212,18 @@ pub struct AppliedState {
     pub audit_digest: String,
 }
 
+/// Deleted `GatewayClass` LKG key cleanup queued after the class and its last
+/// referencing `Gateway` are gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingLkgCleanup {
+    pub lkg_namespace: String,
+    /// Raw bytes of `data[<class>]` observed when cleanup was queued (used to
+    /// verify the key was not concurrently rewritten with a new policy).
+    pub expected_bytes: Option<Vec<u8>>,
+    /// `Secret.metadata.resourceVersion` observed when queued (optional).
+    pub observed_secret_rv: Option<String>,
+}
+
 impl Default for ConfigStore {
     fn default() -> Self {
         Self::new()
@@ -255,6 +270,7 @@ impl ConfigStore {
             secret_synced: AtomicBool::new(false),
             withheld_gateways: DashMap::new(),
             withheld_notify: Notify::new(),
+            pending_lkg_cleanups: DashMap::new(),
             change_notify: Notify::new(),
             dirty: AtomicBool::new(true),
             event_seq: AtomicU64::new(0),

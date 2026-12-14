@@ -2,7 +2,8 @@ use crate::gateway_types::{GatewayClass, GatewayClassStatus, SupportedFeature};
 use crate::reconcilers::{CONTROLLER_NAME, ReconcileContext, ReconcileError};
 use crate::status;
 use crate::store::{
-    ConfigStore, Event, GatewayClassPolicyState, GatewayClassState, NamespacedName, SecretState,
+    ConfigStore, Event, GatewayClassPolicyState, GatewayClassState, NamespacedName,
+    PendingLkgCleanup, SecretState,
 };
 use crate::tls_policy::{
     self, CONTROLLER_SUPPORTS_ENFORCE, LKG_SECRET_NAME, LkgPolicyRecord, TLS_POLICY_DATA_KEY,
@@ -145,7 +146,7 @@ fn mirror_lkg_cache_insert(store: &ConfigStore, lkg_ns: &str, class_name: &str, 
         });
 }
 
-fn mirror_lkg_cache_remove(store: &ConfigStore, lkg_ns: &str, class_name: &str) {
+pub(crate) fn mirror_lkg_cache_remove(store: &ConfigStore, lkg_ns: &str, class_name: &str) {
     let lkg_key = NamespacedName {
         namespace: lkg_ns.to_string(),
         name: LKG_SECRET_NAME.to_string(),
@@ -750,6 +751,29 @@ pub fn reconcile_deleted_class(
     authoritative_gateway_ref: Option<bool>,
 ) -> DeletedClassOutcome {
     if authoritative_gateway_ref == Some(false) {
+        match lkg_lookup(store, lkg_ns, name) {
+            LkgLookup::Present(raw) => {
+                store.pending_lkg_cleanups.insert(
+                    name.to_string(),
+                    PendingLkgCleanup {
+                        lkg_namespace: lkg_ns.to_string(),
+                        expected_bytes: Some(raw.into_bytes()),
+                        observed_secret_rv: None,
+                    },
+                );
+            }
+            LkgLookup::CorruptBinary => {
+                store.pending_lkg_cleanups.insert(
+                    name.to_string(),
+                    PendingLkgCleanup {
+                        lkg_namespace: lkg_ns.to_string(),
+                        expected_bytes: None,
+                        observed_secret_rv: None,
+                    },
+                );
+            }
+            LkgLookup::Missing => {}
+        }
         return if forget(store, name) {
             DeletedClassOutcome::Forgotten
         } else {
@@ -920,6 +944,160 @@ pub fn synthesize_deleted_class_lkg_states(
     store.mark_unresolved_gateways();
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LkgCleanupOutcome {
+    Deleted,
+    Aborted,
+}
+
+/// Verify live `GatewayClass` ownership, `Gateway` absence, and record/Secret
+/// `resourceVersion` before deleting only `class_name` from `minkgw-tls-policy-lkg`.
+/// Aborts without touching the Secret if the class or a referencing Gateway
+/// reappeared or if the record changed concurrently; preserves `store.pending_lkg_cleanups`
+/// on transient API errors or `409 Conflict` so cleanup remains retryable.
+pub async fn cleanup_pending_lkg_entry(
+    client: &kube::Client,
+    store: &ConfigStore,
+    class_name: &str,
+    req: &PendingLkgCleanup,
+) -> Result<LkgCleanupOutcome, kube::Error> {
+    if store
+        .gateway_classes
+        .get(class_name)
+        .is_some_and(|gc| !gc.deleted)
+        || store.has_gateways_for_class(class_name)
+    {
+        store.pending_lkg_cleanups.remove(class_name);
+        return Ok(LkgCleanupOutcome::Aborted);
+    }
+
+    let entry_key = tls_policy::lkg_entry_key(class_name);
+    let secret_api: Api<k8s_openapi::api::core::v1::Secret> =
+        Api::namespaced(client.clone(), &req.lkg_namespace);
+    let live_secret = match status::with_write_timeout(
+        "TLS policy LKG Secret get for cleanup",
+        secret_api.get_opt(LKG_SECRET_NAME),
+    )
+    .await
+    {
+        Ok(sec) => sec,
+        Err(e) => {
+            TLS_POLICY_METRICS.inc_error(class_name, "lkg_write_failed");
+            return Err(e);
+        }
+    };
+
+    let live_rv = match live_secret {
+        None => {
+            mirror_lkg_cache_remove(store, &req.lkg_namespace, class_name);
+            store.pending_lkg_cleanups.remove(class_name);
+            return Ok(LkgCleanupOutcome::Deleted);
+        }
+        Some(ref secret) => {
+            let rv = secret.metadata.resource_version.clone();
+            let current_bytes = secret
+                .data
+                .as_ref()
+                .and_then(|d| d.get(&entry_key))
+                .map(|b| b.0.as_slice());
+            let Some(bytes) = current_bytes else {
+                mirror_lkg_cache_remove(store, &req.lkg_namespace, class_name);
+                store.pending_lkg_cleanups.remove(class_name);
+                return Ok(LkgCleanupOutcome::Deleted);
+            };
+            if let Some(ref exp) = req.expected_bytes {
+                if bytes != exp.as_slice() {
+                    store.pending_lkg_cleanups.remove(class_name);
+                    return Ok(LkgCleanupOutcome::Aborted);
+                }
+            } else {
+                if std::str::from_utf8(bytes)
+                    .ok()
+                    .and_then(|s| tls_policy::parse_lkg_record(s, class_name).ok())
+                    .is_some()
+                {
+                    store.pending_lkg_cleanups.remove(class_name);
+                    return Ok(LkgCleanupOutcome::Aborted);
+                }
+                if req.observed_secret_rv.is_some()
+                    && rv.as_deref() != req.observed_secret_rv.as_deref()
+                {
+                    return Ok(LkgCleanupOutcome::Aborted);
+                }
+            }
+            rv
+        }
+    };
+
+    let gc_api: Api<GatewayClass> = Api::all(client.clone());
+    let live_gc = match status::with_write_timeout(
+        "GatewayClass get for LKG cleanup",
+        gc_api.get_opt(class_name),
+    )
+    .await
+    {
+        Ok(gc) => gc,
+        Err(e) => {
+            TLS_POLICY_METRICS.inc_error(class_name, "lkg_write_failed");
+            return Err(e);
+        }
+    };
+    if let Some(ref gc) = live_gc
+        && gc.spec.controller_name == CONTROLLER_NAME
+    {
+        store.pending_lkg_cleanups.remove(class_name);
+        return Ok(LkgCleanupOutcome::Aborted);
+    }
+
+    if store
+        .gateway_classes
+        .get(class_name)
+        .is_some_and(|gc| !gc.deleted)
+        || store.has_gateways_for_class(class_name)
+    {
+        store.pending_lkg_cleanups.remove(class_name);
+        return Ok(LkgCleanupOutcome::Aborted);
+    }
+
+    if let Err(e) = tls_policy::delete_lkg_entry_at_rv(
+        client,
+        &req.lkg_namespace,
+        class_name,
+        live_rv.as_deref(),
+    )
+    .await
+    {
+        TLS_POLICY_METRICS.inc_error(class_name, "lkg_write_failed");
+        return Err(e);
+    }
+
+    mirror_lkg_cache_remove(store, &req.lkg_namespace, class_name);
+    store.pending_lkg_cleanups.remove(class_name);
+    Ok(LkgCleanupOutcome::Deleted)
+}
+
+/// Drain all queued `pending_lkg_cleanups`, retaining failed items for retry.
+pub async fn drain_pending_lkg_cleanups(client: &kube::Client, store: &ConfigStore) -> usize {
+    let entries: Vec<(String, PendingLkgCleanup)> = store
+        .pending_lkg_cleanups
+        .iter()
+        .map(|e| (e.key().clone(), e.value().clone()))
+        .collect();
+    let mut deleted = 0;
+    for (class_name, req) in entries {
+        match cleanup_pending_lkg_entry(client, store, &class_name, &req).await {
+            Ok(LkgCleanupOutcome::Deleted) => deleted += 1,
+            Ok(LkgCleanupOutcome::Aborted) => {}
+            Err(e) => {
+                log::warn!(
+                    "GatewayClass '{class_name}': failed durable LKG cleanup (will retry): {e}"
+                );
+            }
+        }
+    }
+    deleted
+}
+
 pub async fn reconcile_gateway_class_with_support(
     gc: Arc<GatewayClass>,
     ctx: Arc<ReconcileContext>,
@@ -948,9 +1126,11 @@ pub async fn reconcile_gateway_class_with_support(
             }
             mirror_lkg_cache_remove(&ctx.store, lkg_ns, name);
         }
+        ctx.store.pending_lkg_cleanups.remove(name);
         release_foreign(&ctx.store, name);
         return Ok(Action::await_change());
     };
+    ctx.store.pending_lkg_cleanups.remove(name);
 
     if eval.hold_status_patch {
         if ctx
@@ -1351,30 +1531,79 @@ mod tests {
         use kube::client::Body;
         use std::sync::{
             Arc as StdArc, Mutex,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         };
 
         let lkg_ns = "minkgw-test-lkg-1";
         let store = StdArc::new(ConfigStore::new());
         let secret_data: StdArc<Mutex<Option<serde_json::Map<String, serde_json::Value>>>> =
             StdArc::new(Mutex::new(None));
+        let secret_rv = StdArc::new(AtomicUsize::new(0));
         let secret_writes = StdArc::new(AtomicUsize::new(0));
+        let next_patch_error: StdArc<Mutex<Option<u16>>> = StdArc::new(Mutex::new(None));
+        let bump_rv_before_patch = StdArc::new(AtomicBool::new(false));
+        let last_patch_expected_rv: StdArc<Mutex<Option<String>>> = StdArc::new(Mutex::new(None));
+        let gateway_classes_on_server: StdArc<Mutex<HashMap<String, serde_json::Value>>> =
+            StdArc::new(Mutex::new(HashMap::new()));
         let active_was_delayed_until_after_secret = StdArc::new(Mutex::new(None::<bool>));
 
         let store_srv = StdArc::clone(&store);
         let sec_srv = StdArc::clone(&secret_data);
+        let rv_srv = StdArc::clone(&secret_rv);
         let writes_srv = StdArc::clone(&secret_writes);
+        let err_srv = StdArc::clone(&next_patch_error);
+        let bump_srv = StdArc::clone(&bump_rv_before_patch);
+        let last_rv_srv = StdArc::clone(&last_patch_expected_rv);
+        let gcs_srv = StdArc::clone(&gateway_classes_on_server);
         let order_srv = StdArc::clone(&active_was_delayed_until_after_secret);
 
         let svc = tower::service_fn(move |req: http::Request<Body>| {
             let store = StdArc::clone(&store_srv);
             let sec_data = StdArc::clone(&sec_srv);
+            let secret_rv = StdArc::clone(&rv_srv);
             let writes = StdArc::clone(&writes_srv);
+            let next_err = StdArc::clone(&err_srv);
+            let bump_rv = StdArc::clone(&bump_srv);
+            let last_rv = StdArc::clone(&last_rv_srv);
+            let gcs = StdArc::clone(&gcs_srv);
             let order = StdArc::clone(&order_srv);
             async move {
                 let method = req.method().clone();
                 let path = req.uri().path().to_string();
                 let bytes = req.into_body().collect_bytes().await.unwrap();
+
+                if path == format!("/api/v1/namespaces/{lkg_ns}/secrets/{LKG_SECRET_NAME}")
+                    && method == http::Method::GET
+                {
+                    let sec_guard = sec_data.lock().unwrap();
+                    let Some(map) = sec_guard.as_ref() else {
+                        return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                            http::Response::builder()
+                                .status(404)
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    br#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}"#.to_vec(),
+                                ))
+                                .unwrap(),
+                        );
+                    };
+                    let rv = secret_rv.load(Ordering::SeqCst).to_string();
+                    let resp = json!({
+                        "apiVersion": "v1",
+                        "kind": "Secret",
+                        "metadata": {
+                            "name": LKG_SECRET_NAME,
+                            "namespace": lkg_ns,
+                            "resourceVersion": rv
+                        },
+                        "data": serde_json::Value::Object(map.clone()),
+                    });
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&resp).unwrap()))
+                        .unwrap());
+                }
 
                 if path == format!("/api/v1/namespaces/{lkg_ns}/secrets/{LKG_SECRET_NAME}")
                     && method == http::Method::PATCH
@@ -1392,6 +1621,24 @@ mod tests {
                     if guard.is_none() {
                         *guard = Some(!already_active);
                     }
+                    drop(guard);
+
+                    if let Some(code) = next_err.lock().unwrap().take() {
+                        return Ok(http::Response::builder()
+                            .status(code)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::to_vec(&json!({
+                                    "kind": "Status",
+                                    "apiVersion": "v1",
+                                    "status": "Failure",
+                                    "reason": "InternalError",
+                                    "code": code
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap());
+                    }
 
                     let mut sec_guard = sec_data.lock().unwrap();
                     let Some(map) = sec_guard.as_mut() else {
@@ -1405,7 +1652,27 @@ mod tests {
                                 .unwrap(),
                         );
                     };
+                    if bump_rv.swap(false, Ordering::SeqCst) {
+                        secret_rv.fetch_add(1, Ordering::SeqCst);
+                    }
                     let patch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    let patch_rv = patch
+                        .pointer("/metadata/resourceVersion")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    *last_rv.lock().unwrap() = patch_rv.clone();
+                    let cur_rv = secret_rv.load(Ordering::SeqCst).to_string();
+                    if let Some(expected_rv) = patch_rv
+                        && expected_rv != cur_rv
+                    {
+                        return Ok(http::Response::builder()
+                            .status(409)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                br#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Conflict","code":409}"#.to_vec(),
+                            ))
+                            .unwrap());
+                    }
                     if let Some(obj) = patch.get("data").and_then(|d| d.as_object()) {
                         for (k, v) in obj {
                             if v.is_null() {
@@ -1415,10 +1682,15 @@ mod tests {
                             }
                         }
                     }
+                    let next_rv = (secret_rv.fetch_add(1, Ordering::SeqCst) + 1).to_string();
                     let resp = json!({
                         "apiVersion": "v1",
                         "kind": "Secret",
-                        "metadata": { "name": LKG_SECRET_NAME, "namespace": lkg_ns },
+                        "metadata": {
+                            "name": LKG_SECRET_NAME,
+                            "namespace": lkg_ns,
+                            "resourceVersion": next_rv
+                        },
                         "data": serde_json::Value::Object(map.clone()),
                     });
                     return Ok(http::Response::builder()
@@ -1439,16 +1711,42 @@ mod tests {
                         .cloned()
                         .unwrap_or_default();
                     *sec_data.lock().unwrap() = Some(map.clone());
+                    let next_rv = (secret_rv.fetch_add(1, Ordering::SeqCst) + 1).to_string();
                     let resp = json!({
                         "apiVersion": "v1",
                         "kind": "Secret",
-                        "metadata": { "name": LKG_SECRET_NAME, "namespace": lkg_ns },
+                        "metadata": {
+                            "name": LKG_SECRET_NAME,
+                            "namespace": lkg_ns,
+                            "resourceVersion": next_rv
+                        },
                         "data": serde_json::Value::Object(map),
                     });
                     return Ok(http::Response::builder()
                         .status(201)
                         .header("content-type", "application/json")
                         .body(Body::from(serde_json::to_vec(&resp).unwrap()))
+                        .unwrap());
+                }
+
+                if path.starts_with("/apis/gateway.networking.k8s.io/v1/gatewayclasses/")
+                    && !path.ends_with("/status")
+                    && method == http::Method::GET
+                {
+                    let gc_name = path.rsplit('/').next().unwrap_or("");
+                    if let Some(gc_obj) = gcs.lock().unwrap().get(gc_name).cloned() {
+                        return Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&gc_obj).unwrap()))
+                            .unwrap());
+                    }
+                    return Ok(http::Response::builder()
+                        .status(404)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            br#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}"#.to_vec(),
+                        ))
                         .unwrap());
                 }
 
@@ -1621,6 +1919,195 @@ mod tests {
                 ..
             } if rv == "99"
         ));
+        drop(long_state);
+
+        // 5. Deleted class durable LKG cleanup once the last Gateway leaves:
+        //    - retries across transient 500 and 409 Conflict without dropping the queue entry
+        //    - aborts when concurrently re-created (CONTROLLER_NAME) or concurrently rewritten
+        //    - deletes only the unreferenced class key while keeping siblings intact
+        //    - never resurrects on cold restart (Stage 0.5)
+        let mk_active_gc = |class_name: &str| -> GatewayClass {
+            serde_json::from_value(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "GatewayClass",
+                "metadata": { "name": class_name, "generation": 1 },
+                "spec": {
+                    "controllerName": CONTROLLER_NAME,
+                    "parametersRef": { "group": "", "kind": "ConfigMap", "namespace": "minkgw", "name": "policy-cm" }
+                }
+            }))
+            .unwrap()
+        };
+        for name in ["mip2-sibling", "mip2-churn"] {
+            reconcile_gateway_class_with_support(
+                StdArc::new(mk_active_gc(name)),
+                StdArc::clone(&ctx),
+                lkg_ns,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(on_deleted(&store, "mip2-churn", lkg_ns));
+        assert_eq!(
+            reconcile_deleted_class(&store, "mip2-churn", lkg_ns, Some(false)),
+            DeletedClassOutcome::Forgotten
+        );
+        let queued_req = store
+            .pending_lkg_cleanups
+            .get("mip2-churn")
+            .expect("unreferenced deleted class with LKG entry must be queued for durable cleanup")
+            .clone();
+
+        // 5a. Transient 500 keeps queue entry retryable and preserves Secret key.
+        *next_patch_error.lock().unwrap() = Some(500);
+        assert_eq!(drain_pending_lkg_cleanups(&ctx.client, &store).await, 0);
+        assert!(store.pending_lkg_cleanups.contains_key("mip2-churn"));
+        assert_eq!(
+            TLS_POLICY_METRICS.error_count("mip2-churn", "lkg_write_failed"),
+            1
+        );
+        assert!(
+            secret_data
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .contains_key("mip2-churn")
+        );
+
+        // 5b. 409 Conflict on concurrent RV bump keeps queue entry retryable.
+        bump_rv_before_patch.store(true, Ordering::SeqCst);
+        assert_eq!(drain_pending_lkg_cleanups(&ctx.client, &store).await, 0);
+        assert!(store.pending_lkg_cleanups.contains_key("mip2-churn"));
+        assert_eq!(
+            TLS_POLICY_METRICS.error_count("mip2-churn", "lkg_write_failed"),
+            2
+        );
+        assert!(
+            secret_data
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .contains_key("mip2-churn")
+        );
+
+        // 5c. Concurrent re-creation under our controller aborts cleanup and keeps server key.
+        gateway_classes_on_server.lock().unwrap().insert(
+            "mip2-churn".into(),
+            json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "GatewayClass",
+                "metadata": { "name": "mip2-churn", "generation": 2 },
+                "spec": { "controllerName": CONTROLLER_NAME }
+            }),
+        );
+        let writes_before_recreate = secret_writes.load(Ordering::SeqCst);
+        assert_eq!(
+            cleanup_pending_lkg_entry(&ctx.client, &store, "mip2-churn", &queued_req)
+                .await
+                .unwrap(),
+            LkgCleanupOutcome::Aborted
+        );
+        assert_eq!(secret_writes.load(Ordering::SeqCst), writes_before_recreate);
+        assert!(!store.pending_lkg_cleanups.contains_key("mip2-churn"));
+        assert!(
+            secret_data
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .contains_key("mip2-churn")
+        );
+        gateway_classes_on_server
+            .lock()
+            .unwrap()
+            .remove("mip2-churn");
+
+        // 5d. Concurrent record modification (newer cm_rv) aborts cleanup rather than deleting newer entry.
+        let newer_record_bytes = serde_json::to_vec(&crate::tls_policy::LkgPolicyRecord {
+            version: crate::tls_policy::LkgPolicyRecord::CURRENT_VERSION,
+            gateway_class: "mip2-churn".into(),
+            cm_namespace: "minkgw".into(),
+            cm_name: "policy-cm".into(),
+            cm_rv: "999".into(),
+            policy: match tls_policy::validate_tls_policy_yaml(
+                "audit:\n  blockedKeyAlgorithms: [P-256]\n",
+            )
+            .unwrap()
+            {
+                ValidatedTlsPolicy::Active(p) => *p,
+                ValidatedTlsPolicy::Default => panic!("expected Active"),
+            },
+        })
+        .unwrap();
+        let saved_old_val = secret_data
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .get("mip2-churn")
+            .unwrap()
+            .clone();
+        secret_data.lock().unwrap().as_mut().unwrap().insert(
+            "mip2-churn".into(),
+            serde_json::to_value(ByteString(newer_record_bytes)).unwrap(),
+        );
+        assert_eq!(
+            cleanup_pending_lkg_entry(&ctx.client, &store, "mip2-churn", &queued_req)
+                .await
+                .unwrap(),
+            LkgCleanupOutcome::Aborted
+        );
+        assert!(
+            secret_data
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .contains_key("mip2-churn")
+        );
+
+        // 5e. Clean CAS cleanup deletes ONLY `mip2-churn` and preserves `mip2-sibling`.
+        secret_data
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .insert("mip2-churn".into(), saved_old_val);
+        store
+            .pending_lkg_cleanups
+            .insert("mip2-churn".into(), queued_req);
+        let rv_before_delete = secret_rv.load(Ordering::SeqCst).to_string();
+        assert_eq!(drain_pending_lkg_cleanups(&ctx.client, &store).await, 1);
+        assert_eq!(
+            *last_patch_expected_rv.lock().unwrap(),
+            Some(rv_before_delete),
+            "durable LKG cleanup must pass resourceVersion for CAS protection"
+        );
+        assert!(!store.pending_lkg_cleanups.contains_key("mip2-churn"));
+        let server_map_after = secret_data.lock().unwrap().clone().unwrap();
+        assert!(!server_map_after.contains_key("mip2-churn"));
+        assert!(server_map_after.contains_key("mip2-sibling"));
+
+        // 5f. Cold restart: load server's LKG Secret into a fresh store -> Stage 0.5 does NOT recreate mip2-churn.
+        let fresh_store = ConfigStore::new();
+        let server_secret: k8s_openapi::api::core::v1::Secret = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": { "name": LKG_SECRET_NAME, "namespace": lkg_ns },
+            "data": serde_json::Value::Object(server_map_after),
+        }))
+        .unwrap();
+        crate::reconcilers::secret::reconcile_inner(&server_secret, &fresh_store).unwrap();
+        synthesize_deleted_class_lkg_states(
+            &fresh_store,
+            &std::collections::HashSet::new(),
+            lkg_ns,
+        );
+        assert!(!fresh_store.gateway_classes.contains_key("mip2-churn"));
+        assert!(fresh_store.gateway_classes.contains_key("mip2-sibling"));
     }
 
     #[tokio::test]

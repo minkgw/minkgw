@@ -1437,6 +1437,9 @@ pub(crate) async fn reconcile_gateway_with_template(
         .get(&key)
         .map(|e| crate::store::auth_backend_names(&e.value().listeners))
         .unwrap_or_default();
+    ctx.store
+        .pending_lkg_cleanups
+        .remove(gateway_class_name.as_str());
     if gc_state.policy_state.is_unresolved() {
         ctx.store.withheld_gateways.insert(key.clone(), ());
     }

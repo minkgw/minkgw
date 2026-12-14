@@ -675,20 +675,33 @@ pub async fn persist_lkg_active(
     }
 }
 
-/// Remove `<gateway-class-name>` from `minkgw-tls-policy-lkg` via `Patch::Merge`
-/// (`null` value), treating `404 Not Found` as already absent.
-pub async fn delete_lkg_entry(
+/// Remove only `<gateway-class-name>` from `minkgw-tls-policy-lkg` via `Patch::Merge`
+/// (`null` value), including `metadata.resourceVersion` when `expected_secret_rv` is
+/// provided so Kubernetes enforces optimistic concurrency (`409 Conflict` on any
+/// concurrent Secret update). Treats `404 Not Found` as already absent.
+pub async fn delete_lkg_entry_at_rv(
     client: &kube::Client,
     namespace: &str,
     gateway_class_name: &str,
+    expected_secret_rv: Option<&str>,
 ) -> Result<(), kube::Error> {
     let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
     let key = lkg_entry_key(gateway_class_name);
-    let patch_body = json!({
-        "data": {
-            key: serde_json::Value::Null,
-        }
-    });
+    let patch_body = match expected_secret_rv.filter(|rv| !rv.is_empty()) {
+        Some(rv) => json!({
+            "metadata": {
+                "resourceVersion": rv,
+            },
+            "data": {
+                key: serde_json::Value::Null,
+            }
+        }),
+        None => json!({
+            "data": {
+                key: serde_json::Value::Null,
+            }
+        }),
+    };
     match status::with_write_timeout(
         "TLS policy LKG Secret delete entry",
         api.patch(
@@ -703,6 +716,16 @@ pub async fn delete_lkg_entry(
         Err(err) if status::api_code(&err) == Some(404) => Ok(()),
         Err(err) => Err(err),
     }
+}
+
+/// Remove `<gateway-class-name>` from `minkgw-tls-policy-lkg` via `Patch::Merge`
+/// (`null` value), treating `404 Not Found` as already absent.
+pub async fn delete_lkg_entry(
+    client: &kube::Client,
+    namespace: &str,
+    gateway_class_name: &str,
+) -> Result<(), kube::Error> {
+    delete_lkg_entry_at_rv(client, namespace, gateway_class_name, None).await
 }
 
 // ---------------------------------------------------------------------------

@@ -138,6 +138,11 @@ impl PruneReaders {
 
     /// One prune cycle. Returns how many entries were removed.
     pub fn prune(&self, store: &ConfigStore) -> usize {
+        self.prune_with_lkg_ns(store, &crate::tls_policy::controller_namespace())
+    }
+
+    /// One prune cycle using an explicit LKG Secret namespace (tests override namespace).
+    pub fn prune_with_lkg_ns(&self, store: &ConfigStore, lkg_ns: &str) -> usize {
         let mut pruned = 0;
         pruned += prune_map(
             &store.http_routes,
@@ -229,13 +234,39 @@ impl PruneReaders {
         // retention/withholding/cleanup with on_deleted so missing or corrupt
         // LKG Secret state never drops in-memory policy or safety withholding
         // while Gateways still reference the class.
-        let lkg_ns = crate::tls_policy::controller_namespace();
+        struct LkgSecretSnapshot {
+            rv: Option<String>,
+            data: std::collections::BTreeMap<String, Vec<u8>>,
+        }
+        let lkg_secret_meta = self
+            .secrets
+            .state()
+            .iter()
+            .find(|s| {
+                s.metadata.namespace.as_deref() == Some(lkg_ns)
+                    && s.metadata.name.as_deref() == Some(crate::tls_policy::LKG_SECRET_NAME)
+            })
+            .map(|s| LkgSecretSnapshot {
+                rv: s.metadata.resource_version.clone(),
+                data: s
+                    .data
+                    .as_ref()
+                    .map(|d| d.iter().map(|(k, v)| (k.clone(), v.0.clone())).collect())
+                    .unwrap_or_default(),
+            });
         let live_gc: HashSet<String> = self
             .gateway_classes
             .state()
             .iter()
             .map(|gc| gc.name_any())
             .collect();
+        let is_referenced = |class_name: &str| {
+            self.gateways
+                .state()
+                .iter()
+                .any(|gw| gw.spec.gateway_class_name == class_name)
+                || store.has_gateways_for_class(class_name)
+        };
         let stale: Vec<String> = store
             .gateway_classes
             .iter()
@@ -244,17 +275,12 @@ impl PruneReaders {
             .collect();
         let mut pruned_gc = 0;
         for key in &stale {
-            let referenced_by_gateway = self
-                .gateways
-                .state()
-                .iter()
-                .any(|gw| gw.spec.gateway_class_name == *key)
-                || store.has_gateways_for_class(key);
+            let referenced_by_gateway = is_referenced(key);
             if matches!(
                 crate::reconcilers::gateway_class::reconcile_deleted_class(
                     store,
                     key,
-                    &lkg_ns,
+                    lkg_ns,
                     Some(referenced_by_gateway),
                 ),
                 crate::reconcilers::gateway_class::DeletedClassOutcome::Forgotten
@@ -263,7 +289,94 @@ impl PruneReaders {
                 log::info!("pruned stale GatewayClass {key} from store");
             }
         }
+        let cancel_pending: Vec<String> = store
+            .pending_lkg_cleanups
+            .iter()
+            .filter(|e| {
+                let class_name = e.key().as_str();
+                live_gc.contains(class_name)
+                    || is_referenced(class_name)
+                    || store.gateway_classes.contains_key(class_name)
+            })
+            .map(|e| e.key().clone())
+            .collect();
+        for class_name in cancel_pending {
+            store.pending_lkg_cleanups.remove(&class_name);
+        }
+        if let Some(LkgSecretSnapshot {
+            rv: lkg_secret_rv,
+            data,
+        }) = lkg_secret_meta
+        {
+            for (entry_key, raw_bytes) in data {
+                if !entry_key.is_empty()
+                    && !live_gc.contains(entry_key.as_str())
+                    && !is_referenced(entry_key.as_str())
+                    && !store.gateway_classes.contains_key(entry_key.as_str())
+                {
+                    store.pending_lkg_cleanups.insert(
+                        entry_key,
+                        crate::store::PendingLkgCleanup {
+                            lkg_namespace: lkg_ns.to_string(),
+                            expected_bytes: Some(raw_bytes),
+                            observed_secret_rv: lkg_secret_rv.clone(),
+                        },
+                    );
+                }
+            }
+        }
         pruned + pruned_gc
+    }
+
+    /// Execute queued single-key LKG Secret deletions after rechecking reflector
+    /// state plus live API server ownership and `resourceVersion`. Failed cleanups
+    /// remain in `store.pending_lkg_cleanups` for retry on subsequent cycles.
+    pub async fn drain_pending_lkg_cleanups(
+        &self,
+        client: &kube::Client,
+        store: &ConfigStore,
+    ) -> usize {
+        let live_gc: HashSet<String> = self
+            .gateway_classes
+            .state()
+            .iter()
+            .map(|gc| gc.name_any())
+            .collect();
+        let entries: Vec<(String, crate::store::PendingLkgCleanup)> = store
+            .pending_lkg_cleanups
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect();
+        let mut deleted = 0;
+        for (class_name, req) in entries {
+            let referenced = self
+                .gateways
+                .state()
+                .iter()
+                .any(|gw| gw.spec.gateway_class_name == class_name)
+                || store.has_gateways_for_class(&class_name);
+            if live_gc.contains(&class_name) || referenced {
+                store.pending_lkg_cleanups.remove(&class_name);
+                continue;
+            }
+            match crate::reconcilers::gateway_class::cleanup_pending_lkg_entry(
+                client,
+                store,
+                &class_name,
+                &req,
+            )
+            .await
+            {
+                Ok(crate::reconcilers::gateway_class::LkgCleanupOutcome::Deleted) => deleted += 1,
+                Ok(crate::reconcilers::gateway_class::LkgCleanupOutcome::Aborted) => {}
+                Err(e) => {
+                    log::warn!(
+                        "prune: failed durable LKG cleanup for deleted GatewayClass '{class_name}' (will retry): {e}"
+                    );
+                }
+            }
+        }
+        deleted
     }
 }
 
@@ -299,6 +412,10 @@ pub fn spawn_prune_task(
             if pruned > 0 {
                 log::info!("prune: removed {pruned} stale entries from store");
                 store.notify_change();
+            }
+            let cleaned_lkg = readers.drain_pending_lkg_cleanups(&client, &store).await;
+            if cleaned_lkg > 0 {
+                log::info!("prune: deleted {cleaned_lkg} stale TLS policy LKG entries");
             }
         }
     })
@@ -667,5 +784,276 @@ mod tests {
         assert!(!store.gateways.contains_key(&gw_unres_key));
         assert!(!store.gateway_classes.contains_key("cls-del-ret"));
         assert!(!store.gateway_classes.contains_key("cls-del-unres"));
+    }
+
+    #[tokio::test]
+    async fn mip0002_prune_queues_and_drains_durable_lkg_cleanup() {
+        use k8s_openapi::ByteString;
+        use kube::client::Body;
+        use std::sync::{
+            Arc as StdArc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let lkg_ns = "minkgw-test-prune-lkg";
+        let store = ConfigStore::new();
+        let (mut writers, syncs) = TestWriters::new();
+        let readers = PruneReaders {
+            http_routes: writers.http_route.as_reader(),
+            gateways: writers.gateway.as_reader(),
+            listener_sets: writers.listener_set.as_reader(),
+            reference_grants: writers.reference_grant.as_reader(),
+            grpc_routes: writers.grpc_route.as_reader(),
+            tls_routes: writers.tls_route.as_reader(),
+            tcp_routes: writers.tcp_route.as_reader(),
+            udp_routes: writers.udp_route.as_reader(),
+            backend_tls_policies: writers.backend_tls_policy.as_reader(),
+            endpoint_slices: writers.endpoint_slice.as_reader(),
+            secrets: writers.secret.as_reader(),
+            config_maps: writers.config_map.as_reader(),
+            gateway_classes: writers.gateway_class.as_reader(),
+            http_route_ready: syncs.http_route.reflector_ready(),
+            gateway_ready: syncs.gateway.reflector_ready(),
+            listener_set_ready: syncs.listener_set.reflector_ready(),
+            reference_grant_ready: syncs.reference_grant.reflector_ready(),
+            grpc_route_ready: syncs.grpc_route.reflector_ready(),
+            tls_route_ready: syncs.tls_route.reflector_ready(),
+            tcp_route_ready: syncs.tcp_route.reflector_ready(),
+            udp_route_ready: syncs.udp_route.reflector_ready(),
+            backend_tls_policy_ready: syncs.backend_tls_policy.reflector_ready(),
+            endpoint_slice_ready: syncs.endpoint_slice.reflector_ready(),
+            secret_ready: syncs.secret.reflector_ready(),
+            config_map_ready: syncs.config_map.reflector_ready(),
+            gateway_class_ready: syncs.gateway_class.reflector_ready(),
+        };
+
+        let crate::tls_policy::ValidatedTlsPolicy::Active(policy) =
+            crate::tls_policy::validate_tls_policy_yaml(
+                "audit:\n  blockedKeyAlgorithms: [P-256]\n",
+            )
+            .unwrap()
+        else {
+            panic!("expected Active policy");
+        };
+        let mk_rec = |class_name: &str| {
+            serde_json::to_string(&crate::tls_policy::LkgPolicyRecord {
+                version: crate::tls_policy::LkgPolicyRecord::CURRENT_VERSION,
+                gateway_class: class_name.to_string(),
+                cm_namespace: "minkgw".into(),
+                cm_name: "cm".into(),
+                cm_rv: "5".into(),
+                policy: (*policy).clone(),
+            })
+            .unwrap()
+        };
+
+        let server_data: StdArc<Mutex<serde_json::Map<String, serde_json::Value>>> =
+            StdArc::new(Mutex::new(serde_json::Map::from_iter([
+                (
+                    "cls-orphan".to_string(),
+                    serde_json::to_value(ByteString(mk_rec("cls-orphan").into_bytes())).unwrap(),
+                ),
+                (
+                    "cls-live".to_string(),
+                    serde_json::to_value(ByteString(mk_rec("cls-live").into_bytes())).unwrap(),
+                ),
+            ])));
+        let server_rv = StdArc::new(AtomicUsize::new(10));
+        let fail_next_patch = StdArc::new(std::sync::atomic::AtomicBool::new(false));
+        let patch_rv_seen: StdArc<Mutex<Option<String>>> = StdArc::new(Mutex::new(None));
+
+        let data_srv = StdArc::clone(&server_data);
+        let rv_srv = StdArc::clone(&server_rv);
+        let fail_srv = StdArc::clone(&fail_next_patch);
+        let rv_seen_srv = StdArc::clone(&patch_rv_seen);
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let data = StdArc::clone(&data_srv);
+            let rv = StdArc::clone(&rv_srv);
+            let fail = StdArc::clone(&fail_srv);
+            let rv_seen = StdArc::clone(&rv_seen_srv);
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                let bytes = req.into_body().collect_bytes().await.unwrap();
+                if path
+                    == format!(
+                        "/api/v1/namespaces/{lkg_ns}/secrets/{}",
+                        crate::tls_policy::LKG_SECRET_NAME
+                    )
+                    && method == http::Method::GET
+                {
+                    let cur_rv = rv.load(Ordering::SeqCst).to_string();
+                    let resp = serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "Secret",
+                        "metadata": {
+                            "name": crate::tls_policy::LKG_SECRET_NAME,
+                            "namespace": lkg_ns,
+                            "resourceVersion": cur_rv
+                        },
+                        "data": serde_json::Value::Object(data.lock().unwrap().clone())
+                    });
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                        http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&resp).unwrap()))
+                            .unwrap(),
+                    );
+                }
+                if path
+                    == format!(
+                        "/api/v1/namespaces/{lkg_ns}/secrets/{}",
+                        crate::tls_policy::LKG_SECRET_NAME
+                    )
+                    && method == http::Method::PATCH
+                {
+                    if fail.swap(false, Ordering::SeqCst) {
+                        return Ok(http::Response::builder()
+                            .status(500)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                br#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"InternalError","code":500}"#.to_vec(),
+                            ))
+                            .unwrap());
+                    }
+                    let patch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    let expected_rv = patch
+                        .pointer("/metadata/resourceVersion")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    *rv_seen.lock().unwrap() = expected_rv.clone();
+                    let cur_rv = rv.load(Ordering::SeqCst).to_string();
+                    if expected_rv.as_deref() != Some(cur_rv.as_str()) {
+                        return Ok(http::Response::builder()
+                            .status(409)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                br#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Conflict","code":409}"#.to_vec(),
+                            ))
+                            .unwrap());
+                    }
+                    let mut guard = data.lock().unwrap();
+                    if let Some(obj) = patch.get("data").and_then(|d| d.as_object()) {
+                        for (k, v) in obj {
+                            if v.is_null() {
+                                guard.remove(k);
+                            } else {
+                                guard.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                    let next_rv = (rv.fetch_add(1, Ordering::SeqCst) + 1).to_string();
+                    let resp = serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "Secret",
+                        "metadata": {
+                            "name": crate::tls_policy::LKG_SECRET_NAME,
+                            "namespace": lkg_ns,
+                            "resourceVersion": next_rv
+                        },
+                        "data": serde_json::Value::Object(guard.clone())
+                    });
+                    return Ok(http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&resp).unwrap()))
+                        .unwrap());
+                }
+                if path == "/apis/gateway.networking.k8s.io/v1/gatewayclasses/cls-orphan"
+                    && method == http::Method::GET
+                {
+                    return Ok(http::Response::builder()
+                        .status(404)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            br#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}"#.to_vec(),
+                        ))
+                        .unwrap());
+                }
+                panic!("unexpected HTTP request: {method} {path}");
+            }
+        });
+        let client = kube::Client::new(svc, "default");
+
+        let live_gc: GatewayClass = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GatewayClass",
+            "metadata": { "name": "cls-live", "generation": 1 },
+            "spec": { "controllerName": crate::reconcilers::CONTROLLER_NAME }
+        }))
+        .unwrap();
+        let lkg_sec: Secret = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {
+                "name": crate::tls_policy::LKG_SECRET_NAME,
+                "namespace": lkg_ns,
+                "resourceVersion": "10"
+            },
+            "data": serde_json::Value::Object(server_data.lock().unwrap().clone())
+        }))
+        .unwrap();
+        crate::reconcilers::secret::reconcile_inner(&lkg_sec, &store).unwrap();
+        mark_writer_ready(&mut writers.gateway_class, &[live_gc]);
+        mark_writer_ready(&mut writers.secret, &[lkg_sec]);
+        mark_writer_ready(&mut writers.gateway, &[]);
+
+        // 1. Prune queues the orphaned key from reflector Secret (even if not in store.gateway_classes).
+        readers.prune_with_lkg_ns(&store, lkg_ns);
+        let queued = store
+            .pending_lkg_cleanups
+            .get("cls-orphan")
+            .unwrap()
+            .clone();
+        assert_eq!(queued.observed_secret_rv.as_deref(), Some("10"));
+        assert!(!store.pending_lkg_cleanups.contains_key("cls-live"));
+
+        // 2. If a Gateway referencing cls-orphan appears in reflector before draining, drain aborts without PATCH.
+        let gw_reappeared: Gateway = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": { "namespace": "apps", "name": "gw-late" },
+            "spec": { "gatewayClassName": "cls-orphan", "listeners": [] }
+        }))
+        .unwrap();
+        mark_writer_ready(&mut writers.gateway, &[gw_reappeared]);
+        assert_eq!(readers.drain_pending_lkg_cleanups(&client, &store).await, 0);
+        assert!(!store.pending_lkg_cleanups.contains_key("cls-orphan"));
+        assert!(server_data.lock().unwrap().contains_key("cls-orphan"));
+
+        // 3. After Gateway disappears again, prune re-queues, transient 500 retains queue entry, and retry deletes it.
+        mark_writer_ready(&mut writers.gateway, &[]);
+        readers.prune_with_lkg_ns(&store, lkg_ns);
+        assert!(store.pending_lkg_cleanups.contains_key("cls-orphan"));
+
+        fail_next_patch.store(true, Ordering::SeqCst);
+        assert_eq!(readers.drain_pending_lkg_cleanups(&client, &store).await, 0);
+        assert!(store.pending_lkg_cleanups.contains_key("cls-orphan"));
+
+        assert_eq!(readers.drain_pending_lkg_cleanups(&client, &store).await, 1);
+        assert_eq!(*patch_rv_seen.lock().unwrap(), Some("10".to_string()));
+        assert!(!store.pending_lkg_cleanups.contains_key("cls-orphan"));
+        let final_map = server_data.lock().unwrap().clone();
+        assert!(!final_map.contains_key("cls-orphan"));
+        assert!(final_map.contains_key("cls-live"));
+
+        // 4. Cold restart with final Secret does not recreate cls-orphan.
+        let fresh_store = ConfigStore::new();
+        let fresh_sec: Secret = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": { "name": crate::tls_policy::LKG_SECRET_NAME, "namespace": lkg_ns },
+            "data": serde_json::Value::Object(final_map)
+        }))
+        .unwrap();
+        crate::reconcilers::secret::reconcile_inner(&fresh_sec, &fresh_store).unwrap();
+        crate::reconcilers::gateway_class::synthesize_deleted_class_lkg_states(
+            &fresh_store,
+            &HashSet::new(),
+            lkg_ns,
+        );
+        assert!(!fresh_store.gateway_classes.contains_key("cls-orphan"));
+        assert!(fresh_store.gateway_classes.contains_key("cls-live"));
     }
 }
