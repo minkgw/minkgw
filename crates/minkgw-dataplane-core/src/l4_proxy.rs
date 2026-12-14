@@ -2691,9 +2691,13 @@ mod tests {
 
         let (server, _) = listener.accept().await.unwrap();
         let started = std::time::Instant::now();
-        let err = peek_client_hello_within(&server, std::time::Duration::from_millis(80))
-            .await
-            .expect_err("silent peer must time out instead of blocking indefinitely");
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            peek_client_hello_within(&server, std::time::Duration::from_millis(80)),
+        )
+        .await
+        .expect("peek_client_hello_within must honor its deadline instead of hanging")
+        .expect_err("silent peer must time out instead of blocking indefinitely");
         let elapsed = started.elapsed();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert!(elapsed >= std::time::Duration::from_millis(70));
@@ -2722,9 +2726,13 @@ mod tests {
 
         let (server, _) = listener.accept().await.unwrap();
         let started = std::time::Instant::now();
-        let result = peek_client_hello_within(&server, std::time::Duration::from_millis(80))
-            .await
-            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            peek_client_hello_within(&server, std::time::Duration::from_millis(80)),
+        )
+        .await
+        .expect("peek_client_hello_within must honor its deadline for stalled partial input")
+        .unwrap();
         assert_eq!(result, ClientHelloPeek::Incomplete);
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         let _ = done_tx.send(());
