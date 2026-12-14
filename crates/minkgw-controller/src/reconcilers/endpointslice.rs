@@ -28,7 +28,15 @@ pub fn reconcile_endpointslice_inner(
         .as_deref()
         .ok_or_else(|| ReconcileError::MissingField("metadata.namespace".to_string()))?;
 
-    // Extract owning service name from label
+    let slice_name = eps.metadata.name.as_deref().unwrap_or("");
+    if eps.metadata.deletion_timestamp.is_some() {
+        if !slice_name.is_empty() {
+            store.evict_endpointslice_pods(namespace, slice_name);
+        }
+        return Ok(());
+    }
+
+    // Extract owning service name from label; evict any previous pod membership if removed.
     let service_name = match eps
         .metadata
         .labels
@@ -36,28 +44,15 @@ pub fn reconcile_endpointslice_inner(
         .and_then(|labels| labels.get(SERVICE_NAME_LABEL))
     {
         Some(name) => name.clone(),
-        None => return Ok(()), // Not service-backed, skip
+        None => {
+            if !slice_name.is_empty() {
+                store.evict_endpointslice_pods(namespace, slice_name);
+            }
+            return Ok(()); // Not service-backed, skip
+        }
     };
 
-    let slice_name = eps.metadata.name.as_deref().unwrap_or("");
-    let svc_pods_key = (namespace.to_string(), service_name.clone());
     let mut changed = false;
-
-    if eps.metadata.deletion_timestamp.is_some() {
-        if !slice_name.is_empty() {
-            let mut removed_slice = false;
-            if let Some(mut slices) = store.service_ready_pods.get_mut(&svc_pods_key) {
-                removed_slice = slices.remove(slice_name).is_some();
-            }
-            if removed_slice {
-                store
-                    .service_ready_pods
-                    .remove_if(&svc_pods_key, |_, m| m.is_empty());
-                store.refresh_policy_pending_pods();
-            }
-        }
-        return Ok(());
-    }
 
     if !slice_name.is_empty() {
         let mut ready_pods: Vec<String> = Vec::new();
@@ -79,33 +74,7 @@ pub fn reconcile_endpointslice_inner(
         }
         ready_pods.sort();
         ready_pods.dedup();
-
-        let pods_changed = if ready_pods.is_empty() {
-            let mut removed = false;
-            if let Some(mut slices) = store.service_ready_pods.get_mut(&svc_pods_key) {
-                removed = slices.remove(slice_name).is_some();
-            }
-            if removed {
-                store
-                    .service_ready_pods
-                    .remove_if(&svc_pods_key, |_, m| m.is_empty());
-            }
-            removed
-        } else {
-            let mut entry = store
-                .service_ready_pods
-                .entry(svc_pods_key.clone())
-                .or_default();
-            if entry.get(slice_name) != Some(&ready_pods) {
-                entry.insert(slice_name.to_string(), ready_pods);
-                true
-            } else {
-                false
-            }
-        };
-        if pods_changed {
-            store.refresh_policy_pending_pods();
-        }
+        store.update_endpointslice_pods(namespace, slice_name, &service_name, ready_pods);
     }
 
     // Process each port in the EndpointSlice
@@ -536,5 +505,131 @@ mod tests {
         let result = reconcile_endpointslice_inner(&eps, &store);
         assert!(result.is_ok());
         assert!(store.endpoints.is_empty(), "no service label = skip");
+    }
+
+    #[test]
+    fn mip0002_endpointslice_relabel_and_direct_deletion_evict_pods() {
+        use k8s_openapi::api::core::v1::ObjectReference;
+
+        let store = make_store();
+        let gw_a = crate::store::NamespacedName {
+            namespace: "testing".into(),
+            name: "gw-a".into(),
+        };
+        let gw_b = crate::store::NamespacedName {
+            namespace: "testing".into(),
+            name: "gw-b".into(),
+        };
+        store
+            .gateway_dataplane_service
+            .insert(gw_a.clone(), ("testing".into(), "svc-a".into()));
+        store
+            .gateway_dataplane_service
+            .insert(gw_b.clone(), ("testing".into(), "svc-b".into()));
+        store
+            .compiled_gateway_policy_digests
+            .insert(gw_a, ("def".into(), "aud".into()));
+        store
+            .compiled_gateway_policy_digests
+            .insert(gw_b, ("def".into(), "aud".into()));
+
+        let mk_slice = |name: &str, svc: Option<&str>, pod: &str| EndpointSlice {
+            metadata: ObjectMeta {
+                name: Some(name.into()),
+                namespace: Some("testing".into()),
+                labels: svc.map(|s| BTreeMap::from([(SERVICE_NAME_LABEL.to_string(), s.into())])),
+                ..Default::default()
+            },
+            address_type: "IPv4".into(),
+            ports: Some(vec![EndpointPort {
+                port: Some(8080),
+                ..Default::default()
+            }]),
+            endpoints: Some(vec![Endpoint {
+                addresses: vec!["10.0.0.1".into()],
+                conditions: Some(EndpointConditions {
+                    ready: Some(true),
+                    ..Default::default()
+                }),
+                target_ref: Some(ObjectReference {
+                    kind: Some("Pod".into()),
+                    name: Some(pod.into()),
+                    namespace: Some("testing".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+        };
+
+        // 1. Reconcile s1 with pod p1 for svc-a.
+        reconcile_endpointslice_inner(&mk_slice("s1", Some("svc-a"), "p1"), &store).unwrap();
+        assert_eq!(
+            store
+                .service_ready_pods
+                .get(&("testing".into(), "svc-a".into()))
+                .unwrap()
+                .get("s1"),
+            Some(&vec!["p1".to_string()])
+        );
+        assert_eq!(
+            crate::tls_policy::TLS_POLICY_METRICS.pending_pods("testing", "gw-a"),
+            1
+        );
+
+        // 2. Relabel the same slice s1 to svc-b -> p1 evicted from svc-a, moved to svc-b.
+        reconcile_endpointslice_inner(&mk_slice("s1", Some("svc-b"), "p1"), &store).unwrap();
+        assert!(
+            !store
+                .service_ready_pods
+                .contains_key(&("testing".into(), "svc-a".into())),
+            "svc-a must not retain stale pod p1 after s1 relabels to svc-b"
+        );
+        assert_eq!(
+            store
+                .service_ready_pods
+                .get(&("testing".into(), "svc-b".into()))
+                .unwrap()
+                .get("s1"),
+            Some(&vec!["p1".to_string()])
+        );
+        assert_eq!(
+            crate::tls_policy::TLS_POLICY_METRICS.pending_pods("testing", "gw-a"),
+            0
+        );
+        assert_eq!(
+            crate::tls_policy::TLS_POLICY_METRICS.pending_pods("testing", "gw-b"),
+            1
+        );
+
+        // 3. Removing SERVICE_NAME_LABEL from s1 evicts s1 from svc-b.
+        reconcile_endpointslice_inner(&mk_slice("s1", None, "p1"), &store).unwrap();
+        assert!(
+            !store
+                .service_ready_pods
+                .contains_key(&("testing".into(), "svc-b".into()))
+        );
+        assert_eq!(
+            crate::tls_policy::TLS_POLICY_METRICS.pending_pods("testing", "gw-b"),
+            0
+        );
+
+        // 4. Two sibling slices s1 (p1) and s2 (p2) on svc-a, then direct Gone eviction of s1 -> p2 stays.
+        reconcile_endpointslice_inner(&mk_slice("s1", Some("svc-a"), "p1"), &store).unwrap();
+        reconcile_endpointslice_inner(&mk_slice("s2", Some("svc-a"), "p2"), &store).unwrap();
+        assert_eq!(
+            crate::tls_policy::TLS_POLICY_METRICS.pending_pods("testing", "gw-a"),
+            2
+        );
+        assert!(store.evict_endpointslice_pods("testing", "s1"));
+        let remaining = store
+            .service_ready_pods
+            .get(&("testing".into(), "svc-a".into()))
+            .expect("sibling slice s2 must remain in service_ready_pods");
+        assert!(!remaining.contains_key("s1"));
+        assert_eq!(remaining.get("s2"), Some(&vec!["p2".to_string()]));
+        assert_eq!(
+            crate::tls_policy::TLS_POLICY_METRICS.pending_pods("testing", "gw-a"),
+            1
+        );
     }
 }

@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use dashmap::DashMap;
 use k8s_openapi::api::core::v1::{ConfigMap, Secret};
+use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::runtime::reflector::Store;
 use kube::{Resource, ResourceExt};
 use tokio_util::sync::CancellationToken;
@@ -27,6 +28,7 @@ pub struct PruneReaders {
     pub tcp_routes: Store<TCPRoute>,
     pub udp_routes: Store<UDPRoute>,
     pub backend_tls_policies: Store<BackendTLSPolicy>,
+    pub endpoint_slices: Store<EndpointSlice>,
     pub secrets: Store<Secret>,
     pub config_maps: Store<ConfigMap>,
     pub gateway_classes: Store<GatewayClass>,
@@ -39,6 +41,7 @@ pub struct PruneReaders {
     pub tcp_route_ready: ReflectorReady,
     pub udp_route_ready: ReflectorReady,
     pub backend_tls_policy_ready: ReflectorReady,
+    pub endpoint_slice_ready: ReflectorReady,
     pub secret_ready: ReflectorReady,
     pub config_map_ready: ReflectorReady,
     pub gateway_class_ready: ReflectorReady,
@@ -102,6 +105,7 @@ impl PruneReaders {
         for ready in [
             &self.http_route_ready,
             &self.gateway_ready,
+            &self.endpoint_slice_ready,
             &self.secret_ready,
             &self.config_map_ready,
             &self.gateway_class_ready,
@@ -141,16 +145,9 @@ impl PruneReaders {
             "HTTPRoute",
         );
         let live_gw = live_names(&self.gateways);
-        let stale_gw_auth: Vec<_> = store
-            .gateways
-            .iter()
-            .filter(|e| !live_gw.contains(&(e.key().namespace.clone(), e.key().name.clone())))
-            .flat_map(|e| auth_backend_names(&e.value().listeners))
-            .collect();
-        pruned += prune_map(&store.gateways, &live_gw, "Gateway");
-        if !stale_gw_auth.is_empty() {
-            store.publish(Event::AuthBackends(stale_gw_auth));
-        }
+        pruned += prune_map_with(&store.gateways, &live_gw, "Gateway", |key| {
+            store.evict_gateway(key)
+        });
         if self.listener_set_ready.is_ready() {
             let live_ls = live_names(&self.listener_sets);
             let stale_ls_auth: Vec<_> = store
@@ -197,6 +194,21 @@ impl PruneReaders {
                 "BackendTLSPolicy",
             );
         }
+        if self.endpoint_slice_ready.is_ready() {
+            let live_eps = live_names(&self.endpoint_slices);
+            let stale_slices: Vec<(String, String)> = store
+                .endpointslice_service
+                .iter()
+                .filter(|entry| !live_eps.contains(entry.key()))
+                .map(|entry| entry.key().clone())
+                .collect();
+            for (ns, slice_name) in stale_slices {
+                if store.evict_endpointslice_pods(&ns, &slice_name) {
+                    pruned += 1;
+                    log::info!("pruned stale EndpointSlice {ns}/{slice_name} from store");
+                }
+            }
+        }
         // Secrets/ConfigMaps deleted from Kubernetes must not linger in memory,
         // and pruning must emit the same dependency events as normal eviction so
         // Gateway and BackendTLSPolicy reconcilers recompute derived state.
@@ -238,7 +250,11 @@ impl PruneReaders {
             let has_lkg = store
                 .secrets
                 .get(&lkg_secret_key)
-                .is_some_and(|s| s.data.contains_key(&entry_key));
+                .is_some_and(|s| s.data.contains_key(&entry_key))
+                || store
+                    .secret_invalid_utf8_keys
+                    .get(&lkg_secret_key)
+                    .is_some_and(|s| s.contains(&entry_key));
             let referenced_by_live_gw = self
                 .gateways
                 .state()
@@ -325,6 +341,7 @@ mod tests {
             tcp_routes: writers.tcp_route.as_reader(),
             udp_routes: writers.udp_route.as_reader(),
             backend_tls_policies: writers.backend_tls_policy.as_reader(),
+            endpoint_slices: writers.endpoint_slice.as_reader(),
             secrets: writers.secret.as_reader(),
             config_maps: writers.config_map.as_reader(),
             gateway_classes: writers.gateway_class.as_reader(),
@@ -337,6 +354,7 @@ mod tests {
             tcp_route_ready: syncs.tcp_route.reflector_ready(),
             udp_route_ready: syncs.udp_route.reflector_ready(),
             backend_tls_policy_ready: syncs.backend_tls_policy.reflector_ready(),
+            endpoint_slice_ready: syncs.endpoint_slice.reflector_ready(),
             secret_ready: syncs.secret.reflector_ready(),
             config_map_ready: syncs.config_map.reflector_ready(),
             gateway_class_ready: syncs.gateway_class.reflector_ready(),
@@ -449,6 +467,7 @@ mod tests {
             tcp_routes: writers.tcp_route.as_reader(),
             udp_routes: writers.udp_route.as_reader(),
             backend_tls_policies: writers.backend_tls_policy.as_reader(),
+            endpoint_slices: writers.endpoint_slice.as_reader(),
             secrets: writers.secret.as_reader(),
             config_maps: writers.config_map.as_reader(),
             gateway_classes: writers.gateway_class.as_reader(),
@@ -461,6 +480,7 @@ mod tests {
             tcp_route_ready: syncs.tcp_route.reflector_ready(),
             udp_route_ready: syncs.udp_route.reflector_ready(),
             backend_tls_policy_ready: syncs.backend_tls_policy.reflector_ready(),
+            endpoint_slice_ready: syncs.endpoint_slice.reflector_ready(),
             secret_ready: syncs.secret.reflector_ready(),
             config_map_ready: syncs.config_map.reflector_ready(),
             gateway_class_ready: syncs.gateway_class.reflector_ready(),

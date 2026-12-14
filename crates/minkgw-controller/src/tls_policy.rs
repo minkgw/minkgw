@@ -566,7 +566,7 @@ impl LkgPolicyRecord {
 }
 
 pub fn lkg_entry_key(gateway_class_name: &str) -> String {
-    format!("{gateway_class_name}.json")
+    gateway_class_name.to_string()
 }
 
 pub fn parse_lkg_record(raw: &str, expected_class: &str) -> Result<LkgPolicyRecord, String> {
@@ -613,7 +613,7 @@ pub fn parse_lkg_record(raw: &str, expected_class: &str) -> Result<LkgPolicyReco
     Ok(rec)
 }
 
-/// Atomically persist or update `<gateway-class>.json` in the controller-namespace
+/// Atomically persist or update `<gateway-class-name>` in the controller-namespace
 /// `minkgw-tls-policy-lkg` Secret using `Patch::Merge` so sibling class keys are
 /// preserved untouched.
 pub async fn persist_lkg_active(
@@ -675,7 +675,7 @@ pub async fn persist_lkg_active(
     }
 }
 
-/// Remove `<gateway-class>.json` from `minkgw-tls-policy-lkg` via `Patch::Merge`
+/// Remove `<gateway-class-name>` from `minkgw-tls-policy-lkg` via `Patch::Merge`
 /// (`null` value), treating `404 Not Found` as already absent.
 pub async fn delete_lkg_entry(
     client: &kube::Client,
@@ -1318,6 +1318,23 @@ audit:
         tampered.policy.enforce_digest = "0000000000000000".into();
         let tampered_json = serde_json::to_string(&tampered).unwrap();
         assert!(parse_lkg_record(&tampered_json, "minkgw").is_err());
+
+        // Maximum-length 253-char DNS-1123 subdomain GatewayClass name uses raw key (fits K8s Secret key limit <= 253).
+        let long_class = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(long_class.len(), 253);
+        let key = lkg_entry_key(&long_class);
+        assert_eq!(key, long_class);
+        assert!(key.len() <= 253);
+        let mut long_rec = rec;
+        long_rec.gateway_class = long_class.clone();
+        let long_json = serde_json::to_string(&long_rec).unwrap();
+        assert_eq!(parse_lkg_record(&long_json, &long_class).unwrap(), long_rec);
     }
 
     #[test]

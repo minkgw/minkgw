@@ -152,15 +152,25 @@ impl ConfigDistribution for ConfigServer {
                         let notified = store.withheld_notify.notified();
                         tokio::pin!(notified);
                         notified.as_mut().enable();
+                        let withheld_before = store.is_gateway_withheld(&gateway);
                         let cfg = rx.borrow_and_update().clone();
+                        let withheld_after = store.is_gateway_withheld(&gateway);
                         if cfg.version == 0 {
                             Step::Yield(Box::new(cfg))
-                        } else if !store.is_gateway_withheld(&gateway) {
-                            Step::Yield(Box::new(crate::compiler::scope_config(
-                                &cfg,
-                                &gateway.namespace,
-                                &gateway.name,
-                            )))
+                        } else if !withheld_before && !withheld_after {
+                            if rx.has_changed().unwrap_or(false) {
+                                Step::Continue
+                            } else {
+                                Step::Yield(Box::new(crate::compiler::scope_config(
+                                    &cfg,
+                                    &gateway.namespace,
+                                    &gateway.name,
+                                )))
+                            }
+                        } else if !withheld_after {
+                            // Released between withheld_before and withheld_after; re-loop to borrow
+                            // the freshly published snapshot.
+                            Step::Continue
                         } else {
                             tokio::select! {
                                 _ = &mut notified => Step::Continue,
@@ -689,13 +699,6 @@ mod tests {
 
     #[tokio::test]
     async fn mip0002_withheld_gateways_blocks_until_sync_releases() {
-        let initial = CompiledConfig {
-            version: 1,
-            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
-            fingerprint: 0x1111,
-            ..Default::default()
-        };
-        let (tx, _rx) = watch::channel(initial);
         let store = Arc::new(ConfigStore::new());
         let gw_key = NamespacedName {
             namespace: "ns-withhold".into(),
@@ -722,59 +725,135 @@ mod tests {
                 ..Default::default()
             },
         );
-        store.sync_withheld_gateways();
+        store.mark_unresolved_gateways();
         assert!(store.is_gateway_withheld(&gw_key));
 
+        let (mut v1, v1_withheld) = crate::compiler::compile_config_with_withheld(&store);
+        assert!(v1_withheld.contains(&gw_key));
+        assert!(v1.gateway_tls_crypto_policies.is_empty());
+        v1.version = 1;
+        v1.fingerprint = crate::compiler::config_fingerprint(&v1);
+        let (tx, _rx) = watch::channel(v1);
+
         let server = ConfigServer {
-            tx,
+            tx: tx.clone(),
             store: Arc::clone(&store),
             shutdown: CancellationToken::new(),
         };
-        let req = Request::new(ConfigRequest {
-            node_id: "dp-withhold".into(),
-            last_known_version: 0,
-            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
-            last_applied_version: 0,
-            last_applied_fingerprint: 0,
-            gateway_namespace: "ns-withhold".into(),
-            gateway_name: "gw-withhold".into(),
-            last_applied_enforce_digest: String::new(),
-            last_applied_audit_digest: String::new(),
-        });
-        let mut stream = server.stream_config(req).await.unwrap().into_inner();
+        let mk_req = |node_id: &str| {
+            Request::new(ConfigRequest {
+                node_id: node_id.into(),
+                last_known_version: 0,
+                schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+                last_applied_version: 0,
+                last_applied_fingerprint: 0,
+                gateway_namespace: "ns-withhold".into(),
+                gateway_name: "gw-withhold".into(),
+                last_applied_enforce_digest: String::new(),
+                last_applied_audit_digest: String::new(),
+            })
+        };
+        let mut waiting_stream = server
+            .stream_config(mk_req("dp-withhold"))
+            .await
+            .unwrap()
+            .into_inner();
 
         // Real config must stay withheld while GatewayClass is Unresolved.
         assert!(
             tokio::time::timeout(
-                std::time::Duration::from_millis(80),
-                futures::StreamExt::next(&mut stream)
+                std::time::Duration::from_millis(60),
+                futures::StreamExt::next(&mut waiting_stream)
             )
             .await
             .is_err(),
             "StreamConfig must withhold real config while Gateway is in withheld_gateways"
         );
 
-        // Resolving GatewayClass removes withheld state and wakes the stream immediately.
+        // Repair GatewayClass to Active audit policy BEFORE compiler publishes v2.
+        let crate::tls_policy::ValidatedTlsPolicy::Active(audit_policy) =
+            crate::tls_policy::validate_tls_policy_yaml_with_support(
+                "audit:\n  blockedKeyAlgorithms: [P-256]\n",
+                false,
+            )
+            .unwrap()
+        else {
+            panic!("expected Active policy");
+        };
+        let expected_audit_digest = audit_policy.audit_digest.clone();
         store.gateway_classes.insert(
             "cls-withhold".into(),
             crate::store::GatewayClassState {
                 accepted: true,
                 generation: 2,
-                policy_state: crate::store::GatewayClassPolicyState::Default,
+                policy_state: crate::store::GatewayClassPolicyState::Active {
+                    policy: *audit_policy,
+                    cm_namespace: "minkgw".into(),
+                    cm_name: "repaired".into(),
+                    cm_rv: "2".into(),
+                },
             },
         );
-        store.sync_withheld_gateways();
+        store.mark_unresolved_gateways();
+
+        // A freshly reconnected pod AND the waiting stream must BOTH stay blocked over a 50ms
+        // compile delay rather than receiving the stale v1 snapshot compiled while Unresolved.
+        let mut reconnected_stream = server
+            .stream_config(mk_req("dp-reconnect"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                futures::StreamExt::next(&mut waiting_stream)
+            )
+            .await
+            .is_err(),
+            "waiting stream must NOT receive stale v1 before v2 publishes"
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                futures::StreamExt::next(&mut reconnected_stream)
+            )
+            .await
+            .is_err(),
+            "reconnecting stream must NOT receive stale v1 before v2 publishes"
+        );
+
+        // Compile and publish v2, then commit withheld state -> BOTH streams receive v2 with repaired policy.
+        let (mut v2, v2_withheld) = crate::compiler::compile_config_with_withheld(&store);
+        assert!(!v2_withheld.contains(&gw_key));
+        v2.version = 2;
+        v2.fingerprint = crate::compiler::config_fingerprint(&v2);
+        tx.send(v2).unwrap();
+        store.commit_compiled_withheld(&v2_withheld);
         assert!(!store.is_gateway_withheld(&gw_key));
 
-        let delivered = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            futures::StreamExt::next(&mut stream),
-        )
-        .await
-        .expect("stream must deliver released config")
-        .unwrap()
-        .unwrap();
-        assert_eq!(delivered.version, 1);
+        for (label, mut st) in [
+            ("waiting", waiting_stream),
+            ("reconnected", reconnected_stream),
+        ] {
+            let delivered = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                futures::StreamExt::next(&mut st),
+            )
+            .await
+            .expect("stream must deliver repaired v2 config")
+            .unwrap()
+            .unwrap();
+            assert_eq!(delivered.version, 2, "{label} stream must deliver v2");
+            assert_eq!(
+                delivered.gateway_tls_crypto_policies.len(),
+                1,
+                "{label} stream must include repaired TLS crypto policy"
+            );
+            assert_eq!(
+                delivered.gateway_tls_crypto_policies[0].audit_policy_digest,
+                expected_audit_digest
+            );
+        }
     }
 
     #[tokio::test]

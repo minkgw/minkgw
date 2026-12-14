@@ -1256,19 +1256,8 @@ pub(crate) async fn reconcile_gateway_with_template(
             namespace: namespace.to_string(),
             name: name.to_string(),
         };
-        ctx.store.gateway_tls.remove(&key);
-        ctx.store.static_address_conflicts.remove(&key);
-        ctx.store.gateway_dataplane_service.remove(&key);
-        ctx.store.refresh_policy_pending_pods();
-        TLS_POLICY_METRICS.clear_owner_noncompliant("Gateway", namespace, name);
-        TLS_POLICY_METRICS.remove_pending_pods(namespace, name);
-        if let Some((_, gone)) = ctx.store.remove_and_notify(&ctx.store.gateways, &key) {
-            let old_auth = crate::store::auth_backend_names(&gone.listeners);
-            if !old_auth.is_empty() {
-                ctx.store.publish(Event::AuthBackends(old_auth));
-            }
-        }
-        ctx.store.sync_withheld_gateways();
+        ctx.store.evict_gateway(&key);
+        ctx.store.mark_unresolved_gateways();
         return Ok(Action::await_change());
     }
 
@@ -1312,13 +1301,26 @@ pub(crate) async fn reconcile_gateway_with_template(
     let effective_gc_accepted = if gc_state.accepted {
         true
     } else if gc_state.policy_state.is_retained_or_unresolved() {
-        let mut is_existing = ctx.store.gateways.contains_key(&key);
-        if !is_existing {
-            let uid = gw.metadata.uid.as_deref().unwrap_or("");
-            let deploy_name = super::provisioner::object_name(name, uid);
+        let uid = gw.metadata.uid.as_deref().unwrap_or("");
+        let mut is_existing = !uid.is_empty()
+            && ctx
+                .store
+                .provisioned_gateways
+                .get(&key)
+                .is_some_and(|cached_uid| cached_uid.as_str() == uid);
+        if !is_existing && let Some(gw_ref) = super::provisioner::gateway_ref(&gw, Vec::new()) {
+            let deploy_name = super::provisioner::object_name(name, &gw_ref.uid);
             let deploy_api: Api<k8s_openapi::api::apps::v1::Deployment> =
                 Api::namespaced(ctx.client.clone(), namespace);
-            is_existing = deploy_api.get_opt(&deploy_name).await?.is_some();
+            if let Some(deploy) = deploy_api.get_opt(&deploy_name).await?
+                && deploy.metadata.deletion_timestamp.is_none()
+                && super::provisioner::is_controlled_by_gateway(&deploy.metadata, &gw_ref)
+            {
+                ctx.store
+                    .provisioned_gateways
+                    .insert(key.clone(), gw_ref.uid);
+                is_existing = true;
+            }
         }
         if gc_state.policy_state.is_deleted_class() && !is_existing {
             log::info!(
@@ -1327,14 +1329,8 @@ pub(crate) async fn reconcile_gateway_with_template(
                 name,
                 gateway_class_name
             );
-            ctx.store.gateway_tls.remove(&key);
-            ctx.store.static_address_conflicts.remove(&key);
-            ctx.store.gateway_dataplane_service.remove(&key);
-            ctx.store.remove_and_notify(&ctx.store.gateways, &key);
-            ctx.store.refresh_policy_pending_pods();
-            ctx.store.sync_withheld_gateways();
-            TLS_POLICY_METRICS.clear_owner_noncompliant("Gateway", namespace, name);
-            TLS_POLICY_METRICS.remove_pending_pods(namespace, name);
+            ctx.store.evict_gateway(&key);
+            ctx.store.mark_unresolved_gateways();
             return Ok(Action::await_change());
         }
         is_existing
@@ -1444,7 +1440,7 @@ pub(crate) async fn reconcile_gateway_with_template(
     let state_changed = ctx
         .store
         .insert_and_notify(&ctx.store.gateways, key.clone(), state);
-    ctx.store.sync_withheld_gateways();
+    ctx.store.mark_unresolved_gateways();
     if tls_changed && !state_changed {
         ctx.store.notify_change();
     }
@@ -1740,6 +1736,9 @@ pub(crate) async fn reconcile_gateway_with_template(
                                     super::provisioner::service_object_name(name, uid)
                                 });
                                 ctx.store
+                                    .provisioned_gateways
+                                    .insert(gateway_key.clone(), gw_ref.uid.clone());
+                                ctx.store
                                     .gateway_dataplane_service
                                     .insert(gateway_key.clone(), (namespace.to_string(), svc_name));
                                 ctx.store.refresh_policy_pending_pods();
@@ -1952,6 +1951,12 @@ pub(crate) async fn reconcile_gateway_with_template(
     } else {
         ctx.store.service_replacements.remove(&gateway_key);
         ctx.store.gateway_dataplane_service.remove(&gateway_key);
+        let cur_uid = gw.metadata.uid.as_deref().unwrap_or("");
+        ctx.store
+            .provisioned_gateways
+            .remove_if(&gateway_key, |_, cached_uid| {
+                cur_uid.is_empty() || cached_uid != cur_uid
+            });
         ctx.store.refresh_policy_pending_pods();
         TLS_POLICY_METRICS.remove_pending_pods(namespace, name);
         // A Gateway that is not accepted gets no dataplane and therefore no address.
@@ -6920,18 +6925,21 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         use std::sync::{Arc as StdArc, Mutex};
 
         let store = StdArc::new(ConfigStore::new());
-        let deploy_exists = StdArc::new(std::sync::atomic::AtomicBool::new(false));
+        let existing_deploy_owner = StdArc::new(Mutex::new(None::<(String, String)>));
         let status_patches = StdArc::new(Mutex::new(Vec::<serde_json::Value>::new()));
         let deploy_gets = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
+        let deploy_writes = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
 
-        let de_srv = StdArc::clone(&deploy_exists);
+        let eo_srv = StdArc::clone(&existing_deploy_owner);
         let sp_srv = StdArc::clone(&status_patches);
         let dg_srv = StdArc::clone(&deploy_gets);
+        let dw_srv = StdArc::clone(&deploy_writes);
 
         let svc_fn = tower::service_fn(move |req: http::Request<Body>| {
-            let de = StdArc::clone(&de_srv);
+            let eo = StdArc::clone(&eo_srv);
             let sp = StdArc::clone(&sp_srv);
             let dg = StdArc::clone(&dg_srv);
+            let dw = StdArc::clone(&dw_srv);
             async move {
                 let method = req.method().clone();
                 let path = req.uri().path().to_string();
@@ -6939,7 +6947,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
 
                 if path.contains("/deployments/") && method == http::Method::GET {
                     dg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if de.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Some((owner_name, owner_uid)) = eo.lock().unwrap().clone() {
+                        let deploy_name = path.rsplit('/').next().unwrap_or("minkgw-deploy");
                         return Ok::<_, std::convert::Infallible>(
                             http::Response::builder()
                                 .status(200)
@@ -6948,7 +6957,19 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                                     serde_json::to_vec(&json!({
                                         "apiVersion": "apps/v1",
                                         "kind": "Deployment",
-                                        "metadata": { "name": "minkgw-gw-test-nouid", "namespace": "ns-lkg-gw" },
+                                        "metadata": {
+                                            "name": deploy_name,
+                                            "namespace": "ns-lkg-gw",
+                                            "uid": "mock-deploy-uid",
+                                            "resourceVersion": "1",
+                                            "ownerReferences": [{
+                                                "apiVersion": "gateway.networking.k8s.io/v1",
+                                                "kind": "Gateway",
+                                                "name": owner_name,
+                                                "uid": owner_uid,
+                                                "controller": true
+                                            }]
+                                        }
                                     }))
                                     .unwrap(),
                                 ))
@@ -6962,6 +6983,15 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                             br#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}"#.to_vec(),
                         ))
                         .unwrap());
+                }
+
+                if path.contains("/deployments")
+                    && matches!(
+                        method,
+                        http::Method::POST | http::Method::PATCH | http::Method::PUT
+                    )
+                {
+                    dw.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
 
                 if path.ends_with("/status") && method == http::Method::PATCH {
@@ -6991,6 +7021,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                     }
                     let mut val: serde_json::Value =
                         serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                    val["metadata"]["uid"] = json!("mock-obj-uid");
+                    val["metadata"]["resourceVersion"] = json!("1");
                     if path.contains("/services") {
                         val["spec"]["clusterIP"] = json!("10.96.1.10");
                     }
@@ -7003,6 +7035,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
 
                 let mut val: serde_json::Value =
                     serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                val["metadata"]["uid"] = json!("mock-obj-uid");
+                val["metadata"]["resourceVersion"] = json!("1");
                 if path.ends_with("/services") {
                     val["spec"]["clusterIP"] = json!("10.96.1.10");
                 }
@@ -7021,12 +7055,12 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         });
         let tpl = crate::reconcilers::provisioner::DataplaneTemplate::from_env();
 
-        let mk_gw = |name: &str, class_name: &str| -> StdArc<Gateway> {
+        let mk_gw = |name: &str, uid: &str, class_name: &str| -> StdArc<Gateway> {
             StdArc::new(
                 serde_json::from_value(json!({
                     "apiVersion": "gateway.networking.k8s.io/v1",
                     "kind": "Gateway",
-                    "metadata": { "name": name, "namespace": "ns-lkg-gw", "generation": 1 },
+                    "metadata": { "name": name, "namespace": "ns-lkg-gw", "uid": uid, "generation": 1 },
                     "spec": {
                         "gatewayClassName": class_name,
                         "listeners": [{ "name": "http", "port": 80, "protocol": "HTTP" }]
@@ -7053,9 +7087,9 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 },
             },
         );
-        deploy_exists.store(false, std::sync::atomic::Ordering::SeqCst);
+        *existing_deploy_owner.lock().unwrap() = None;
         reconcile_gateway_with_template(
-            mk_gw("gw-del-new", "cls-deleted"),
+            mk_gw("gw-del-new", "uid-del-new", "cls-deleted"),
             StdArc::clone(&ctx),
             &tpl,
         )
@@ -7071,10 +7105,11 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             name: "gw-del-new".into(),
         }));
 
-        // 2. Deleted class + existing Deployment -> adopted Accepted=True!
-        deploy_exists.store(true, std::sync::atomic::Ordering::SeqCst);
+        // 2. Deleted class + existing Deployment controlled by Gateway UID -> adopted Accepted=True!
+        *existing_deploy_owner.lock().unwrap() =
+            Some(("gw-del-exist".into(), "uid-del-exist".into()));
         reconcile_gateway_with_template(
-            mk_gw("gw-del-exist", "cls-deleted"),
+            mk_gw("gw-del-exist", "uid-del-exist", "cls-deleted"),
             StdArc::clone(&ctx),
             &tpl,
         )
@@ -7084,6 +7119,17 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             namespace: "ns-lkg-gw".into(),
             name: "gw-del-exist".into(),
         }));
+        assert_eq!(
+            store
+                .provisioned_gateways
+                .get(&NamespacedName {
+                    namespace: "ns-lkg-gw".into(),
+                    name: "gw-del-exist".into(),
+                })
+                .as_deref()
+                .map(String::as_str),
+            Some("uid-del-exist")
+        );
         let st_del = status_patches.lock().unwrap().pop().unwrap();
         assert!(
             st_del["conditions"]
@@ -7093,7 +7139,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 .any(|c| c["type"] == "Accepted" && c["status"] == "True")
         );
 
-        // 3. Retained (existing class InvalidParameters) + new Gateway -> Accepted=False/InvalidGatewayClass.
+        // 3. Retained (existing class InvalidParameters) + new Gateway -> stays False/InvalidGatewayClass across repeated reconciles.
         store.gateway_classes.insert(
             "cls-ret".into(),
             crate::store::GatewayClassState {
@@ -7110,13 +7156,50 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 },
             },
         );
-        deploy_exists.store(false, std::sync::atomic::Ordering::SeqCst);
-        reconcile_gateway_with_template(mk_gw("gw-ret-new", "cls-ret"), StdArc::clone(&ctx), &tpl)
+        *existing_deploy_owner.lock().unwrap() = None;
+        let writes_before_ret_new = deploy_writes.load(std::sync::atomic::Ordering::SeqCst);
+        for pass in 0..2 {
+            reconcile_gateway_with_template(
+                mk_gw("gw-ret-new", "uid-ret-new", "cls-ret"),
+                StdArc::clone(&ctx),
+                &tpl,
+            )
             .await
             .unwrap();
-        let st_ret_new = status_patches.lock().unwrap().pop().unwrap();
+            let st_ret_new = status_patches.lock().unwrap().pop().unwrap();
+            assert!(
+                st_ret_new["conditions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["type"] == "Accepted"
+                        && c["status"] == "False"
+                        && c["reason"] == "InvalidGatewayClass"),
+                "rejected Gateway must stay Accepted=False/InvalidGatewayClass on reconcile #{pass}"
+            );
+        }
+        assert_eq!(
+            deploy_writes.load(std::sync::atomic::Ordering::SeqCst),
+            writes_before_ret_new,
+            "rejected Gateway must never provision a Deployment"
+        );
+        assert!(!store.provisioned_gateways.contains_key(&NamespacedName {
+            namespace: "ns-lkg-gw".into(),
+            name: "gw-ret-new".into(),
+        }));
+
+        // 4. Retained + colliding Deployment owned by a different Gateway UID -> rejected on both reconciles.
+        *existing_deploy_owner.lock().unwrap() = Some(("gw-other".into(), "uid-other".into()));
+        reconcile_gateway_with_template(
+            mk_gw("gw-ret-wrong", "uid-ret-wrong", "cls-ret"),
+            StdArc::clone(&ctx),
+            &tpl,
+        )
+        .await
+        .unwrap();
+        let st_wrong_owner = status_patches.lock().unwrap().pop().unwrap();
         assert!(
-            st_ret_new["conditions"]
+            st_wrong_owner["conditions"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -7124,11 +7207,16 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                     && c["status"] == "False"
                     && c["reason"] == "InvalidGatewayClass")
         );
+        assert_eq!(
+            deploy_writes.load(std::sync::atomic::Ordering::SeqCst),
+            writes_before_ret_new
+        );
 
-        // 4. Retained + existing Deployment -> stays Accepted=True.
-        deploy_exists.store(true, std::sync::atomic::Ordering::SeqCst);
+        // 5. Retained + existing Deployment owned by matching UID -> stays Accepted=True.
+        *existing_deploy_owner.lock().unwrap() =
+            Some(("gw-ret-exist".into(), "uid-ret-exist".into()));
         reconcile_gateway_with_template(
-            mk_gw("gw-ret-exist", "cls-ret"),
+            mk_gw("gw-ret-exist", "uid-ret-exist", "cls-ret"),
             StdArc::clone(&ctx),
             &tpl,
         )

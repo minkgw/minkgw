@@ -304,14 +304,24 @@ fn compile_gateway_backend_tls(store: &ConfigStore) -> Vec<GatewayBackendTls> {
 }
 
 /// Per-Gateway cryptographic policy (`GatewayTlsCryptoPolicy`), emitted for
-/// every Gateway whose `GatewayClass` has an active or retained policy.
-fn compile_gateway_tls_crypto_policies(store: &ConfigStore) -> Vec<GatewayTlsCryptoPolicy> {
-    let mut out: Vec<GatewayTlsCryptoPolicy> = store
-        .gateways
+/// every Gateway whose `GatewayClass` has an active or retained policy, plus
+/// the exact set of Gateways observed as `Unresolved` during compilation.
+fn compile_gateway_tls_crypto_policies_with_withheld(
+    store: &ConfigStore,
+    gateways: &[(NamespacedName, GatewayState)],
+) -> (
+    Vec<GatewayTlsCryptoPolicy>,
+    std::collections::HashSet<NamespacedName>,
+) {
+    let mut withheld = std::collections::HashSet::new();
+    let mut out: Vec<GatewayTlsCryptoPolicy> = gateways
         .iter()
-        .filter_map(|entry| {
-            let gw = entry.value();
+        .filter_map(|(gw_key, gw)| {
             let gc = store.gateway_classes.get(&gw.gateway_class_name)?;
+            if gc.policy_state.is_unresolved() {
+                withheld.insert(gw_key.clone());
+                return None;
+            }
             let policy = gc.policy_state.effective_policy()?;
             Some(policy.to_proto(&gw.namespace, &gw.name))
         })
@@ -319,10 +329,16 @@ fn compile_gateway_tls_crypto_policies(store: &ConfigStore) -> Vec<GatewayTlsCry
     out.sort_by(|a, b| {
         (&a.gateway_namespace, &a.gateway_name).cmp(&(&b.gateway_namespace, &b.gateway_name))
     });
-    out
+    (out, withheld)
 }
 
 pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
+    compile_config_with_withheld(store).0
+}
+
+pub fn compile_config_with_withheld(
+    store: &ConfigStore,
+) -> (CompiledConfig, std::collections::HashSet<NamespacedName>) {
     let version: u64 = 0; // Version is set by compilation_loop after fingerprinting
     let mut routes = Vec::new();
     let mut listeners = Vec::new();
@@ -416,7 +432,9 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
     let listener_set_listener_iter = listener_sets
         .iter()
         .filter_map(|(_k, ls)| {
-            if ls.accepted || ls.not_accepted_reason.as_deref() == Some("ListenersNotValid") {
+            if (ls.accepted || ls.not_accepted_reason.as_deref() == Some("ListenersNotValid"))
+                && gw_map.contains_key(&ls.parent_gateway)
+            {
                 let gw_owner = (
                     ls.parent_gateway.namespace.clone(),
                     ls.parent_gateway.name.clone(),
@@ -1400,7 +1418,9 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         }
     }
 
-    CompiledConfig {
+    let (gateway_tls_crypto_policies, snapshot_withheld) =
+        compile_gateway_tls_crypto_policies_with_withheld(store, &gateways);
+    let config = CompiledConfig {
         schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
         version,
         routes,
@@ -1411,9 +1431,10 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
         udp_proxy_routes,
         tls_passthrough_listener_hostnames,
         gateway_backend_tls: compile_gateway_backend_tls(store),
-        gateway_tls_crypto_policies: compile_gateway_tls_crypto_policies(store),
+        gateway_tls_crypto_policies,
         ..Default::default()
-    }
+    };
+    (config, snapshot_withheld)
 }
 
 /// TCPRoutes (`protocol` "TCP") or UDPRoutes ("UDP") into L4 proxy routes: one
@@ -2295,12 +2316,12 @@ pub async fn compilation_loop_until<F>(
         iterations += 1;
 
         // Catch panics in compile_config so the loop never dies silently
-        let config = {
+        let (config, snapshot_withheld) = {
             let store_ref = &store;
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                compile_config(store_ref)
+                compile_config_with_withheld(store_ref)
             })) {
-                Ok(config) => config,
+                Ok(res) => res,
                 Err(e) => {
                     let msg = if let Some(s) = e.downcast_ref::<&str>() {
                         s.to_string()
@@ -2322,7 +2343,9 @@ pub async fn compilation_loop_until<F>(
         // Order-independent fingerprint for change detection. No clone needed —
         // wrapping-add of per-element hashes is immune to DashMap iteration order.
         let fp = config_fingerprint(&config);
-        store.sync_withheld_gateways();
+        for gw_key in &snapshot_withheld {
+            store.withheld_gateways.insert(gw_key.clone(), ());
+        }
 
         // Refresh per-Gateway slice fingerprints on every compile, not only
         // when the global config changed. A Gateway that contributes nothing to
@@ -2378,6 +2401,7 @@ pub async fn compilation_loop_until<F>(
         }
 
         if fp == last_fingerprint && version > 0 {
+            store.commit_compiled_withheld(&snapshot_withheld);
             store.mark_compile_completed(ack_seq);
             continue;
         }
@@ -2409,6 +2433,7 @@ pub async fn compilation_loop_until<F>(
         broadcast.version = version;
         broadcast.fingerprint = fp;
         let _ = tx.send(broadcast);
+        store.commit_compiled_withheld(&snapshot_withheld);
         store.mark_compile_completed(ack_seq);
     }
 }
@@ -11324,5 +11349,93 @@ mod tests {
         let mut modified = cfg.clone();
         modified.gateway_tls_crypto_policies[0].enforce_policy_digest = "deadbeefcafebabe".into();
         assert_ne!(config_fingerprint(&cfg), config_fingerprint(&modified));
+
+        // Deleted class with LKG keeps gw-hardened compiled under retained policy.
+        let lkg_ns = crate::tls_policy::controller_namespace();
+        let lkg_rec = crate::tls_policy::LkgPolicyRecord {
+            version: crate::tls_policy::LkgPolicyRecord::CURRENT_VERSION,
+            gateway_class: "hardened".into(),
+            cm_namespace: "minkgw".into(),
+            cm_name: "p".into(),
+            cm_rv: "1".into(),
+            policy: active_policy,
+        };
+        store.secrets.insert(
+            NamespacedName {
+                namespace: lkg_ns.clone(),
+                name: crate::tls_policy::LKG_SECRET_NAME.into(),
+            },
+            SecretState {
+                data: HashMap::from([(
+                    crate::tls_policy::lkg_entry_key("hardened"),
+                    serde_json::to_string(&lkg_rec).unwrap(),
+                )]),
+            },
+        );
+        assert!(crate::reconcilers::gateway_class::on_deleted(
+            &store, "hardened", &lkg_ns
+        ));
+        let cfg_deleted = compile_config(&store);
+        let scoped_deleted = scope_config(&cfg_deleted, "infra", "gw-hardened");
+        assert_eq!(scoped_deleted.listeners.len(), 2);
+        assert_eq!(scoped_deleted.tls_passthrough_routes.len(), 1);
+        assert_eq!(scoped_deleted.gateway_tls_crypto_policies.len(), 1);
+
+        // Foreign controller takeover releases gw-hardened and attached ListenerSets cleanly
+        // while keeping gw-default intact.
+        store.listener_sets.insert(
+            NamespacedName {
+                namespace: "infra".into(),
+                name: "ls-hardened".into(),
+            },
+            ListenerSetState {
+                name: "ls-hardened".into(),
+                namespace: "infra".into(),
+                parent_gateway: NamespacedName {
+                    namespace: "infra".into(),
+                    name: "gw-hardened".into(),
+                },
+                listeners: vec![ListenerState {
+                    name: "ls-http".into(),
+                    port: 8080,
+                    protocol: "HTTP".into(),
+                    hostname: None,
+                    accepted: true,
+                    conflicted: false,
+                    resolved_refs: true,
+                    allowed_routes: AllowedRoutesState {
+                        namespaces_from: "Same".into(),
+                        namespace_selector: None,
+                    },
+                    tls_cert_refs: vec![],
+                    tls_mode: None,
+                    external_auth_filters: vec![],
+                    tls_cert_blocked: false,
+                }],
+                accepted: true,
+                generation: 1,
+                not_accepted_reason: None,
+                creation_timestamp: 0,
+            },
+        );
+        assert!(crate::reconcilers::gateway_class::release_foreign(
+            &store, "hardened"
+        ));
+        assert!(!store.gateways.contains_key(&NamespacedName {
+            namespace: "infra".into(),
+            name: "gw-hardened".into(),
+        }));
+        assert!(!store.listener_sets.contains_key(&NamespacedName {
+            namespace: "infra".into(),
+            name: "ls-hardened".into(),
+        }));
+        let cfg_foreign = compile_config(&store);
+        let scoped_foreign = scope_config(&cfg_foreign, "infra", "gw-hardened");
+        assert!(scoped_foreign.listeners.is_empty());
+        assert!(scoped_foreign.tls_passthrough_routes.is_empty());
+        assert!(scoped_foreign.gateway_backend_tls.is_empty());
+        assert!(scoped_foreign.gateway_tls_crypto_policies.is_empty());
+        let scoped_default_after = scope_config(&cfg_foreign, "infra", "gw-default");
+        assert_eq!(scoped_default_after.listeners.len(), 1);
     }
 }

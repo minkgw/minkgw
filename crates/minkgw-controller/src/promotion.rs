@@ -2313,7 +2313,7 @@ mod tests {
                 ..Default::default()
             },
             data: Some(BTreeMap::from([(
-                "gc-deleted-restart.json".into(),
+                "gc-deleted-restart".into(),
                 k8s_openapi::ByteString(rec_json.into_bytes()),
             )])),
             ..Default::default()

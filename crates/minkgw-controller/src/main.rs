@@ -357,28 +357,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     namespace: ns.unwrap_or_default().to_string(),
                     name: name.to_string(),
                 };
-                store.gateway_tls.remove(&key);
-                store.static_address_conflicts.remove(&key);
-                store.service_replacements.remove(&key);
-                store.gateway_dataplane_service.remove(&key);
-                store.refresh_policy_pending_pods();
-                tls_policy::TLS_POLICY_METRICS.clear_owner_noncompliant(
-                    "Gateway",
-                    &key.namespace,
-                    &key.name,
-                );
-                tls_policy::TLS_POLICY_METRICS.remove_pending_pods(&key.namespace, &key.name);
-                match store.remove_and_notify(&store.gateways, &key) {
-                    Some((_, gone)) => {
-                        let old_auth = store::auth_backend_names(&gone.listeners);
-                        if !old_auth.is_empty() {
-                            store.publish(Event::AuthBackends(old_auth));
-                        }
-                        store.publish(Event::Gateway(key));
-                        true
-                    }
-                    None => false,
-                }
+                store.evict_gateway(&key)
             },
         )),
         gw_sync.clone(),
@@ -538,13 +517,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `store.endpoints` against live Services (below) and by the reconciler
     // storing an empty set when the slice reports none.
     let (eps_ctrl, eps_ready) = controller::<EndpointSlice>(&client);
-    let (_eps_reader, eps_sync, eps_handle) = spawn_shutdown(
+    let (eps_reader, eps_sync, eps_handle) = spawn_shutdown(
         "EndpointSlice",
         eps_ctrl,
         eps_ready,
         reconcile_endpointslice,
         ctx.clone(),
-        None,
+        Some(Arc::new(
+            |store: &ConfigStore, ns: Option<&str>, name: &str| {
+                store.evict_endpointslice_pods(ns.unwrap_or_default(), name)
+            },
+        )),
         leader_shutdown.clone(),
     );
     leader_tasks.push(eps_handle);
@@ -684,6 +667,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tcp_routes: tcp_reader,
             udp_routes: udp_reader,
             backend_tls_policies: btls_reader,
+            endpoint_slices: eps_reader,
             secrets: secret_reader,
             config_maps: cm_reader,
             gateway_classes: gc_reader,
@@ -696,6 +680,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tcp_route_ready: promo_syncs.tcp_route.reflector_ready(),
             udp_route_ready: promo_syncs.udp_route.reflector_ready(),
             backend_tls_policy_ready: promo_syncs.backend_tls_policy.reflector_ready(),
+            endpoint_slice_ready: promo_syncs.endpoint_slice.reflector_ready(),
             secret_ready: promo_syncs.secret.reflector_ready(),
             config_map_ready: promo_syncs.config_map.reflector_ready(),
             gateway_class_ready: promo_syncs.gateway_class.reflector_ready(),

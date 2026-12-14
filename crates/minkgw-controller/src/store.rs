@@ -24,6 +24,8 @@ pub struct ConfigStore {
     pub endpoints: DashMap<ServiceKey, Vec<BackendEndpoint>>,
     pub backend_tls_policies: DashMap<NamespacedName, BackendTLSPolicyState>,
     pub secrets: DashMap<NamespacedName, SecretState>,
+    /// Secret keys whose `data` value failed UTF-8 decoding (preserved so LKG lookups fail closed instead of disappearing).
+    pub secret_invalid_utf8_keys: DashMap<NamespacedName, HashSet<String>>,
     /// ConfigMap data, keyed by namespace/name. Used by BackendTLSPolicy,
     /// GatewayClass parametersRef TLS policy, and Gateway frontend validation.
     pub config_maps: DashMap<NamespacedName, SecretState>,
@@ -78,8 +80,12 @@ pub struct ConfigStore {
     pub data_plane_applied: DashMap<String, AppliedState>,
     /// Ready pod names per `(svc_namespace, svc_name)`, partitioned by EndpointSlice name.
     pub service_ready_pods: DashMap<(String, String), HashMap<String, Vec<String>>>,
+    /// Reverse index mapping `(slice_namespace, slice_name)` -> `(svc_namespace, svc_name)`.
+    pub endpointslice_service: DashMap<(String, String), (String, String)>,
     /// Provisioned dataplane Service `(svc_namespace, svc_name)` per Gateway.
     pub gateway_dataplane_service: DashMap<NamespacedName, (String, String)>,
+    /// Gateway keys with confirmed provisioned dataplane Deployments, mapped to the Gateway's `metadata.uid`.
+    pub provisioned_gateways: DashMap<NamespacedName, String>,
     /// Whether GatewayClass reconciliation holds status writes until ConfigMap/Secret caches sync.
     pub policy_sync_gated: AtomicBool,
     /// Initial ConfigMap cache settled in Stage 0.
@@ -224,6 +230,7 @@ impl ConfigStore {
             endpoints: DashMap::new(),
             backend_tls_policies: DashMap::new(),
             secrets: DashMap::new(),
+            secret_invalid_utf8_keys: DashMap::new(),
             config_maps: DashMap::new(),
             config_map_rvs: DashMap::new(),
             gateway_tls: DashMap::new(),
@@ -240,7 +247,9 @@ impl ConfigStore {
             superseded_slices: DashMap::new(),
             data_plane_applied: DashMap::new(),
             service_ready_pods: DashMap::new(),
+            endpointslice_service: DashMap::new(),
             gateway_dataplane_service: DashMap::new(),
+            provisioned_gateways: DashMap::new(),
             policy_sync_gated: AtomicBool::new(false),
             cm_synced: AtomicBool::new(false),
             secret_synced: AtomicBool::new(false),
@@ -384,15 +393,85 @@ impl ConfigStore {
         }
     }
 
-    /// Remove `key` from `secrets`, waking the compiler and publishing
-    /// [`Event::Secret`] if an entry was removed.
+    /// Remove `key` from `secrets` (and any invalid UTF-8 tracking), waking the
+    /// compiler and publishing [`Event::Secret`] if an entry was removed.
     pub fn evict_secret(&self, key: &NamespacedName) -> bool {
-        if self.remove_and_notify(&self.secrets, key).is_some() {
+        let data_removed = self.remove_and_notify(&self.secrets, key).is_some();
+        let invalid_removed = self.secret_invalid_utf8_keys.remove(key).is_some();
+        if invalid_removed && !data_removed {
+            self.notify_change();
+        }
+        if data_removed || invalid_removed {
             self.publish(Event::Secret(key.clone()));
             true
         } else {
             false
         }
+    }
+
+    /// Evict a Gateway and all derived state/metrics from the store.
+    /// Returns true if an entry in `self.gateways` was removed.
+    pub fn evict_gateway(&self, key: &NamespacedName) -> bool {
+        self.gateway_tls.remove(key);
+        self.static_address_conflicts.remove(key);
+        self.service_replacements.remove(key);
+        self.gateway_dataplane_service.remove(key);
+        self.provisioned_gateways.remove(key);
+        self.refresh_policy_pending_pods();
+        crate::tls_policy::TLS_POLICY_METRICS.clear_owner_noncompliant(
+            "Gateway",
+            &key.namespace,
+            &key.name,
+        );
+        crate::tls_policy::TLS_POLICY_METRICS.remove_pending_pods(&key.namespace, &key.name);
+        match self.remove_and_notify(&self.gateways, key) {
+            Some((_, gone)) => {
+                let old_auth = auth_backend_names(&gone.listeners);
+                if !old_auth.is_empty() {
+                    self.publish(Event::AuthBackends(old_auth));
+                }
+                self.publish(Event::Gateway(key.clone()));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Evict all Gateways referencing `class_name` and their attached `ListenerSet`s
+    /// when another controller takes ownership of the `GatewayClass`.
+    pub fn release_gateways_for_class(&self, class_name: &str) -> Vec<NamespacedName> {
+        let gw_keys: Vec<NamespacedName> = self
+            .gateways
+            .iter()
+            .filter(|e| e.value().gateway_class_name == class_name)
+            .map(|e| e.key().clone())
+            .collect();
+        for gw_key in &gw_keys {
+            self.evict_gateway(gw_key);
+        }
+        if !gw_keys.is_empty() {
+            let gw_set: HashSet<NamespacedName> = gw_keys.iter().cloned().collect();
+            let ls_keys: Vec<NamespacedName> = self
+                .listener_sets
+                .iter()
+                .filter(|e| gw_set.contains(&e.value().parent_gateway))
+                .map(|e| e.key().clone())
+                .collect();
+            for ls_key in ls_keys {
+                crate::tls_policy::TLS_POLICY_METRICS.clear_owner_noncompliant(
+                    "ListenerSet",
+                    &ls_key.namespace,
+                    &ls_key.name,
+                );
+                if let Some((_, gone)) = self.remove_and_notify(&self.listener_sets, &ls_key) {
+                    let old_auth = auth_backend_names(&gone.listeners);
+                    if !old_auth.is_empty() {
+                        self.publish(Event::AuthBackends(old_auth));
+                    }
+                }
+            }
+        }
+        gw_keys
     }
 
     /// Enable the pre-sync startup gate for `GatewayClass` policy reconciliation.
@@ -421,40 +500,57 @@ impl ConfigStore {
         self.withheld_gateways.contains_key(gateway)
     }
 
-    /// Recompute `withheld_gateways` from `self.gateways` and `self.gateway_classes`.
-    /// Notifies `withheld_notify` waiters whenever any Gateway leaves withheld state.
-    pub fn sync_withheld_gateways(&self) {
-        let mut released_any = false;
-        let gw_keys: Vec<(NamespacedName, String)> = self
-            .gateways
-            .iter()
-            .map(|e| (e.key().clone(), e.value().gateway_class_name.clone()))
-            .collect();
-        let mut should_withhold: HashSet<NamespacedName> = HashSet::new();
-        for (gw_key, class_name) in gw_keys {
+    /// Record all Gateways whose `GatewayClass` is currently `Unresolved` in
+    /// `withheld_gateways`. This monotonically adds unresolved Gateways without
+    /// releasing previously withheld ones; only [`Self::commit_compiled_withheld`]
+    /// releases them after the repaired snapshot is published.
+    pub fn mark_unresolved_gateways(&self) {
+        for entry in self.gateways.iter() {
+            let class_name = entry.value().gateway_class_name.as_str();
             let unresolved = self
                 .gateway_classes
-                .get(&class_name)
+                .get(class_name)
                 .is_some_and(|gc| gc.policy_state.is_unresolved());
             if unresolved {
-                should_withhold.insert(gw_key.clone());
-                self.withheld_gateways.insert(gw_key, ());
+                self.withheld_gateways.insert(entry.key().clone(), ());
             }
         }
-        let stale_withheld: Vec<NamespacedName> = self
+    }
+
+    /// Synchronize `withheld_gateways` after compiling/publishing a snapshot whose
+    /// unresolved Gateway set is `snapshot_withheld`. Re-checks live store state so
+    /// any Gateway that became `Unresolved` mid-compile stays withheld, and wakes
+    /// `withheld_notify` waiters for any released Gateways.
+    pub fn commit_compiled_withheld(&self, snapshot_withheld: &HashSet<NamespacedName>) {
+        for key in snapshot_withheld {
+            self.withheld_gateways.insert(key.clone(), ());
+        }
+        let live_unresolved: HashSet<NamespacedName> = self
+            .gateways
+            .iter()
+            .filter(|entry| {
+                self.gateway_classes
+                    .get(entry.value().gateway_class_name.as_str())
+                    .is_some_and(|gc| gc.policy_state.is_unresolved())
+            })
+            .map(|entry| entry.key().clone())
+            .collect();
+        let mut released_any = false;
+        let existing: Vec<NamespacedName> = self
             .withheld_gateways
             .iter()
             .map(|e| e.key().clone())
-            .filter(|k| !should_withhold.contains(k))
             .collect();
-        for key in stale_withheld {
-            if self.withheld_gateways.remove(&key).is_some() {
+        for key in existing {
+            if !snapshot_withheld.contains(&key)
+                && !live_unresolved.contains(&key)
+                && self.withheld_gateways.remove(&key).is_some()
+            {
                 released_any = true;
             }
         }
         if released_any {
             self.withheld_notify.notify_waiters();
-            self.notify_change();
         }
     }
 
@@ -700,6 +796,77 @@ impl ConfigStore {
                 pending,
             );
         }
+    }
+
+    /// Evict ready pod tracking for a deleted or unlabelled EndpointSlice using `endpointslice_service`.
+    pub fn evict_endpointslice_pods(&self, namespace: &str, slice_name: &str) -> bool {
+        let slice_key = (namespace.to_string(), slice_name.to_string());
+        let Some((_, svc_key)) = self.endpointslice_service.remove(&slice_key) else {
+            return false;
+        };
+        let mut removed = false;
+        if let Some(mut slices) = self.service_ready_pods.get_mut(&svc_key) {
+            removed = slices.remove(slice_name).is_some();
+        }
+        if removed {
+            self.service_ready_pods
+                .remove_if(&svc_key, |_, m| m.is_empty());
+            self.refresh_policy_pending_pods();
+        }
+        removed
+    }
+
+    /// Update ready pod membership for an EndpointSlice, evicting any previous Service entry if relabeled.
+    pub fn update_endpointslice_pods(
+        &self,
+        namespace: &str,
+        slice_name: &str,
+        service_name: &str,
+        ready_pods: Vec<String>,
+    ) -> bool {
+        let slice_key = (namespace.to_string(), slice_name.to_string());
+        let svc_key = (namespace.to_string(), service_name.to_string());
+        let mut changed = false;
+
+        if let Some(prev) = self.endpointslice_service.get(&slice_key)
+            && *prev != svc_key
+        {
+            let prev_svc_key = prev.value().clone();
+            drop(prev);
+            if let Some(mut slices) = self.service_ready_pods.get_mut(&prev_svc_key)
+                && slices.remove(slice_name).is_some()
+            {
+                changed = true;
+            }
+            self.service_ready_pods
+                .remove_if(&prev_svc_key, |_, m| m.is_empty());
+        }
+
+        if ready_pods.is_empty() {
+            self.endpointslice_service.remove(&slice_key);
+            let mut removed = false;
+            if let Some(mut slices) = self.service_ready_pods.get_mut(&svc_key) {
+                removed = slices.remove(slice_name).is_some();
+            }
+            if removed {
+                self.service_ready_pods
+                    .remove_if(&svc_key, |_, m| m.is_empty());
+                changed = true;
+            }
+        } else {
+            self.endpointslice_service
+                .insert(slice_key, svc_key.clone());
+            let mut entry = self.service_ready_pods.entry(svc_key).or_default();
+            if entry.get(slice_name) != Some(&ready_pods) {
+                entry.insert(slice_name.to_string(), ready_pods);
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.refresh_policy_pending_pods();
+        }
+        changed
     }
 
     /// Returns true if the given secret (namespace, name) is referenced by any
