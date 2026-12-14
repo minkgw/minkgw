@@ -4,6 +4,7 @@ package conformance
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"os"
 	"strings"
@@ -174,7 +175,6 @@ func TestConformance(t *testing.T) {
 		}
 	}
 
-
 	// Implementation metadata for the report. Upstream requires a snapshot
 	// (tag or commit) as the version: `make conformance-run` passes the chart's
 	// release tag; ad-hoc runs report "dev".
@@ -187,7 +187,7 @@ func TestConformance(t *testing.T) {
 		Project:      "minkgw",
 		URL:          "https://github.com/minkgw/minkgw",
 		Version:      version,
-		Contact:      []string{"@minkgw"},
+		Contact:      []string{"@vicaya"},
 	}
 
 	// Test isolation: give the controller time to process deletions between
@@ -197,6 +197,20 @@ func TestConformance(t *testing.T) {
 
 	// Enable report generation for potential upstream submission
 	opts.ReportOutputPath = "./conformance-report.yaml"
+
+	// TODO(gateway-api v1.8): set Implementation.SecurityContact directly once
+	// sigs.k8s.io/gateway-api/conformance includes the SecurityContact field.
+	// Registered before RunConformanceWithOptions so Go's LIFO t.Cleanup order
+	// runs this after the suite writes opts.ReportOutputPath.
+	const securityContact = "security@skyc2.com"
+	t.Cleanup(func() {
+		if err := injectReportSecurityContact(opts.ReportOutputPath, securityContact); err != nil {
+			if errors.Is(err, os.ErrNotExist) && t.Failed() {
+				return
+			}
+			t.Errorf("failed to inject securityContact into %s: %v", opts.ReportOutputPath, err)
+		}
+	})
 
 	conformance.RunConformanceWithOptions(t, opts)
 }
