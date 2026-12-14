@@ -328,20 +328,35 @@ impl PruneReaders {
         pruned + pruned_gc
     }
 
-    /// Execute queued single-key LKG Secret deletions after rechecking reflector
-    /// state plus live API server ownership and `resourceVersion`. Failed cleanups
-    /// remain in `store.pending_lkg_cleanups` for retry on subsequent cycles.
+    /// Live eligibility check shared between pre-GET screening and pre-PATCH re-verification.
+    fn is_lkg_cleanup_eligible(&self, store: &ConfigStore, class_name: &str) -> bool {
+        !self
+            .gateway_classes
+            .state()
+            .iter()
+            .any(|gc| gc.name_any() == class_name)
+            && !self
+                .gateways
+                .state()
+                .iter()
+                .any(|gw| gw.spec.gateway_class_name == class_name)
+            && !store
+                .gateway_classes
+                .get(class_name)
+                .is_some_and(|gc| !gc.deleted)
+            && !store.has_gateways_for_class(class_name)
+    }
+
+    /// Execute queued single-key LKG Secret deletions after checking reflector,
+    /// store, and current-request eligibility both before API reads and immediately
+    /// before patching `minkgw-tls-policy-lkg`, while verifying live API server
+    /// ownership and `resourceVersion`. Failed cleanups remain in
+    /// `store.pending_lkg_cleanups` for retry on subsequent cycles.
     pub async fn drain_pending_lkg_cleanups(
         &self,
         client: &kube::Client,
         store: &ConfigStore,
     ) -> usize {
-        let live_gc: HashSet<String> = self
-            .gateway_classes
-            .state()
-            .iter()
-            .map(|gc| gc.name_any())
-            .collect();
         let entries: Vec<(String, crate::store::PendingLkgCleanup)> = store
             .pending_lkg_cleanups
             .iter()
@@ -349,21 +364,12 @@ impl PruneReaders {
             .collect();
         let mut deleted = 0;
         for (class_name, req) in entries {
-            let referenced = self
-                .gateways
-                .state()
-                .iter()
-                .any(|gw| gw.spec.gateway_class_name == class_name)
-                || store.has_gateways_for_class(&class_name);
-            if live_gc.contains(&class_name) || referenced {
-                store.pending_lkg_cleanups.remove(&class_name);
-                continue;
-            }
-            match crate::reconcilers::gateway_class::cleanup_pending_lkg_entry(
+            match crate::reconcilers::gateway_class::cleanup_pending_lkg_entry_with_check(
                 client,
                 store,
                 &class_name,
                 &req,
+                || self.is_lkg_cleanup_eligible(store, &class_name),
             )
             .await
             {
@@ -860,17 +866,27 @@ mod tests {
             ])));
         let server_rv = StdArc::new(AtomicUsize::new(10));
         let fail_next_patch = StdArc::new(std::sync::atomic::AtomicBool::new(false));
+        let patch_count = StdArc::new(AtomicUsize::new(0));
         let patch_rv_seen: StdArc<Mutex<Option<String>>> = StdArc::new(Mutex::new(None));
+        struct GcGetHook {
+            entered: tokio::sync::oneshot::Sender<()>,
+            release: tokio::sync::oneshot::Receiver<()>,
+        }
+        let gc_get_hook: StdArc<Mutex<Option<GcGetHook>>> = StdArc::new(Mutex::new(None));
 
         let data_srv = StdArc::clone(&server_data);
         let rv_srv = StdArc::clone(&server_rv);
         let fail_srv = StdArc::clone(&fail_next_patch);
+        let patch_count_srv = StdArc::clone(&patch_count);
         let rv_seen_srv = StdArc::clone(&patch_rv_seen);
+        let gc_hook_srv = StdArc::clone(&gc_get_hook);
         let svc = tower::service_fn(move |req: http::Request<Body>| {
             let data = StdArc::clone(&data_srv);
             let rv = StdArc::clone(&rv_srv);
             let fail = StdArc::clone(&fail_srv);
+            let patch_count = StdArc::clone(&patch_count_srv);
             let rv_seen = StdArc::clone(&rv_seen_srv);
+            let gc_hook = StdArc::clone(&gc_hook_srv);
             async move {
                 let method = req.method().clone();
                 let path = req.uri().path().to_string();
@@ -908,6 +924,7 @@ mod tests {
                     )
                     && method == http::Method::PATCH
                 {
+                    patch_count.fetch_add(1, Ordering::SeqCst);
                     if fail.swap(false, Ordering::SeqCst) {
                         return Ok(http::Response::builder()
                             .status(500)
@@ -963,6 +980,11 @@ mod tests {
                 if path == "/apis/gateway.networking.k8s.io/v1/gatewayclasses/cls-orphan"
                     && method == http::Method::GET
                 {
+                    let hook = gc_hook.lock().unwrap().take();
+                    if let Some(GcGetHook { entered, release }) = hook {
+                        let _ = entered.send(());
+                        let _ = release.await;
+                    }
                     return Ok(http::Response::builder()
                         .status(404)
                         .header("content-type", "application/json")
@@ -995,7 +1017,7 @@ mod tests {
         }))
         .unwrap();
         crate::reconcilers::secret::reconcile_inner(&lkg_sec, &store).unwrap();
-        mark_writer_ready(&mut writers.gateway_class, &[live_gc]);
+        mark_writer_ready(&mut writers.gateway_class, std::slice::from_ref(&live_gc));
         mark_writer_ready(&mut writers.secret, &[lkg_sec]);
         mark_writer_ready(&mut writers.gateway, &[]);
 
@@ -1017,13 +1039,118 @@ mod tests {
             "spec": { "gatewayClassName": "cls-orphan", "listeners": [] }
         }))
         .unwrap();
-        mark_writer_ready(&mut writers.gateway, &[gw_reappeared]);
+        mark_writer_ready(&mut writers.gateway, std::slice::from_ref(&gw_reappeared));
         assert_eq!(readers.drain_pending_lkg_cleanups(&client, &store).await, 0);
+        assert_eq!(patch_count.load(Ordering::SeqCst), 0);
         assert!(!store.pending_lkg_cleanups.contains_key("cls-orphan"));
         assert!(server_data.lock().unwrap().contains_key("cls-orphan"));
 
-        // 3. After Gateway disappears again, prune re-queues, transient 500 retains queue entry, and retry deletes it.
+        // 2b. Mid-drain Gateway reappearance after Secret GET / during GatewayClass GET (mock GET still returns 404)
+        //     must recheck reflectors before PATCH, abort with 0 deletions and 0 PATCHes, and keep the key.
         mark_writer_ready(&mut writers.gateway, &[]);
+        readers.prune_with_lkg_ns(&store, lkg_ns);
+        assert!(store.pending_lkg_cleanups.contains_key("cls-orphan"));
+        {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            *gc_get_hook.lock().unwrap() = Some(GcGetHook {
+                entered: entered_tx,
+                release: release_rx,
+            });
+            let (deleted, ()) =
+                tokio::join!(readers.drain_pending_lkg_cleanups(&client, &store), async {
+                    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+                        .await
+                        .expect("drain must reach GatewayClass GET")
+                        .unwrap();
+                    mark_writer_ready(&mut writers.gateway, std::slice::from_ref(&gw_reappeared));
+                    assert!(
+                        readers
+                            .gateways
+                            .state()
+                            .iter()
+                            .any(|gw| gw.spec.gateway_class_name == "cls-orphan")
+                    );
+                    let _ = release_tx.send(());
+                });
+            assert_eq!(deleted, 0);
+        }
+        assert_eq!(patch_count.load(Ordering::SeqCst), 0);
+        assert!(!store.pending_lkg_cleanups.contains_key("cls-orphan"));
+        assert!(server_data.lock().unwrap().contains_key("cls-orphan"));
+
+        // 2c. Mid-drain GatewayClass reappearance in reflector while mock GET returns 404 must abort before PATCH.
+        mark_writer_ready(&mut writers.gateway, &[]);
+        readers.prune_with_lkg_ns(&store, lkg_ns);
+        let recreated_gc: GatewayClass = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GatewayClass",
+            "metadata": { "name": "cls-orphan", "generation": 2 },
+            "spec": { "controllerName": crate::reconcilers::CONTROLLER_NAME }
+        }))
+        .unwrap();
+        {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            *gc_get_hook.lock().unwrap() = Some(GcGetHook {
+                entered: entered_tx,
+                release: release_rx,
+            });
+            let (deleted, ()) =
+                tokio::join!(readers.drain_pending_lkg_cleanups(&client, &store), async {
+                    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+                        .await
+                        .expect("drain must reach GatewayClass GET")
+                        .unwrap();
+                    mark_writer_ready(&mut writers.gateway_class, &[live_gc.clone(), recreated_gc]);
+                    let _ = release_tx.send(());
+                });
+            assert_eq!(deleted, 0);
+        }
+        assert_eq!(patch_count.load(Ordering::SeqCst), 0);
+        assert!(!store.pending_lkg_cleanups.contains_key("cls-orphan"));
+        assert!(server_data.lock().unwrap().contains_key("cls-orphan"));
+
+        // 2d. Mid-drain superseded cleanup request aborts without PATCH and preserves the newer request.
+        mark_writer_ready(&mut writers.gateway_class, &[live_gc]);
+        readers.prune_with_lkg_ns(&store, lkg_ns);
+        let newer_req = crate::store::PendingLkgCleanup {
+            lkg_namespace: lkg_ns.to_string(),
+            expected_bytes: queued.expected_bytes.clone(),
+            observed_secret_rv: Some("11".into()),
+        };
+        {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            *gc_get_hook.lock().unwrap() = Some(GcGetHook {
+                entered: entered_tx,
+                release: release_rx,
+            });
+            let (deleted, ()) =
+                tokio::join!(readers.drain_pending_lkg_cleanups(&client, &store), async {
+                    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+                        .await
+                        .expect("drain must reach GatewayClass GET")
+                        .unwrap();
+                    store
+                        .pending_lkg_cleanups
+                        .insert("cls-orphan".into(), newer_req.clone());
+                    let _ = release_tx.send(());
+                });
+            assert_eq!(deleted, 0);
+        }
+        assert_eq!(patch_count.load(Ordering::SeqCst), 0);
+        assert!(server_data.lock().unwrap().contains_key("cls-orphan"));
+        assert_eq!(
+            store
+                .pending_lkg_cleanups
+                .get("cls-orphan")
+                .as_deref()
+                .cloned(),
+            Some(newer_req)
+        );
+
+        // 3. Prune normalizes queue, transient 500 retains queue entry, and retry deletes it with CAS RV.
         readers.prune_with_lkg_ns(&store, lkg_ns);
         assert!(store.pending_lkg_cleanups.contains_key("cls-orphan"));
 

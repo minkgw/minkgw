@@ -950,24 +950,60 @@ pub enum LkgCleanupOutcome {
     Aborted,
 }
 
+fn cleanup_request_is_current_and_store_eligible(
+    store: &ConfigStore,
+    class_name: &str,
+    req: &PendingLkgCleanup,
+) -> bool {
+    store
+        .pending_lkg_cleanups
+        .get(class_name)
+        .is_some_and(|cur| *cur == *req)
+        && !store
+            .gateway_classes
+            .get(class_name)
+            .is_some_and(|gc| !gc.deleted)
+        && !store.has_gateways_for_class(class_name)
+}
+
+fn clear_pending_if_current(store: &ConfigStore, class_name: &str, req: &PendingLkgCleanup) {
+    store
+        .pending_lkg_cleanups
+        .remove_if(class_name, |_, cur| cur == req);
+}
+
 /// Verify live `GatewayClass` ownership, `Gateway` absence, and record/Secret
 /// `resourceVersion` before deleting only `class_name` from `minkgw-tls-policy-lkg`.
-/// Aborts without touching the Secret if the class or a referencing Gateway
-/// reappeared or if the record changed concurrently; preserves `store.pending_lkg_cleanups`
-/// on transient API errors or `409 Conflict` so cleanup remains retryable.
+/// Delegates to [`cleanup_pending_lkg_entry_with_check`] with store/request checks only.
 pub async fn cleanup_pending_lkg_entry(
     client: &kube::Client,
     store: &ConfigStore,
     class_name: &str,
     req: &PendingLkgCleanup,
 ) -> Result<LkgCleanupOutcome, kube::Error> {
-    if store
-        .gateway_classes
-        .get(class_name)
-        .is_some_and(|gc| !gc.deleted)
-        || store.has_gateways_for_class(class_name)
-    {
-        store.pending_lkg_cleanups.remove(class_name);
+    cleanup_pending_lkg_entry_with_check(client, store, class_name, req, || true).await
+}
+
+/// Verify `still_eligible()`, store state, and request currency **both** before API reads
+/// and immediately before patching `minkgw-tls-policy-lkg`, while verifying live
+/// `GatewayClass` ownership and record/Secret `resourceVersion`. Preserves `req` in
+/// `store.pending_lkg_cleanups` on transient API errors or `409 Conflict` so cleanup remains retryable.
+pub async fn cleanup_pending_lkg_entry_with_check<F>(
+    client: &kube::Client,
+    store: &ConfigStore,
+    class_name: &str,
+    req: &PendingLkgCleanup,
+    still_eligible: F,
+) -> Result<LkgCleanupOutcome, kube::Error>
+where
+    F: Fn() -> bool,
+{
+    let is_eligible = || {
+        cleanup_request_is_current_and_store_eligible(store, class_name, req) && still_eligible()
+    };
+
+    if !is_eligible() {
+        clear_pending_if_current(store, class_name, req);
         return Ok(LkgCleanupOutcome::Aborted);
     }
 
@@ -989,8 +1025,12 @@ pub async fn cleanup_pending_lkg_entry(
 
     let live_rv = match live_secret {
         None => {
+            if !is_eligible() {
+                clear_pending_if_current(store, class_name, req);
+                return Ok(LkgCleanupOutcome::Aborted);
+            }
             mirror_lkg_cache_remove(store, &req.lkg_namespace, class_name);
-            store.pending_lkg_cleanups.remove(class_name);
+            clear_pending_if_current(store, class_name, req);
             return Ok(LkgCleanupOutcome::Deleted);
         }
         Some(ref secret) => {
@@ -1001,13 +1041,17 @@ pub async fn cleanup_pending_lkg_entry(
                 .and_then(|d| d.get(&entry_key))
                 .map(|b| b.0.as_slice());
             let Some(bytes) = current_bytes else {
+                if !is_eligible() {
+                    clear_pending_if_current(store, class_name, req);
+                    return Ok(LkgCleanupOutcome::Aborted);
+                }
                 mirror_lkg_cache_remove(store, &req.lkg_namespace, class_name);
-                store.pending_lkg_cleanups.remove(class_name);
+                clear_pending_if_current(store, class_name, req);
                 return Ok(LkgCleanupOutcome::Deleted);
             };
             if let Some(ref exp) = req.expected_bytes {
                 if bytes != exp.as_slice() {
-                    store.pending_lkg_cleanups.remove(class_name);
+                    clear_pending_if_current(store, class_name, req);
                     return Ok(LkgCleanupOutcome::Aborted);
                 }
             } else {
@@ -1016,7 +1060,7 @@ pub async fn cleanup_pending_lkg_entry(
                     .and_then(|s| tls_policy::parse_lkg_record(s, class_name).ok())
                     .is_some()
                 {
-                    store.pending_lkg_cleanups.remove(class_name);
+                    clear_pending_if_current(store, class_name, req);
                     return Ok(LkgCleanupOutcome::Aborted);
                 }
                 if req.observed_secret_rv.is_some()
@@ -1045,17 +1089,12 @@ pub async fn cleanup_pending_lkg_entry(
     if let Some(ref gc) = live_gc
         && gc.spec.controller_name == CONTROLLER_NAME
     {
-        store.pending_lkg_cleanups.remove(class_name);
+        clear_pending_if_current(store, class_name, req);
         return Ok(LkgCleanupOutcome::Aborted);
     }
 
-    if store
-        .gateway_classes
-        .get(class_name)
-        .is_some_and(|gc| !gc.deleted)
-        || store.has_gateways_for_class(class_name)
-    {
-        store.pending_lkg_cleanups.remove(class_name);
+    if !is_eligible() {
+        clear_pending_if_current(store, class_name, req);
         return Ok(LkgCleanupOutcome::Aborted);
     }
 
@@ -1072,7 +1111,7 @@ pub async fn cleanup_pending_lkg_entry(
     }
 
     mirror_lkg_cache_remove(store, &req.lkg_namespace, class_name);
-    store.pending_lkg_cleanups.remove(class_name);
+    clear_pending_if_current(store, class_name, req);
     Ok(LkgCleanupOutcome::Deleted)
 }
 
@@ -2026,6 +2065,9 @@ mod tests {
             .remove("mip2-churn");
 
         // 5d. Concurrent record modification (newer cm_rv) aborts cleanup rather than deleting newer entry.
+        store
+            .pending_lkg_cleanups
+            .insert("mip2-churn".into(), queued_req.clone());
         let newer_record_bytes = serde_json::to_vec(&crate::tls_policy::LkgPolicyRecord {
             version: crate::tls_policy::LkgPolicyRecord::CURRENT_VERSION,
             gateway_class: "mip2-churn".into(),
@@ -2054,12 +2096,15 @@ mod tests {
             "mip2-churn".into(),
             serde_json::to_value(ByteString(newer_record_bytes)).unwrap(),
         );
+        let writes_before_mismatch = secret_writes.load(Ordering::SeqCst);
         assert_eq!(
             cleanup_pending_lkg_entry(&ctx.client, &store, "mip2-churn", &queued_req)
                 .await
                 .unwrap(),
             LkgCleanupOutcome::Aborted
         );
+        assert_eq!(secret_writes.load(Ordering::SeqCst), writes_before_mismatch);
+        assert!(!store.pending_lkg_cleanups.contains_key("mip2-churn"));
         assert!(
             secret_data
                 .lock()
@@ -2069,13 +2114,41 @@ mod tests {
                 .contains_key("mip2-churn")
         );
 
-        // 5e. Clean CAS cleanup deletes ONLY `mip2-churn` and preserves `mip2-sibling`.
+        // 5d-bis. A cancelled or superseded request aborts with zero PATCHes and leaves newer requests intact.
         secret_data
             .lock()
             .unwrap()
             .as_mut()
             .unwrap()
             .insert("mip2-churn".into(), saved_old_val);
+        let newer_req = PendingLkgCleanup {
+            observed_secret_rv: Some("newer-rv".into()),
+            ..queued_req.clone()
+        };
+        store
+            .pending_lkg_cleanups
+            .insert("mip2-churn".into(), newer_req.clone());
+        let writes_before_superseded = secret_writes.load(Ordering::SeqCst);
+        assert_eq!(
+            cleanup_pending_lkg_entry(&ctx.client, &store, "mip2-churn", &queued_req)
+                .await
+                .unwrap(),
+            LkgCleanupOutcome::Aborted
+        );
+        assert_eq!(
+            secret_writes.load(Ordering::SeqCst),
+            writes_before_superseded
+        );
+        assert_eq!(
+            store
+                .pending_lkg_cleanups
+                .get("mip2-churn")
+                .as_deref()
+                .cloned(),
+            Some(newer_req)
+        );
+
+        // 5e. Clean CAS cleanup deletes ONLY `mip2-churn` and preserves `mip2-sibling`.
         store
             .pending_lkg_cleanups
             .insert("mip2-churn".into(), queued_req);
