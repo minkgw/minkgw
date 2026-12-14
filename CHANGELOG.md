@@ -9,17 +9,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > **Upgrade notes (`0.6.0` → `0.7.0`):** Config stream `SCHEMA_VERSION` stays `3.0.0`. No Helm schema breaking changes; existing `Gateway` resources without `spec.addresses` keep dynamic address assignment unchanged.
 
 ### Added
-- Support Gateway API `v1.7.0` `GatewayStaticAddresses` (Standard extended feature), bringing full Gateway API `v1.7.0` conformance to **147/147** tests across `HTTP` (`40/64`), `GRPC` (`17/13`), `TLS` (`21/18`), `TCP` (`20/11`), and `UDP` (`21/11`).
-- Add `dataplane.service.loadBalancerIpAnnotation` (`MINKGW_DATAPLANE_SERVICE_LB_IP_ANNOTATION`) Helm value and controller option to populate bare-metal `LoadBalancer` IP annotations (comma-joined static IPs) alongside `Service.spec.loadBalancerIP`.
+- Support Gateway API `v1.7.0` `GatewayStaticAddresses` (Standard extended feature), bringing full Gateway API `v1.7.0` conformance to **147/147** tests across all five profiles (core + extended: `HTTP` `40 + 64`, `GRPC` `17 + 13`, `TLS` `21 + 18`, `TCP` `20 + 11`, and `UDP` `21 + 11`).
+- Add `dataplane.service.loadBalancerIpAnnotation` (`MINKGW_DATAPLANE_SERVICE_LB_IP_ANNOTATION`) Helm value and controller option for bare-metal `LoadBalancer` Services: set it to send static IPs as a comma-separated list in the provider's Service annotation (leaving `Service.spec.loadBalancerIP` unset), or leave it empty to request a single IP through `Service.spec.loadBalancerIP`.
 - Validate requested static IP addresses for `ClusterIP`/`NodePort` dataplane Services via pre-check and two-phase create/Server-Side Apply replacement that preserves `nodePort`s when possible and refuses to overwrite unowned Services (`Programmed=False` / `AddressNotUsable`).
 
 ### Changed
 - Extract dataplane `Service` lifecycle management and `PendingDeletion`/`RestoredBackoff` tracking into `provisioner/service_lifecycle` with dedicated watch-loop regression coverage.
 
 ### Fixed
-- Strip RFC 9110 §7.6.1 hop-by-hop headers in the dataplane (`strip_hop_by_hop_headers`, preserving `Upgrade` on HTTP/1 upgrades, `TE: trailers` on HTTP/2/gRPC, and synthesized `413` `Connection: close`) so upstream HTTP/1.1 keep-alive connection pool reuse works reliably.
+- Strip RFC 9110 §7.6.1 hop-by-hop headers for the primary backend in the dataplane (`strip_hop_by_hop_headers`, preserving `Upgrade` on HTTP/1 upgrades, `TE: trailers` on HTTP/2/gRPC, and synthesized `413` `Connection: close`; mirrored requests are not filtered) so upstream HTTP/1.1 keep-alive connection pool reuse works reliably.
 - Include SNI hostname in `UpstreamTls::key` and `UpstreamTarget::tls_key` so different `BackendTLSPolicy`/`upstream_sni` targets remain isolated per connection pool shard.
-- Isolate HA upgrade e2e Scenario 1a and steady-state load checks into disjoint `IP_LOCAL_PORT_RANGE` windows to eliminate conntrack source-port reuse flakes, and fix `_dump_namespace_diagnostics` `ss` filter syntax.
+- Isolate HA upgrade e2e Scenario 1a and steady-state load checks into disjoint `IP_LOCAL_PORT_RANGE` windows on supported Linux IPv4 sockets to eliminate conntrack source-port reuse flakes, and fix `_dump_namespace_diagnostics` `ss` filter syntax.
 
 ## [0.6.0] - 2026-12-08
 
