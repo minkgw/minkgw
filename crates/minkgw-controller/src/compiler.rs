@@ -11134,6 +11134,7 @@ mod tests {
             GatewayClassState {
                 accepted: true,
                 generation: 1,
+                deleted: false,
                 policy_state: GatewayClassPolicyState::Active {
                     policy: active_policy.clone(),
                     cm_namespace: "minkgw".into(),
@@ -11147,6 +11148,7 @@ mod tests {
             GatewayClassState {
                 accepted: true,
                 generation: 1,
+                deleted: false,
                 policy_state: GatewayClassPolicyState::Default,
             },
         );
@@ -11381,6 +11383,24 @@ mod tests {
         assert_eq!(scoped_deleted.tls_passthrough_routes.len(), 1);
         assert_eq!(scoped_deleted.gateway_tls_crypto_policies.len(), 1);
 
+        // If the LKG Secret later disappears while Gateways still reference the deleted class,
+        // `on_deleted` retains the in-memory policy rather than dropping enforcement.
+        let lkg_secret_key = NamespacedName {
+            namespace: lkg_ns.clone(),
+            name: crate::tls_policy::LKG_SECRET_NAME.into(),
+        };
+        assert!(store.evict_secret(&lkg_secret_key));
+        crate::reconcilers::gateway_class::on_deleted(&store, "hardened", &lkg_ns);
+        let hardened_gc = store.gateway_classes.get("hardened").unwrap();
+        assert!(hardened_gc.deleted);
+        drop(hardened_gc);
+        let (cfg_missing_lkg, withheld_missing_lkg) = compile_config_with_withheld(&store);
+        assert!(withheld_missing_lkg.is_empty());
+        let scoped_missing_lkg = scope_config(&cfg_missing_lkg, "infra", "gw-hardened");
+        assert_eq!(scoped_missing_lkg.listeners.len(), 2);
+        assert_eq!(scoped_missing_lkg.tls_passthrough_routes.len(), 1);
+        assert_eq!(scoped_missing_lkg.gateway_tls_crypto_policies.len(), 1);
+
         // Foreign controller takeover releases gw-hardened and attached ListenerSets cleanly
         // while keeping gw-default intact.
         store.listener_sets.insert(
@@ -11437,5 +11457,63 @@ mod tests {
         assert!(scoped_foreign.gateway_tls_crypto_policies.is_empty());
         let scoped_default_after = scope_config(&cfg_foreign, "infra", "gw-default");
         assert_eq!(scoped_default_after.listeners.len(), 1);
+
+        // Deleted Unresolved class whose LKG Secret subsequently disappears continues withholding updates.
+        store.secrets.insert(
+            lkg_secret_key.clone(),
+            SecretState {
+                data: HashMap::from([("corrupt-deleted".into(), "{corrupt-json".into())]),
+            },
+        );
+        crate::reconcilers::gateway_class::synthesize_deleted_class_lkg_states(
+            &store,
+            &std::collections::HashSet::new(),
+            &lkg_ns,
+        );
+        let gw_corrupt_key = NamespacedName {
+            namespace: "infra".into(),
+            name: "gw-corrupt".into(),
+        };
+        store.gateways.insert(
+            gw_corrupt_key.clone(),
+            GatewayState {
+                name: "gw-corrupt".into(),
+                namespace: "infra".into(),
+                gateway_class_name: "corrupt-deleted".into(),
+                listeners: vec![ListenerState {
+                    name: "http".into(),
+                    port: 80,
+                    protocol: "HTTP".into(),
+                    hostname: None,
+                    accepted: true,
+                    conflicted: false,
+                    resolved_refs: true,
+                    allowed_routes: AllowedRoutesState {
+                        namespaces_from: "Same".into(),
+                        namespace_selector: None,
+                    },
+                    tls_cert_refs: vec![],
+                    tls_mode: None,
+                    external_auth_filters: vec![],
+                    tls_cert_blocked: false,
+                }],
+                generation: 1,
+                ..Default::default()
+            },
+        );
+        assert!(store.evict_secret(&lkg_secret_key));
+        crate::reconcilers::gateway_class::on_deleted(&store, "corrupt-deleted", &lkg_ns);
+        let corrupt_gc = store.gateway_classes.get("corrupt-deleted").unwrap();
+        assert!(corrupt_gc.deleted);
+        assert!(corrupt_gc.policy_state.is_unresolved());
+        drop(corrupt_gc);
+        let (cfg_corrupt, withheld_corrupt) = compile_config_with_withheld(&store);
+        assert!(withheld_corrupt.contains(&gw_corrupt_key));
+        assert!(store.is_gateway_withheld(&gw_corrupt_key));
+        assert!(
+            scope_config(&cfg_corrupt, "infra", "gw-corrupt")
+                .gateway_tls_crypto_policies
+                .is_empty()
+        );
     }
 }

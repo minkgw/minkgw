@@ -709,6 +709,7 @@ mod tests {
             crate::store::GatewayClassState {
                 accepted: false,
                 generation: 1,
+                deleted: false,
                 policy_state: crate::store::GatewayClassPolicyState::Unresolved {
                     reason: "InvalidLkg".into(),
                     message: "corrupt LKG".into(),
@@ -786,6 +787,7 @@ mod tests {
             crate::store::GatewayClassState {
                 accepted: true,
                 generation: 2,
+                deleted: false,
                 policy_state: crate::store::GatewayClassPolicyState::Active {
                     policy: *audit_policy,
                     cm_namespace: "minkgw".into(),

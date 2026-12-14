@@ -2707,6 +2707,7 @@ mod tests {
             crate::store::GatewayClassState {
                 accepted: true,
                 generation: 1,
+                deleted: false,
                 policy_state: crate::store::GatewayClassPolicyState::Active {
                     policy: enforce_policy,
                     cm_namespace: "minkgw".into(),
@@ -2720,6 +2721,7 @@ mod tests {
             crate::store::GatewayClassState {
                 accepted: true,
                 generation: 1,
+                deleted: false,
                 policy_state: crate::store::GatewayClassPolicyState::Active {
                     policy: audit_policy,
                     cm_namespace: "minkgw".into(),

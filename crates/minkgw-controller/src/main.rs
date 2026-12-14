@@ -210,6 +210,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gc_reader_for_events = gc_ctrl.store();
     let gc_sync = ControllerSync::new("GatewayClass", gc_reader_for_events.clone(), gc_ready, true);
     let gc_lkg_ns_secret = lkg_ns.clone();
+    let gc_store_for_secret = Arc::clone(&ctx.store);
     let gc_lkg_ns_events = lkg_ns.clone();
     let gc_lkg_ns_gone = lkg_ns.clone();
     let gc_ctrl = gc_ctrl
@@ -240,6 +241,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     return Vec::new();
                 }
+                reconcilers::gateway_class::refresh_deleted_classes_from_lkg(
+                    &gc_store_for_secret,
+                    &gc_lkg_ns_secret,
+                );
                 gc_reader_for_secret
                     .state()
                     .iter()
@@ -615,6 +620,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     leader_tasks.push(cm_handle);
     let (secret_ctrl, secret_ready) = controller::<Secret>(&client);
+    let secret_lkg_ns = lkg_ns.clone();
     let (secret_reader, secret_sync, secret_handle) = spawn_shutdown(
         "Secret",
         secret_ctrl,
@@ -622,12 +628,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         reconcile_secret,
         ctx.clone(),
         Some(Arc::new(
-            |store: &ConfigStore, ns: Option<&str>, name: &str| {
+            move |store: &ConfigStore, ns: Option<&str>, name: &str| {
                 let key = NamespacedName {
                     namespace: ns.unwrap_or_default().to_string(),
                     name: name.to_string(),
                 };
-                store.evict_secret(&key)
+                let evicted = store.evict_secret(&key);
+                if evicted
+                    && key.namespace == secret_lkg_ns
+                    && key.name == tls_policy::LKG_SECRET_NAME
+                {
+                    reconcilers::gateway_class::refresh_deleted_classes_from_lkg(
+                        store,
+                        &secret_lkg_ns,
+                    );
+                }
+                evicted
             },
         )),
         leader_shutdown.clone(),

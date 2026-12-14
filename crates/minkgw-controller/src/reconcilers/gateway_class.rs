@@ -183,6 +183,7 @@ pub fn evaluate_gateway_class_with_support(
             state: GatewayClassState {
                 accepted: true,
                 generation,
+                deleted: false,
                 policy_state: GatewayClassPolicyState::Default,
             },
             conditions: vec![
@@ -217,6 +218,7 @@ pub fn evaluate_gateway_class_with_support(
             state: GatewayClassState {
                 accepted: false,
                 generation,
+                deleted: false,
                 policy_state: GatewayClassPolicyState::Unresolved {
                     reason: "WaitingForPolicySync".to_string(),
                     message: "Waiting for ConfigMap and Secret caches to sync".to_string(),
@@ -290,6 +292,7 @@ pub fn evaluate_gateway_class_with_support(
                     state: GatewayClassState {
                         accepted: true,
                         generation,
+                        deleted: false,
                         policy_state: GatewayClassPolicyState::Default,
                     },
                     conditions: vec![
@@ -367,6 +370,7 @@ pub fn evaluate_gateway_class_with_support(
                     state: GatewayClassState {
                         accepted: true,
                         generation,
+                        deleted: false,
                         policy_state: GatewayClassPolicyState::Active {
                             policy: *policy,
                             cm_namespace: cm_ns.to_string(),
@@ -444,6 +448,7 @@ pub fn evaluate_gateway_class_with_support(
         state: GatewayClassState {
             accepted: false,
             generation,
+            deleted: false,
             policy_state: GatewayClassPolicyState::Unresolved {
                 reason: "InvalidParameters".to_string(),
                 message: full_msg.clone(),
@@ -494,7 +499,6 @@ pub fn evaluate_gateway_class_with_support(
                 audit_digest: audit_d,
                 reason: "InvalidParameters".to_string(),
                 message: format!("{err_msg}; {desc}"),
-                deleted_class: false,
             },
             desc,
         )
@@ -520,7 +524,6 @@ pub fn evaluate_gateway_class_with_support(
                             audit_digest: audit_d,
                             reason: "InvalidParameters".to_string(),
                             message: format!("{err_msg}; {desc}"),
-                            deleted_class: false,
                         },
                         desc,
                     )
@@ -549,6 +552,7 @@ pub fn evaluate_gateway_class_with_support(
         state: GatewayClassState {
             accepted: false,
             generation,
+            deleted: false,
             policy_state,
         },
         conditions: vec![
@@ -636,37 +640,49 @@ pub fn release_foreign(store: &ConfigStore, name: &str) -> bool {
     }
 }
 
-fn synthetic_deleted_state_from_raw(
-    raw_lkg: &str,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeletedClassOutcome {
+    Kept { changed: bool },
+    Forgotten,
+    Absent,
+}
+
+fn synthetic_deleted_retained_state(
+    policy: crate::tls_policy::CanonicalTlsPolicy,
+    cm_rv: Option<String>,
+    generation: i64,
+    message: String,
+) -> GatewayClassState {
+    GatewayClassState {
+        accepted: false,
+        generation,
+        deleted: true,
+        policy_state: GatewayClassPolicyState::Retained {
+            enforce_digest: policy.enforce_digest.clone(),
+            audit_digest: policy.audit_digest.clone(),
+            policy: Some(policy),
+            cm_rv,
+            reason: "GatewayClassDeleted".to_string(),
+            message,
+        },
+    }
+}
+
+fn synthetic_deleted_corrupt_json_state(
     name: &str,
     generation: i64,
+    err: &str,
 ) -> GatewayClassState {
-    match tls_policy::parse_lkg_record(raw_lkg, name) {
-        Ok(rec) => GatewayClassState {
-            accepted: false,
-            generation,
-            policy_state: GatewayClassPolicyState::Retained {
-                enforce_digest: rec.policy.enforce_digest.clone(),
-                audit_digest: rec.policy.audit_digest.clone(),
-                policy: Some(rec.policy),
-                cm_rv: Some(rec.cm_rv),
-                reason: "GatewayClassDeleted".to_string(),
-                message: format!(
-                    "GatewayClass '{name}' deleted; retaining LKG policy from {LKG_SECRET_NAME} for existing Gateways"
-                ),
-                deleted_class: true,
-            },
-        },
-        Err(e) => GatewayClassState {
-            accepted: false,
-            generation,
-            policy_state: GatewayClassPolicyState::Unresolved {
-                reason: "InvalidLkgRecord".to_string(),
-                message: format!(
-                    "GatewayClass '{name}' deleted and {LKG_SECRET_NAME} record is corrupt: {e}"
-                ),
-                pre_sync: false,
-            },
+    GatewayClassState {
+        accepted: false,
+        generation,
+        deleted: true,
+        policy_state: GatewayClassPolicyState::Unresolved {
+            reason: "InvalidLkgRecord".to_string(),
+            message: format!(
+                "GatewayClass '{name}' deleted and {LKG_SECRET_NAME} record is corrupt: {err}"
+            ),
+            pre_sync: false,
         },
     }
 }
@@ -675,6 +691,7 @@ fn synthetic_deleted_binary_corrupt_state(name: &str, generation: i64) -> Gatewa
     GatewayClassState {
         accepted: false,
         generation,
+        deleted: true,
         policy_state: GatewayClassPolicyState::Unresolved {
             reason: "InvalidLkgRecord".to_string(),
             message: format!(
@@ -685,29 +702,171 @@ fn synthetic_deleted_binary_corrupt_state(name: &str, generation: i64) -> Gatewa
     }
 }
 
-/// Handle `GatewayClass` deletion: when `<name>` exists in `minkgw-tls-policy-lkg`,
-/// transition to synthetic `Retained { deleted_class: true }` (or `Unresolved` if corrupt)
-/// so existing Gateways keep serving under the retained policy across restarts; otherwise forget.
-pub fn on_deleted(store: &ConfigStore, name: &str, lkg_ns: &str) -> bool {
-    let generation = store
-        .gateway_classes
-        .get(name)
-        .map(|gc| gc.generation)
-        .unwrap_or(0);
+fn synthetic_deleted_missing_lkg_unresolved_state(
+    name: &str,
+    generation: i64,
+) -> GatewayClassState {
+    GatewayClassState {
+        accepted: false,
+        generation,
+        deleted: true,
+        policy_state: GatewayClassPolicyState::Unresolved {
+            reason: "MissingLkgRecord".to_string(),
+            message: format!(
+                "GatewayClass '{name}' deleted and {LKG_SECRET_NAME} record is unavailable; withholding updates"
+            ),
+            pre_sync: false,
+        },
+    }
+}
+
+fn synthetic_deleted_state_from_raw(
+    raw_lkg: &str,
+    name: &str,
+    generation: i64,
+) -> GatewayClassState {
+    match tls_policy::parse_lkg_record(raw_lkg, name) {
+        Ok(rec) => synthetic_deleted_retained_state(
+            rec.policy,
+            Some(rec.cm_rv),
+            generation,
+            format!(
+                "GatewayClass '{name}' deleted; retaining LKG policy from {LKG_SECRET_NAME} for existing Gateways"
+            ),
+        ),
+        Err(e) => synthetic_deleted_corrupt_json_state(name, generation, &e),
+    }
+}
+
+/// Shared deletion decision used by `on_deleted`, LKG Secret updates, and periodic
+/// pruning. Retains an LKG or known in-memory policy (or `Unresolved` withholding
+/// when prior policy is unknown/corrupt) while Gateways still reference the
+/// deleted class; forgets when `authoritative_gateway_ref == Some(false)` or the
+/// class is provably policy-free with no prior unresolved/LKG state.
+pub fn reconcile_deleted_class(
+    store: &ConfigStore,
+    name: &str,
+    lkg_ns: &str,
+    authoritative_gateway_ref: Option<bool>,
+) -> DeletedClassOutcome {
+    if authoritative_gateway_ref == Some(false) {
+        return if forget(store, name) {
+            DeletedClassOutcome::Forgotten
+        } else {
+            DeletedClassOutcome::Absent
+        };
+    }
+
+    let prev = store.gateway_classes.get(name).map(|gc| gc.value().clone());
+    let generation = prev.as_ref().map(|gc| gc.generation).unwrap_or(0);
+    let in_memory_policy = prev.as_ref().and_then(|gc| match &gc.policy_state {
+        GatewayClassPolicyState::Active { policy, cm_rv, .. } => {
+            Some((policy.clone(), Some(cm_rv.clone())))
+        }
+        GatewayClassPolicyState::Retained {
+            policy: Some(policy),
+            cm_rv,
+            ..
+        } => Some((policy.clone(), cm_rv.clone())),
+        _ => None,
+    });
+    let was_unresolved = prev
+        .as_ref()
+        .is_some_and(|gc| gc.policy_state.is_unresolved());
+
     let state = match lkg_lookup(store, lkg_ns, name) {
-        LkgLookup::Present(raw_lkg) => synthetic_deleted_state_from_raw(&raw_lkg, name, generation),
-        LkgLookup::CorruptBinary => synthetic_deleted_binary_corrupt_state(name, generation),
-        LkgLookup::Missing => return forget(store, name),
+        LkgLookup::Present(raw_lkg) => match tls_policy::parse_lkg_record(&raw_lkg, name) {
+            Ok(rec) => synthetic_deleted_retained_state(
+                rec.policy,
+                Some(rec.cm_rv),
+                generation,
+                format!(
+                    "GatewayClass '{name}' deleted; retaining LKG policy from {LKG_SECRET_NAME} for existing Gateways"
+                ),
+            ),
+            Err(e) => {
+                if let Some((policy, cm_rv)) = in_memory_policy {
+                    synthetic_deleted_retained_state(
+                        policy,
+                        cm_rv,
+                        generation,
+                        format!(
+                            "GatewayClass '{name}' deleted; retaining in-memory policy ({LKG_SECRET_NAME} record is corrupt: {e})"
+                        ),
+                    )
+                } else {
+                    synthetic_deleted_corrupt_json_state(name, generation, &e)
+                }
+            }
+        },
+        LkgLookup::CorruptBinary => {
+            if let Some((policy, cm_rv)) = in_memory_policy {
+                synthetic_deleted_retained_state(
+                    policy,
+                    cm_rv,
+                    generation,
+                    format!(
+                        "GatewayClass '{name}' deleted; retaining in-memory policy ({LKG_SECRET_NAME} record contains invalid UTF-8 binary data)"
+                    ),
+                )
+            } else {
+                synthetic_deleted_binary_corrupt_state(name, generation)
+            }
+        }
+        LkgLookup::Missing => {
+            if let Some((policy, cm_rv)) = in_memory_policy {
+                synthetic_deleted_retained_state(
+                    policy,
+                    cm_rv,
+                    generation,
+                    format!(
+                        "GatewayClass '{name}' deleted; retaining in-memory policy ({LKG_SECRET_NAME} entry missing)"
+                    ),
+                )
+            } else if was_unresolved {
+                synthetic_deleted_missing_lkg_unresolved_state(name, generation)
+            } else {
+                return if forget(store, name) {
+                    DeletedClassOutcome::Forgotten
+                } else {
+                    DeletedClassOutcome::Absent
+                };
+            }
+        }
     };
+
     let changed = store.insert_and_notify(&store.gateway_classes, name.to_string(), state);
     store.mark_unresolved_gateways();
     if changed {
         store.publish(Event::GatewayClass(name.to_string()));
     }
-    changed
+    DeletedClassOutcome::Kept { changed }
 }
 
-/// Stage 0.5 startup hook: synthesize `Retained { deleted_class: true }` (or `Unresolved`) entries
+/// Handle `GatewayClass` deletion: when `<name>` has an LKG entry, a retained
+/// in-memory policy, or unresolved recovery state, keep `GatewayClassState { deleted: true }`
+/// so existing Gateways keep serving (or withhold updates safely); otherwise forget.
+pub fn on_deleted(store: &ConfigStore, name: &str, lkg_ns: &str) -> bool {
+    matches!(
+        reconcile_deleted_class(store, name, lkg_ns, None),
+        DeletedClassOutcome::Kept { changed: true } | DeletedClassOutcome::Forgotten
+    )
+}
+
+/// Re-evaluate all already-deleted classes in `store` after an LKG Secret change or eviction.
+pub fn refresh_deleted_classes_from_lkg(store: &ConfigStore, lkg_ns: &str) {
+    let deleted_names: Vec<String> = store
+        .gateway_classes
+        .iter()
+        .filter(|e| e.value().deleted)
+        .map(|e| e.key().clone())
+        .collect();
+    for name in deleted_names {
+        on_deleted(store, &name, lkg_ns);
+    }
+}
+
+/// Stage 0.5 startup hook: synthesize `deleted: true` entries (`Retained` or `Unresolved`)
 /// for any `<class>` present in `minkgw-tls-policy-lkg` whose `GatewayClass`
 /// is absent from `live_gc_names`.
 pub fn synthesize_deleted_class_lkg_states(
@@ -1453,11 +1612,11 @@ mod tests {
             .gateway_classes
             .get(&long_class)
             .expect("253-char deleted GatewayClass must be synthesized from raw LKG key");
+        assert!(long_state.deleted);
         assert!(matches!(
             &long_state.policy_state,
             GatewayClassPolicyState::Retained {
                 policy: Some(_),
-                deleted_class: true,
                 cm_rv: Some(rv),
                 ..
             } if rv == "99"
@@ -1476,6 +1635,7 @@ mod tests {
             GatewayClassState {
                 accepted: true,
                 generation: 1,
+                deleted: false,
                 policy_state: GatewayClassPolicyState::Default,
             },
         );
@@ -1592,6 +1752,7 @@ mod tests {
             GatewayClassState {
                 accepted: true,
                 generation: 1,
+                deleted: false,
                 policy_state: GatewayClassPolicyState::Default,
             },
         );
@@ -1637,12 +1798,12 @@ mod tests {
         let eval_retained =
             evaluate_gateway_class_with_support(&gc, &store, "minkgw-guard-ns", true).unwrap();
         assert!(!eval_retained.state.accepted);
+        assert!(!eval_retained.state.deleted);
         assert!(matches!(
             &eval_retained.state.policy_state,
             GatewayClassPolicyState::Retained {
                 policy: Some(p),
                 cm_rv: Some(rv),
-                deleted_class: false,
                 ..
             } if p.enforce_digest == expected_enforce_digest && rv == "7"
         ));

@@ -225,13 +225,11 @@ impl PruneReaders {
             |key| store.evict_config_map(key),
         );
 
-        // GatewayClass is cluster-scoped and keyed by name. Preserve LKG-backed
-        // deleted-class entries while live Gateways still reference them.
+        // GatewayClass is cluster-scoped and keyed by name. Share deleted-class
+        // retention/withholding/cleanup with on_deleted so missing or corrupt
+        // LKG Secret state never drops in-memory policy or safety withholding
+        // while Gateways still reference the class.
         let lkg_ns = crate::tls_policy::controller_namespace();
-        let lkg_secret_key = NamespacedName {
-            namespace: lkg_ns.clone(),
-            name: crate::tls_policy::LKG_SECRET_NAME.to_string(),
-        };
         let live_gc: HashSet<String> = self
             .gateway_classes
             .state()
@@ -246,31 +244,21 @@ impl PruneReaders {
             .collect();
         let mut pruned_gc = 0;
         for key in &stale {
-            let entry_key = crate::tls_policy::lkg_entry_key(key);
-            let has_lkg = store
-                .secrets
-                .get(&lkg_secret_key)
-                .is_some_and(|s| s.data.contains_key(&entry_key))
-                || store
-                    .secret_invalid_utf8_keys
-                    .get(&lkg_secret_key)
-                    .is_some_and(|s| s.contains(&entry_key));
-            let referenced_by_live_gw = self
+            let referenced_by_gateway = self
                 .gateways
                 .state()
                 .iter()
-                .any(|gw| gw.spec.gateway_class_name == *key);
-            if has_lkg && referenced_by_live_gw {
-                if store
-                    .gateway_classes
-                    .get(key)
-                    .is_none_or(|gc| !gc.policy_state.is_deleted_class())
-                {
-                    crate::reconcilers::gateway_class::on_deleted(store, key, &lkg_ns);
-                }
-                continue;
-            }
-            if crate::reconcilers::gateway_class::forget(store, key) {
+                .any(|gw| gw.spec.gateway_class_name == *key)
+                || store.has_gateways_for_class(key);
+            if matches!(
+                crate::reconcilers::gateway_class::reconcile_deleted_class(
+                    store,
+                    key,
+                    &lkg_ns,
+                    Some(referenced_by_gateway),
+                ),
+                crate::reconcilers::gateway_class::DeletedClassOutcome::Forgotten
+            ) {
                 pruned_gc += 1;
                 log::info!("pruned stale GatewayClass {key} from store");
             }
@@ -525,5 +513,159 @@ mod tests {
         assert_eq!(pruned, 1);
         assert!(!store.secrets.contains_key(&stale_key));
         assert!(store.grpc_routes.contains_key(&stale_key));
+    }
+
+    #[test]
+    fn mip0002_prune_preserves_deleted_class_when_lkg_secret_disappears_while_referenced() {
+        let store = ConfigStore::new();
+        let (mut writers, syncs) = TestWriters::new();
+        let readers = PruneReaders {
+            http_routes: writers.http_route.as_reader(),
+            gateways: writers.gateway.as_reader(),
+            listener_sets: writers.listener_set.as_reader(),
+            reference_grants: writers.reference_grant.as_reader(),
+            grpc_routes: writers.grpc_route.as_reader(),
+            tls_routes: writers.tls_route.as_reader(),
+            tcp_routes: writers.tcp_route.as_reader(),
+            udp_routes: writers.udp_route.as_reader(),
+            backend_tls_policies: writers.backend_tls_policy.as_reader(),
+            endpoint_slices: writers.endpoint_slice.as_reader(),
+            secrets: writers.secret.as_reader(),
+            config_maps: writers.config_map.as_reader(),
+            gateway_classes: writers.gateway_class.as_reader(),
+            http_route_ready: syncs.http_route.reflector_ready(),
+            gateway_ready: syncs.gateway.reflector_ready(),
+            listener_set_ready: syncs.listener_set.reflector_ready(),
+            reference_grant_ready: syncs.reference_grant.reflector_ready(),
+            grpc_route_ready: syncs.grpc_route.reflector_ready(),
+            tls_route_ready: syncs.tls_route.reflector_ready(),
+            tcp_route_ready: syncs.tcp_route.reflector_ready(),
+            udp_route_ready: syncs.udp_route.reflector_ready(),
+            backend_tls_policy_ready: syncs.backend_tls_policy.reflector_ready(),
+            endpoint_slice_ready: syncs.endpoint_slice.reflector_ready(),
+            secret_ready: syncs.secret.reflector_ready(),
+            config_map_ready: syncs.config_map.reflector_ready(),
+            gateway_class_ready: syncs.gateway_class.reflector_ready(),
+        };
+
+        let crate::tls_policy::ValidatedTlsPolicy::Active(policy) =
+            crate::tls_policy::validate_tls_policy_yaml(
+                "audit:\n  blockedKeyAlgorithms: [P-256]\n",
+            )
+            .unwrap()
+        else {
+            panic!("expected Active policy");
+        };
+
+        // Deleted retained class + deleted Unresolved class, with NO LKG Secret in reflector or store.
+        store.gateway_classes.insert(
+            "cls-del-ret".into(),
+            crate::store::GatewayClassState {
+                accepted: false,
+                generation: 1,
+                deleted: true,
+                policy_state: crate::store::GatewayClassPolicyState::Retained {
+                    enforce_digest: policy.enforce_digest.clone(),
+                    audit_digest: policy.audit_digest.clone(),
+                    policy: Some(*policy),
+                    cm_rv: Some("1".into()),
+                    reason: "GatewayClassDeleted".into(),
+                    message: "deleted".into(),
+                },
+            },
+        );
+        store.gateway_classes.insert(
+            "cls-del-unres".into(),
+            crate::store::GatewayClassState {
+                accepted: false,
+                generation: 1,
+                deleted: true,
+                policy_state: crate::store::GatewayClassPolicyState::Unresolved {
+                    reason: "InvalidLkgRecord".into(),
+                    message: "corrupt".into(),
+                    pre_sync: false,
+                },
+            },
+        );
+
+        let gw_ret_key = NamespacedName {
+            namespace: "apps".into(),
+            name: "gw-ret".into(),
+        };
+        let gw_unres_key = NamespacedName {
+            namespace: "apps".into(),
+            name: "gw-unres".into(),
+        };
+        store.gateways.insert(
+            gw_ret_key.clone(),
+            crate::store::GatewayState {
+                name: "gw-ret".into(),
+                namespace: "apps".into(),
+                gateway_class_name: "cls-del-ret".into(),
+                ..Default::default()
+            },
+        );
+        store.gateways.insert(
+            gw_unres_key.clone(),
+            crate::store::GatewayState {
+                name: "gw-unres".into(),
+                namespace: "apps".into(),
+                gateway_class_name: "cls-del-unres".into(),
+                ..Default::default()
+            },
+        );
+
+        let gw_ret_obj: crate::gateway_types::Gateway = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": { "namespace": "apps", "name": "gw-ret" },
+            "spec": { "gatewayClassName": "cls-del-ret", "listeners": [] }
+        }))
+        .unwrap();
+        let gw_unres_obj: crate::gateway_types::Gateway =
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "Gateway",
+                "metadata": { "namespace": "apps", "name": "gw-unres" },
+                "spec": { "gatewayClassName": "cls-del-unres", "listeners": [] }
+            }))
+            .unwrap();
+        mark_writer_ready(&mut writers.gateway_class, &[]);
+        mark_writer_ready(&mut writers.secret, &[]);
+        mark_writer_ready(&mut writers.gateway, &[gw_ret_obj, gw_unres_obj]);
+
+        // Cycle 1: LKG Secret is absent, yet live Gateways remain -> retain policy and keep withholding Unresolved.
+        let pruned_while_referenced = readers.prune(&store);
+        assert_eq!(pruned_while_referenced, 0);
+        assert!(
+            store
+                .gateway_classes
+                .get("cls-del-ret")
+                .is_some_and(|gc| gc.deleted && gc.policy_state.effective_policy().is_some())
+        );
+        assert!(
+            store
+                .gateway_classes
+                .get("cls-del-unres")
+                .is_some_and(|gc| gc.deleted && gc.policy_state.is_unresolved())
+        );
+        let (cfg, withheld) = crate::compiler::compile_config_with_withheld(&store);
+        assert!(withheld.contains(&gw_unres_key));
+        assert!(store.is_gateway_withheld(&gw_unres_key));
+        assert_eq!(
+            crate::compiler::scope_config(&cfg, "apps", "gw-ret")
+                .gateway_tls_crypto_policies
+                .len(),
+            1
+        );
+
+        // Cycle 2: Once the Gateways leave, prune evicts the Gateways and forgets both deleted classes.
+        mark_writer_ready(&mut writers.gateway, &[]);
+        let pruned_after_gw_delete = readers.prune(&store);
+        assert_eq!(pruned_after_gw_delete, 4);
+        assert!(!store.gateways.contains_key(&gw_ret_key));
+        assert!(!store.gateways.contains_key(&gw_unres_key));
+        assert!(!store.gateway_classes.contains_key("cls-del-ret"));
+        assert!(!store.gateway_classes.contains_key("cls-del-unres"));
     }
 }

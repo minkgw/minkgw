@@ -1322,7 +1322,7 @@ pub(crate) async fn reconcile_gateway_with_template(
                 is_existing = true;
             }
         }
-        if gc_state.policy_state.is_deleted_class() && !is_existing {
+        if gc_state.deleted && !is_existing {
             log::info!(
                 "Gateway {}/{}: GatewayClass '{}' is deleted and no dataplane Deployment exists; skipping without status write",
                 namespace,
@@ -1437,6 +1437,9 @@ pub(crate) async fn reconcile_gateway_with_template(
         .get(&key)
         .map(|e| crate::store::auth_backend_names(&e.value().listeners))
         .unwrap_or_default();
+    if gc_state.policy_state.is_unresolved() {
+        ctx.store.withheld_gateways.insert(key.clone(), ());
+    }
     let state_changed = ctx
         .store
         .insert_and_notify(&ctx.store.gateways, key.clone(), state);
@@ -7076,6 +7079,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             crate::store::GatewayClassState {
                 accepted: false,
                 generation: 0,
+                deleted: true,
                 policy_state: crate::store::GatewayClassPolicyState::Retained {
                     policy: None,
                     cm_rv: None,
@@ -7083,7 +7087,6 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                     audit_digest: "none".into(),
                     reason: "GatewayClassDeleted".into(),
                     message: "deleted".into(),
-                    deleted_class: true,
                 },
             },
         );
@@ -7145,6 +7148,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             crate::store::GatewayClassState {
                 accepted: false,
                 generation: 2,
+                deleted: false,
                 policy_state: crate::store::GatewayClassPolicyState::Retained {
                     policy: None,
                     cm_rv: None,
@@ -7152,7 +7156,6 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                     audit_digest: "none".into(),
                     reason: "InvalidParameters".into(),
                     message: "bad".into(),
-                    deleted_class: false,
                 },
             },
         );
@@ -7230,6 +7233,141 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 .iter()
                 .any(|c| c["type"] == "Accepted" && c["status"] == "True")
         );
+
+        // 6. Deleted classes synthesized from non-UTF-8 binary AND malformed JSON LKG records
+        //    must still skip unowned Gateways without status patches while adopting + withholding
+        //    UID-owned Gateways until the LKG Secret is repaired.
+        let lkg_ns = crate::tls_policy::controller_namespace();
+        let corrupt_secret: k8s_openapi::api::core::v1::Secret = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": { "name": crate::tls_policy::LKG_SECRET_NAME, "namespace": lkg_ns }
+        }))
+        .map(|mut s: k8s_openapi::api::core::v1::Secret| {
+            s.data = Some(std::collections::BTreeMap::from([
+                (
+                    "cls-del-bin".to_string(),
+                    k8s_openapi::ByteString(vec![0xff, 0xfe]),
+                ),
+                (
+                    "cls-del-json".to_string(),
+                    k8s_openapi::ByteString(b"{corrupt-json".to_vec()),
+                ),
+            ]));
+            s
+        })
+        .unwrap();
+        crate::reconcilers::secret::reconcile_inner(&corrupt_secret, &store).unwrap();
+        crate::reconcilers::gateway_class::synthesize_deleted_class_lkg_states(
+            &store,
+            &std::collections::HashSet::new(),
+            &lkg_ns,
+        );
+        for class_name in ["cls-del-bin", "cls-del-json"] {
+            let st = store.gateway_classes.get(class_name).unwrap();
+            assert!(st.deleted);
+            assert!(st.policy_state.is_unresolved());
+
+            // 6a. Absent Deployment -> skipped cleanly with zero status patches and zero Deployment writes.
+            *existing_deploy_owner.lock().unwrap() = None;
+            let patches_before = status_patches.lock().unwrap().len();
+            let writes_before = deploy_writes.load(std::sync::atomic::Ordering::SeqCst);
+            let new_gw_name = format!("gw-new-{class_name}");
+            let new_gw_uid = format!("uid-new-{class_name}");
+            reconcile_gateway_with_template(
+                mk_gw(&new_gw_name, &new_gw_uid, class_name),
+                StdArc::clone(&ctx),
+                &tpl,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                status_patches.lock().unwrap().len(),
+                patches_before,
+                "unowned Gateway for deleted corrupt class {class_name} must receive zero status patches"
+            );
+            assert_eq!(
+                deploy_writes.load(std::sync::atomic::Ordering::SeqCst),
+                writes_before
+            );
+            assert!(!store.gateways.contains_key(&NamespacedName {
+                namespace: "ns-lkg-gw".into(),
+                name: new_gw_name,
+            }));
+
+            // 6b. UID-owned existing Deployment -> adopted AND withheld until LKG repair.
+            let exist_gw_name = format!("gw-exist-{class_name}");
+            let exist_gw_uid = format!("uid-exist-{class_name}");
+            *existing_deploy_owner.lock().unwrap() =
+                Some((exist_gw_name.clone(), exist_gw_uid.clone()));
+            reconcile_gateway_with_template(
+                mk_gw(&exist_gw_name, &exist_gw_uid, class_name),
+                StdArc::clone(&ctx),
+                &tpl,
+            )
+            .await
+            .unwrap();
+            let exist_key = NamespacedName {
+                namespace: "ns-lkg-gw".into(),
+                name: exist_gw_name,
+            };
+            assert!(store.gateways.contains_key(&exist_key));
+            assert!(store.is_gateway_withheld(&exist_key));
+            let (_cfg_unres, withheld_unres) =
+                crate::compiler::compile_config_with_withheld(&store);
+            assert!(withheld_unres.contains(&exist_key));
+        }
+
+        // 7. Repairing LKG entries transitions deleted classes back to Retained and releases withheld Gateways.
+        let crate::tls_policy::ValidatedTlsPolicy::Active(repaired_policy) =
+            crate::tls_policy::validate_tls_policy_yaml(
+                "audit:\n  blockedKeyAlgorithms: [P-256]\n",
+            )
+            .unwrap()
+        else {
+            panic!("expected Active policy");
+        };
+        let repaired_audit_digest = repaired_policy.audit_digest.clone();
+        let mk_repaired_json = |class_name: &str| {
+            serde_json::to_string(&crate::tls_policy::LkgPolicyRecord {
+                version: crate::tls_policy::LkgPolicyRecord::CURRENT_VERSION,
+                gateway_class: class_name.to_string(),
+                cm_namespace: "minkgw".into(),
+                cm_name: "repaired".into(),
+                cm_rv: "12".into(),
+                policy: (*repaired_policy).clone(),
+            })
+            .unwrap()
+        };
+        let repaired_secret: k8s_openapi::api::core::v1::Secret = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": { "name": crate::tls_policy::LKG_SECRET_NAME, "namespace": lkg_ns },
+            "stringData": {
+                "cls-del-bin": mk_repaired_json("cls-del-bin"),
+                "cls-del-json": mk_repaired_json("cls-del-json")
+            }
+        }))
+        .unwrap();
+        crate::reconcilers::secret::reconcile_inner(&repaired_secret, &store).unwrap();
+        crate::reconcilers::gateway_class::refresh_deleted_classes_from_lkg(&store, &lkg_ns);
+        let (cfg_repaired, withheld_repaired) =
+            crate::compiler::compile_config_with_withheld(&store);
+        store.commit_compiled_withheld(&withheld_repaired);
+        for class_name in ["cls-del-bin", "cls-del-json"] {
+            let exist_key = NamespacedName {
+                namespace: "ns-lkg-gw".into(),
+                name: format!("gw-exist-{class_name}"),
+            };
+            assert!(!store.is_gateway_withheld(&exist_key));
+            let scoped =
+                crate::compiler::scope_config(&cfg_repaired, &exist_key.namespace, &exist_key.name);
+            assert_eq!(scoped.gateway_tls_crypto_policies.len(), 1);
+            assert_eq!(
+                scoped.gateway_tls_crypto_policies[0].audit_policy_digest,
+                repaired_audit_digest
+            );
+        }
     }
 
     #[test]

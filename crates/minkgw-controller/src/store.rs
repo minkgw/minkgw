@@ -474,6 +474,13 @@ impl ConfigStore {
         gw_keys
     }
 
+    /// Returns true if any cached Gateway references `class_name`.
+    pub fn has_gateways_for_class(&self, class_name: &str) -> bool {
+        self.gateways
+            .iter()
+            .any(|e| e.value().gateway_class_name == class_name)
+    }
+
     /// Enable the pre-sync startup gate for `GatewayClass` policy reconciliation.
     pub fn enable_policy_sync_gate(&self) {
         self.policy_sync_gated.store(true, Ordering::Release);
@@ -1056,7 +1063,6 @@ pub enum GatewayClassPolicyState {
         audit_digest: String,
         reason: String,
         message: String,
-        deleted_class: bool,
     },
     Unresolved {
         reason: String,
@@ -1076,16 +1082,6 @@ impl GatewayClassPolicyState {
 
     pub fn is_unresolved(&self) -> bool {
         matches!(self, Self::Unresolved { .. })
-    }
-
-    pub fn is_deleted_class(&self) -> bool {
-        matches!(
-            self,
-            Self::Retained {
-                deleted_class: true,
-                ..
-            }
-        )
     }
 
     pub fn is_retained_or_unresolved(&self) -> bool {
@@ -1109,6 +1105,7 @@ impl GatewayClassPolicyState {
 pub struct GatewayClassState {
     pub accepted: bool,
     pub generation: i64,
+    pub deleted: bool,
     pub policy_state: GatewayClassPolicyState,
 }
 

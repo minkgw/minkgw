@@ -2377,11 +2377,11 @@ mod tests {
             .get("gc-deleted-restart")
             .expect("Stage 0.5 must synthesize deleted GatewayClass from LKG Secret");
         assert!(!synthesized.accepted);
+        assert!(synthesized.deleted);
         assert!(matches!(
             &synthesized.policy_state,
             crate::store::GatewayClassPolicyState::Retained {
                 policy: Some(p),
-                deleted_class: true,
                 ..
             } if p.enforce_digest == enforce_digest
         ));
