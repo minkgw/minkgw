@@ -548,6 +548,8 @@ mod tests {
             tls_cert_refs: vec![],
             tls_mode: None,
             external_auth_filters: vec![],
+
+            tls_cert_blocked: false,
         }
     }
 
@@ -559,6 +561,8 @@ mod tests {
             generation: 1,
             allowed_listener_namespaces_from: None,
             allowed_listener_match_labels: Vec::new(),
+
+            ..Default::default()
         }
     }
 
@@ -1572,6 +1576,8 @@ mod tests {
             GatewayClassState {
                 accepted: true,
                 generation: 1,
+
+                ..Default::default()
             },
         );
 
@@ -1855,6 +1861,8 @@ mod tests {
             GatewayClassState {
                 accepted: true,
                 generation: 1,
+
+                ..Default::default()
             },
         );
 

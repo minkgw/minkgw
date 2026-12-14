@@ -20,6 +20,9 @@ message ConfigRequest {
   // that Gateway's slice of the config.
   string gateway_namespace = 7;
   string gateway_name = 8;
+  // Digests of the enforce ("default" if none) and audit ("none" if none) rulesets installed on this pod.
+  string last_applied_enforce_digest = 9;
+  string last_applied_audit_digest = 10;
 }
 
 message AppliedReport {
@@ -28,6 +31,9 @@ message AppliedReport {
   uint64 version = 3;              // CompiledConfig.version that carried it (informational)
   string gateway_namespace = 4;    // Gateway this data plane serves (empty = shared)
   string gateway_name = 5;
+  // Digests of the enforce ("default" if none) and audit ("none" if none) rulesets installed on all TLS paths.
+  string applied_enforce_digest = 6;
+  string applied_audit_digest = 7;
 }
 
 message AppliedAck {}
@@ -61,6 +67,10 @@ message CompiledConfig {
   repeated GatewayBackendTls gateway_backend_tls = 11;
 
   reserved 13, 14;                 // removed: AI/MCP federations, JWT issuer keys
+
+  // MIP-0002: Per-Gateway cryptographic policy derived from GatewayClass.spec.parametersRef.
+  // Absent entry = default rustls/aws-lc-rs policy.
+  repeated GatewayTlsCryptoPolicy gateway_tls_crypto_policies = 15;
 }
 
 message Listener {
@@ -77,6 +87,9 @@ message Listener {
   optional ClientValidation client_validation = 8;
   // Ordered pre-routing ExternalAuth filters (GEP-5224 `listeners[].filters.requests`).
   repeated ExternalAuthConfig external_auth_filters = 9;
+  // Set true by controller when listener cert SPKI violates active `enforce` policy;
+  // private key material (`tls_cert_ref`) is omitted while dataplane installs an SNI tombstone.
+  bool tls_cert_blocked = 10;
 }
 
 message TlsCertRef {
@@ -99,6 +112,36 @@ message GatewayBackendTls {
   string gateway_name = 2;
   string cert_pem = 3;
   string key_pem = 4;
+  // Set true when `spec.tls.backend.clientCertificateRef` violates `enforce` policy;
+  // private key material is omitted and upstream dials fail closed (502).
+  bool cert_blocked = 5;
+}
+
+message GatewayTlsCryptoPolicy {
+  string gateway_namespace = 1;
+  string gateway_name = 2;
+  // Independent optional rulesets (omitted = not enforced / not audited).
+  TlsCryptoRuleSet enforce = 3;
+  TlsCryptoRuleSet audit = 4;
+  // Canonical 16-hex truncated SHA-256 digests ("default" / "none" when omitted).
+  string enforce_policy_digest = 5;
+  string audit_policy_digest = 6;
+}
+
+message TlsCryptoRuleSet {
+  // Empty defaults to "TLS1_2"; recognized values: "TLS1_2", "TLS1_3".
+  string min_tls_version = 1;
+  // Canonical names, e.g. ["P-256"]
+  repeated string blocked_key_algorithms = 2;
+  // Optional minimum RSA modulus bit length (0 = unset; non-zero must be >= 2048).
+  uint32 min_rsa_bits = 3;
+  // Optional explicit allowlists (kx_groups list order = preference order).
+  repeated string kx_groups = 4;
+  repeated string signature_algorithms = 5;
+  repeated string cipher_suites = 6;
+  // Inverted scope booleans so proto zero values (..Default::default()) enforce on both paths.
+  bool exempt_frontend = 7;
+  bool exempt_backend = 8;
 }
 
 message RouteConfig {
@@ -288,6 +331,8 @@ message TlsPassthroughRoute {
   // Original route hostname corresponding 1:1 with `sni_hostnames` (same index).
   // "*" when the route specified no hostnames; empty falls back to `sni_hostnames[i]`.
   repeated string route_hostnames = 13;
+  // Set true for `tls_mode == "Terminate"` when listener cert violates `enforce` policy.
+  bool tls_cert_blocked = 14;
 }
 
 message L4ProxyRoute {

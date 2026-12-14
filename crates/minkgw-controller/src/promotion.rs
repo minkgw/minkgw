@@ -218,8 +218,7 @@ pub async fn wait_for_promotion_ready(
         .filter(|(s, _)| {
             matches!(
                 s.kind(),
-                "GatewayClass"
-                    | "Namespace"
+                "Namespace"
                     | "Service"
                     | "EndpointSlice"
                     | "Secret"
@@ -236,13 +235,33 @@ pub async fn wait_for_promotion_ready(
         _ = cancel.cancelled() => return Ok(false),
         res = futures::future::try_join_all(leaf_futs) => res?,
     };
+    store.mark_policy_inputs_synced();
     let seq_0 = store.event_seq();
 
-    // Stage 1: Gateways process Stage 0 events and settle initial Gateways.
+    // Stage 0.5: GatewayClasses settle Stage 0 ConfigMap/Secret/LKG inputs
+    // and synthesize deleted-class LKG entries before Gateways run.
+    if let Some(gc_keys) = keys_for("GatewayClass") {
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(false),
+            res = syncs.gateway_class.wait_initial_settled(gc_keys, seq_0) => {
+                res.map_err(|e| PromotionError::Reflector(syncs.gateway_class.kind(), e))?;
+            }
+        }
+        let live_gc_names: std::collections::HashSet<String> =
+            gc_keys.iter().map(|(_, name)| name.clone()).collect();
+        crate::reconcilers::gateway_class::synthesize_deleted_class_lkg_states(
+            store,
+            &live_gc_names,
+            &crate::tls_policy::controller_namespace(),
+        );
+    }
+    let seq_gc = store.event_seq();
+
+    // Stage 1: Gateways process Stage 0/0.5 events and settle initial Gateways.
     if let Some(gw_keys) = keys_for("Gateway") {
         tokio::select! {
             _ = cancel.cancelled() => return Ok(false),
-            res = syncs.gateway.wait_initial_settled(gw_keys, seq_0) => {
+            res = syncs.gateway.wait_initial_settled(gw_keys, seq_gc) => {
                 res.map_err(|e| PromotionError::Reflector(syncs.gateway.kind(), e))?;
             }
         }
@@ -427,7 +446,8 @@ mod tests {
         pod_json, status_error, test_leader_config,
     };
     use crate::triggers::{
-        backend_tls_policies_for, gateways_for, listener_sets_for, on_events_tracked, routes_for,
+        backend_tls_policies_for, gateway_classes_for, gateways_for, listener_sets_for,
+        on_events_tracked, routes_for,
     };
 
     #[tokio::test]
@@ -455,6 +475,18 @@ mod tests {
 
         // Attach real on_events_tracked consumers so continuous dependency churn flows through.
         let mut drainers = Vec::new();
+        {
+            let r = writers.gateway_class.as_reader();
+            let lkg_ns = crate::tls_policy::controller_namespace();
+            let stream =
+                on_events_tracked(&store, r, syncs.gateway_class.clone(), move |ev, rdr| {
+                    gateway_classes_for(ev, &rdr.state(), &lkg_ns)
+                });
+            drainers.push(tokio::spawn(async move {
+                tokio::pin!(stream);
+                while stream.next().await.is_some() {}
+            }));
+        }
         {
             let s = Arc::clone(&store);
             let r = writers.gateway.as_reader();
@@ -1272,6 +1304,8 @@ mod tests {
             GatewayClassState {
                 accepted: true,
                 generation: 1,
+
+                ..Default::default()
             },
         );
 
@@ -1364,6 +1398,18 @@ mod tests {
         let (gw_trig_tx, mut gw_trig_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let (btls_trig_tx, mut btls_trig_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let mut drainers = Vec::new();
+        {
+            let r = writers.gateway_class.as_reader();
+            let lkg_ns = crate::tls_policy::controller_namespace();
+            let stream =
+                on_events_tracked(&store, r, syncs.gateway_class.clone(), move |ev, rdr| {
+                    gateway_classes_for(ev, &rdr.state(), &lkg_ns)
+                });
+            drainers.push(tokio::spawn(async move {
+                tokio::pin!(stream);
+                while stream.next().await.is_some() {}
+            }));
+        }
         {
             let r = writers.gateway.as_reader();
             let s = Arc::clone(&store);
@@ -1677,6 +1723,8 @@ mod tests {
             GatewayClassState {
                 accepted: true,
                 generation: 1,
+
+                ..Default::default()
             },
         );
         let parent_gw: Gateway = serde_json::from_value(serde_json::json!({
@@ -1705,6 +1753,8 @@ mod tests {
                 generation: 1,
                 allowed_listener_namespaces_from: Some("All".into()),
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
 
@@ -1777,6 +1827,18 @@ mod tests {
         ]));
 
         let (mut writers, syncs) = TestWriters::new();
+        let gc_reader = writers.gateway_class.as_reader();
+        let lkg_ns = crate::tls_policy::controller_namespace();
+        let gc_stream = on_events_tracked(
+            &store,
+            gc_reader,
+            syncs.gateway_class.clone(),
+            move |ev, rdr| gateway_classes_for(ev, &rdr.state(), &lkg_ns),
+        );
+        let _gc_drainer = tokio::spawn(async move {
+            tokio::pin!(gc_stream);
+            while gc_stream.next().await.is_some() {}
+        });
         let (gw_trig_tx, mut gw_trig_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let gw_reader = writers.gateway.as_reader();
         let gw_store = Arc::clone(&store);
@@ -2013,6 +2075,316 @@ mod tests {
                 .count(),
             0
         );
+
+        comp_task.abort();
+    }
+
+    #[tokio::test]
+    async fn mip0002_stage0_5_holds_presync_status_until_inputs_sync() {
+        use futures::StreamExt;
+        use std::collections::BTreeMap;
+
+        let store = Arc::new(ConfigStore::new());
+        store.enable_policy_sync_gate();
+        assert!(!store.policy_inputs_synced());
+
+        let (tx, mut compiled_rx) = watch::channel(CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            ..Default::default()
+        });
+        let comp_store = Arc::clone(&store);
+        let comp_task = tokio::spawn(async move {
+            compiler::compilation_loop(comp_store, tx).await;
+        });
+
+        let gc: crate::gateway_types::GatewayClass = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GatewayClass",
+            "metadata": { "name": "gc-presync", "generation": 1 },
+            "spec": {
+                "controllerName": reconcilers::CONTROLLER_NAME,
+                "parametersRef": {
+                    "group": "",
+                    "kind": "ConfigMap",
+                    "namespace": "minkgw",
+                    "name": "cm-presync"
+                }
+            }
+        }))
+        .unwrap();
+        let cm = ConfigMap {
+            metadata: ObjectMeta {
+                namespace: Some("minkgw".into()),
+                name: Some("cm-presync".into()),
+                resource_version: Some("99".into()),
+                ..Default::default()
+            },
+            data: Some(BTreeMap::from([(
+                crate::tls_policy::TLS_POLICY_DATA_KEY.into(),
+                "audit:\n  blockedKeyAlgorithms: [P-256]\n".into(),
+            )])),
+            ..Default::default()
+        };
+
+        // Pre-sync evaluation holds GatewayClass.status writes (no Accepted=False flap).
+        let presync_eval = reconcilers::gateway_class::evaluate_gateway_class_with_support(
+            &gc,
+            &store,
+            "minkgw-presync-test",
+            false,
+        )
+        .unwrap();
+        assert!(presync_eval.hold_status_patch);
+        assert!(matches!(
+            presync_eval.state.policy_state,
+            crate::store::GatewayClassPolicyState::Unresolved { pre_sync: true, .. }
+        ));
+        store
+            .gateway_classes
+            .insert("gc-presync".into(), presync_eval.state);
+
+        let (mut writers, syncs) = TestWriters::new();
+        let (gc_trig_tx, mut gc_trig_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let gc_reader = writers.gateway_class.as_reader();
+        let lkg_ns = "minkgw-presync-test".to_string();
+        let gc_stream = on_events_tracked(
+            &store,
+            gc_reader,
+            syncs.gateway_class.clone(),
+            move |ev, rdr| gateway_classes_for(ev, &rdr.state(), &lkg_ns),
+        );
+        let gc_drainer = tokio::spawn(async move {
+            tokio::pin!(gc_stream);
+            while gc_stream.next().await.is_some() {
+                let _ = gc_trig_tx.send(());
+            }
+        });
+
+        let gc_worker_store = Arc::clone(&store);
+        let gc_worker_sync = syncs.gateway_class.clone();
+        let gc_obj = gc.clone();
+        let gc_worker = tokio::spawn(async move {
+            while gc_trig_rx.recv().await.is_some() {
+                let tick = gc_worker_sync.next_tick();
+                let eval = reconcilers::gateway_class::evaluate_gateway_class_with_support(
+                    &gc_obj,
+                    &gc_worker_store,
+                    "minkgw-presync-test",
+                    false,
+                )
+                .unwrap();
+                assert!(!eval.hold_status_patch);
+                gc_worker_store.insert_and_notify(
+                    &gc_worker_store.gateway_classes,
+                    "gc-presync".into(),
+                    eval.state,
+                );
+                gc_worker_sync.record_settled((None, "gc-presync".into()), tick);
+            }
+        });
+
+        // Initial GatewayClass settled pre-sync (no ConfigMap yet).
+        mark_writer_ready(&mut writers.gateway_class, std::slice::from_ref(&gc));
+        let gc_init_tick = syncs.gateway_class.next_tick();
+        syncs
+            .gateway_class
+            .record_settled((None, "gc-presync".into()), gc_init_tick);
+
+        // Other Stage 0 / optional caches ready, EXCEPT ConfigMap and Secret.
+        mark_writer_ready(&mut writers.namespace, &[]);
+        mark_writer_ready(&mut writers.service, &[]);
+        mark_writer_ready(&mut writers.endpoint_slice, &[]);
+        mark_writer_ready(&mut writers.gateway, &[]);
+        mark_writer_ready(&mut writers.http_route, &[]);
+        mark_writer_ready(&mut writers.listener_set, &[]);
+        mark_writer_ready(&mut writers.reference_grant, &[]);
+        mark_writer_ready(&mut writers.grpc_route, &[]);
+        mark_writer_ready(&mut writers.tls_route, &[]);
+        mark_writer_ready(&mut writers.tcp_route, &[]);
+        mark_writer_ready(&mut writers.udp_route, &[]);
+        mark_writer_ready(&mut writers.backend_tls_policy, &[]);
+
+        let client = mock_discovery_client(
+            &[
+                "gatewayclasses",
+                "gateways",
+                "httproutes",
+                "listenersets",
+                "grpcroutes",
+                "tlsroutes",
+                "tcproutes",
+                "udproutes",
+                "backendtlspolicies",
+            ],
+            Some(&["referencegrants"]),
+        );
+        let (grpc_ready_tx, grpc_ready_rx) = oneshot::channel::<()>();
+        grpc_ready_tx.send(()).unwrap();
+        let cancel = CancellationToken::new();
+
+        let promo_store = Arc::clone(&store);
+        let promo_syncs = syncs.clone();
+        let mut promo_handle = tokio::spawn(async move {
+            wait_for_promotion_ready(
+                &client,
+                &promo_store,
+                &promo_syncs,
+                &mut compiled_rx,
+                grpc_ready_rx,
+                &cancel,
+            )
+            .await
+        });
+
+        // Must stay blocked while ConfigMap/Secret caches are unsynced.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut promo_handle)
+                .await
+                .is_err(),
+            "promotion must hold Stage 0 until ConfigMap & Secret sync"
+        );
+
+        // Settle delayed Stage 0 ConfigMap and Secret -> triggers Event::PolicyInputsSynced ->
+        // wakes Stage 0.5 gc_worker -> GatewayClass becomes Active -> promotion succeeds!
+        mark_writer_ready(&mut writers.config_map, std::slice::from_ref(&cm));
+        reconcilers::configmap::reconcile_configmap_inner(&cm, &store).unwrap();
+        let cm_tick = syncs.config_map.next_tick();
+        syncs
+            .config_map
+            .record_settled((Some("minkgw".into()), "cm-presync".into()), cm_tick);
+        mark_writer_ready(&mut writers.secret, &[]);
+
+        let res = tokio::time::timeout(Duration::from_secs(2), promo_handle)
+            .await
+            .expect("promotion must finish after PolicyInputsSynced wakes Stage 0.5")
+            .unwrap()
+            .unwrap();
+        assert!(res);
+        assert!(store.policy_inputs_synced());
+        assert!(
+            matches!(
+                store
+                    .gateway_classes
+                    .get("gc-presync")
+                    .unwrap()
+                    .policy_state,
+                crate::store::GatewayClassPolicyState::Active { .. }
+            ),
+            "GatewayClass must be Active before promotion finishes"
+        );
+
+        gc_worker.abort();
+        gc_drainer.abort();
+        comp_task.abort();
+    }
+
+    #[tokio::test]
+    async fn mip0002_stage0_5_synthesizes_deleted_class_lkg_across_restart() {
+        use std::collections::BTreeMap;
+
+        let store = Arc::new(ConfigStore::new());
+        let lkg_ns = crate::tls_policy::controller_namespace();
+
+        let (rec_json, enforce_digest) = {
+            let crate::tls_policy::ValidatedTlsPolicy::Active(policy) =
+                crate::tls_policy::validate_tls_policy_yaml_with_support(
+                    "enforce:\n  blockedKeyAlgorithms: [P-256]\n",
+                    true,
+                )
+                .unwrap()
+            else {
+                panic!("expected Active");
+            };
+            let rec = crate::tls_policy::LkgPolicyRecord {
+                version: crate::tls_policy::LkgPolicyRecord::CURRENT_VERSION,
+                gateway_class: "gc-deleted-restart".into(),
+                cm_namespace: "minkgw".into(),
+                cm_name: "p-cm".into(),
+                cm_rv: "11".into(),
+                policy: (*policy).clone(),
+            };
+            (serde_json::to_string(&rec).unwrap(), policy.enforce_digest)
+        };
+
+        let lkg_secret = Secret {
+            metadata: ObjectMeta {
+                namespace: Some(lkg_ns.clone()),
+                name: Some(crate::tls_policy::LKG_SECRET_NAME.into()),
+                ..Default::default()
+            },
+            data: Some(BTreeMap::from([(
+                "gc-deleted-restart".into(),
+                k8s_openapi::ByteString(rec_json.into_bytes()),
+            )])),
+            ..Default::default()
+        };
+
+        let (tx, mut compiled_rx) = watch::channel(CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            ..Default::default()
+        });
+        let comp_store = Arc::clone(&store);
+        let comp_task = tokio::spawn(async move {
+            compiler::compilation_loop(comp_store, tx).await;
+        });
+
+        let (mut writers, syncs) = TestWriters::new();
+        writers.mark_all_ready();
+        mark_writer_ready(&mut writers.secret, std::slice::from_ref(&lkg_secret));
+        reconcilers::secret::reconcile_inner(&lkg_secret, &store).unwrap();
+        let sec_tick = syncs.secret.next_tick();
+        syncs.secret.record_settled(
+            (Some(lkg_ns), crate::tls_policy::LKG_SECRET_NAME.into()),
+            sec_tick,
+        );
+
+        let client = mock_discovery_client(
+            &[
+                "gatewayclasses",
+                "gateways",
+                "httproutes",
+                "listenersets",
+                "grpcroutes",
+                "tlsroutes",
+                "tcproutes",
+                "udproutes",
+                "backendtlspolicies",
+            ],
+            Some(&["referencegrants"]),
+        );
+        let (grpc_ready_tx, grpc_ready_rx) = oneshot::channel::<()>();
+        grpc_ready_tx.send(()).unwrap();
+        let cancel = CancellationToken::new();
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for_promotion_ready(
+                &client,
+                &store,
+                &syncs,
+                &mut compiled_rx,
+                grpc_ready_rx,
+                &cancel,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(res);
+
+        let synthesized = store
+            .gateway_classes
+            .get("gc-deleted-restart")
+            .expect("Stage 0.5 must synthesize deleted GatewayClass from LKG Secret");
+        assert!(!synthesized.accepted);
+        assert!(synthesized.deleted);
+        assert!(matches!(
+            &synthesized.policy_state,
+            crate::store::GatewayClassPolicyState::Retained {
+                policy: Some(p),
+                ..
+            } if p.enforce_digest == enforce_digest
+        ));
 
         comp_task.abort();
     }

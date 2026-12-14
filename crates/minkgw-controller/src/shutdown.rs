@@ -438,6 +438,8 @@ mod tests {
                 last_applied_fingerprint: 0x5150,
                 gateway_namespace: "ns".into(),
                 gateway_name: "gw".into(),
+                last_applied_enforce_digest: String::new(),
+                last_applied_audit_digest: String::new(),
             })
             .await
             .unwrap()
@@ -591,6 +593,8 @@ mod tests {
                 last_applied_fingerprint: 0,
                 gateway_namespace: "ns".into(),
                 gateway_name: "gw".into(),
+                last_applied_enforce_digest: String::new(),
+                last_applied_audit_digest: String::new(),
             })
             .await
             .unwrap()

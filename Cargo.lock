@@ -2263,12 +2263,14 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "sha2",
  "thiserror",
  "tokio",
  "tokio-stream",
  "tokio-util",
  "tonic",
  "tower",
+ "x509-parser",
 ]
 
 [[package]]

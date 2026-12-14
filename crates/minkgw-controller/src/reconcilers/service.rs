@@ -160,6 +160,12 @@ pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
         + store.service_app_protocols.len()
         + store.service_port_names.len()
         < before;
+    let svc_key = (namespace.to_string(), name.to_string());
+    let pods_removed = store.service_ready_pods.remove(&svc_key).is_some();
+    store.endpointslice_service.retain(|_, svc| svc != &svc_key);
+    if pods_removed {
+        store.refresh_policy_pending_pods();
+    }
     if removed {
         store.notify_change();
     }
@@ -172,7 +178,7 @@ pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
             name: name.to_string(),
         }));
     }
-    removed
+    removed || pods_removed
 }
 
 /// Main reconcile function for Service resources.

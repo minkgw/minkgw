@@ -1505,10 +1505,13 @@ fn scenario_11_multi_version_schema_compatibility() {
     // 1.0.0 and TLS-only 2.0.0 dataplanes reject 3.0.0 configs carrying ExternalAuth.
     assert!(!is_schema_compatible_for_major("3.0.0", "1"));
     assert!(!is_schema_compatible_for_major("3.0.0", "2"));
-    // 3.0.0 dataplane rejects pre-auth 1.0.0/2.0.0 and accepts 3.0.0+.
+    // 3.0.0 dataplane rejects 4.0.0 configs carrying MIP-0002 TLS crypto policies.
+    assert!(!is_schema_compatible_for_major("4.0.0", "3"));
+    // 4.0.0 dataplane rejects pre-4.0.0 and accepts 4.0.0+.
     assert!(!is_schema_compatible("1.0.0"));
     assert!(!is_schema_compatible("2.0.0"));
-    assert!(is_schema_compatible("3.0.0"));
+    assert!(!is_schema_compatible("3.0.0"));
+    assert!(is_schema_compatible("4.0.0"));
 
     // Unsupported HTTP-mode filters flag both listener and route checks, while gRPC passes.
     let grpc_cfg = CompiledConfig {

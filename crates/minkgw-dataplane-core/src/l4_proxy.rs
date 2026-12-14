@@ -3312,6 +3312,7 @@ mod tests {
                     gateway_namespace: "gw-ns".into(),
                     gateway_name: "gw".into(),
                     route_hostnames: vec![],
+                    tls_cert_blocked: false,
                 },
                 TlsPassthroughRoute {
                     sni_hostnames: vec!["b.example.com".into()],
@@ -3327,6 +3328,7 @@ mod tests {
                     gateway_namespace: "gw-ns".into(),
                     gateway_name: "gw".into(),
                     route_hostnames: vec![],
+                    tls_cert_blocked: false,
                 },
             ],
             backends: vec![

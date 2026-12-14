@@ -287,6 +287,7 @@ pub fn routes_for<K: RouteRefs>(event: &Event, routes: &[Arc<K>]) -> Vec<ObjectR
                 .any(|s| s.namespace != ns && s.namespace == *namespace),
             Event::Namespace(name) => ns == *name,
             Event::GatewayClass(_)
+            | Event::PolicyInputsSynced
             | Event::Route { .. }
             | Event::Policy { .. }
             | Event::Programmed(_)
@@ -303,8 +304,51 @@ pub fn routes_for<K: RouteRefs>(event: &Event, routes: &[Arc<K>]) -> Vec<ObjectR
 }
 
 // ---------------------------------------------------------------------------
-// Gateways and ListenerSets
+// GatewayClasses, Gateways and ListenerSets
 // ---------------------------------------------------------------------------
+
+/// True when `gc.spec.parametersRef` points to ConfigMap `ns/name`.
+pub fn gateway_class_references_config_map(
+    gc: &crate::gateway_types::GatewayClass,
+    ns: &str,
+    name: &str,
+) -> bool {
+    let Some(pr) = gc.spec.parameters_ref.as_ref() else {
+        return false;
+    };
+    pr.group.is_empty()
+        && pr.kind == "ConfigMap"
+        && pr.name == name
+        && pr.namespace.as_deref() == Some(ns)
+}
+
+/// GatewayClasses whose status/policy state depends on a ConfigMap or LKG Secret change
+/// (or on Stage 0 initial cache synchronization).
+pub fn gateway_classes_for(
+    event: &Event,
+    classes: &[Arc<crate::gateway_types::GatewayClass>],
+    lkg_ns: &str,
+) -> Vec<ObjectRef<crate::gateway_types::GatewayClass>> {
+    let affected = |gc: &crate::gateway_types::GatewayClass| -> bool {
+        match event {
+            Event::PolicyInputsSynced => true,
+            Event::ConfigMap(cm) => {
+                gateway_class_references_config_map(gc, &cm.namespace, &cm.name)
+            }
+            Event::Secret(sec)
+                if sec.namespace == lkg_ns && sec.name == crate::tls_policy::LKG_SECRET_NAME =>
+            {
+                true
+            }
+            _ => false,
+        }
+    };
+    classes
+        .iter()
+        .filter(|gc| affected(gc))
+        .map(|gc| ObjectRef::from_obj(gc.as_ref()))
+        .collect()
+}
 
 fn listener_auth_services(
     listeners: &[crate::gateway_types::Listener],
@@ -508,7 +552,10 @@ pub fn gateways_for(
             })
             .map(|gw| ObjectRef::from_obj(gw.as_ref()))
             .collect(),
-        Event::Gateway(_) | Event::Policy { .. } | Event::AuthBackends(_) => Vec::new(),
+        Event::Gateway(_)
+        | Event::Policy { .. }
+        | Event::AuthBackends(_)
+        | Event::PolicyInputsSynced => Vec::new(),
     }
 }
 
@@ -526,14 +573,15 @@ fn listener_set_parent(ls: &ListenerSet) -> NamespacedName {
 }
 
 /// ListenerSets whose status depends on the changed object: their parent
-/// Gateway (acceptance, `Programmed`), siblings on the same parent (listener
-/// precedence), routes attached to them, ExternalAuth Services/ReferenceGrants,
-/// and Namespace labels (selectors).
+/// Gateway (acceptance, `Programmed`), GatewayClass policy changes, siblings
+/// on the same parent (listener precedence), routes attached to them,
+/// ExternalAuth Services/ReferenceGrants, and Namespace labels (selectors).
 pub fn listener_sets_for(event: &Event, sets: &[Arc<ListenerSet>]) -> Vec<ObjectRef<ListenerSet>> {
     let affected = |ls: &ListenerSet| -> bool {
         let ls_ns = ls.meta().namespace.as_deref().unwrap_or_default();
         match event {
             Event::Gateway(gw) | Event::Programmed(gw) => listener_set_parent(ls) == *gw,
+            Event::GatewayClass(_) => true,
             Event::ListenerSet { key, parent } => {
                 listener_set_parent(ls) == *parent && key_of(ls) != *key
             }
@@ -561,11 +609,11 @@ pub fn listener_sets_for(event: &Event, sets: &[Arc<ListenerSet>]) -> Vec<Object
                         })
             }
             Event::Namespace(_) => true,
-            Event::GatewayClass(_)
-            | Event::Policy { .. }
+            Event::Policy { .. }
             | Event::AuthBackends(_)
             | Event::ConfigMap(_)
-            | Event::Secret(_) => false,
+            | Event::Secret(_)
+            | Event::PolicyInputsSynced => false,
         }
     };
     sets.iter()
@@ -610,7 +658,7 @@ pub fn backend_tls_policies_for(
     };
     let affected = |p: &BackendTLSPolicy| -> bool {
         match event {
-            Event::Programmed(_) => true,
+            Event::Programmed(_) | Event::GatewayClass(_) => true,
             Event::Policy { kind, key, target } => {
                 *kind == "BackendTLSPolicy"
                     && key_of(p) != *key

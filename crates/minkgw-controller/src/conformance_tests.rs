@@ -312,10 +312,14 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: None,
                     external_auth_filters: vec![],
+
+                    tls_cert_blocked: false,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
         ParentRefState {
@@ -361,10 +365,14 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: None,
                     external_auth_filters: vec![],
+
+                    tls_cert_blocked: false,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
         ParentRefState {
@@ -412,6 +420,8 @@ mod tests {
                 tls_cert_refs: vec![],
                 tls_mode: None,
                 external_auth_filters: vec![],
+
+                tls_cert_blocked: false,
             })
             .collect();
         store.gateways.insert(
@@ -423,6 +433,8 @@ mod tests {
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
     }
@@ -1909,6 +1921,8 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+
+                        tls_cert_blocked: false,
                     },
                     ListenerState {
                         name: "web".to_string(),
@@ -1925,11 +1939,15 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+
+                        tls_cert_blocked: false,
                     },
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
 
@@ -2208,10 +2226,14 @@ mod tests {
                     tls_cert_refs: vec![],
                     tls_mode: None,
                     external_auth_filters: vec![],
+
+                    tls_cert_blocked: false,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
 
@@ -2312,6 +2334,8 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+
+                        tls_cert_blocked: false,
                     },
                     ListenerState {
                         name: "listener-2".to_string(),
@@ -2328,6 +2352,8 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+
+                        tls_cert_blocked: false,
                     },
                     ListenerState {
                         name: "listener-3".to_string(),
@@ -2344,6 +2370,8 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+
+                        tls_cert_blocked: false,
                     },
                     ListenerState {
                         name: "listener-4".to_string(),
@@ -2360,6 +2388,8 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+
+                        tls_cert_blocked: false,
                     },
                     ListenerState {
                         name: "listener-5".to_string(),
@@ -2376,11 +2406,15 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+
+                        tls_cert_blocked: false,
                     },
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
 
@@ -2600,6 +2634,8 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+
+                        tls_cert_blocked: false,
                     },
                     ListenerState {
                         name: "listener-2".to_string(),
@@ -2616,6 +2652,8 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+
+                        tls_cert_blocked: false,
                     },
                     ListenerState {
                         name: "listener-3".to_string(),
@@ -2632,6 +2670,8 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+
+                        tls_cert_blocked: false,
                     },
                     ListenerState {
                         name: "listener-4".to_string(),
@@ -2648,11 +2688,15 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+
+                        tls_cert_blocked: false,
                     },
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
 
@@ -3207,6 +3251,8 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+
+                        tls_cert_blocked: false,
                     },
                     ListenerState {
                         name: "listener-2".to_string(),
@@ -3223,6 +3269,8 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+
+                        tls_cert_blocked: false,
                     },
                     ListenerState {
                         name: "listener-3".to_string(),
@@ -3239,6 +3287,8 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+
+                        tls_cert_blocked: false,
                     },
                     ListenerState {
                         name: "listener-4".to_string(),
@@ -3255,11 +3305,15 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+
+                        tls_cert_blocked: false,
                     },
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
 
@@ -5109,6 +5163,8 @@ mod tests {
                 generation: 1,
                 allowed_listener_namespaces_from: Some("All".to_string()),
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
 
@@ -5484,6 +5540,8 @@ mod tests {
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
 
@@ -5569,6 +5627,8 @@ mod tests {
                 generation: 1,
                 allowed_listener_namespaces_from: Some("All".into()),
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
         let mut same_listener = make_http_listener(
@@ -5733,6 +5793,8 @@ mod tests {
                 tls_cert_refs: cert_ref.clone(),
                 tls_mode: Some("Terminate".to_string()),
                 external_auth_filters: vec![],
+
+                tls_cert_blocked: false,
             },
             ListenerState {
                 name: "https-with-hostname".to_string(),
@@ -5749,6 +5811,8 @@ mod tests {
                 tls_cert_refs: cert_ref.clone(),
                 tls_mode: Some("Terminate".to_string()),
                 external_auth_filters: vec![],
+
+                tls_cert_blocked: false,
             },
             ListenerState {
                 name: "https-with-wildcard-hostname".to_string(),
@@ -5765,6 +5829,8 @@ mod tests {
                 tls_cert_refs: cert_ref.clone(),
                 tls_mode: Some("Terminate".to_string()),
                 external_auth_filters: vec![],
+
+                tls_cert_blocked: false,
             },
             ListenerState {
                 name: "https-with-hostname-matching-wildcard".to_string(),
@@ -5781,6 +5847,8 @@ mod tests {
                 tls_cert_refs: cert_ref,
                 tls_mode: Some("Terminate".to_string()),
                 external_auth_filters: vec![],
+
+                tls_cert_blocked: false,
             },
         ]
     }
@@ -5802,6 +5870,8 @@ mod tests {
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
 
@@ -5980,6 +6050,7 @@ mod tests {
             tls_cert_refs: vec![],
             tls_mode: None,
             external_auth_filters: vec![],
+            tls_cert_blocked: false,
         }
     }
 
@@ -6090,6 +6161,8 @@ mod tests {
             tls_cert_refs: cert_ref.clone(),
             tls_mode: Some("Terminate".to_string()),
             external_auth_filters: vec![],
+
+            tls_cert_blocked: false,
         };
         store.gateways.insert(
             NamespacedName {
@@ -6106,6 +6179,8 @@ mod tests {
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+
+                ..Default::default()
             },
         );
         for (cm, pem) in [
@@ -6202,6 +6277,7 @@ mod tests {
                     ),
                 )]),
                 backend_client_cert_ref: None,
+                backend_client_cert_blocked: false,
             },
         );
 
@@ -6267,6 +6343,7 @@ mod tests {
                     ),
                 )]),
                 backend_client_cert_ref: None,
+                backend_client_cert_blocked: false,
             },
         );
         let config = compile_config(&store);
@@ -7414,10 +7491,14 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+
+                        tls_cert_blocked: false,
                     }],
                     generation: 1,
                     allowed_listener_namespaces_from: None,
                     allowed_listener_match_labels: Vec::new(),
+
+                    ..Default::default()
                 },
             );
             ParentRefState {
@@ -7738,10 +7819,14 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![],
+
+                        tls_cert_blocked: false,
                     }],
                     generation: 1,
                     allowed_listener_namespaces_from: None,
                     allowed_listener_match_labels: Vec::new(),
+
+                    ..Default::default()
                 },
             );
             ParentRefState {
@@ -7870,10 +7955,14 @@ mod tests {
                         tls_cert_refs: vec![],
                         tls_mode: Some("Passthrough".to_string()),
                         external_auth_filters: vec![],
+
+                        tls_cert_blocked: false,
                     }],
                     generation: 1,
                     allowed_listener_namespaces_from: None,
                     allowed_listener_match_labels: Vec::new(),
+
+                    ..Default::default()
                 },
             );
             ParentRefState {
