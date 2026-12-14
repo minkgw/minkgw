@@ -1,0 +1,431 @@
+# MIP-0003: Verification of the Controller Reconciliation Loop
+
+- **MIP:** 0003
+- **Title:** Verification of the Controller Reconciliation Loop
+- **Status:** Draft
+- **Created:** 2026-12-14
+- **Affected Components:** `minkgw-controller` (tests, plus small structural seams in `reconcilers/gateway.rs`, `registry.rs`, and `main.rs`), `.github/workflows`
+- **Schema Impact:** None. `SCHEMA_VERSION` stays `3.0.0`. No CRD, proto, or Helm value changes.
+
+---
+
+## 1. Context & Current Verification Gaps
+
+`minkgw-controller` runs about fifteen `kube-runtime` controllers that share one [`ConfigStore`](../crates/minkgw-controller/src/store.rs). A reconciler writes its object's state to the store and publishes an `Event`. The pure functions in [`triggers.rs`](../crates/minkgw-controller/src/triggers.rs) map each event to the objects that must reconcile again. The compile loop then turns the store into a `CompiledConfig` for the dataplanes ([`docs/architecture.md`](architecture.md)).
+
+The controller is well tested in the usual sense. The controller library has over 600 unit tests, pipeline-stage tests exist for the compiler and the dataplane, and the Gateway API conformance suite passes for all five profiles. All of these tests share one limit: each test drives **one** order of events.
+
+The correctness of the loop depends on a claim about **every** order of events. The module documentation of `triggers.rs` states it informally:
+
+> Because the event follows the write, the dependent reconcile always reads the new state; because publishers emit only on an actual change, two controllers cannot keep re-triggering each other.
+
+This MIP proposes to check that claim mechanically. A feasibility study built a proof of concept that explores every interleaving of a small world against the real reconcile functions. It found a real convergence bug within its first complete run[^issue49]. The current implementation has **five concrete gaps**:
+
+### Gap 1: Convergence Is Argued, Not Checked
+- The "event follows the write" argument holds only if every code path that changes the store also publishes the matching event. Nothing enforces this.
+- [minkgw/minkgw#49](https://github.com/minkgw/minkgw/issues/49) is a counterexample that survived review and the full test suite. A `Gateway` deleted under a finalizer left the store through the `deletionTimestamp` branch of `reconcile_gateway_with_template` without `Event::Gateway`. The later eviction hook found nothing to remove and published nothing. Attached routes were never reconciled again.
+- Every other kind published its event on that path. The defect was one missing call among several similar branches, which is the kind of defect that inspection misses and exhaustive search finds.
+
+### Gap 2: Tests Choose One Schedule
+- A unit test calls reconcilers in an order the author picked. The orders that matter are the ones nobody thought of. The trace for #49 needs a specific sequence of ten steps across three controllers.
+- The conformance suite runs against a real API server, so the schedule is whatever the cluster happens to produce. A rare interleaving shows up as a flake, not as a reproducible failure.
+
+### Gap 3: Parts of the Loop Are Out of Reach of Tests
+- **Gateway reconcile is one function.** `reconcile_gateway_with_template` in [`reconcilers/gateway.rs`](../crates/minkgw-controller/src/reconcilers/gateway.rs) mixes store writes, provisioning (Service, Deployment, PDB, HPA through server-side apply), a TCP reachability probe, and status patches in about 900 lines of `async` code. Nine other kinds expose a synchronous `*_inner(obj, &ConfigStore)` function that a test can call directly. The Gateway does not.
+- **Wiring lives in the binary.** The table that connects each controller to its trigger function and its eviction ("object gone") hook is built in [`main.rs`](../crates/minkgw-controller/src/main.rs). A library test cannot run it. The proof of concept had to restate that table, and #49 sat partly in one of those hooks.
+- **Eviction has three implementations.** The `deletionTimestamp` branch of each reconciler, the eviction hooks in `main.rs`, and the periodic prune in [`prune.rs`](../crates/minkgw-controller/src/prune.rs) each remove store entries with their own code. #49 was a disagreement between the first two.
+- **Time is read directly.** The compile loop (`COMPILE_QUIET`, `COMPILE_DEBOUNCE`), the Programmed grace period (`PROGRAMMED_GRACE`), and the address probe (`ADDRESS_PROBE_INTERVAL`) read the clock in place. A test cannot choose when a deadline passes relative to other steps.
+
+### Gap 4: Assumptions About Dependencies Are Unwritten
+- The controller relies on specific behaviour of the API server and of `kube-runtime`: per-kind watch ordering, `resourceVersion` conflicts, how a finalizer splits a delete into two notifications, garbage collection of owned objects, and the deduplication of pending reconciles.
+- These assumptions are not recorded anywhere. #49 was a wrong assumption of this type (that a delete arrives as one notification).
+
+### Gap 5: Leader Election Is Tested by Scenario Only
+- [`leader_election.rs`](../crates/minkgw-controller/src/leader_election.rs) implements Lease-based election with fencing (MIP-0001). Its tests replay chosen timelines against a mocked Lease.
+- The safety property (at most one leader acts at a time, under bounded clock drift) is a protocol property. It is not checked over all timelines.
+
+### Goals & Non-Goals
+
+#### Goals
+- **Check convergence over every schedule of a bounded world**, using the real reconcile functions, store, events, and trigger maps.
+- **Write down the dependency contract.** State what the controller assumes about the API server, `kube-runtime`, the event bus, and time, in executable form.
+- **Produce counterexamples a developer can act on.** A failure prints the shortest sequence of steps that reaches the bad state.
+- **Run in `cargo test` and in CI** with no new toolchain. A pull request that breaks convergence fails a required check.
+- **Grow coverage in steps**, kind by kind, without a rewrite of the controller.
+- **Be explicit about what a passing run does not show.**
+
+#### Non-Goals
+- **A deductive proof for unbounded worlds.** Section 2.1 explains why this is not feasible at a sensible cost for this codebase.
+- **Verification of dependencies themselves.** `kube-rs`, `tokio`, `DashMap`, and the Kubernetes API server are modelled or trusted, not verified.
+- **Dataplane verification.** Routing semantics stay covered by pipeline-stage tests and conformance.
+- **Replacement of unit or conformance tests.** This is an additional tier. The zero-regressions policy still requires a unit test for every bug fix, including bugs this tier finds.
+
+---
+
+## 2. Verification Approach
+
+### 2.1 Options Considered
+
+| Option | What it would give | Assessment |
+|:---|:---|:---|
+| **Deductive proof (Verus, Anvil)** | A machine-checked proof of eventually stable reconciliation for all worlds[^anvil]. | Rejected. Anvil verifies controllers written in Verus against its own state-machine API and its own model of the API server[^anvilrepo]. The minkgw controller is about 19,500 lines of non-test Rust built on `kube-runtime`, `tokio`, and `DashMap`. Adopting Anvil means rewriting the controller, not annotating it. |
+| **Kani (bounded proofs of Rust code)** | Proofs of panic freedom and arithmetic bounds for all inputs up to a size. | Narrow use only. A harness for `static_address_conflict_backoff` verified bounds and monotonicity for every `u32` in 0.14 s. A symmetry harness for `hostname_matches` produced no verdict in 10 minutes for strings of at most 3 bytes. Kani does not support the async runtime or concurrency that the loop is made of[^kani]. |
+| **Hand-written model (TLA+, P, SPIN)** | Exhaustive checking of a specification of the controller[^kivi]. | Rejected for the reconcile loop. The model is a second implementation that drifts from the code. #49 was a difference between two near-identical branches, which a hand-written model would have abstracted into one. For leader election it is kept only as a fallback (Section 8, decision 4). |
+| **Schedule exploration of threads (Shuttle, loom)** | Random or exhaustive interleavings at synchronisation points[^shuttle][^loom]. | Not sufficient alone. These tools control scheduling only at their own primitives. `DashMap`, `tokio::sync::broadcast`, and the kube client are not instrumented. They also do not model the API server, which is where the interesting nondeterminism comes from. |
+| **Fault injection against a real cluster (Sieve)** | Bugs found by perturbing what a controller observes on a live API server[^sieve]. | Complementary, not chosen as the first tier. It needs a cluster per run, takes minutes per schedule, and samples schedules instead of enumerating them. |
+| **Bounded model checking of the real reconcilers (chosen)** | Every interleaving of a small world, executed against production code, with a modelled API server and scheduler. | Chosen. It needs no new toolchain, checks the code that ships, and found a real bug at the smallest bound. Its limits are the bound and the fidelity of the model (Section 5). |
+
+### 2.2 Property: Eventually Stable Reconciliation
+
+The property is the one Anvil names *eventually stable reconciliation* (ESR)[^anvil], restated for a bounded search:
+
+> Once the cluster stops changing, every schedule of the controller's own steps ends in the same place, and that place is what a controller started fresh on the same cluster would compute.
+
+"Once the cluster stops changing" is encoded in the graph. User steps are used to reach states and are then removed. Every check below runs on the graph of **system steps** only (Section 3.2).
+
+- **Observable.** The part of the state that must agree: a canonical dump of every `ConfigStore` map, the `status` of every object of a reconciled Gateway API kind, and the spec of every object the controller provisions. Fields that legitimately differ between runs (`resourceVersion`, `managedFields`, `lastTransitionTime`) are removed first. A status list that is missing and one that is empty are treated as equal, because a user cannot tell them apart (Section 8, decision 1).
+- **Quiescent state.** A state in which no `Watch`, `Bus`, `Reconcile`, or `Finalize` step is enabled. Only timers can fire.
+- **Resting place.** A closed component: a strongly connected component of the system-step graph that no system step leaves. It may contain several states when a timed requeue keeps firing.
+- **Oracle.** For each resting place, a fresh controller is started on the cluster's inputs and run until it rests. Its observable is the expected value. Section 2.3 defines the inputs.
+
+The check has three parts.
+
+1. **Termination.** Every cycle of system steps lies inside a resting place and contains a `Timer` step. Outside the resting places the graph is then acyclic. Because the graph is finite, every schedule ends in a resting place, with **no fairness assumption**. A state with a self-loop and an exit to a good state fails here. A ping-pong of `Bus` and `Reconcile` steps fails here too, even when nothing observable changes.
+2. **Stability.** All states of a resting place have the same observable. A timer may fire for ever, but it may not move anything a user can see.
+3. **Convergence.** That observable equals the oracle's.
+
+```mermaid
+flowchart TD
+    A["Initial state<br/>(empty or settled world)"] --> B["Depth-first search<br/>over all enabled steps"]
+    B --> C["Transition graph<br/>(user steps removed)"]
+    C --> T{"Every cycle inside a closed<br/>component, with a Timer step?"}
+    T -- "no" --> F1["Fail: livelock"]
+    T -- "yes" --> E{"One observable per<br/>closed component?"}
+    E -- "no" --> F2["Fail: a timer moves<br/>visible state"]
+    E -- "yes" --> G["Remove controller outputs,<br/>run a fresh controller"]
+    G --> H{"Observable equals<br/>fresh controller?"}
+    H -- "yes" --> I["Resting place converges"]
+    H -- "no" --> J["Fail: print shortest trace<br/>(breadth-first search)"]
+```
+
+The termination rule is strict on purpose. If a later scenario adds environment steps that a timer legitimately waits for (for example an address being assigned), those steps are bounded by a budget and removed from the graph like user steps, or the scenario states the fairness assumption it needs.
+
+The checker itself is tested on small hand-built graphs: a self-loop with an exit, a `Bus` and `Reconcile` ping-pong with a constant observable, a timer cycle that changes nothing (must pass), and a timer cycle that changes the observable.
+
+### 2.3 What the Oracle Does and Does Not Establish
+
+The oracle detects **history dependence**: the controller ended in a state that depends on the order of past events. Missed events, lost updates, stale store entries, and leftover status all have this shape.
+
+For that to work, the fresh controller must start from the cluster's **inputs**, not from the outputs of the run under test. Before the oracle runs, the snapshot is cleaned:
+
+- **Removed:** status written by this controller on Gateway API objects (entries and conditions that carry our `controllerName`, and the status of Gateways of our class), and the objects the controller provisioned, except where they are recovery evidence (below).
+- **Kept:** specs, status owned by the environment (for example `Service.status.loadBalancer`), status entries of other controllers, and `metadata.uid` of live objects, so that names derived from a Gateway's UID match.
+- **Kept as recovery evidence:** a provisioned object that the controller reads back in order to decide what to do. Its existence and ownership are kept (name, UID, owner references, no deletion in progress). Its spec is removed, so the fresh controller must still compute the desired spec, and the observable compares it.
+
+Recovery evidence is durable state that the controller is designed to depend on, so removing it would report a false divergence. The case that motivates the rule is in #47. A Gateway whose class is deleted keeps serving if an owned Deployment for the same Gateway UID exists, and a controller with a cold store reads that Deployment before it evaluates listeners. With the Deployment removed from the oracle's input, the fresh controller would evict a Gateway that the running controller correctly keeps. Each scenario lists the objects it treats as recovery evidence, and the property is then convergence relative to the user's inputs plus that evidence. A scenario for this policy runs the same deleted class with and without an owned Deployment.
+
+The first draft of this MIP got this wrong, and review caught it. The proof of concept starts the oracle on the snapshot including status. After a Gateway delete, an attached route keeps `status.parents` with `Accepted=True`, and the "fresh" controller inherits that entry and leaves it alone, so the two agree. With route status removed from the oracle's input, the same run fails (Section 4.3). The leftover entry is history dependence: whether it exists depends on whether the route was reconciled before the Gateway was deleted.
+
+The oracle still cannot judge two things, and both need declarative properties (Phase 4):
+
+- **A result that is wrong for every schedule,** including the fresh one. Conformance tests remain the reference for required status.
+- **Preservation of state the controller does not own.** For example, status entries of another controller on a shared route must survive every write.
+
+### 2.4 Where the Proof of Concept Falls Short of This Definition
+
+The proof of concept implements a weaker check. Phase 1 closes every row. The results in Section 4 were measured with the weaker check and are labelled accordingly.
+
+| Area | Proof of concept | Consequence | Phase 1 |
+|:---|:---|:---|:---|
+| **Termination** | Checks only that the states of a closed component share one observable. Convergence then holds only for schedules that eventually enter a closed component. | A non-timer livelock with a constant observable passes. The oracle's run loop bounds timer firings but not other steps, so such a loop would hang it. | Implement check 1 and bound every step kind in the oracle's run loop. |
+| **Observable** | Store dump plus `TCPRoute` status. | A stale `Gateway.status` (for example `attachedRoutes`, which the store does not hold) or a stale provisioned Service would pass. | Status of every reconciled kind and specs of provisioned objects, with a mutation test that proves each is compared. |
+| **Oracle input** | Snapshot including controller-written status. | Leftover status is masked (Section 2.3). | Clean the snapshot as defined in Section 2.3. |
+| **State identity** | The digest drops `resourceVersion` everywhere. | Two states that differ only in whether a cached version is stale get the same digest, although the same status patch returns `200` in one and `409` in the other. The search may skip a reachable behaviour. | Keep version order in the digest (Section 3.4). |
+| **No-op writes** | A write is dropped when the canonical forms match, and the canonical form removes `lastTransitionTime`. | A reconcile that rewrites only a timestamp on every run looks idle. | Drop a write only when nothing but `resourceVersion` and `managedFields` differs. This needs deterministic timestamps, so the clock reads behind condition timestamps (one in `status.rs`, one in `reconcilers/reference_grant.rs`) become injectable. |
+
+---
+
+## 3. Model of the Dependencies
+
+### 3.1 What Is Real and What Is Modelled
+
+The harness is a `#[cfg(test)]` module in the controller crate[^poc]. It links the production code and replaces only the environment around it.
+
+```mermaid
+flowchart LR
+    subgraph REAL["Production code (unchanged)"]
+        R1["Reconcile functions<br/>(Gateway incl. provisioning,<br/>TCPRoute, Service)"]
+        R2["ConfigStore and Event payloads"]
+        R3["triggers.rs mapping functions"]
+        R4["Eviction hooks"]
+        R5["Status patch helpers"]
+    end
+    subgraph MODEL["Model (test only)"]
+        M1["API server:<br/>objects, resourceVersion,<br/>watch streams, finalizers, GC"]
+        M2["Scheduler:<br/>pending keys per kind,<br/>reflector cache"]
+        M3["Event bus delivery"]
+        M4["Timers"]
+        M5["User actions<br/>(bounded budget)"]
+    end
+    X["Explorer<br/>(fork, digest, search)"] --> MODEL
+    M2 -- "reconcile(key)" --> R1
+    R1 -- "HTTP over tower::service_fn" --> M1
+    R1 --> R2
+    R2 -- "publish(Event)" --> M3
+    M3 --> R3
+    R3 -- "keys to enqueue" --> M2
+    M2 -- "ObjectNotFound" --> R4
+    R1 --> R5
+    R5 -- "status patch" --> M1
+    M5 --> M1
+    M1 -- "watch event" --> M2
+    M4 --> M2
+```
+
+The reconcilers talk to the model API server through a real `kube::Client` whose transport is an in-process `tower` service. Request construction, server-side apply calls, status patches, and error decoding therefore run exactly as in production.
+
+### 3.2 Steps
+
+The explorer treats the system as a set of atomic steps. At each state it computes which steps are enabled and tries all of them.
+
+| Step | Meaning | Enabled when |
+|:---|:---|:---|
+| `User(action)` | Create or delete the Gateway, route, or Service. Includes delete under a finalizer. | User budget remains and the action applies. |
+| `Finalize` | The API server removes an object whose finalizer has been cleared, and garbage-collects objects it owns. | An object carries `deletionTimestamp`. |
+| `Watch(kind)` | Deliver the oldest undelivered watch event of one kind to that kind's reflector and enqueue the key. Applies the spec-change filter of `registry::spec_changes`. | That kind's stream is non-empty. |
+| `Bus(kind)` | Deliver pending store events to one controller through the real `triggers` function and enqueue the resulting keys. | That controller has pending events. |
+| `Reconcile(kind, key)` | Run the real reconcile function for one key to completion, then apply the result as `registry` does (evict on not-found, timed requeue on error or `Action::requeue`). | The key is pending. |
+| `Timer(kind, key)` | A timed requeue comes due. | Nothing else is enabled. |
+
+All steps except `User` are system steps. Phase 2 adds three steps that are bounded by their own budgets and treated like `User` steps by the checks: `Restart` (the controller loses its store, caches, and queues), `Fault` (one API request fails with a retryable error), and `Prune` (the periodic prune runs).
+
+### 3.3 Dependency Contract
+
+This table is the written form of Gap 4. Each row is an assumption that the harness encodes. A reviewer should challenge any row that does not match production behaviour.
+
+| Dependency | Modelled behaviour | Not modelled |
+|:---|:---|:---|
+| **API server: storage** | Objects as JSON, a global `resourceVersion` counter, `409 Conflict` on a stale `resourceVersion`, `409 AlreadyExists` on a duplicate create, `404` on a missing object. | Admission, defaulting, CRD schema validation, API errors and timeouts. `DELETE` preconditions (`uid`, `resourceVersion`), which `provisioner` sends when it cleans up owned objects. |
+| **API server: subresources and generation** | None in the proof of concept. A write to the main resource can change `.status`, a `/status` write replaces the whole status, and `metadata.generation` never changes. | **Required before Phase 2.** Main-resource writes must not touch status, and status writes must touch only status. A spec change must bump `metadata.generation` on kinds that maintain it (Gateway API kinds, Deployment) and not on core kinds that do not (Service, EndpointSlice, Secret, ConfigMap, Namespace). `registry::spec_changes` filters watch events on `generation`, so without this a spec edit in the model is silently dropped. |
+| **API server: apply** | Server-side apply is a deep merge of the applied document. | Field ownership, managed-field conflicts, forced apply semantics. `provisioner` reads `metadata.managedFields` to decide the replica hand-off to an autoscaler. Scenarios that use such templates must model `managedFields` first. |
+| **API server: watch** | One ordered stream per kind. Streams of different kinds are independent. | Disconnects, relists, bookmarks, `410 Gone`. |
+| **API server: deletion** | A delete under a finalizer is an update that sets `deletionTimestamp`, followed later by removal. Owned objects are removed in the same step as the owner. | Background versus foreground ordering among dependents, orphaning. |
+| **`kube-runtime` scheduler** | A set of pending keys per kind (duplicates collapse). A key absent from the reflector yields `ObjectNotFound`. The spec-change filter for Gateway API kinds. `owns` for the dataplane Service, written by hand in the harness. | Concurrent reconciles of different keys, backoff timing. `watches` with `registry::cache_then`, which runs the cache reconcile for a Secret, ConfigMap, or EndpointSlice inside the watch mapper before it enqueues the dependent. **Required before the Secret and ConfigMap scenarios.** |
+| **Reconcile execution** | One reconcile runs to completion as a single step. | Interleavings at `.await` points and between threads inside the store. |
+| **Event bus** | Every subscriber receives every event, in order. Delivery to different subscribers is independent. | Overflow of the broadcast channel. Production handles `Lagged` by reconciling every object of the kind. |
+| **Time** | A timed requeue fires only when no other step is enabled. | Deadlines that pass in the middle of other activity (`PROGRAMMED_GRACE`, compile debounce). |
+| **Cluster network** | None. | Address assignment for the provisioned Service and the TCP reachability probe. |
+| **Faults** | None. | Controller restart, failed API requests, and the periodic prune. Phase 2 adds them as steps under a `fault_budget` that is separate from the user budget: `0` in the scenarios that widen kinds, `1` in dedicated scenarios. A shared budget would make every kind scenario at user budget 1 cost as much as budget 2. |
+| **User** | At most `budget` actions, at any point in the schedule. | Spec edits, label changes, concurrent writers such as other controllers. |
+
+### 3.4 Exploration
+
+- **State.** The model API server, the per-kind scheduler state, and a deep copy of the `ConfigStore`.
+- **State identity.** A state is identified by a 128-bit digest. The digest and the observable use different normalisations, and they must not be confused. The observable drops versions, because a user does not care about them. The digest must keep every relationship that can change future behaviour, including which cached or queued object versions are older than the server's. Absolute version numbers would make every state unique, so versions are renumbered by rank across the server's objects, the reflector caches, and the queued watch events before hashing. The proof of concept drops versions from the digest as well (Section 2.4).
+- **Search.** Depth-first with an explicit stack. Each step forks the state, applies the step, and records the edge. Breadth-first search was tried first and exhausted memory, because the frontier holds full states.
+- **Runtime.** A single-threaded `tokio` runtime with paused time. No sleeps, no real network, no ports.
+- **Counterexample.** When a resting place fails, a breadth-first pass over the recorded graph yields the shortest path from the initial state. The failure message prints the steps, the observable reached, and the oracle's observable.
+- **Bound.** The world is fixed (one Gateway with a TCP listener, one TCPRoute, one backend Service). The user budget is the tunable bound, set with `MODEL_BUDGET`. A hard cap of 12 million states stops a run that would not finish.
+
+---
+
+## 4. Proof-of-Concept Results
+
+The harness is 1,315 lines in one test module[^poc]. All numbers below were measured on the proof-of-concept branch, with the weaker check described in Section 2.4. A reviewer reproduced the budget-1 counts, the empty-cluster budget-2 counts, and the #49 failure (880 states, 2,281 transitions, the same 10-step trace) independently.
+
+### 4.1 The Bug It Found
+
+On `main`, starting from a settled world with a budget of one user action, the search visited 880 states and 2,281 transitions and reached 7 resting places. Two of them disagreed with the oracle. The shortest trace has 10 steps:
+
+```
+ 1. User(DeleteGatewayForeground)
+ 2. Finalize
+ 3. Watch(Gateway)
+ 4. Watch(Service)
+ 5. Reconcile(Gateway, ("infra", "gw"))
+ 6. Watch(Gateway)
+ 7. Reconcile(Gateway, ("infra", "gw"))
+ 8. Reconcile(Service, ("infra", "minkgw-gw-gateways"))
+ 9. Bus(Gateway)
+10. Bus(TcpRoute)
+```
+
+The controller rests with the route still stored as accepted by the deleted Gateway. A fresh controller stores no route.
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant A as API server
+    participant G as Gateway controller
+    participant S as ConfigStore
+    participant T as TCPRoute controller
+
+    U->>A: delete Gateway (finalizer pending)
+    A-->>G: MODIFIED (deletionTimestamp set)
+    G->>S: remove Gateway
+    Note over G,S: no Event::Gateway published
+    A-->>G: DELETED
+    G->>S: eviction hook, nothing left to remove
+    Note over G,S: hook publishes only if it removed something
+    Note over T: never triggered, route stays accepted
+```
+
+The fix routes both paths through one function that removes the Gateway and publishes the event when something was removed. It comes with a unit test that fails before the fix and passes after[^fix].
+
+### 4.2 Search Size After the Fix
+
+| Start | User budget | States | Transitions | Resting places | Result | Time (debug) | Time (optimised) |
+|:---|:---:|---:|---:|:---:|:---|---:|---:|
+| Empty cluster | 1 | 73 | 167 | 4 | All converge | not measured | not measured |
+| Settled world | 1 | 1,385 | 4,164 | 5 | All converge | about 8 s | 1.1 s |
+| Empty cluster | 2 | 40,268 | 141,669 | 10 | All converge | 250 s | about 38 s |
+| Settled world | 2 | over 1.5 million | not completed | not completed | **No verdict** (stopped after about 22 minutes) | | |
+| Empty cluster | 3 | over 500,000 | not completed | not completed | **No verdict** (stopped) | | |
+
+Two conclusions follow.
+
+- **The smallest bound is already useful.** The bug appeared at budget 1. This matches the common experience with model checking that most defects have short counterexamples.
+- **The search does not scale by raising the budget.** Each extra user action multiplied the state count by a factor between 30 and more than 1,000. Wider coverage must come from more small scenarios and from state-space reduction, not from a larger bound on one scenario.
+
+State counts will change once the digest keeps version order (Section 2.4). The table will be measured again in Phase 1.
+
+### 4.3 Experiments Prompted by Review
+
+Three one-off changes to the harness were run at budget 1 to test review comments. None is committed.
+
+| Experiment | Result |
+|:---|:---|
+| **Termination check.** Count cycles of system steps that have no `Timer` step or lie outside a closed component. | None in either graph. The settled world has 3 cyclic closed components and the empty cluster has 1. Each contains a `Timer` step. Check 1 of Section 2.2 already holds at this bound. |
+| **Clean oracle input.** Remove `TCPRoute` status from the snapshot before the fresh controller starts. | The settled world fails: 2 of 5 resting places are wrong. The shortest trace has 13 steps and starts with a plain `User(DeleteGateway)`. The controller rests with `Accepted=True` for the deleted Gateway. The fresh controller writes no status. This is the leftover status of Section 2.3. |
+| **Gateway status in the observable** (run by a reviewer). | Both budget-1 runs pass with unchanged graph counts. |
+
+### 4.4 Further Findings From Review
+
+Review of this MIP pointed at two more places where the same class of defect can occur. Both were then reproduced with a unit test on `main` and filed. Neither has been reproduced by a model run or on a live cluster, and each becomes a Phase 2 scenario.
+
+- **Prune bypasses the eviction path ([minkgw/minkgw#51](https://github.com/minkgw/minkgw/issues/51)).** `PruneReaders::prune` removes a stale Gateway from the store and publishes `Event::AuthBackends`, but not `Event::Gateway`. This is the pattern of #49 in the third eviction implementation (Gap 3). The same holds, by reading, for ListenerSets, ReferenceGrants, routes, and BackendTLSPolicies. #47 fixes the Gateway case.
+- **Route status comparison ignores the parent ([minkgw/minkgw#52](https://github.com/minkgw/minkgw/issues/52)).** The route reconcilers skip the status patch when the flattened conditions of our existing entries equal the desired conditions. The comparison does not look at `parentRef`. A route with two parent references whose known parent changes from one Gateway to the other, with no spec edit, keeps a status entry that names the old parent. Reproduced for HTTPRoute.
+
+---
+
+## 5. Abstraction-Gap & Failure-Mode Matrix
+
+A passing run means: for this world, this budget, and this model, every schedule ends in a resting place whose observable is stable and equal to the fresh-controller result. The table lists what can still go wrong and how this proposal addresses it.
+
+| Gap | A bug that would be missed | Mitigation |
+|:---|:---|:---|
+| **Atomic reconcile** | Two reconciles that interleave at an `.await` and overwrite each other's store entry. | Phase 4 makes each API call inside a reconcile a step. Until then, rely on `kube-runtime` never running two reconciles of the same object at once, and on review. |
+| **Thread-level races in the store** | A torn read across two `DashMap` entries. | Out of scope for this tier. Candidate for a Shuttle or loom test of `ConfigStore` in isolation. |
+| **Apply is a deep merge** | A field that server-side apply would not remove, or an ownership conflict with another manager. | Templates that depend on `managedFields` are modelled before their scenario is added (Section 3.3). Phase 5 replays selected traces against a real API server. |
+| **No API errors** | Wrong recovery after a failed status patch or apply (the `ERROR_REQUEUE` path). | Phase 2 adds the `Fault` step under the fault budget. |
+| **No watch restart** | State that is wrong after a controller restart in mid-flight. | The oracle already runs a cold start on every resting place. Phase 2 adds the `Restart` step under the fault budget. |
+| **Time is coarse** | A decision that depends on a deadline passing between two specific steps. | Phase 3 injects a clock so deadlines become explicit steps. |
+| **Bounded world** | A bug that needs two Gateways, two routes, or more than `budget` user actions. | More scenarios (Phase 2). No completeness claim is made beyond the bound. |
+| **Oracle limits** | A status that is wrong in the same way for every schedule. A write that damages another controller's status entry. | Declarative properties (Phase 4). Conformance tests remain the reference for required status. |
+| **State identity too coarse** | A behaviour that is reachable only from a state the search merged with a different one. | The digest keeps every relationship that affects future behaviour (Section 3.4). Any state-space reduction is checked against the full search (Section 8, decision 6). |
+| **Model drift** | The model encodes behaviour that the API server or `kube-runtime` no longer has. | The dependency contract (Section 3.3) is reviewed on every `kube` upgrade. Phase 5 cross-checks traces against a real cluster. |
+| **Harness bug** | A check that passes because the model disables too much or compares too little. | Mutation tests: the #49 defect behind a test-only switch must fail with the known trace, and a change to each part of the observable (for example Gateway status) must be seen. Checker tests on hand-built graphs (Section 2.2). |
+
+---
+
+## 6. CI Integration & Developer Workflow
+
+### 6.1 Tiers
+
+| Tier | When | Scope | Wall-time budget | Status |
+|:---|:---|:---|:---|:---|
+| **Fast** | Every pull request, inside the existing `cargo test --workspace` step | Every scenario at user budget 1 and fault budget 0. The #49 mutation. Checker tests. | Under 30 s added, measured in CI's own configuration | Required from Phase 1 |
+| **Deep** | Nightly on `main`, optimised profile | Selected scenarios at `MODEL_BUDGET=2`. Fault scenarios. Remaining mutations. | Under 15 minutes | Advisory until runtime is stable |
+| **Replay** | Nightly, from Phase 5 | Selected traces against a real API server | To be measured | Advisory |
+
+The fast tier needs no new job, because the scenarios are ordinary `#[test]` functions in a job that is already required. Three properties of the existing workflow constrain it.
+
+- **Tests run serially and unoptimised.** CI runs `cargo test` with `--test-threads=1` in the debug profile. One settled search takes about 8 s there and 1.1 s optimised. The 30 s budget is therefore measured in CI, not on a developer machine. If the Phase 2 scenarios do not fit, the first remedy is to optimise dependencies in the test profile (`[profile.test.package."*"]`). The second is to move the settled start of the widest scenarios to the deep tier.
+- **The coverage job runs every test a second time.** `cargo coverage` (`cargo llvm-cov`) runs on every non-docs pull request and enforces 85% line coverage. An exhaustive search is slow under instrumentation. It would also credit reconciler lines that no unit test covers, which weakens the gate that Section 1 says this tier does not replace. The model is therefore compiled out of coverage builds with `#[cfg(all(test, not(coverage)))]`. `cargo-llvm-cov` sets `cfg(coverage)`, and the crate declares it as an expected `cfg`. A `cfg` on the module was chosen over a `--skip` filter in the workflow so that a local `cargo coverage` behaves like CI.
+- **A cap hit is never a pass.** A search that reaches the state cap fails with an `INCONCLUSIVE` message that is distinct from a violation. In the fast tier this fails the pull request. In the deep tier it marks the nightly run as inconclusive.
+
+Phase 1 may make the fast tier required only when all of these hold in the pull request that lands it: the #49 mutation fails with the stale-route observable and the known trace length, the Gateway-status mutation fails, no scenario hits the cap, and the added time is under 30 s in CI.
+
+### 6.2 Reading a Failure
+
+A failing scenario prints three things: the shortest sequence of steps, the observable the controller rested on, and the observable of a fresh controller. A termination failure prints the cycle instead. Following the zero-regressions policy, the fix for any such failure starts with a unit test that replays the relevant steps against the reconcilers directly, as was done for #49.
+
+A failure can also mean that a pull request changed controller behaviour in a way that a simplification of the model no longer matches. That pull request then updates the model and Section 3.3 in the same change.
+
+### 6.3 Adding a Kind or Scenario
+
+A new scenario supplies the objects of its world, its user actions, and the kinds involved. Per kind, convergence depends on a descriptor with six parts:
+
+| Part | In `main.rs` today | Why the model needs it |
+|:---|:---|:---|
+| **Reconcile entry point** | The closure passed to the controller | The step under test. |
+| **Spec filter** | `spec_controller` for Gateway API kinds, `controller` for core kinds | Decides which watch events are dropped. A wrong choice silently hides data changes of core kinds. |
+| **Owned kinds** | `Controller::owns` (a Gateway owns its Service and Deployment) | A change to an owned object wakes the owner. |
+| **Extra watches** | `Controller::watches` with `registry::cache_then` | Some wake-ups never pass through the event bus. An EndpointSlice publishes no store event and wakes a Gateway only through its watch mapper. Rotation of the gRPC TLS source Secret is wired only in the Gateway's Secret watch. `cache_then` also writes the cache before it enqueues the dependent. |
+| **Trigger function** | `triggers::*_for` | Maps store events to keys. |
+| **Eviction hook** | The "object gone" closure | Must be the same code that the `deletionTimestamp` branch and the prune use. |
+
+After Phase 3 the binary, the prune, and the harness read these descriptors from one table in the library. A controller then cannot be wired in production without being available to the model, and the three eviction implementations of Gap 3 become one.
+
+---
+
+## 7. Phased Implementation & Verification Plan
+
+| Phase | Scope | Key Verification |
+|:---|:---|:---|
+| **0. Proof of concept (done, on a branch)** | Harness for Gateway, TCPRoute, and Service. Fix for #49 with its unit test. | Search fails on `main` with the 10-step trace and passes with the fix. `cargo fmt`, `cargo clippy -D warnings`, and the full workspace test suite pass on the branch. |
+| **1. Land a sound tier** | Merge the fix for #49 and the harness, split into a module tree (model API server, scheduler, explorer, checker, scenarios). Close every row of Section 2.4: termination check, full observable, clean oracle input, version order in the digest, faithful no-op writes. Fix the leftover route status that the clean oracle exposes (Section 8, decision 1). Exclude the model from coverage builds. | The gates of Section 6.1 hold. Section 4.2 is measured again. The settled world passes with the clean oracle after the status fix and fails without it. |
+| **2. Widen the world** | Model subresource isolation, `generation`, and `cache_then` watches (Section 3.3). Scenarios for HTTPRoute with hostname intersection, a route with two parents, ListenerSet, ReferenceGrant with a cross-namespace backend, Secret with a TLS listener, BackendTLSPolicy with a ConfigMap, and Namespace label selection. Dedicated scenarios for `Restart`, `Fault`, and `Prune` under the fault budget. If #47 has merged, a Gateway under a deleted class with and without an owned Deployment (Section 2.3). | Each scenario passes at user budget 1 from the empty and the settled start. The two findings of Section 4.4 are found by the model before their fixes and pass after. Any counterexample is filed as an issue and fixed test-first. |
+| **3. Seams in production code** | One descriptor table in the library for the binary, the prune, and the harness (Section 6.3). Split Gateway reconcile as decided in Section 8, decision 3. Inject a clock into the compile loop and the Programmed grace logic. | No behaviour change: conformance report unchanged for all five profiles. The harness no longer restates any wiring. New unit tests call the two pure Gateway functions directly. |
+| **4. Stronger properties and a larger reach** | Declarative properties that the oracle cannot judge (for example: status entries of other controllers survive every write, no store entry refers to a parent that is absent from the store, and the compiled config equals the compile of a fresh store). Each API call inside a reconcile becomes a step. State-space reduction as decided in Section 8, decision 6. | A seeded defect for each property is detected. Settled world at budget 2 completes inside the deep tier. Reduced and full searches agree at budget 1. |
+| **5. Protocol and fidelity** | Leader election checked with the same explorer, as decided in Section 8, decision 4. Replay of selected model traces against a real API server (k3d) to compare observables. | The election scenarios cover the timelines of the existing scenario tests and find no violation at the chosen bound. Replayed traces match the model's observables, or each difference is recorded in Section 3.3. |
+
+Phase 1 changes production code in three small ways: the fix for #49, the route status cleanup, and an injectable clock for condition timestamps. Phase 3 is the first phase that restructures production code, and it is justified on its own by Gap 3. Phases 4 and 5 are independent of each other.
+
+**Ordering with #47.** [minkgw/minkgw#47](https://github.com/minkgw/minkgw/pull/47) adds `ConfigStore::evict_gateway`, which removes a Gateway with its derived state and publishes `Event::Gateway`. If #47 merges first, the fix for #49 calls `evict_gateway` from the `deletionTimestamp` branch and the eviction hook instead of adding a second helper, and keeps the regression test. The harness uses the same function.
+
+---
+
+## 8. Resolved Design Decisions
+
+The first draft listed six open questions. Two reviews of [minkgw/minkgw#50](https://github.com/minkgw/minkgw/pull/50) answered each of them. Where the reviews agreed, the decision follows them. Where they differed, the decision below is the tiebreak, with its reason.
+
+1. **Status cleanup after parent deletion: clean up.** When a route has no known parent, the controller removes the `status.parents` entries that carry its own `controllerName`. Gateway API asks for this[^gwstatus], and the controller already does it for `BackendTLSPolicy` ancestors and for a route that keeps at least one other known parent. Both reviews agreed on the direction. They differed on the condition and on the test, and both conditions are adopted because they guard different failures:
+   - **No write on routes we never reported on.** If the route has no entry of ours, the reconcile returns without an API call. Entries of other controllers are never touched.
+   - **No cleanup from a cold cache.** A parent that is merely not loaded yet is not a deleted parent. Cleanup runs only after the Gateway and ListenerSet controllers have finished their initial pass, and a route that was reconciled before that point is reconciled again after it. Otherwise every controller restart would remove and rewrite the status of every route.
+   - **Entries are compared by parent.** The status comparison includes `parentRef`, which also closes the second finding of Section 4.4.
+   - **Empty status is defined.** The controller writes the merged list. When the removed entry was the last one, that list is empty and the route has `status.parents: []`, which Gateway API defines as not attached to any Gateway. A route that never had an entry of ours has no status at all and gets no write. The two are the same to a user, so the observable treats a missing list and an empty list as equal. This cannot hide an unwanted write, because the no-write rule is asserted separately.
+   - **Test.** The clean oracle catches leftover entries (Section 4.3). Declarative properties cover what it cannot: entries of other controllers are preserved, and no write happens on a route without an entry of ours. Scenarios: plain delete, delete under a finalizer, cold restart, and a route shared with another controller. Each runs from both starts: a route that was reported on and then lost its parent, and a route that never had a known parent.
+2. **Where the harness lives: a `#[cfg(test)]` module tree in `minkgw-controller`.** Both reviews agreed. It reaches `pub(crate)` items without widening any interface. It is compiled out of coverage builds (Section 6.1). A separate crate or an integration test target is reconsidered only after Phase 3 has produced the seams it would need, and only if measured build time justifies it.
+3. **Shape of the Gateway split: two pure functions around unchanged provisioning.** The reviews differed. One proposed explicit planning steps, where each step returns the next read or write and receives its response. The other proposed to extract only what is already synchronous. The decision is the second:
+   - **Before provisioning:** a synchronous function for deletion handling, class lookup, TLS resolution, listener evaluation, store writes, and event publication. This gives the Gateway the `*_inner` seam that nine other kinds have. It performs no API call. Where the decision needs a live object, the asynchronous caller reads it and passes the result in. #47 adds such a read: the conditional `GET` of the owned Deployment that decides whether a Gateway under a deleted class is kept.
+   - **Provisioning:** unchanged, asynchronous, over `kube::Client`. It consists of multi-step exchanges whose next request depends on the previous response.
+   - **After provisioning:** a synchronous function from the Gateway, the store, the provisioning outcome, and reachability to listener status, addresses, conditions, and the requeue decision.
+   - **Reason.** This removes Gap 3 with the smallest change to code that works, and it does not touch the Service replacement logic. The explicit-step design has one real advantage: a reconcile that is suspended between two API calls would be plain data that the explorer can copy. Phase 4 first tries to get the same effect without that rewrite, by splitting at requests in the model transport and re-running the reconcile from its start to reach a mid-flight state. If that replay proves too slow or not deterministic, provisioning is converted to explicit steps then.
+4. **Election model tool: the Rust explorer.** Both reviews agreed. Two controller instances run the real `leader_election` and `shutdown` code against a shared modelled Lease, with one discrete monotonic clock per instance, bounded drift between them, and delayed responses. The property is that at most one instance can still issue a leader-only write, including a write whose response arrives late. The bugs of interest are in the implementation (deadline anchoring, drain timeouts, cancellation of a write already sent), not in the lease arithmetic that a TLA+ model would restate. TLA+ is not added as a CI artefact. It is the fallback only if the two-instance search cannot cover the existing stalled-renewal, late-success, and clock-skew timelines within the deep tier.
+5. **Required check or advisory: required from Phase 1, behind entry gates.** The reviews differed. One proposed two advisory weeks first. The decision is to require the fast tier from the pull request that lands it, provided the gates of Section 6.1 hold in that pull request. Reasons:
+   - The search is deterministic, so it cannot flake. A waiting period adds little that the gates do not already show.
+   - The fast tier is a set of ordinary tests inside a job that is already required. Making it advisory would need extra machinery, and advisory checks tend to be ignored.
+   - The one false-alarm mode is a behaviour change that the model does not match. That is best found on the pull request that causes it (Section 6.2).
+   - The concerns behind the advisory proposal are kept as the gates. The deep tier and the replay tier start as advisory.
+6. **State-space reduction: the full search stays the reference.** The reviews were compatible. One supplied the technique and the other the discipline.
+   - **Scope.** The fast tier always runs the full search. Reduction is used only in the deep tier.
+   - **First step.** One pair of independent steps: `Bus(K1)` and `Bus(K2)` for different kinds. They take from disjoint queues and write no store state. `Watch` steps are not part of the first step. The first draft said that they write the pending event queues, which was wrong, but they are not independent of other kinds either: `Watch(Service)` already adds the owning Gateway to the Gateway queue as well as delivering the Service, and `Watch` steps for Secrets and ConfigMaps will publish events once `cache_then` watches are modelled.
+   - **Technique.** Sleep sets first. Priority for `Bus` steps (an ample set) only together with the usual on-stack cycle condition, so that reduction neither hides a livelock nor invents one.
+   - **Soundness guard.** Different kinds alone do not establish independence. For every pair declared independent and enabled together, test builds assert that each step stays enabled after the other and that both orders reach the same digest. This depends on the stricter digest of Section 3.4. In addition, reduced and full searches at budget 1 must agree on resting places, observables, and seeded failures, and a failing trace from a reduced search is replayed in the full model.
+
+---
+
+## References
+
+[^issue49]: [minkgw/minkgw#49](https://github.com/minkgw/minkgw/issues/49), "Gateway deleted under a finalizer does not notify attached routes and ListenerSets". Root cause, impact, both reproductions, and the proposed fix.
+[^anvil]: Xudong Sun et al., "Anvil: Verifying Liveness of Cluster Management Controllers", OSDI 2024. <https://www.usenix.org/conference/osdi24/presentation/sun-xudong>. Defines eventually stable reconciliation and proves it for three controllers written for the framework.
+[^anvilrepo]: Anvil source and verified controllers. <https://github.com/anvil-verifier/anvil>
+[^kani]: Kani Rust Verifier, "Limitations". <https://model-checking.github.io/kani/limitations.html>. Measurements in this document used Kani 0.68.0 on copies of the two functions in a scratch crate.
+[^kivi]: Bingzhe Liu et al., "Kivi: Verification for Cluster Management", 2023. <https://arxiv.org/abs/2311.02800>. Model checking of controller interactions with hand-written controller models in SPIN.
+[^shuttle]: Shuttle, a library for testing concurrent Rust code by randomized scheduling. <https://github.com/awslabs/shuttle>
+[^loom]: loom, a permutation testing tool for concurrent Rust code. <https://github.com/tokio-rs/loom>
+[^sieve]: Xudong Sun et al., "Automatic Reliability Testing for Cluster Management Controllers", OSDI 2022. <https://www.usenix.org/conference/osdi22/presentation/sun>
+[^poc]: Harness at commit `107946e6` on branch `claude/jolly-galileo-1sgk0v`: [`crates/minkgw-controller/src/esr_model.rs`](https://github.com/minkgw/minkgw/blob/107946e60401f6ee59fb3e7b16995b6d07825ce1/crates/minkgw-controller/src/esr_model.rs).
+[^gwstatus]: Gateway API v1.7.0, `RouteParentStatus.ControllerName`: "Controllers should ensure that entries to status populated with their ControllerName are cleaned up when they are no longer necessary." <https://github.com/kubernetes-sigs/gateway-api/blob/v1.7.0/apis/v1/shared_types.go#L489-L503>
+[^fix]: Fix and regression test `reconcile_gateway_being_deleted_tells_its_dependents` at commit [`42fa5ed1`](https://github.com/minkgw/minkgw/commit/42fa5ed1888b1daad626d44a789e531ca108d5ba).
