@@ -8,7 +8,7 @@ use super::{ReconcileContext, ReconcileError};
 use crate::store::{ConfigStore, NamespacedName, SecretState};
 use k8s_openapi::api::core::v1::Secret;
 use kube::runtime::controller::Action;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Core reconciliation logic (pure store manipulation, no async I/O).
@@ -43,25 +43,50 @@ pub fn reconcile_inner(secret: &Secret, store: &ConfigStore) -> Result<(), Recon
     // TODO: Re-enable scoping with a TLS-type exemption once we have regression
     // tests covering the Gateway-before-Secret and Secret-before-Gateway orderings.
 
-    // Decode Secret data (base64-decoded by k8s-openapi) into String map
-    let mut data: HashMap<String, String> = secret
-        .data
-        .as_ref()
-        .map(|d| {
-            d.iter()
-                .filter_map(|(k, v)| String::from_utf8(v.0.clone()).ok().map(|s| (k.clone(), s)))
-                .collect()
-        })
-        .unwrap_or_default();
+    // Decode Secret data (base64-decoded by k8s-openapi) into String map while preserving
+    // non-UTF-8 key names so policy LKG lookups can distinguish binary corruption from absence.
+    let mut data: HashMap<String, String> = HashMap::new();
+    let mut invalid_utf8: HashSet<String> = HashSet::new();
+    if let Some(d) = secret.data.as_ref() {
+        for (k, v) in d {
+            match String::from_utf8(v.0.clone()) {
+                Ok(s) => {
+                    data.insert(k.clone(), s);
+                }
+                Err(_) => {
+                    invalid_utf8.insert(k.clone());
+                }
+            }
+        }
+    }
 
     // Also check stringData (takes precedence over data)
     if let Some(ref string_data) = secret.string_data {
         for (k, v) in string_data {
+            invalid_utf8.remove(k);
             data.insert(k.clone(), v.clone());
         }
     }
 
-    if store.insert_and_notify(&store.secrets, key.clone(), SecretState { data }) {
+    let invalid_changed = if invalid_utf8.is_empty() {
+        store.secret_invalid_utf8_keys.remove(&key).is_some()
+    } else {
+        let diff = store
+            .secret_invalid_utf8_keys
+            .get(&key)
+            .is_none_or(|existing| *existing != invalid_utf8);
+        if diff {
+            store
+                .secret_invalid_utf8_keys
+                .insert(key.clone(), invalid_utf8);
+        }
+        diff
+    };
+    let data_changed = store.insert_and_notify(&store.secrets, key.clone(), SecretState { data });
+    if invalid_changed && !data_changed {
+        store.notify_change();
+    }
+    if data_changed || invalid_changed {
         store.publish(crate::store::Event::Secret(key));
     }
 
@@ -130,10 +155,12 @@ mod tests {
                 tls_cert_refs: vec![(cert_ns.to_string(), cert_name.to_string())],
                 tls_mode: Some("Terminate".to_string()),
                 external_auth_filters: vec![],
+                tls_cert_blocked: false,
             }],
             generation: 1,
             allowed_listener_namespaces_from: None,
             allowed_listener_match_labels: Vec::new(),
+            ..Default::default()
         };
         (key, state)
     }

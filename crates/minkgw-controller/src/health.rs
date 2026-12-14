@@ -68,6 +68,7 @@ impl ControllerHealth {
 pub fn render_metrics_body() -> String {
     let mut out = crate::registry::STATS.render();
     out.push_str(&crate::leader_election::LEADER_METRICS.render());
+    out.push_str(&crate::tls_policy::TLS_POLICY_METRICS.render());
     out
 }
 

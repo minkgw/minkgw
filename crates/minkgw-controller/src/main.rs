@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use k8s_openapi::api::core::v1::{Secret, Service};
+use k8s_openapi::api::core::v1::{ConfigMap, Secret, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::api::Api;
 use kube::runtime::Controller;
@@ -44,11 +44,12 @@ use minkgw_controller::shutdown::{
 };
 use minkgw_controller::store::{self, ConfigStore, Event, NamespacedName, RouteKind};
 use minkgw_controller::tls::GrpcTlsPaths;
+use minkgw_controller::tls_policy;
 use minkgw_controller::triggers::{
     RouteRefs, backend_tls_policies_for, backend_tls_policy_references_ca_config_map,
-    gateway_references_ca_config_map, gateway_references_client_cert_secret,
-    gateway_references_listener_cert_secret, gateways_for, listener_sets_for, on_events_tracked,
-    routes_for,
+    gateway_class_references_config_map, gateway_classes_for, gateway_references_ca_config_map,
+    gateway_references_client_cert_secret, gateway_references_listener_cert_secret, gateways_for,
+    listener_sets_for, on_events_tracked, routes_for,
 };
 use minkgw_types::proto::minkgw::config::v1::config_distribution_server::ConfigDistributionServer;
 use minkgw_types::*;
@@ -123,6 +124,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let grpc_tls = acquisition.grpc_tls;
 
     let store = Arc::new(ConfigStore::new());
+    store.enable_policy_sync_gate();
     let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig {
         schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
         ..Default::default()
@@ -201,18 +203,72 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the dependency is a Kubernetes object we do not otherwise reconcile in
     // order (ConfigMap, Secret, the dataplane's EndpointSlice), wrapped in
     // `cache_then` so the cache is written before the dependent runs.
+    let lkg_ns = tls_policy::controller_namespace();
     let (gc_ctrl, gc_ready) = spec_controller::<GatewayClass>(&client);
-    let (gc_reader, gc_sync, gc_handle) = spawn_shutdown(
+    let gc_reader_for_cm = gc_ctrl.store();
+    let gc_reader_for_secret = gc_ctrl.store();
+    let gc_reader_for_events = gc_ctrl.store();
+    let gc_sync = ControllerSync::new("GatewayClass", gc_reader_for_events.clone(), gc_ready, true);
+    let gc_lkg_ns_secret = lkg_ns.clone();
+    let gc_store_for_secret = Arc::clone(&ctx.store);
+    let gc_lkg_ns_events = lkg_ns.clone();
+    let gc_lkg_ns_gone = lkg_ns.clone();
+    let gc_ctrl = gc_ctrl
+        .watches(
+            Api::<ConfigMap>::all(client.clone()),
+            Default::default(),
+            cache_then(ctx.store.clone(), reconcile_configmap_inner, move |cm| {
+                let (Some(ns), Some(name)) = (
+                    cm.metadata.namespace.as_deref(),
+                    cm.metadata.name.as_deref(),
+                ) else {
+                    return Vec::new();
+                };
+                gc_reader_for_cm
+                    .state()
+                    .iter()
+                    .filter(|gc| gateway_class_references_config_map(gc, ns, name))
+                    .map(|gc| ObjectRef::from_obj(gc.as_ref()))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .watches(
+            Api::<Secret>::namespaced(client.clone(), &lkg_ns),
+            Default::default(),
+            cache_then(ctx.store.clone(), reconcile_secret_inner, move |sec| {
+                if sec.metadata.namespace.as_deref() != Some(gc_lkg_ns_secret.as_str())
+                    || sec.metadata.name.as_deref() != Some(tls_policy::LKG_SECRET_NAME)
+                {
+                    return Vec::new();
+                }
+                reconcilers::gateway_class::refresh_deleted_classes_from_lkg(
+                    &gc_store_for_secret,
+                    &gc_lkg_ns_secret,
+                );
+                gc_reader_for_secret
+                    .state()
+                    .iter()
+                    .map(|gc| ObjectRef::from_obj(gc.as_ref()))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .reconcile_on(on_events_tracked(
+            &ctx.store,
+            gc_reader_for_events,
+            gc_sync.clone(),
+            move |event, reader| gateway_classes_for(event, &reader.state(), &gc_lkg_ns_events),
+        ));
+    let (gc_reader, gc_handle) = registry::spawn_with_sync_shutdown(
         "GatewayClass",
         gc_ctrl,
-        gc_ready,
         reconcile_gateway_class,
         ctx.clone(),
         Some(Arc::new(
-            |store: &ConfigStore, _ns: Option<&str>, name: &str| {
-                reconcilers::gateway_class::forget(store, name)
+            move |store: &ConfigStore, _ns: Option<&str>, name: &str| {
+                reconcilers::gateway_class::on_deleted(store, name, &gc_lkg_ns_gone)
             },
         )),
+        gc_sync.clone(),
         leader_shutdown.clone(),
     );
     leader_tasks.push(gc_handle);
@@ -306,20 +362,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     namespace: ns.unwrap_or_default().to_string(),
                     name: name.to_string(),
                 };
-                store.gateway_tls.remove(&key);
-                store.static_address_conflicts.remove(&key);
-                store.service_replacements.remove(&key);
-                match store.remove_and_notify(&store.gateways, &key) {
-                    Some((_, gone)) => {
-                        let old_auth = store::auth_backend_names(&gone.listeners);
-                        if !old_auth.is_empty() {
-                            store.publish(Event::AuthBackends(old_auth));
-                        }
-                        store.publish(Event::Gateway(key));
-                        true
-                    }
-                    None => false,
-                }
+                store.evict_gateway(&key)
             },
         )),
         gw_sync.clone(),
@@ -347,6 +390,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     namespace: ns.unwrap_or_default().to_string(),
                     name: name.to_string(),
                 };
+                tls_policy::TLS_POLICY_METRICS.clear_owner_noncompliant(
+                    "ListenerSet",
+                    &key.namespace,
+                    &key.name,
+                );
                 match store.remove_and_notify(&store.listener_sets, &key) {
                     Some((_, gone)) => {
                         if gone.accepted {
@@ -474,13 +522,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `store.endpoints` against live Services (below) and by the reconciler
     // storing an empty set when the slice reports none.
     let (eps_ctrl, eps_ready) = controller::<EndpointSlice>(&client);
-    let (_eps_reader, eps_sync, eps_handle) = spawn_shutdown(
+    let (eps_reader, eps_sync, eps_handle) = spawn_shutdown(
         "EndpointSlice",
         eps_ctrl,
         eps_ready,
         reconcile_endpointslice,
         ctx.clone(),
-        None,
+        Some(Arc::new(
+            |store: &ConfigStore, ns: Option<&str>, name: &str| {
+                store.evict_endpointslice_pods(ns.unwrap_or_default(), name)
+            },
+        )),
         leader_shutdown.clone(),
     );
     leader_tasks.push(eps_handle);
@@ -568,6 +620,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     leader_tasks.push(cm_handle);
     let (secret_ctrl, secret_ready) = controller::<Secret>(&client);
+    let secret_lkg_ns = lkg_ns.clone();
     let (secret_reader, secret_sync, secret_handle) = spawn_shutdown(
         "Secret",
         secret_ctrl,
@@ -575,12 +628,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         reconcile_secret,
         ctx.clone(),
         Some(Arc::new(
-            |store: &ConfigStore, ns: Option<&str>, name: &str| {
+            move |store: &ConfigStore, ns: Option<&str>, name: &str| {
                 let key = NamespacedName {
                     namespace: ns.unwrap_or_default().to_string(),
                     name: name.to_string(),
                 };
-                store.evict_secret(&key)
+                let evicted = store.evict_secret(&key);
+                if evicted
+                    && key.namespace == secret_lkg_ns
+                    && key.name == tls_policy::LKG_SECRET_NAME
+                {
+                    reconcilers::gateway_class::refresh_deleted_classes_from_lkg(
+                        store,
+                        &secret_lkg_ns,
+                    );
+                }
+                evicted
             },
         )),
         leader_shutdown.clone(),
@@ -620,6 +683,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tcp_routes: tcp_reader,
             udp_routes: udp_reader,
             backend_tls_policies: btls_reader,
+            endpoint_slices: eps_reader,
             secrets: secret_reader,
             config_maps: cm_reader,
             gateway_classes: gc_reader,
@@ -632,6 +696,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tcp_route_ready: promo_syncs.tcp_route.reflector_ready(),
             udp_route_ready: promo_syncs.udp_route.reflector_ready(),
             backend_tls_policy_ready: promo_syncs.backend_tls_policy.reflector_ready(),
+            endpoint_slice_ready: promo_syncs.endpoint_slice.reflector_ready(),
             secret_ready: promo_syncs.secret.reflector_ready(),
             config_map_ready: promo_syncs.config_map.reflector_ready(),
             gateway_class_ready: promo_syncs.gateway_class.reflector_ready(),
@@ -858,6 +923,7 @@ where
             namespace: ns.unwrap_or_default().to_string(),
             name: name.to_string(),
         };
+        tls_policy::TLS_POLICY_METRICS.clear_owner_noncompliant(kind, &key.namespace, &key.name);
         match store.remove_and_notify(map(store), &key) {
             Some((_, gone)) => {
                 store.publish(Event::Policy {

@@ -1,11 +1,11 @@
 use dashmap::DashMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast, watch};
 
-use minkgw_types::BackendEndpoint;
+use minkgw_types::{BackendEndpoint, DIGEST_DEFAULT, DIGEST_NONE};
 
 /// Central shared state for all reconcilers. Each reconciler writes validated
 /// state into the appropriate DashMap. The compilation task reads all maps to
@@ -24,9 +24,14 @@ pub struct ConfigStore {
     pub endpoints: DashMap<ServiceKey, Vec<BackendEndpoint>>,
     pub backend_tls_policies: DashMap<NamespacedName, BackendTLSPolicyState>,
     pub secrets: DashMap<NamespacedName, SecretState>,
-    /// ConfigMap data, keyed by namespace/name. Used by BackendTLSPolicy and
-    /// Gateway frontend validation to resolve CA certificate references.
+    /// Secret keys whose `data` value failed UTF-8 decoding (preserved so LKG lookups fail closed instead of disappearing).
+    pub secret_invalid_utf8_keys: DashMap<NamespacedName, HashSet<String>>,
+    /// ConfigMap data, keyed by namespace/name. Used by BackendTLSPolicy,
+    /// GatewayClass parametersRef TLS policy, and Gateway frontend validation.
     pub config_maps: DashMap<NamespacedName, SecretState>,
+    /// Latest Kubernetes `metadata.resourceVersion` observed per ConfigMap,
+    /// included in GatewayClass status messages when citing active/retained inputs.
+    pub config_map_rvs: DashMap<NamespacedName, String>,
     /// Gateway-wide TLS settings (`spec.tls`), keyed by Gateway. Written by the
     /// Gateway reconciler next to `gateways`; absent = no mTLS on that Gateway.
     pub gateway_tls: DashMap<NamespacedName, GatewayTlsState>,
@@ -63,15 +68,37 @@ pub struct ConfigStore {
     /// Fingerprint of each Gateway's slice of the last compiled config
     /// (`compiler::scope_config`), for per-Gateway Programmed decisions.
     pub compiled_gateway_fingerprints: DashMap<NamespacedName, u64>,
+    /// Expected `(enforce_digest, audit_digest)` of each Gateway's compiled slice.
+    pub compiled_gateway_policy_digests: DashMap<NamespacedName, (String, String)>,
     /// Fingerprints a Gateway's slice had before its current one, with the
     /// moment each was superseded. A data plane still running one of these
     /// keeps the Gateway Programmed for [`PROGRAMMED_GRACE`] while it picks up
     /// the new slice; entries older than that are pruned as they are seen.
     pub superseded_slices: DashMap<NamespacedName, Vec<(u64, Instant)>>,
     /// node_id -> what that data plane runs: which Gateway it is dedicated to
-    /// (None = shared data plane that receives everything) and the fingerprint
-    /// of the config it has applied.
+    /// and the fingerprint / policy digests of the config it has applied.
     pub data_plane_applied: DashMap<String, AppliedState>,
+    /// Ready pod names per `(svc_namespace, svc_name)`, partitioned by EndpointSlice name.
+    pub service_ready_pods: DashMap<(String, String), HashMap<String, Vec<String>>>,
+    /// Reverse index mapping `(slice_namespace, slice_name)` -> `(svc_namespace, svc_name)`.
+    pub endpointslice_service: DashMap<(String, String), (String, String)>,
+    /// Provisioned dataplane Service `(svc_namespace, svc_name)` per Gateway.
+    pub gateway_dataplane_service: DashMap<NamespacedName, (String, String)>,
+    /// Gateway keys with confirmed provisioned dataplane Deployments, mapped to the Gateway's `metadata.uid`.
+    pub provisioned_gateways: DashMap<NamespacedName, String>,
+    /// Whether GatewayClass reconciliation holds status writes until ConfigMap/Secret caches sync.
+    pub policy_sync_gated: AtomicBool,
+    /// Initial ConfigMap cache settled in Stage 0.
+    pub cm_synced: AtomicBool,
+    /// Initial Secret cache settled in Stage 0 (including `minkgw-tls-policy-lkg`).
+    pub secret_synced: AtomicBool,
+    /// Gateways whose class policy is currently `Unresolved`: StreamConfig holds
+    /// real snapshot pushes until resolved and notified via `withheld_notify`.
+    pub withheld_gateways: DashMap<NamespacedName, ()>,
+    pub withheld_notify: Notify,
+    /// Deleted `GatewayClass` LKG keys queued for CAS cleanup from `minkgw-tls-policy-lkg`
+    /// once the class and its last referencing `Gateway` are gone.
+    pub pending_lkg_cleanups: DashMap<String, PendingLkgCleanup>,
     /// Signaled when any reconciler writes new state (triggers compilation).
     pub change_notify: Notify,
     /// Set by `notify_change`, cleared by the compilation loop right before it
@@ -114,6 +141,8 @@ pub const EVENT_CAPACITY: usize = 8192;
 pub enum Event {
     /// A GatewayClass we manage appeared, changed or went away.
     GatewayClass(String),
+    /// Initial ConfigMap & Secret caches settled so GatewayClasses can evaluate parametersRef.
+    PolicyInputsSynced,
     /// A Gateway's store state (listeners, TLS) changed or the Gateway was removed.
     Gateway(NamespacedName),
     /// A ListenerSet's state changed or it was removed; `parent` is its Gateway.
@@ -177,6 +206,22 @@ pub struct AppliedState {
     pub gateway: NamespacedName,
     /// Fingerprint of the Gateway's config slice it applied.
     pub fingerprint: u64,
+    /// Digest of the enforce ruleset installed on this pod.
+    pub enforce_digest: String,
+    /// Digest of the audit ruleset installed on this pod.
+    pub audit_digest: String,
+}
+
+/// Deleted `GatewayClass` LKG key cleanup queued after the class and its last
+/// referencing `Gateway` are gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingLkgCleanup {
+    pub lkg_namespace: String,
+    /// Raw bytes of `data[<class>]` observed when cleanup was queued (used to
+    /// verify the key was not concurrently rewritten with a new policy).
+    pub expected_bytes: Option<Vec<u8>>,
+    /// `Secret.metadata.resourceVersion` observed when queued (optional).
+    pub observed_secret_rv: Option<String>,
 }
 
 impl Default for ConfigStore {
@@ -200,7 +245,9 @@ impl ConfigStore {
             endpoints: DashMap::new(),
             backend_tls_policies: DashMap::new(),
             secrets: DashMap::new(),
+            secret_invalid_utf8_keys: DashMap::new(),
             config_maps: DashMap::new(),
+            config_map_rvs: DashMap::new(),
             gateway_tls: DashMap::new(),
             service_port_map: DashMap::new(),
             service_app_protocols: DashMap::new(),
@@ -211,8 +258,19 @@ impl ConfigStore {
             compile_requested: AtomicU64::new(0),
             compile_completed_tx: watch::channel(0).0,
             compiled_gateway_fingerprints: DashMap::new(),
+            compiled_gateway_policy_digests: DashMap::new(),
             superseded_slices: DashMap::new(),
             data_plane_applied: DashMap::new(),
+            service_ready_pods: DashMap::new(),
+            endpointslice_service: DashMap::new(),
+            gateway_dataplane_service: DashMap::new(),
+            provisioned_gateways: DashMap::new(),
+            policy_sync_gated: AtomicBool::new(false),
+            cm_synced: AtomicBool::new(false),
+            secret_synced: AtomicBool::new(false),
+            withheld_gateways: DashMap::new(),
+            withheld_notify: Notify::new(),
+            pending_lkg_cleanups: DashMap::new(),
             change_notify: Notify::new(),
             dirty: AtomicBool::new(true),
             event_seq: AtomicU64::new(0),
@@ -342,6 +400,7 @@ impl ConfigStore {
     /// Remove `key` from `config_maps`, waking the compiler and publishing
     /// [`Event::ConfigMap`] if an entry was removed.
     pub fn evict_config_map(&self, key: &NamespacedName) -> bool {
+        self.config_map_rvs.remove(key);
         if self.remove_and_notify(&self.config_maps, key).is_some() {
             self.publish(Event::ConfigMap(key.clone()));
             true
@@ -350,14 +409,171 @@ impl ConfigStore {
         }
     }
 
-    /// Remove `key` from `secrets`, waking the compiler and publishing
-    /// [`Event::Secret`] if an entry was removed.
+    /// Remove `key` from `secrets` (and any invalid UTF-8 tracking), waking the
+    /// compiler and publishing [`Event::Secret`] if an entry was removed.
     pub fn evict_secret(&self, key: &NamespacedName) -> bool {
-        if self.remove_and_notify(&self.secrets, key).is_some() {
+        let data_removed = self.remove_and_notify(&self.secrets, key).is_some();
+        let invalid_removed = self.secret_invalid_utf8_keys.remove(key).is_some();
+        if invalid_removed && !data_removed {
+            self.notify_change();
+        }
+        if data_removed || invalid_removed {
             self.publish(Event::Secret(key.clone()));
             true
         } else {
             false
+        }
+    }
+
+    /// Evict a Gateway and all derived state/metrics from the store.
+    /// Returns true if an entry in `self.gateways` was removed.
+    pub fn evict_gateway(&self, key: &NamespacedName) -> bool {
+        self.gateway_tls.remove(key);
+        self.static_address_conflicts.remove(key);
+        self.service_replacements.remove(key);
+        self.gateway_dataplane_service.remove(key);
+        self.provisioned_gateways.remove(key);
+        self.refresh_policy_pending_pods();
+        crate::tls_policy::TLS_POLICY_METRICS.clear_owner_noncompliant(
+            "Gateway",
+            &key.namespace,
+            &key.name,
+        );
+        crate::tls_policy::TLS_POLICY_METRICS.remove_pending_pods(&key.namespace, &key.name);
+        match self.remove_and_notify(&self.gateways, key) {
+            Some((_, gone)) => {
+                let old_auth = auth_backend_names(&gone.listeners);
+                if !old_auth.is_empty() {
+                    self.publish(Event::AuthBackends(old_auth));
+                }
+                self.publish(Event::Gateway(key.clone()));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Evict all Gateways referencing `class_name` and their attached `ListenerSet`s
+    /// when another controller takes ownership of the `GatewayClass`.
+    pub fn release_gateways_for_class(&self, class_name: &str) -> Vec<NamespacedName> {
+        let gw_keys: Vec<NamespacedName> = self
+            .gateways
+            .iter()
+            .filter(|e| e.value().gateway_class_name == class_name)
+            .map(|e| e.key().clone())
+            .collect();
+        for gw_key in &gw_keys {
+            self.evict_gateway(gw_key);
+        }
+        if !gw_keys.is_empty() {
+            let gw_set: HashSet<NamespacedName> = gw_keys.iter().cloned().collect();
+            let ls_keys: Vec<NamespacedName> = self
+                .listener_sets
+                .iter()
+                .filter(|e| gw_set.contains(&e.value().parent_gateway))
+                .map(|e| e.key().clone())
+                .collect();
+            for ls_key in ls_keys {
+                crate::tls_policy::TLS_POLICY_METRICS.clear_owner_noncompliant(
+                    "ListenerSet",
+                    &ls_key.namespace,
+                    &ls_key.name,
+                );
+                if let Some((_, gone)) = self.remove_and_notify(&self.listener_sets, &ls_key) {
+                    let old_auth = auth_backend_names(&gone.listeners);
+                    if !old_auth.is_empty() {
+                        self.publish(Event::AuthBackends(old_auth));
+                    }
+                }
+            }
+        }
+        gw_keys
+    }
+
+    /// Returns true if any cached Gateway references `class_name`.
+    pub fn has_gateways_for_class(&self, class_name: &str) -> bool {
+        self.gateways
+            .iter()
+            .any(|e| e.value().gateway_class_name == class_name)
+    }
+
+    /// Enable the pre-sync startup gate for `GatewayClass` policy reconciliation.
+    pub fn enable_policy_sync_gate(&self) {
+        self.policy_sync_gated.store(true, Ordering::Release);
+    }
+
+    /// True when initial ConfigMap & Secret caches are settled (or the gate is disabled in tests).
+    pub fn policy_inputs_synced(&self) -> bool {
+        !self.policy_sync_gated.load(Ordering::Acquire)
+            || (self.cm_synced.load(Ordering::Acquire)
+                && self.secret_synced.load(Ordering::Acquire))
+    }
+
+    /// Mark Stage 0 `ConfigMap` & `Secret` caches synced and wake dependent `GatewayClass`es.
+    pub fn mark_policy_inputs_synced(&self) {
+        self.cm_synced.store(true, Ordering::Release);
+        self.secret_synced.store(true, Ordering::Release);
+        if self.policy_sync_gated.load(Ordering::Acquire) {
+            self.publish(Event::PolicyInputsSynced);
+        }
+    }
+
+    /// True when real `CompiledConfig` pushes for `gateway` must be withheld.
+    pub fn is_gateway_withheld(&self, gateway: &NamespacedName) -> bool {
+        self.withheld_gateways.contains_key(gateway)
+    }
+
+    /// Record all Gateways whose `GatewayClass` is currently `Unresolved` in
+    /// `withheld_gateways`. This monotonically adds unresolved Gateways without
+    /// releasing previously withheld ones; only [`Self::commit_compiled_withheld`]
+    /// releases them after the repaired snapshot is published.
+    pub fn mark_unresolved_gateways(&self) {
+        for entry in self.gateways.iter() {
+            let class_name = entry.value().gateway_class_name.as_str();
+            let unresolved = self
+                .gateway_classes
+                .get(class_name)
+                .is_some_and(|gc| gc.policy_state.is_unresolved());
+            if unresolved {
+                self.withheld_gateways.insert(entry.key().clone(), ());
+            }
+        }
+    }
+
+    /// Synchronize `withheld_gateways` after compiling/publishing a snapshot whose
+    /// unresolved Gateway set is `snapshot_withheld`. Re-checks live store state so
+    /// any Gateway that became `Unresolved` mid-compile stays withheld, and wakes
+    /// `withheld_notify` waiters for any released Gateways.
+    pub fn commit_compiled_withheld(&self, snapshot_withheld: &HashSet<NamespacedName>) {
+        for key in snapshot_withheld {
+            self.withheld_gateways.insert(key.clone(), ());
+        }
+        let live_unresolved: HashSet<NamespacedName> = self
+            .gateways
+            .iter()
+            .filter(|entry| {
+                self.gateway_classes
+                    .get(entry.value().gateway_class_name.as_str())
+                    .is_some_and(|gc| gc.policy_state.is_unresolved())
+            })
+            .map(|entry| entry.key().clone())
+            .collect();
+        let mut released_any = false;
+        let existing: Vec<NamespacedName> = self
+            .withheld_gateways
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
+        for key in existing {
+            if !snapshot_withheld.contains(&key)
+                && !live_unresolved.contains(&key)
+                && self.withheld_gateways.remove(&key).is_some()
+            {
+                released_any = true;
+            }
+        }
+        if released_any {
+            self.withheld_notify.notify_waiters();
         }
     }
 
@@ -452,6 +668,10 @@ impl ConfigStore {
             self.compiled_gateway_fingerprints.remove(gateway);
             self.superseded_slices.remove(gateway);
         });
+        self.compiled_gateway_policy_digests.remove(gateway);
+        self.gateway_dataplane_service.remove(gateway);
+        crate::tls_policy::TLS_POLICY_METRICS
+            .remove_pending_pods(&gateway.namespace, &gateway.name);
     }
 
     /// The grace window of a superseded slice ran out: prune it and, if the
@@ -490,6 +710,7 @@ impl ConfigStore {
         self.with_programmed_change(&gateway, || {
             self.data_plane_applied.remove(node_id);
         });
+        self.refresh_policy_pending_pods();
     }
 
     /// Whether `node_id` may be (or already is) tracked under the node cap.
@@ -503,12 +724,32 @@ impl ConfigStore {
     /// one the node serves, and the one it left if it moved). Returns false if
     /// the node was rejected by the cap.
     pub fn record_applied(&self, node_id: &str, gateway: NamespacedName, fingerprint: u64) -> bool {
+        self.record_applied_with_digests(
+            node_id,
+            gateway,
+            fingerprint,
+            String::new(),
+            String::new(),
+        )
+    }
+
+    /// Record applied fingerprint together with installed `(enforce_digest, audit_digest)`.
+    pub fn record_applied_with_digests(
+        &self,
+        node_id: &str,
+        gateway: NamespacedName,
+        fingerprint: u64,
+        enforce_digest: String,
+        audit_digest: String,
+    ) -> bool {
         if fingerprint == 0 || !self.accepts_data_plane(node_id) {
             return false;
         }
         let state = AppliedState {
             gateway,
             fingerprint,
+            enforce_digest,
+            audit_digest,
         };
         let left = self
             .data_plane_applied
@@ -527,7 +768,128 @@ impl ConfigStore {
         if self.is_programmed_for(&joined) != joined_before {
             self.notify_programmed(&joined);
         }
+        self.refresh_policy_pending_pods();
         true
+    }
+
+    /// Recompute `minkgw_controller_dataplane_policy_pending_pods` for every tracked Gateway.
+    pub fn refresh_policy_pending_pods(&self) {
+        let active_gws: Vec<NamespacedName> = self
+            .gateway_dataplane_service
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
+        for gw_key in &active_gws {
+            let Some(svc_entry) = self.gateway_dataplane_service.get(gw_key) else {
+                continue;
+            };
+            let svc_key = svc_entry.value().clone();
+            drop(svc_entry);
+
+            let (exp_enforce, exp_audit) = self
+                .compiled_gateway_policy_digests
+                .get(gw_key)
+                .map(|d| d.value().clone())
+                .unwrap_or_else(|| (DIGEST_DEFAULT.to_string(), DIGEST_NONE.to_string()));
+
+            let mut ready_pods: HashSet<String> = HashSet::new();
+            if let Some(slices) = self.service_ready_pods.get(&svc_key) {
+                for pod_list in slices.value().values() {
+                    for pod in pod_list {
+                        ready_pods.insert(pod.clone());
+                    }
+                }
+            }
+
+            let mut pending: u64 = 0;
+            for pod in &ready_pods {
+                let matched = self.data_plane_applied.get(pod).is_some_and(|applied| {
+                    applied.gateway == *gw_key
+                        && applied.enforce_digest == exp_enforce
+                        && applied.audit_digest == exp_audit
+                });
+                if !matched {
+                    pending = pending.saturating_add(1);
+                }
+            }
+
+            crate::tls_policy::TLS_POLICY_METRICS.set_pending_pods(
+                &gw_key.namespace,
+                &gw_key.name,
+                pending,
+            );
+        }
+    }
+
+    /// Evict ready pod tracking for a deleted or unlabelled EndpointSlice using `endpointslice_service`.
+    pub fn evict_endpointslice_pods(&self, namespace: &str, slice_name: &str) -> bool {
+        let slice_key = (namespace.to_string(), slice_name.to_string());
+        let Some((_, svc_key)) = self.endpointslice_service.remove(&slice_key) else {
+            return false;
+        };
+        let mut removed = false;
+        if let Some(mut slices) = self.service_ready_pods.get_mut(&svc_key) {
+            removed = slices.remove(slice_name).is_some();
+        }
+        if removed {
+            self.service_ready_pods
+                .remove_if(&svc_key, |_, m| m.is_empty());
+            self.refresh_policy_pending_pods();
+        }
+        removed
+    }
+
+    /// Update ready pod membership for an EndpointSlice, evicting any previous Service entry if relabeled.
+    pub fn update_endpointslice_pods(
+        &self,
+        namespace: &str,
+        slice_name: &str,
+        service_name: &str,
+        ready_pods: Vec<String>,
+    ) -> bool {
+        let slice_key = (namespace.to_string(), slice_name.to_string());
+        let svc_key = (namespace.to_string(), service_name.to_string());
+        let mut changed = false;
+
+        if let Some(prev) = self.endpointslice_service.get(&slice_key)
+            && *prev != svc_key
+        {
+            let prev_svc_key = prev.value().clone();
+            drop(prev);
+            if let Some(mut slices) = self.service_ready_pods.get_mut(&prev_svc_key)
+                && slices.remove(slice_name).is_some()
+            {
+                changed = true;
+            }
+            self.service_ready_pods
+                .remove_if(&prev_svc_key, |_, m| m.is_empty());
+        }
+
+        if ready_pods.is_empty() {
+            self.endpointslice_service.remove(&slice_key);
+            let mut removed = false;
+            if let Some(mut slices) = self.service_ready_pods.get_mut(&svc_key) {
+                removed = slices.remove(slice_name).is_some();
+            }
+            if removed {
+                self.service_ready_pods
+                    .remove_if(&svc_key, |_, m| m.is_empty());
+                changed = true;
+            }
+        } else {
+            self.endpointslice_service
+                .insert(slice_key, svc_key.clone());
+            let mut entry = self.service_ready_pods.entry(svc_key).or_default();
+            if entry.get(slice_name) != Some(&ready_pods) {
+                entry.insert(slice_name.to_string(), ready_pods);
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.refresh_policy_pending_pods();
+        }
+        changed
     }
 
     /// Returns true if the given secret (namespace, name) is referenced by any
@@ -700,16 +1062,74 @@ impl fmt::Display for NamespacedName {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum GatewayClassPolicyState {
+    #[default]
+    Default,
+    Active {
+        policy: crate::tls_policy::CanonicalTlsPolicy,
+        cm_namespace: String,
+        cm_name: String,
+        cm_rv: String,
+    },
+    Retained {
+        policy: Option<crate::tls_policy::CanonicalTlsPolicy>,
+        cm_rv: Option<String>,
+        enforce_digest: String,
+        audit_digest: String,
+        reason: String,
+        message: String,
+    },
+    Unresolved {
+        reason: String,
+        message: String,
+        pre_sync: bool,
+    },
+}
+
+impl GatewayClassPolicyState {
+    pub fn effective_policy(&self) -> Option<&crate::tls_policy::CanonicalTlsPolicy> {
+        match self {
+            Self::Active { policy, .. } => Some(policy),
+            Self::Retained { policy, .. } => policy.as_ref(),
+            Self::Default | Self::Unresolved { .. } => None,
+        }
+    }
+
+    pub fn is_unresolved(&self) -> bool {
+        matches!(self, Self::Unresolved { .. })
+    }
+
+    pub fn is_retained_or_unresolved(&self) -> bool {
+        matches!(self, Self::Retained { .. } | Self::Unresolved { .. })
+    }
+
+    pub fn digests(&self) -> (&str, &str) {
+        match self {
+            Self::Active { policy, .. } => (&policy.enforce_digest, &policy.audit_digest),
+            Self::Retained {
+                enforce_digest,
+                audit_digest,
+                ..
+            } => (enforce_digest, audit_digest),
+            Self::Default | Self::Unresolved { .. } => (DIGEST_DEFAULT, DIGEST_NONE),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct GatewayClassState {
     pub accepted: bool,
     pub generation: i64,
+    pub deleted: bool,
+    pub policy_state: GatewayClassPolicyState,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GatewayState {
     pub name: String,
     pub namespace: String,
+    pub gateway_class_name: String,
     pub listeners: Vec<ListenerState>,
     pub generation: i64,
     /// ListenerSet attachment policy. None = ListenerSets not allowed (default per spec).
@@ -751,8 +1171,11 @@ pub struct GatewayTlsState {
     /// HTTPS listeners on that port.
     pub frontend_per_port: HashMap<u16, ClientValidationOutcome>,
     /// `spec.tls.backend.clientCertificateRef`, resolved to a Secret key when
-    /// the reference is valid. The compiler inlines the Secret's PEM data.
+    /// the reference is valid and compliant. The compiler inlines the Secret's PEM data.
     pub backend_client_cert_ref: Option<NamespacedName>,
+    /// True when `spec.tls.backend.clientCertificateRef` was blocked by active `enforce` policy;
+    /// private key material is omitted while compiler sets `GatewayBackendTls.cert_blocked = true`.
+    pub backend_client_cert_blocked: bool,
 }
 
 impl GatewayTlsState {
@@ -893,6 +1316,9 @@ pub struct ListenerState {
     pub tls_mode: Option<String>,
     /// Listener-level `ExternalAuth` filters compiled in request order.
     pub external_auth_filters: Vec<ExternalAuthFilterState>,
+    /// True when the listener's primary certificate violates active `enforce` policy;
+    /// private key material is omitted while compiler sets `tls_cert_blocked = true`.
+    pub tls_cert_blocked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1186,6 +1612,7 @@ mod tests {
         let state = GatewayClassState {
             accepted: true,
             generation: 1,
+            ..Default::default()
         };
         assert!(store.insert_and_notify(&store.gateway_classes, key.name.clone(), state.clone()));
         assert!(store.take_dirty());
@@ -1198,7 +1625,8 @@ mod tests {
             key.name,
             GatewayClassState {
                 accepted: true,
-                generation: 2
+                generation: 2,
+                ..Default::default()
             }
         ));
         assert!(store.take_dirty());
@@ -1300,6 +1728,7 @@ mod tests {
             GatewayClassState {
                 accepted: true,
                 generation: 1,
+                ..Default::default()
             },
         );
         assert_eq!(store.gateway_classes.len(), 1);
@@ -1398,6 +1827,8 @@ mod tests {
                 name: name.into(),
             },
             fingerprint: fp,
+            enforce_digest: String::new(),
+            audit_digest: String::new(),
         }
     }
     fn gw(ns: &str, name: &str) -> NamespacedName {
@@ -1682,10 +2113,12 @@ mod tests {
                     tls_cert_refs: vec![("default".to_string(), "tls-cert".to_string())],
                     tls_mode: Some("Terminate".to_string()),
                     external_auth_filters: vec![],
+                    tls_cert_blocked: false,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: Vec::new(),
+                ..Default::default()
             },
         );
 

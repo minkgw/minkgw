@@ -587,6 +587,8 @@ pub(crate) async fn call_stream_config(server: &ConfigServer) -> Result<(), toni
             last_applied_fingerprint: 0,
             gateway_namespace: "default".into(),
             gateway_name: "gw".into(),
+            last_applied_enforce_digest: String::new(),
+            last_applied_audit_digest: String::new(),
         }))
         .await
         .map(|_resp| ())
@@ -671,7 +673,7 @@ impl TestWriters {
             }};
         }
 
-        let (gateway_class, gc_sync) = pair!(GatewayClass, "GatewayClass", false);
+        let (gateway_class, gc_sync) = pair!(GatewayClass, "GatewayClass", true);
         let (gateway, gw_sync) = pair!(Gateway, "Gateway", true);
         let (http_route, hr_sync) = pair!(HTTPRoute, "HTTPRoute", true);
         let (namespace, ns_sync) = pair!(Namespace, "Namespace", false);

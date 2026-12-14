@@ -16,4 +16,5 @@ pub mod store;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod tls;
+pub mod tls_policy;
 pub mod triggers;
