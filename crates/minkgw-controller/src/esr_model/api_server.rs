@@ -395,6 +395,21 @@ pub(crate) fn deep_merge(base: &mut Value, patch: &Value) {
     }
 }
 
+/// The UID the model assigns to the `n`th incarnation of `key`. The incarnation
+/// leads, as eight hex digits, because `provisioner::object_name` keeps only the
+/// first eight alphanumeric characters of the owner's UID: two incarnations of
+/// one Gateway must provision differently named objects, as in a real cluster.
+pub(crate) fn model_uid(key: &ObjKey, n: u32) -> String {
+    format!("{n:08x}-{}-{}", key.0, key.2)
+}
+
+/// The incarnation encoded in a UID assigned by [`model_uid`] for `key`, if any.
+pub(crate) fn incarnation_of(key: &ObjKey, uid: &str) -> Option<u32> {
+    let (prefix, rest) = uid.split_once('-')?;
+    let n = u32::from_str_radix(prefix, 16).ok()?;
+    (prefix.len() == 8 && rest == format!("{}-{}", key.0, key.2)).then_some(n)
+}
+
 fn status_failure(code: u16, reason: &str) -> (u16, Value) {
     (
         code,
@@ -422,7 +437,7 @@ impl Cluster {
         if !self.objects.contains_key(&key) && obj["metadata"]["uid"].is_null() {
             let n = self.incarnations.entry(key.clone()).or_default();
             *n += 1;
-            obj["metadata"]["uid"] = json!(format!("{}-{}-{}", key.0, key.2, n));
+            obj["metadata"]["uid"] = json!(model_uid(&key, *n));
         }
         obj["metadata"]["resourceVersion"] = json!(self.rv.to_string());
         let obj = Arc::new(obj);

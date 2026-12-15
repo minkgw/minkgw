@@ -10,7 +10,7 @@ use tokio::sync::broadcast;
 use super::api_server::{
     Cluster, KINDS, Key, Kind, ObjKey, TwinHasher, canonical_observable,
     canonical_observable_status, client_for, extract_rv, finalize_rv_ranks, hash_for_digest,
-    is_provisioned, is_reconciled_gateway_api_resource, record_rv,
+    incarnation_of, is_provisioned, is_reconciled_gateway_api_resource, record_rv,
 };
 use crate::gateway_types::{Gateway, TCPRoute};
 use crate::reconcilers::provisioner::DataplaneTemplate;
@@ -303,6 +303,16 @@ impl Sim {
             rv: max_rv,
             ..Default::default()
         };
+        // A fresh controller does not reset the API server's UID allocator.
+        for (key, obj) in objects {
+            if let Some(n) = obj["metadata"]["uid"]
+                .as_str()
+                .and_then(|uid| incarnation_of(key, uid))
+            {
+                let seen = cluster.incarnations.entry(key.clone()).or_default();
+                *seen = (*seen).max(n);
+            }
+        }
         let mut initial_gateways = BTreeSet::new();
         let mut initial_gw_watch_remaining = 0usize;
         for (key, obj) in objects {

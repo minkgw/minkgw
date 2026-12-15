@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use super::api_server::{
     Cluster, Kind, canonical_observable_status, clean_for_oracle, eq_without_rv_and_managed,
+    model_uid,
 };
 use super::checker::{Outcome, assert_converges, check, check_sim};
 use super::explorer::{MAX_STATES, budget, replay};
@@ -112,11 +113,66 @@ fn digest_distinguishes_uid_incarnations_while_budget_allows_create() {
     b.apply(&Step::User(User::CreateGateway), &h);
     assert_eq!(
         a.cluster.objects[&gw_key()]["metadata"]["uid"],
-        "gateways-gw-2"
+        model_uid(&gw_key(), 2)
     );
     assert_eq!(
         b.cluster.objects[&gw_key()]["metadata"]["uid"],
-        "gateways-gw-1"
+        model_uid(&gw_key(), 1)
+    );
+}
+
+/// Two histories that merge must stay merged: the provisioned objects of a
+/// Gateway's second incarnation must not inherit UID counters from objects its
+/// first incarnation provisioned (or did not get to provision).
+#[test]
+fn recreated_gateway_provisions_the_same_objects_whatever_its_predecessor_provisioned() {
+    let h = Harness::new();
+    let mut never_provisioned = Sim::starting_on(&BTreeMap::new(), 3);
+    never_provisioned.apply(&Step::User(User::CreateGateway), &h);
+    never_provisioned.apply(&Step::User(User::DeleteGateway), &h);
+    never_provisioned.run_to_rest(&h);
+
+    let mut provisioned = Sim::starting_on(&BTreeMap::new(), 3);
+    provisioned.apply(&Step::User(User::CreateGateway), &h);
+    provisioned.run_to_rest(&h);
+    assert!(
+        provisioned
+            .cluster
+            .objects
+            .values()
+            .any(|o| super::api_server::is_provisioned(o)),
+        "the first incarnation provisions its dataplane"
+    );
+    provisioned.apply(&Step::User(User::DeleteGateway), &h);
+    provisioned.run_to_rest(&h);
+    assert_eq!(never_provisioned.digest(), provisioned.digest());
+
+    for sim in [&mut never_provisioned, &mut provisioned] {
+        sim.apply(&Step::User(User::CreateGateway), &h);
+        sim.run_to_rest(&h);
+    }
+    let uids = |sim: &Sim| -> Vec<(super::api_server::ObjKey, Value)> {
+        sim.cluster
+            .objects
+            .iter()
+            .map(|(k, o)| (k.clone(), o["metadata"]["uid"].clone()))
+            .collect()
+    };
+    assert_eq!(uids(&never_provisioned), uids(&provisioned));
+    assert_eq!(never_provisioned.digest(), provisioned.digest());
+}
+
+#[test]
+fn cold_start_never_reuses_the_uid_of_a_model_created_object() {
+    let h = Harness::new();
+    let mut cluster = Cluster::default();
+    cluster.put(gw_key(), gateway_object());
+    let mut sim = Sim::starting_on(&cluster.objects, 2);
+    sim.apply(&Step::User(User::DeleteGateway), &h);
+    sim.apply(&Step::User(User::CreateGateway), &h);
+    assert_eq!(
+        sim.cluster.objects[&gw_key()]["metadata"]["uid"],
+        model_uid(&gw_key(), 2)
     );
 }
 
