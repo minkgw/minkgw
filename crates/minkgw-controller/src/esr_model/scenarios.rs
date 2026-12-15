@@ -13,7 +13,7 @@ use super::explorer::{MAX_STATES, budget, replay};
 use super::mutations;
 use super::scheduler::{Harness, Sim, Step};
 use super::world::{
-    ATTACH_ROUTE, DETACH_ROUTE, UserAction, gateway_object, gw_key, route_key, route_object,
+    ATTACH_ROUTE, DETACH_ROUTE, UserAction, World, gateway_object, gw_key, route_key, route_object,
     service_object, svc_key,
 };
 use crate::reconcilers::provisioner::ServiceReplacementState;
@@ -175,6 +175,36 @@ fn cold_start_never_reuses_the_uid_of_a_model_created_object() {
         sim.cluster.objects[&gw_key()]["metadata"]["uid"],
         model_uid(&gw_key(), 2)
     );
+}
+
+/// Found in review of #55: user actions wrote objects as given, so a template
+/// kept its status and an edit could erase the stored one.
+#[test]
+fn user_actions_write_through_the_main_resource() {
+    let h = Harness::new();
+    let mut world = World::tcp();
+    let mut template = gateway_object();
+    template["status"] = json!({"conditions": ["from the template"]});
+    world.templates.insert(gw_key(), template);
+    world.edits.insert(
+        (gw_key(), Arc::from("label")),
+        json!({"metadata": {"labels": {"x": "y"}}, "status": null}),
+    );
+    let mut sim = Sim::starting_in(Arc::new(world), &BTreeMap::new(), 2, true);
+
+    sim.apply(&Step::User(UserAction::create(gw_key())), &h);
+    assert!(sim.cluster.objects[&gw_key()].get("status").is_none());
+
+    let (code, _) = sim.cluster.handle(
+        &http::Method::PATCH,
+        "/apis/gateway.networking.k8s.io/v1/namespaces/infra/gateways/gw/status",
+        br#"{"status": {"conditions": ["stored"]}}"#,
+    );
+    assert_eq!(code, 200);
+    sim.apply(&Step::User(UserAction::edit(gw_key(), "label")), &h);
+    let gw = &sim.cluster.objects[&gw_key()];
+    assert_eq!(gw["metadata"]["labels"]["x"], "y");
+    assert_eq!(gw["status"]["conditions"], json!(["stored"]));
 }
 
 #[test]

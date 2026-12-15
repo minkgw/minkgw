@@ -378,7 +378,7 @@ fn strip_own_status_list(obj: &mut Value, list_field: &str) {
     }
 }
 
-pub(crate) fn deep_merge(base: &mut Value, patch: &Value) {
+fn deep_merge(base: &mut Value, patch: &Value) {
     match (base, patch) {
         (Value::Object(b), Value::Object(p)) => {
             for (k, v) in p {
@@ -393,16 +393,20 @@ pub(crate) fn deep_merge(base: &mut Value, patch: &Value) {
     }
 }
 
-/// Kinds whose registry strategy maintains `metadata.generation`: every custom
-/// resource, Deployment, and PodDisruptionBudget. Core kinds such as Service,
-/// EndpointSlice, Secret, ConfigMap, and Namespace never set it, which is why
-/// they run without `registry::spec_changes`.
-fn maintains_generation(resource: &str) -> bool {
-    is_reconciled_gateway_api_resource(resource)
-        || matches!(
-            resource,
-            "referencegrants" | "deployments" | "poddisruptionbudgets"
-        )
+/// The metadata fields whose change bumps `metadata.generation`, on kinds
+/// whose registry strategy maintains it: every custom resource and
+/// PodDisruptionBudget (none), Deployment (annotations, which it copies to its
+/// ReplicaSets), and EndpointSlice (labels). Core kinds such as Service,
+/// Secret, ConfigMap, and Namespace never set it (`None`), which is why they
+/// run without `registry::spec_changes`.
+fn generation_bumping_metadata(resource: &str) -> Option<&'static [&'static str]> {
+    match resource {
+        "deployments" => Some(&["annotations"]),
+        "endpointslices" => Some(&["labels"]),
+        "referencegrants" | "poddisruptionbudgets" => Some(&[]),
+        r if is_reconciled_gateway_api_resource(r) => Some(&[]),
+        _ => None,
+    }
 }
 
 /// Kinds whose `.status` is written only through the `/status` subresource:
@@ -416,8 +420,9 @@ fn has_status_subresource(resource: &str) -> bool {
 
 /// What the API server stores as `metadata.generation` after writing `new`
 /// over `old`: 1 on create, one more on a change outside `metadata` and
-/// `status`, or when a deletion timestamp is first set (`rest.BeforeDelete`).
-fn next_generation(old: Option<&Value>, new: &Value) -> i64 {
+/// `status` or to one of the kind's `bumping` metadata fields, or when a
+/// deletion timestamp is first set (`rest.BeforeDelete`).
+fn next_generation(bumping: &[&str], old: Option<&Value>, new: &Value) -> i64 {
     let Some(old) = old else { return 1 };
     let old_generation = old["metadata"]["generation"].as_i64().unwrap_or(1);
     let starts_deleting = old["metadata"]["deletionTimestamp"].is_null()
@@ -430,7 +435,10 @@ fn next_generation(old: Option<&Value>, new: &Value) -> i64 {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     };
-    if starts_deleting || spec(old) != spec(new) {
+    let metadata_bumps = bumping
+        .iter()
+        .any(|field| old["metadata"][*field] != new["metadata"][*field]);
+    if starts_deleting || metadata_bumps || spec(old) != spec(new) {
         old_generation + 1
     } else {
         old_generation
@@ -452,15 +460,22 @@ fn set_status(obj: &mut Value, status: Option<Value>) {
 /// leads, as eight hex digits, because `provisioner::object_name` keeps only the
 /// first eight alphanumeric characters of the owner's UID: two incarnations of
 /// one Gateway must provision differently named objects, as in a real cluster.
+/// The rest is the whole key, `/`-separated: no resource, namespace, or name
+/// contains a `/`, so objects with the same name in different namespaces (or
+/// of different kinds) never share a UID.
 pub(crate) fn model_uid(key: &ObjKey, n: u32) -> String {
-    format!("{n:08x}-{}-{}", key.0, key.2)
+    format!("{n:08x}-{}", uid_suffix(key))
 }
 
 /// The incarnation encoded in a UID assigned by [`model_uid`] for `key`, if any.
 pub(crate) fn incarnation_of(key: &ObjKey, uid: &str) -> Option<u32> {
     let (prefix, rest) = uid.split_once('-')?;
     let n = u32::from_str_radix(prefix, 16).ok()?;
-    (prefix.len() == 8 && rest == format!("{}-{}", key.0, key.2)).then_some(n)
+    (prefix.len() == 8 && rest == uid_suffix(key)).then_some(n)
+}
+
+fn uid_suffix((resource, ns, name): &ObjKey) -> String {
+    format!("{resource}/{ns}/{name}")
 }
 
 fn status_failure(code: u16, reason: &str) -> (u16, Value) {
@@ -478,9 +493,36 @@ fn status_failure(code: u16, reason: &str) -> (u16, Value) {
 }
 
 impl Cluster {
+    /// A create through the main resource: a kind with a status subresource
+    /// loses whatever status the object carries.
+    pub(crate) fn create(&mut self, key: ObjKey, mut obj: Value) {
+        if has_status_subresource(&key.0) {
+            set_status(&mut obj, None);
+        }
+        self.put(key, obj);
+    }
+
+    /// A merge patch of the main resource, creating the object if it is
+    /// absent: a kind with a status subresource keeps its stored status (or
+    /// none) whatever the patch says about it.
+    pub(crate) fn patch_main(&mut self, key: ObjKey, patch: &Value) {
+        let current = self.objects.get(&key);
+        let stored_status = current.and_then(|c| c.get("status").cloned());
+        let mut next = current.map_or_else(|| json!({}), |c| (**c).clone());
+        deep_merge(&mut next, patch);
+        if has_status_subresource(&key.0) {
+            set_status(&mut next, stored_status);
+        }
+        self.put(key, next);
+    }
+
+    /// Store `obj` as written, maintaining only what the API server always
+    /// maintains (generation, UID, resource version). Fixtures use it
+    /// directly; API writes go through [`Self::create`], [`Self::patch_main`],
+    /// or the `/status` subresource.
     pub(crate) fn put(&mut self, key: ObjKey, mut obj: Value) {
-        if maintains_generation(&key.0) {
-            let generation = next_generation(self.objects.get(&key).map(|o| &**o), &obj);
+        if let Some(bumping) = generation_bumping_metadata(&key.0) {
+            let generation = next_generation(bumping, self.objects.get(&key).map(|o| &**o), &obj);
             obj["metadata"]["generation"] = json!(generation);
         }
         if self
@@ -629,11 +671,7 @@ impl Cluster {
             "POST" => {
                 self.last_writes
                     .push((key.clone(), sub.map(str::to_string)));
-                let mut body = body;
-                if has_status_subresource(resource) {
-                    set_status(&mut body, None);
-                }
-                self.put(key.clone(), body);
+                self.create(key.clone(), body);
                 (201, (*self.objects[&key]).clone())
             }
             "PUT" | "PATCH" => {
@@ -642,24 +680,19 @@ impl Cluster {
                 if current.as_ref().is_some_and(stale) {
                     return status_failure(409, "Conflict");
                 }
-                let stored_status = current.as_ref().and_then(|c| c.get("status").cloned());
-                let mut next = match (current, sub) {
-                    (None, Some(_)) => return status_failure(404, "NotFound"),
-                    (None, None) => json!({}),
-                    (Some(cur), _) => (*cur).clone(),
-                };
-                match (sub, body.is_array()) {
-                    // A JSON patch (managedFields surgery): nothing we model.
-                    (_, true) => {}
-                    (Some(sub), _) => next[sub] = body[sub].clone(),
-                    (None, _) => {
-                        deep_merge(&mut next, &body);
-                        if has_status_subresource(resource) {
-                            set_status(&mut next, stored_status);
-                        }
+                match (sub, current) {
+                    (Some("status"), Some(cur)) if has_status_subresource(resource) => {
+                        let mut next = (*cur).clone();
+                        set_status(&mut next, body.get("status").cloned());
+                        self.put(key.clone(), next);
                     }
+                    // No such subresource on this kind, or no object to write.
+                    (Some(_), _) => return status_failure(404, "NotFound"),
+                    // A JSON patch (managedFields surgery): nothing we model.
+                    (None, Some(_)) if body.is_array() => {}
+                    (None, None) if body.is_array() => return status_failure(404, "NotFound"),
+                    (None, _) => self.patch_main(key.clone(), &body),
                 }
-                self.put(key.clone(), next);
                 (200, (*self.objects[&key]).clone())
             }
             _ => status_failure(405, "MethodNotAllowed"),
@@ -812,9 +845,132 @@ mod tests {
     fn model_uids_lead_with_the_incarnation_and_parse_back() {
         let key = gw_key();
         let uid = model_uid(&key, 0x2a);
-        assert_eq!(uid, "0000002a-gateways-gw");
+        assert_eq!(uid, "0000002a-gateways/infra/gw");
         assert_eq!(incarnation_of(&key, &uid), Some(0x2a));
         assert_eq!(incarnation_of(&svc_key(), &uid), None);
+        let elsewhere: ObjKey = ("gateways".into(), "other".into(), "gw".into());
+        assert_eq!(incarnation_of(&elsewhere, &uid), None);
         assert_eq!(incarnation_of(&key, "uid-foreign"), None);
+    }
+
+    /// Found in review of #55: with UIDs that left out the namespace, both
+    /// Gateways below got `00000001-gateways-gw`, and deleting `infra/gw`
+    /// collected the Deployment owned by `other/gw`.
+    #[test]
+    fn deleting_an_object_never_collects_children_of_a_same_named_object_elsewhere() {
+        let mut cluster = Cluster::default();
+        let other_gw: ObjKey = ("gateways".into(), "other".into(), "gw".into());
+        let child: ObjKey = ("deployments".into(), "other".into(), "d".into());
+        cluster.put(
+            gw_key(),
+            json!({"metadata": {"name": "gw", "namespace": "infra"}}),
+        );
+        cluster.put(
+            other_gw.clone(),
+            json!({"metadata": {"name": "gw", "namespace": "other"}}),
+        );
+        let uid = |cluster: &Cluster, key: &ObjKey| cluster.objects[key]["metadata"]["uid"].clone();
+        assert_ne!(uid(&cluster, &gw_key()), uid(&cluster, &other_gw));
+        let owner = uid(&cluster, &other_gw);
+        cluster.put(
+            child.clone(),
+            json!({"metadata": {"name": "d", "namespace": "other",
+                                "ownerReferences": [{"kind": "Gateway", "name": "gw", "uid": owner}]}}),
+        );
+
+        cluster.remove(&gw_key());
+        assert!(
+            cluster.objects.contains_key(&child),
+            "the child's owner is still live"
+        );
+        cluster.remove(&other_gw);
+        assert!(!cluster.objects.contains_key(&child));
+    }
+
+    #[test]
+    fn status_writes_need_a_status_subresource() {
+        let mut cluster = Cluster::default();
+        let secret: ObjKey = ("secrets".into(), "apps".into(), "example".into());
+        cluster.put(
+            secret.clone(),
+            json!({"metadata": {"name": "example", "namespace": "apps"}, "data": {"k": "dg=="}}),
+        );
+        cluster.put(
+            gw_key(),
+            json!({"metadata": {"name": "gw", "namespace": "infra"}}),
+        );
+        let before = cluster.objects.clone();
+        for (path, body) in [
+            (
+                "/api/v1/namespaces/apps/secrets/example/status",
+                json!({"status": {"x": 1}}),
+            ),
+            (
+                &format!("{GW}/scale") as &str,
+                json!({"spec": {"replicas": 2}}),
+            ),
+            (
+                "/apis/gateway.networking.k8s.io/v1/namespaces/infra/gateways/absent/status",
+                json!({"status": {"x": 1}}),
+            ),
+        ] {
+            let (code, _) = cluster.handle(
+                &http::Method::PATCH,
+                path,
+                &serde_json::to_vec(&body).unwrap(),
+            );
+            assert_eq!(code, 404, "PATCH {path}");
+        }
+        assert_eq!(cluster.objects, before);
+    }
+
+    /// Found in review of #55, against the v1.37.2 registry strategies.
+    #[test]
+    fn endpointslice_and_deployment_generation_follow_their_strategies() {
+        const SLICE: &str = "/apis/discovery.k8s.io/v1/namespaces/apps/endpointslices/s";
+        const DEPLOY: &str = "/apis/apps/v1/namespaces/apps/deployments/d";
+        let mut cluster = Cluster::default();
+        let slice = send(
+            &mut cluster,
+            http::Method::POST,
+            "/apis/discovery.k8s.io/v1/namespaces/apps/endpointslices",
+            json!({"metadata": {"name": "s"}, "addressType": "IPv4", "endpoints": []}),
+        );
+        assert_eq!(slice["metadata"]["generation"], 1, "created at 1");
+        let slice = send(
+            &mut cluster,
+            http::Method::PATCH,
+            SLICE,
+            json!({"metadata": {"labels": {"x": "y"}}}),
+        );
+        assert_eq!(slice["metadata"]["generation"], 2, "labels bump it");
+        let slice = send(
+            &mut cluster,
+            http::Method::PATCH,
+            SLICE,
+            json!({"metadata": {"annotations": {"x": "y"}}}),
+        );
+        assert_eq!(slice["metadata"]["generation"], 2, "annotations do not");
+
+        send(
+            &mut cluster,
+            http::Method::POST,
+            "/apis/apps/v1/namespaces/apps/deployments",
+            json!({"metadata": {"name": "d"}, "spec": {"replicas": 1}}),
+        );
+        let deploy = send(
+            &mut cluster,
+            http::Method::PATCH,
+            DEPLOY,
+            json!({"metadata": {"annotations": {"x": "y"}}}),
+        );
+        assert_eq!(deploy["metadata"]["generation"], 2, "annotations bump it");
+        let deploy = send(
+            &mut cluster,
+            http::Method::PATCH,
+            DEPLOY,
+            json!({"metadata": {"labels": {"x": "y"}}}),
+        );
+        assert_eq!(deploy["metadata"]["generation"], 2, "labels do not");
     }
 }

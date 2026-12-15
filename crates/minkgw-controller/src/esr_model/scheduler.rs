@@ -8,8 +8,8 @@ use tokio::sync::broadcast;
 
 use super::api_server::{
     Cluster, Key, Kind, ObjKey, TwinHasher, canonical_observable, canonical_observable_status,
-    client_for, deep_merge, extract_rv, finalize_rv_ranks, hash_for_digest, incarnation_of,
-    is_provisioned, is_reconciled_gateway_api_resource, record_rv,
+    client_for, extract_rv, finalize_rv_ranks, hash_for_digest, incarnation_of, is_provisioned,
+    is_reconciled_gateway_api_resource, record_rv,
 };
 use super::kinds::{ModelKind, Sched, new_model};
 use super::world::{Op, UserAction, World};
@@ -451,27 +451,26 @@ impl Sim {
         settled
     }
 
+    /// A user writes through the main resource, like any client: see
+    /// [`Cluster::create`] and [`Cluster::patch_main`].
     fn apply_user(&mut self, action: &UserAction) {
         let key = action.key.clone();
         match &action.op {
             Op::Create => {
                 let obj = self.world.templates[&key].clone();
-                self.cluster.put(key, obj);
+                self.cluster.create(key, obj);
             }
             Op::Delete => drop(self.cluster.remove(&key)),
-            Op::DeleteForeground => {
-                let mut obj = (*self.cluster.objects[&key]).clone();
-                obj["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
-                obj["metadata"]["finalizers"] = json!(["foregroundDeletion"]);
-                self.cluster.put(key, obj);
-            }
+            Op::DeleteForeground => self.cluster.patch_main(
+                key,
+                &json!({"metadata": {
+                    "deletionTimestamp": "2026-01-01T00:00:00Z",
+                    "finalizers": ["foregroundDeletion"]
+                }}),
+            ),
             Op::Edit(label) => {
-                let mut obj = (*self.cluster.objects[&key]).clone();
-                deep_merge(
-                    &mut obj,
-                    &self.world.edits[&(key.clone(), Arc::clone(label))],
-                );
-                self.cluster.put(key, obj);
+                let patch = &self.world.edits[&(key.clone(), Arc::clone(label))];
+                self.cluster.patch_main(key, patch);
             }
         }
     }
