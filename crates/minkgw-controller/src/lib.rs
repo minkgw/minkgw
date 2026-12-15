@@ -1,6 +1,8 @@
 pub mod compiler;
 #[cfg(test)]
 mod conformance_tests;
+#[cfg(all(test, not(coverage)))]
+pub(crate) mod esr_model;
 pub mod gateway_types;
 pub mod grpc_server;
 pub mod health;

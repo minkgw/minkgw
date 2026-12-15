@@ -12,7 +12,7 @@
 //! Uses shared `is_reference_allowed` from mod.rs for cross-namespace backend
 //! ref checking and the Service/EndpointSlice caches for `BackendNotFound`.
 
-use super::{CONTROLLER_NAME, ReconcileContext, ReconcileError, is_reference_allowed};
+use super::{ReconcileContext, ReconcileError, is_reference_allowed};
 use crate::gateway_types::{L4RouteRule, ParentReference, RouteParentStatus, TCPRoute, UDPRoute};
 use crate::reconcilers::http_route::namespace_allowed;
 use crate::status;
@@ -21,13 +21,11 @@ use crate::store::{
     RouteKind,
 };
 use dashmap::DashMap;
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::Resource;
 use kube::api::Api;
 use kube::runtime::controller::Action;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::json;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -319,12 +317,15 @@ pub async fn reconcile_l4_route<K: L4Route>(
         return Ok(Action::await_change());
     }
 
+    // Snapshot startup parent-sync state BEFORE looking up parents so a concurrent
+    // Stage 2 completion cannot flip parents_synced to true mid-reconcile and
+    // make a stale empty/partial parent list clear a newly loaded parent's status.
+    let parents_synced = ctx.store.parents_synced();
     reconcile_l4_route_inner(route.as_ref(), &ctx.store)?;
     let generation = meta.generation.unwrap_or(0);
 
-    if let Some(stored) = K::routes(&ctx.store).get(&route_key) {
-        let mut parent_statuses = Vec::new();
-        let mut desired_conditions: Vec<Condition> = Vec::new();
+    let desired_parents = if let Some(stored) = K::routes(&ctx.store).get(&route_key) {
+        let mut desired = Vec::new();
 
         for pref in stored
             .parent_refs
@@ -378,65 +379,40 @@ pub async fn reconcile_l4_route<K: L4Route>(
                 generation,
             );
 
-            let mut parent_ref_json = serde_json::Map::new();
-            parent_ref_json.insert("group".to_string(), json!("gateway.networking.k8s.io"));
-            parent_ref_json.insert("kind".to_string(), json!("Gateway"));
-            parent_ref_json.insert("name".to_string(), json!(pref.gateway_name));
-            parent_ref_json.insert("namespace".to_string(), json!(pref.gateway_namespace));
-            if let Some(ref sn) = pref.section_name {
-                parent_ref_json.insert("sectionName".to_string(), json!(sn));
-            }
-            if let Some(port) = pref.port {
-                parent_ref_json.insert("port".to_string(), json!(port));
-            }
-
-            let conditions_json: Vec<serde_json::Value> = [&accepted_cond, &resolved_cond]
-                .iter()
-                .map(|c| {
-                    json!({
-                        "type": c.type_,
-                        "status": c.status,
-                        "reason": c.reason,
-                        "message": c.message,
-                        "observedGeneration": c.observed_generation,
-                        "lastTransitionTime": c.last_transition_time.0.to_string(),
-                    })
-                })
-                .collect();
-
-            parent_statuses.push(json!({
-                "parentRef": parent_ref_json,
-                "controllerName": CONTROLLER_NAME,
-                "conditions": conditions_json,
-            }));
-
-            desired_conditions.push(accepted_cond);
-            desired_conditions.push(resolved_cond);
+            desired.push(status::DesiredParentStatus::from_parent_ref_state(
+                pref,
+                vec![accepted_cond, resolved_cond],
+            ));
         }
 
-        let api: Api<K> = Api::namespaced(ctx.client.clone(), namespace);
-        if let Err(e) = status::patch_atomic_status_with_rv(&api, name, route.as_ref(), |current| {
-            let existing_parents = current.status_parents();
-            if status::conditions_equal(&status::own_parent_conditions(existing_parents), &desired_conditions) {
-                return None;
-            }
-            Some(json!({
-                "apiVersion": "gateway.networking.k8s.io/v1",
-                "kind": K::KIND,
-                "metadata": {
-                    "name": name,
-                    "namespace": namespace,
-                },
-                "status": {
-                    "parents": status::merge_route_parents(existing_parents, parent_statuses.clone())
-                }
-            }))
-        })
-        .await
-        {
-            log::warn!("failed to write {} status for {}/{}: {}; retrying", K::KIND, namespace, name, e);
-            return Err(e.into());
-        }
+        desired
+    } else {
+        Vec::new()
+    };
+
+    #[cfg(test)]
+    super::run_before_route_status_patch_hook();
+    let api: Api<K> = Api::namespaced(ctx.client.clone(), namespace);
+    if let Err(e) = status::patch_route_parent_status(
+        &api,
+        K::KIND,
+        name,
+        namespace,
+        route.as_ref(),
+        &desired_parents,
+        parents_synced,
+        |current| current.status_parents(),
+    )
+    .await
+    {
+        log::warn!(
+            "failed to write {} status for {}/{}: {}; retrying",
+            K::KIND,
+            namespace,
+            name,
+            e
+        );
+        return Err(e.into());
     }
 
     Ok(Action::await_change())
@@ -1168,5 +1144,260 @@ mod tests {
             Some("RefNotPermitted")
         );
         assert!(stored.backend_refs.is_empty());
+    }
+
+    async fn assert_l4_status_lifecycle<K: L4Route>(protocol: &str) {
+        use std::sync::Mutex;
+
+        let store = Arc::new(ConfigStore::new());
+        let gw_a_key = NamespacedName {
+            namespace: "apps".into(),
+            name: "gw-a".into(),
+        };
+        let gw_b_key = NamespacedName {
+            namespace: "apps".into(),
+            name: "gw-b".into(),
+        };
+        store.gateways.insert(
+            gw_a_key.clone(),
+            make_gateway(
+                "gw-a",
+                "apps",
+                vec![make_listener("l4", protocol, 9000, true)],
+            ),
+        );
+
+        let route_json = serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1alpha2",
+            "kind": K::KIND,
+            "metadata": { "name": "l4-swap", "namespace": "apps", "resourceVersion": "1", "generation": 1 },
+            "spec": { "parentRefs": [{ "name": "gw-a" }, { "name": "gw-b" }], "rules": [] }
+        });
+        let server_obj = Arc::new(Mutex::new(route_json));
+        let patches = Arc::new(Mutex::new(Vec::new()));
+        let ctx = Arc::new(ReconcileContext {
+            store: Arc::clone(&store),
+            client: crate::test_support::recording_status_patch_client(
+                Arc::clone(&server_obj),
+                Arc::clone(&patches),
+            ),
+        });
+
+        let r1: K = serde_json::from_value(server_obj.lock().unwrap().clone()).unwrap();
+        reconcile_l4_route(Arc::new(r1), ctx.clone()).await.unwrap();
+        assert_eq!(patches.lock().unwrap().len(), 1);
+        assert_eq!(
+            patches.lock().unwrap()[0]["status"]["parents"][0]["parentRef"]["name"],
+            "gw-a"
+        );
+
+        store.gateways.remove(&gw_a_key);
+        store.gateways.insert(
+            gw_b_key.clone(),
+            make_gateway(
+                "gw-b",
+                "apps",
+                vec![make_listener("l4", protocol, 9000, true)],
+            ),
+        );
+        let r2: K = serde_json::from_value(server_obj.lock().unwrap().clone()).unwrap();
+        reconcile_l4_route(Arc::new(r2), ctx.clone()).await.unwrap();
+        assert_eq!(
+            patches.lock().unwrap().len(),
+            2,
+            "second reconcile must rewrite status to name gw-b"
+        );
+        assert_eq!(
+            patches.lock().unwrap()[1]["status"]["parents"][0]["parentRef"]["name"],
+            "gw-b"
+        );
+
+        store.gateways.remove(&gw_b_key);
+        {
+            let mut guard = server_obj.lock().unwrap();
+            let mut parents = guard["status"]["parents"].as_array().unwrap().clone();
+            parents.insert(0, serde_json::json!({
+                "parentRef": { "name": "foreign-gw", "namespace": "apps" },
+                "controllerName": "foreign.example/ctrl",
+                "conditions": [{
+                    "type": "Accepted", "status": "True", "reason": "Accepted",
+                    "message": "foreign", "observedGeneration": 1, "lastTransitionTime": "2025-01-01T00:00:00Z"
+                }]
+            }));
+            guard["status"]["parents"] = serde_json::Value::Array(parents);
+        }
+        let r3: K = serde_json::from_value(server_obj.lock().unwrap().clone()).unwrap();
+        reconcile_l4_route(Arc::new(r3), ctx).await.unwrap();
+        assert_eq!(patches.lock().unwrap().len(), 3);
+        let cleaned = patches.lock().unwrap()[2]["status"]["parents"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0]["controllerName"], "foreign.example/ctrl");
+        assert_eq!(
+            cleaned[0]["conditions"][0]["lastTransitionTime"],
+            "2025-01-01T00:00:00Z"
+        );
+
+        let forbid_ctx = Arc::new(ReconcileContext {
+            store: Arc::clone(&store),
+            client: crate::test_support::forbid_api_client(),
+        });
+        let never_none: K = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1alpha2",
+            "kind": K::KIND,
+            "metadata": { "name": "l4-never", "namespace": "apps", "generation": 1 },
+            "spec": { "parentRefs": [{ "name": "foreign-gw" }], "rules": [] }
+        }))
+        .unwrap();
+        reconcile_l4_route(Arc::new(never_none), forbid_ctx.clone())
+            .await
+            .unwrap();
+        let never_foreign: K = serde_json::from_value(server_obj.lock().unwrap().clone()).unwrap();
+        reconcile_l4_route(Arc::new(never_foreign), forbid_ctx)
+            .await
+            .unwrap();
+
+        let cold_store = Arc::new(ConfigStore::new());
+        cold_store.enable_parent_sync_gate();
+        let cold_obj = Arc::new(Mutex::new(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1alpha2",
+            "kind": K::KIND,
+            "metadata": { "name": "l4-cold", "namespace": "apps", "resourceVersion": "1", "generation": 1 },
+            "spec": { "parentRefs": [{ "name": "gw-a" }], "rules": [] },
+            "status": { "parents": [{
+                "parentRef": { "name": "gw-a", "namespace": "apps" },
+                "controllerName": crate::reconcilers::CONTROLLER_NAME,
+                "conditions": [{
+                    "type": "Accepted", "status": "True", "reason": "Accepted",
+                    "message": "ok", "observedGeneration": 1, "lastTransitionTime": "2025-01-02T00:00:00Z"
+                }]
+            }] }
+        })));
+        let r_cold =
+            Arc::new(serde_json::from_value::<K>(cold_obj.lock().unwrap().clone()).unwrap());
+        reconcile_l4_route(
+            r_cold.clone(),
+            Arc::new(ReconcileContext {
+                store: Arc::clone(&cold_store),
+                client: crate::test_support::forbid_api_client(),
+            }),
+        )
+        .await
+        .unwrap();
+        cold_store.mark_parents_synced();
+        let cold_patches = Arc::new(Mutex::new(Vec::new()));
+        reconcile_l4_route(
+            r_cold,
+            Arc::new(ReconcileContext {
+                store: cold_store,
+                client: crate::test_support::recording_status_patch_client(
+                    Arc::clone(&cold_obj),
+                    Arc::clone(&cold_patches),
+                ),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cold_patches.lock().unwrap().len(), 1);
+        assert_eq!(
+            cold_patches.lock().unwrap()[0]["status"]["parents"],
+            serde_json::json!([])
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_and_udp_route_parent_swap_cleanup_no_write_and_cold_cache() {
+        assert_l4_status_lifecycle::<TCPRoute>("TCP").await;
+        assert_l4_status_lifecycle::<UDPRoute>("UDP").await;
+    }
+
+    async fn assert_l4_parents_synced_race_preserves_live_parent<K: L4Route>(protocol: &str) {
+        use std::sync::Mutex;
+
+        let store = Arc::new(ConfigStore::new());
+        store.enable_parent_sync_gate();
+        let gw_a_key = NamespacedName {
+            namespace: "apps".into(),
+            name: "gw-a".into(),
+        };
+        let route_key = NamespacedName {
+            namespace: "apps".into(),
+            name: "l4-race".into(),
+        };
+        let route_obj = Arc::new(Mutex::new(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1alpha2",
+            "kind": K::KIND,
+            "metadata": { "name": "l4-race", "namespace": "apps", "resourceVersion": "1", "generation": 1 },
+            "spec": { "parentRefs": [{ "name": "gw-a" }], "rules": [] },
+            "status": { "parents": [{
+                "parentRef": { "name": "gw-a", "namespace": "apps" },
+                "controllerName": crate::reconcilers::CONTROLLER_NAME,
+                "conditions": [{
+                    "type": "Accepted", "status": "True", "reason": "Accepted",
+                    "message": "ok", "observedGeneration": 1, "lastTransitionTime": "2025-01-02T00:00:00Z"
+                }]
+            }] }
+        })));
+        let route: K = serde_json::from_value(route_obj.lock().unwrap().clone()).unwrap();
+
+        let hook_store = Arc::clone(&store);
+        let hook_gw_key = gw_a_key.clone();
+        let hook_protocol = protocol.to_string();
+        let guard = crate::reconcilers::BeforeRouteStatusPatchGuard::install(move || {
+            hook_store.gateways.insert(
+                hook_gw_key.clone(),
+                make_gateway(
+                    "gw-a",
+                    "apps",
+                    vec![make_listener("l4", &hook_protocol, 9000, true)],
+                ),
+            );
+            hook_store.mark_parents_synced();
+        });
+
+        // Must NOT patch "parents": [] even though Stage 2 flips parents_synced to true
+        // right before patch_route_parent_status runs.
+        reconcile_l4_route(
+            Arc::new(route.clone()),
+            Arc::new(ReconcileContext {
+                store: Arc::clone(&store),
+                client: crate::test_support::forbid_api_client(),
+            }),
+        )
+        .await
+        .unwrap();
+        drop(guard);
+        assert!(store.parents_synced());
+        assert!(store.gateways.contains_key(&gw_a_key));
+
+        // Follow-up reconcile sees gw-a in the store and keeps gw-a accepted.
+        let patches = Arc::new(Mutex::new(Vec::new()));
+        reconcile_l4_route(
+            Arc::new(route),
+            Arc::new(ReconcileContext {
+                store: Arc::clone(&store),
+                client: crate::test_support::recording_status_patch_client(
+                    Arc::clone(&route_obj),
+                    Arc::clone(&patches),
+                ),
+            }),
+        )
+        .await
+        .unwrap();
+        let stored = K::routes(&store).get(&route_key).unwrap();
+        assert!(stored.parent_refs[0].accepted);
+        assert_eq!(patches.lock().unwrap().len(), 1);
+        assert_eq!(
+            patches.lock().unwrap()[0]["status"]["parents"][0]["parentRef"]["name"],
+            "gw-a"
+        );
+    }
+
+    #[tokio::test]
+    async fn l4_route_mid_reconcile_parents_synced_race_preserves_live_parent() {
+        assert_l4_parents_synced_race_preserves_live_parent::<TCPRoute>("TCP").await;
+        assert_l4_parents_synced_race_preserves_live_parent::<UDPRoute>("UDP").await;
     }
 }

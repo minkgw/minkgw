@@ -113,6 +113,43 @@ pub fn parent_known(
 }
 
 #[cfg(test)]
+std::thread_local! {
+    static BEFORE_ROUTE_STATUS_PATCH: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn run_before_route_status_patch_hook() {
+    BEFORE_ROUTE_STATUS_PATCH.with(|slot| {
+        if let Some(mut hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) struct BeforeRouteStatusPatchGuard;
+
+#[cfg(test)]
+impl BeforeRouteStatusPatchGuard {
+    pub(crate) fn install<F: FnMut() + 'static>(f: F) -> Self {
+        BEFORE_ROUTE_STATUS_PATCH.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(f));
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for BeforeRouteStatusPatchGuard {
+    fn drop(&mut self) {
+        BEFORE_ROUTE_STATUS_PATCH.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
 mod parent_known_tests {
     use super::parent_known;
     use crate::store::{ConfigStore, GatewayState, NamespacedName, ParentKind, ParentRefState};

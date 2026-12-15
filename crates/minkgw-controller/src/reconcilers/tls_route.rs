@@ -5,9 +5,7 @@
 //! Uses shared `is_reference_allowed` from mod.rs for cross-namespace backend
 //! ref checking.
 
-use super::{
-    CONTROLLER_NAME, ReconcileContext, ReconcileError, hostname_matches, is_reference_allowed,
-};
+use super::{ReconcileContext, ReconcileError, hostname_matches, is_reference_allowed};
 use crate::gateway_types::{ParentReference, TLSRoute};
 use crate::reconcilers::http_route::namespace_allowed;
 use crate::status;
@@ -15,9 +13,9 @@ use crate::store::{
     BackendRefState, ConfigStore, NamespacedName, ParentKind, ParentRefState, RouteKind,
     TLSRouteState,
 };
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::api::Api;
 use kube::runtime::controller::Action;
+#[cfg(test)]
 use serde_json::json;
 use std::sync::Arc;
 
@@ -378,6 +376,10 @@ pub async fn reconcile_tls_route(
         return Ok(Action::await_change());
     }
 
+    // Snapshot startup parent-sync state BEFORE looking up parents so a concurrent
+    // Stage 2 completion cannot flip parents_synced to true mid-reconcile and
+    // make a stale empty/partial parent list clear a newly loaded parent's status.
+    let parents_synced = ctx.store.parents_synced();
     reconcile_tls_route_inner(&route, &ctx.store)?;
     let generation = route.metadata.generation.unwrap_or(0).max(1);
 
@@ -386,10 +388,9 @@ pub async fn reconcile_tls_route(
         name: name.to_string(),
     };
 
-    if let Some(stored) = ctx.store.tls_routes.get(&route_key) {
+    let desired_parents = if let Some(stored) = ctx.store.tls_routes.get(&route_key) {
         let resolved_reason = stored.resolved_reason.as_str();
-        let mut parent_statuses = Vec::new();
-        let mut desired_conditions: Vec<Condition> = Vec::new();
+        let mut desired = Vec::new();
 
         for pref in stored
             .parent_refs
@@ -439,37 +440,10 @@ pub async fn reconcile_tls_route(
                 generation,
             );
 
-            let mut parent_ref_json = serde_json::Map::new();
-            parent_ref_json.insert("group".to_string(), json!("gateway.networking.k8s.io"));
-            parent_ref_json.insert("kind".to_string(), json!("Gateway"));
-            parent_ref_json.insert("name".to_string(), json!(pref.gateway_name));
-            parent_ref_json.insert("namespace".to_string(), json!(pref.gateway_namespace));
-            if let Some(ref sn) = pref.section_name {
-                parent_ref_json.insert("sectionName".to_string(), json!(sn));
-            }
-
-            let conditions_json: Vec<serde_json::Value> = [&accepted_cond, &resolved_cond]
-                .iter()
-                .map(|c| {
-                    json!({
-                        "type": c.type_,
-                        "status": c.status,
-                        "reason": c.reason,
-                        "message": c.message,
-                        "observedGeneration": c.observed_generation,
-                        "lastTransitionTime": c.last_transition_time.0.to_string(),
-                    })
-                })
-                .collect();
-
-            parent_statuses.push(json!({
-                "parentRef": parent_ref_json,
-                "controllerName": CONTROLLER_NAME,
-                "conditions": conditions_json,
-            }));
-
-            desired_conditions.push(accepted_cond);
-            desired_conditions.push(resolved_cond);
+            desired.push(status::DesiredParentStatus::from_parent_ref_state(
+                pref,
+                vec![accepted_cond, resolved_cond],
+            ));
         }
 
         let accepted_count = stored.parent_refs.iter().filter(|pr| pr.accepted).count();
@@ -482,34 +456,39 @@ pub async fn reconcile_tls_route(
             stored.parent_refs.len(),
             stored.hostnames
         );
+        desired
+    } else {
+        Vec::new()
+    };
 
-        let api: Api<TLSRoute> = Api::namespaced(ctx.client.clone(), namespace);
-        if let Err(e) = status::patch_atomic_status_with_rv(&api, name, route.as_ref(), |current| {
-            let existing_parents = current
+    #[cfg(test)]
+    super::run_before_route_status_patch_hook();
+    let api: Api<TLSRoute> = Api::namespaced(ctx.client.clone(), namespace);
+    if let Err(e) = status::patch_route_parent_status(
+        &api,
+        "TLSRoute",
+        name,
+        namespace,
+        route.as_ref(),
+        &desired_parents,
+        parents_synced,
+        |current| {
+            current
                 .status
                 .as_ref()
                 .map(|s| s.parents.as_slice())
-                .unwrap_or_default();
-            if status::conditions_equal(&status::own_parent_conditions(existing_parents), &desired_conditions) {
-                return None;
-            }
-            Some(json!({
-                "apiVersion": "gateway.networking.k8s.io/v1",
-                "kind": "TLSRoute",
-                "metadata": {
-                    "name": name,
-                    "namespace": namespace,
-                },
-                "status": {
-                    "parents": status::merge_route_parents(existing_parents, parent_statuses.clone())
-                }
-            }))
-        })
-        .await
-        {
-            log::warn!("failed to write TLSRoute status for {}/{}: {}; retrying", namespace, name, e);
-            return Err(e.into());
-        }
+                .unwrap_or_default()
+        },
+    )
+    .await
+    {
+        log::warn!(
+            "failed to write TLSRoute status for {}/{}: {}; retrying",
+            namespace,
+            name,
+            e
+        );
+        return Err(e.into());
     }
 
     Ok(Action::await_change())
@@ -2107,6 +2086,252 @@ mod tests {
                 &gw_state.listeners[0]
             ),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_route_parent_swap_cleanup_no_write_and_cold_cache() {
+        use std::sync::Mutex;
+
+        let store = Arc::new(ConfigStore::new());
+        let gw_a_key = NamespacedName {
+            namespace: "apps".into(),
+            name: "gw-a".into(),
+        };
+        let gw_b_key = NamespacedName {
+            namespace: "apps".into(),
+            name: "gw-b".into(),
+        };
+        store.gateways.insert(
+            gw_a_key.clone(),
+            make_gateway(
+                "gw-a",
+                "apps",
+                vec![make_listener("tls", "TLS", 443, None, true)],
+            ),
+        );
+
+        let route_json = json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TLSRoute",
+            "metadata": { "name": "tls-swap", "namespace": "apps", "resourceVersion": "1", "generation": 1 },
+            "spec": { "parentRefs": [{ "name": "gw-a" }, { "name": "gw-b" }], "hostnames": ["tls.example"], "rules": [] }
+        });
+        let server_obj = Arc::new(Mutex::new(route_json));
+        let patches = Arc::new(Mutex::new(Vec::new()));
+        let ctx = Arc::new(ReconcileContext {
+            store: Arc::clone(&store),
+            client: crate::test_support::recording_status_patch_client(
+                Arc::clone(&server_obj),
+                Arc::clone(&patches),
+            ),
+        });
+
+        let r1: TLSRoute = serde_json::from_value(server_obj.lock().unwrap().clone()).unwrap();
+        reconcile_tls_route(Arc::new(r1), ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(patches.lock().unwrap().len(), 1);
+        assert_eq!(
+            patches.lock().unwrap()[0]["status"]["parents"][0]["parentRef"]["name"],
+            "gw-a"
+        );
+
+        store.gateways.remove(&gw_a_key);
+        store.gateways.insert(
+            gw_b_key.clone(),
+            make_gateway(
+                "gw-b",
+                "apps",
+                vec![make_listener("tls", "TLS", 443, None, true)],
+            ),
+        );
+        let r2: TLSRoute = serde_json::from_value(server_obj.lock().unwrap().clone()).unwrap();
+        reconcile_tls_route(Arc::new(r2), ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            patches.lock().unwrap().len(),
+            2,
+            "second reconcile must rewrite status to name gw-b"
+        );
+        assert_eq!(
+            patches.lock().unwrap()[1]["status"]["parents"][0]["parentRef"]["name"],
+            "gw-b"
+        );
+
+        store.gateways.remove(&gw_b_key);
+        {
+            let mut guard = server_obj.lock().unwrap();
+            let mut parents = guard["status"]["parents"].as_array().unwrap().clone();
+            parents.insert(0, json!({
+                "parentRef": { "name": "foreign-gw", "namespace": "apps" },
+                "controllerName": "foreign.example/ctrl",
+                "conditions": [{
+                    "type": "Accepted", "status": "True", "reason": "Accepted",
+                    "message": "foreign", "observedGeneration": 1, "lastTransitionTime": "2025-01-01T00:00:00Z"
+                }]
+            }));
+            guard["status"]["parents"] = serde_json::Value::Array(parents);
+        }
+        let r3: TLSRoute = serde_json::from_value(server_obj.lock().unwrap().clone()).unwrap();
+        reconcile_tls_route(Arc::new(r3), ctx).await.unwrap();
+        assert_eq!(patches.lock().unwrap().len(), 3);
+        let cleaned = patches.lock().unwrap()[2]["status"]["parents"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0]["controllerName"], "foreign.example/ctrl");
+        assert_eq!(
+            cleaned[0]["conditions"][0]["lastTransitionTime"],
+            "2025-01-01T00:00:00Z"
+        );
+
+        let forbid_ctx = Arc::new(ReconcileContext {
+            store: Arc::clone(&store),
+            client: crate::test_support::forbid_api_client(),
+        });
+        let never_none: TLSRoute = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TLSRoute",
+            "metadata": { "name": "tls-never", "namespace": "apps", "generation": 1 },
+            "spec": { "parentRefs": [{ "name": "foreign-gw" }], "rules": [] }
+        }))
+        .unwrap();
+        reconcile_tls_route(Arc::new(never_none), forbid_ctx.clone())
+            .await
+            .unwrap();
+        let never_foreign: TLSRoute =
+            serde_json::from_value(server_obj.lock().unwrap().clone()).unwrap();
+        reconcile_tls_route(Arc::new(never_foreign), forbid_ctx)
+            .await
+            .unwrap();
+
+        let cold_store = Arc::new(ConfigStore::new());
+        cold_store.enable_parent_sync_gate();
+        let cold_obj = Arc::new(Mutex::new(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TLSRoute",
+            "metadata": { "name": "tls-cold", "namespace": "apps", "resourceVersion": "1", "generation": 1 },
+            "spec": { "parentRefs": [{ "name": "gw-a" }], "rules": [] },
+            "status": { "parents": [{
+                "parentRef": { "name": "gw-a", "namespace": "apps" },
+                "controllerName": crate::reconcilers::CONTROLLER_NAME,
+                "conditions": [{
+                    "type": "Accepted", "status": "True", "reason": "Accepted",
+                    "message": "ok", "observedGeneration": 1, "lastTransitionTime": "2025-01-02T00:00:00Z"
+                }]
+            }] }
+        })));
+        let r_cold =
+            Arc::new(serde_json::from_value::<TLSRoute>(cold_obj.lock().unwrap().clone()).unwrap());
+        reconcile_tls_route(
+            r_cold.clone(),
+            Arc::new(ReconcileContext {
+                store: Arc::clone(&cold_store),
+                client: crate::test_support::forbid_api_client(),
+            }),
+        )
+        .await
+        .unwrap();
+        cold_store.mark_parents_synced();
+        let cold_patches = Arc::new(Mutex::new(Vec::new()));
+        reconcile_tls_route(
+            r_cold,
+            Arc::new(ReconcileContext {
+                store: cold_store,
+                client: crate::test_support::recording_status_patch_client(
+                    Arc::clone(&cold_obj),
+                    Arc::clone(&cold_patches),
+                ),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cold_patches.lock().unwrap().len(), 1);
+        assert_eq!(
+            cold_patches.lock().unwrap()[0]["status"]["parents"],
+            json!([])
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_route_mid_reconcile_parents_synced_race_preserves_live_parent() {
+        use std::sync::Mutex;
+
+        let store = Arc::new(ConfigStore::new());
+        store.enable_parent_sync_gate();
+        let gw_a_key = NamespacedName {
+            namespace: "apps".into(),
+            name: "gw-a".into(),
+        };
+        let route_key = NamespacedName {
+            namespace: "apps".into(),
+            name: "tls-race".into(),
+        };
+        let route_obj = Arc::new(Mutex::new(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TLSRoute",
+            "metadata": { "name": "tls-race", "namespace": "apps", "resourceVersion": "1", "generation": 1 },
+            "spec": { "parentRefs": [{ "name": "gw-a" }], "hostnames": ["tls.example"], "rules": [] },
+            "status": { "parents": [{
+                "parentRef": { "name": "gw-a", "namespace": "apps" },
+                "controllerName": crate::reconcilers::CONTROLLER_NAME,
+                "conditions": [{
+                    "type": "Accepted", "status": "True", "reason": "Accepted",
+                    "message": "ok", "observedGeneration": 1, "lastTransitionTime": "2025-01-02T00:00:00Z"
+                }]
+            }] }
+        })));
+        let r_race: TLSRoute = serde_json::from_value(route_obj.lock().unwrap().clone()).unwrap();
+
+        let hook_store = Arc::clone(&store);
+        let hook_gw_key = gw_a_key.clone();
+        let guard = crate::reconcilers::BeforeRouteStatusPatchGuard::install(move || {
+            hook_store.gateways.insert(
+                hook_gw_key.clone(),
+                make_gateway(
+                    "gw-a",
+                    "apps",
+                    vec![make_listener("tls", "TLS", 443, None, true)],
+                ),
+            );
+            hook_store.mark_parents_synced();
+        });
+
+        reconcile_tls_route(
+            Arc::new(r_race.clone()),
+            Arc::new(ReconcileContext {
+                store: Arc::clone(&store),
+                client: crate::test_support::forbid_api_client(),
+            }),
+        )
+        .await
+        .unwrap();
+        drop(guard);
+        assert!(store.parents_synced());
+        assert!(store.gateways.contains_key(&gw_a_key));
+
+        let patches = Arc::new(Mutex::new(Vec::new()));
+        reconcile_tls_route(
+            Arc::new(r_race),
+            Arc::new(ReconcileContext {
+                store: Arc::clone(&store),
+                client: crate::test_support::recording_status_patch_client(
+                    Arc::clone(&route_obj),
+                    Arc::clone(&patches),
+                ),
+            }),
+        )
+        .await
+        .unwrap();
+        let stored = store.tls_routes.get(&route_key).unwrap();
+        assert!(stored.parent_refs[0].accepted);
+        assert_eq!(patches.lock().unwrap().len(), 1);
+        assert_eq!(
+            patches.lock().unwrap()[0]["status"]["parents"][0]["parentRef"]["name"],
+            "gw-a"
         );
     }
 }

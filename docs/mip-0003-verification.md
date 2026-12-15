@@ -88,11 +88,12 @@ The property is the one Anvil names *eventually stable reconciliation* (ESR)[^an
 - **Resting place.** A closed component: a strongly connected component of the system-step graph that no system step leaves. It may contain several states when a timed requeue keeps firing.
 - **Oracle.** For each resting place, a fresh controller is started on the cluster's inputs and run until it rests. Its observable is the expected value. Section 2.3 defines the inputs.
 
-The check has three parts.
+The check has four parts.
 
 1. **Termination.** Every cycle of system steps lies inside a resting place and contains a `Timer` step. Outside the resting places the graph is then acyclic. Because the graph is finite, every schedule ends in a resting place, with **no fairness assumption**. A state with a self-loop and an exit to a good state fails here. A ping-pong of `Bus` and `Reconcile` steps fails here too, even when nothing observable changes.
-2. **Stability.** All states of a resting place have the same observable. A timer may fire for ever, but it may not move anything a user can see.
-3. **Convergence.** That observable equals the oracle's.
+2. **Quietness.** No system step inside a resting place may mutate the API server. A resting place whose loop writes to the API server fails with `WRITE LOOP`, catching steady-state timestamp-only or redundant status rewrites even when the canonical observable stays constant.
+3. **Stability.** All states of a resting place have the same observable. A timer may fire for ever, but it may not move anything a user can see.
+4. **Convergence.** That observable equals the oracle's.
 
 ```mermaid
 flowchart TD
@@ -100,7 +101,9 @@ flowchart TD
     B --> C["Transition graph<br/>(user steps removed)"]
     C --> T{"Every cycle inside a closed<br/>component, with a Timer step?"}
     T -- "no" --> F1["Fail: livelock"]
-    T -- "yes" --> E{"One observable per<br/>closed component?"}
+    T -- "yes" --> Q{"Any server-mutating step<br/>inside a closed component?"}
+    Q -- "yes" --> Fq["Fail: write loop"]
+    Q -- "no" --> E{"One observable per<br/>closed component?"}
     E -- "no" --> F2["Fail: a timer moves<br/>visible state"]
     E -- "yes" --> G["Remove controller outputs,<br/>run a fresh controller"]
     G --> H{"Observable equals<br/>fresh controller?"}
@@ -110,7 +113,7 @@ flowchart TD
 
 The termination rule is strict on purpose. If a later scenario adds environment steps that a timer legitimately waits for (for example an address being assigned), those steps are bounded by a budget and removed from the graph like user steps, or the scenario states the fairness assumption it needs.
 
-The checker itself is tested on small hand-built graphs: a self-loop with an exit, a `Bus` and `Reconcile` ping-pong with a constant observable, a timer cycle that changes nothing (must pass), and a timer cycle that changes the observable.
+The checker itself is tested on small hand-built graphs: a self-loop with an exit, a `Bus` and `Reconcile` ping-pong with a constant observable, a timer cycle that changes nothing (must pass), a timer cycle that changes the observable, a resting-place server-mutating write loop, and shortest-BFS-distance ordering of multiple violations.
 
 ### 2.3 What the Oracle Does and Does Not Establish
 
@@ -120,7 +123,7 @@ For that to work, the fresh controller must start from the cluster's **inputs**,
 
 - **Removed:** status written by this controller on Gateway API objects (entries and conditions that carry our `controllerName`, and the status of Gateways of our class), and the objects the controller provisioned, except where they are recovery evidence (below).
 - **Kept:** specs, status owned by the environment (for example `Service.status.loadBalancer`), status entries of other controllers, and `metadata.uid` of live objects, so that names derived from a Gateway's UID match.
-- **Kept as recovery evidence:** a provisioned object that the controller reads back in order to decide what to do. Its existence and ownership are kept (name, UID, owner references, no deletion in progress). Its spec is removed, so the fresh controller must still compute the desired spec, and the observable compares it.
+- **Kept as recovery evidence:** a provisioned object that the controller reads back in order to decide what to do. Its existence, ownership, and deletion state are kept (name, UID, owner references, and `deletionTimestamp` when terminating). Its spec is removed, so the fresh controller must still compute the desired spec, and the observable compares it.
 
 Recovery evidence is durable state that the controller is designed to depend on, so removing it would report a false divergence. The case that motivates the rule is in #47. A Gateway whose class is deleted keeps serving if an owned Deployment for the same Gateway UID exists, and a controller with a cold store reads that Deployment before it evaluates listeners. With the Deployment removed from the oracle's input, the fresh controller would evict a Gateway that the running controller correctly keeps. Each scenario lists the objects it treats as recovery evidence, and the property is then convergence relative to the user's inputs plus that evidence. A scenario for this policy runs the same deleted class with and without an owned Deployment.
 
@@ -141,7 +144,7 @@ The proof of concept implements a weaker check. Phase 1 closes every row. The re
 | **Observable** | Store dump plus `TCPRoute` status. | A stale `Gateway.status` (for example `attachedRoutes`, which the store does not hold) or a stale provisioned Service would pass. | Status of every reconciled kind and specs of provisioned objects, with a mutation test that proves each is compared. |
 | **Oracle input** | Snapshot including controller-written status. | Leftover status is masked (Section 2.3). | Clean the snapshot as defined in Section 2.3. |
 | **State identity** | The digest drops `resourceVersion` everywhere. | Two states that differ only in whether a cached version is stale get the same digest, although the same status patch returns `200` in one and `409` in the other. The search may skip a reachable behaviour. | Keep version order in the digest (Section 3.4). |
-| **No-op writes** | A write is dropped when the canonical forms match, and the canonical form removes `lastTransitionTime`. | A reconcile that rewrites only a timestamp on every run looks idle. | Drop a write only when nothing but `resourceVersion` and `managedFields` differs. This needs deterministic timestamps, so the clock reads behind condition timestamps (one in `status.rs`, one in `reconcilers/reference_grant.rs`) become injectable. |
+| **No-op writes** | A write is dropped when the canonical forms match, and the canonical form removes `lastTransitionTime`. | A reconcile that rewrites only a timestamp on every run looks idle. | Drop a write only when nothing but `resourceVersion` and `managedFields` differs, record whether each transition mutated the API server, reject server-mutating steps in resting places (`WRITE LOOP`), and verify with a redundant status-rewrite mutation test. This needs deterministic timestamps, so the clock reads behind condition timestamps (one in `status.rs`, one in `reconcilers/reference_grant.rs`) become injectable. |
 
 ---
 
@@ -192,10 +195,12 @@ The explorer treats the system as a set of atomic steps. At each state it comput
 |:---|:---|:---|
 | `User(action)` | Create or delete the Gateway, route, or Service. Includes delete under a finalizer. | User budget remains and the action applies. |
 | `Finalize` | The API server removes an object whose finalizer has been cleared, and garbage-collects objects it owns. | An object carries `deletionTimestamp`. |
+| `Gc` | Kubernetes garbage collector deletes orphaned objects whose `ownerReferences` refer only to nonexistent UIDs, emitting delete watches. | No `Watch`, `Bus`, `Reconcile`, `SyncParents`, or `Finalize` is enabled and orphans exist. |
 | `Watch(kind)` | Deliver the oldest undelivered watch event of one kind to that kind's reflector and enqueue the key. Applies the spec-change filter of `registry::spec_changes`. | That kind's stream is non-empty. |
 | `Bus(kind)` | Deliver pending store events to one controller through the real `triggers` function and enqueue the resulting keys. | That controller has pending events. |
 | `Reconcile(kind, key)` | Run the real reconcile function for one key to completion, then apply the result as `registry` does (evict on not-found, timed requeue on error or `Action::requeue`). | The key is pending. |
-| `Timer(kind, key)` | A timed requeue comes due. | Nothing else is enabled. |
+| `SyncParents` | Stage 2 promotion boundary (`parents_synced`), waking routes once initial Gateway caches have settled. | Initial objects exist, `parents_synced` is false, initial Gateway watches drained, and every initial Gateway settled or left the cache. |
+| `Timer(kind, key)` | A timed requeue comes due. | Nothing else (`Watch`, `Bus`, `Reconcile`, `SyncParents`, `Finalize`, `Gc`) is enabled. |
 
 All steps except `User` are system steps. Phase 2 adds three steps that are bounded by their own budgets and treated like `User` steps by the checks: `Restart` (the controller loses its store, caches, and queues), `Fault` (one API request fails with a retryable error), and `Prune` (the periodic prune runs).
 
@@ -209,7 +214,7 @@ This table is the written form of Gap 4. Each row is an assumption that the harn
 | **API server: subresources and generation** | None in the proof of concept. A write to the main resource can change `.status`, a `/status` write replaces the whole status, and `metadata.generation` never changes. | **Required before Phase 2.** Main-resource writes must not touch status, and status writes must touch only status. A spec change must bump `metadata.generation` on kinds that maintain it (Gateway API kinds, Deployment) and not on core kinds that do not (Service, EndpointSlice, Secret, ConfigMap, Namespace). `registry::spec_changes` filters watch events on `generation`, so without this a spec edit in the model is silently dropped. |
 | **API server: apply** | Server-side apply is a deep merge of the applied document. | Field ownership, managed-field conflicts, forced apply semantics. `provisioner` reads `metadata.managedFields` to decide the replica hand-off to an autoscaler. Scenarios that use such templates must model `managedFields` first. |
 | **API server: watch** | One ordered stream per kind. Streams of different kinds are independent. | Disconnects, relists, bookmarks, `410 Gone`. |
-| **API server: deletion** | A delete under a finalizer is an update that sets `deletionTimestamp`, followed later by removal. Owned objects are removed in the same step as the owner. | Background versus foreground ordering among dependents, orphaning. |
+| **API server: deletion** | A delete under a finalizer is an update that sets `deletionTimestamp`, followed later by removal. Owned objects are removed in the same step as the owner, and orphans recreated by a stale-cache reconcile are garbage-collected once watch and reconcile work drains (`Gc`). | Background versus foreground ordering among dependents. |
 | **`kube-runtime` scheduler** | A set of pending keys per kind (duplicates collapse). A key absent from the reflector yields `ObjectNotFound`. The spec-change filter for Gateway API kinds. `owns` for the dataplane Service, written by hand in the harness. | Concurrent reconciles of different keys, backoff timing. `watches` with `registry::cache_then`, which runs the cache reconcile for a Secret, ConfigMap, or EndpointSlice inside the watch mapper before it enqueues the dependent. **Required before the Secret and ConfigMap scenarios.** |
 | **Reconcile execution** | One reconcile runs to completion as a single step. | Interleavings at `.await` points and between threads inside the store. |
 | **Event bus** | Every subscriber receives every event, in order. Delivery to different subscribers is independent. | Overflow of the broadcast channel. Production handles `Lagged` by reconciling every object of the kind. |
@@ -221,7 +226,7 @@ This table is the written form of Gap 4. Each row is an assumption that the harn
 ### 3.4 Exploration
 
 - **State.** The model API server, the per-kind scheduler state, and a deep copy of the `ConfigStore`.
-- **State identity.** A state is identified by a 128-bit digest. The digest and the observable use different normalisations, and they must not be confused. The observable drops versions, because a user does not care about them. The digest must keep every relationship that can change future behaviour, including which cached or queued object versions are older than the server's. Absolute version numbers would make every state unique, so versions are renumbered by rank across the server's objects, the reflector caches, and the queued watch events before hashing. The proof of concept drops versions from the digest as well (Section 2.4).
+- **State identity.** A state is identified by a 128-bit digest. The digest and the observable use different normalisations, and they must not be confused. The observable drops versions, because a user does not care about them. The digest must keep every relationship that can change future behaviour, including which cached or queued object versions are older than the server's, and UID incarnation counters for user-creatable keys while `user_budget > 0` so states whose next create would assign different UIDs stay distinct. Counters for controller-created keys (provisioned Deployment, Service, and PodDisruptionBudget) are omitted because a present object already carries its UID and an absent provisioned object can only return under a Gateway whose UID is hashed; a Phase 2 scenario that deletes and recreates a provisioned object under the same Gateway (such as Service replacement) must include those counters as well. Absolute version numbers would make every state unique, so versions are renumbered by rank across the server's objects, the reflector caches, and the queued watch events before hashing. The proof of concept drops versions from the digest as well (Section 2.4).
 - **Search.** Depth-first with an explicit stack. Each step forks the state, applies the step, and records the edge. Breadth-first search was tried first and exhausted memory, because the frontier holds full states.
 - **Runtime.** A single-threaded `tokio` runtime with paused time. No sleeps, no real network, no ports.
 - **Counterexample.** When a resting place fails, a breadth-first pass over the recorded graph yields the shortest path from the initial state. The failure message prints the steps, the observable reached, and the oracle's observable.
@@ -274,6 +279,8 @@ The fix routes both paths through one function that removes the Gateway and publ
 
 ### 4.2 Search Size After the Fix
 
+**Phase 0 (proof of concept, weak check):**
+
 | Start | User budget | States | Transitions | Resting places | Result | Time (debug) | Time (optimised) |
 |:---|:---:|---:|---:|:---:|:---|---:|---:|
 | Empty cluster | 1 | 73 | 167 | 4 | All converge | not measured | not measured |
@@ -282,12 +289,20 @@ The fix routes both paths through one function that removes the Gateway and publ
 | Settled world | 2 | over 1.5 million | not completed | not completed | **No verdict** (stopped after about 22 minutes) | | |
 | Empty cluster | 3 | over 500,000 | not completed | not completed | **No verdict** (stopped) | | |
 
+**Phase 1 (sound tier: rank-ordered `resourceVersion` digest, full observable, clean oracle, `SyncParents` & `Gc`):**
+
+| Start | User budget | States | Transitions | Resting places | Result | Time (debug) | Time (optimised) |
+|:---|:---:|---:|---:|:---:|:---|---:|---:|
+| Empty cluster | 1 | 86 | 200 | 4 | All converge | 0.39 s | 0.07 s |
+| Settled world | 1 | 2,114 | 7,020 | 4 | All converge | 5.43 s | 0.83 s |
+| Empty cluster | 2 | 50,677 | 178,326 | 8 | All converge | not measured | 23.89 s |
+
 Two conclusions follow.
 
 - **The smallest bound is already useful.** The bug appeared at budget 1. This matches the common experience with model checking that most defects have short counterexamples.
 - **The search does not scale by raising the budget.** Each extra user action multiplied the state count by a factor between 30 and more than 1,000. Wider coverage must come from more small scenarios and from state-space reduction, not from a larger bound on one scenario.
 
-State counts will change once the digest keeps version order (Section 2.4). The table will be measured again in Phase 1.
+State counts increased modestly over the proof of concept because the digest preserves per-object `resourceVersion` ordering across server, caches, watch streams, `config_map_rvs`, and `pending_lkg_cleanups`, and because `Gc` and `SyncParents` are explicitly explored; empty-cluster `MODEL_BUDGET=2` still finishes in under 24 s optimised, and all budget-1 scenarios finish in ~21 s total in debug mode.
 
 ### 4.3 Experiments Prompted by Review
 
@@ -374,7 +389,7 @@ After Phase 3 the binary, the prune, and the harness read these descriptors from
 | Phase | Scope | Key Verification |
 |:---|:---|:---|
 | **0. Proof of concept (done, on a branch)** | Harness for Gateway, TCPRoute, and Service. Fix for #49 with its unit test. | Search fails on `main` with the 10-step trace and passes with the fix. `cargo fmt`, `cargo clippy -D warnings`, and the full workspace test suite pass on the branch. |
-| **1. Land a sound tier** | Merge the fix for #49 and the harness, split into a module tree (model API server, scheduler, explorer, checker, scenarios). Close every row of Section 2.4: termination check, full observable, clean oracle input, version order in the digest, faithful no-op writes. Fix the leftover route status that the clean oracle exposes (Section 8, decision 1). Exclude the model from coverage builds. | The gates of Section 6.1 hold. Section 4.2 is measured again. The settled world passes with the clean oracle after the status fix and fails without it. |
+| **1. Land a sound tier (done)** | Merge the fix for #49 and the harness, split into a module tree (model API server, scheduler, explorer, checker, scenarios). Close every row of Section 2.4: termination check, full observable, clean oracle input, version order in the digest, faithful no-op writes. Fix the leftover route status that the clean oracle exposes (Section 8, decision 1). Exclude the model from coverage builds. | The gates of Section 6.1 hold. Section 4.2 is measured again. The settled world passes with the clean oracle after the status fix and fails without it. |
 | **2. Widen the world** | Model subresource isolation, `generation`, and `cache_then` watches (Section 3.3). Scenarios for HTTPRoute with hostname intersection, a route with two parents, ListenerSet, ReferenceGrant with a cross-namespace backend, Secret with a TLS listener, BackendTLSPolicy with a ConfigMap, and Namespace label selection. Dedicated scenarios for `Restart`, `Fault`, and `Prune` under the fault budget. If #47 has merged, a Gateway under a deleted class with and without an owned Deployment (Section 2.3). | Each scenario passes at user budget 1 from the empty and the settled start. The two findings of Section 4.4 are found by the model before their fixes and pass after. Any counterexample is filed as an issue and fixed test-first. |
 | **3. Seams in production code** | One descriptor table in the library for the binary, the prune, and the harness (Section 6.3). Split Gateway reconcile as decided in Section 8, decision 3. Inject a clock into the compile loop and the Programmed grace logic. | No behaviour change: conformance report unchanged for all five profiles. The harness no longer restates any wiring. New unit tests call the two pure Gateway functions directly. |
 | **4. Stronger properties and a larger reach** | Declarative properties that the oracle cannot judge (for example: status entries of other controllers survive every write, no store entry refers to a parent that is absent from the store, and the compiled config equals the compile of a fresh store). Each API call inside a reconcile becomes a step. State-space reduction as decided in Section 8, decision 6. | A seeded defect for each property is detected. Settled world at budget 2 completes inside the deep tier. Reduced and full searches agree at budget 1. |

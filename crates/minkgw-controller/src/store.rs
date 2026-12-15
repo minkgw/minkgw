@@ -92,6 +92,10 @@ pub struct ConfigStore {
     pub cm_synced: AtomicBool,
     /// Initial Secret cache settled in Stage 0 (including `minkgw-tls-policy-lkg`).
     pub secret_synced: AtomicBool,
+    /// Whether route status cleanup holds until initial Gateway and ListenerSet passes finish.
+    pub parent_sync_gated: AtomicBool,
+    /// Initial Gateway and ListenerSet passes settled (Stages 1 and 2).
+    pub parents_synced: AtomicBool,
     /// Gateways whose class policy is currently `Unresolved`: StreamConfig holds
     /// real snapshot pushes until resolved and notified via `withheld_notify`.
     pub withheld_gateways: DashMap<NamespacedName, ()>,
@@ -143,6 +147,8 @@ pub enum Event {
     GatewayClass(String),
     /// Initial ConfigMap & Secret caches settled so GatewayClasses can evaluate parametersRef.
     PolicyInputsSynced,
+    /// Initial Gateway & ListenerSet passes settled so routes can clean up stale parents.
+    ParentsSynced,
     /// A Gateway's store state (listeners, TLS) changed or the Gateway was removed.
     Gateway(NamespacedName),
     /// A ListenerSet's state changed or it was removed; `parent` is its Gateway.
@@ -268,6 +274,8 @@ impl ConfigStore {
             policy_sync_gated: AtomicBool::new(false),
             cm_synced: AtomicBool::new(false),
             secret_synced: AtomicBool::new(false),
+            parent_sync_gated: AtomicBool::new(false),
+            parents_synced: AtomicBool::new(false),
             withheld_gateways: DashMap::new(),
             withheld_notify: Notify::new(),
             pending_lkg_cleanups: DashMap::new(),
@@ -428,6 +436,15 @@ impl ConfigStore {
     /// Evict a Gateway and all derived state/metrics from the store.
     /// Returns true if an entry in `self.gateways` was removed.
     pub fn evict_gateway(&self, key: &NamespacedName) -> bool {
+        self.evict_gateway_inner(key, true)
+    }
+
+    #[cfg(all(test, not(coverage)))]
+    pub(crate) fn evict_gateway_omit_event(&self, key: &NamespacedName) -> bool {
+        self.evict_gateway_inner(key, false)
+    }
+
+    fn evict_gateway_inner(&self, key: &NamespacedName, publish_gateway_event: bool) -> bool {
         self.gateway_tls.remove(key);
         self.static_address_conflicts.remove(key);
         self.service_replacements.remove(key);
@@ -446,7 +463,9 @@ impl ConfigStore {
                 if !old_auth.is_empty() {
                     self.publish(Event::AuthBackends(old_auth));
                 }
-                self.publish(Event::Gateway(key.clone()));
+                if publish_gateway_event {
+                    self.publish(Event::Gateway(key.clone()));
+                }
                 true
             }
             None => false,
@@ -515,6 +534,27 @@ impl ConfigStore {
         self.secret_synced.store(true, Ordering::Release);
         if self.policy_sync_gated.load(Ordering::Acquire) {
             self.publish(Event::PolicyInputsSynced);
+        }
+    }
+
+    /// Enable the cold-cache startup gate for route parent status cleanup.
+    pub fn enable_parent_sync_gate(&self) {
+        self.parent_sync_gated.store(true, Ordering::Release);
+    }
+
+    /// True when initial Gateway and ListenerSet passes have settled (or the
+    /// gate is disabled in unit tests).
+    pub fn parents_synced(&self) -> bool {
+        !self.parent_sync_gated.load(Ordering::Acquire)
+            || self.parents_synced.load(Ordering::Acquire)
+    }
+
+    /// Mark Stage 1+2 parent caches (`Gateway`, `ListenerSet`) synced and wake
+    /// routes so any route reconciled before parents loaded can clean up stale status.
+    pub fn mark_parents_synced(&self) {
+        self.parents_synced.store(true, Ordering::Release);
+        if self.parent_sync_gated.load(Ordering::Acquire) {
+            self.publish(Event::ParentsSynced);
         }
     }
 
@@ -920,6 +960,900 @@ impl ConfigStore {
         }
 
         false
+    }
+}
+
+#[cfg(all(test, not(coverage)))]
+fn model_map<K: Eq + std::hash::Hash, V>() -> DashMap<K, V> {
+    DashMap::with_capacity_and_shard_amount(0, 2)
+}
+
+#[cfg(all(test, not(coverage)))]
+fn clone_model_map<K: Eq + std::hash::Hash + Clone, V: Clone>(
+    src: &DashMap<K, V>,
+) -> DashMap<K, V> {
+    if src.is_empty() {
+        return model_map();
+    }
+    let out = DashMap::with_capacity_and_shard_amount(src.len(), 2);
+    for entry in src.iter() {
+        out.insert(entry.key().clone(), entry.value().clone());
+    }
+    out
+}
+
+#[cfg(all(test, not(coverage)))]
+fn dump_ord_map<K, V>(out: &mut String, label: &str, m: &DashMap<K, V>)
+where
+    K: Eq + std::hash::Hash + Ord + fmt::Debug + Clone,
+    V: fmt::Debug + Clone,
+{
+    if m.is_empty() {
+        return;
+    }
+    let mut entries: Vec<(K, V)> = m
+        .iter()
+        .map(|e| (e.key().clone(), e.value().clone()))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    out.push_str(&format!("{label}: {entries:?}\n"));
+}
+
+#[cfg(all(test, not(coverage)))]
+struct HashWriter<'a, H>(&'a mut H);
+
+#[cfg(all(test, not(coverage)))]
+impl<H: std::hash::Hasher> std::fmt::Write for HashWriter<'_, H> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.write(s.as_bytes());
+        Ok(())
+    }
+}
+
+#[cfg(all(test, not(coverage)))]
+fn hash_ord_map<K, V>(label: &str, m: &DashMap<K, V>, h: &mut impl std::hash::Hasher)
+where
+    K: Eq + std::hash::Hash + Ord + fmt::Debug + Clone + std::hash::Hash,
+    V: fmt::Debug,
+{
+    use std::fmt::Write as _;
+    use std::hash::Hash;
+
+    if m.is_empty() {
+        return;
+    }
+    let mut keys: Vec<K> = m.iter().map(|e| e.key().clone()).collect();
+    keys.sort();
+    label.hash(h);
+    keys.len().hash(h);
+    for k in &keys {
+        k.hash(h);
+        if let Some(v) = m.get(k) {
+            let _ = write!(HashWriter(h), "{:?}", v.value());
+            0xffu8.hash(h);
+        }
+    }
+}
+
+#[cfg(all(test, not(coverage)))]
+fn dump_service_key_map<V>(out: &mut String, label: &str, m: &DashMap<ServiceKey, V>)
+where
+    V: fmt::Debug + Clone,
+{
+    if m.is_empty() {
+        return;
+    }
+    let mut entries: Vec<(ServiceKey, V)> = m
+        .iter()
+        .map(|e| (e.key().clone(), e.value().clone()))
+        .collect();
+    entries.sort_by(|a, b| {
+        (&a.0.namespace, &a.0.name, a.0.port).cmp(&(&b.0.namespace, &b.0.name, b.0.port))
+    });
+    out.push_str(&format!("{label}: {entries:?}\n"));
+}
+
+#[cfg(all(test, not(coverage)))]
+fn hash_service_key_map<V>(label: &str, m: &DashMap<ServiceKey, V>, h: &mut impl std::hash::Hasher)
+where
+    V: fmt::Debug,
+{
+    use std::fmt::Write as _;
+    use std::hash::Hash;
+
+    if m.is_empty() {
+        return;
+    }
+    let mut keys: Vec<ServiceKey> = m.iter().map(|e| e.key().clone()).collect();
+    keys.sort_by(|a, b| (&a.namespace, &a.name, a.port).cmp(&(&b.namespace, &b.name, b.port)));
+    label.hash(h);
+    keys.len().hash(h);
+    for k in &keys {
+        k.hash(h);
+        if let Some(v) = m.get(k) {
+            let _ = write!(HashWriter(h), "{:?}", v.value());
+            0xffu8.hash(h);
+        }
+    }
+}
+
+#[cfg(all(test, not(coverage)))]
+fn format_redacted_gc(gc: &GatewayClassState) -> String {
+    let policy_str = match &gc.policy_state {
+        GatewayClassPolicyState::Default => "Default".to_string(),
+        GatewayClassPolicyState::Active {
+            policy,
+            cm_namespace,
+            cm_name,
+            cm_rv: _,
+        } => format!(
+            "Active {{ policy: {policy:?}, cm_namespace: {cm_namespace:?}, cm_name: {cm_name:?}, cm_rv: \"<rv>\" }}"
+        ),
+        GatewayClassPolicyState::Retained {
+            policy,
+            cm_rv,
+            enforce_digest,
+            audit_digest,
+            reason,
+            message,
+        } => {
+            let rv = cm_rv.as_ref().map(|_| "<rv>");
+            format!(
+                "Retained {{ policy: {policy:?}, cm_rv: {rv:?}, enforce_digest: {enforce_digest:?}, audit_digest: {audit_digest:?}, reason: {reason:?}, message: {message:?} }}"
+            )
+        }
+        GatewayClassPolicyState::Unresolved {
+            reason,
+            message,
+            pre_sync,
+        } => format!(
+            "Unresolved {{ reason: {reason:?}, message: {message:?}, pre_sync: {pre_sync:?} }}"
+        ),
+    };
+    format!(
+        "GatewayClassState {{ accepted: {}, generation: {}, deleted: {}, policy_state: {policy_str} }}",
+        gc.accepted, gc.generation, gc.deleted
+    )
+}
+
+#[cfg(all(test, not(coverage)))]
+impl ConfigStore {
+    pub(crate) fn new_for_model() -> Self {
+        Self {
+            gateway_classes: model_map(),
+            gateways: model_map(),
+            listener_sets: model_map(),
+            http_routes: model_map(),
+            grpc_routes: model_map(),
+            tls_routes: model_map(),
+            tcp_routes: model_map(),
+            udp_routes: model_map(),
+            reference_grants: model_map(),
+            endpoints: model_map(),
+            backend_tls_policies: model_map(),
+            secrets: model_map(),
+            secret_invalid_utf8_keys: model_map(),
+            config_maps: model_map(),
+            config_map_rvs: model_map(),
+            gateway_tls: model_map(),
+            service_port_map: model_map(),
+            service_app_protocols: model_map(),
+            service_port_names: model_map(),
+            namespace_labels: model_map(),
+            compiled_version: AtomicU64::new(0),
+            compiled_fingerprint: AtomicU64::new(0),
+            compile_requested: AtomicU64::new(0),
+            compile_completed_tx: watch::channel(0).0,
+            compiled_gateway_fingerprints: model_map(),
+            compiled_gateway_policy_digests: model_map(),
+            superseded_slices: model_map(),
+            data_plane_applied: model_map(),
+            service_ready_pods: model_map(),
+            endpointslice_service: model_map(),
+            gateway_dataplane_service: model_map(),
+            provisioned_gateways: model_map(),
+            policy_sync_gated: AtomicBool::new(false),
+            cm_synced: AtomicBool::new(false),
+            secret_synced: AtomicBool::new(false),
+            parent_sync_gated: AtomicBool::new(false),
+            parents_synced: AtomicBool::new(false),
+            withheld_gateways: model_map(),
+            withheld_notify: Notify::new(),
+            pending_lkg_cleanups: model_map(),
+            change_notify: Notify::new(),
+            dirty: AtomicBool::new(true),
+            event_seq: AtomicU64::new(0),
+            event_publish_lock: std::sync::Mutex::new(()),
+            events: broadcast::channel(64).0,
+            static_address_conflicts: model_map(),
+            service_replacements: model_map(),
+        }
+    }
+
+    pub(crate) fn fork_for_model(&self) -> Self {
+        let Self {
+            gateway_classes,
+            gateways,
+            listener_sets,
+            http_routes,
+            grpc_routes,
+            tls_routes,
+            tcp_routes,
+            udp_routes,
+            reference_grants,
+            endpoints,
+            backend_tls_policies,
+            secrets,
+            secret_invalid_utf8_keys,
+            config_maps,
+            config_map_rvs,
+            gateway_tls,
+            service_port_map,
+            service_app_protocols,
+            service_port_names,
+            namespace_labels,
+            compiled_version,
+            compiled_fingerprint,
+            compile_requested,
+            compile_completed_tx: _,
+            compiled_gateway_fingerprints,
+            compiled_gateway_policy_digests,
+            superseded_slices,
+            data_plane_applied,
+            service_ready_pods,
+            endpointslice_service,
+            gateway_dataplane_service,
+            provisioned_gateways,
+            policy_sync_gated,
+            cm_synced,
+            secret_synced,
+            parent_sync_gated,
+            parents_synced,
+            withheld_gateways,
+            withheld_notify: _,
+            pending_lkg_cleanups,
+            change_notify: _,
+            dirty,
+            event_seq: _,
+            event_publish_lock: _,
+            events: _,
+            static_address_conflicts,
+            service_replacements,
+        } = self;
+
+        Self {
+            gateway_classes: clone_model_map(gateway_classes),
+            gateways: clone_model_map(gateways),
+            listener_sets: clone_model_map(listener_sets),
+            http_routes: clone_model_map(http_routes),
+            grpc_routes: clone_model_map(grpc_routes),
+            tls_routes: clone_model_map(tls_routes),
+            tcp_routes: clone_model_map(tcp_routes),
+            udp_routes: clone_model_map(udp_routes),
+            reference_grants: clone_model_map(reference_grants),
+            endpoints: clone_model_map(endpoints),
+            backend_tls_policies: clone_model_map(backend_tls_policies),
+            secrets: clone_model_map(secrets),
+            secret_invalid_utf8_keys: clone_model_map(secret_invalid_utf8_keys),
+            config_maps: clone_model_map(config_maps),
+            config_map_rvs: clone_model_map(config_map_rvs),
+            gateway_tls: clone_model_map(gateway_tls),
+            service_port_map: clone_model_map(service_port_map),
+            service_app_protocols: clone_model_map(service_app_protocols),
+            service_port_names: clone_model_map(service_port_names),
+            namespace_labels: clone_model_map(namespace_labels),
+            compiled_version: AtomicU64::new(compiled_version.load(Ordering::Relaxed)),
+            compiled_fingerprint: AtomicU64::new(compiled_fingerprint.load(Ordering::Relaxed)),
+            compile_requested: AtomicU64::new(compile_requested.load(Ordering::Relaxed)),
+            compile_completed_tx: watch::channel(0).0,
+            compiled_gateway_fingerprints: clone_model_map(compiled_gateway_fingerprints),
+            compiled_gateway_policy_digests: clone_model_map(compiled_gateway_policy_digests),
+            superseded_slices: clone_model_map(superseded_slices),
+            data_plane_applied: clone_model_map(data_plane_applied),
+            service_ready_pods: clone_model_map(service_ready_pods),
+            endpointslice_service: clone_model_map(endpointslice_service),
+            gateway_dataplane_service: clone_model_map(gateway_dataplane_service),
+            provisioned_gateways: clone_model_map(provisioned_gateways),
+            policy_sync_gated: AtomicBool::new(policy_sync_gated.load(Ordering::Relaxed)),
+            cm_synced: AtomicBool::new(cm_synced.load(Ordering::Relaxed)),
+            secret_synced: AtomicBool::new(secret_synced.load(Ordering::Relaxed)),
+            parent_sync_gated: AtomicBool::new(parent_sync_gated.load(Ordering::Relaxed)),
+            parents_synced: AtomicBool::new(parents_synced.load(Ordering::Relaxed)),
+            withheld_gateways: clone_model_map(withheld_gateways),
+            withheld_notify: Notify::new(),
+            pending_lkg_cleanups: clone_model_map(pending_lkg_cleanups),
+            change_notify: Notify::new(),
+            dirty: AtomicBool::new(dirty.load(Ordering::Relaxed)),
+            event_seq: AtomicU64::new(0),
+            event_publish_lock: std::sync::Mutex::new(()),
+            events: broadcast::channel(64).0,
+            static_address_conflicts: clone_model_map(static_address_conflicts),
+            service_replacements: clone_model_map(service_replacements),
+        }
+    }
+
+    pub(crate) fn canonical_dump_for_model(&self) -> String {
+        use std::collections::BTreeMap;
+
+        let Self {
+            gateway_classes,
+            gateways,
+            listener_sets,
+            http_routes,
+            grpc_routes,
+            tls_routes,
+            tcp_routes,
+            udp_routes,
+            reference_grants,
+            endpoints,
+            backend_tls_policies,
+            secrets,
+            secret_invalid_utf8_keys,
+            config_maps,
+            config_map_rvs,
+            gateway_tls,
+            service_port_map,
+            service_app_protocols,
+            service_port_names,
+            namespace_labels,
+            compiled_version,
+            compiled_fingerprint,
+            compile_requested,
+            compile_completed_tx,
+            compiled_gateway_fingerprints,
+            compiled_gateway_policy_digests,
+            superseded_slices,
+            data_plane_applied,
+            service_ready_pods,
+            endpointslice_service,
+            gateway_dataplane_service,
+            provisioned_gateways,
+            policy_sync_gated,
+            cm_synced,
+            secret_synced,
+            parent_sync_gated,
+            parents_synced,
+            withheld_gateways,
+            withheld_notify,
+            pending_lkg_cleanups,
+            change_notify,
+            dirty,
+            event_seq,
+            event_publish_lock,
+            events,
+            static_address_conflicts,
+            service_replacements,
+        } = self;
+
+        let _ = (
+            compiled_version,
+            compiled_fingerprint,
+            compile_requested,
+            compile_completed_tx,
+            policy_sync_gated,
+            cm_synced,
+            secret_synced,
+            parent_sync_gated,
+            parents_synced,
+            withheld_notify,
+            change_notify,
+            dirty,
+            event_seq,
+            event_publish_lock,
+            events,
+        );
+
+        let mut out = String::new();
+        if !gateway_classes.is_empty() {
+            let mut entries: Vec<(String, String)> = gateway_classes
+                .iter()
+                .map(|e| (e.key().clone(), format_redacted_gc(e.value())))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            out.push_str(&format!("gateway_classes: {entries:?}\n"));
+        }
+        dump_ord_map(&mut out, "gateways", gateways);
+        dump_ord_map(&mut out, "listener_sets", listener_sets);
+        dump_ord_map(&mut out, "http_routes", http_routes);
+        dump_ord_map(&mut out, "grpc_routes", grpc_routes);
+        dump_ord_map(&mut out, "tls_routes", tls_routes);
+        dump_ord_map(&mut out, "tcp_routes", tcp_routes);
+        dump_ord_map(&mut out, "udp_routes", udp_routes);
+        dump_ord_map(&mut out, "reference_grants", reference_grants);
+        dump_service_key_map(&mut out, "endpoints", endpoints);
+        dump_ord_map(&mut out, "backend_tls_policies", backend_tls_policies);
+
+        for (label, map) in [("secrets", secrets), ("config_maps", config_maps)] {
+            if !map.is_empty() {
+                let mut entries: Vec<(NamespacedName, BTreeMap<String, String>)> = map
+                    .iter()
+                    .map(|e| {
+                        let data: BTreeMap<String, String> = e
+                            .value()
+                            .data
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        (e.key().clone(), data)
+                    })
+                    .collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                out.push_str(&format!("{label}: {entries:?}\n"));
+            }
+        }
+        if !secret_invalid_utf8_keys.is_empty() {
+            let mut entries: Vec<(NamespacedName, Vec<String>)> = secret_invalid_utf8_keys
+                .iter()
+                .map(|e| {
+                    let mut keys: Vec<String> = e.value().iter().cloned().collect();
+                    keys.sort();
+                    (e.key().clone(), keys)
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            out.push_str(&format!("secret_invalid_utf8_keys: {entries:?}\n"));
+        }
+        if !config_map_rvs.is_empty() {
+            let mut entries: Vec<(NamespacedName, &str)> = config_map_rvs
+                .iter()
+                .map(|e| (e.key().clone(), "<rv>"))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            out.push_str(&format!("config_map_rvs: {entries:?}\n"));
+        }
+        if !gateway_tls.is_empty() {
+            let mut entries: Vec<_> = gateway_tls
+                .iter()
+                .map(|e| {
+                    let v = e.value();
+                    let per_port: BTreeMap<u16, ClientValidationOutcome> = v
+                        .frontend_per_port
+                        .iter()
+                        .map(|(&p, o)| (p, o.clone()))
+                        .collect();
+                    (
+                        e.key().clone(),
+                        (
+                            v.frontend_default.clone(),
+                            per_port,
+                            v.backend_client_cert_ref.clone(),
+                            v.backend_client_cert_blocked,
+                        ),
+                    )
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            out.push_str(&format!("gateway_tls: {entries:?}\n"));
+        }
+
+        dump_service_key_map(&mut out, "service_port_map", service_port_map);
+        dump_service_key_map(&mut out, "service_app_protocols", service_app_protocols);
+        dump_service_key_map(&mut out, "service_port_names", service_port_names);
+        dump_ord_map(&mut out, "namespace_labels", namespace_labels);
+        dump_ord_map(
+            &mut out,
+            "compiled_gateway_fingerprints",
+            compiled_gateway_fingerprints,
+        );
+        dump_ord_map(
+            &mut out,
+            "compiled_gateway_policy_digests",
+            compiled_gateway_policy_digests,
+        );
+        if !superseded_slices.is_empty() {
+            let mut entries: Vec<(NamespacedName, Vec<u64>)> = superseded_slices
+                .iter()
+                .map(|e| {
+                    let fps: Vec<u64> = e.value().iter().map(|(fp, _)| *fp).collect();
+                    (e.key().clone(), fps)
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            out.push_str(&format!("superseded_slices: {entries:?}\n"));
+        }
+        dump_ord_map(&mut out, "data_plane_applied", data_plane_applied);
+        if !service_ready_pods.is_empty() {
+            let mut entries: Vec<_> = service_ready_pods
+                .iter()
+                .map(|e| {
+                    let sorted_eps: BTreeMap<String, Vec<String>> = e
+                        .value()
+                        .iter()
+                        .map(|(ep, pods)| {
+                            let mut pods = pods.clone();
+                            pods.sort();
+                            (ep.clone(), pods)
+                        })
+                        .collect();
+                    (e.key().clone(), sorted_eps)
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            out.push_str(&format!("service_ready_pods: {entries:?}\n"));
+        }
+        dump_ord_map(&mut out, "endpointslice_service", endpointslice_service);
+        dump_ord_map(
+            &mut out,
+            "gateway_dataplane_service",
+            gateway_dataplane_service,
+        );
+        dump_ord_map(&mut out, "provisioned_gateways", provisioned_gateways);
+        dump_ord_map(&mut out, "withheld_gateways", withheld_gateways);
+        if !pending_lkg_cleanups.is_empty() {
+            let mut entries: Vec<(String, String, Option<Vec<u8>>, bool)> = pending_lkg_cleanups
+                .iter()
+                .map(|e| {
+                    let v = e.value();
+                    (
+                        e.key().clone(),
+                        v.lkg_namespace.clone(),
+                        v.expected_bytes.clone(),
+                        v.observed_secret_rv.is_some(),
+                    )
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            out.push_str(&format!("pending_lkg_cleanups: {entries:?}\n"));
+        }
+        dump_ord_map(
+            &mut out,
+            "static_address_conflicts",
+            static_address_conflicts,
+        );
+        if !service_replacements.is_empty() {
+            let mut entries: Vec<(NamespacedName, String)> = service_replacements
+                .iter()
+                .map(|e| (e.key().clone(), e.value().canonical_summary()))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            out.push_str(&format!("service_replacements: {entries:?}\n"));
+        }
+        out
+    }
+
+    pub(crate) fn hash_for_model(
+        &self,
+        rv_ranks: &HashMap<(String, String, String), Vec<u64>>,
+        h: &mut impl std::hash::Hasher,
+    ) {
+        use std::collections::BTreeMap;
+        use std::hash::Hash;
+
+        let Self {
+            gateway_classes,
+            gateways,
+            listener_sets,
+            http_routes,
+            grpc_routes,
+            tls_routes,
+            tcp_routes,
+            udp_routes,
+            reference_grants,
+            endpoints,
+            backend_tls_policies,
+            secrets,
+            secret_invalid_utf8_keys,
+            config_maps,
+            config_map_rvs,
+            gateway_tls,
+            service_port_map,
+            service_app_protocols,
+            service_port_names,
+            namespace_labels,
+            compiled_version,
+            compiled_fingerprint,
+            compile_requested,
+            compile_completed_tx,
+            compiled_gateway_fingerprints,
+            compiled_gateway_policy_digests,
+            superseded_slices,
+            data_plane_applied,
+            service_ready_pods,
+            endpointslice_service,
+            gateway_dataplane_service,
+            provisioned_gateways,
+            policy_sync_gated,
+            cm_synced,
+            secret_synced,
+            parent_sync_gated,
+            parents_synced,
+            withheld_gateways,
+            withheld_notify,
+            pending_lkg_cleanups,
+            change_notify,
+            dirty,
+            event_seq,
+            event_publish_lock,
+            events,
+            static_address_conflicts,
+            service_replacements,
+        } = self;
+
+        let _ = (
+            compiled_version,
+            compiled_fingerprint,
+            compile_requested,
+            compile_completed_tx,
+            withheld_notify,
+            change_notify,
+            dirty,
+            event_seq,
+            event_publish_lock,
+            events,
+        );
+
+        policy_sync_gated.load(Ordering::Relaxed).hash(h);
+        cm_synced.load(Ordering::Relaxed).hash(h);
+        secret_synced.load(Ordering::Relaxed).hash(h);
+        parent_sync_gated.load(Ordering::Relaxed).hash(h);
+        parents_synced.load(Ordering::Relaxed).hash(h);
+
+        if !gateway_classes.is_empty() {
+            "gateway_classes".hash(h);
+            let mut entries: Vec<(String, GatewayClassState)> = gateway_classes
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.len().hash(h);
+            for (k, gc) in entries {
+                k.hash(h);
+                gc.accepted.hash(h);
+                gc.generation.hash(h);
+                gc.deleted.hash(h);
+                match &gc.policy_state {
+                    GatewayClassPolicyState::Default => 0u8.hash(h),
+                    GatewayClassPolicyState::Active {
+                        policy,
+                        cm_namespace,
+                        cm_name,
+                        cm_rv,
+                    } => {
+                        use std::fmt::Write as _;
+                        1u8.hash(h);
+                        let _ = write!(HashWriter(h), "{policy:?}");
+                        0xffu8.hash(h);
+                        cm_namespace.hash(h);
+                        cm_name.hash(h);
+                        let obj_key = (
+                            "configmaps".to_string(),
+                            cm_namespace.clone(),
+                            cm_name.clone(),
+                        );
+                        if let Some(rank) = cm_rv.parse::<u64>().ok().and_then(|n| {
+                            rv_ranks
+                                .get(&obj_key)
+                                .and_then(|ranks| ranks.iter().position(|&x| x == n))
+                                .map(|i| i + 1)
+                        }) {
+                            (0u8, rank).hash(h);
+                        } else {
+                            (1u8, cm_rv).hash(h);
+                        }
+                    }
+                    GatewayClassPolicyState::Retained {
+                        policy,
+                        cm_rv,
+                        enforce_digest,
+                        audit_digest,
+                        reason,
+                        message,
+                    } => {
+                        use std::fmt::Write as _;
+                        2u8.hash(h);
+                        let _ = write!(HashWriter(h), "{policy:?}");
+                        0xffu8.hash(h);
+                        cm_rv.is_some().hash(h);
+                        enforce_digest.hash(h);
+                        audit_digest.hash(h);
+                        reason.hash(h);
+                        message.hash(h);
+                    }
+                    GatewayClassPolicyState::Unresolved {
+                        reason,
+                        message,
+                        pre_sync,
+                    } => {
+                        3u8.hash(h);
+                        reason.hash(h);
+                        message.hash(h);
+                        pre_sync.hash(h);
+                    }
+                }
+            }
+        }
+
+        hash_ord_map("gateways", gateways, h);
+        hash_ord_map("listener_sets", listener_sets, h);
+        hash_ord_map("http_routes", http_routes, h);
+        hash_ord_map("grpc_routes", grpc_routes, h);
+        hash_ord_map("tls_routes", tls_routes, h);
+        hash_ord_map("tcp_routes", tcp_routes, h);
+        hash_ord_map("udp_routes", udp_routes, h);
+        hash_ord_map("reference_grants", reference_grants, h);
+        hash_service_key_map("endpoints", endpoints, h);
+        hash_ord_map("backend_tls_policies", backend_tls_policies, h);
+
+        for (label, map) in [("secrets", secrets), ("config_maps", config_maps)] {
+            if !map.is_empty() {
+                label.hash(h);
+                let mut entries: Vec<(NamespacedName, BTreeMap<String, String>)> = map
+                    .iter()
+                    .map(|e| {
+                        let data: BTreeMap<String, String> = e
+                            .value()
+                            .data
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        (e.key().clone(), data)
+                    })
+                    .collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                entries.hash(h);
+            }
+        }
+        if !secret_invalid_utf8_keys.is_empty() {
+            "secret_invalid_utf8_keys".hash(h);
+            let mut entries: Vec<(NamespacedName, Vec<String>)> = secret_invalid_utf8_keys
+                .iter()
+                .map(|e| {
+                    let mut keys: Vec<String> = e.value().iter().cloned().collect();
+                    keys.sort();
+                    (e.key().clone(), keys)
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.hash(h);
+        }
+        if !config_map_rvs.is_empty() {
+            "config_map_rvs".hash(h);
+            let mut entries: Vec<(NamespacedName, String)> = config_map_rvs
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.len().hash(h);
+            for (k, rv) in entries {
+                k.hash(h);
+                let obj_key = (
+                    "configmaps".to_string(),
+                    k.namespace.clone(),
+                    k.name.clone(),
+                );
+                if let Some(rank) = rv.parse::<u64>().ok().and_then(|n| {
+                    rv_ranks
+                        .get(&obj_key)
+                        .and_then(|ranks| ranks.iter().position(|&x| x == n))
+                        .map(|i| i + 1)
+                }) {
+                    (0u8, rank).hash(h);
+                } else {
+                    (1u8, rv).hash(h);
+                }
+            }
+        }
+        if !gateway_tls.is_empty() {
+            use std::fmt::Write as _;
+
+            "gateway_tls".hash(h);
+            let mut keys: Vec<NamespacedName> =
+                gateway_tls.iter().map(|e| e.key().clone()).collect();
+            keys.sort();
+            keys.len().hash(h);
+            for k in &keys {
+                k.hash(h);
+                if let Some(entry) = gateway_tls.get(k) {
+                    let v = entry.value();
+                    let per_port: BTreeMap<u16, &ClientValidationOutcome> =
+                        v.frontend_per_port.iter().map(|(&p, o)| (p, o)).collect();
+                    let _ = write!(
+                        HashWriter(h),
+                        "{:?}|{per_port:?}|{:?}|{}",
+                        v.frontend_default,
+                        v.backend_client_cert_ref,
+                        v.backend_client_cert_blocked
+                    );
+                    0xffu8.hash(h);
+                }
+            }
+        }
+
+        hash_service_key_map("service_port_map", service_port_map, h);
+        hash_service_key_map("service_app_protocols", service_app_protocols, h);
+        hash_service_key_map("service_port_names", service_port_names, h);
+        hash_ord_map("namespace_labels", namespace_labels, h);
+        hash_ord_map(
+            "compiled_gateway_fingerprints",
+            compiled_gateway_fingerprints,
+            h,
+        );
+        hash_ord_map(
+            "compiled_gateway_policy_digests",
+            compiled_gateway_policy_digests,
+            h,
+        );
+        if !superseded_slices.is_empty() {
+            "superseded_slices".hash(h);
+            let mut entries: Vec<(NamespacedName, Vec<u64>)> = superseded_slices
+                .iter()
+                .map(|e| {
+                    let fps: Vec<u64> = e.value().iter().map(|(fp, _)| *fp).collect();
+                    (e.key().clone(), fps)
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.hash(h);
+        }
+        hash_ord_map("data_plane_applied", data_plane_applied, h);
+        if !service_ready_pods.is_empty() {
+            "service_ready_pods".hash(h);
+            let mut entries: Vec<_> = service_ready_pods
+                .iter()
+                .map(|e| {
+                    let sorted_eps: BTreeMap<String, Vec<String>> = e
+                        .value()
+                        .iter()
+                        .map(|(ep, pods)| {
+                            let mut pods = pods.clone();
+                            pods.sort();
+                            (ep.clone(), pods)
+                        })
+                        .collect();
+                    (e.key().clone(), sorted_eps)
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.hash(h);
+        }
+        hash_ord_map("endpointslice_service", endpointslice_service, h);
+        hash_ord_map("gateway_dataplane_service", gateway_dataplane_service, h);
+        hash_ord_map("provisioned_gateways", provisioned_gateways, h);
+        hash_ord_map("withheld_gateways", withheld_gateways, h);
+        if !pending_lkg_cleanups.is_empty() {
+            "pending_lkg_cleanups".hash(h);
+            let mut entries: Vec<(String, PendingLkgCleanup)> = pending_lkg_cleanups
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.len().hash(h);
+            for (k, v) in entries {
+                k.hash(h);
+                v.lkg_namespace.hash(h);
+                v.expected_bytes.hash(h);
+                match &v.observed_secret_rv {
+                    None => 0u8.hash(h),
+                    Some(rv) => {
+                        let obj_key = (
+                            "secrets".to_string(),
+                            v.lkg_namespace.clone(),
+                            crate::tls_policy::LKG_SECRET_NAME.to_string(),
+                        );
+                        if let Some(rank) = rv.parse::<u64>().ok().and_then(|n| {
+                            rv_ranks
+                                .get(&obj_key)
+                                .and_then(|ranks| ranks.iter().position(|&x| x == n))
+                                .map(|i| i + 1)
+                        }) {
+                            (1u8, rank).hash(h);
+                        } else {
+                            (2u8, rv).hash(h);
+                        }
+                    }
+                }
+            }
+        }
+        hash_ord_map("static_address_conflicts", static_address_conflicts, h);
+        if !service_replacements.is_empty() {
+            "service_replacements".hash(h);
+            let mut entries: Vec<(NamespacedName, String)> = service_replacements
+                .iter()
+                .map(|e| (e.key().clone(), e.value().canonical_summary()))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.hash(h);
+        }
     }
 }
 

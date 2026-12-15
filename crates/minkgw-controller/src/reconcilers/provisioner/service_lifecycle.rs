@@ -161,6 +161,35 @@ impl ServiceReplacementState {
             _ => false,
         }
     }
+
+    #[cfg(all(test, not(coverage)))]
+    pub(crate) fn canonical_summary(&self) -> String {
+        match self {
+            Self::PendingDeletion {
+                gateway_uid,
+                desired_key,
+                deleted_uid,
+                node_ports,
+                previous,
+            } => format!(
+                "PendingDeletion(gw={gateway_uid}, key={desired_key:?}, del={deleted_uid}, ports={node_ports:?}, prev={previous:?})"
+            ),
+            Self::RestoredBackoff {
+                gateway_uid,
+                service_namespace,
+                service_name,
+                desired_key,
+                restored_uid,
+                condition_reason,
+                message,
+                attempts,
+                retry_after: _,
+                wake_on_service_event,
+            } => format!(
+                "RestoredBackoff(gw={gateway_uid}, svc={service_namespace}/{service_name}, key={desired_key:?}, restored={restored_uid}, reason={condition_reason}, msg={message}, attempts={attempts}, wake={wake_on_service_event})"
+            ),
+        }
+    }
 }
 
 impl PreviousStaticService {

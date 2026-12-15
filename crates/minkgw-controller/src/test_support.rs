@@ -60,6 +60,43 @@ pub(crate) fn status_error(code: u16, reason: &str, message: &str) -> serde_json
     })
 }
 
+pub(crate) fn forbid_api_client() -> kube::Client {
+    let svc = tower::service_fn(|req: http::Request<Body>| async move {
+        panic!("unexpected API call: {} {}", req.method(), req.uri());
+        #[allow(unreachable_code)]
+        json_response(500, &serde_json::json!({}))
+    });
+    kube::Client::new(svc, "default")
+}
+
+pub(crate) fn recording_status_patch_client(
+    server_obj: Arc<Mutex<serde_json::Value>>,
+    patches: Arc<Mutex<Vec<serde_json::Value>>>,
+) -> kube::Client {
+    let svc = tower::service_fn(move |req: http::Request<Body>| {
+        let server_obj = Arc::clone(&server_obj);
+        let patches = Arc::clone(&patches);
+        async move {
+            let method = req.method().clone();
+            if method == http::Method::GET {
+                return json_response(200, &server_obj.lock().unwrap());
+            }
+            if method == http::Method::PATCH {
+                let bytes = req.into_body().collect_bytes().await.unwrap();
+                let patch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                patches.lock().unwrap().push(patch.clone());
+                let mut guard = server_obj.lock().unwrap();
+                if let Some(status) = patch.get("status").cloned() {
+                    guard["status"] = status;
+                }
+                return json_response(200, &guard);
+            }
+            panic!("unexpected API request: {method} {}", req.uri());
+        }
+    });
+    kube::Client::new(svc, "default")
+}
+
 pub(crate) fn lease_json(
     holder: &str,
     renew_time: Option<&str>,

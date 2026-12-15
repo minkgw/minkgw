@@ -1,0 +1,72 @@
+//! Bounded model check of controller reconcile convergence (MIP-0003).
+//!
+//! Explores every interleaving of the real reconcile functions against a
+//! modelled API server ([`api_server`]), `kube-runtime` scheduler
+//! ([`scheduler`]), and bounded user actions, then checks termination,
+//! resting-place stability, and convergence against a fresh controller started
+//! on the cleaned cluster inputs ([`checker`]).
+
+pub(crate) mod api_server;
+pub(crate) mod checker;
+pub(crate) mod explorer;
+pub(crate) mod scenarios;
+pub(crate) mod scheduler;
+
+pub(crate) mod mutations {
+    use std::cell::Cell;
+
+    thread_local! {
+        static OMIT_GATEWAY_DELETION_EVENT: Cell<bool> = const { Cell::new(false) };
+        static IGNORE_GATEWAY_ATTACHED_ROUTES_CHANGE: Cell<bool> = const { Cell::new(false) };
+        static SKIP_ROUTE_STATUS_CLEANUP: Cell<bool> = const { Cell::new(false) };
+        static FORCE_GATEWAY_STATUS_REWRITE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) struct MutationGuard {
+        slot: &'static std::thread::LocalKey<Cell<bool>>,
+        prev: bool,
+    }
+
+    impl Drop for MutationGuard {
+        fn drop(&mut self) {
+            self.slot.with(|c| c.set(self.prev));
+        }
+    }
+
+    fn set(slot: &'static std::thread::LocalKey<Cell<bool>>) -> MutationGuard {
+        let prev = slot.with(|c| c.replace(true));
+        MutationGuard { slot, prev }
+    }
+
+    pub(crate) fn omit_gateway_deletion_event() -> bool {
+        OMIT_GATEWAY_DELETION_EVENT.with(Cell::get)
+    }
+
+    pub(crate) fn with_omit_gateway_deletion_event() -> MutationGuard {
+        set(&OMIT_GATEWAY_DELETION_EVENT)
+    }
+
+    pub(crate) fn ignore_gateway_attached_routes_change() -> bool {
+        IGNORE_GATEWAY_ATTACHED_ROUTES_CHANGE.with(Cell::get)
+    }
+
+    pub(crate) fn with_ignore_gateway_attached_routes_change() -> MutationGuard {
+        set(&IGNORE_GATEWAY_ATTACHED_ROUTES_CHANGE)
+    }
+
+    pub(crate) fn skip_route_status_cleanup() -> bool {
+        SKIP_ROUTE_STATUS_CLEANUP.with(Cell::get)
+    }
+
+    pub(crate) fn with_skip_route_status_cleanup() -> MutationGuard {
+        set(&SKIP_ROUTE_STATUS_CLEANUP)
+    }
+
+    pub(crate) fn force_gateway_status_rewrite() -> bool {
+        FORCE_GATEWAY_STATUS_REWRITE.with(Cell::get)
+    }
+
+    pub(crate) fn with_force_gateway_status_rewrite() -> MutationGuard {
+        set(&FORCE_GATEWAY_STATUS_REWRITE)
+    }
+}
