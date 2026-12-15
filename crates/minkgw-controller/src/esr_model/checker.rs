@@ -462,9 +462,7 @@ pub(crate) fn check_sim(
             oracle_cache
                 .entry(cluster_key)
                 .or_insert_with(|| {
-                    let mut fresh = Sim::starting_on_with_gate(&cleaned, 0, true);
-                    fresh.managed_classes = sim.managed_classes.clone();
-                    fresh.recovery_evidence = sim.recovery_evidence.clone();
+                    let mut fresh = sim.fresh_controller_on(&cleaned);
                     fresh.run_to_rest(h);
                     fresh.observable()
                 })

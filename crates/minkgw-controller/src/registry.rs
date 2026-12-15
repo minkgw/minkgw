@@ -703,7 +703,7 @@ where
 
 /// What a reconcile can observe change on an object short of its spec:
 /// generation stands in for the spec itself.
-fn spec_change_key<K: Resource>(obj: &K) -> u64 {
+pub(crate) fn spec_change_key<K: Resource>(obj: &K) -> u64 {
     use std::hash::{Hash, Hasher};
     let meta = obj.meta();
     let mut h = std::collections::hash_map::DefaultHasher::new();

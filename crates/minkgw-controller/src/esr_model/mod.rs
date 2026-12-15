@@ -9,8 +9,10 @@
 pub(crate) mod api_server;
 pub(crate) mod checker;
 pub(crate) mod explorer;
+pub(crate) mod kinds;
 pub(crate) mod scenarios;
 pub(crate) mod scheduler;
+pub(crate) mod world;
 
 pub(crate) mod mutations {
     use std::cell::Cell;

@@ -6,13 +6,15 @@ use serde_json::{Value, json};
 
 use super::api_server::{
     Cluster, Kind, canonical_observable_status, clean_for_oracle, eq_without_rv_and_managed,
+    model_uid,
 };
 use super::checker::{Outcome, assert_converges, check, check_sim};
 use super::explorer::{MAX_STATES, budget, replay};
 use super::mutations;
-use super::scheduler::{
-    Harness, Sim, Step, User, gateway_object, gw_key, route_key, route_object, service_object,
-    svc_key,
+use super::scheduler::{Harness, Sim, Step};
+use super::world::{
+    ATTACH_ROUTE, DETACH_ROUTE, UserAction, World, gateway_object, gw_key, route_key, route_object,
+    service_object, svc_key,
 };
 use crate::reconcilers::provisioner::ServiceReplacementState;
 use crate::store::{AppliedState, NamespacedName, PendingLkgCleanup};
@@ -53,9 +55,9 @@ fn digest_merges_equivalent_rv_order_and_distinguishes_stale_cache() {
 
     let mut s1 = Sim::starting_on(&BTreeMap::from([(gw_key(), Arc::clone(&obj_a))]), 0);
     let mut s2 = Sim::starting_on(&BTreeMap::from([(gw_key(), Arc::clone(&obj_b))]), 0);
-    s1.gateways
+    s1.kind_mut(Kind::Gateway)
         .deliver(("infra".into(), "gw".into()), Some(Arc::clone(&obj_a)));
-    s2.gateways
+    s2.kind_mut(Kind::Gateway)
         .deliver(("infra".into(), "gw".into()), Some(obj_b));
     assert_eq!(
         s1.digest(),
@@ -67,7 +69,7 @@ fn digest_merges_equivalent_rv_order_and_distinguishes_stale_cache() {
     let mut s3 = Sim::starting_on(&BTreeMap::from([(gw_key(), Arc::new(gateway_object()))]), 0);
     Arc::make_mut(s3.cluster.objects.get_mut(&gw_key()).unwrap())["metadata"]["resourceVersion"] =
         json!("99");
-    s3.gateways
+    s3.kind_mut(Kind::Gateway)
         .deliver(("infra".into(), "gw".into()), Some(obj_a));
     assert_ne!(
         s2.digest(),
@@ -82,12 +84,12 @@ fn digest_distinguishes_uid_incarnations_while_budget_allows_create() {
     let mut a = Sim::starting_on(&BTreeMap::new(), 3);
     let mut b = Sim::starting_on(&BTreeMap::new(), 3);
 
-    a.apply(&Step::User(User::CreateGateway), &h);
-    a.apply(&Step::User(User::DeleteGateway), &h);
+    a.apply(&Step::User(UserAction::create(gw_key())), &h);
+    a.apply(&Step::User(UserAction::delete(gw_key())), &h);
     a.run_to_rest(&h);
 
-    b.apply(&Step::User(User::CreateService), &h);
-    b.apply(&Step::User(User::DeleteService), &h);
+    b.apply(&Step::User(UserAction::create(svc_key())), &h);
+    b.apply(&Step::User(UserAction::delete(svc_key())), &h);
     b.run_to_rest(&h);
 
     assert_eq!(a.user_budget, 1);
@@ -108,16 +110,101 @@ fn digest_distinguishes_uid_incarnations_while_budget_allows_create() {
         "exhausted budget states should still merge"
     );
 
-    a.apply(&Step::User(User::CreateGateway), &h);
-    b.apply(&Step::User(User::CreateGateway), &h);
+    a.apply(&Step::User(UserAction::create(gw_key())), &h);
+    b.apply(&Step::User(UserAction::create(gw_key())), &h);
     assert_eq!(
         a.cluster.objects[&gw_key()]["metadata"]["uid"],
-        "gateways-gw-2"
+        model_uid(&gw_key(), 2)
     );
     assert_eq!(
         b.cluster.objects[&gw_key()]["metadata"]["uid"],
-        "gateways-gw-1"
+        model_uid(&gw_key(), 1)
     );
+}
+
+/// Two histories that merge must stay merged: the provisioned objects of a
+/// Gateway's second incarnation must not inherit UID counters from objects its
+/// first incarnation provisioned (or did not get to provision).
+#[test]
+fn recreated_gateway_provisions_the_same_objects_whatever_its_predecessor_provisioned() {
+    let h = Harness::new();
+    let mut never_provisioned = Sim::starting_on(&BTreeMap::new(), 3);
+    never_provisioned.apply(&Step::User(UserAction::create(gw_key())), &h);
+    never_provisioned.apply(&Step::User(UserAction::delete(gw_key())), &h);
+    never_provisioned.run_to_rest(&h);
+
+    let mut provisioned = Sim::starting_on(&BTreeMap::new(), 3);
+    provisioned.apply(&Step::User(UserAction::create(gw_key())), &h);
+    provisioned.run_to_rest(&h);
+    assert!(
+        provisioned
+            .cluster
+            .objects
+            .values()
+            .any(|o| super::api_server::is_provisioned(o)),
+        "the first incarnation provisions its dataplane"
+    );
+    provisioned.apply(&Step::User(UserAction::delete(gw_key())), &h);
+    provisioned.run_to_rest(&h);
+    assert_eq!(never_provisioned.digest(), provisioned.digest());
+
+    for sim in [&mut never_provisioned, &mut provisioned] {
+        sim.apply(&Step::User(UserAction::create(gw_key())), &h);
+        sim.run_to_rest(&h);
+    }
+    let uids = |sim: &Sim| -> Vec<(super::api_server::ObjKey, Value)> {
+        sim.cluster
+            .objects
+            .iter()
+            .map(|(k, o)| (k.clone(), o["metadata"]["uid"].clone()))
+            .collect()
+    };
+    assert_eq!(uids(&never_provisioned), uids(&provisioned));
+    assert_eq!(never_provisioned.digest(), provisioned.digest());
+}
+
+#[test]
+fn cold_start_never_reuses_the_uid_of_a_model_created_object() {
+    let h = Harness::new();
+    let mut cluster = Cluster::default();
+    cluster.put(gw_key(), gateway_object());
+    let mut sim = Sim::starting_on(&cluster.objects, 2);
+    sim.apply(&Step::User(UserAction::delete(gw_key())), &h);
+    sim.apply(&Step::User(UserAction::create(gw_key())), &h);
+    assert_eq!(
+        sim.cluster.objects[&gw_key()]["metadata"]["uid"],
+        model_uid(&gw_key(), 2)
+    );
+}
+
+/// Found in review of #55: user actions wrote objects as given, so a template
+/// kept its status and an edit could erase the stored one.
+#[test]
+fn user_actions_write_through_the_main_resource() {
+    let h = Harness::new();
+    let mut world = World::tcp();
+    let mut template = gateway_object();
+    template["status"] = json!({"conditions": ["from the template"]});
+    world.templates.insert(gw_key(), template);
+    world.edits.insert(
+        (gw_key(), Arc::from("label")),
+        json!({"metadata": {"labels": {"x": "y"}}, "status": null}),
+    );
+    let mut sim = Sim::starting_in(Arc::new(world), &BTreeMap::new(), 2, true);
+
+    sim.apply(&Step::User(UserAction::create(gw_key())), &h);
+    assert!(sim.cluster.objects[&gw_key()].get("status").is_none());
+
+    let (code, _) = sim.cluster.handle(
+        &http::Method::PATCH,
+        "/apis/gateway.networking.k8s.io/v1/namespaces/infra/gateways/gw/status",
+        br#"{"status": {"conditions": ["stored"]}}"#,
+    );
+    assert_eq!(code, 200);
+    sim.apply(&Step::User(UserAction::edit(gw_key(), "label")), &h);
+    let gw = &sim.cluster.objects[&gw_key()];
+    assert_eq!(gw["metadata"]["labels"]["x"], "y");
+    assert_eq!(gw["status"]["conditions"], json!(["stored"]));
 }
 
 #[test]
@@ -476,6 +563,63 @@ fn converges_from_a_settled_world() {
     assert_converges(&report);
 }
 
+fn tcp_world_objects() -> [(super::api_server::ObjKey, Value); 3] {
+    [
+        (gw_key(), gateway_object()),
+        (route_key(), route_object()),
+        (svc_key(), service_object()),
+    ]
+}
+
+/// A spec edit bumps `generation`, so it passes `registry::spec_changes`
+/// and the route is re-evaluated against its new parent.
+#[test]
+fn route_spec_edit_bumps_generation_and_reaches_the_reconciler() {
+    let h = Harness::new();
+    let mut sim = settled_world(&h, &tcp_world_objects(), 2);
+    let attached = |sim: &Sim| sim.observable().contains(r#""attachedRoutes":1"#);
+    assert!(attached(&sim));
+
+    sim.apply(&Step::User(UserAction::edit(route_key(), DETACH_ROUTE)), &h);
+    assert_eq!(
+        sim.cluster.objects[&route_key()]["metadata"]["generation"],
+        2
+    );
+    sim.run_to_rest(&h);
+    assert!(!attached(&sim), "{}", sim.observable());
+
+    sim.apply(&Step::User(UserAction::edit(route_key(), ATTACH_ROUTE)), &h);
+    assert_eq!(
+        sim.cluster.objects[&route_key()]["metadata"]["generation"],
+        3
+    );
+    sim.run_to_rest(&h);
+    assert!(attached(&sim), "{}", sim.observable());
+}
+
+/// Moving the route away from its Gateway and back, in every interleaving.
+#[test]
+fn converges_after_a_route_spec_edit() {
+    let h = Harness::new();
+    let mut detach = settled_world(&h, &tcp_world_objects(), budget(1));
+    detach.allowed_actions = vec![UserAction::edit(route_key(), DETACH_ROUTE)];
+    assert_converges(&check(detach, &h, MAX_STATES));
+
+    let mut detached_route = route_object();
+    detached_route["spec"]["parentRefs"] = json!([{"name": "elsewhere", "namespace": "infra"}]);
+    let mut attach = settled_world(
+        &h,
+        &[
+            (gw_key(), gateway_object()),
+            (route_key(), detached_route),
+            (svc_key(), service_object()),
+        ],
+        budget(1),
+    );
+    attach.allowed_actions = vec![UserAction::edit(route_key(), ATTACH_ROUTE)];
+    assert_converges(&check(attach, &h, MAX_STATES));
+}
+
 fn route_for_foreign_gw(foreign_entry: Option<Value>) -> Value {
     let mut rt = json!({
         "apiVersion": "gateway.networking.k8s.io/v1",
@@ -526,7 +670,7 @@ fn route_cleanup_plain_and_finalizer_delete_never_reported_makes_no_writes() {
         ],
         1,
     );
-    s_create.allowed_actions = vec![User::CreateGateway];
+    s_create.allowed_actions = vec![UserAction::create(gw_key())];
     let (rep1, g1) = check_sim(s_create, &h, MAX_STATES, None);
     assert_converges(&rep1);
     assert_zero_route_writes(g1.as_ref().unwrap());
@@ -541,7 +685,10 @@ fn route_cleanup_plain_and_finalizer_delete_never_reported_makes_no_writes() {
         ],
         1,
     );
-    s_del.allowed_actions = vec![User::DeleteGateway, User::DeleteGatewayForeground];
+    s_del.allowed_actions = vec![
+        UserAction::delete(gw_key()),
+        UserAction::delete_foreground(gw_key()),
+    ];
     let (rep2, g2) = check_sim(s_del, &h, MAX_STATES, None);
     assert_converges(&rep2);
     assert_zero_route_writes(g2.as_ref().unwrap());
@@ -569,12 +716,12 @@ fn route_cleanup_cold_restart_live_gateway_makes_no_writes() {
     {
         cold.apply(&Step::Watch(Kind::Service), &h);
     }
-    while let Some(key) = cold.services.queue.first().cloned() {
+    while let Some(key) = cold.sched(Kind::Service).queue.first().cloned() {
         cold.apply(&Step::Reconcile(Kind::Service, key), &h);
     }
-    cold.gateways.queue.clear();
-    cold.gateways.pending.clear();
-    cold.routes.pending.clear();
+    cold.sched_mut(Kind::Gateway).queue.clear();
+    cold.sched_mut(Kind::Gateway).pending.clear();
+    cold.sched_mut(Kind::TcpRoute).pending.clear();
     let (report, graph) = check_sim(cold, &h, MAX_STATES, None);
     assert_converges(&report);
     assert_zero_route_writes(graph.as_ref().unwrap());
@@ -676,7 +823,10 @@ fn route_cleanup_shared_route_preserves_foreign_entry_after_parent_delete() {
         ],
         1,
     );
-    initial.allowed_actions = vec![User::DeleteGateway, User::DeleteGatewayForeground];
+    initial.allowed_actions = vec![
+        UserAction::delete(gw_key()),
+        UserAction::delete_foreground(gw_key()),
+    ];
 
     let check_foreign = |sim: &Sim| -> Result<(), String> {
         let Some(obj) = sim.cluster.objects.get(&route_key()) else {
@@ -720,7 +870,7 @@ fn route_cleanup_shared_route_never_reported_makes_no_writes() {
         ],
         1,
     );
-    initial.allowed_actions = vec![User::CreateGateway, User::DeleteService];
+    initial.allowed_actions = vec![UserAction::create(gw_key()), UserAction::delete(svc_key())];
 
     let check_foreign = |sim: &Sim| -> Result<(), String> {
         let Some(obj) = sim.cluster.objects.get(&route_key()) else {
@@ -765,7 +915,7 @@ fn mutation_issue_49_gateway_deletion_omits_event_fails_with_known_trace() {
     let shortest = &violations[0];
     assert!(shortest.contains("NOT CONVERGED"), "{shortest}");
     assert!(
-        shortest.contains("User(DeleteGatewayForeground)"),
+        shortest.contains("User(DeleteForeground gateways infra/gw)"),
         "{shortest}"
     );
     assert!(shortest.contains("tcp_routes: "), "{shortest}");
@@ -852,7 +1002,7 @@ fn mutation_gateway_status_attached_routes_stale_fails() {
         ],
         1,
     );
-    initial.allowed_actions = vec![User::DeleteRoute];
+    initial.allowed_actions = vec![UserAction::delete(route_key())];
     let _guard = mutations::with_ignore_gateway_attached_routes_change();
     let report = check(initial, &h, MAX_STATES);
     let Outcome::Violations(violations) = report.outcome else {
@@ -882,7 +1032,7 @@ fn mutation_skip_route_status_cleanup_fails_clean_oracle() {
         ],
         1,
     );
-    initial.allowed_actions = vec![User::DeleteGateway];
+    initial.allowed_actions = vec![UserAction::delete(gw_key())];
     let report = check(initial, &h, MAX_STATES);
     let Outcome::Violations(violations) = report.outcome else {
         panic!(
