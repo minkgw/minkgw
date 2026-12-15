@@ -15,9 +15,7 @@
 //! Uses CRD types from gateway_types.rs (kube-derived) for kube-rs Controller
 //! compatibility.
 
-use super::{
-    CONTROLLER_NAME, ReconcileContext, ReconcileError, hostname_matches, is_reference_allowed,
-};
+use super::{ReconcileContext, ReconcileError, hostname_matches, is_reference_allowed};
 use crate::gateway_types::{
     HTTPBackendRef, HTTPRoute, HTTPRouteFilterCRD, HTTPRouteMatchCRD, ParentReference,
 };
@@ -26,10 +24,8 @@ use crate::store::{
     BackendRefState, ConfigStore, HTTPFilterState, HTTPRouteMatchState, HTTPRouteRuleState,
     HTTPRouteState, NamespacedName, ParentKind, ParentRefState, RouteKind, RouteRetryState,
 };
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::api::Api;
 use kube::runtime::controller::Action;
-use serde_json::json;
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
@@ -1011,12 +1007,38 @@ pub async fn reconcile_http_route(
                 name
             );
         }
+        let api: Api<HTTPRoute> = Api::namespaced(ctx.client.clone(), namespace);
+        if let Err(e) = status::patch_route_parent_status(
+            &api,
+            "HTTPRoute",
+            name,
+            namespace,
+            route.as_ref(),
+            &[],
+            store.parents_synced(),
+            |current| {
+                current
+                    .status
+                    .as_ref()
+                    .map(|s| s.parents.as_slice())
+                    .unwrap_or_default()
+            },
+        )
+        .await
+        {
+            log::warn!(
+                "failed to clear HTTPRoute status for {}/{}: {}; retrying",
+                namespace,
+                name,
+                e
+            );
+            return Err(e.into());
+        }
         return Ok(Action::await_change());
     }
 
     // Build per-parentRef status entries before moving into store
-    let mut parent_statuses = Vec::new();
-    let mut desired_conditions: Vec<Condition> = Vec::new();
+    let mut desired_parents = Vec::new();
 
     for pref in parent_refs.iter().filter(|p| super::parent_known(store, p)) {
         let reject_reason = pref
@@ -1081,43 +1103,9 @@ pub async fn reconcile_http_route(
             ));
         }
 
-        let mut section_name_json = serde_json::Map::new();
-        section_name_json.insert("group".to_string(), json!("gateway.networking.k8s.io"));
-        let parent_kind_str = match pref.parent_kind {
-            ParentKind::Gateway => "Gateway",
-            ParentKind::ListenerSet => "ListenerSet",
-        };
-        section_name_json.insert("kind".to_string(), json!(parent_kind_str));
-        section_name_json.insert("name".to_string(), json!(pref.gateway_name));
-        section_name_json.insert("namespace".to_string(), json!(pref.gateway_namespace));
-        if let Some(ref sn) = pref.section_name {
-            section_name_json.insert("sectionName".to_string(), json!(sn));
-        }
-        if let Some(p) = pref.port {
-            section_name_json.insert("port".to_string(), json!(p));
-        }
-
-        let conditions_json: Vec<serde_json::Value> = conds
-            .iter()
-            .map(|c| {
-                json!({
-                    "type": c.type_,
-                    "status": c.status,
-                    "reason": c.reason,
-                    "message": c.message,
-                    "observedGeneration": c.observed_generation,
-                    "lastTransitionTime": c.last_transition_time.0.to_string(),
-                })
-            })
-            .collect();
-
-        parent_statuses.push(json!({
-            "parentRef": section_name_json,
-            "controllerName": CONTROLLER_NAME,
-            "conditions": conditions_json,
-        }));
-
-        desired_conditions.extend(conds);
+        desired_parents.push(status::DesiredParentStatus::from_parent_ref_state(
+            pref, conds,
+        ));
     }
 
     let route_state = HTTPRouteState {
@@ -1158,30 +1146,22 @@ pub async fn reconcile_http_route(
     // resourceVersion concurrency so concurrent writes by other controllers are
     // re-read and preserved rather than overwritten.
     let api: Api<HTTPRoute> = Api::namespaced(ctx.client.clone(), namespace);
-    if let Err(e) = status::patch_atomic_status_with_rv(&api, name, route.as_ref(), |current| {
-        let existing_parents = current
-            .status
-            .as_ref()
-            .map(|s| s.parents.as_slice())
-            .unwrap_or_default();
-        if status::conditions_equal(
-            &status::own_parent_conditions(existing_parents),
-            &desired_conditions,
-        ) {
-            return None;
-        }
-        Some(json!({
-            "apiVersion": "gateway.networking.k8s.io/v1",
-            "kind": "HTTPRoute",
-            "metadata": {
-                "name": name,
-                "namespace": namespace,
-            },
-            "status": {
-                "parents": status::merge_route_parents(existing_parents, parent_statuses.clone())
-            }
-        }))
-    })
+    if let Err(e) = status::patch_route_parent_status(
+        &api,
+        "HTTPRoute",
+        name,
+        namespace,
+        route.as_ref(),
+        &desired_parents,
+        store.parents_synced(),
+        |current| {
+            current
+                .status
+                .as_ref()
+                .map(|s| s.parents.as_slice())
+                .unwrap_or_default()
+        },
+    )
     .await
     {
         log::warn!(
@@ -4827,6 +4807,205 @@ mod tests {
                 .iter()
                 .all(|c| c["type"].as_str() != Some("PartiallyInvalid")),
             "fully invalid route must NOT emit PartiallyInvalid"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_route_parent_swap_cleanup_no_write_and_cold_cache() {
+        use std::sync::{Arc as StdArc, Mutex};
+
+        let store = StdArc::new(ConfigStore::new());
+        let (gw_a_key, gw_a) = make_gateway(
+            "gw-a",
+            "apps",
+            vec![make_listener("http", 80, "HTTP", None, "All")],
+        );
+        let (gw_b_key, gw_b) = make_gateway(
+            "gw-b",
+            "apps",
+            vec![make_listener("http", 80, "HTTP", None, "All")],
+        );
+        store.gateways.insert(gw_a_key.clone(), gw_a);
+
+        let route_json = serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": { "name": "rt-swap", "namespace": "apps", "resourceVersion": "1", "generation": 1 },
+            "spec": {
+                "parentRefs": [{ "name": "gw-a" }, { "name": "gw-b" }],
+                "rules": []
+            }
+        });
+        let server_obj = StdArc::new(Mutex::new(route_json));
+        let patches = StdArc::new(Mutex::new(Vec::new()));
+        let client = crate::test_support::recording_status_patch_client(
+            StdArc::clone(&server_obj),
+            StdArc::clone(&patches),
+        );
+        let ctx = StdArc::new(ReconcileContext {
+            store: StdArc::clone(&store),
+            client,
+        });
+
+        // 1. Reconcile with gw-a present -> patch 1 names gw-a.
+        let r1: HTTPRoute = serde_json::from_value(server_obj.lock().unwrap().clone()).unwrap();
+        reconcile_http_route(StdArc::new(r1), ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(patches.lock().unwrap().len(), 1);
+        assert_eq!(
+            patches.lock().unwrap()[0]["status"]["parents"][0]["parentRef"]["name"],
+            "gw-a"
+        );
+
+        // Swap store to gw-b only; conditions are identical (#52), must patch again naming gw-b.
+        store.gateways.remove(&gw_a_key);
+        store.gateways.insert(gw_b_key.clone(), gw_b);
+        let r2: HTTPRoute = serde_json::from_value(server_obj.lock().unwrap().clone()).unwrap();
+        reconcile_http_route(StdArc::new(r2), ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            patches.lock().unwrap().len(),
+            2,
+            "second reconcile must rewrite status to name gw-b"
+        );
+        assert_eq!(
+            patches.lock().unwrap()[1]["status"]["parents"][0]["parentRef"]["name"],
+            "gw-b"
+        );
+
+        // 2. Delete gw-b with foreign entry present -> cleans up ours and preserves foreign verbatim.
+        store.gateways.remove(&gw_b_key);
+        {
+            let mut guard = server_obj.lock().unwrap();
+            let mut parents = guard["status"]["parents"].as_array().unwrap().clone();
+            parents.insert(0, serde_json::json!({
+                "parentRef": { "name": "foreign-gw", "namespace": "apps" },
+                "controllerName": "foreign.example/ctrl",
+                "conditions": [{
+                    "type": "Accepted", "status": "True", "reason": "Accepted",
+                    "message": "foreign", "observedGeneration": 1, "lastTransitionTime": "2025-01-01T00:00:00Z"
+                }]
+            }));
+            guard["status"]["parents"] = serde_json::Value::Array(parents);
+        }
+        let r3: HTTPRoute = serde_json::from_value(server_obj.lock().unwrap().clone()).unwrap();
+        reconcile_http_route(StdArc::new(r3), ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(patches.lock().unwrap().len(), 3);
+        let cleaned = patches.lock().unwrap()[2]["status"]["parents"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0]["controllerName"], "foreign.example/ctrl");
+        assert_eq!(
+            cleaned[0]["conditions"][0]["lastTransitionTime"],
+            "2025-01-01T00:00:00Z"
+        );
+
+        // Sole own entry removed -> writes empty list [].
+        let sole_obj = StdArc::new(Mutex::new(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": { "name": "rt-sole", "namespace": "apps", "resourceVersion": "1", "generation": 1 },
+            "spec": { "parentRefs": [{ "name": "gw-b" }], "rules": [] },
+            "status": { "parents": [{
+                "parentRef": { "name": "gw-b", "namespace": "apps" },
+                "controllerName": crate::reconcilers::CONTROLLER_NAME,
+                "conditions": [{
+                    "type": "Accepted", "status": "True", "reason": "Accepted",
+                    "message": "ok", "observedGeneration": 1, "lastTransitionTime": "2025-01-02T00:00:00Z"
+                }]
+            }] }
+        })));
+        let sole_patches = StdArc::new(Mutex::new(Vec::new()));
+        let sole_ctx = StdArc::new(ReconcileContext {
+            store: StdArc::clone(&store),
+            client: crate::test_support::recording_status_patch_client(
+                StdArc::clone(&sole_obj),
+                StdArc::clone(&sole_patches),
+            ),
+        });
+        let r_sole: HTTPRoute = serde_json::from_value(sole_obj.lock().unwrap().clone()).unwrap();
+        reconcile_http_route(StdArc::new(r_sole), sole_ctx)
+            .await
+            .unwrap();
+        assert_eq!(sole_patches.lock().unwrap().len(), 1);
+        assert_eq!(
+            sole_patches.lock().unwrap()[0]["status"]["parents"],
+            serde_json::json!([])
+        );
+
+        // 3. Never reported on (none or foreign-only) -> ZERO API calls.
+        let forbid_ctx = StdArc::new(ReconcileContext {
+            store: StdArc::clone(&store),
+            client: crate::test_support::forbid_api_client(),
+        });
+        let never_none: HTTPRoute = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": { "name": "rt-never", "namespace": "apps", "generation": 1 },
+            "spec": { "parentRefs": [{ "name": "foreign-gw" }], "rules": [] }
+        }))
+        .unwrap();
+        reconcile_http_route(StdArc::new(never_none), forbid_ctx.clone())
+            .await
+            .unwrap();
+        let never_foreign: HTTPRoute =
+            serde_json::from_value(server_obj.lock().unwrap().clone()).unwrap();
+        reconcile_http_route(StdArc::new(never_foreign), forbid_ctx)
+            .await
+            .unwrap();
+
+        // 4. Cold-cache gate: !parents_synced holds cleanup (zero API calls), mark_parents_synced triggers cleanup.
+        let cold_store = StdArc::new(ConfigStore::new());
+        cold_store.enable_parent_sync_gate();
+        let cold_obj = StdArc::new(Mutex::new(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": { "name": "rt-cold", "namespace": "apps", "resourceVersion": "1", "generation": 1 },
+            "spec": { "parentRefs": [{ "name": "gw-a" }], "rules": [] },
+            "status": { "parents": [{
+                "parentRef": { "name": "gw-a", "namespace": "apps" },
+                "controllerName": crate::reconcilers::CONTROLLER_NAME,
+                "conditions": [{
+                    "type": "Accepted", "status": "True", "reason": "Accepted",
+                    "message": "ok", "observedGeneration": 1, "lastTransitionTime": "2025-01-02T00:00:00Z"
+                }]
+            }] }
+        })));
+        let r_cold: HTTPRoute = serde_json::from_value(cold_obj.lock().unwrap().clone()).unwrap();
+        let r_cold = StdArc::new(r_cold);
+        reconcile_http_route(
+            r_cold.clone(),
+            StdArc::new(ReconcileContext {
+                store: StdArc::clone(&cold_store),
+                client: crate::test_support::forbid_api_client(),
+            }),
+        )
+        .await
+        .unwrap();
+        cold_store.mark_parents_synced();
+        let cold_patches = StdArc::new(Mutex::new(Vec::new()));
+        reconcile_http_route(
+            r_cold,
+            StdArc::new(ReconcileContext {
+                store: cold_store,
+                client: crate::test_support::recording_status_patch_client(
+                    StdArc::clone(&cold_obj),
+                    StdArc::clone(&cold_patches),
+                ),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cold_patches.lock().unwrap().len(), 1);
+        assert_eq!(
+            cold_patches.lock().unwrap()[0]["status"]["parents"],
+            serde_json::json!([])
         );
     }
 }

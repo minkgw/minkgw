@@ -125,6 +125,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let store = Arc::new(ConfigStore::new());
     store.enable_policy_sync_gate();
+    store.enable_parent_sync_gate();
     let (tx, _rx) = watch::channel::<CompiledConfig>(CompiledConfig {
         schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
         ..Default::default()

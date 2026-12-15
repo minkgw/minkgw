@@ -280,6 +280,7 @@ pub async fn wait_for_promotion_ready(
             }
         }
     }
+    store.mark_parents_synced();
     let seq_2 = store.event_seq();
 
     // Stage 3: Active route kinds process Stage 0-2 parent/service/grant/ns events in parallel.
@@ -2386,6 +2387,141 @@ mod tests {
             } if p.enforce_digest == enforce_digest
         ));
 
+        comp_task.abort();
+    }
+
+    #[tokio::test]
+    async fn mip0003_stage3_holds_parent_cleanup_until_parents_synced() {
+        use futures::StreamExt;
+
+        let store = Arc::new(ConfigStore::new());
+        store.enable_parent_sync_gate();
+        assert!(!store.parents_synced());
+
+        let (tx, mut compiled_rx) = watch::channel(CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            ..Default::default()
+        });
+        let comp_store = Arc::clone(&store);
+        let comp_task = tokio::spawn(async move {
+            compiler::compilation_loop(comp_store, tx).await;
+        });
+
+        let route: HTTPRoute = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": { "name": "rt-presync", "namespace": "apps", "generation": 1 },
+            "spec": {
+                "parentRefs": [{ "name": "gw-missing", "namespace": "infra" }],
+                "rules": []
+            }
+        }))
+        .unwrap();
+
+        let (mut writers, syncs) = TestWriters::new();
+        let (hr_trig_tx, mut hr_trig_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let hr_reader = writers.http_route.as_reader();
+        let hr_stream =
+            on_events_tracked(&store, hr_reader, syncs.http_route.clone(), |ev, rdr| {
+                routes_for(ev, &rdr.state())
+            });
+        let hr_drainer = tokio::spawn(async move {
+            tokio::pin!(hr_stream);
+            while hr_stream.next().await.is_some() {
+                let _ = hr_trig_tx.send(());
+            }
+        });
+
+        let hr_worker_store = Arc::clone(&store);
+        let hr_worker_sync = syncs.http_route.clone();
+        let saw_synced_on_rerun = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_flag = Arc::clone(&saw_synced_on_rerun);
+        let hr_worker = tokio::spawn(async move {
+            while hr_trig_rx.recv().await.is_some() {
+                let tick = hr_worker_sync.next_tick();
+                if hr_worker_store.parents_synced() {
+                    saw_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                hr_worker_sync.record_settled((Some("apps".into()), "rt-presync".into()), tick);
+            }
+        });
+
+        mark_writer_ready(&mut writers.http_route, std::slice::from_ref(&route));
+        let hr_init_tick = syncs.http_route.next_tick();
+        syncs
+            .http_route
+            .record_settled((Some("apps".into()), "rt-presync".into()), hr_init_tick);
+
+        // Ready all other caches EXCEPT Gateway so Stage 1 holds.
+        mark_writer_ready(&mut writers.gateway_class, &[]);
+        mark_writer_ready(&mut writers.namespace, &[]);
+        mark_writer_ready(&mut writers.service, &[]);
+        mark_writer_ready(&mut writers.endpoint_slice, &[]);
+        mark_writer_ready(&mut writers.secret, &[]);
+        mark_writer_ready(&mut writers.config_map, &[]);
+        mark_writer_ready(&mut writers.listener_set, &[]);
+        mark_writer_ready(&mut writers.reference_grant, &[]);
+        mark_writer_ready(&mut writers.grpc_route, &[]);
+        mark_writer_ready(&mut writers.tls_route, &[]);
+        mark_writer_ready(&mut writers.tcp_route, &[]);
+        mark_writer_ready(&mut writers.udp_route, &[]);
+        mark_writer_ready(&mut writers.backend_tls_policy, &[]);
+
+        let client = mock_discovery_client(
+            &[
+                "gatewayclasses",
+                "gateways",
+                "httproutes",
+                "listenersets",
+                "grpcroutes",
+                "tlsroutes",
+                "tcproutes",
+                "udproutes",
+                "backendtlspolicies",
+            ],
+            Some(&["referencegrants"]),
+        );
+        let (grpc_ready_tx, grpc_ready_rx) = oneshot::channel::<()>();
+        grpc_ready_tx.send(()).unwrap();
+        let cancel = CancellationToken::new();
+
+        let promo_store = Arc::clone(&store);
+        let promo_syncs = syncs.clone();
+        let mut promo_handle = tokio::spawn(async move {
+            wait_for_promotion_ready(
+                &client,
+                &promo_store,
+                &promo_syncs,
+                &mut compiled_rx,
+                grpc_ready_rx,
+                &cancel,
+            )
+            .await
+        });
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut promo_handle)
+                .await
+                .is_err(),
+            "promotion must hold while Gateways are unsynced"
+        );
+        assert!(!store.parents_synced());
+
+        // Settle Gateway -> Stage 2 completes -> mark_parents_synced publishes Event::ParentsSynced ->
+        // Stage 3 route worker reruns with parents_synced() == true and promotion finishes.
+        mark_writer_ready(&mut writers.gateway, &[]);
+
+        let res = tokio::time::timeout(Duration::from_secs(2), promo_handle)
+            .await
+            .expect("promotion must finish after ParentsSynced wakes Stage 3")
+            .unwrap()
+            .unwrap();
+        assert!(res);
+        assert!(store.parents_synced());
+        assert!(saw_synced_on_rerun.load(std::sync::atomic::Ordering::SeqCst));
+
+        hr_worker.abort();
+        hr_drainer.abort();
         comp_task.abort();
     }
 }

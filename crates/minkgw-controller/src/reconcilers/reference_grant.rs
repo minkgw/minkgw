@@ -225,7 +225,7 @@ mod tests {
                 name: Some("to-delete".to_string()),
                 namespace: Some("backend-ns".to_string()),
                 deletion_timestamp: Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
-                    k8s_openapi::jiff::Timestamp::now(),
+                    crate::status::now_timestamp(),
                 )),
                 ..Default::default()
             },

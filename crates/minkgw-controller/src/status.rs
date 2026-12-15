@@ -61,6 +61,36 @@ where
     with_timeout(what, API_WRITE_TIMEOUT, fut).await
 }
 
+#[cfg(test)]
+thread_local! {
+    static CONDITION_TIME_OVERRIDE: std::cell::Cell<Option<k8s_openapi::jiff::Timestamp>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn now_timestamp() -> k8s_openapi::jiff::Timestamp {
+    #[cfg(test)]
+    if let Some(ts) = CONDITION_TIME_OVERRIDE.with(std::cell::Cell::get) {
+        return ts;
+    }
+    k8s_openapi::jiff::Timestamp::now()
+}
+
+#[cfg(test)]
+pub(crate) struct ConditionTimeGuard(Option<k8s_openapi::jiff::Timestamp>);
+
+#[cfg(test)]
+impl Drop for ConditionTimeGuard {
+    fn drop(&mut self) {
+        CONDITION_TIME_OVERRIDE.with(|cell| cell.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn pin_condition_time(ts: k8s_openapi::jiff::Timestamp) -> ConditionTimeGuard {
+    let prev = CONDITION_TIME_OVERRIDE.with(|cell| cell.replace(Some(ts)));
+    ConditionTimeGuard(prev)
+}
+
 /// Build a Kubernetes status condition with the correct fields.
 pub fn build_condition(
     type_: &str,
@@ -75,7 +105,7 @@ pub fn build_condition(
         reason: reason.to_string(),
         message: message.to_string(),
         observed_generation: Some(generation),
-        last_transition_time: Time(k8s_openapi::jiff::Timestamp::now()),
+        last_transition_time: Time(now_timestamp()),
     }
 }
 
@@ -197,6 +227,249 @@ pub fn own_parent_conditions(existing: &[RouteParentStatus]) -> Vec<Condition> {
         .filter(|p| p.controller_name == CONTROLLER_NAME)
         .flat_map(|p| p.conditions.iter().cloned())
         .collect()
+}
+
+/// Desired status entry for one known parent of a route.
+#[derive(Debug, Clone)]
+pub struct DesiredParentStatus {
+    pub parent_ref: crate::gateway_types::ParentReference,
+    pub conditions: Vec<Condition>,
+}
+
+impl DesiredParentStatus {
+    /// Build a [`DesiredParentStatus`] from a resolved [`crate::store::ParentRefState`]
+    /// and its computed conditions.
+    pub fn from_parent_ref_state(
+        pref: &crate::store::ParentRefState,
+        conditions: Vec<Condition>,
+    ) -> Self {
+        let kind = match pref.parent_kind {
+            crate::store::ParentKind::Gateway => "Gateway",
+            crate::store::ParentKind::ListenerSet => "ListenerSet",
+        };
+        Self {
+            parent_ref: crate::gateway_types::ParentReference {
+                group: Some("gateway.networking.k8s.io".to_string()),
+                kind: Some(kind.to_string()),
+                namespace: Some(pref.gateway_namespace.clone()),
+                name: pref.gateway_name.clone(),
+                section_name: pref.section_name.clone(),
+                port: pref.port,
+            },
+            conditions,
+        }
+    }
+
+    /// Serialize to a Gateway API `RouteParentStatus` JSON object.
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut parent_ref_json = serde_json::Map::new();
+        parent_ref_json.insert(
+            "group".to_string(),
+            serde_json::json!(
+                self.parent_ref
+                    .group
+                    .as_deref()
+                    .filter(|g| !g.is_empty())
+                    .unwrap_or("gateway.networking.k8s.io")
+            ),
+        );
+        parent_ref_json.insert(
+            "kind".to_string(),
+            serde_json::json!(
+                self.parent_ref
+                    .kind
+                    .as_deref()
+                    .filter(|k| !k.is_empty())
+                    .unwrap_or("Gateway")
+            ),
+        );
+        parent_ref_json.insert("name".to_string(), serde_json::json!(self.parent_ref.name));
+        if let Some(ref ns) = self.parent_ref.namespace {
+            parent_ref_json.insert("namespace".to_string(), serde_json::json!(ns));
+        }
+        if let Some(ref sn) = self.parent_ref.section_name {
+            parent_ref_json.insert("sectionName".to_string(), serde_json::json!(sn));
+        }
+        if let Some(port) = self.parent_ref.port {
+            parent_ref_json.insert("port".to_string(), serde_json::json!(port));
+        }
+        let conditions_json: Vec<serde_json::Value> = self
+            .conditions
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "type": c.type_,
+                    "status": c.status,
+                    "reason": c.reason,
+                    "message": c.message,
+                    "observedGeneration": c.observed_generation,
+                    "lastTransitionTime": c.last_transition_time.0.to_string(),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "parentRef": parent_ref_json,
+            "controllerName": CONTROLLER_NAME,
+            "conditions": conditions_json,
+        })
+    }
+}
+
+/// Compare two `ParentReference` values with Gateway API defaults normalized
+/// (`group` -> `"gateway.networking.k8s.io"`, `kind` -> `"Gateway"`,
+/// `namespace` -> `default_namespace`, empty `sectionName` -> `None`).
+pub fn parent_refs_equal(
+    a: &crate::gateway_types::ParentReference,
+    b: &crate::gateway_types::ParentReference,
+    default_namespace: &str,
+) -> bool {
+    fn norm_opt<'a>(val: Option<&'a str>, default: &'a str) -> &'a str {
+        match val {
+            Some(s) if !s.is_empty() => s,
+            _ => default,
+        }
+    }
+    fn norm_sn(val: Option<&str>) -> Option<&str> {
+        val.filter(|v| !v.is_empty())
+    }
+
+    norm_opt(a.group.as_deref(), "gateway.networking.k8s.io")
+        == norm_opt(b.group.as_deref(), "gateway.networking.k8s.io")
+        && norm_opt(a.kind.as_deref(), "Gateway") == norm_opt(b.kind.as_deref(), "Gateway")
+        && norm_opt(a.namespace.as_deref(), default_namespace)
+            == norm_opt(b.namespace.as_deref(), default_namespace)
+        && a.name == b.name
+        && norm_sn(a.section_name.as_deref()) == norm_sn(b.section_name.as_deref())
+        && a.port == b.port
+}
+
+/// Compare this controller's existing `status.parents` entries against
+/// `desired`, checking both normalized `parentRef` identity and conditions.
+pub fn own_parent_statuses_equal(
+    existing: &[RouteParentStatus],
+    desired: &[DesiredParentStatus],
+    route_namespace: &str,
+) -> bool {
+    let existing_own: Vec<&RouteParentStatus> = existing
+        .iter()
+        .filter(|p| p.controller_name == CONTROLLER_NAME)
+        .collect();
+    if existing_own.len() != desired.len() {
+        return false;
+    }
+    existing_own.iter().zip(desired.iter()).all(|(cur, des)| {
+        parent_refs_equal(&cur.parent_ref, &des.parent_ref, route_namespace)
+            && conditions_equal(&cur.conditions, &des.conditions)
+    })
+}
+
+/// Patch a route's `status.parents` atomically with `resourceVersion`
+/// concurrency, following MIP-0003 §8 decision 1:
+/// - Never writes when the route has no known parents (`desired.is_empty()`)
+///   and already carries no `CONTROLLER_NAME` entry.
+/// - Never removes `CONTROLLER_NAME` entries while initial parent caches are
+///   still syncing (`!parents_synced`).
+/// - Compares both normalized `parentRef` and conditions before patching.
+/// - Preserves foreign controller entries verbatim.
+#[allow(clippy::too_many_arguments)]
+pub async fn patch_route_parent_status<K, F>(
+    api: &Api<K>,
+    kind: &str,
+    name: &str,
+    namespace: &str,
+    route: &K,
+    desired: &[DesiredParentStatus],
+    parents_synced: bool,
+    mut existing_parents: F,
+) -> Result<(), kube::Error>
+where
+    K: Resource + Serialize + DeserializeOwned + Clone + Debug,
+    F: FnMut(&K) -> &[RouteParentStatus],
+{
+    patch_atomic_status_with_rv(api, name, route, |current| {
+        let existing = existing_parents(current);
+        let existing_own: Vec<&RouteParentStatus> = existing
+            .iter()
+            .filter(|p| p.controller_name == CONTROLLER_NAME)
+            .collect();
+
+        if desired.is_empty() {
+            #[cfg(all(test, not(coverage)))]
+            if crate::esr_model::mutations::skip_route_status_cleanup() {
+                return None;
+            }
+            if existing_own.is_empty() || !parents_synced {
+                return None;
+            }
+            return Some(serde_json::json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": kind,
+                "metadata": {
+                    "name": name,
+                    "namespace": namespace,
+                },
+                "status": {
+                    "parents": merge_route_parents(existing, Vec::new())
+                }
+            }));
+        }
+
+        if parents_synced {
+            if own_parent_statuses_equal(existing, desired, namespace) {
+                return None;
+            }
+            let ours: Vec<serde_json::Value> =
+                desired.iter().map(DesiredParentStatus::to_json).collect();
+            return Some(serde_json::json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": kind,
+                "metadata": {
+                    "name": name,
+                    "namespace": namespace,
+                },
+                "status": {
+                    "parents": merge_route_parents(existing, ours)
+                }
+            }));
+        }
+
+        let retained_unmatched: Vec<serde_json::Value> = existing_own
+            .iter()
+            .filter(|cur| {
+                !desired
+                    .iter()
+                    .any(|des| parent_refs_equal(&cur.parent_ref, &des.parent_ref, namespace))
+            })
+            .filter_map(|p| serde_json::to_value(p).ok())
+            .collect();
+
+        let matched_count = existing_own.len() - retained_unmatched.len();
+        let all_desired_match = matched_count == desired.len()
+            && desired.iter().all(|des| {
+                existing_own.iter().any(|cur| {
+                    parent_refs_equal(&cur.parent_ref, &des.parent_ref, namespace)
+                        && conditions_equal(&cur.conditions, &des.conditions)
+                })
+            });
+        if all_desired_match {
+            return None;
+        }
+
+        let mut ours = retained_unmatched;
+        ours.extend(desired.iter().map(DesiredParentStatus::to_json));
+        Some(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": kind,
+            "metadata": {
+                "name": name,
+                "namespace": namespace,
+            },
+            "status": {
+                "parents": merge_route_parents(existing, ours)
+            }
+        }))
+    })
+    .await
 }
 
 /// Maximum conflict-retry attempts when patching atomic status lists
@@ -1043,5 +1316,338 @@ mod tests {
         let final_edited: HTTPRoute =
             serde_json::from_value(edited_state.lock().unwrap().clone()).unwrap();
         assert!(final_edited.status.unwrap().parents.is_empty());
+    }
+
+    #[test]
+    fn pin_condition_time_overrides_and_restores_nested_guards() {
+        let t1: k8s_openapi::jiff::Timestamp = "2026-01-01T00:00:01Z".parse().unwrap();
+        let t2: k8s_openapi::jiff::Timestamp = "2026-01-01T00:00:02Z".parse().unwrap();
+        {
+            let _g1 = pin_condition_time(t1);
+            assert_eq!(now_timestamp(), t1);
+            assert_eq!(
+                build_condition("Accepted", true, "Accepted", "ok", 1)
+                    .last_transition_time
+                    .0,
+                t1
+            );
+            {
+                let _g2 = pin_condition_time(t2);
+                assert_eq!(now_timestamp(), t2);
+            }
+            assert_eq!(now_timestamp(), t1);
+        }
+        assert_ne!(now_timestamp(), t1);
+    }
+
+    #[test]
+    fn parent_refs_equal_normalizes_defaults() {
+        use crate::gateway_types::ParentReference;
+        let minimal = ParentReference {
+            name: "gw".into(),
+            ..Default::default()
+        };
+        let explicit = ParentReference {
+            group: Some("gateway.networking.k8s.io".into()),
+            kind: Some("Gateway".into()),
+            namespace: Some("apps".into()),
+            name: "gw".into(),
+            section_name: Some(String::new()),
+            port: None,
+        };
+        assert!(parent_refs_equal(&minimal, &explicit, "apps"));
+        assert!(!parent_refs_equal(&minimal, &explicit, "other"));
+
+        let with_section = ParentReference {
+            section_name: Some("http".into()),
+            ..explicit.clone()
+        };
+        assert!(!parent_refs_equal(&explicit, &with_section, "apps"));
+
+        let with_port = ParentReference {
+            port: Some(8080),
+            ..explicit.clone()
+        };
+        assert!(!parent_refs_equal(&explicit, &with_port, "apps"));
+
+        let listener_set = ParentReference {
+            kind: Some("ListenerSet".into()),
+            ..explicit
+        };
+        assert!(!parent_refs_equal(&minimal, &listener_set, "apps"));
+    }
+
+    #[test]
+    fn own_parent_statuses_equal_compares_parent_ref_and_ignores_foreign() {
+        use crate::gateway_types::ParentReference;
+        let cond = build_condition("Accepted", true, "Accepted", "ok", 1);
+        let foreign = RouteParentStatus {
+            parent_ref: ParentReference {
+                name: "foreign-gw".into(),
+                namespace: Some("apps".into()),
+                ..Default::default()
+            },
+            controller_name: "foreign.example/ctrl".into(),
+            conditions: vec![cond.clone()],
+        };
+        let ours_a = RouteParentStatus {
+            parent_ref: ParentReference {
+                name: "gw-a".into(),
+                namespace: Some("apps".into()),
+                ..Default::default()
+            },
+            controller_name: CONTROLLER_NAME.into(),
+            conditions: vec![cond.clone()],
+        };
+        let desired_a = DesiredParentStatus {
+            parent_ref: ParentReference {
+                group: Some("gateway.networking.k8s.io".into()),
+                kind: Some("Gateway".into()),
+                namespace: Some("apps".into()),
+                name: "gw-a".into(),
+                section_name: None,
+                port: None,
+            },
+            conditions: vec![cond.clone()],
+        };
+        let desired_b = DesiredParentStatus {
+            parent_ref: ParentReference {
+                name: "gw-b".into(),
+                ..desired_a.parent_ref.clone()
+            },
+            conditions: vec![cond],
+        };
+
+        assert!(own_parent_statuses_equal(
+            &[foreign.clone(), ours_a.clone()],
+            &[desired_a],
+            "apps"
+        ));
+        assert!(!own_parent_statuses_equal(
+            &[foreign, ours_a],
+            &[desired_b],
+            "apps"
+        ));
+    }
+
+    #[tokio::test]
+    async fn patch_route_parent_status_handles_cleanup_no_write_cold_cache_and_swap() {
+        use crate::gateway_types::{HTTPRoute, HTTPRouteStatus};
+        use crate::store::{NamespacedName, ParentKind, ParentRefState};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Mutex};
+
+        let failing_client = {
+            let svc = tower::service_fn(|req: http::Request<kube::client::Body>| async move {
+                panic!("unexpected API call: {} {}", req.method(), req.uri());
+                #[allow(unreachable_code)]
+                Ok::<http::Response<kube::client::Body>, Box<dyn std::error::Error + Send + Sync>>(
+                    http::Response::new(kube::client::Body::empty()),
+                )
+            });
+            kube::Client::new(svc, "apps")
+        };
+        let failing_api: Api<HTTPRoute> = Api::namespaced(failing_client, "apps");
+
+        // 1. No known parents and no own entry (with or without foreign entry) -> ZERO API calls.
+        let route_no_status: HTTPRoute = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": { "name": "rt", "namespace": "apps", "resourceVersion": "1", "generation": 1 },
+            "spec": {}
+        }))
+        .unwrap();
+        patch_route_parent_status(
+            &failing_api,
+            "HTTPRoute",
+            "rt",
+            "apps",
+            &route_no_status,
+            &[],
+            true,
+            |r| {
+                r.status
+                    .as_ref()
+                    .map(|s| s.parents.as_slice())
+                    .unwrap_or_default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let route_foreign_only: HTTPRoute = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": { "name": "rt", "namespace": "apps", "resourceVersion": "1", "generation": 1 },
+            "spec": {},
+            "status": {
+                "parents": [{
+                    "parentRef": { "name": "foreign-gw", "namespace": "apps" },
+                    "controllerName": "foreign.example/ctrl",
+                    "conditions": [{
+                        "type": "Accepted",
+                        "status": "True",
+                        "reason": "Accepted",
+                        "message": "foreign",
+                        "observedGeneration": 1,
+                        "lastTransitionTime": "2025-01-01T00:00:00Z"
+                    }]
+                }]
+            }
+        }))
+        .unwrap();
+        patch_route_parent_status(
+            &failing_api,
+            "HTTPRoute",
+            "rt",
+            "apps",
+            &route_foreign_only,
+            &[],
+            true,
+            |r| {
+                r.status
+                    .as_ref()
+                    .map(|s| s.parents.as_slice())
+                    .unwrap_or_default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 2. Cold cache (!parents_synced): must NOT remove our entry when desired is empty or partial.
+        let route_with_two_own_and_foreign: HTTPRoute = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": { "name": "rt", "namespace": "apps", "resourceVersion": "5", "generation": 1 },
+            "spec": {},
+            "status": {
+                "parents": [
+                    {
+                        "parentRef": { "name": "foreign-gw", "namespace": "apps" },
+                        "controllerName": "foreign.example/ctrl",
+                        "conditions": [{
+                            "type": "Accepted",
+                            "status": "True",
+                            "reason": "Accepted",
+                            "message": "foreign",
+                            "observedGeneration": 1,
+                            "lastTransitionTime": "2025-01-01T00:00:00Z"
+                        }]
+                    },
+                    {
+                        "parentRef": { "group": "gateway.networking.k8s.io", "kind": "Gateway", "name": "gw-a", "namespace": "apps" },
+                        "controllerName": CONTROLLER_NAME,
+                        "conditions": [{
+                            "type": "Accepted",
+                            "status": "True",
+                            "reason": "Accepted",
+                            "message": "ok",
+                            "observedGeneration": 1,
+                            "lastTransitionTime": "2025-01-02T00:00:00Z"
+                        }]
+                    },
+                    {
+                        "parentRef": { "group": "gateway.networking.k8s.io", "kind": "Gateway", "name": "gw-b", "namespace": "apps" },
+                        "controllerName": CONTROLLER_NAME,
+                        "conditions": [{
+                            "type": "Accepted",
+                            "status": "True",
+                            "reason": "Accepted",
+                            "message": "ok",
+                            "observedGeneration": 1,
+                            "lastTransitionTime": "2025-01-02T00:00:00Z"
+                        }]
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        let pref_a = ParentRefState {
+            parent_kind: ParentKind::Gateway,
+            gateway_namespace: "apps".into(),
+            gateway_name: "gw-a".into(),
+            section_name: None,
+            port: None,
+            accepted: true,
+            resolved_refs: true,
+            reject_reason: None,
+        };
+        let desired_a = DesiredParentStatus::from_parent_ref_state(
+            &pref_a,
+            vec![build_condition("Accepted", true, "Accepted", "ok", 1)],
+        );
+        // Both empty desired and partial desired ([gw-a] while gw-b not synced yet) must skip API calls.
+        patch_route_parent_status(
+            &failing_api,
+            "HTTPRoute",
+            "rt",
+            "apps",
+            &route_with_two_own_and_foreign,
+            &[],
+            false,
+            |r| {
+                r.status
+                    .as_ref()
+                    .map(|s| s.parents.as_slice())
+                    .unwrap_or_default()
+            },
+        )
+        .await
+        .unwrap();
+        patch_route_parent_status(
+            &failing_api,
+            "HTTPRoute",
+            "rt",
+            "apps",
+            &route_with_two_own_and_foreign,
+            std::slice::from_ref(&desired_a),
+            false,
+            |r| {
+                r.status
+                    .as_ref()
+                    .map(|s| s.parents.as_slice())
+                    .unwrap_or_default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 3. Once synced, cleanup with desired=[] removes ONLY our entries and keeps foreign verbatim.
+        let route_state = Arc::new(Mutex::new(
+            serde_json::to_value(&route_with_two_own_and_foreign).unwrap(),
+        ));
+        let conflicts = Arc::new(AtomicUsize::new(0));
+        let client = mock_rv_client(Arc::clone(&route_state), Arc::clone(&conflicts));
+        let api: Api<HTTPRoute> = Api::namespaced(client, "apps");
+        patch_route_parent_status(
+            &api,
+            "HTTPRoute",
+            "rt",
+            "apps",
+            &route_with_two_own_and_foreign,
+            &[],
+            true,
+            |r| {
+                r.status
+                    .as_ref()
+                    .map(|s| s.parents.as_slice())
+                    .unwrap_or_default()
+            },
+        )
+        .await
+        .unwrap();
+        let after_cleanup: HTTPRoute =
+            serde_json::from_value(route_state.lock().unwrap().clone()).unwrap();
+        let HTTPRouteStatus { parents } = after_cleanup.status.unwrap();
+        assert_eq!(parents.len(), 1);
+        assert_eq!(parents[0].controller_name, "foreign.example/ctrl");
+        assert_eq!(
+            parents[0].conditions[0].last_transition_time.0.to_string(),
+            "2025-01-01T00:00:00Z"
+        );
+        let _ = NamespacedName {
+            namespace: "apps".into(),
+            name: "rt".into(),
+        };
     }
 }

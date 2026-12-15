@@ -286,6 +286,7 @@ pub fn routes_for<K: RouteRefs>(event: &Event, routes: &[Arc<K>]) -> Vec<ObjectR
                 .iter()
                 .any(|s| s.namespace != ns && s.namespace == *namespace),
             Event::Namespace(name) => ns == *name,
+            Event::ParentsSynced => true,
             Event::GatewayClass(_)
             | Event::PolicyInputsSynced
             | Event::Route { .. }
@@ -555,7 +556,8 @@ pub fn gateways_for(
         Event::Gateway(_)
         | Event::Policy { .. }
         | Event::AuthBackends(_)
-        | Event::PolicyInputsSynced => Vec::new(),
+        | Event::PolicyInputsSynced
+        | Event::ParentsSynced => Vec::new(),
     }
 }
 
@@ -613,7 +615,8 @@ pub fn listener_sets_for(event: &Event, sets: &[Arc<ListenerSet>]) -> Vec<Object
             | Event::AuthBackends(_)
             | Event::ConfigMap(_)
             | Event::Secret(_)
-            | Event::PolicyInputsSynced => false,
+            | Event::PolicyInputsSynced
+            | Event::ParentsSynced => false,
         }
     };
     sets.iter()
@@ -1610,5 +1613,63 @@ mod tests {
             "unrelated"
         ));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn parents_synced_wakes_only_routes() {
+        let store = ConfigStore::new();
+        let routes = vec![route(
+            "apps",
+            "r",
+            vec![ParentReference {
+                name: "gw".into(),
+                ..Default::default()
+            }],
+            vec![],
+        )];
+        let gws = vec![Arc::new(gateway("infra", "gw", "minkgw"))];
+        let gcs = vec![Arc::new(
+            serde_json::from_value::<crate::gateway_types::GatewayClass>(serde_json::json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "GatewayClass",
+                "metadata": { "name": "minkgw" },
+                "spec": { "controllerName": crate::reconcilers::CONTROLLER_NAME }
+            }))
+            .unwrap(),
+        )];
+        let sets = vec![Arc::new(ListenerSet {
+            metadata: meta("apps", "ls"),
+            spec: ListenerSetSpec {
+                parent_ref: ParentGatewayReference {
+                    group: None,
+                    kind: None,
+                    name: "gw".into(),
+                    namespace: Some("infra".into()),
+                },
+                listeners: vec![],
+            },
+            status: None,
+        })];
+        let policies = vec![Arc::new(
+            serde_json::from_value::<BackendTLSPolicy>(serde_json::json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "BackendTLSPolicy",
+                "metadata": { "name": "p", "namespace": "apps" },
+                "spec": {
+                    "targetRefs": [{ "group": "", "kind": "Service", "name": "svc" }],
+                    "validation": { "hostname": "svc.example" }
+                }
+            }))
+            .unwrap(),
+        )];
+
+        assert_eq!(
+            names(routes_for(&Event::ParentsSynced, &routes)),
+            vec!["apps/r"]
+        );
+        assert!(gateway_classes_for(&Event::ParentsSynced, &gcs, "minkgw").is_empty());
+        assert!(gateways_for(&Event::ParentsSynced, &gws, &store).is_empty());
+        assert!(listener_sets_for(&Event::ParentsSynced, &sets).is_empty());
+        assert!(backend_tls_policies_for(&Event::ParentsSynced, &policies).is_empty());
     }
 }

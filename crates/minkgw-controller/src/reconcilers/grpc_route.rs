@@ -3,17 +3,15 @@
 //! Converts GRPCRoute resources into GRPCRouteState in ConfigStore.
 //! Uses shared `is_reference_allowed` from mod.rs for cross-namespace checks.
 
-use super::{CONTROLLER_NAME, ReconcileContext, ReconcileError, is_reference_allowed};
+use super::{ReconcileContext, ReconcileError, is_reference_allowed};
 use crate::gateway_types::{GRPCRoute, GRPCRouteFilterCRD, GRPCRouteMatch, GRPCRouteRule};
 use crate::status;
 use crate::store::{
     BackendRefState, ConfigStore, GRPCRouteMatchState, GRPCRouteRuleState, GRPCRouteState,
     HTTPFilterState, NamespacedName, ParentKind, ParentRefState, RouteKind,
 };
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::api::Api;
 use kube::runtime::controller::Action;
-use serde_json::json;
 use std::sync::Arc;
 
 // -- Core logic functions --
@@ -332,9 +330,8 @@ pub async fn reconcile_grpc_route(
         name: name.to_string(),
     };
 
-    if let Some(stored) = ctx.store.grpc_routes.get(&route_key) {
-        let mut parent_statuses = Vec::new();
-        let mut desired_conditions: Vec<Condition> = Vec::new();
+    let desired_parents = if let Some(stored) = ctx.store.grpc_routes.get(&route_key) {
+        let mut desired = Vec::new();
 
         for pref in stored
             .parent_refs
@@ -380,37 +377,10 @@ pub async fn reconcile_grpc_route(
                 generation,
             );
 
-            let mut parent_ref_json = serde_json::Map::new();
-            parent_ref_json.insert("group".to_string(), json!("gateway.networking.k8s.io"));
-            parent_ref_json.insert("kind".to_string(), json!("Gateway"));
-            parent_ref_json.insert("name".to_string(), json!(pref.gateway_name));
-            parent_ref_json.insert("namespace".to_string(), json!(pref.gateway_namespace));
-            if let Some(ref sn) = pref.section_name {
-                parent_ref_json.insert("sectionName".to_string(), json!(sn));
-            }
-
-            let conditions_json: Vec<serde_json::Value> = [&accepted_cond, &resolved_cond]
-                .iter()
-                .map(|c| {
-                    json!({
-                        "type": c.type_,
-                        "status": c.status,
-                        "reason": c.reason,
-                        "message": c.message,
-                        "observedGeneration": c.observed_generation,
-                        "lastTransitionTime": c.last_transition_time.0.to_string(),
-                    })
-                })
-                .collect();
-
-            parent_statuses.push(json!({
-                "parentRef": parent_ref_json,
-                "controllerName": CONTROLLER_NAME,
-                "conditions": conditions_json,
-            }));
-
-            desired_conditions.push(accepted_cond);
-            desired_conditions.push(resolved_cond);
+            desired.push(status::DesiredParentStatus::from_parent_ref_state(
+                pref,
+                vec![accepted_cond, resolved_cond],
+            ));
         }
 
         let accepted_count = stored.parent_refs.iter().filter(|pr| pr.accepted).count();
@@ -423,34 +393,37 @@ pub async fn reconcile_grpc_route(
             stored.parent_refs.len(),
             stored.rules.len()
         );
+        desired
+    } else {
+        Vec::new()
+    };
 
-        let api: Api<GRPCRoute> = Api::namespaced(ctx.client.clone(), namespace);
-        if let Err(e) = status::patch_atomic_status_with_rv(&api, name, route.as_ref(), |current| {
-            let existing_parents = current
+    let api: Api<GRPCRoute> = Api::namespaced(ctx.client.clone(), namespace);
+    if let Err(e) = status::patch_route_parent_status(
+        &api,
+        "GRPCRoute",
+        name,
+        namespace,
+        route.as_ref(),
+        &desired_parents,
+        ctx.store.parents_synced(),
+        |current| {
+            current
                 .status
                 .as_ref()
                 .map(|s| s.parents.as_slice())
-                .unwrap_or_default();
-            if status::conditions_equal(&status::own_parent_conditions(existing_parents), &desired_conditions) {
-                return None;
-            }
-            Some(json!({
-                "apiVersion": "gateway.networking.k8s.io/v1",
-                "kind": "GRPCRoute",
-                "metadata": {
-                    "name": name,
-                    "namespace": namespace,
-                },
-                "status": {
-                    "parents": status::merge_route_parents(existing_parents, parent_statuses.clone())
-                }
-            }))
-        })
-        .await
-        {
-            log::warn!("failed to write GRPCRoute status for {}/{}: {}; retrying", namespace, name, e);
-            return Err(e.into());
-        }
+                .unwrap_or_default()
+        },
+    )
+    .await
+    {
+        log::warn!(
+            "failed to write GRPCRoute status for {}/{}: {}; retrying",
+            namespace,
+            name,
+            e
+        );
+        return Err(e.into());
     }
 
     Ok(Action::await_change())
@@ -1468,5 +1441,165 @@ mod tests {
             vec![HTTPFilterState::UnresolvedExtensionRef]
         );
         assert!(entry.rules[1].backend_refs[1].filters.is_empty());
+    }
+
+    #[tokio::test]
+    async fn grpc_route_parent_swap_cleanup_no_write_and_cold_cache() {
+        use std::sync::Mutex;
+
+        let store = make_store();
+        let gw_a_key = NamespacedName {
+            namespace: "apps".into(),
+            name: "gw-a".into(),
+        };
+        let gw_b_key = NamespacedName {
+            namespace: "apps".into(),
+            name: "gw-b".into(),
+        };
+        store.gateways.insert(
+            gw_a_key.clone(),
+            make_gateway("gw-a", "apps", vec![make_listener("http", "HTTP", true)]),
+        );
+
+        let route_json = serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GRPCRoute",
+            "metadata": { "name": "grpc-swap", "namespace": "apps", "resourceVersion": "1", "generation": 1 },
+            "spec": { "parentRefs": [{ "name": "gw-a" }, { "name": "gw-b" }], "rules": [] }
+        });
+        let server_obj = Arc::new(Mutex::new(route_json));
+        let patches = Arc::new(Mutex::new(Vec::new()));
+        let ctx = Arc::new(ReconcileContext {
+            store: Arc::clone(&store),
+            client: crate::test_support::recording_status_patch_client(
+                Arc::clone(&server_obj),
+                Arc::clone(&patches),
+            ),
+        });
+
+        let r1: GRPCRoute = serde_json::from_value(server_obj.lock().unwrap().clone()).unwrap();
+        reconcile_grpc_route(Arc::new(r1), ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(patches.lock().unwrap().len(), 1);
+        assert_eq!(
+            patches.lock().unwrap()[0]["status"]["parents"][0]["parentRef"]["name"],
+            "gw-a"
+        );
+
+        store.gateways.remove(&gw_a_key);
+        store.gateways.insert(
+            gw_b_key.clone(),
+            make_gateway("gw-b", "apps", vec![make_listener("http", "HTTP", true)]),
+        );
+        let r2: GRPCRoute = serde_json::from_value(server_obj.lock().unwrap().clone()).unwrap();
+        reconcile_grpc_route(Arc::new(r2), ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            patches.lock().unwrap().len(),
+            2,
+            "second reconcile must rewrite status to name gw-b"
+        );
+        assert_eq!(
+            patches.lock().unwrap()[1]["status"]["parents"][0]["parentRef"]["name"],
+            "gw-b"
+        );
+
+        store.gateways.remove(&gw_b_key);
+        {
+            let mut guard = server_obj.lock().unwrap();
+            let mut parents = guard["status"]["parents"].as_array().unwrap().clone();
+            parents.insert(0, serde_json::json!({
+                "parentRef": { "name": "foreign-gw", "namespace": "apps" },
+                "controllerName": "foreign.example/ctrl",
+                "conditions": [{
+                    "type": "Accepted", "status": "True", "reason": "Accepted",
+                    "message": "foreign", "observedGeneration": 1, "lastTransitionTime": "2025-01-01T00:00:00Z"
+                }]
+            }));
+            guard["status"]["parents"] = serde_json::Value::Array(parents);
+        }
+        let r3: GRPCRoute = serde_json::from_value(server_obj.lock().unwrap().clone()).unwrap();
+        reconcile_grpc_route(Arc::new(r3), ctx).await.unwrap();
+        assert_eq!(patches.lock().unwrap().len(), 3);
+        let cleaned = patches.lock().unwrap()[2]["status"]["parents"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0]["controllerName"], "foreign.example/ctrl");
+        assert_eq!(
+            cleaned[0]["conditions"][0]["lastTransitionTime"],
+            "2025-01-01T00:00:00Z"
+        );
+
+        let forbid_ctx = Arc::new(ReconcileContext {
+            store: Arc::clone(&store),
+            client: crate::test_support::forbid_api_client(),
+        });
+        let never_none: GRPCRoute = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GRPCRoute",
+            "metadata": { "name": "grpc-never", "namespace": "apps", "generation": 1 },
+            "spec": { "parentRefs": [{ "name": "foreign-gw" }], "rules": [] }
+        }))
+        .unwrap();
+        reconcile_grpc_route(Arc::new(never_none), forbid_ctx.clone())
+            .await
+            .unwrap();
+        let never_foreign: GRPCRoute =
+            serde_json::from_value(server_obj.lock().unwrap().clone()).unwrap();
+        reconcile_grpc_route(Arc::new(never_foreign), forbid_ctx)
+            .await
+            .unwrap();
+
+        let cold_store = make_store();
+        cold_store.enable_parent_sync_gate();
+        let cold_obj = Arc::new(Mutex::new(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GRPCRoute",
+            "metadata": { "name": "grpc-cold", "namespace": "apps", "resourceVersion": "1", "generation": 1 },
+            "spec": { "parentRefs": [{ "name": "gw-a" }], "rules": [] },
+            "status": { "parents": [{
+                "parentRef": { "name": "gw-a", "namespace": "apps" },
+                "controllerName": crate::reconcilers::CONTROLLER_NAME,
+                "conditions": [{
+                    "type": "Accepted", "status": "True", "reason": "Accepted",
+                    "message": "ok", "observedGeneration": 1, "lastTransitionTime": "2025-01-02T00:00:00Z"
+                }]
+            }] }
+        })));
+        let r_cold = Arc::new(
+            serde_json::from_value::<GRPCRoute>(cold_obj.lock().unwrap().clone()).unwrap(),
+        );
+        reconcile_grpc_route(
+            r_cold.clone(),
+            Arc::new(ReconcileContext {
+                store: Arc::clone(&cold_store),
+                client: crate::test_support::forbid_api_client(),
+            }),
+        )
+        .await
+        .unwrap();
+        cold_store.mark_parents_synced();
+        let cold_patches = Arc::new(Mutex::new(Vec::new()));
+        reconcile_grpc_route(
+            r_cold,
+            Arc::new(ReconcileContext {
+                store: cold_store,
+                client: crate::test_support::recording_status_patch_client(
+                    Arc::clone(&cold_obj),
+                    Arc::clone(&cold_patches),
+                ),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cold_patches.lock().unwrap().len(), 1);
+        assert_eq!(
+            cold_patches.lock().unwrap()[0]["status"]["parents"],
+            serde_json::json!([])
+        );
     }
 }
