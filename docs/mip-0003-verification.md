@@ -193,10 +193,10 @@ The explorer treats the system as a set of atomic steps. At each state it comput
 
 | Step | Meaning | Enabled when |
 |:---|:---|:---|
-| `User(action)` | Create or delete the Gateway, route, or Service. Includes delete under a finalizer. | User budget remains and the action applies. |
-| `Finalize` | The API server removes an object whose finalizer has been cleared, and garbage-collects objects it owns. | An object carries `deletionTimestamp`. |
+| `User(action)` | Create, delete, or edit an object of the scenario's world (`world.rs`): create from the world's template, delete, delete under a finalizer, or apply one of the world's merge patches (a spec, label, or annotation edit). | User budget remains and the action applies: create needs the object to be absent, and the others need it present and not terminating. |
+| `Finalize(object)` | The API server removes an object whose finalizer has been cleared, and garbage-collects objects it owns. | The object carries `deletionTimestamp`. |
 | `Gc` | Kubernetes garbage collector deletes orphaned objects whose `ownerReferences` refer only to nonexistent UIDs, emitting delete watches. | No `Watch`, `Bus`, `Reconcile`, `SyncParents`, or `Finalize` is enabled and orphans exist. |
-| `Watch(kind)` | Deliver the oldest undelivered watch event of one kind to that kind's reflector and enqueue the key. Applies the spec-change filter of `registry::spec_changes`. | That kind's stream is non-empty. |
+| `Watch(kind)` | Deliver the oldest undelivered watch event of one kind to that kind's reflector and enqueue the key. Applies the spec-change filter, using the production `registry::spec_change_key`. | That kind's stream is non-empty. |
 | `Bus(kind)` | Deliver pending store events to one controller through the real `triggers` function and enqueue the resulting keys. | That controller has pending events. |
 | `Reconcile(kind, key)` | Run the real reconcile function for one key to completion, then apply the result as `registry` does (evict on not-found, timed requeue on error or `Action::requeue`). | The key is pending. |
 | `SyncParents` | Stage 2 promotion boundary (`parents_synced`), waking routes once initial Gateway caches have settled. | Initial objects exist, `parents_synced` is false, initial Gateway watches drained, and every initial Gateway settled or left the cache. |
@@ -215,13 +215,13 @@ This table is the written form of Gap 4. Each row is an assumption that the harn
 | **API server: apply** | Server-side apply is a deep merge of the applied document. | Field ownership, managed-field conflicts, forced apply semantics. `provisioner` reads `metadata.managedFields` to decide the replica hand-off to an autoscaler. Scenarios that use such templates must model `managedFields` first. |
 | **API server: watch** | One ordered stream per kind. Streams of different kinds are independent. | Disconnects, relists, bookmarks, `410 Gone`. |
 | **API server: deletion** | A delete under a finalizer is an update that sets `deletionTimestamp`, followed later by removal. Owned objects are removed in the same step as the owner, and orphans recreated by a stale-cache reconcile are garbage-collected once watch and reconcile work drains (`Gc`). | Background versus foreground ordering among dependents. |
-| **`kube-runtime` scheduler** | A set of pending keys per kind (duplicates collapse). A key absent from the reflector yields `ObjectNotFound`. The spec-change filter for Gateway API kinds. `owns` for the dataplane Service, written by hand in the harness. | Concurrent reconciles of different keys, backoff timing. `watches` with `registry::cache_then`, which runs the cache reconcile for a Secret, ConfigMap, or EndpointSlice inside the watch mapper before it enqueues the dependent. **Required before the Secret and ConfigMap scenarios.** |
+| **`kube-runtime` scheduler** | A set of pending keys per kind (duplicates collapse). A key absent from the reflector yields `ObjectNotFound`. The spec-change filter for Gateway API kinds. `owns` for the dataplane Service, declared in the harness descriptor table. | Concurrent reconciles of different keys, backoff timing. `watches` with `registry::cache_then`, which runs the cache reconcile for a Secret, ConfigMap, or EndpointSlice inside the watch mapper before it enqueues the dependent. **Required before the Secret and ConfigMap scenarios.** |
 | **Reconcile execution** | One reconcile runs to completion as a single step. | Interleavings at `.await` points and between threads inside the store. |
 | **Event bus** | Every subscriber receives every event, in order. Delivery to different subscribers is independent. | Overflow of the broadcast channel. Production handles `Lagged` by reconciling every object of the kind. |
 | **Time** | A timed requeue fires only when no other step is enabled. | Deadlines that pass in the middle of other activity (`PROGRAMMED_GRACE`, compile debounce). |
 | **Cluster network** | None. | Address assignment for the provisioned Service and the TCP reachability probe. |
 | **Faults** | None. | Controller restart, failed API requests, and the periodic prune. Phase 2 adds them as steps under a `fault_budget` that is separate from the user budget: `0` in the scenarios that widen kinds, `1` in dedicated scenarios. A shared budget would make every kind scenario at user budget 1 cost as much as budget 2. |
-| **User** | At most `budget` actions, at any point in the schedule. | Spec edits, label changes, concurrent writers such as other controllers. |
+| **User** | At most `budget` actions, at any point in the schedule. Creates, deletes, and the merge-patch edits that a scenario lists (spec, label, and annotation changes). | Edits that a scenario does not list. Concurrent writers such as other controllers. |
 
 ### 3.4 Exploration
 
@@ -380,7 +380,7 @@ A new scenario supplies the objects of its world, its user actions, and the kind
 | **Trigger function** | `triggers::*_for` | Maps store events to keys. |
 | **Eviction hook** | The "object gone" closure | Must be the same code that the `deletionTimestamp` branch and the prune use. |
 
-After Phase 3 the binary, the prune, and the harness read these descriptors from one table in the library. A controller then cannot be wired in production without being available to the model, and the three eviction implementations of Gap 3 become one.
+From Phase 2 the harness keeps these descriptors in one table (`esr_model/kinds.rs`), so adding a kind to the model is one entry rather than a change to every step. After Phase 3 the binary, the prune, and the harness read these descriptors from one table in the library. A controller then cannot be wired in production without being available to the model, and the three eviction implementations of Gap 3 become one.
 
 ---
 

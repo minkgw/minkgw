@@ -1,154 +1,27 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::hash::{Hash, Hasher};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 
-use k8s_openapi::api::core::v1::Service;
 use kube::runtime::controller::Action;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use super::api_server::{
-    Cluster, KINDS, Key, Kind, ObjKey, TwinHasher, canonical_observable,
-    canonical_observable_status, client_for, extract_rv, finalize_rv_ranks, hash_for_digest,
-    incarnation_of, is_provisioned, is_reconciled_gateway_api_resource, record_rv,
+    Cluster, Key, Kind, ObjKey, TwinHasher, canonical_observable, canonical_observable_status,
+    client_for, deep_merge, extract_rv, finalize_rv_ranks, hash_for_digest, incarnation_of,
+    is_provisioned, is_reconciled_gateway_api_resource, record_rv,
 };
-use crate::gateway_types::{Gateway, TCPRoute};
+use super::kinds::{ModelKind, Sched, new_model};
+use super::world::{Op, UserAction, World};
 use crate::reconcilers::provisioner::DataplaneTemplate;
-use crate::reconcilers::{self, ReconcileContext, ReconcileError};
-use crate::store::{ConfigStore, Event, GatewayClassState, NamespacedName, RouteKind};
-use crate::triggers::{gateways_for, routes_for};
-
-/// One kind's controller: its reflector cache, the objects waiting for a
-/// reconcile, the store events it has not mapped yet, and what
-/// `registry::spec_changes` last saw per object.
-pub(crate) struct KindState<K> {
-    pub(crate) cache: BTreeMap<Key, (Arc<K>, Arc<Value>)>,
-    pub(crate) queue: BTreeSet<Key>,
-    /// Timed requeues (`Action::requeue`, the error policy) not yet due.
-    pub(crate) timers: BTreeSet<Key>,
-    pub(crate) pending: VecDeque<Event>,
-    pub(crate) seen: BTreeMap<Key, String>,
-    pub(crate) subscribed: bool,
-    pub(crate) spec_filter: bool,
-}
-
-impl<K> KindState<K> {
-    pub(crate) fn new(subscribed: bool, spec_filter: bool) -> Self {
-        Self {
-            cache: BTreeMap::new(),
-            queue: BTreeSet::new(),
-            timers: BTreeSet::new(),
-            pending: VecDeque::new(),
-            seen: BTreeMap::new(),
-            subscribed,
-            spec_filter,
-        }
-    }
-
-    pub(crate) fn fork(&self) -> Self {
-        Self {
-            cache: self.cache.clone(),
-            queue: self.queue.clone(),
-            timers: self.timers.clone(),
-            pending: self.pending.clone(),
-            seen: self.seen.clone(),
-            subscribed: self.subscribed,
-            spec_filter: self.spec_filter,
-        }
-    }
-}
-
-impl<K: serde::de::DeserializeOwned> KindState<K> {
-    /// A watch event reaches the reflector, then (if it is a change a
-    /// reconcile can observe) the scheduler.
-    pub(crate) fn deliver(&mut self, key: Key, obj: Option<Arc<Value>>) {
-        match obj {
-            Some(obj) => {
-                // What `registry::spec_change_key` hashes.
-                let meta = &obj["metadata"];
-                let spec_key = format!(
-                    "{}|{}|{}|{}",
-                    meta["generation"],
-                    !meta["deletionTimestamp"].is_null(),
-                    meta["labels"],
-                    meta["annotations"]
-                );
-                let typed: K = serde_json::from_value((*obj).clone()).expect("object deserializes");
-                self.cache.insert(key.clone(), (Arc::new(typed), obj));
-                let changed = self.seen.insert(key.clone(), spec_key.clone()) != Some(spec_key);
-                if changed || !self.spec_filter {
-                    self.queue.insert(key);
-                }
-            }
-            None => {
-                self.cache.remove(&key);
-                self.seen.remove(&key);
-                self.queue.insert(key);
-            }
-        }
-    }
-
-    pub(crate) fn collect_rvs(&self, resource: &str, out: &mut HashMap<ObjKey, Vec<u64>>) {
-        for (key, (_, source)) in &self.cache {
-            let obj_key = (resource.to_string(), key.0.clone(), key.1.clone());
-            record_rv(out, &obj_key, extract_rv(source));
-        }
-    }
-
-    pub(crate) fn hash_into(
-        &self,
-        resource: &str,
-        rv_ranks: &HashMap<ObjKey, Vec<u64>>,
-        h: &mut impl Hasher,
-    ) {
-        struct HashFmt<'a, H>(&'a mut H);
-        impl<H: Hasher> std::fmt::Write for HashFmt<'_, H> {
-            fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                self.0.write(s.as_bytes());
-                Ok(())
-            }
-        }
-
-        for (key, (_, source)) in &self.cache {
-            key.hash(h);
-            let obj_key = (resource.to_string(), key.0.clone(), key.1.clone());
-            hash_for_digest(&obj_key, source, rv_ranks, h);
-        }
-        self.queue.hash(h);
-        self.timers.hash(h);
-        let _ = std::fmt::Write::write_fmt(&mut HashFmt(h), format_args!("{:?}", self.pending));
-        self.seen.hash(h);
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum User {
-    CreateGateway,
-    DeleteGateway,
-    /// A delete under a finalizer (`--cascade=foreground`, Argo CD's default):
-    /// the object stays, with a deletion timestamp, until [`Step::Finalize`].
-    DeleteGatewayForeground,
-    CreateRoute,
-    DeleteRoute,
-    CreateService,
-    DeleteService,
-}
-
-pub(crate) const USER_ACTIONS: [User; 7] = [
-    User::CreateGateway,
-    User::DeleteGateway,
-    User::DeleteGatewayForeground,
-    User::CreateRoute,
-    User::DeleteRoute,
-    User::CreateService,
-    User::DeleteService,
-];
+use crate::reconcilers::{ReconcileContext, ReconcileError};
+use crate::store::{ConfigStore, Event, GatewayClassState};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Step {
-    User(User),
+    User(UserAction),
     /// The garbage collector finishes a foreground delete.
-    Finalize,
+    Finalize(ObjKey),
     /// Kubernetes garbage collector reaps objects whose ownerReferences are gone.
     Gc,
     Watch(Kind),
@@ -170,47 +43,6 @@ impl Step {
     pub(crate) fn is_timer(&self) -> bool {
         matches!(self, Step::Timer(..))
     }
-}
-
-pub(crate) fn gw_key() -> ObjKey {
-    ("gateways".into(), "infra".into(), "gw".into())
-}
-pub(crate) fn route_key() -> ObjKey {
-    ("tcproutes".into(), "apps".into(), "r".into())
-}
-pub(crate) fn svc_key() -> ObjKey {
-    ("services".into(), "apps".into(), "backend".into())
-}
-
-pub(crate) fn gateway_object() -> Value {
-    json!({
-        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
-        "metadata": {"name": "gw", "namespace": "infra", "generation": 1},
-        "spec": {
-            "gatewayClassName": "minkgw",
-            "listeners": [{"name": "tcp", "port": 9000, "protocol": "TCP",
-                           "allowedRoutes": {"namespaces": {"from": "All"}}}]
-        }
-    })
-}
-
-pub(crate) fn route_object() -> Value {
-    json!({
-        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "TCPRoute",
-        "metadata": {"name": "r", "namespace": "apps", "generation": 1},
-        "spec": {
-            "parentRefs": [{"name": "gw", "namespace": "infra"}],
-            "rules": [{"backendRefs": [{"name": "backend", "port": 80}]}]
-        }
-    })
-}
-
-pub(crate) fn service_object() -> Value {
-    json!({
-        "apiVersion": "v1", "kind": "Service",
-        "metadata": {"name": "backend", "namespace": "apps"},
-        "spec": {"ports": [{"port": 80, "targetPort": 8080, "protocol": "TCP"}]}
-    })
 }
 
 fn model_timestamp(rv: u64) -> k8s_openapi::jiff::Timestamp {
@@ -250,14 +82,14 @@ impl Harness {
 }
 
 pub(crate) struct Sim {
+    pub(crate) world: Arc<World>,
     pub(crate) cluster: Cluster,
     pub(crate) store: Arc<ConfigStore>,
     pub(crate) tap: broadcast::Receiver<(u64, Event)>,
-    pub(crate) gateways: KindState<Gateway>,
-    pub(crate) routes: KindState<TCPRoute>,
-    pub(crate) services: KindState<Service>,
+    /// One controller per kind of the world.
+    pub(crate) kinds: BTreeMap<Kind, Box<dyn ModelKind>>,
     pub(crate) user_budget: u8,
-    pub(crate) allowed_actions: Vec<User>,
+    pub(crate) allowed_actions: Vec<UserAction>,
     pub(crate) managed_classes: BTreeSet<String>,
     pub(crate) recovery_evidence: BTreeSet<ObjKey>,
     pub(crate) initial_gateways: BTreeSet<Key>,
@@ -281,14 +113,24 @@ fn fresh_store() -> ConfigStore {
 }
 
 impl Sim {
-    /// A controller starting on `objects`: empty store and caches, the initial
-    /// LIST of every watched kind waiting to be delivered, with the cold-cache
-    /// parent sync gate enabled.
+    /// A controller starting on `objects` in the TCP world: empty store and
+    /// caches, the initial LIST of every watched kind waiting to be
+    /// delivered, with the cold-cache parent sync gate enabled.
     pub(crate) fn starting_on(objects: &BTreeMap<ObjKey, Arc<Value>>, user_budget: u8) -> Self {
         Self::starting_on_with_gate(objects, user_budget, true)
     }
 
     pub(crate) fn starting_on_with_gate(
+        objects: &BTreeMap<ObjKey, Arc<Value>>,
+        user_budget: u8,
+        gate_parents: bool,
+    ) -> Self {
+        Self::starting_in(Arc::new(World::tcp()), objects, user_budget, gate_parents)
+    }
+
+    /// A controller of `world` starting on `objects`.
+    pub(crate) fn starting_in(
+        world: Arc<World>,
         objects: &BTreeMap<ObjKey, Arc<Value>>,
         user_budget: u8,
         gate_parents: bool,
@@ -334,14 +176,13 @@ impl Sim {
         }
         let tap = store.events.subscribe();
         Self {
+            kinds: world.kinds.iter().map(|&k| (k, new_model(k))).collect(),
+            allowed_actions: world.actions.clone(),
+            world,
             cluster,
             store,
             tap,
-            gateways: KindState::new(true, true),
-            routes: KindState::new(true, true),
-            services: KindState::new(false, false),
             user_budget,
-            allowed_actions: USER_ACTIONS.to_vec(),
             managed_classes: BTreeSet::from(["minkgw".to_string()]),
             recovery_evidence: BTreeSet::new(),
             initial_gateways,
@@ -350,16 +191,25 @@ impl Sim {
         }
     }
 
+    /// A fresh controller of the same world, with the same notion of which
+    /// classes are ours and which objects are recovery evidence, starting on
+    /// `objects` with no user budget (the oracle of MIP-0003 §2.2).
+    pub(crate) fn fresh_controller_on(&self, objects: &BTreeMap<ObjKey, Arc<Value>>) -> Self {
+        let mut fresh = Self::starting_in(Arc::clone(&self.world), objects, 0, true);
+        fresh.managed_classes = self.managed_classes.clone();
+        fresh.recovery_evidence = self.recovery_evidence.clone();
+        fresh
+    }
+
     pub(crate) fn fork(&self) -> Self {
         let store = Arc::new(self.store.fork_for_model());
         let tap = store.events.subscribe();
         Self {
+            world: Arc::clone(&self.world),
             cluster: self.cluster.clone(),
             store,
             tap,
-            gateways: self.gateways.fork(),
-            routes: self.routes.fork(),
-            services: self.services.fork(),
+            kinds: self.kinds.iter().map(|(&k, m)| (k, m.fork())).collect(),
             user_budget: self.user_budget,
             allowed_actions: self.allowed_actions.clone(),
             managed_classes: self.managed_classes.clone(),
@@ -368,6 +218,22 @@ impl Sim {
             initial_gw_watch_remaining: self.initial_gw_watch_remaining,
             settled_initial_gateways: self.settled_initial_gateways.clone(),
         }
+    }
+
+    pub(crate) fn kind(&self, kind: Kind) -> &dyn ModelKind {
+        self.kinds.get(&kind).expect("kind in world").as_ref()
+    }
+
+    pub(crate) fn kind_mut(&mut self, kind: Kind) -> &mut dyn ModelKind {
+        self.kinds.get_mut(&kind).expect("kind in world").as_mut()
+    }
+
+    pub(crate) fn sched(&self, kind: Kind) -> &Sched {
+        self.kind(kind).sched()
+    }
+
+    pub(crate) fn sched_mut(&mut self, kind: Kind) -> &mut Sched {
+        self.kind_mut(kind).sched_mut()
     }
 
     /// What a user can see once the dust settles: the entire `ConfigStore`,
@@ -419,9 +285,9 @@ impl Sim {
                 }
             }
         }
-        self.gateways.collect_rvs("gateways", &mut collected);
-        self.routes.collect_rvs("tcproutes", &mut collected);
-        self.services.collect_rvs("services", &mut collected);
+        for model in self.kinds.values() {
+            model.collect_rvs(&mut collected);
+        }
         for entry in self.store.config_map_rvs.iter() {
             let k = entry.key();
             let obj_key = ("configmaps".into(), k.namespace.clone(), k.name.clone());
@@ -463,26 +329,21 @@ impl Sim {
                 }
             }
         }
-        self.gateways.hash_into("gateways", &rv_ranks, &mut h);
-        self.routes.hash_into("tcproutes", &rv_ranks, &mut h);
-        self.services.hash_into("services", &rv_ranks, &mut h);
+        for model in self.kinds.values() {
+            model.hash_into(&rv_ranks, &mut h);
+        }
         self.user_budget.hash(&mut h);
         self.initial_gw_watch_remaining.hash(&mut h);
         self.initial_gateways.hash(&mut h);
         self.settled_initial_gateways.hash(&mut h);
         if self.user_budget > 0 {
-            for &action in &self.allowed_actions {
-                let key = match action {
-                    User::CreateGateway => gw_key(),
-                    User::CreateRoute => route_key(),
-                    User::CreateService => svc_key(),
-                    User::DeleteGateway
-                    | User::DeleteGatewayForeground
-                    | User::DeleteRoute
-                    | User::DeleteService => continue,
-                };
-                if !self.cluster.objects.contains_key(&key) || self.user_budget >= 2 {
-                    let inc = self.cluster.incarnations.get(&key).copied().unwrap_or(0);
+            for action in &self.allowed_actions {
+                if action.op != Op::Create {
+                    continue;
+                }
+                let key = &action.key;
+                if !self.cluster.objects.contains_key(key) || self.user_budget >= 2 {
+                    let inc = self.cluster.incarnations.get(key).copied().unwrap_or(0);
                     (key, inc).hash(&mut h);
                 }
             }
@@ -494,61 +355,54 @@ impl Sim {
         !self.store.parents_synced()
             && self.initial_gw_watch_remaining == 0
             && self.initial_gateways.iter().all(|k| {
-                self.settled_initial_gateways.contains(k) || !self.gateways.cache.contains_key(k)
+                self.settled_initial_gateways.contains(k) || !self.kind(Kind::Gateway).is_cached(k)
             })
+    }
+
+    fn is_terminating(obj: &Value) -> bool {
+        !obj["metadata"]["deletionTimestamp"].is_null()
     }
 
     pub(crate) fn enabled(&self) -> Vec<Step> {
         let mut steps = Vec::new();
         if self.user_budget > 0 {
-            let has = |k: ObjKey| self.cluster.objects.contains_key(&k);
-            let gw_live = self
-                .cluster
-                .objects
-                .get(&gw_key())
-                .is_some_and(|gw| gw["metadata"]["deletionTimestamp"].is_null());
-            for &action in &self.allowed_actions {
-                let possible = match action {
-                    User::CreateGateway => !has(gw_key()),
-                    User::DeleteGateway | User::DeleteGatewayForeground => gw_live,
-                    User::CreateRoute => !has(route_key()),
-                    User::DeleteRoute => has(route_key()),
-                    User::CreateService => !has(svc_key()),
-                    User::DeleteService => has(svc_key()),
+            for action in &self.allowed_actions {
+                let obj = self.cluster.objects.get(&action.key);
+                let possible = match action.op {
+                    Op::Create => obj.is_none(),
+                    Op::Delete | Op::DeleteForeground | Op::Edit(_) => {
+                        obj.is_some_and(|o| !Self::is_terminating(o))
+                    }
                 };
                 if possible {
-                    steps.push(Step::User(action));
+                    steps.push(Step::User(action.clone()));
                 }
             }
         }
-        if self
-            .cluster
-            .objects
-            .get(&gw_key())
-            .is_some_and(|gw| !gw["metadata"]["deletionTimestamp"].is_null())
-        {
-            steps.push(Step::Finalize);
+        for (key, obj) in &self.cluster.objects {
+            if Self::is_terminating(obj) {
+                steps.push(Step::Finalize(key.clone()));
+            }
         }
-        for kind in KINDS {
+        for &kind in self.kinds.keys() {
             if self.cluster.watch.get(&kind).is_some_and(|q| !q.is_empty()) {
                 steps.push(Step::Watch(kind));
             }
         }
-        if !self.gateways.pending.is_empty() {
-            steps.push(Step::Bus(Kind::Gateway));
+        for (&kind, model) in &self.kinds {
+            if !model.sched().pending.is_empty() {
+                steps.push(Step::Bus(kind));
+            }
         }
-        if !self.routes.pending.is_empty() {
-            steps.push(Step::Bus(Kind::TcpRoute));
+        for (&kind, model) in &self.kinds {
+            steps.extend(
+                model
+                    .sched()
+                    .queue
+                    .iter()
+                    .map(|k| Step::Reconcile(kind, k.clone())),
+            );
         }
-        let queued = |kind, queue: &BTreeSet<Key>| {
-            queue
-                .iter()
-                .map(move |k| Step::Reconcile(kind, k.clone()))
-                .collect::<Vec<_>>()
-        };
-        steps.extend(queued(Kind::Gateway, &self.gateways.queue));
-        steps.extend(queued(Kind::TcpRoute, &self.routes.queue));
-        steps.extend(queued(Kind::Service, &self.services.queue));
         if self.can_sync_parents() {
             steps.push(Step::SyncParents);
         }
@@ -559,45 +413,25 @@ impl Sim {
                     | Step::Bus(_)
                     | Step::Reconcile(..)
                     | Step::SyncParents
-                    | Step::Finalize
+                    | Step::Finalize(_)
             )
         });
         if !busy {
             if self.cluster.has_orphans() {
                 steps.push(Step::Gc);
             } else {
-                let due = |kind, timers: &BTreeSet<Key>| {
-                    timers
-                        .iter()
-                        .map(move |k| Step::Timer(kind, k.clone()))
-                        .collect::<Vec<_>>()
-                };
-                steps.extend(due(Kind::Gateway, &self.gateways.timers));
-                steps.extend(due(Kind::TcpRoute, &self.routes.timers));
-                steps.extend(due(Kind::Service, &self.services.timers));
+                for (&kind, model) in &self.kinds {
+                    steps.extend(
+                        model
+                            .sched()
+                            .timers
+                            .iter()
+                            .map(|k| Step::Timer(kind, k.clone())),
+                    );
+                }
             }
         }
         steps
-    }
-
-    /// The `Gone` hooks of `main.rs`.
-    fn gone(&self, kind: Kind, key: &Key) {
-        let store = &self.store;
-        let name = NamespacedName {
-            namespace: key.0.clone(),
-            name: key.1.clone(),
-        };
-        match kind {
-            Kind::Gateway => {
-                store.evict_gateway(&name);
-            }
-            Kind::TcpRoute => {
-                reconcilers::remove_route(store, &store.tcp_routes, RouteKind::Tcp, &name);
-            }
-            Kind::Service => {
-                reconcilers::service::forget(store, &key.0, &key.1);
-            }
-        }
     }
 
     /// What `registry` does with a reconcile's result: evict on a 404, run
@@ -606,19 +440,40 @@ impl Sim {
         let (settled, rerun) = match result {
             Ok(action) => (true, action != Action::await_change()),
             Err(e) if crate::registry::is_not_found(&e) => {
-                self.gone(kind, &key);
+                self.kind(kind).gone(&self.store, &key);
                 (true, false)
             }
             Err(_) => (false, true),
         };
         if rerun {
-            match kind {
-                Kind::Gateway => self.gateways.timers.insert(key),
-                Kind::TcpRoute => self.routes.timers.insert(key),
-                Kind::Service => self.services.timers.insert(key),
-            };
+            self.sched_mut(kind).timers.insert(key);
         }
         settled
+    }
+
+    fn apply_user(&mut self, action: &UserAction) {
+        let key = action.key.clone();
+        match &action.op {
+            Op::Create => {
+                let obj = self.world.templates[&key].clone();
+                self.cluster.put(key, obj);
+            }
+            Op::Delete => drop(self.cluster.remove(&key)),
+            Op::DeleteForeground => {
+                let mut obj = (*self.cluster.objects[&key]).clone();
+                obj["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+                obj["metadata"]["finalizers"] = json!(["foregroundDeletion"]);
+                self.cluster.put(key, obj);
+            }
+            Op::Edit(label) => {
+                let mut obj = (*self.cluster.objects[&key]).clone();
+                deep_merge(
+                    &mut obj,
+                    &self.world.edits[&(key.clone(), Arc::clone(label))],
+                );
+                self.cluster.put(key, obj);
+            }
+        }
     }
 
     pub(crate) fn apply(&mut self, step: &Step, h: &Harness) {
@@ -626,22 +481,9 @@ impl Sim {
         match step {
             Step::User(action) => {
                 self.user_budget -= 1;
-                match action {
-                    User::CreateGateway => self.cluster.put(gw_key(), gateway_object()),
-                    User::CreateRoute => self.cluster.put(route_key(), route_object()),
-                    User::CreateService => self.cluster.put(svc_key(), service_object()),
-                    User::DeleteGateway => drop(self.cluster.remove(&gw_key())),
-                    User::DeleteRoute => drop(self.cluster.remove(&route_key())),
-                    User::DeleteService => drop(self.cluster.remove(&svc_key())),
-                    User::DeleteGatewayForeground => {
-                        let mut gw = (*self.cluster.objects[&gw_key()]).clone();
-                        gw["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
-                        gw["metadata"]["finalizers"] = json!(["foregroundDeletion"]);
-                        self.cluster.put(gw_key(), gw);
-                    }
-                }
+                self.apply_user(action);
             }
-            Step::Finalize => drop(self.cluster.remove(&gw_key())),
+            Step::Finalize(key) => drop(self.cluster.remove(key)),
             Step::Gc => self.cluster.gc_orphans(),
             Step::SyncParents => {
                 self.store.mark_parents_synced();
@@ -653,76 +495,28 @@ impl Sim {
                     .cluster
                     .watch
                     .get_mut(kind)
-                    .and_then(VecDeque::pop_front)
+                    .and_then(std::collections::VecDeque::pop_front)
                     .expect("enabled");
                 let short = (key.1.clone(), key.2.clone());
-                match kind {
-                    Kind::Gateway => {
-                        self.initial_gw_watch_remaining =
-                            self.initial_gw_watch_remaining.saturating_sub(1);
-                        self.gateways.deliver(short, obj);
-                    }
-                    Kind::TcpRoute => self.routes.deliver(short, obj),
-                    Kind::Service => {
-                        // `Controller::owns`: a dataplane Service wakes its Gateway.
-                        let owner = self
-                            .services
-                            .cache
-                            .get(&short)
-                            .and_then(|(s, _)| s.metadata.owner_references.clone())
-                            .or_else(|| {
-                                obj.as_ref().and_then(|o| {
-                                    serde_json::from_value(o["metadata"]["ownerReferences"].clone())
-                                        .ok()
-                                })
-                            })
-                            .unwrap_or_default();
-                        for o in owner.iter().filter(|o| o.kind == "Gateway") {
-                            self.gateways
-                                .queue
-                                .insert((short.0.clone(), o.name.clone()));
-                        }
-                        self.services.deliver(short, obj);
+                if *kind == Kind::Gateway {
+                    self.initial_gw_watch_remaining =
+                        self.initial_gw_watch_remaining.saturating_sub(1);
+                }
+                for (owner_kind, owner) in self.kind(*kind).owners(&short, obj.as_ref()) {
+                    if let Some(model) = self.kinds.get_mut(&owner_kind) {
+                        model.sched_mut().queue.insert(owner);
                     }
                 }
+                self.kind_mut(*kind).deliver(short, obj);
             }
-            Step::Bus(Kind::Gateway) => {
-                let event = self.gateways.pending.pop_front().expect("enabled");
-                let cache: Vec<Arc<Gateway>> = self
-                    .gateways
-                    .cache
-                    .values()
-                    .map(|(o, _)| Arc::clone(o))
-                    .collect();
-                for r in gateways_for(&event, &cache, &self.store) {
-                    self.gateways
-                        .queue
-                        .insert((r.namespace.unwrap_or_default(), r.name));
-                }
+            Step::Bus(kind) => {
+                let store = Arc::clone(&self.store);
+                self.kind_mut(*kind).bus(&store);
             }
-            Step::Bus(Kind::TcpRoute) => {
-                let event = self.routes.pending.pop_front().expect("enabled");
-                let cache: Vec<Arc<TCPRoute>> = self
-                    .routes
-                    .cache
-                    .values()
-                    .map(|(o, _)| Arc::clone(o))
-                    .collect();
-                for r in routes_for(&event, &cache) {
-                    self.routes
-                        .queue
-                        .insert((r.namespace.unwrap_or_default(), r.name));
-                }
-            }
-            Step::Bus(Kind::Service) => unreachable!("the Service controller has no subscription"),
             Step::Timer(kind, key) => {
-                let (timers, queue) = match kind {
-                    Kind::Gateway => (&mut self.gateways.timers, &mut self.gateways.queue),
-                    Kind::TcpRoute => (&mut self.routes.timers, &mut self.routes.queue),
-                    Kind::Service => (&mut self.services.timers, &mut self.services.queue),
-                };
-                timers.remove(key);
-                queue.insert(key.clone());
+                let sched = self.sched_mut(*kind);
+                sched.timers.remove(key);
+                sched.queue.insert(key.clone());
             }
             Step::Reconcile(kind, key) => {
                 let _clock = crate::status::pin_condition_time(model_timestamp(self.cluster.rv));
@@ -730,57 +524,18 @@ impl Sim {
                     store: Arc::clone(&self.store),
                     client: h.client.clone(),
                 });
+                let sched = self.sched_mut(*kind);
+                sched.queue.remove(key);
+                sched.timers.remove(key);
                 *h.slot.lock().unwrap_or_else(|e| e.into_inner()) =
                     std::mem::take(&mut self.cluster);
-                let result = match kind {
-                    Kind::Gateway => {
-                        self.gateways.queue.remove(key);
-                        self.gateways.timers.remove(key);
-                        self.gateways
-                            .cache
-                            .get(key)
-                            .map(|(gw, _)| Arc::clone(gw))
-                            .map(|gw| {
-                                h.rt.block_on(
-                                    reconcilers::gateway::reconcile_gateway_with_template(
-                                        gw,
-                                        ctx,
-                                        &h.template,
-                                    ),
-                                )
-                            })
-                    }
-                    Kind::TcpRoute => {
-                        self.routes.queue.remove(key);
-                        self.routes.timers.remove(key);
-                        self.routes
-                            .cache
-                            .get(key)
-                            .map(|(r, _)| Arc::clone(r))
-                            .map(|r| {
-                                h.rt.block_on(
-                                    reconcilers::l4_route::reconcile_l4_route::<TCPRoute>(r, ctx),
-                                )
-                            })
-                    }
-                    Kind::Service => {
-                        self.services.queue.remove(key);
-                        self.services.timers.remove(key);
-                        self.services
-                            .cache
-                            .get(key)
-                            .map(|(s, _)| Arc::clone(s))
-                            .map(|s| {
-                                h.rt.block_on(reconcilers::service::reconcile_service(s, ctx))
-                            })
-                    }
-                };
+                let result = self.kind(*kind).reconcile(key, ctx, &h.rt, &h.template);
                 self.cluster =
                     std::mem::take(&mut *h.slot.lock().unwrap_or_else(|e| e.into_inner()));
                 let settled = match result {
                     // The runtime's `ObjectNotFound`: not in the reflector any more.
                     None => {
-                        self.gone(*kind, key);
+                        self.kind(*kind).gone(&self.store, key);
                         false
                     }
                     Some(result) => self.settle(*kind, key.clone(), result),
@@ -791,11 +546,8 @@ impl Sim {
             }
         }
         while let Ok((_, event)) = self.tap.try_recv() {
-            if self.gateways.subscribed {
-                self.gateways.pending.push_back(event.clone());
-            }
-            if self.routes.subscribed {
-                self.routes.pending.push_back(event);
+            for model in self.kinds.values_mut().filter(|m| m.subscribed()) {
+                model.sched_mut().pending.push_back(event.clone());
             }
         }
     }
@@ -809,7 +561,7 @@ impl Sim {
         const MAX_ORACLE_TOTAL_STEPS: usize = 2_000;
 
         let mut total_steps = 0usize;
-        let mut recent = VecDeque::with_capacity(32);
+        let mut recent = std::collections::VecDeque::with_capacity(32);
 
         for _ in 0..MAX_ORACLE_ROUNDS {
             let before = self.observable();

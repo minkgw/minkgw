@@ -14,8 +14,6 @@ pub(crate) enum Kind {
     Service,
 }
 
-pub(crate) const KINDS: [Kind; 3] = [Kind::Gateway, Kind::TcpRoute, Kind::Service];
-
 impl Kind {
     pub(crate) fn of_resource(resource: &str) -> Option<Kind> {
         match resource {
