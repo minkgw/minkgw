@@ -311,6 +311,7 @@ pub(crate) fn clean_for_oracle(
                         "ownerReferences",
                         "labels",
                         "resourceVersion",
+                        "deletionTimestamp",
                     ] {
                         if let Some(v) = meta.get(field) {
                             clean_meta.insert(field.into(), v.clone());

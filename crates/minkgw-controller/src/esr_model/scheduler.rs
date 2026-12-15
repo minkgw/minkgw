@@ -460,6 +460,23 @@ impl Sim {
         self.initial_gw_watch_remaining.hash(&mut h);
         self.initial_gateways.hash(&mut h);
         self.settled_initial_gateways.hash(&mut h);
+        if self.user_budget > 0 {
+            for &action in &self.allowed_actions {
+                let key = match action {
+                    User::CreateGateway => gw_key(),
+                    User::CreateRoute => route_key(),
+                    User::CreateService => svc_key(),
+                    User::DeleteGateway
+                    | User::DeleteGatewayForeground
+                    | User::DeleteRoute
+                    | User::DeleteService => continue,
+                };
+                if !self.cluster.objects.contains_key(&key) || self.user_budget >= 2 {
+                    let inc = self.cluster.incarnations.get(&key).copied().unwrap_or(0);
+                    (key, inc).hash(&mut h);
+                }
+            }
+        }
         h.finish_u128()
     }
 

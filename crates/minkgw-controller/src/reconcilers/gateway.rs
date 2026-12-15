@@ -2133,12 +2133,11 @@ pub(crate) async fn reconcile_gateway_with_template(
     );
 
     #[cfg(all(test, not(coverage)))]
-    let force_status_rewrite = crate::esr_model::mutations::force_gateway_status_rewrite();
-    #[cfg(not(all(test, not(coverage))))]
-    let force_status_rewrite = false;
+    let addresses_changed =
+        addresses_changed || crate::esr_model::mutations::force_gateway_status_rewrite();
 
     let api: Api<Gateway> = Api::namespaced(ctx.client.clone(), namespace);
-    if attached_routes_changed || addresses_changed || force_status_rewrite {
+    if attached_routes_changed || addresses_changed {
         log::info!(
             "Gateway {}/{}: patching status (attached_routes_changed={}, addresses_changed={})",
             namespace,

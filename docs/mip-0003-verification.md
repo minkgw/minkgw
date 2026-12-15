@@ -88,11 +88,12 @@ The property is the one Anvil names *eventually stable reconciliation* (ESR)[^an
 - **Resting place.** A closed component: a strongly connected component of the system-step graph that no system step leaves. It may contain several states when a timed requeue keeps firing.
 - **Oracle.** For each resting place, a fresh controller is started on the cluster's inputs and run until it rests. Its observable is the expected value. Section 2.3 defines the inputs.
 
-The check has three parts.
+The check has four parts.
 
 1. **Termination.** Every cycle of system steps lies inside a resting place and contains a `Timer` step. Outside the resting places the graph is then acyclic. Because the graph is finite, every schedule ends in a resting place, with **no fairness assumption**. A state with a self-loop and an exit to a good state fails here. A ping-pong of `Bus` and `Reconcile` steps fails here too, even when nothing observable changes.
-2. **Stability.** All states of a resting place have the same observable. A timer may fire for ever, but it may not move anything a user can see.
-3. **Convergence.** That observable equals the oracle's.
+2. **Quietness.** No system step inside a resting place may mutate the API server. A resting place whose loop writes to the API server fails with `WRITE LOOP`, catching steady-state timestamp-only or redundant status rewrites even when the canonical observable stays constant.
+3. **Stability.** All states of a resting place have the same observable. A timer may fire for ever, but it may not move anything a user can see.
+4. **Convergence.** That observable equals the oracle's.
 
 ```mermaid
 flowchart TD
@@ -100,7 +101,9 @@ flowchart TD
     B --> C["Transition graph<br/>(user steps removed)"]
     C --> T{"Every cycle inside a closed<br/>component, with a Timer step?"}
     T -- "no" --> F1["Fail: livelock"]
-    T -- "yes" --> E{"One observable per<br/>closed component?"}
+    T -- "yes" --> Q{"Any server-mutating step<br/>inside a closed component?"}
+    Q -- "yes" --> Fq["Fail: write loop"]
+    Q -- "no" --> E{"One observable per<br/>closed component?"}
     E -- "no" --> F2["Fail: a timer moves<br/>visible state"]
     E -- "yes" --> G["Remove controller outputs,<br/>run a fresh controller"]
     G --> H{"Observable equals<br/>fresh controller?"}
@@ -110,7 +113,7 @@ flowchart TD
 
 The termination rule is strict on purpose. If a later scenario adds environment steps that a timer legitimately waits for (for example an address being assigned), those steps are bounded by a budget and removed from the graph like user steps, or the scenario states the fairness assumption it needs.
 
-The checker itself is tested on small hand-built graphs: a self-loop with an exit, a `Bus` and `Reconcile` ping-pong with a constant observable, a timer cycle that changes nothing (must pass), and a timer cycle that changes the observable.
+The checker itself is tested on small hand-built graphs: a self-loop with an exit, a `Bus` and `Reconcile` ping-pong with a constant observable, a timer cycle that changes nothing (must pass), a timer cycle that changes the observable, a resting-place server-mutating write loop, and shortest-BFS-distance ordering of multiple violations.
 
 ### 2.3 What the Oracle Does and Does Not Establish
 
@@ -120,7 +123,7 @@ For that to work, the fresh controller must start from the cluster's **inputs**,
 
 - **Removed:** status written by this controller on Gateway API objects (entries and conditions that carry our `controllerName`, and the status of Gateways of our class), and the objects the controller provisioned, except where they are recovery evidence (below).
 - **Kept:** specs, status owned by the environment (for example `Service.status.loadBalancer`), status entries of other controllers, and `metadata.uid` of live objects, so that names derived from a Gateway's UID match.
-- **Kept as recovery evidence:** a provisioned object that the controller reads back in order to decide what to do. Its existence and ownership are kept (name, UID, owner references, no deletion in progress). Its spec is removed, so the fresh controller must still compute the desired spec, and the observable compares it.
+- **Kept as recovery evidence:** a provisioned object that the controller reads back in order to decide what to do. Its existence, ownership, and deletion state are kept (name, UID, owner references, and `deletionTimestamp` when terminating). Its spec is removed, so the fresh controller must still compute the desired spec, and the observable compares it.
 
 Recovery evidence is durable state that the controller is designed to depend on, so removing it would report a false divergence. The case that motivates the rule is in #47. A Gateway whose class is deleted keeps serving if an owned Deployment for the same Gateway UID exists, and a controller with a cold store reads that Deployment before it evaluates listeners. With the Deployment removed from the oracle's input, the fresh controller would evict a Gateway that the running controller correctly keeps. Each scenario lists the objects it treats as recovery evidence, and the property is then convergence relative to the user's inputs plus that evidence. A scenario for this policy runs the same deleted class with and without an owned Deployment.
 
@@ -141,7 +144,7 @@ The proof of concept implements a weaker check. Phase 1 closes every row. The re
 | **Observable** | Store dump plus `TCPRoute` status. | A stale `Gateway.status` (for example `attachedRoutes`, which the store does not hold) or a stale provisioned Service would pass. | Status of every reconciled kind and specs of provisioned objects, with a mutation test that proves each is compared. |
 | **Oracle input** | Snapshot including controller-written status. | Leftover status is masked (Section 2.3). | Clean the snapshot as defined in Section 2.3. |
 | **State identity** | The digest drops `resourceVersion` everywhere. | Two states that differ only in whether a cached version is stale get the same digest, although the same status patch returns `200` in one and `409` in the other. The search may skip a reachable behaviour. | Keep version order in the digest (Section 3.4). |
-| **No-op writes** | A write is dropped when the canonical forms match, and the canonical form removes `lastTransitionTime`. | A reconcile that rewrites only a timestamp on every run looks idle. | Drop a write only when nothing but `resourceVersion` and `managedFields` differs. This needs deterministic timestamps, so the clock reads behind condition timestamps (one in `status.rs`, one in `reconcilers/reference_grant.rs`) become injectable. |
+| **No-op writes** | A write is dropped when the canonical forms match, and the canonical form removes `lastTransitionTime`. | A reconcile that rewrites only a timestamp on every run looks idle. | Drop a write only when nothing but `resourceVersion` and `managedFields` differs, record whether each transition mutated the API server, reject server-mutating steps in resting places (`WRITE LOOP`), and verify with a redundant status-rewrite mutation test. This needs deterministic timestamps, so the clock reads behind condition timestamps (one in `status.rs`, one in `reconcilers/reference_grant.rs`) become injectable. |
 
 ---
 
@@ -223,7 +226,7 @@ This table is the written form of Gap 4. Each row is an assumption that the harn
 ### 3.4 Exploration
 
 - **State.** The model API server, the per-kind scheduler state, and a deep copy of the `ConfigStore`.
-- **State identity.** A state is identified by a 128-bit digest. The digest and the observable use different normalisations, and they must not be confused. The observable drops versions, because a user does not care about them. The digest must keep every relationship that can change future behaviour, including which cached or queued object versions are older than the server's. Absolute version numbers would make every state unique, so versions are renumbered by rank across the server's objects, the reflector caches, and the queued watch events before hashing. The proof of concept drops versions from the digest as well (Section 2.4).
+- **State identity.** A state is identified by a 128-bit digest. The digest and the observable use different normalisations, and they must not be confused. The observable drops versions, because a user does not care about them. The digest must keep every relationship that can change future behaviour, including which cached or queued object versions are older than the server's, and UID incarnation counters for user-creatable keys while `user_budget > 0` so states whose next create would assign different UIDs stay distinct. Absolute version numbers would make every state unique, so versions are renumbered by rank across the server's objects, the reflector caches, and the queued watch events before hashing. The proof of concept drops versions from the digest as well (Section 2.4).
 - **Search.** Depth-first with an explicit stack. Each step forks the state, applies the step, and records the edge. Breadth-first search was tried first and exhausted memory, because the frontier holds full states.
 - **Runtime.** A single-threaded `tokio` runtime with paused time. No sleeps, no real network, no ports.
 - **Counterexample.** When a resting place fails, a breadth-first pass over the recorded graph yields the shortest path from the initial state. The failure message prints the steps, the observable reached, and the oracle's observable.

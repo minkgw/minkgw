@@ -233,7 +233,7 @@ pub(crate) fn check_abstract_graph(
         .collect();
     let nontimer_comps = tarjan_sccs(&nontimer_adj);
 
-    let mut violations = Vec::new();
+    let mut violations: Vec<(usize, String)> = Vec::new();
     let mut non_timer_bad_nodes: HashSet<usize> = HashSet::new();
 
     // Check 1A: no cycle of system steps outside a closed resting place.
@@ -253,10 +253,13 @@ pub(crate) fn check_abstract_graph(
                     .expect("non-empty component");
                 let member_set: HashSet<usize> = members.iter().copied().collect();
                 let cycle = shortest_cycle_in_comp(graph, entry, &member_set, true);
-                violations.push(format!(
-                    "TERMINATION (cycle outside resting place): {}\n  reached by\n{}",
-                    cycle.join(" -> "),
-                    trace_from_parents(&parent, entry)
+                violations.push((
+                    dist[entry],
+                    format!(
+                        "TERMINATION (cycle outside resting place): {}\n  reached by\n{}",
+                        cycle.join(" -> "),
+                        trace_from_parents(&parent, entry)
+                    ),
                 ));
             }
         }
@@ -275,10 +278,13 @@ pub(crate) fn check_abstract_graph(
                 .expect("non-empty component");
             let member_set: HashSet<usize> = members.iter().copied().collect();
             let cycle = shortest_cycle_in_comp(graph, entry, &member_set, false);
-            violations.push(format!(
-                "TERMINATION (non-timer livelock): {}\n  reached by\n{}",
-                cycle.join(" -> "),
-                trace_from_parents(&parent, entry)
+            violations.push((
+                dist[entry],
+                format!(
+                    "TERMINATION (non-timer livelock): {}\n  reached by\n{}",
+                    cycle.join(" -> "),
+                    trace_from_parents(&parent, entry)
+                ),
             ));
         }
     }
@@ -309,10 +315,13 @@ pub(crate) fn check_abstract_graph(
                 .iter()
                 .find(|e| e.is_system && comp_of[e.to] == c && e.mutated_server)
         }) {
-            violations.push(format!(
-                "WRITE LOOP: resting place mutates the API server ({}), reached by\n{}",
-                write_edge.label,
-                trace_from_parents(&parent, first)
+            violations.push((
+                dist[first],
+                format!(
+                    "WRITE LOOP: resting place mutates the API server ({}), reached by\n{}",
+                    write_edge.label,
+                    trace_from_parents(&parent, first)
+                ),
             ));
             continue;
         }
@@ -321,24 +330,31 @@ pub(crate) fn check_abstract_graph(
             .iter()
             .any(|&m| m != first && observable_of(m) != actual)
         {
-            violations.push(format!(
-                "LIVELOCK: {} states the controller cycles through for ever, reached by\n{}",
-                members.len(),
-                trace_from_parents(&parent, first)
+            violations.push((
+                dist[first],
+                format!(
+                    "LIVELOCK: {} states the controller cycles through for ever, reached by\n{}",
+                    members.len(),
+                    trace_from_parents(&parent, first)
+                ),
             ));
             continue;
         }
 
         let expected = oracle_of(first);
         if actual != expected {
-            violations.push(format!(
-                "NOT CONVERGED after\n{}--- the controller rests with\n{actual}--- a fresh controller on the same cluster computes\n{expected}",
-                trace_from_parents(&parent, first)
+            violations.push((
+                dist[first],
+                format!(
+                    "NOT CONVERGED after\n{}--- the controller rests with\n{actual}--- a fresh controller on the same cluster computes\n{expected}",
+                    trace_from_parents(&parent, first)
+                ),
             ));
         }
     }
 
-    violations.sort_by_key(String::len);
+    violations.sort_by_key(|(d, msg)| (*d, msg.len()));
+    let violations: Vec<String> = violations.into_iter().map(|(_, msg)| msg).collect();
     let outcome = if violations.is_empty() {
         Outcome::Converged
     } else {
@@ -644,5 +660,49 @@ mod tests {
             matches!(outcome, Outcome::Violations(ref v) if v[0].contains("WRITE LOOP")),
             "got {outcome:?}"
         );
+    }
+
+    #[test]
+    fn checker_orders_violations_by_bfs_distance_not_message_length() {
+        let g = CheckGraph {
+            nodes: vec![
+                CheckNode {
+                    edges: vec![sys_edge("one-step", 1), sys_edge("to-mid", 2)],
+                },
+                CheckNode { edges: vec![] },
+                CheckNode {
+                    edges: vec![sys_edge("two-step", 3)],
+                },
+                CheckNode { edges: vec![] },
+            ],
+        };
+        let long_obs = "x".repeat(200);
+        let (_, outcome) = check_abstract_graph(
+            &g,
+            |id| {
+                if id == 1 {
+                    long_obs.clone()
+                } else {
+                    "y".into()
+                }
+            },
+            |id| if id == 1 { "fresh".into() } else { "z".into() },
+        );
+        match outcome {
+            Outcome::Violations(v) => {
+                assert_eq!(v.len(), 2, "expected 2 violations, got {v:?}");
+                assert!(
+                    v[0].contains("one-step"),
+                    "expected 1-step failure first, got:\n{}",
+                    v[0]
+                );
+                assert!(
+                    v[1].contains("two-step"),
+                    "expected 2-step failure second, got:\n{}",
+                    v[1]
+                );
+            }
+            other => panic!("expected Violations, got {other:?}"),
+        }
     }
 }

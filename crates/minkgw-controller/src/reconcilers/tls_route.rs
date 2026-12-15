@@ -376,6 +376,10 @@ pub async fn reconcile_tls_route(
         return Ok(Action::await_change());
     }
 
+    // Snapshot startup parent-sync state BEFORE looking up parents so a concurrent
+    // Stage 2 completion cannot flip parents_synced to true mid-reconcile and
+    // make a stale empty/partial parent list clear a newly loaded parent's status.
+    let parents_synced = ctx.store.parents_synced();
     reconcile_tls_route_inner(&route, &ctx.store)?;
     let generation = route.metadata.generation.unwrap_or(0).max(1);
 
@@ -457,6 +461,8 @@ pub async fn reconcile_tls_route(
         Vec::new()
     };
 
+    #[cfg(test)]
+    super::run_before_route_status_patch_hook();
     let api: Api<TLSRoute> = Api::namespaced(ctx.client.clone(), namespace);
     if let Err(e) = status::patch_route_parent_status(
         &api,
@@ -465,7 +471,7 @@ pub async fn reconcile_tls_route(
         namespace,
         route.as_ref(),
         &desired_parents,
-        ctx.store.parents_synced(),
+        parents_synced,
         |current| {
             current
                 .status
@@ -2247,6 +2253,85 @@ mod tests {
         assert_eq!(
             cold_patches.lock().unwrap()[0]["status"]["parents"],
             json!([])
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_route_mid_reconcile_parents_synced_race_preserves_live_parent() {
+        use std::sync::Mutex;
+
+        let store = Arc::new(ConfigStore::new());
+        store.enable_parent_sync_gate();
+        let gw_a_key = NamespacedName {
+            namespace: "apps".into(),
+            name: "gw-a".into(),
+        };
+        let route_key = NamespacedName {
+            namespace: "apps".into(),
+            name: "tls-race".into(),
+        };
+        let route_obj = Arc::new(Mutex::new(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TLSRoute",
+            "metadata": { "name": "tls-race", "namespace": "apps", "resourceVersion": "1", "generation": 1 },
+            "spec": { "parentRefs": [{ "name": "gw-a" }], "hostnames": ["tls.example"], "rules": [] },
+            "status": { "parents": [{
+                "parentRef": { "name": "gw-a", "namespace": "apps" },
+                "controllerName": crate::reconcilers::CONTROLLER_NAME,
+                "conditions": [{
+                    "type": "Accepted", "status": "True", "reason": "Accepted",
+                    "message": "ok", "observedGeneration": 1, "lastTransitionTime": "2025-01-02T00:00:00Z"
+                }]
+            }] }
+        })));
+        let r_race: TLSRoute = serde_json::from_value(route_obj.lock().unwrap().clone()).unwrap();
+
+        let hook_store = Arc::clone(&store);
+        let hook_gw_key = gw_a_key.clone();
+        let guard = crate::reconcilers::BeforeRouteStatusPatchGuard::install(move || {
+            hook_store.gateways.insert(
+                hook_gw_key.clone(),
+                make_gateway(
+                    "gw-a",
+                    "apps",
+                    vec![make_listener("tls", "TLS", 443, None, true)],
+                ),
+            );
+            hook_store.mark_parents_synced();
+        });
+
+        reconcile_tls_route(
+            Arc::new(r_race.clone()),
+            Arc::new(ReconcileContext {
+                store: Arc::clone(&store),
+                client: crate::test_support::forbid_api_client(),
+            }),
+        )
+        .await
+        .unwrap();
+        drop(guard);
+        assert!(store.parents_synced());
+        assert!(store.gateways.contains_key(&gw_a_key));
+
+        let patches = Arc::new(Mutex::new(Vec::new()));
+        reconcile_tls_route(
+            Arc::new(r_race),
+            Arc::new(ReconcileContext {
+                store: Arc::clone(&store),
+                client: crate::test_support::recording_status_patch_client(
+                    Arc::clone(&route_obj),
+                    Arc::clone(&patches),
+                ),
+            }),
+        )
+        .await
+        .unwrap();
+        let stored = store.tls_routes.get(&route_key).unwrap();
+        assert!(stored.parent_refs[0].accepted);
+        assert_eq!(patches.lock().unwrap().len(), 1);
+        assert_eq!(
+            patches.lock().unwrap()[0]["status"]["parents"][0]["parentRef"]["name"],
+            "gw-a"
         );
     }
 }

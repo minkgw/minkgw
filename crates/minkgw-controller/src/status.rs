@@ -1483,17 +1483,8 @@ mod tests {
             "apps"
         ));
 
-        let failing_client = {
-            let svc = tower::service_fn(|req: http::Request<kube::client::Body>| async move {
-                panic!("unexpected API call: {} {}", req.method(), req.uri());
-                #[allow(unreachable_code)]
-                Ok::<http::Response<kube::client::Body>, Box<dyn std::error::Error + Send + Sync>>(
-                    http::Response::new(kube::client::Body::empty()),
-                )
-            });
-            kube::Client::new(svc, "apps")
-        };
-        let failing_api: Api<HTTPRoute> = Api::namespaced(failing_client, "apps");
+        let failing_api: Api<HTTPRoute> =
+            Api::namespaced(crate::test_support::forbid_api_client(), "apps");
         let route: HTTPRoute = serde_json::from_value(serde_json::json!({
             "apiVersion": "gateway.networking.k8s.io/v1",
             "kind": "HTTPRoute",
@@ -1528,17 +1519,8 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         use std::sync::{Arc, Mutex};
 
-        let failing_client = {
-            let svc = tower::service_fn(|req: http::Request<kube::client::Body>| async move {
-                panic!("unexpected API call: {} {}", req.method(), req.uri());
-                #[allow(unreachable_code)]
-                Ok::<http::Response<kube::client::Body>, Box<dyn std::error::Error + Send + Sync>>(
-                    http::Response::new(kube::client::Body::empty()),
-                )
-            });
-            kube::Client::new(svc, "apps")
-        };
-        let failing_api: Api<HTTPRoute> = Api::namespaced(failing_client, "apps");
+        let failing_api: Api<HTTPRoute> =
+            Api::namespaced(crate::test_support::forbid_api_client(), "apps");
 
         // 1. No known parents and no own entry (with or without foreign entry) -> ZERO API calls.
         let route_no_status: HTTPRoute = serde_json::from_value(serde_json::json!({

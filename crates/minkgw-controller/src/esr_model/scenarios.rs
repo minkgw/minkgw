@@ -77,6 +77,50 @@ fn digest_merges_equivalent_rv_order_and_distinguishes_stale_cache() {
 }
 
 #[test]
+fn digest_distinguishes_uid_incarnations_while_budget_allows_create() {
+    let h = Harness::new();
+    let mut a = Sim::starting_on(&BTreeMap::new(), 3);
+    let mut b = Sim::starting_on(&BTreeMap::new(), 3);
+
+    a.apply(&Step::User(User::CreateGateway), &h);
+    a.apply(&Step::User(User::DeleteGateway), &h);
+    a.run_to_rest(&h);
+
+    b.apply(&Step::User(User::CreateService), &h);
+    b.apply(&Step::User(User::DeleteService), &h);
+    b.run_to_rest(&h);
+
+    assert_eq!(a.user_budget, 1);
+    assert_eq!(b.user_budget, 1);
+    assert_ne!(
+        a.digest(),
+        b.digest(),
+        "UID incarnations must stay distinct while CreateGateway can still run"
+    );
+
+    let mut a_rest = a.fork();
+    let mut b_rest = b.fork();
+    a_rest.user_budget = 0;
+    b_rest.user_budget = 0;
+    assert_eq!(
+        a_rest.digest(),
+        b_rest.digest(),
+        "exhausted budget states should still merge"
+    );
+
+    a.apply(&Step::User(User::CreateGateway), &h);
+    b.apply(&Step::User(User::CreateGateway), &h);
+    assert_eq!(
+        a.cluster.objects[&gw_key()]["metadata"]["uid"],
+        "gateways-gw-2"
+    );
+    assert_eq!(
+        b.cluster.objects[&gw_key()]["metadata"]["uid"],
+        "gateways-gw-1"
+    );
+}
+
+#[test]
 fn cluster_put_does_not_drop_timestamp_only_writes() {
     let mut cluster = Cluster::default();
     let mut obj = route_object();
@@ -177,7 +221,8 @@ fn clean_for_oracle_removes_our_outputs_and_preserves_foreign_and_recovery_evide
             "name": "minkgw-gw", "namespace": "infra", "uid": "dep-uid-1",
             "labels": {"app.kubernetes.io/managed-by": "minkgw"},
             "ownerReferences": [{"kind": "Gateway", "name": "gw", "uid": "gw-uid-1"}],
-            "deletionTimestamp": "2026-01-01T00:00:00Z"
+            "deletionTimestamp": "2026-01-01T00:00:00Z",
+            "annotations": {"transient": "drop"}
         },
         "spec": {"replicas": 2}
     });
@@ -207,7 +252,11 @@ fn clean_for_oracle_removes_our_outputs_and_preserves_foreign_and_recovery_evide
     let cleaned_dep = &cleaned[&dep_key];
     assert_eq!(cleaned_dep["metadata"]["uid"], "dep-uid-1");
     assert!(cleaned_dep.get("spec").is_none());
-    assert!(cleaned_dep["metadata"].get("deletionTimestamp").is_none());
+    assert_eq!(
+        cleaned_dep["metadata"]["deletionTimestamp"],
+        "2026-01-01T00:00:00Z"
+    );
+    assert!(cleaned_dep["metadata"].get("annotations").is_none());
 }
 
 #[test]

@@ -317,6 +317,10 @@ pub async fn reconcile_l4_route<K: L4Route>(
         return Ok(Action::await_change());
     }
 
+    // Snapshot startup parent-sync state BEFORE looking up parents so a concurrent
+    // Stage 2 completion cannot flip parents_synced to true mid-reconcile and
+    // make a stale empty/partial parent list clear a newly loaded parent's status.
+    let parents_synced = ctx.store.parents_synced();
     reconcile_l4_route_inner(route.as_ref(), &ctx.store)?;
     let generation = meta.generation.unwrap_or(0);
 
@@ -386,6 +390,8 @@ pub async fn reconcile_l4_route<K: L4Route>(
         Vec::new()
     };
 
+    #[cfg(test)]
+    super::run_before_route_status_patch_hook();
     let api: Api<K> = Api::namespaced(ctx.client.clone(), namespace);
     if let Err(e) = status::patch_route_parent_status(
         &api,
@@ -394,7 +400,7 @@ pub async fn reconcile_l4_route<K: L4Route>(
         namespace,
         route.as_ref(),
         &desired_parents,
-        ctx.store.parents_synced(),
+        parents_synced,
         |current| current.status_parents(),
     )
     .await
@@ -1305,5 +1311,93 @@ mod tests {
     async fn tcp_and_udp_route_parent_swap_cleanup_no_write_and_cold_cache() {
         assert_l4_status_lifecycle::<TCPRoute>("TCP").await;
         assert_l4_status_lifecycle::<UDPRoute>("UDP").await;
+    }
+
+    async fn assert_l4_parents_synced_race_preserves_live_parent<K: L4Route>(protocol: &str) {
+        use std::sync::Mutex;
+
+        let store = Arc::new(ConfigStore::new());
+        store.enable_parent_sync_gate();
+        let gw_a_key = NamespacedName {
+            namespace: "apps".into(),
+            name: "gw-a".into(),
+        };
+        let route_key = NamespacedName {
+            namespace: "apps".into(),
+            name: "l4-race".into(),
+        };
+        let route_obj = Arc::new(Mutex::new(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1alpha2",
+            "kind": K::KIND,
+            "metadata": { "name": "l4-race", "namespace": "apps", "resourceVersion": "1", "generation": 1 },
+            "spec": { "parentRefs": [{ "name": "gw-a" }], "rules": [] },
+            "status": { "parents": [{
+                "parentRef": { "name": "gw-a", "namespace": "apps" },
+                "controllerName": crate::reconcilers::CONTROLLER_NAME,
+                "conditions": [{
+                    "type": "Accepted", "status": "True", "reason": "Accepted",
+                    "message": "ok", "observedGeneration": 1, "lastTransitionTime": "2025-01-02T00:00:00Z"
+                }]
+            }] }
+        })));
+        let route: K = serde_json::from_value(route_obj.lock().unwrap().clone()).unwrap();
+
+        let hook_store = Arc::clone(&store);
+        let hook_gw_key = gw_a_key.clone();
+        let hook_protocol = protocol.to_string();
+        let guard = crate::reconcilers::BeforeRouteStatusPatchGuard::install(move || {
+            hook_store.gateways.insert(
+                hook_gw_key.clone(),
+                make_gateway(
+                    "gw-a",
+                    "apps",
+                    vec![make_listener("l4", &hook_protocol, 9000, true)],
+                ),
+            );
+            hook_store.mark_parents_synced();
+        });
+
+        // Must NOT patch "parents": [] even though Stage 2 flips parents_synced to true
+        // right before patch_route_parent_status runs.
+        reconcile_l4_route(
+            Arc::new(route.clone()),
+            Arc::new(ReconcileContext {
+                store: Arc::clone(&store),
+                client: crate::test_support::forbid_api_client(),
+            }),
+        )
+        .await
+        .unwrap();
+        drop(guard);
+        assert!(store.parents_synced());
+        assert!(store.gateways.contains_key(&gw_a_key));
+
+        // Follow-up reconcile sees gw-a in the store and keeps gw-a accepted.
+        let patches = Arc::new(Mutex::new(Vec::new()));
+        reconcile_l4_route(
+            Arc::new(route),
+            Arc::new(ReconcileContext {
+                store: Arc::clone(&store),
+                client: crate::test_support::recording_status_patch_client(
+                    Arc::clone(&route_obj),
+                    Arc::clone(&patches),
+                ),
+            }),
+        )
+        .await
+        .unwrap();
+        let stored = K::routes(&store).get(&route_key).unwrap();
+        assert!(stored.parent_refs[0].accepted);
+        assert_eq!(patches.lock().unwrap().len(), 1);
+        assert_eq!(
+            patches.lock().unwrap()[0]["status"]["parents"][0]["parentRef"]["name"],
+            "gw-a"
+        );
+    }
+
+    #[tokio::test]
+    async fn l4_route_mid_reconcile_parents_synced_race_preserves_live_parent() {
+        assert_l4_parents_synced_race_preserves_live_parent::<TCPRoute>("TCP").await;
+        assert_l4_parents_synced_race_preserves_live_parent::<UDPRoute>("UDP").await;
     }
 }

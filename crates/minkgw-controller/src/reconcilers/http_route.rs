@@ -884,6 +884,10 @@ pub async fn reconcile_http_route(
 
     let hostnames = route.spec.hostnames.clone();
     let store = &ctx.store;
+    // Snapshot startup parent-sync state BEFORE looking up parents so a concurrent
+    // Stage 2 completion cannot flip parents_synced to true mid-reconcile and
+    // make a stale empty/partial parent list clear a newly loaded parent's status.
+    let parents_synced = store.parents_synced();
 
     // Read route's namespace labels from the store cache (populated by the
     // Namespace reconciler). `None` means the Namespace reconciler hasn't seen
@@ -1007,6 +1011,8 @@ pub async fn reconcile_http_route(
                 name
             );
         }
+        #[cfg(test)]
+        super::run_before_route_status_patch_hook();
         let api: Api<HTTPRoute> = Api::namespaced(ctx.client.clone(), namespace);
         if let Err(e) = status::patch_route_parent_status(
             &api,
@@ -1015,7 +1021,7 @@ pub async fn reconcile_http_route(
             namespace,
             route.as_ref(),
             &[],
-            store.parents_synced(),
+            parents_synced,
             |current| {
                 current
                     .status
@@ -1145,6 +1151,8 @@ pub async fn reconcile_http_route(
     // Write per-parentRef status conditions to Kubernetes with optimistic
     // resourceVersion concurrency so concurrent writes by other controllers are
     // re-read and preserved rather than overwritten.
+    #[cfg(test)]
+    super::run_before_route_status_patch_hook();
     let api: Api<HTTPRoute> = Api::namespaced(ctx.client.clone(), namespace);
     if let Err(e) = status::patch_route_parent_status(
         &api,
@@ -1153,7 +1161,7 @@ pub async fn reconcile_http_route(
         namespace,
         route.as_ref(),
         &desired_parents,
-        store.parents_synced(),
+        parents_synced,
         |current| {
             current
                 .status
@@ -5007,5 +5015,150 @@ mod tests {
             cold_patches.lock().unwrap()[0]["status"]["parents"],
             serde_json::json!([])
         );
+    }
+
+    #[tokio::test]
+    async fn http_route_mid_reconcile_parents_synced_race_preserves_live_parents() {
+        use std::sync::{Arc as StdArc, Mutex};
+
+        // 1. Empty-known-parents cleanup path (any_parent_known == false -> desired = &[]).
+        let store = StdArc::new(ConfigStore::new());
+        store.enable_parent_sync_gate();
+        let (gw_a_key, gw_a) = make_gateway(
+            "gw-a",
+            "apps",
+            vec![make_listener("http", 80, "HTTP", None, "All")],
+        );
+        let route_key = NamespacedName {
+            namespace: "apps".into(),
+            name: "http-race".into(),
+        };
+        let route_obj = StdArc::new(Mutex::new(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": { "name": "http-race", "namespace": "apps", "resourceVersion": "1", "generation": 1 },
+            "spec": { "parentRefs": [{ "name": "gw-a" }], "rules": [] },
+            "status": { "parents": [{
+                "parentRef": { "name": "gw-a", "namespace": "apps" },
+                "controllerName": crate::reconcilers::CONTROLLER_NAME,
+                "conditions": [{
+                    "type": "Accepted", "status": "True", "reason": "Accepted",
+                    "message": "ok", "observedGeneration": 1, "lastTransitionTime": "2025-01-02T00:00:00Z"
+                }]
+            }] }
+        })));
+        let r_race: HTTPRoute = serde_json::from_value(route_obj.lock().unwrap().clone()).unwrap();
+
+        let hook_store = StdArc::clone(&store);
+        let hook_gw_key = gw_a_key.clone();
+        let hook_gw = gw_a.clone();
+        let guard = crate::reconcilers::BeforeRouteStatusPatchGuard::install(move || {
+            hook_store
+                .gateways
+                .insert(hook_gw_key.clone(), hook_gw.clone());
+            hook_store.mark_parents_synced();
+        });
+
+        reconcile_http_route(
+            StdArc::new(r_race.clone()),
+            StdArc::new(ReconcileContext {
+                store: StdArc::clone(&store),
+                client: crate::test_support::forbid_api_client(),
+            }),
+        )
+        .await
+        .unwrap();
+        drop(guard);
+        assert!(store.parents_synced());
+        assert!(store.gateways.contains_key(&gw_a_key));
+
+        let patches = StdArc::new(Mutex::new(Vec::new()));
+        reconcile_http_route(
+            StdArc::new(r_race),
+            StdArc::new(ReconcileContext {
+                store: StdArc::clone(&store),
+                client: crate::test_support::recording_status_patch_client(
+                    StdArc::clone(&route_obj),
+                    StdArc::clone(&patches),
+                ),
+            }),
+        )
+        .await
+        .unwrap();
+        let stored = store.http_routes.get(&route_key).unwrap();
+        assert!(stored.parent_refs[0].accepted);
+        assert_eq!(patches.lock().unwrap().len(), 1);
+        assert_eq!(
+            patches.lock().unwrap()[0]["status"]["parents"][0]["parentRef"]["name"],
+            "gw-a"
+        );
+
+        // 2. Partial-parents path (gw-a loaded, gw-b loads concurrently before patch).
+        let (gw_b_key, gw_b) = make_gateway(
+            "gw-b",
+            "apps",
+            vec![make_listener("http", 80, "HTTP", None, "All")],
+        );
+        let prime_store = StdArc::new(ConfigStore::new());
+        prime_store.gateways.insert(gw_a_key.clone(), gw_a.clone());
+        prime_store.gateways.insert(gw_b_key.clone(), gw_b.clone());
+        let partial_obj = StdArc::new(Mutex::new(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": { "name": "http-partial-race", "namespace": "apps", "resourceVersion": "1", "generation": 1 },
+            "spec": { "parentRefs": [{ "name": "gw-a" }, { "name": "gw-b" }], "rules": [] }
+        })));
+        let prime_patches = StdArc::new(Mutex::new(Vec::new()));
+        let r_init: HTTPRoute =
+            serde_json::from_value(partial_obj.lock().unwrap().clone()).unwrap();
+        reconcile_http_route(
+            StdArc::new(r_init),
+            StdArc::new(ReconcileContext {
+                store: prime_store,
+                client: crate::test_support::recording_status_patch_client(
+                    StdArc::clone(&partial_obj),
+                    prime_patches,
+                ),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let partial_store = StdArc::new(ConfigStore::new());
+        partial_store.enable_parent_sync_gate();
+        partial_store.gateways.insert(gw_a_key, gw_a);
+        let hook_store2 = StdArc::clone(&partial_store);
+        let hook_gw_b_key = gw_b_key.clone();
+        let guard2 = crate::reconcilers::BeforeRouteStatusPatchGuard::install(move || {
+            hook_store2
+                .gateways
+                .insert(hook_gw_b_key.clone(), gw_b.clone());
+            hook_store2.mark_parents_synced();
+        });
+        let r_partial: HTTPRoute =
+            serde_json::from_value(partial_obj.lock().unwrap().clone()).unwrap();
+        reconcile_http_route(
+            StdArc::new(r_partial.clone()),
+            StdArc::new(ReconcileContext {
+                store: StdArc::clone(&partial_store),
+                client: crate::test_support::forbid_api_client(),
+            }),
+        )
+        .await
+        .unwrap();
+        drop(guard2);
+        assert!(partial_store.parents_synced());
+        assert!(partial_store.gateways.contains_key(&gw_b_key));
+
+        // Next reconcile finds both gateways matching existing status -> zero API calls.
+        reconcile_http_route(
+            StdArc::new(r_partial),
+            StdArc::new(ReconcileContext {
+                store: partial_store,
+                client: crate::test_support::forbid_api_client(),
+            }),
+        )
+        .await
+        .unwrap();
     }
 }
