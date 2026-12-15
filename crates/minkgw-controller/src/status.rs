@@ -357,10 +357,18 @@ pub fn own_parent_statuses_equal(
     if existing_own.len() != desired.len() {
         return false;
     }
-    existing_own.iter().zip(desired.iter()).all(|(cur, des)| {
-        parent_refs_equal(&cur.parent_ref, &des.parent_ref, route_namespace)
-            && conditions_equal(&cur.conditions, &des.conditions)
-    })
+    let mut matched = vec![false; existing_own.len()];
+    for des in desired {
+        let Some(idx) = existing_own.iter().enumerate().position(|(i, cur)| {
+            !matched[i]
+                && parent_refs_equal(&cur.parent_ref, &des.parent_ref, route_namespace)
+                && conditions_equal(&cur.conditions, &des.conditions)
+        }) else {
+            return false;
+        };
+        matched[idx] = true;
+    }
+    true
 }
 
 /// Patch a route's `status.parents` atomically with `resourceVersion`
@@ -1428,6 +1436,89 @@ mod tests {
             &[desired_b],
             "apps"
         ));
+    }
+
+    #[tokio::test]
+    async fn own_parent_statuses_equal_and_patch_ignore_reordering_after_sync() {
+        use crate::gateway_types::{HTTPRoute, ParentReference};
+
+        let _clock = pin_condition_time("2026-01-01T00:00:01Z".parse().unwrap());
+        let cond_a = build_condition("Accepted", true, "Accepted", "gw-a ok", 1);
+        let cond_b = build_condition("Accepted", true, "Accepted", "gw-b ok", 1);
+        let mk_ref = |name: &str| ParentReference {
+            group: Some("gateway.networking.k8s.io".into()),
+            kind: Some("Gateway".into()),
+            namespace: Some("apps".into()),
+            name: name.into(),
+            section_name: None,
+            port: None,
+        };
+
+        // Pre-sync write retained gw-b first and placed updated gw-a second.
+        let existing_reordered = vec![
+            RouteParentStatus {
+                parent_ref: mk_ref("gw-b"),
+                controller_name: CONTROLLER_NAME.into(),
+                conditions: vec![cond_b.clone()],
+            },
+            RouteParentStatus {
+                parent_ref: mk_ref("gw-a"),
+                controller_name: CONTROLLER_NAME.into(),
+                conditions: vec![cond_a.clone()],
+            },
+        ];
+        let desired_order = vec![
+            DesiredParentStatus {
+                parent_ref: mk_ref("gw-a"),
+                conditions: vec![cond_a],
+            },
+            DesiredParentStatus {
+                parent_ref: mk_ref("gw-b"),
+                conditions: vec![cond_b],
+            },
+        ];
+        assert!(own_parent_statuses_equal(
+            &existing_reordered,
+            &desired_order,
+            "apps"
+        ));
+
+        let failing_client = {
+            let svc = tower::service_fn(|req: http::Request<kube::client::Body>| async move {
+                panic!("unexpected API call: {} {}", req.method(), req.uri());
+                #[allow(unreachable_code)]
+                Ok::<http::Response<kube::client::Body>, Box<dyn std::error::Error + Send + Sync>>(
+                    http::Response::new(kube::client::Body::empty()),
+                )
+            });
+            kube::Client::new(svc, "apps")
+        };
+        let failing_api: Api<HTTPRoute> = Api::namespaced(failing_client, "apps");
+        let route: HTTPRoute = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": { "name": "rt", "namespace": "apps", "resourceVersion": "1", "generation": 1 },
+            "spec": {},
+            "status": { "parents": existing_reordered }
+        }))
+        .unwrap();
+        patch_route_parent_status(
+            &failing_api,
+            "HTTPRoute",
+            "rt",
+            "apps",
+            &route,
+            &desired_order,
+            true,
+            |r| {
+                r.status
+                    .as_ref()
+                    .map(|s| s.parents.as_slice())
+                    .unwrap_or_default()
+            },
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

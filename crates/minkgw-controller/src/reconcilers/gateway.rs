@@ -1258,12 +1258,7 @@ pub(crate) async fn reconcile_gateway_with_template(
         };
         #[cfg(all(test, not(coverage)))]
         if crate::esr_model::mutations::omit_gateway_deletion_event() {
-            ctx.store.gateway_tls.remove(&key);
-            ctx.store.static_address_conflicts.remove(&key);
-            ctx.store.service_replacements.remove(&key);
-            ctx.store.gateway_dataplane_service.remove(&key);
-            ctx.store.provisioned_gateways.remove(&key);
-            ctx.store.remove_and_notify(&ctx.store.gateways, &key);
+            ctx.store.evict_gateway_omit_event(&key);
             ctx.store.mark_unresolved_gateways();
             return Ok(Action::await_change());
         }
@@ -2137,8 +2132,13 @@ pub(crate) async fn reconcile_gateway_with_template(
         }
     );
 
+    #[cfg(all(test, not(coverage)))]
+    let force_status_rewrite = crate::esr_model::mutations::force_gateway_status_rewrite();
+    #[cfg(not(all(test, not(coverage))))]
+    let force_status_rewrite = false;
+
     let api: Api<Gateway> = Api::namespaced(ctx.client.clone(), namespace);
-    if attached_routes_changed || addresses_changed {
+    if attached_routes_changed || addresses_changed || force_status_rewrite {
         log::info!(
             "Gateway {}/{}: patching status (attached_routes_changed={}, addresses_changed={})",
             namespace,

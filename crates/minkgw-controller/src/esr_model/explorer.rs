@@ -19,6 +19,7 @@ pub(crate) struct Edge {
     pub(crate) step: Step,
     pub(crate) to: usize,
     pub(crate) writes: Vec<(ObjKey, Option<String>)>,
+    pub(crate) mutated_server: bool,
 }
 
 #[derive(Default)]
@@ -87,9 +88,11 @@ pub(crate) fn explore(
 
     while let Some((id, sim)) = stack.pop() {
         for step in sim.enabled() {
+            let rv_before = sim.cluster.rv;
             let mut next = sim.fork();
             next.apply(&step, h);
             let writes = std::mem::take(&mut next.cluster.last_writes);
+            let mutated_server = next.cluster.rv != rv_before;
             let digest = next.digest();
             edges += 1;
             let next_id = match ids.get(&digest) {
@@ -122,6 +125,7 @@ pub(crate) fn explore(
                 step,
                 to: next_id,
                 writes,
+                mutated_server,
             });
         }
     }

@@ -19,6 +19,7 @@ pub(crate) mod mutations {
         static OMIT_GATEWAY_DELETION_EVENT: Cell<bool> = const { Cell::new(false) };
         static IGNORE_GATEWAY_ATTACHED_ROUTES_CHANGE: Cell<bool> = const { Cell::new(false) };
         static SKIP_ROUTE_STATUS_CLEANUP: Cell<bool> = const { Cell::new(false) };
+        static FORCE_GATEWAY_STATUS_REWRITE: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(crate) struct MutationGuard {
@@ -59,5 +60,13 @@ pub(crate) mod mutations {
 
     pub(crate) fn with_skip_route_status_cleanup() -> MutationGuard {
         set(&SKIP_ROUTE_STATUS_CLEANUP)
+    }
+
+    pub(crate) fn force_gateway_status_rewrite() -> bool {
+        FORCE_GATEWAY_STATUS_REWRITE.with(Cell::get)
+    }
+
+    pub(crate) fn with_force_gateway_status_rewrite() -> MutationGuard {
+        set(&FORCE_GATEWAY_STATUS_REWRITE)
     }
 }

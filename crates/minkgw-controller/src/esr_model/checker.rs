@@ -8,6 +8,7 @@ use super::scheduler::{Harness, Sim};
 pub(crate) struct CheckEdge {
     pub(crate) is_system: bool,
     pub(crate) is_timer: bool,
+    pub(crate) mutated_server: bool,
     pub(crate) label: String,
     pub(crate) to: usize,
 }
@@ -302,6 +303,19 @@ pub(crate) fn check_abstract_graph(
             .iter()
             .min_by_key(|&&m| dist[m])
             .expect("non-empty component");
+        if let Some(write_edge) = members.iter().find_map(|&m| {
+            graph.nodes[m]
+                .edges
+                .iter()
+                .find(|e| e.is_system && comp_of[e.to] == c && e.mutated_server)
+        }) {
+            violations.push(format!(
+                "WRITE LOOP: resting place mutates the API server ({}), reached by\n{}",
+                write_edge.label,
+                trace_from_parents(&parent, first)
+            ));
+            continue;
+        }
         let actual = observable_of(first);
         if members
             .iter()
@@ -344,6 +358,7 @@ fn to_check_graph(nodes: &[GraphNode]) -> CheckGraph {
                     .map(|e| CheckEdge {
                         is_system: e.step.is_system(),
                         is_timer: e.step.is_timer(),
+                        mutated_server: e.mutated_server,
                         label: format!("{:?}", e.step),
                         to: e.to,
                     })
@@ -464,6 +479,7 @@ mod tests {
         CheckEdge {
             is_system: true,
             is_timer: false,
+            mutated_server: false,
             label: label.into(),
             to,
         }
@@ -473,6 +489,7 @@ mod tests {
         CheckEdge {
             is_system: true,
             is_timer: true,
+            mutated_server: false,
             label: label.into(),
             to,
         }
@@ -602,5 +619,30 @@ mod tests {
             .or_else(|| err.downcast_ref::<&str>().copied())
             .unwrap_or("");
         assert!(msg.contains("INCONCLUSIVE"), "got: {msg}");
+    }
+
+    #[test]
+    fn checker_rejects_resting_place_with_server_mutating_write() {
+        let g = CheckGraph {
+            nodes: vec![
+                CheckNode {
+                    edges: vec![CheckEdge {
+                        is_system: true,
+                        is_timer: true,
+                        mutated_server: true,
+                        label: "Reconcile(Gateway)".into(),
+                        to: 1,
+                    }],
+                },
+                CheckNode {
+                    edges: vec![timer_edge("Watch(Gateway)", 0)],
+                },
+            ],
+        };
+        let (_, outcome) = check_abstract_graph(&g, |_| "same".into(), |_| "same".into());
+        assert!(
+            matches!(outcome, Outcome::Violations(ref v) if v[0].contains("WRITE LOOP")),
+            "got {outcome:?}"
+        );
     }
 }

@@ -436,6 +436,15 @@ impl ConfigStore {
     /// Evict a Gateway and all derived state/metrics from the store.
     /// Returns true if an entry in `self.gateways` was removed.
     pub fn evict_gateway(&self, key: &NamespacedName) -> bool {
+        self.evict_gateway_inner(key, true)
+    }
+
+    #[cfg(all(test, not(coverage)))]
+    pub(crate) fn evict_gateway_omit_event(&self, key: &NamespacedName) -> bool {
+        self.evict_gateway_inner(key, false)
+    }
+
+    fn evict_gateway_inner(&self, key: &NamespacedName, publish_gateway_event: bool) -> bool {
         self.gateway_tls.remove(key);
         self.static_address_conflicts.remove(key);
         self.service_replacements.remove(key);
@@ -454,7 +463,9 @@ impl ConfigStore {
                 if !old_auth.is_empty() {
                     self.publish(Event::AuthBackends(old_auth));
                 }
-                self.publish(Event::Gateway(key.clone()));
+                if publish_gateway_event {
+                    self.publish(Event::Gateway(key.clone()));
+                }
                 true
             }
             None => false,

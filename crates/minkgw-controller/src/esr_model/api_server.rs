@@ -134,38 +134,23 @@ pub(crate) fn canonical_observable(v: &Value) -> Value {
 }
 
 /// Status normalized for observable comparison: strips volatile metadata/timestamps
-/// and collapses missing vs empty lists (`[]` / `{}` / `null`) per MIP-0003 §8 decision 1.
+/// and collapses missing vs empty `status.parents` / `status.ancestors` lists (or an
+/// empty `status` object) per MIP-0003 §8 decision 1, while preserving nested empty
+/// lists (such as `conditions: []` or `listeners: []`).
 pub(crate) fn canonical_observable_status(v: &Value) -> Value {
-    match v {
-        Value::Object(m) => {
-            let mut out = serde_json::Map::new();
-            for (k, val) in m {
-                if matches!(
-                    k.as_str(),
-                    "resourceVersion" | "managedFields" | "lastTransitionTime"
-                ) {
-                    continue;
-                }
-                let clean = canonical_observable_status(val);
-                if !clean.is_null() {
-                    out.insert(k.clone(), clean);
-                }
-            }
-            if out.is_empty() {
-                Value::Null
-            } else {
-                Value::Object(out)
-            }
+    let mut clean = canonical_observable(v);
+    let Value::Object(map) = &mut clean else {
+        return clean;
+    };
+    for field in ["parents", "ancestors"] {
+        if map
+            .get(field)
+            .is_some_and(|val| val.is_null() || val.as_array().is_some_and(Vec::is_empty))
+        {
+            map.remove(field);
         }
-        Value::Array(a) => {
-            if a.is_empty() {
-                Value::Null
-            } else {
-                Value::Array(a.iter().map(canonical_observable_status).collect())
-            }
-        }
-        other => other.clone(),
     }
+    if map.is_empty() { Value::Null } else { clean }
 }
 
 pub(crate) fn extract_rv(obj: &Value) -> Option<u64> {

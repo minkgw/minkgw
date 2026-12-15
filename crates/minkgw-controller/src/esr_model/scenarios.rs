@@ -4,7 +4,9 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
-use super::api_server::{Cluster, Kind, clean_for_oracle, eq_without_rv_and_managed, extract_rv};
+use super::api_server::{
+    Cluster, Kind, canonical_observable_status, clean_for_oracle, eq_without_rv_and_managed,
+};
 use super::checker::{Outcome, assert_converges, check, check_sim};
 use super::explorer::{MAX_STATES, budget, replay};
 use super::mutations;
@@ -733,7 +735,60 @@ fn mutation_issue_49_gateway_deletion_omits_event_fails_with_known_trace() {
         step_lines, 10,
         "expected 10-step #49 trace, got:\n{shortest}"
     );
-    let _ = extract_rv(&gateway_object());
+}
+
+#[test]
+fn canonical_observable_status_collapses_only_top_level_parents_and_ancestors() {
+    assert_eq!(canonical_observable_status(&json!({})), Value::Null);
+    assert_eq!(
+        canonical_observable_status(&json!({"parents": []})),
+        Value::Null
+    );
+    assert_eq!(
+        canonical_observable_status(&json!({"ancestors": []})),
+        Value::Null
+    );
+
+    // Non-parents/ancestors empty lists (e.g. listeners: []) stay distinct from absent.
+    let empty_listeners = canonical_observable_status(&json!({"listeners": []}));
+    assert_eq!(empty_listeners, json!({"listeners": []}));
+    assert_ne!(empty_listeners, Value::Null);
+
+    // Nested empty lists inside parents (e.g. conditions: []) stay distinct from absent.
+    let with_empty_conds = canonical_observable_status(&json!({
+        "parents": [{"parentRef": {"name": "gw"}, "conditions": []}]
+    }));
+    let without_conds = canonical_observable_status(&json!({
+        "parents": [{"parentRef": {"name": "gw"}}]
+    }));
+    assert_ne!(with_empty_conds, without_conds);
+}
+
+#[test]
+fn mutation_redundant_gateway_status_rewrite_fails() {
+    let h = Harness::new();
+    let initial = settled_world(
+        &h,
+        &[
+            (gw_key(), gateway_object()),
+            (route_key(), route_object()),
+            (svc_key(), service_object()),
+        ],
+        0,
+    );
+    let _guard = mutations::with_force_gateway_status_rewrite();
+    let report = check(initial, &h, MAX_STATES);
+    let Outcome::Violations(violations) = report.outcome else {
+        panic!(
+            "expected redundant Gateway status rewrite mutation to fail, got {:?}",
+            report.outcome
+        );
+    };
+    assert!(
+        violations[0].contains("WRITE LOOP") && violations[0].contains("Reconcile(Gateway"),
+        "{}",
+        violations[0]
+    );
 }
 
 #[test]
