@@ -395,6 +395,61 @@ pub(crate) fn deep_merge(base: &mut Value, patch: &Value) {
     }
 }
 
+/// Kinds whose registry strategy maintains `metadata.generation`: every custom
+/// resource, Deployment, and PodDisruptionBudget. Core kinds such as Service,
+/// EndpointSlice, Secret, ConfigMap, and Namespace never set it, which is why
+/// they run without `registry::spec_changes`.
+fn maintains_generation(resource: &str) -> bool {
+    is_reconciled_gateway_api_resource(resource)
+        || matches!(
+            resource,
+            "referencegrants" | "deployments" | "poddisruptionbudgets"
+        )
+}
+
+/// Kinds whose `.status` is written only through the `/status` subresource:
+/// a main-resource write keeps the stored status and a create drops it.
+fn has_status_subresource(resource: &str) -> bool {
+    !matches!(
+        resource,
+        "referencegrants" | "secrets" | "configmaps" | "endpointslices"
+    )
+}
+
+/// What the API server stores as `metadata.generation` after writing `new`
+/// over `old`: 1 on create, one more on a change outside `metadata` and
+/// `status`, or when a deletion timestamp is first set (`rest.BeforeDelete`).
+fn next_generation(old: Option<&Value>, new: &Value) -> i64 {
+    let Some(old) = old else { return 1 };
+    let old_generation = old["metadata"]["generation"].as_i64().unwrap_or(1);
+    let starts_deleting = old["metadata"]["deletionTimestamp"].is_null()
+        && !new["metadata"]["deletionTimestamp"].is_null();
+    let spec = |v: &Value| -> Vec<(String, Value)> {
+        v.as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| !matches!(k.as_str(), "metadata" | "status" | "apiVersion" | "kind"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+    if starts_deleting || spec(old) != spec(new) {
+        old_generation + 1
+    } else {
+        old_generation
+    }
+}
+
+/// Replace `obj.status` with `status`, or remove it.
+fn set_status(obj: &mut Value, status: Option<Value>) {
+    let Some(map) = obj.as_object_mut() else {
+        return;
+    };
+    match status {
+        Some(status) => map.insert("status".into(), status),
+        None => map.remove("status"),
+    };
+}
+
 /// The UID the model assigns to the `n`th incarnation of `key`. The incarnation
 /// leads, as eight hex digits, because `provisioner::object_name` keeps only the
 /// first eight alphanumeric characters of the owner's UID: two incarnations of
@@ -426,6 +481,10 @@ fn status_failure(code: u16, reason: &str) -> (u16, Value) {
 
 impl Cluster {
     pub(crate) fn put(&mut self, key: ObjKey, mut obj: Value) {
+        if maintains_generation(&key.0) {
+            let generation = next_generation(self.objects.get(&key).map(|o| &**o), &obj);
+            obj["metadata"]["generation"] = json!(generation);
+        }
         if self
             .objects
             .get(&key)
@@ -572,6 +631,10 @@ impl Cluster {
             "POST" => {
                 self.last_writes
                     .push((key.clone(), sub.map(str::to_string)));
+                let mut body = body;
+                if has_status_subresource(resource) {
+                    set_status(&mut body, None);
+                }
                 self.put(key.clone(), body);
                 (201, (*self.objects[&key]).clone())
             }
@@ -581,6 +644,7 @@ impl Cluster {
                 if current.as_ref().is_some_and(stale) {
                     return status_failure(409, "Conflict");
                 }
+                let stored_status = current.as_ref().and_then(|c| c.get("status").cloned());
                 let mut next = match (current, sub) {
                     (None, Some(_)) => return status_failure(404, "NotFound"),
                     (None, None) => json!({}),
@@ -590,7 +654,12 @@ impl Cluster {
                     // A JSON patch (managedFields surgery): nothing we model.
                     (_, true) => {}
                     (Some(sub), _) => next[sub] = body[sub].clone(),
-                    (None, _) => deep_merge(&mut next, &body),
+                    (None, _) => {
+                        deep_merge(&mut next, &body);
+                        if has_status_subresource(resource) {
+                            set_status(&mut next, stored_status);
+                        }
+                    }
                 }
                 self.put(key.clone(), next);
                 (200, (*self.objects[&key]).clone())
@@ -622,4 +691,132 @@ pub(crate) fn client_for(slot: Arc<Mutex<Cluster>>) -> kube::Client {
         }
     });
     kube::Client::new(svc, "default")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GW: &str = "/apis/gateway.networking.k8s.io/v1/namespaces/infra/gateways/gw";
+    const SVC: &str = "/api/v1/namespaces/apps/services/backend";
+
+    fn gw_key() -> ObjKey {
+        ("gateways".into(), "infra".into(), "gw".into())
+    }
+
+    fn svc_key() -> ObjKey {
+        ("services".into(), "apps".into(), "backend".into())
+    }
+
+    fn send(cluster: &mut Cluster, method: http::Method, path: &str, body: Value) -> Value {
+        let (code, obj) = cluster.handle(&method, path, &serde_json::to_vec(&body).unwrap());
+        assert!(code < 300, "{method} {path} failed: {obj}");
+        obj
+    }
+
+    #[test]
+    fn create_drops_status_on_kinds_with_a_status_subresource() {
+        let mut cluster = Cluster::default();
+        let gw = send(
+            &mut cluster,
+            http::Method::POST,
+            "/apis/gateway.networking.k8s.io/v1/namespaces/infra/gateways",
+            json!({"metadata": {"name": "gw", "generation": 7}, "spec": {"a": 1},
+                   "status": {"addresses": []}}),
+        );
+        assert!(gw.get("status").is_none());
+        assert_eq!(gw["metadata"]["generation"], 1, "create always starts at 1");
+
+        let cm = send(
+            &mut cluster,
+            http::Method::POST,
+            "/api/v1/namespaces/apps/configmaps",
+            json!({"metadata": {"name": "c"}, "data": {"k": "v"}}),
+        );
+        assert!(cm["metadata"].get("generation").is_none());
+    }
+
+    #[test]
+    fn main_resource_writes_keep_status_and_status_writes_keep_spec() {
+        let mut cluster = Cluster::default();
+        cluster.put(
+            gw_key(),
+            json!({"metadata": {"name": "gw", "namespace": "infra"}, "spec": {"a": 1},
+                   "status": {"conditions": ["old"]}}),
+        );
+
+        let gw = send(
+            &mut cluster,
+            http::Method::PATCH,
+            GW,
+            json!({"spec": {"a": 2}, "status": {"conditions": ["from main"]}}),
+        );
+        assert_eq!(gw["spec"]["a"], 2);
+        assert_eq!(gw["status"]["conditions"], json!(["old"]));
+        assert_eq!(gw["metadata"]["generation"], 2);
+
+        let gw = send(
+            &mut cluster,
+            http::Method::PATCH,
+            &format!("{GW}/status"),
+            json!({"spec": {"a": 3}, "status": {"conditions": ["new"]}}),
+        );
+        assert_eq!(gw["spec"]["a"], 2, "a status write never changes spec");
+        assert_eq!(gw["status"]["conditions"], json!(["new"]));
+        assert_eq!(
+            gw["metadata"]["generation"], 2,
+            "status writes keep generation"
+        );
+    }
+
+    #[test]
+    fn generation_tracks_spec_changes_only_on_kinds_that_maintain_it() {
+        let mut cluster = Cluster::default();
+        cluster.put(
+            gw_key(),
+            json!({"metadata": {"name": "gw", "namespace": "infra"}, "spec": {"a": 1}}),
+        );
+        let gw = send(
+            &mut cluster,
+            http::Method::PATCH,
+            GW,
+            json!({"metadata": {"labels": {"x": "y"}, "generation": 9}}),
+        );
+        assert_eq!(
+            gw["metadata"]["generation"], 1,
+            "metadata-only edits keep it"
+        );
+
+        let mut deleting = (*cluster.objects[&gw_key()]).clone();
+        deleting["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        cluster.put(gw_key(), deleting);
+        assert_eq!(
+            cluster.objects[&gw_key()]["metadata"]["generation"],
+            2,
+            "setting a deletion timestamp bumps it"
+        );
+
+        cluster.put(
+            svc_key(),
+            json!({"metadata": {"name": "backend", "namespace": "apps"}, "spec": {"p": 1}}),
+        );
+        let svc = send(
+            &mut cluster,
+            http::Method::PATCH,
+            SVC,
+            json!({"spec": {"p": 2}}),
+        );
+        assert_eq!(svc["spec"]["p"], 2);
+        assert!(svc["metadata"].get("generation").is_none());
+    }
+
+    #[test]
+    fn model_uids_lead_with_the_incarnation_and_parse_back() {
+        let key = gw_key();
+        let uid = model_uid(&key, 0x2a);
+        assert_eq!(uid, "0000002a-gateways-gw");
+        assert_eq!(incarnation_of(&key, &uid), Some(0x2a));
+        assert_eq!(incarnation_of(&svc_key(), &uid), None);
+        assert_eq!(incarnation_of(&key, "uid-foreign"), None);
+    }
 }
