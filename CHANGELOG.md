@@ -4,6 +4,13 @@ All notable changes to minkgw are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+> **Upgrade notes:** `tlsPolicy.yaml` is now parsed with `serde-saphyr`. A scalar tagged with the non-specific YAML tag `!` is now a string, as YAML 1.2 specifies, where `serde_yaml_ng` ignored the tag. So `minRsaBits: ! 3072` and `scope: {frontend: ! false}` are now rejected, and the GatewayClass handles the policy like any other invalid one: it is not accepted and keeps its last known good policy. Remove the `!`, or use `!!int 3072` / `!!bool false`; both forms work before and after the upgrade.
+
+### Changed
+- Parse `tlsPolicy.yaml` with `serde-saphyr`, a pure-Rust YAML parser with size and alias-expansion limits, replacing `serde_yaml_ng` and its unmaintained `unsafe-libyaml` backend ([RUSTSEC-2024-0449](https://rustsec.org/advisories/RUSTSEC-2024-0449)). Apart from the `!` tag above, policies are accepted and rejected as before. The exceptions are a lone `...` and `!!null`, which now read as null, and parse errors, which now carry a line and column.
+
 ## [0.7.0] - 2026-12-13
 
 > **Upgrade notes (`0.6.0` → `0.7.0`):** Config stream `SCHEMA_VERSION` stays `3.0.0`. No Helm schema breaking changes; existing `Gateway` resources without `spec.addresses` keep dynamic address assignment unchanged.

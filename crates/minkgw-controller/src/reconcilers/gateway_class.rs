@@ -1886,6 +1886,80 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.cm_rv, "42");
 
+        // 2b. Replacing the policy with a document that is not a mapping (`[]`)
+        //     is invalid, not the default policy: the class keeps its saved
+        //     policy as Retained and the LKG key stays.
+        let lkg_before = secret_data
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .get("mip2-lkg-active")
+            .cloned();
+        store.config_maps.insert(
+            cm_key.clone(),
+            crate::store::SecretState {
+                data: HashMap::from([(TLS_POLICY_DATA_KEY.to_string(), "[]\n".to_string())]),
+            },
+        );
+        store.config_map_rvs.insert(cm_key.clone(), "43".into());
+        let invalid_gc: GatewayClass = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GatewayClass",
+            "metadata": { "name": "mip2-lkg-active", "generation": 1 },
+            "spec": {
+                "controllerName": CONTROLLER_NAME,
+                "parametersRef": { "group": "", "kind": "ConfigMap", "namespace": "minkgw", "name": "policy-cm" }
+            }
+        }))
+        .unwrap();
+        reconcile_gateway_class_with_support(
+            StdArc::new(invalid_gc),
+            StdArc::clone(&ctx),
+            lkg_ns,
+            false,
+        )
+        .await
+        .unwrap();
+        {
+            let state = store.gateway_classes.get("mip2-lkg-active").unwrap();
+            assert!(!state.accepted, "`[]` must not be accepted as a policy");
+            assert!(
+                matches!(
+                    &state.policy_state,
+                    GatewayClassPolicyState::Retained {
+                        policy: Some(_),
+                        cm_rv: Some(rv),
+                        ..
+                    } if rv == "42"
+                ),
+                "{:?}",
+                state.policy_state
+            );
+        }
+        assert_eq!(
+            secret_data
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .get("mip2-lkg-active")
+                .cloned(),
+            lkg_before,
+            "an invalid policy must keep the class LKG key"
+        );
+        // Later steps reuse the ConfigMap: restore the valid policy.
+        store.config_maps.insert(
+            cm_key.clone(),
+            crate::store::SecretState {
+                data: HashMap::from([(
+                    TLS_POLICY_DATA_KEY.to_string(),
+                    "audit:\n  blockedKeyAlgorithms: [P-256]\n".to_string(),
+                )]),
+            },
+        );
+        store.config_map_rvs.insert(cm_key.clone(), "42".into());
+
         // 3. Removing parametersRef deletes `<class>` while preserving Secret object.
         let reverted_gc: GatewayClass = serde_json::from_value(json!({
             "apiVersion": "gateway.networking.k8s.io/v1",
