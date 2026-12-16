@@ -749,9 +749,33 @@ fn translate_check_response(resp: CheckResponse, phase: AuthPhase) -> (&'static 
     }
 }
 
+/// Headers an authorization server may not set or remove. They frame the
+/// HTTP message or control the connection: honouring them would let its reply
+/// desynchronise the proxy from the backend or the client (request smuggling).
+const AUTH_FORBIDDEN_HEADERS: [&str; 10] = [
+    "content-length",
+    "transfer-encoding",
+    "te",
+    "connection",
+    "keep-alive",
+    "upgrade",
+    "proxy-connection",
+    "trailer",
+    "http2-settings",
+    "expect",
+];
+
+/// Parses a header name from an authorization server's reply, refusing the
+/// ones in [`AUTH_FORBIDDEN_HEADERS`].
 fn parse_header_name(raw: &str) -> Option<HeaderName> {
     let lower = raw.trim().to_ascii_lowercase();
     if lower.is_empty() {
+        return None;
+    }
+    if AUTH_FORBIDDEN_HEADERS.contains(&lower.as_str()) {
+        warn!(
+            "ignoring ExternalAuth header {lower:?}: message framing and connection headers belong to the proxy"
+        );
         return None;
     }
     HeaderName::from_bytes(lower.as_bytes()).ok()
@@ -860,17 +884,29 @@ fn translate_ok_response(ok: OkHttpResponse, phase: AuthPhase) -> AuthDecision {
     }
 }
 
+/// Whether `status` can be sent as a denial. 1xx are interim responses, and
+/// 101 and 426 must carry `Upgrade` (RFC 9110 §15.2.2, §15.5.22), which an
+/// authorization server may not set ([`AUTH_FORBIDDEN_HEADERS`]).
+fn is_usable_denial_status(status: u16) -> bool {
+    (200..=599).contains(&status) && status != 426
+}
+
 fn denied_reply(denied: DeniedHttpResponse, default_status: u16) -> Reply {
-    let status = denied
-        .status
-        .as_ref()
-        .and_then(|s| u16::try_from(s.code).ok())
-        .filter(|&c| (100..=599).contains(&c))
-        .unwrap_or(default_status);
+    let requested = denied.status.as_ref().map(|s| s.code);
+    let status = requested
+        .and_then(|code| u16::try_from(code).ok())
+        .filter(|&code| is_usable_denial_status(code))
+        .unwrap_or_else(|| {
+            if let Some(code) = requested.filter(|c| (100..=599).contains(c)) {
+                warn!(
+                    "ExternalAuth denial status {code} cannot be sent without an Upgrade header or as a final response; replying {default_status}"
+                );
+            }
+            default_status
+        });
 
     let body = Bytes::from(denied.body);
     let mut headers = Vec::with_capacity(denied.headers.len() + 1);
-    let mut has_content_length = false;
 
     for opt in &denied.headers {
         let Some(hv) = opt.header.as_ref() else {
@@ -882,14 +918,11 @@ fn denied_reply(denied: DeniedHttpResponse, default_status: u16) -> Reply {
         let Some(value) = parse_header_value(hv, opt.keep_empty_value) else {
             continue;
         };
-        if name == http::header::CONTENT_LENGTH {
-            has_content_length = true;
-        }
         headers.push((name, value));
     }
 
-    let bodyless_status = (100..=199).contains(&status) || status == 204 || status == 304;
-    if !has_content_length && !bodyless_status {
+    let bodyless_status = status == 204 || status == 304;
+    if !bodyless_status {
         headers.push((http::header::CONTENT_LENGTH, HeaderValue::from(body.len())));
     }
 
@@ -1977,5 +2010,157 @@ mod tests {
         assert!(!cert_escaped.contains('+'));
         assert!(!cert_escaped.contains('/'));
         assert!(!cert_escaped.contains('='));
+    }
+
+    /// Every header that frames an HTTP message or controls the connection,
+    /// in the casing an authorization server might send it.
+    const FORBIDDEN_IN_MIXED_CASE: [&str; 11] = [
+        "Content-Length",
+        "transfer-encoding",
+        "TE",
+        "connection",
+        "keep-alive",
+        "upgrade",
+        "proxy-connection",
+        "trailer",
+        "http2-settings",
+        "Expect",
+        "content-length",
+    ];
+
+    #[test]
+    fn ok_response_drops_framing_and_connection_headers_in_both_phases() {
+        let with_allowed = |allowed: &str| -> Vec<HeaderValueOption> {
+            FORBIDDEN_IN_MIXED_CASE
+                .iter()
+                .map(|name| hv_opt(name, "0", Vec::new(), 2, None, false))
+                .chain([hv_opt(allowed, "ok", Vec::new(), 2, None, false)])
+                .collect()
+        };
+        for phase in [AuthPhase::PreRouting, AuthPhase::PostRouting] {
+            let ok = OkHttpResponse {
+                headers: with_allowed("x-auth-user"),
+                headers_to_remove: FORBIDDEN_IN_MIXED_CASE
+                    .iter()
+                    .map(|name| name.to_string())
+                    .chain(["x-spoof".to_string()])
+                    .collect(),
+                response_headers_to_add: with_allowed("x-auth-trace"),
+                ..Default::default()
+            };
+            let AuthDecision::Allow {
+                request_mutations,
+                response_headers_to_add,
+            } = translate_ok_response(ok, phase)
+            else {
+                panic!("expected Allow for {phase:?}");
+            };
+            let names = |ops: &[HeaderMutationOp]| -> Vec<HeaderName> {
+                ops.iter().map(|op| op.name.clone()).collect()
+            };
+            assert_eq!(
+                names(&request_mutations.headers),
+                vec![HeaderName::from_static("x-auth-user")],
+                "{phase:?}"
+            );
+            assert_eq!(
+                request_mutations.headers_to_remove,
+                vec![HeaderName::from_static("x-spoof")],
+                "{phase:?}"
+            );
+            assert_eq!(
+                names(&response_headers_to_add),
+                vec![HeaderName::from_static("x-auth-trace")],
+                "{phase:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn denied_reply_falls_back_when_its_status_needs_a_refused_upgrade_header() {
+        let denied = |status: u16| DeniedHttpResponse {
+            status: Some(HttpStatus {
+                code: i32::from(status),
+            }),
+            headers: vec![
+                hv_opt("upgrade", "TLS/1.3", Vec::new(), 2, None, false),
+                hv_opt("connection", "upgrade", Vec::new(), 2, None, false),
+                hv_opt("x-reason", "upgrade", Vec::new(), 2, None, false),
+            ],
+            body: String::new(),
+        };
+
+        // 426 and 101 must carry Upgrade (RFC 9110 15.5.22, 15.2.2), which an
+        // authorization server may not set; other 1xx are never final.
+        for status in [426, 101, 100, 103] {
+            for default_status in [403, 500] {
+                let reply = denied_reply(denied(status), default_status);
+                assert_eq!(reply.status, default_status, "status {status}");
+                assert!(
+                    reply
+                        .headers
+                        .iter()
+                        .all(|(n, _)| n != http::header::UPGRADE),
+                    "status {status}"
+                );
+                assert!(
+                    reply
+                        .headers
+                        .iter()
+                        .any(|(n, v)| n == http::header::CONTENT_LENGTH && v == "0"),
+                    "status {status} must frame its body"
+                );
+            }
+        }
+
+        for status in [200, 302, 401, 403, 429, 503] {
+            assert_eq!(denied_reply(denied(status), 403).status, status);
+        }
+        let no_content = denied_reply(denied(204), 403);
+        assert_eq!(no_content.status, 204);
+        assert!(
+            no_content
+                .headers
+                .iter()
+                .all(|(n, _)| n != http::header::CONTENT_LENGTH)
+        );
+    }
+
+    #[test]
+    fn denied_reply_frames_its_own_body_and_drops_auth_framing_headers() {
+        let denied = |status: u16, body: &str| DeniedHttpResponse {
+            status: Some(HttpStatus {
+                code: i32::from(status),
+            }),
+            headers: FORBIDDEN_IN_MIXED_CASE
+                .iter()
+                .map(|name| hv_opt(name, "0", Vec::new(), 2, None, false))
+                .chain([hv_opt("x-reason", "expired", Vec::new(), 2, None, false)])
+                .collect(),
+            body: body.to_string(),
+        };
+        let names = |reply: &Reply| -> Vec<HeaderName> {
+            reply.headers.iter().map(|(n, _)| n.clone()).collect()
+        };
+
+        let reply = denied_reply(denied(401, "denied"), 403);
+        assert_eq!(reply.status, 401);
+        assert_eq!(
+            names(&reply),
+            vec![
+                HeaderName::from_static("x-reason"),
+                http::header::CONTENT_LENGTH
+            ]
+        );
+        assert_eq!(reply.headers[1].1, "6");
+
+        let empty = denied_reply(denied(403, ""), 403);
+        assert_eq!(empty.headers[1].1, "0");
+
+        let not_modified = denied_reply(denied(304, ""), 403);
+        assert_eq!(
+            names(&not_modified),
+            vec![HeaderName::from_static("x-reason")]
+        );
     }
 }
