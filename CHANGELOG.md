@@ -6,10 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-> **Upgrade notes:** `tlsPolicy.yaml` is now parsed with `serde-saphyr`. A scalar tagged with the non-specific YAML tag `!` is now a string, as YAML 1.2 specifies, where `serde_yaml_ng` ignored the tag. So `minRsaBits: ! 3072` and `scope: {frontend: ! false}` are now rejected, and the GatewayClass handles the policy like any other invalid one: it is not accepted and keeps its last known good policy. Remove the `!`, or use `!!int 3072` / `!!bool false`; both forms work before and after the upgrade.
+> **Upgrade notes:** `tlsPolicy.yaml` is now parsed with `serde-saphyr`. A scalar tagged with the non-specific YAML tag `!` is now a string, as YAML 1.2 specifies, where `serde_yaml_ng` ignored the tag. So `minRsaBits: ! 3072` and `scope: {frontend: ! false}` are now rejected, and the GatewayClass handles the policy like any other invalid one: it is not accepted and keeps its last known good policy. Remove the `!`, or use `!!int 3072` / `!!bool false`; both forms work before and after the upgrade. Likewise, a negative zero such as `minRsaBits: -0` (or `-0x0`, `-0o0`) is no longer read as `0` and is rejected; write `0` or leave the field out.
 
 ### Changed
-- Parse `tlsPolicy.yaml` with `serde-saphyr`, a pure-Rust YAML parser with size and alias-expansion limits, replacing `serde_yaml_ng` and its unmaintained `unsafe-libyaml` backend ([RUSTSEC-2024-0449](https://rustsec.org/advisories/RUSTSEC-2024-0449)). Apart from the `!` tag above, policies are accepted and rejected as before. The exceptions are a lone `...` and `!!null`, which now read as null, and parse errors, which now carry a line and column.
+- Parse `tlsPolicy.yaml` with `serde-saphyr`, a pure-Rust YAML parser with size and alias-expansion limits, replacing `serde_yaml_ng` and its unmaintained `unsafe-libyaml` backend ([RUSTSEC-2024-0449](https://rustsec.org/advisories/RUSTSEC-2024-0449)). Besides the `!` tag and negative zero above, a lone `...` and `!!null` now read as null, and parse errors now carry a line and column. Every other input in a 152-case comparison of the two parsers is accepted or rejected as before.
 
 ## [0.7.0] - 2026-12-13
 

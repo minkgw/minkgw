@@ -1274,6 +1274,10 @@ pub(crate) mod tests {
             ),
             ("audit: {minRsaBits: \"3072\"}\n", "invalid u32"),
             ("audit: {minRsaBits: .nan}\n", "invalid u32"),
+            // A signed zero is not a u32, even though serde_yaml_ng read it as 0.
+            ("audit: {minRsaBits: -0}\n", "invalid u32"),
+            ("audit: {minRsaBits: -0x0}\n", "invalid u32"),
+            ("audit: {minRsaBits: -0o0}\n", "invalid u32"),
             // Which value wins would be a guess.
             (
                 "audit:\n  minRsaBits: 2048\n  minRsaBits: 4096\n",
