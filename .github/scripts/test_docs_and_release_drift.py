@@ -472,6 +472,7 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
             "deny.toml [graph] targets must be the gnu and musl triples for the release.yml arch matrix",
         )
         self.assertEqual(deny["advisories"]["unmaintained"], "all", "deny.toml must deny unmaintained crates")
+        self.assertEqual(deny["advisories"]["yanked"], "deny", "deny.toml must deny yanked versions")
         readme = self._read("README.md")
         self._assert_contains(readme, f"rust-{rust_msrv}%2B-", "README.md Rust badge")
         self._assert_contains(readme, f"Requires Rust {rust_msrv}+", "README.md Building from Source")
