@@ -1877,16 +1877,16 @@ async fn spawn_raw_backend() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceive
     (addr, rx)
 }
 
-/// Sends `POST /` with an 11-byte body through an ExternalAuth filter whose
-/// server allows with `ok`, and returns the raw bytes the backend received.
-async fn raw_upstream_bytes_after_auth(pre_routing: bool, ok: OkHttpResponse) -> Vec<u8> {
-    let (auth_addr, auth_hits) = spawn_auth_grpc(Arc::new(move |_| {
-        let ok = ok.clone();
-        Box::pin(async move { Ok(tonic::Response::new(ok_response(ok))) })
-    }))
-    .await;
-    let (backend_addr, mut captured) = spawn_raw_backend().await;
-
+/// A snapshot with one listener on `listener_port` for `app.example.com`,
+/// routing everything to `backend_addr` behind one gRPC ExternalAuth filter
+/// on `auth_addr`: a pre-routing (listener) filter when `pre_routing`, else a
+/// post-routing (route rule) filter.
+fn auth_route_snapshot(
+    listener_port: u16,
+    pre_routing: bool,
+    auth_addr: SocketAddr,
+    backend_addr: SocketAddr,
+) -> ProxySnapshot {
     let filters = Arc::new(vec![grpc_filter("auth", "authz", 9001, 0)]);
     let mut route = base_route("default", "web-app", backend_addr.port());
     if !pre_routing {
@@ -1914,7 +1914,7 @@ async fn raw_upstream_bytes_after_auth(pre_routing: bool, ok: OkHttpResponse) ->
     };
 
     let mut snap = ProxySnapshot::default();
-    snap.listeners_by_port.insert(80, vec![bucket]);
+    snap.listeners_by_port.insert(listener_port, vec![bucket]);
     snap.namespaced_lbs.insert(
         (Arc::from("auth"), Arc::from("authz"), 9001),
         Arc::new(Pool::new([auth_addr])),
@@ -1928,7 +1928,25 @@ async fn raw_upstream_bytes_after_auth(pre_routing: bool, ok: OkHttpResponse) ->
         Arc::new(Pool::new([backend_addr])),
     );
 
-    let proxy = proxy_with_snapshot(snap);
+    snap
+}
+
+/// Sends `POST /` with an 11-byte body through an ExternalAuth filter whose
+/// server allows with `ok`, and returns the raw bytes the backend received.
+async fn raw_upstream_bytes_after_auth(pre_routing: bool, ok: OkHttpResponse) -> Vec<u8> {
+    let (auth_addr, auth_hits) = spawn_auth_grpc(Arc::new(move |_| {
+        let ok = ok.clone();
+        Box::pin(async move { Ok(tonic::Response::new(ok_response(ok))) })
+    }))
+    .await;
+    let (backend_addr, mut captured) = spawn_raw_backend().await;
+
+    let proxy = proxy_with_snapshot(auth_route_snapshot(
+        80,
+        pre_routing,
+        auth_addr,
+        backend_addr,
+    ));
     let req = Request::builder()
         .method("POST")
         .version(Version::HTTP_11)
@@ -2057,5 +2075,470 @@ async fn scenario_13_auth_server_cannot_rewrite_upstream_request_framing() {
                 "connection: upgrade reached upstream; {ctx}"
             );
         }
+    }
+}
+
+/// Reads from `stream` into `raw` until it holds at least `len` bytes.
+/// Returns false if the peer closed the connection first.
+async fn read_at_least(stream: &mut tokio::net::TcpStream, raw: &mut Vec<u8>, len: usize) -> bool {
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = [0u8; 4096];
+    while raw.len() < len {
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+        }
+    }
+    true
+}
+
+/// Reads from `stream` into `raw` until `raw[from..]` holds a CRLF, and
+/// returns the index just past it. None if the peer closed first.
+async fn read_line_end(
+    stream: &mut tokio::net::TcpStream,
+    raw: &mut Vec<u8>,
+    from: usize,
+) -> Option<usize> {
+    loop {
+        if let Some(i) = raw[from..].windows(2).position(|w| w == b"\r\n") {
+            return Some(from + i + 2);
+        }
+        let want = raw.len() + 1;
+        if !read_at_least(stream, raw, want).await {
+            return None;
+        }
+    }
+}
+
+/// A keep-alive HTTP/1.1 backend that parses requests back to back on each
+/// connection the way an origin server does: by `transfer-encoding: chunked`
+/// or `content-length`, and no body without either. It logs each request line
+/// as `METHOD PATH` when it parses it, and answers with the path as the body.
+/// A request smuggled inside another request's body would therefore appear as
+/// an extra log entry and answer. The log holds one list per connection.
+async fn spawn_request_log_backend() -> (SocketAddr, Arc<std::sync::Mutex<Vec<Vec<String>>>>) {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Arc::default();
+    let log_out = Arc::clone(&log);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let conn = {
+                let mut log = log.lock().unwrap();
+                log.push(Vec::new());
+                log.len() - 1
+            };
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                loop {
+                    let head_end = loop {
+                        if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                        let want = raw.len() + 1;
+                        if !read_at_least(&mut stream, &mut raw, want).await {
+                            return;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+                    let mut lines = head.split("\r\n");
+                    let mut request_line = lines.next().unwrap_or("").split(' ');
+                    let method = request_line.next().unwrap_or("").to_string();
+                    let path = request_line.next().unwrap_or("").to_string();
+                    let header = |name: &str| {
+                        head.split("\r\n")
+                            .skip(1)
+                            .filter_map(|l| l.split_once(':'))
+                            .find(|(n, _)| n.trim().eq_ignore_ascii_case(name))
+                            .map(|(_, v)| v.trim().to_ascii_lowercase())
+                    };
+                    log.lock().unwrap()[conn].push(format!("{method} {path}"));
+
+                    let mut pos = head_end;
+                    if header("transfer-encoding").is_some_and(|te| te.ends_with("chunked")) {
+                        loop {
+                            let Some(line_end) = read_line_end(&mut stream, &mut raw, pos).await
+                            else {
+                                return;
+                            };
+                            let size_text = String::from_utf8_lossy(&raw[pos..line_end - 2]);
+                            let size_text = size_text.split(';').next().unwrap_or("").trim();
+                            let Ok(size) = usize::from_str_radix(size_text, 16) else {
+                                return;
+                            };
+                            pos = line_end;
+                            if size == 0 {
+                                // Trailer fields, then the empty line.
+                                loop {
+                                    let Some(end) = read_line_end(&mut stream, &mut raw, pos).await
+                                    else {
+                                        return;
+                                    };
+                                    let empty = end == pos + 2;
+                                    pos = end;
+                                    if empty {
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                            if !read_at_least(&mut stream, &mut raw, pos + size + 2).await {
+                                return;
+                            }
+                            pos += size + 2;
+                        }
+                    } else {
+                        let len = header("content-length")
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if !read_at_least(&mut stream, &mut raw, pos + len).await {
+                            return;
+                        }
+                        pos += len;
+                    }
+                    raw.drain(..pos);
+
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{path}",
+                        path.len()
+                    );
+                    if stream.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (addr, log_out)
+}
+
+/// A request smuggled inside another request's body must never reach the
+/// backend as a request of its own, whatever framing headers the
+/// authorization server's allow reply sets or removes, and the pooled backend
+/// connection must serve the next request normally.
+///
+/// The authorization server rewrites the framing of `POST /submit` only;
+/// `GET /next` follows on the same pooled connection with a plain allow. The
+/// dataplane's HTTP/1 client writes the framing its outgoing headers declare
+/// (it trims a body to a declared `content-length` and chunk-encodes under
+/// `transfer-encoding: chunked`), so this held before 0.7.1 as well: the
+/// headers truncated or re-encoded the forwarded body but did not
+/// desynchronize the connection. 0.7.1 drops the headers, so the body also
+/// arrives intact; that part is covered by
+/// `scenario_13_auth_server_cannot_rewrite_upstream_request_framing`.
+#[tokio::test]
+async fn scenario_14_auth_framing_headers_cannot_smuggle_a_request_to_the_backend() {
+    const SMUGGLED: &str =
+        "GET /smuggled HTTP/1.1\r\nhost: app.example.com\r\ncontent-length: 0\r\n\r\n";
+    let allow = |headers: Vec<HeaderValueOption>, headers_to_remove: Vec<&str>| OkHttpResponse {
+        headers,
+        headers_to_remove: headers_to_remove.into_iter().map(String::from).collect(),
+        ..Default::default()
+    };
+    let cases = [
+        (
+            "content-length: 0",
+            allow(vec![envoy_hv("content-length", "0", Some(false))], vec![]),
+        ),
+        (
+            "content-length shorter than the body",
+            allow(vec![envoy_hv("content-length", "10", Some(false))], vec![]),
+        ),
+        (
+            "transfer-encoding: chunked",
+            allow(
+                vec![envoy_hv("transfer-encoding", "chunked", Some(false))],
+                vec![],
+            ),
+        ),
+        (
+            "transfer-encoding: chunked with content-length: 0",
+            allow(
+                vec![
+                    envoy_hv("transfer-encoding", "chunked", Some(false)),
+                    envoy_hv("content-length", "0", Some(false)),
+                ],
+                vec![],
+            ),
+        ),
+        (
+            "content-length removed",
+            allow(vec![], vec!["content-length"]),
+        ),
+    ];
+
+    for pre_routing in [true, false] {
+        for (case, ok) in &cases {
+            let ctx = format!("case {case:?} (pre_routing={pre_routing})");
+            let ok = ok.clone();
+            let (auth_addr, auth_hits) = spawn_auth_grpc(Arc::new(move |req| {
+                let path = req
+                    .into_inner()
+                    .attributes
+                    .and_then(|a| a.request)
+                    .and_then(|r| r.http)
+                    .map(|h| h.path)
+                    .unwrap_or_default();
+                let ok = if path == "/submit" {
+                    ok.clone()
+                } else {
+                    OkHttpResponse::default()
+                };
+                Box::pin(async move { Ok(tonic::Response::new(ok_response(ok))) })
+            }))
+            .await;
+            let (backend_addr, log) = spawn_request_log_backend().await;
+            let proxy = proxy_with_snapshot(auth_route_snapshot(
+                80,
+                pre_routing,
+                auth_addr,
+                backend_addr,
+            ));
+
+            let mut answers = Vec::new();
+            for (method, path, body) in [("POST", "/submit", SMUGGLED), ("GET", "/next", "")] {
+                let mut req = Request::builder()
+                    .method(method)
+                    .version(Version::HTTP_11)
+                    .uri(format!("http://app.example.com{path}"))
+                    .header("host", "app.example.com");
+                if !body.is_empty() {
+                    req = req.header("content-length", body.len());
+                }
+                let req = req.body(Body::from(body)).unwrap();
+                let resp = tokio::time::timeout(Duration::from_secs(10), proxy.handle(req))
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "proxy did not answer {path} within 10s; {ctx}; backend log per connection: {:?}",
+                            log.lock().unwrap()
+                        )
+                    });
+                let status = resp.status();
+                let body = tokio::time::timeout(Duration::from_secs(5), resp.into_body().collect())
+                    .await
+                    .unwrap_or_else(|_| panic!("{path} body did not finish within 5s; {ctx}"))
+                    .unwrap_or_else(|e| panic!("{path} body failed: {e}; {ctx}"))
+                    .to_bytes();
+                answers.push((status, String::from_utf8_lossy(&body).into_owned()));
+            }
+            assert_eq!(auth_hits.load(Ordering::SeqCst), 2, "{ctx}");
+
+            let log = log.lock().unwrap().clone();
+            let ctx = format!("{ctx}; backend log per connection: {log:?}");
+            assert_eq!(
+                answers,
+                vec![
+                    (StatusCode::OK, "/submit".to_string()),
+                    (StatusCode::OK, "/next".to_string()),
+                ],
+                "{ctx}"
+            );
+            assert_eq!(
+                log.concat(),
+                vec!["POST /submit".to_string(), "GET /next".to_string()],
+                "{ctx}"
+            );
+            // Both requests rode one pooled connection, so a desync would
+            // have shown up on it.
+            assert_eq!(log.len(), 1, "{ctx}");
+        }
+    }
+}
+
+/// A backend for the upgrade test. It answers a request that carries an
+/// `upgrade` header with `101 Switching Protocols` and then treats the
+/// connection as a raw tunnel: it logs every chunk it reads as
+/// `tunnel: <bytes>` and echoes it back prefixed with `tunnel:`. Any other
+/// request is logged as `METHOD PATH` and answered with its path, keep-alive.
+async fn spawn_upgrade_backend() -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let log_out = Arc::clone(&log);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                loop {
+                    let head_end = loop {
+                        if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                        let want = raw.len() + 1;
+                        if !read_at_least(&mut stream, &mut raw, want).await {
+                            return;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+                    raw.drain(..head_end);
+                    let path = head.split(' ').nth(1).unwrap_or("").to_string();
+                    let method = head.split(' ').next().unwrap_or("").to_string();
+                    let upgrade = head
+                        .split("\r\n")
+                        .skip(1)
+                        .filter_map(|l| l.split_once(':'))
+                        .any(|(n, _)| n.trim().eq_ignore_ascii_case("upgrade"));
+                    if !upgrade {
+                        log.lock().unwrap().push(format!("{method} {path}"));
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{path}",
+                            path.len()
+                        );
+                        if stream.write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    log.lock()
+                        .unwrap()
+                        .push(format!("{method} {path} (upgrade)"));
+                    if stream
+                        .write_all(
+                            b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n",
+                        )
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut buf = [0u8; 4096];
+                    let mut pending = std::mem::take(&mut raw);
+                    loop {
+                        if !pending.is_empty() {
+                            log.lock()
+                                .unwrap()
+                                .push(format!("tunnel: {}", String::from_utf8_lossy(&pending)));
+                            let mut echo = b"tunnel:".to_vec();
+                            echo.extend_from_slice(&pending);
+                            if stream.write_all(&echo).await.is_err() {
+                                return;
+                            }
+                            pending.clear();
+                        }
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => pending.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (addr, log_out)
+}
+
+/// An authorization server's allow reply must not turn a plain request into
+/// an upgrade. Before 0.7.1, `connection: upgrade` plus `upgrade` in the
+/// allow reply made the dataplane forward an upgrade: the backend switched
+/// protocols and the client got a `101` it never asked for, after which its
+/// connection was unusable. No tunnel formed, because the dataplane's HTTP/1
+/// server only lets a connection upgrade when the client's own request
+/// carries `upgrade`. The authorization server denies `/admin`, and `/admin`
+/// must never reach the backend on that connection.
+#[tokio::test]
+async fn scenario_15_auth_upgrade_headers_cannot_upgrade_a_plain_request() {
+    use rama::net::stream::SocketInfo;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for pre_routing in [true, false] {
+        let (auth_addr, auth_hits) = spawn_auth_grpc(Arc::new(|req| {
+            Box::pin(async move {
+                let path = req
+                    .into_inner()
+                    .attributes
+                    .and_then(|a| a.request)
+                    .and_then(|r| r.http)
+                    .map(|h| h.path)
+                    .unwrap_or_default();
+                if path == "/admin" {
+                    return Ok(tonic::Response::new(denied_response(7, 403, vec![], "")));
+                }
+                Ok(tonic::Response::new(ok_response(OkHttpResponse {
+                    headers: vec![
+                        envoy_hv("connection", "upgrade", Some(false)),
+                        envoy_hv("upgrade", "websocket", Some(false)),
+                    ],
+                    ..Default::default()
+                })))
+            })
+        }))
+        .await;
+        let (backend_addr, log) = spawn_upgrade_backend().await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy = proxy_with_snapshot(auth_route_snapshot(
+            proxy_addr.port(),
+            pre_routing,
+            auth_addr,
+            backend_addr,
+        ));
+        tokio::spawn(async move {
+            let server = HttpServer::auto(Executor::default()).service(Arc::new(proxy));
+            while let Ok((sock, peer)) = listener.accept().await {
+                // The listener port selects the listener bucket, as in
+                // `serve::handoff_loop`.
+                let stream = TcpStream::new(sock);
+                stream
+                    .extensions()
+                    .insert(SocketInfo::new(Some(proxy_addr.into()), peer.into()));
+                let server = server.clone();
+                tokio::spawn(async move {
+                    let _ = server.serve(stream).await;
+                });
+            }
+        });
+
+        let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        let read_answer = async |client: &mut tokio::net::TcpStream| {
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&got[..i]).to_ascii_lowercase();
+                    let len = head
+                        .lines()
+                        .filter_map(|l| l.split_once(':'))
+                        .find(|(n, _)| n.trim() == "content-length")
+                        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if got.len() >= i + 4 + len {
+                        return String::from_utf8_lossy(&got).into_owned();
+                    }
+                }
+                match tokio::time::timeout(Duration::from_secs(3), client.read(&mut buf)).await {
+                    Ok(Ok(n)) if n > 0 => got.extend_from_slice(&buf[..n]),
+                    _ => return String::from_utf8_lossy(&got).into_owned(),
+                }
+            }
+        };
+
+        client
+            .write_all(b"GET /chat HTTP/1.1\r\nhost: app.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let first = read_answer(&mut client).await;
+        client
+            .write_all(b"GET /admin HTTP/1.1\r\nhost: app.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let second = read_answer(&mut client).await;
+
+        let log = log.lock().unwrap().clone();
+        let ctx = format!(
+            "pre_routing={pre_routing}; first answer:\n{first}\nsecond answer:\n{second}\nbackend log: {log:?}"
+        );
+        assert!(first.starts_with("HTTP/1.1 200 OK"), "{ctx}");
+        assert!(second.starts_with("HTTP/1.1 403 Forbidden"), "{ctx}");
+        assert_eq!(log, vec!["GET /chat".to_string()], "{ctx}");
+        assert_eq!(auth_hits.load(Ordering::SeqCst), 2, "{ctx}");
     }
 }
