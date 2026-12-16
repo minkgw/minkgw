@@ -750,8 +750,9 @@ fn translate_check_response(resp: CheckResponse, phase: AuthPhase) -> (&'static 
 }
 
 /// Headers an authorization server may not set or remove. They frame the
-/// HTTP message or control the connection: honouring them would let its reply
-/// desynchronise the proxy from the backend or the client (request smuggling).
+/// HTTP message or control the connection, which only the proxy may decide:
+/// honouring them let a reply truncate a forwarded body, stall a request, or
+/// switch a backend connection to a protocol the client never asked for.
 const AUTH_FORBIDDEN_HEADERS: [&str; 10] = [
     "content-length",
     "transfer-encoding",
