@@ -140,6 +140,30 @@ jobs:
       - name: Run cargo test
         run: cargo test --locked --workspace --no-fail-fast -- --test-threads=1 -q
 
+  # Checks Cargo.lock against the RustSec advisory database for the targets
+  # deny.toml lists. It runs on every change, documentation included, because
+  # a new advisory can apply to a lockfile that has not changed.
+  advisories:
+    name: cargo deny advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3
+
+      - name: Check advisories
+        run: cargo deny --locked check advisories
+
   # Line coverage measurement and artifact upload for badge publication. The
   # job has read-only access; badge publication is a separate job.
   coverage:

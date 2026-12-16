@@ -452,6 +452,27 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
         self._assert_contains(ci_checks, "cargo fmt --all -- --check", "ci-checks.yml")
         self._assert_contains(ci_checks, "cargo clippy --locked ", "ci-checks.yml")
         self._assert_contains(ci_checks, "cargo test --locked ", "ci-checks.yml")
+        self._assert_contains(ci_checks, "cargo deny --locked check advisories", "ci-checks.yml")
+
+        # deny.toml must check every Linux target the release images and CI build.
+        deny = tomllib.loads(self._read("deny.toml"))
+        release = self._read(".github", "workflows", "release.yml")
+        arches = self._require_match(
+            r"^\s*arch:\s*\[([^\]]+)\]\s*$", release, "release.yml arch matrix", re.M
+        ).group(1)
+        rust_arch = {"amd64": "x86_64", "arm64": "aarch64"}
+        expected_targets = {
+            f"{rust_arch[arch.strip()]}-unknown-linux-{libc}"
+            for arch in arches.split(",")
+            for libc in ("gnu", "musl")
+        }
+        self.assertEqual(
+            set(deny["graph"]["targets"]),
+            expected_targets,
+            "deny.toml [graph] targets must be the gnu and musl triples for the release.yml arch matrix",
+        )
+        self.assertEqual(deny["advisories"]["unmaintained"], "all", "deny.toml must deny unmaintained crates")
+        self.assertEqual(deny["advisories"]["yanked"], "deny", "deny.toml must deny yanked versions")
         readme = self._read("README.md")
         self._assert_contains(readme, f"rust-{rust_msrv}%2B-", "README.md Rust badge")
         self._assert_contains(readme, f"Requires Rust {rust_msrv}+", "README.md Building from Source")
