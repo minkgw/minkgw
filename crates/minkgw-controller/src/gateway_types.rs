@@ -1565,7 +1565,7 @@ spec:
                 maxSize: 4096
 "#;
         let gw: Gateway =
-            serde_yaml_ng::from_str(gw_yaml).expect("Gateway ExternalAuth YAML must deserialize");
+            serde_saphyr::from_str(gw_yaml).expect("Gateway ExternalAuth YAML must deserialize");
         assert_eq!(gw.spec.listeners.len(), 2);
         assert!(gw.spec.listeners[0].filters.is_none());
         let gw_filter = &gw.spec.listeners[1]
@@ -1615,7 +1615,7 @@ spec:
               forwardBody:
                 maxSize: 8192
 "#;
-        let ls: ListenerSet = serde_yaml_ng::from_str(ls_yaml)
+        let ls: ListenerSet = serde_saphyr::from_str(ls_yaml)
             .expect("ListenerSet ExternalAuth YAML must deserialize");
         let ls_auth = ls.spec.listeners[0]
             .filters
@@ -1632,10 +1632,10 @@ spec:
         );
 
         let crd_raw = include_str!("../../../deploy/helm/crds/listenerset.yaml");
-        let crd: serde_yaml_ng::Value =
-            serde_yaml_ng::from_str(crd_raw).expect("deploy/helm/crds/listenerset.yaml valid YAML");
+        let crd: serde_json::Value =
+            serde_saphyr::from_str(crd_raw).expect("deploy/helm/crds/listenerset.yaml valid YAML");
         let versions = crd["spec"]["versions"]
-            .as_sequence()
+            .as_array()
             .expect("CRD spec.versions sequence");
         let v1 = versions
             .iter()
@@ -1645,20 +1645,20 @@ spec:
             ["items"]["properties"]["filters"]["properties"]["requests"]["items"];
 
         let enum_vals = req_item["properties"]["type"]["enum"]
-            .as_sequence()
+            .as_array()
             .expect("filters.requests.items.properties.type.enum");
         assert!(
             enum_vals.iter().any(|v| v.as_str() == Some("ExternalAuth")),
             "ListenerSet CRD enum must contain ExternalAuth"
         );
         let ext_auth_props = &req_item["properties"]["externalAuth"]["properties"];
-        assert!(ext_auth_props["backendRef"].is_mapping());
-        assert!(ext_auth_props["protocol"].is_mapping());
-        assert!(ext_auth_props["grpc"]["properties"]["allowedHeaders"].is_mapping());
-        assert!(ext_auth_props["forwardBody"]["properties"]["maxSize"].is_mapping());
+        assert!(ext_auth_props["backendRef"].is_object());
+        assert!(ext_auth_props["protocol"].is_object());
+        assert!(ext_auth_props["grpc"]["properties"]["allowedHeaders"].is_object());
+        assert!(ext_auth_props["forwardBody"]["properties"]["maxSize"].is_object());
 
         let validations = req_item["x-kubernetes-validations"]
-            .as_sequence()
+            .as_array()
             .expect("filters.requests CEL x-kubernetes-validations");
         assert!(
             validations.iter().any(|v| {

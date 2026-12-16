@@ -347,18 +347,41 @@ pub fn validate_tls_policy_yaml(yaml: &str) -> Result<ValidatedTlsPolicy, TlsPol
     validate_tls_policy_yaml_with_support(yaml, CONTROLLER_SUPPORTS_ENFORCE)
 }
 
+/// Parser options for `tlsPolicy.yaml`: YAML 1.2 Core scalars only (no
+/// `yes`/`on` booleans, `1_000` underscores or `0X` radix prefixes), no `<<`
+/// merge keys, duplicate keys rejected, and the parser's default size and
+/// alias-expansion budget. Errors are rendered without source snippets.
+fn tls_policy_yaml_options() -> serde_saphyr::Options {
+    let mut options = serde_saphyr::Options::default();
+    options.strict_booleans = true;
+    options.merge_keys = serde_saphyr::MergeKeyPolicy::Error;
+    options.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::Error;
+    options.allow_numeric_underscores = false;
+    options.lowercase_radix_prefixes_only = true;
+    options.with_snippet = false;
+    options
+}
+
 pub fn validate_tls_policy_yaml_with_support(
     yaml: &str,
     supports_enforce: bool,
 ) -> Result<ValidatedTlsPolicy, TlsPolicyError> {
-    let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml).map_err(|e| {
-        TlsPolicyError::ParseError(format!("invalid YAML in {TLS_POLICY_DATA_KEY}: {e}"))
-    })?;
+    // Parse to an untyped value first, then apply the schema: an empty
+    // document means the default policy, and a plain scalar such as `1.3` stays
+    // a number, so it is rejected where the schema expects a string.
+    let value: serde_json::Value =
+        serde_saphyr::from_str_with_options(yaml, tls_policy_yaml_options()).map_err(|e| {
+            let message = e.render_with_options(serde_saphyr::render_options! {
+                formatter: &serde_saphyr::UserMessageFormatter,
+                snippets: serde_saphyr::SnippetMode::Off,
+            });
+            TlsPolicyError::ParseError(format!("invalid YAML in {TLS_POLICY_DATA_KEY}: {message}"))
+        })?;
     if value.is_null() {
         return Ok(ValidatedTlsPolicy::Default);
     }
 
-    let parsed: TlsPolicyYaml = serde_yaml_ng::from_value(value).map_err(|e| {
+    let parsed: TlsPolicyYaml = serde_json::from_value(value).map_err(|e| {
         TlsPolicyError::ParseError(format!("invalid {TLS_POLICY_DATA_KEY} schema: {e}"))
     })?;
 
@@ -1166,6 +1189,118 @@ pub(crate) mod tests {
 
     pub(crate) fn test_cert_pem_ed25519() -> String {
         build_minimal_cert_pem(spki_ed25519())
+    }
+
+    fn parse_error(yaml: &str) -> String {
+        match validate_tls_policy_yaml_with_support(yaml, true) {
+            Err(TlsPolicyError::ParseError(m)) => m,
+            other => panic!("expected a parse error for {yaml:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tls_policy_yaml_empty_documents_mean_the_default_policy() {
+        for yaml in [
+            "",
+            "  \n",
+            "# comment only\n",
+            "~\n",
+            "null\n",
+            "---\n",
+            "...\n",
+        ] {
+            assert_eq!(
+                validate_tls_policy_yaml_with_support(yaml, true).unwrap(),
+                ValidatedTlsPolicy::Default,
+                "{yaml:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tls_policy_yaml_accepts_flow_style_crlf_anchors_and_radix_integers() {
+        for yaml in [
+            "{\"audit\": {\"minRsaBits\": 2048, \"kxGroups\": [\"X25519\"]}}",
+            "audit:\r\n  minRsaBits: 2048\r\n  kxGroups: [X25519]\r\n",
+            "audit: &a {minRsaBits: 2048}\nenforce: *a\n",
+            "audit: {minRsaBits: 0x800}\n",
+            "audit: {minRsaBits: 0o4000}\n",
+            "audit:\n  scope: {frontend: True, backend: FALSE}\n",
+        ] {
+            assert!(
+                matches!(
+                    validate_tls_policy_yaml_with_support(yaml, true),
+                    Ok(ValidatedTlsPolicy::Active(_))
+                ),
+                "{yaml:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tls_policy_yaml_rejects_ambiguous_or_non_core_yaml() {
+        for (yaml, expected) in [
+            // YAML 1.1 booleans are strings, not booleans.
+            ("audit:\n  scope: {frontend: yes}\n", "expected a boolean"),
+            ("audit:\n  scope: {frontend: on}\n", "expected a boolean"),
+            // Plain scalars keep their YAML type: a number is not a string.
+            ("audit: {minTlsVersion: 1.3}\n", "expected a string"),
+            (
+                "audit: {blockedKeyAlgorithms: [RSA, 256]}\n",
+                "expected a string",
+            ),
+            ("audit: {minRsaBits: 2_048}\n", "expected u32"),
+            ("audit: {minRsaBits: 0X800}\n", "expected u32"),
+            ("audit: {minRsaBits: .nan}\n", "not a finite number"),
+            // Which value wins would be a guess.
+            (
+                "audit:\n  minRsaBits: 2048\n  minRsaBits: 4096\n",
+                "duplicate mapping key",
+            ),
+            ("audit: {}\naudit: {}\n", "duplicate mapping key"),
+            ("audit: {}\n---\nenforce: {}\n", "multiple found"),
+            (
+                "audit:\n  <<: {minRsaBits: 2048}\n",
+                "merge key not allowed",
+            ),
+            ("audit: *nope\n", "unknown"),
+            (
+                "enforce:\n  unknownField: true\n",
+                "unknown field `unknownField`",
+            ),
+            ("audit:\n\tminRsaBits: 2048\n", "tabs"),
+            ("audit: {minRsaBits: 2048\n", "unclosed bracket"),
+        ] {
+            let message = parse_error(yaml);
+            assert!(message.contains(expected), "{yaml:?}: {message}");
+        }
+    }
+
+    #[test]
+    fn tls_policy_yaml_errors_are_single_line_with_a_location() {
+        let message = parse_error("audit:\n  minRsaBits: 2048\n  minRsaBits: 4096\n");
+        assert!(!message.contains('\n'), "{message}");
+        assert!(message.contains("line 3, column 3"), "{message}");
+        assert!(
+            message.starts_with("invalid YAML in tlsPolicy.yaml: "),
+            "{message}"
+        );
+        // No advice aimed at the library's caller.
+        assert!(!message.contains("Options"), "{message}");
+    }
+
+    #[test]
+    fn tls_policy_yaml_bounds_alias_expansion_and_nesting() {
+        let bomb = "a: &a [x,x,x,x,x,x,x,x,x,x]\n\
+                    b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\n\
+                    c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]\n\
+                    d: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c,*c]\n\
+                    e: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d,*d]\n\
+                    f: &f [*e,*e,*e,*e,*e,*e,*e,*e,*e,*e]\n\
+                    g: &g [*f,*f,*f,*f,*f,*f,*f,*f,*f,*f]\n";
+        assert!(parse_error(bomb).contains("too large or too complex"));
+        let deep = format!("audit: {}{}\n", "[".repeat(5000), "]".repeat(5000));
+        assert!(parse_error(&deep).contains("recursion limit exceeded"));
     }
 
     #[test]
