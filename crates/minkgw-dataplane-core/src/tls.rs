@@ -440,7 +440,7 @@ impl rustls::server::danger::ClientCertVerifier for RejectAllClientCerts {
 pub fn build_client_cert_verifier(
     spec: &PortClientValidation,
 ) -> Arc<dyn rustls::server::danger::ClientCertVerifier> {
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let provider = crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     for pem in &spec.ca_cert_pems {
         for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
@@ -462,13 +462,11 @@ pub fn build_client_cert_verifier(
             "port {}: client certificate validation has no usable CA certificate; rejecting all client certificates",
             spec.port
         );
-        Arc::new(RejectAllClientCerts {
-            provider: Arc::new(provider),
-        })
+        Arc::new(RejectAllClientCerts { provider })
     } else {
         match rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
-            Arc::new(provider.clone()),
+            Arc::clone(&provider),
         )
         .build()
         {
@@ -478,9 +476,7 @@ pub fn build_client_cert_verifier(
                     "port {}: failed to build client certificate verifier ({e}); rejecting all client certificates",
                     spec.port
                 );
-                Arc::new(RejectAllClientCerts {
-                    provider: Arc::new(provider),
-                })
+                Arc::new(RejectAllClientCerts { provider })
             }
         }
     };
@@ -835,7 +831,7 @@ pub fn build_backend_tls_client_config(
     info: &crate::router::BackendTlsInfo,
     client_identity: Option<&crate::router::ClientIdentity>,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     for der in info.ca_certs_der.iter() {
         let cert = rustls_pki_types::CertificateDer::from(der.clone());
@@ -1573,6 +1569,9 @@ mod fingerprint_tests {
                 .map(|g| g.name())
                 .collect();
             assert_eq!(groups, aws_lc_rs_groups);
+            // The builder must use the shared provider, not the process default
+            // the fixture installs (which carries the same groups).
+            assert!(Arc::ptr_eq(cfg.crypto_provider(), &crypto_provider()));
             assert_eq!(
                 cfg.alpn_protocols,
                 vec![b"h2".to_vec(), b"http/1.1".to_vec()]

@@ -664,12 +664,12 @@ async fn handle_tls_terminate(
         None => None,
     };
 
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("failed to configure TLS terminate server versions: {e}"))?
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(SingleCertResolver(cert)));
+    let mut server_config =
+        rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("failed to configure TLS terminate server versions: {e}"))?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(SingleCertResolver(cert)));
 
     // No ALPN for raw TCP proxy (TLSRoute Terminate just decrypts and forwards TCP)
     server_config.alpn_protocols = Vec::new();
