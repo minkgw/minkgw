@@ -11,6 +11,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 - Parse `tlsPolicy.yaml` with `serde-saphyr`, a pure-Rust YAML parser with size and alias-expansion limits, replacing `serde_yaml_ng` and its unmaintained `unsafe-libyaml` backend ([RUSTSEC-2024-0449](https://rustsec.org/advisories/RUSTSEC-2024-0449)). Besides the `!` tag and negative zero above, a lone `...` and `!!null` now read as null, and parse errors now carry a line and column. Every other input in a 152-case comparison of the two parsers is accepted or rejected as before.
 
+## [0.7.1] - 2026-12-18
+
+> **Upgrade notes (`0.7.0` → `0.7.1`):** Every installation that uses `ExternalAuth` should apply this security release. Config stream `SCHEMA_VERSION` stays `3.0.0` and there are no Helm values changes. Each image defaults to the chart's `appVersion`. The `controller.image.tag` override pins only the controller. If `dataplane.image.tag` is pinned to `0.7.0`, every Gateway keeps running that dataplane after the chart upgrade. Check values files, `--set` overrides, and values retained by `--reuse-values`. Update any old pins to `0.7.1` or remove them. After rollout, use the following command to verify that every dataplane pod runs the `0.7.1` image.
+>
+> ```bash
+> kubectl get pods -A -l app.kubernetes.io/managed-by=minkgw,app.kubernetes.io/component=dataplane -o 'custom-columns=NAMESPACE:.metadata.namespace,POD:.metadata.name,IMAGE:.spec.containers[*].image'
+> ```
+
+### Security
+
+- **`ExternalAuth` request smuggling through authorization-server headers ([security advisory](https://github.com/minkgw/minkgw/security/advisories)):** an authorization server's reply could set or remove message-framing and connection headers (`Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, ...) on the request forwarded to the backend, which the dataplane honoured when framing it, allowing requests to be smuggled past `ExternalAuth`. The dataplane now ignores `content-length`, `transfer-encoding`, `te`, `connection`, `keep-alive`, `upgrade`, `proxy-connection`, `trailer`, `http2-settings` and `expect` in every header set an authorization server controls (allow-reply request headers and removals, `response_headers_to_add`, and denied replies), in both pre-routing and post-routing filters, and always frames a denied reply from its own body. A denial with status `426` or `1xx`, which would need the refused `Upgrade` header or is not a final response, is sent as the filter's default status instead (`403` for a denial, `500` for an error response). Affects `0.5.0` through `0.7.0`.
+
 ## [0.7.0] - 2026-12-13
 
 > **Upgrade notes (`0.6.0` → `0.7.0`):** Config stream `SCHEMA_VERSION` stays `3.0.0`. No Helm schema breaking changes; existing `Gateway` resources without `spec.addresses` keep dynamic address assignment unchanged.
