@@ -14,7 +14,7 @@ k8s-openapi = { version = "0.28", features = ["latest", "schemars"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml_ng = "0.10"
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
 schemars = "1"
 arc-swap = "1"
 prometheus = { version = "0.14", default-features = false }
