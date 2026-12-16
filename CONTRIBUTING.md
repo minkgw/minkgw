@@ -48,6 +48,14 @@ To run a single test with output (useful for debugging with `eprintln!`):
 cargo test -p minkgw-controller -- test_name --nocapture
 ```
 
+CI also checks `Cargo.lock` against the RustSec advisory database for the Linux targets in `deny.toml`. After changing dependencies, run the same check with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny):
+
+```bash
+cargo deny --locked check advisories
+```
+
+`cargo audit` reads the whole lockfile, so it also reports crates that only other targets or `cfg(loom)` builds compile. `cargo deny` leaves those out.
+
 ### Building Container Images
 
 The controller and dataplane each have their own Dockerfile. Tag images with a unique identifier to avoid caching issues:

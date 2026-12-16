@@ -1,0 +1,26 @@
+# cargo-deny configuration. CI runs only `cargo deny --locked check advisories`
+# (.github/workflows/ci-checks.yml); licenses, bans, and sources are not
+# checked yet.
+
+[graph]
+# Check the dependency graph for the targets we build: the release images are
+# musl builds (rust:*-alpine in deploy/docker) for linux/amd64 and linux/arm64,
+# and CI and local builds use glibc. Cargo.lock also records dependencies that
+# none of these builds compiles, such as those behind `cfg(loom)` or
+# `cfg(windows)`; cargo-deny leaves them out for these targets, while
+# `cargo audit` reads the whole lockfile and reports them.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+]
+
+[advisories]
+# Every RustSec advisory for a crate in the graph above is an error, including
+# unmaintained and unsound notices and yanked versions. To accept one, list it
+# here with the reason it does not apply:
+#   { id = "RUSTSEC-0000-0000", reason = "..." },
+ignore = []
+unmaintained = "all"
+yanked = "deny"
