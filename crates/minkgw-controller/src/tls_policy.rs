@@ -1221,8 +1221,6 @@ pub(crate) mod tests {
             "{\"audit\": {\"minRsaBits\": 2048, \"kxGroups\": [\"X25519\"]}}",
             "audit:\r\n  minRsaBits: 2048\r\n  kxGroups: [X25519]\r\n",
             "audit: &a {minRsaBits: 2048}\nenforce: *a\n",
-            "audit: {minRsaBits: 0x800}\n",
-            "audit: {minRsaBits: 0o4000}\n",
             "audit:\n  scope: {frontend: True, backend: FALSE}\n",
             "audit: {minRsaBits: !!int 3072, scope: {frontend: !!bool false}}\n",
             "audit: ! {minRsaBits: 2048, kxGroups: ! [X25519]}\n",
@@ -1232,6 +1230,25 @@ pub(crate) mod tests {
                     validate_tls_policy_yaml_with_support(yaml, true),
                     Ok(ValidatedTlsPolicy::Active(_))
                 ),
+                "{yaml:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tls_policy_yaml_radix_integers_keep_their_value() {
+        let decimal =
+            validate_tls_policy_yaml_with_support("audit: {minRsaBits: 2048}\n", true).unwrap();
+        assert!(matches!(decimal, ValidatedTlsPolicy::Active(_)));
+        for yaml in [
+            "audit: {minRsaBits: 0x800}\n",
+            "audit: {minRsaBits: 0o4000}\n",
+            "audit: {minRsaBits: !!int 2048}\n",
+            "audit: {minRsaBits: +2048}\n",
+        ] {
+            assert_eq!(
+                validate_tls_policy_yaml_with_support(yaml, true).unwrap(),
+                decimal,
                 "{yaml:?}"
             );
         }
