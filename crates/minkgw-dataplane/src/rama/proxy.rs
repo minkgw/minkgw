@@ -3938,7 +3938,9 @@ mod tests {
         use minkgw_dataplane_core::outlier::{OutlierConfig, Outliers};
         use minkgw_dataplane_core::pool::Pool;
         use minkgw_dataplane_core::router::{HostRoutes, ListenerBucket, ProxySnapshot};
-        use minkgw_dataplane_core::tls::{PortServerConfigs, ReloadableCertResolver};
+        use minkgw_dataplane_core::tls::{
+            PortServerConfigs, ReloadableCertResolver, crypto_provider,
+        };
         use minkgw_types::proto::envoy::service::auth::v3::{
             CheckResponse, OkHttpResponse, check_response::HttpResponse,
         };
@@ -3951,6 +3953,7 @@ mod tests {
         use rustls::crypto::aws_lc_rs::sign::any_supported_type;
         use rustls::server::WebPkiClientVerifier;
         use rustls::sign::CertifiedKey;
+        use rustls_pki_types::pem::PemObject;
         use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -3961,13 +3964,11 @@ mod tests {
         let (srv_pem, srv_key_pem) =
             minkgw_dataplane_core::tls::generate_self_signed_cert().unwrap();
         let srv_chain: Vec<CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut srv_pem.as_bytes())
+            CertificateDer::pem_slice_iter(srv_pem.as_bytes())
                 .map(|c| c.unwrap())
                 .collect();
         let srv_key: PrivateKeyDer<'static> =
-            rustls_pemfile::private_key(&mut srv_key_pem.as_bytes())
-                .unwrap()
-                .unwrap();
+            PrivateKeyDer::from_pem_slice(srv_key_pem.as_bytes()).unwrap();
 
         let mut ca_params = rcgen::CertificateParams::default();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -4095,17 +4096,25 @@ mod tests {
 
         let mut client_ca_roots = RootCertStore::empty();
         client_ca_roots.add(ca_cert.der().clone()).unwrap();
-        let client_verifier = WebPkiClientVerifier::builder(Arc::new(client_ca_roots))
-            .build()
-            .unwrap();
+        let client_verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(client_ca_roots),
+            crypto_provider(),
+        )
+        .build()
+        .unwrap();
+        let server_builder = || {
+            rustls::ServerConfig::builder_with_provider(crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+        };
         let mtls_server_cfg = Arc::new(
-            rustls::ServerConfig::builder()
+            server_builder()
                 .with_client_cert_verifier(client_verifier)
                 .with_single_cert(srv_chain.clone(), srv_key.clone_key())
                 .unwrap(),
         );
         let plain_server_cfg = Arc::new(
-            rustls::ServerConfig::builder()
+            server_builder()
                 .with_no_client_auth()
                 .with_single_cert(srv_chain.clone(), srv_key.clone_key())
                 .unwrap(),
@@ -4120,14 +4129,19 @@ mod tests {
         for c in &srv_chain {
             srv_roots.add(c.clone()).unwrap();
         }
+        let client_builder = || {
+            rustls::ClientConfig::builder_with_provider(crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+        };
         let client_cfg_with_cert = Arc::new(
-            rustls::ClientConfig::builder()
+            client_builder()
                 .with_root_certificates(srv_roots.clone())
                 .with_client_auth_cert(vec![client_cert_der.clone()], client_key_der)
                 .unwrap(),
         );
         let client_cfg_plain = Arc::new(
-            rustls::ClientConfig::builder()
+            client_builder()
                 .with_root_certificates(srv_roots)
                 .with_no_client_auth(),
         );
@@ -5985,12 +5999,14 @@ mod tests {
     async fn upstream_request_keys_tls_pool_shards_by_sni_and_verify_mode() {
         use minkgw_dataplane_core::router::BackendTlsInfo;
         use minkgw_dataplane_core::tls::generate_self_signed_cert;
+        use rustls_pki_types::pem::PemObject;
 
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (cert_pem, _) = generate_self_signed_cert().unwrap();
-        let chain: Vec<Vec<u8>> = rustls_pemfile::certs(&mut cert_pem.as_bytes())
-            .map(|c| c.unwrap().to_vec())
-            .collect();
+        let chain: Vec<Vec<u8>> =
+            rustls_pki_types::CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+                .map(|c| c.unwrap().to_vec())
+                .collect();
 
         let backend: SocketAddr = "10.0.0.10:443".parse().unwrap();
         let (proxy, _) = test_proxy_and_plan(backend, None, None, 0, vec![]);

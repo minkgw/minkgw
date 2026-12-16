@@ -992,7 +992,8 @@ mod tests {
 
         let certified_key = load_certified_key_from_pem(&cert_pem, &key_pem).unwrap();
         let mut server_tls =
-            build_reloadable_tls_config(Arc::new(ReloadableCertResolver::new(certified_key)));
+            build_reloadable_tls_config(Arc::new(ReloadableCertResolver::new(certified_key)))
+                .unwrap();
         server_tls.alpn_protocols = vec![b"h2".to_vec()];
         let server_tls = Arc::new(server_tls);
 

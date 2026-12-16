@@ -2,6 +2,8 @@ use arc_swap::ArcSwap;
 use hashbrown::HashMap;
 use http::{HeaderName, HeaderValue};
 use log::{info, warn};
+use rustls_pki_types::CertificateDer;
+use rustls_pki_types::pem::PemObject;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -976,8 +978,7 @@ pub fn build_backend_tls_map_from_proto(
         }
 
         // Parse PEM → DER certificates at config time
-        let mut reader = std::io::BufReader::new(tls.ca_cert_pem.as_bytes());
-        let der_certs: Vec<Vec<u8>> = rustls_pemfile::certs(&mut reader)
+        let der_certs: Vec<Vec<u8>> = CertificateDer::pem_slice_iter(tls.ca_cert_pem.as_bytes())
             .filter_map(|r| r.ok())
             .map(|c| c.to_vec())
             .collect();
@@ -1164,7 +1165,7 @@ pub fn build_backend_client_cert_from_proto(
 /// Parse a PEM certificate chain and private key into a [`ClientIdentity`]
 /// (DER chain + DER key).
 pub fn parse_client_cert_key(cert_pem: &str, key_pem: &str) -> Result<ClientIdentity, String> {
-    let certs: Vec<Vec<u8>> = rustls_pemfile::certs(&mut cert_pem.as_bytes())
+    let certs: Vec<Vec<u8>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("invalid certificate PEM: {e}"))?
         .into_iter()
@@ -1173,7 +1174,7 @@ pub fn parse_client_cert_key(cert_pem: &str, key_pem: &str) -> Result<ClientIden
     if certs.is_empty() || certs[0].is_empty() {
         return Err("no certificate in PEM".to_string());
     }
-    let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
+    let key = crate::tls::private_key_from_pem(key_pem.as_bytes())
         .map_err(|e| format!("invalid private key PEM: {e}"))?
         .ok_or_else(|| "no private key in PEM".to_string())?;
     Ok(ClientIdentity::new(certs, key.secret_der().to_vec()))

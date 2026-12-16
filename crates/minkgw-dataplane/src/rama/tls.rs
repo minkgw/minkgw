@@ -25,7 +25,7 @@ use rustls::{RootCertStore, ServerConfig};
 use minkgw_dataplane_core::bootstrap::FrontendTls;
 use minkgw_dataplane_core::ext_authz::url_encode_cert_der_as_pem;
 use minkgw_dataplane_core::router::{BackendTlsInfo, ClientIdentity};
-use minkgw_dataplane_core::tls::SanCheckingVerifier;
+use minkgw_dataplane_core::tls::{SanCheckingVerifier, crypto_provider};
 
 /// Verified frontend leaf client certificate encoded as Envoy URL-escaped PEM.
 #[derive(Clone, Debug)]
@@ -163,7 +163,7 @@ fn build_upstream_tls(info: &BackendTlsInfo) -> UpstreamTls {
         for cert in &certs {
             let _ = roots.add(cert.clone());
         }
-        WebPkiServerVerifier::builder(Arc::new(roots))
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), crypto_provider())
             .build()
             .ok()
             .map(|delegate| {
@@ -209,14 +209,14 @@ pub fn client_auth_for(identity: &ClientIdentity) -> Arc<Option<ClientAuth>> {
 mod tests {
     use super::*;
     use minkgw_dataplane_core::tls::{generate_self_signed_cert, san_matches};
+    use rustls::pki_types::pem::PemObject;
 
     fn self_signed_der() -> (Vec<Vec<u8>>, Vec<u8>) {
         let (cert_pem, key_pem) = generate_self_signed_cert().unwrap();
-        let chain = rustls_pemfile::certs(&mut cert_pem.as_bytes())
+        let chain = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
             .map(|c| c.unwrap().to_vec())
             .collect();
-        let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
-            .unwrap()
+        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
             .unwrap()
             .secret_der()
             .to_vec();

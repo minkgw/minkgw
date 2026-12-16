@@ -1,4 +1,5 @@
-use rustls_pemfile::{certs, private_key};
+use rustls::pki_types::pem::{self, PemObject};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 /// Optional paths to controller gRPC TLS/mTLS files (`GRPC_TLS_*`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +44,7 @@ impl GrpcTlsPaths {
         let cert = read_non_empty("GRPC_TLS_CERT", &self.cert)?;
         let key = read_non_empty("GRPC_TLS_KEY", &self.key)?;
 
-        let certs = certs(&mut std::io::Cursor::new(cert.as_bytes()))
+        let certs = CertificateDer::pem_slice_iter(cert.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("failed to parse GRPC_TLS_CERT PEM at {}: {e}", self.cert))?;
         if certs.is_empty() {
@@ -53,13 +54,20 @@ impl GrpcTlsPaths {
             ));
         }
 
-        let parsed_key = private_key(&mut std::io::Cursor::new(key.as_bytes()))
-            .map_err(|e| format!("failed to parse GRPC_TLS_KEY PEM at {}: {e}", self.key))?;
-        if parsed_key.is_none() {
-            return Err(format!(
-                "GRPC_TLS_KEY at {} contains no valid private key",
-                self.key
-            ));
+        match PrivateKeyDer::from_pem_slice(key.as_bytes()) {
+            Ok(_) => {}
+            Err(pem::Error::NoItemsFound) => {
+                return Err(format!(
+                    "GRPC_TLS_KEY at {} contains no valid private key",
+                    self.key
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to parse GRPC_TLS_KEY PEM at {}: {e}",
+                    self.key
+                ));
+            }
         }
 
         let identity = tonic::transport::Identity::from_pem(&cert, &key);
@@ -68,7 +76,7 @@ impl GrpcTlsPaths {
 
         if let Some(ca_path) = self.ca.as_deref() {
             let ca_cert = read_non_empty("GRPC_TLS_CA", ca_path)?;
-            let ca_certs = rustls_pemfile::certs(&mut std::io::Cursor::new(ca_cert.as_bytes()))
+            let ca_certs = CertificateDer::pem_slice_iter(ca_cert.as_bytes())
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| format!("failed to parse GRPC_TLS_CA PEM at {ca_path}: {e}"))?;
             if ca_certs.is_empty() {
@@ -193,6 +201,22 @@ mod tests {
             preflight_grpc_tls(Some(&paths))
                 .unwrap_err()
                 .contains("GRPC_TLS_KEY")
+        );
+
+        // A key file holding only a certificate has no key; a key section that
+        // does not decode is a parse error. Each gets its own message.
+        std::fs::write(&key, TEST_CERT_PEM).unwrap();
+        let no_key = preflight_grpc_tls(Some(&paths)).unwrap_err();
+        assert!(no_key.contains("contains no valid private key"), "{no_key}");
+        std::fs::write(
+            &key,
+            "-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let bad_key = preflight_grpc_tls(Some(&paths)).unwrap_err();
+        assert!(
+            bad_key.contains("failed to parse GRPC_TLS_KEY PEM"),
+            "{bad_key}"
         );
 
         // Cryptographically mismatched cert/key pair fails tonic acceptor validation
