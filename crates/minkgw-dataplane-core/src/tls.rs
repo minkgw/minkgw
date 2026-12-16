@@ -15,15 +15,14 @@ use arc_swap::ArcSwap;
 #[cfg(test)]
 use log::warn;
 use log::{error, info};
-use rustls::ServerConfig;
-use rustls::server::ResolvesServerCert;
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::pem::{self, PemObject};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ResolvesServerCert, WantsServerCert};
 use rustls::sign::CertifiedKey;
+use rustls::{ConfigBuilder, ServerConfig, WantsVerifier};
 use std::fmt;
-#[cfg(test)]
-use std::fs::File;
-#[cfg(test)]
-use std::io::BufReader;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 #[cfg(test)]
 use std::time::Duration;
 
@@ -181,6 +180,17 @@ impl ResolvesServerCert for ReloadableCertResolver {
 // Cert loading
 // ---------------------------------------------------------------------------
 
+/// The first private key (PKCS#1, PKCS#8 or SEC1) of a PEM document, with
+/// "no key in the document" as `Ok(None)` rather than an error, so callers can
+/// report it separately from a malformed document.
+pub fn private_key_from_pem(pem: &[u8]) -> Result<Option<PrivateKeyDer<'static>>, pem::Error> {
+    match PrivateKeyDer::from_pem_slice(pem) {
+        Ok(key) => Ok(Some(key)),
+        Err(pem::Error::NoItemsFound) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Load a TLS certificate chain and private key from PEM strings (in-memory).
 ///
 /// Used when certificates are delivered via the gRPC config stream from the
@@ -188,8 +198,7 @@ impl ResolvesServerCert for ReloadableCertResolver {
 /// suitable for use with rustls, or a descriptive error string on failure.
 pub fn load_certified_key_from_pem(cert_pem: &str, key_pem: &str) -> Result<CertifiedKey, String> {
     // Parse certificate chain from PEM string
-    let mut cert_reader = std::io::BufReader::new(cert_pem.as_bytes());
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+    let certs: Vec<_> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("failed to parse certs from PEM string: {}", e))?;
     if certs.is_empty() {
@@ -197,8 +206,7 @@ pub fn load_certified_key_from_pem(cert_pem: &str, key_pem: &str) -> Result<Cert
     }
 
     // Parse private key from PEM string
-    let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
-    let key = rustls_pemfile::private_key(&mut key_reader)
+    let key = private_key_from_pem(key_pem.as_bytes())
         .map_err(|e| format!("failed to parse key from PEM string: {}", e))?
         .ok_or_else(|| "no private key found in PEM string".to_string())?;
 
@@ -216,10 +224,9 @@ pub fn load_certified_key_from_pem(cert_pem: &str, key_pem: &str) -> Result<Cert
 #[cfg(test)]
 pub fn load_certified_key(cert_path: &str, key_path: &str) -> Result<CertifiedKey, String> {
     // Load certificate chain
-    let cert_file = File::open(cert_path)
+    let cert_pem = std::fs::read(cert_path)
         .map_err(|e| format!("failed to open cert file '{}': {}", cert_path, e))?;
-    let mut cert_reader = BufReader::new(cert_file);
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+    let certs: Vec<_> = CertificateDer::pem_slice_iter(&cert_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("failed to parse certs from '{}': {}", cert_path, e))?;
     if certs.is_empty() {
@@ -234,10 +241,9 @@ pub fn load_certified_key(cert_path: &str, key_path: &str) -> Result<CertifiedKe
     }
 
     // Load private key
-    let key_file = File::open(key_path)
+    let key_pem = std::fs::read(key_path)
         .map_err(|e| format!("failed to open key file '{}': {}", key_path, e))?;
-    let mut key_reader = BufReader::new(key_file);
-    let key = rustls_pemfile::private_key(&mut key_reader)
+    let key = private_key_from_pem(&key_pem)
         .map_err(|e| format!("failed to parse key from '{}': {}", key_path, e))?
         .ok_or_else(|| format!("no private key found in '{}'", key_path))?;
 
@@ -252,21 +258,44 @@ pub fn load_certified_key(cert_path: &str, key_path: &str) -> Result<CertifiedKe
 // TLS config builder
 // ---------------------------------------------------------------------------
 
+/// The crypto provider (aws-lc-rs) every dataplane rustls config is built
+/// with. It is passed explicitly rather than read from the process default, so
+/// the result does not depend on which provider happens to be installed.
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+    static PROVIDER: LazyLock<Arc<CryptoProvider>> =
+        LazyLock::new(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    Arc::clone(&PROVIDER)
+}
+
+/// `ServerConfig` builder for the HTTPS listeners: [`crypto_provider`] with
+/// TLS 1.2 and TLS 1.3.
+fn https_server_config_builder() -> Result<ConfigBuilder<ServerConfig, WantsVerifier>, String> {
+    ServerConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+        .map_err(|e| format!("failed to enable TLS 1.2 and 1.3 for the HTTPS listeners: {e}"))
+}
+
+/// Finish an HTTPS listener `ServerConfig`: certificates from `resolver`,
+/// HTTP/2 and HTTP/1.1 offered over ALPN.
+fn finish_https_server_config(
+    builder: ConfigBuilder<ServerConfig, WantsServerCert>,
+    resolver: Arc<ReloadableCertResolver>,
+) -> ServerConfig {
+    let mut config = builder.with_cert_resolver(resolver);
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config
+}
+
 /// Build a rustls `ServerConfig` using the given `ReloadableCertResolver`.
 ///
 /// Called from `main.rs` to create the `ServerConfig` that is passed to
 /// the network stack's TLS acceptor. The resolver
 /// is consulted on every TLS handshake, enabling lock-free cert hot-reload.
-pub fn build_reloadable_tls_config(resolver: Arc<ReloadableCertResolver>) -> ServerConfig {
-    let mut config = ServerConfig::builder_with_protocol_versions(&[
-        &rustls::version::TLS12,
-        &rustls::version::TLS13,
-    ])
-    .with_no_client_auth()
-    .with_cert_resolver(resolver);
-
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    config
+pub fn build_reloadable_tls_config(
+    resolver: Arc<ReloadableCertResolver>,
+) -> Result<ServerConfig, String> {
+    let builder = https_server_config_builder()?.with_no_client_auth();
+    Ok(finish_https_server_config(builder, resolver))
 }
 
 // ---------------------------------------------------------------------------
@@ -414,7 +443,7 @@ pub fn build_client_cert_verifier(
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let mut roots = rustls::RootCertStore::empty();
     for pem in &spec.ca_cert_pems {
-        for cert in rustls_pemfile::certs(&mut pem.as_bytes()) {
+        for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
             match cert {
                 Ok(der) => {
                     if let Err(e) = roots.add(der) {
@@ -469,15 +498,9 @@ pub fn build_client_cert_verifier(
 pub fn build_client_auth_tls_config(
     resolver: Arc<ReloadableCertResolver>,
     verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
-) -> ServerConfig {
-    let mut config = ServerConfig::builder_with_protocol_versions(&[
-        &rustls::version::TLS12,
-        &rustls::version::TLS13,
-    ])
-    .with_client_cert_verifier(verifier)
-    .with_cert_resolver(resolver);
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    config
+) -> Result<ServerConfig, String> {
+    let builder = https_server_config_builder()?.with_client_cert_verifier(verifier);
+    Ok(finish_https_server_config(builder, resolver))
 }
 
 /// One `ServerConfig` per HTTPS listener port that validates client
@@ -485,15 +508,13 @@ pub fn build_client_auth_tls_config(
 pub fn build_port_configs(
     specs: &[PortClientValidation],
     resolver: &Arc<ReloadableCertResolver>,
-) -> hashbrown::HashMap<u16, Arc<ServerConfig>> {
+) -> Result<hashbrown::HashMap<u16, Arc<ServerConfig>>, String> {
     specs
         .iter()
         .map(|spec| {
             let verifier = build_client_cert_verifier(spec);
-            (
-                spec.port,
-                Arc::new(build_client_auth_tls_config(Arc::clone(resolver), verifier)),
-            )
+            let config = build_client_auth_tls_config(Arc::clone(resolver), verifier)?;
+            Ok((spec.port, Arc::new(config)))
         })
         .collect()
 }
@@ -675,7 +696,15 @@ pub fn start_tls_cert_hot_reload(
                 resolver.swap_map(entries);
                 // Per-port client certificate policy shares the resolver, so it
                 // is rebuilt whenever the certificate set or the policy changes.
-                port_configs.store(build_port_configs(&current.client_validation, &resolver));
+                match build_port_configs(&current.client_validation, &resolver) {
+                    Ok(configs) => port_configs.store(configs),
+                    // Unreachable in practice: the builder is the one startup
+                    // already used for the default HTTPS config. Keep the
+                    // previous per-port policy rather than dropping it.
+                    Err(e) => error!(
+                        "TLS cert hot-reload: keeping the previous client certificate policy: {e}"
+                    ),
+                }
                 last_fingerprint = Some(fingerprint);
 
                 if let Some(expiry) = shortest_expiry {
@@ -1025,7 +1054,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         let key_path = write_temp_file("config-key.pem", TEST_KEY_PEM);
         let ck = load_certified_key(&cert_path, &key_path).unwrap();
         let resolver = Arc::new(ReloadableCertResolver::new(ck));
-        let config = build_reloadable_tls_config(resolver);
+        let config = build_reloadable_tls_config(resolver).unwrap();
         assert_eq!(
             config.alpn_protocols,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()],
@@ -1055,6 +1084,48 @@ mlMFuOUI1YNH4Hyldg8G3cWE
     fn test_load_certified_key_from_pem_empty_cert() {
         let result = load_certified_key_from_pem("", TEST_KEY_PEM);
         assert!(result.is_err(), "should fail with empty cert PEM");
+    }
+
+    #[test]
+    fn test_load_certified_key_from_pem_reports_a_missing_key_separately() {
+        // A certificate where the key belongs: well-formed PEM, but no key in it.
+        let missing = load_certified_key_from_pem(TEST_CERT_PEM, TEST_CERT_PEM)
+            .expect_err("a key PEM without a key must be rejected");
+        assert_eq!(missing, "no private key found in PEM string");
+
+        let malformed = load_certified_key_from_pem(
+            TEST_CERT_PEM,
+            "-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n",
+        )
+        .expect_err("a key PEM that does not decode must be rejected");
+        assert!(
+            malformed.starts_with("failed to parse key from PEM string:"),
+            "{malformed}"
+        );
+    }
+
+    #[test]
+    fn test_private_key_from_pem_distinguishes_missing_from_malformed() {
+        assert!(
+            private_key_from_pem(TEST_KEY_PEM.as_bytes())
+                .unwrap()
+                .is_some()
+        );
+        // The key may follow other sections, as in a combined cert+key file.
+        let combined = format!("{TEST_CERT_PEM}{TEST_KEY_PEM}");
+        assert!(private_key_from_pem(combined.as_bytes()).unwrap().is_some());
+
+        assert!(private_key_from_pem(b"").unwrap().is_none());
+        assert!(
+            private_key_from_pem(TEST_CERT_PEM.as_bytes())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            private_key_from_pem(b"-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n")
+                .is_err()
+        );
+        assert!(private_key_from_pem(b"-----BEGIN PRIVATE KEY-----\nAAAA\n").is_err());
     }
 
     #[test]
@@ -1096,7 +1167,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         let (cert_pem, key_pem) = generate_self_signed_cert().unwrap();
         let ck = load_certified_key_from_pem(&cert_pem, &key_pem).unwrap();
         let resolver = Arc::new(ReloadableCertResolver::new(ck));
-        let config = build_reloadable_tls_config(resolver.clone());
+        let config = build_reloadable_tls_config(resolver.clone()).unwrap();
         assert_eq!(
             config.alpn_protocols,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()],
@@ -1251,7 +1322,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let ck = load_certified_key_from_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
         let resolver = Arc::new(ReloadableCertResolver::new(ck));
-        let config = build_reloadable_tls_config(resolver.clone());
+        let config = build_reloadable_tls_config(resolver.clone()).unwrap();
 
         // Verify ServerConfig has correct ALPN
         assert_eq!(
@@ -1354,20 +1425,38 @@ mod fingerprint_tests {
         server_ca_pem: &str,
         client_cert: Option<(&str, &str)>,
     ) -> Result<bool, String> {
+        handshake_with_versions(
+            server_config,
+            server_ca_pem,
+            client_cert,
+            rustls::DEFAULT_VERSIONS,
+        )
+        .map(|(saw_cert, _)| saw_cert)
+    }
+
+    /// [`handshake`] with a client limited to `versions`; also returns the
+    /// protocol version the server negotiated.
+    fn handshake_with_versions(
+        server_config: Arc<ServerConfig>,
+        server_ca_pem: &str,
+        client_cert: Option<(&str, &str)>,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Result<(bool, rustls::ProtocolVersion), String> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut roots = rustls::RootCertStore::empty();
-        for c in rustls_pemfile::certs(&mut server_ca_pem.as_bytes()) {
+        for c in CertificateDer::pem_slice_iter(server_ca_pem.as_bytes()) {
             roots.add(c.unwrap()).unwrap();
         }
-        let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
+        let builder = rustls::ClientConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_root_certificates(roots);
         let client_config = match client_cert {
             Some((cert_pem, key_pem)) => {
-                let certs: Vec<_> = rustls_pemfile::certs(&mut cert_pem.as_bytes())
+                let certs: Vec<_> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
                     .map(|c| c.unwrap())
                     .collect();
-                let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
-                    .unwrap()
-                    .unwrap();
+                let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
                 builder.with_client_auth_cert(certs, key).unwrap()
             }
             None => builder.with_no_client_auth(),
@@ -1395,7 +1484,11 @@ mod fingerprint_tests {
                     tokio::io::AsyncReadExt::read_exact(&mut s, &mut buf)
                         .await
                         .map_err(|e| e.to_string())?;
-                    Ok::<bool, String>(s.get_ref().1.peer_certificates().is_some())
+                    let conn = s.get_ref().1;
+                    let version = conn
+                        .protocol_version()
+                        .ok_or_else(|| "no negotiated protocol version".to_string())?;
+                    Ok::<_, String>((conn.peer_certificates().is_some(), version))
                 }
                 .await;
                 let _ = done_tx.send(());
@@ -1414,7 +1507,7 @@ mod fingerprint_tests {
             });
             let (server_res, client_res) = tokio::join!(server, client);
             match (server_res.unwrap(), client_res.unwrap()) {
-                (Ok(saw_cert), _) => Ok(saw_cert),
+                (Ok(server_view), _) => Ok(server_view),
                 (Err(s), Err(c)) => Err(format!("server: {s}; client: {c}")),
                 (Err(s), Ok(())) => Err(format!("server: {s}")),
             }
@@ -1453,16 +1546,63 @@ mod fingerprint_tests {
     }
 
     #[test]
+    fn https_server_configs_use_aws_lc_rs_and_negotiate_tls12_and_tls13() {
+        let f = fixture();
+        let aws_lc_rs_groups: Vec<_> = rustls::crypto::aws_lc_rs::default_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        let default_cfg = Arc::new(build_reloadable_tls_config(Arc::clone(&f.resolver)).unwrap());
+        let client_auth_cfg = Arc::new(
+            build_client_auth_tls_config(
+                Arc::clone(&f.resolver),
+                build_client_cert_verifier(&spec(
+                    443,
+                    vec![f.client_ca.clone()],
+                    ClientValidationMode::AllowInsecureFallback,
+                )),
+            )
+            .unwrap(),
+        );
+        for cfg in [default_cfg, client_auth_cfg] {
+            let groups: Vec<_> = cfg
+                .crypto_provider()
+                .kx_groups
+                .iter()
+                .map(|g| g.name())
+                .collect();
+            assert_eq!(groups, aws_lc_rs_groups);
+            assert_eq!(
+                cfg.alpn_protocols,
+                vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+            );
+            for (version, expected) in [
+                (&rustls::version::TLS12, rustls::ProtocolVersion::TLSv1_2),
+                (&rustls::version::TLS13, rustls::ProtocolVersion::TLSv1_3),
+            ] {
+                let (_, negotiated) =
+                    handshake_with_versions(Arc::clone(&cfg), &f.server_ca, None, &[version])
+                        .unwrap();
+                assert_eq!(negotiated, expected);
+            }
+        }
+    }
+
+    #[test]
     fn strict_client_validation_accepts_only_certificates_from_the_configured_ca() {
         let f = fixture();
-        let cfg = Arc::new(build_client_auth_tls_config(
-            Arc::clone(&f.resolver),
-            build_client_cert_verifier(&spec(
-                443,
-                vec![f.client_ca.clone()],
-                ClientValidationMode::AllowValidOnly,
-            )),
-        ));
+        let cfg = Arc::new(
+            build_client_auth_tls_config(
+                Arc::clone(&f.resolver),
+                build_client_cert_verifier(&spec(
+                    443,
+                    vec![f.client_ca.clone()],
+                    ClientValidationMode::AllowValidOnly,
+                )),
+            )
+            .unwrap(),
+        );
 
         assert_eq!(
             handshake(
@@ -1491,14 +1631,17 @@ mod fingerprint_tests {
     #[test]
     fn insecure_fallback_accepts_valid_invalid_and_missing_client_certificates() {
         let f = fixture();
-        let cfg = Arc::new(build_client_auth_tls_config(
-            Arc::clone(&f.resolver),
-            build_client_cert_verifier(&spec(
-                443,
-                vec![f.client_ca.clone()],
-                ClientValidationMode::AllowInsecureFallback,
-            )),
-        ));
+        let cfg = Arc::new(
+            build_client_auth_tls_config(
+                Arc::clone(&f.resolver),
+                build_client_cert_verifier(&spec(
+                    443,
+                    vec![f.client_ca.clone()],
+                    ClientValidationMode::AllowInsecureFallback,
+                )),
+            )
+            .unwrap(),
+        );
 
         // Valid: accepted and the certificate is visible to the server.
         assert_eq!(
@@ -1525,7 +1668,7 @@ mod fingerprint_tests {
     #[test]
     fn default_config_without_client_validation_never_asks_for_a_certificate() {
         let f = fixture();
-        let cfg = Arc::new(build_reloadable_tls_config(Arc::clone(&f.resolver)));
+        let cfg = Arc::new(build_reloadable_tls_config(Arc::clone(&f.resolver)).unwrap());
         // A client willing to present a certificate is never asked for one.
         assert_eq!(
             handshake(
@@ -1541,14 +1684,17 @@ mod fingerprint_tests {
     #[test]
     fn unusable_ca_bundle_fails_closed() {
         let f = fixture();
-        let cfg = Arc::new(build_client_auth_tls_config(
-            Arc::clone(&f.resolver),
-            build_client_cert_verifier(&spec(
-                443,
-                vec!["not a pem".to_string()],
-                ClientValidationMode::AllowValidOnly,
-            )),
-        ));
+        let cfg = Arc::new(
+            build_client_auth_tls_config(
+                Arc::clone(&f.resolver),
+                build_client_cert_verifier(&spec(
+                    443,
+                    vec!["not a pem".to_string()],
+                    ClientValidationMode::AllowValidOnly,
+                )),
+            )
+            .unwrap(),
+        );
         assert!(
             handshake(
                 cfg.clone(),
@@ -1575,7 +1721,7 @@ mod fingerprint_tests {
                 ClientValidationMode::AllowValidOnly,
             ),
         ];
-        let configs = build_port_configs(&specs, &f.resolver);
+        let configs = build_port_configs(&specs, &f.resolver).unwrap();
         assert_eq!(configs.len(), 2);
         let chooser = PortServerConfigs::default();
         chooser.store(configs);
@@ -1680,7 +1826,7 @@ mod fingerprint_tests {
     #[test]
     fn tls_config_offers_h2_and_http11() {
         let resolver = Arc::new(resolver_with_cert());
-        let config = build_reloadable_tls_config(resolver);
+        let config = build_reloadable_tls_config(resolver).unwrap();
         assert_eq!(
             config.alpn_protocols,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]
@@ -1691,7 +1837,7 @@ mod fingerprint_tests {
     fn grpc_tls_client_config_sets_h2_alpn() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let pem_to_der = |pem: &str| -> Vec<Vec<u8>> {
-            rustls_pemfile::certs(&mut pem.as_bytes())
+            CertificateDer::pem_slice_iter(pem.as_bytes())
                 .map(|r| r.unwrap().to_vec())
                 .collect()
         };
@@ -1708,10 +1854,7 @@ mod fingerprint_tests {
 
         let (cert_pem, key_pem) = generate_self_signed_cert().unwrap();
         let cert_der = pem_to_der(&cert_pem);
-        let mut key_reader = std::io::BufReader::new(key_pem.as_bytes());
-        let key = rustls_pemfile::private_key(&mut key_reader)
-            .unwrap()
-            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
         let identity = crate::router::ClientIdentity::new(cert_der, key.secret_der().to_vec());
         let cfg_mtls = build_grpc_tls_client_config(&info, Some(&identity)).unwrap();
         assert_eq!(cfg_mtls.alpn_protocols, vec![b"h2".to_vec()]);

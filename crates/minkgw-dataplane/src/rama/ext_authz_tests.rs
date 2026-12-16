@@ -1550,6 +1550,7 @@ fn scenario_11_multi_version_schema_compatibility() {
 
 #[tokio::test]
 async fn scenario_12_combined_pre_and_post_routing_with_mtls_and_header_actions() {
+    use minkgw_dataplane_core::tls::crypto_provider;
     use rustls::RootCertStore;
     use rustls::pki_types::PrivateKeyDer;
     use rustls::server::WebPkiClientVerifier;
@@ -1706,11 +1707,14 @@ async fn scenario_12_combined_pre_and_post_routing_with_mtls_and_header_actions(
 
     let mut client_ca_roots = RootCertStore::empty();
     client_ca_roots.add(ca_cert.der().clone()).unwrap();
-    let verifier = WebPkiClientVerifier::builder(Arc::new(client_ca_roots))
-        .build()
-        .unwrap();
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(client_ca_roots), crypto_provider())
+            .build()
+            .unwrap();
     let mtls_cfg = Arc::new(
-        rustls::ServerConfig::builder()
+        rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_client_cert_verifier(verifier)
             .with_single_cert(
                 srv_chain.clone(),
@@ -1760,7 +1764,9 @@ async fn scenario_12_combined_pre_and_post_routing_with_mtls_and_header_actions(
         let client_key_der = client_key_der.clone_key();
         async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let client_cfg = rustls::ClientConfig::builder()
+            let client_cfg = rustls::ClientConfig::builder_with_provider(crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_root_certificates(srv_root)
                 .with_client_auth_cert(vec![client_cert_der], client_key_der)
                 .unwrap();

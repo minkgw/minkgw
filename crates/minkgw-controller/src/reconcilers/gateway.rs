@@ -12,6 +12,8 @@ use crate::tls_policy::{
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::api::Api;
 use kube::runtime::controller::Action;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -307,7 +309,7 @@ pub(crate) fn resolve_frontend_validation_with_policy(
                     )),
                     Some(cm) => {
                         let pem = cm.data.get("ca.crt").map(String::as_str).unwrap_or("");
-                        let has_cert = rustls_pemfile::certs(&mut pem.as_bytes())
+                        let has_cert = CertificateDer::pem_slice_iter(pem.as_bytes())
                             .next()
                             .is_some_and(|c| c.is_ok());
                         if !has_cert {
@@ -457,13 +459,10 @@ pub(crate) fn resolve_backend_client_cert(
     };
     let cert_pem = secret.data.get("tls.crt").map(String::as_str).unwrap_or("");
     let key_pem = secret.data.get("tls.key").map(String::as_str).unwrap_or("");
-    let cert_valid = rustls_pemfile::certs(&mut cert_pem.as_bytes())
+    let cert_valid = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .next()
         .is_some_and(|c| c.is_ok());
-    let key_valid = rustls_pemfile::private_key(&mut key_pem.as_bytes())
-        .ok()
-        .flatten()
-        .is_some();
+    let key_valid = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).is_ok();
     if !cert_valid || !key_valid {
         return Err((
             "InvalidClientCertificateRef",
@@ -912,13 +911,11 @@ pub(crate) fn evaluate_gateway_with_policy(
                                 .get("tls.key")
                                 .map(|v| v.as_str())
                                 .unwrap_or("");
-                            let cert_valid = rustls_pemfile::certs(&mut cert_pem.as_bytes())
+                            let cert_valid = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
                                 .next()
                                 .is_some_and(|r| r.is_ok());
-                            let key_valid = rustls_pemfile::private_key(&mut key_pem.as_bytes())
-                                .ok()
-                                .flatten()
-                                .is_some();
+                            let key_valid =
+                                PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).is_ok();
                             if !cert_valid || !key_valid {
                                 if resolved_refs {
                                     resolved_refs = false;

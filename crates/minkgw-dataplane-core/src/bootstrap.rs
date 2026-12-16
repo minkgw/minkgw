@@ -202,7 +202,7 @@ fn frontend_tls(
     };
 
     let resolver = Arc::new(ReloadableCertResolver::new(initial_key));
-    let server_config = Arc::new(build_reloadable_tls_config(resolver.clone()));
+    let server_config = Arc::new(build_reloadable_tls_config(resolver.clone())?);
     // Frontend mTLS: ports whose Gateway configures client certificate
     // validation get their own ServerConfig (same certs, plus a verifier),
     // picked per connection from the local port.

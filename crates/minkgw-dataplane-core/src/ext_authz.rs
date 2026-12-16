@@ -1964,8 +1964,8 @@ mod tests {
         // Verify a real self-signed certificate wraps cleanly at 64 chars and only
         // retains RFC 3986 unreserved + %XX sequences.
         let (pem, _) = crate::tls::generate_self_signed_cert().unwrap();
-        let mut reader = pem.as_bytes();
-        let der = rustls_pemfile::certs(&mut reader)
+        use rustls_pki_types::pem::PemObject;
+        let der = rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes())
             .next()
             .unwrap()
             .unwrap()

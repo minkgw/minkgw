@@ -28,7 +28,6 @@ thiserror = { workspace = true }
 schemars = { workspace = true }
 regex = { workspace = true }
 rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
 serde_yaml_ng = { workspace = true }
 x509-parser = { workspace = true }
 sha2 = { workspace = true }
