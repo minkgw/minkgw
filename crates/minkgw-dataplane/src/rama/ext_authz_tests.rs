@@ -1813,3 +1813,240 @@ async fn scenario_12_combined_pre_and_post_routing_with_mtls_and_header_actions(
     assert_eq!(pre_certs.lock().await[0], expected_encoded_cert);
     assert_eq!(post_certs.lock().await[0], expected_encoded_cert);
 }
+
+/// A backend that records every byte the proxy writes on each connection. It
+/// reads the request head and the body its `content-length` declares (none
+/// without one), answers 200 with `connection: close`, then reads on until the
+/// proxy closes the connection, so bytes sent beyond the declared body are
+/// captured too. Each connection's bytes arrive on the returned channel.
+async fn spawn_raw_backend() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let head_end = loop {
+                    if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => {
+                            let _ = tx.send(raw);
+                            return;
+                        }
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                };
+                let declared = String::from_utf8_lossy(&raw[..head_end])
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(n, _)| n.trim().eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while raw.len() < head_end + declared {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = stream.read_to_end(&mut raw).await;
+                let _ = tx.send(raw);
+            });
+        }
+    });
+    (addr, rx)
+}
+
+/// Sends `POST /` with an 11-byte body through an ExternalAuth filter whose
+/// server allows with `ok`, and returns the raw bytes the backend received.
+async fn raw_upstream_bytes_after_auth(pre_routing: bool, ok: OkHttpResponse) -> Vec<u8> {
+    let (auth_addr, auth_hits) = spawn_auth_grpc(Arc::new(move |_| {
+        let ok = ok.clone();
+        Box::pin(async move { Ok(tonic::Response::new(ok_response(ok))) })
+    }))
+    .await;
+    let (backend_addr, mut captured) = spawn_raw_backend().await;
+
+    let filters = Arc::new(vec![grpc_filter("auth", "authz", 9001, 0)]);
+    let mut route = base_route("default", "web-app", backend_addr.port());
+    if !pre_routing {
+        route.external_auth_filters = Arc::clone(&filters);
+    }
+    let bucket = ListenerBucket {
+        listener_hostname: Arc::from("app.example.com"),
+        exact: [(
+            "app.example.com".to_string(),
+            HostRoutes {
+                exact_map: std::iter::empty().collect(),
+                rules: vec![route],
+                catch_all: None,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        domain_wildcards: std::iter::empty().collect(),
+        catch_all: None,
+        external_auth_filters: if pre_routing {
+            filters
+        } else {
+            Arc::new(Vec::new())
+        },
+    };
+
+    let mut snap = ProxySnapshot::default();
+    snap.listeners_by_port.insert(80, vec![bucket]);
+    snap.namespaced_lbs.insert(
+        (Arc::from("auth"), Arc::from("authz"), 9001),
+        Arc::new(Pool::new([auth_addr])),
+    );
+    snap.namespaced_lbs.insert(
+        (
+            Arc::from("default"),
+            Arc::from("web-app"),
+            backend_addr.port(),
+        ),
+        Arc::new(Pool::new([backend_addr])),
+    );
+
+    let proxy = proxy_with_snapshot(snap);
+    let req = Request::builder()
+        .method("POST")
+        .version(Version::HTTP_11)
+        .uri("http://app.example.com/submit")
+        .header("host", "app.example.com")
+        .header("content-length", "11")
+        .body(Body::from("hello world"))
+        .unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(10), proxy.handle(req))
+        .await
+        .expect("proxy did not answer within 10s");
+    assert_eq!(auth_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(resp.status(), StatusCode::OK);
+    // Read the response to its end first: until then the proxy may hold the
+    // backend connection open, and the backend only reports at EOF.
+    let body = tokio::time::timeout(Duration::from_secs(5), resp.into_body().collect())
+        .await
+        .expect("proxy response body did not finish within 5s")
+        .expect("proxy response body failed")
+        .to_bytes();
+    assert_eq!(body.as_ref(), b"ok");
+
+    let raw = tokio::time::timeout(Duration::from_secs(5), captured.recv())
+        .await
+        .expect("backend connection did not finish within 5s")
+        .expect("backend task ended without capturing a connection");
+    assert!(
+        captured.try_recv().is_err(),
+        "expected exactly one backend connection"
+    );
+    raw
+}
+
+#[tokio::test]
+async fn scenario_13_auth_server_cannot_rewrite_upstream_request_framing() {
+    let allow = |headers: Vec<HeaderValueOption>, headers_to_remove: Vec<&str>| OkHttpResponse {
+        headers: [vec![envoy_hv("x-auth-user", "alice", None)], headers].concat(),
+        headers_to_remove: headers_to_remove.into_iter().map(String::from).collect(),
+        ..Default::default()
+    };
+    let cases = [
+        (
+            "content-length: 0 overwrite",
+            allow(vec![envoy_hv("Content-Length", "0", Some(false))], vec![]),
+        ),
+        (
+            "transfer-encoding: chunked append",
+            allow(
+                vec![envoy_hv("transfer-encoding", "chunked", Some(true))],
+                vec![],
+            ),
+        ),
+        (
+            "connection upgrade injection",
+            allow(
+                vec![
+                    envoy_hv("connection", "upgrade", None),
+                    envoy_hv("upgrade", "websocket", None),
+                ],
+                vec![],
+            ),
+        ),
+        (
+            "control header injection",
+            allow(
+                vec![
+                    envoy_hv("te", "trailers", None),
+                    envoy_hv("keep-alive", "timeout=600", None),
+                    envoy_hv("proxy-connection", "keep-alive", None),
+                    envoy_hv("trailer", "x-smuggled", None),
+                    envoy_hv("http2-settings", "AAMAAABkAAQAAP__", None),
+                    envoy_hv("expect", "100-continue", None),
+                ],
+                vec![],
+            ),
+        ),
+        (
+            "content-length removal",
+            allow(vec![], vec!["content-length"]),
+        ),
+    ];
+
+    for pre_routing in [true, false] {
+        for (case, ok) in &cases {
+            let raw = raw_upstream_bytes_after_auth(pre_routing, ok.clone()).await;
+            let ctx = format!(
+                "case {case:?} (pre_routing={pre_routing}); upstream bytes:\n{}",
+                String::from_utf8_lossy(&raw)
+            );
+            let split = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .unwrap_or_else(|| panic!("no request head end; {ctx}"));
+            let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+            let body = &raw[split + 4..];
+            let header_lines: Vec<&str> = head.lines().skip(1).collect();
+            let values = |name: &str| -> Vec<&str> {
+                header_lines
+                    .iter()
+                    .filter_map(|l| l.split_once(':'))
+                    .filter(|(n, _)| n.trim() == name)
+                    .map(|(_, v)| v.trim())
+                    .collect()
+            };
+
+            assert_eq!(values("content-length"), vec!["11"], "{ctx}");
+            assert_eq!(body, b"hello world", "{ctx}");
+            assert_eq!(values("x-auth-user"), vec!["alice"], "{ctx}");
+            for forbidden in [
+                "transfer-encoding",
+                "upgrade",
+                "te",
+                "keep-alive",
+                "proxy-connection",
+                "trailer",
+                "http2-settings",
+                "expect",
+            ] {
+                assert!(
+                    values(forbidden).is_empty(),
+                    "{forbidden} reached upstream; {ctx}"
+                );
+            }
+            assert!(
+                values("connection").iter().all(|v| !v.contains("upgrade")),
+                "connection: upgrade reached upstream; {ctx}"
+            );
+        }
+    }
+}
