@@ -1,4 +1,4 @@
-# Gateway API conformance suite (v1.7.0 experimental, all 5 profiles) and
+# Gateway API conformance suite (v1.7.1 experimental, all 5 profiles) and
 # ExternalAuth e2e smoke suite (using Istio's testing ext-authz server) on k3s,
 # exercising the GHCR OCI Helm chart and GHCR controller/dataplane images.
 #
@@ -54,7 +54,7 @@ concurrency:
 env:
   IMAGE_NS: ghcr.io/minkgw
   K3S_VERSION: v1.37.2+k3s1
-  GATEWAY_API_VERSION: v1.7.0
+  GATEWAY_API_VERSION: v1.7.1
   HELM_VERSION: v3.22.1
 
 jobs:

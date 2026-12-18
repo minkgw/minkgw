@@ -6,10 +6,10 @@ import re
 import subprocess
 import sys
 
-EXPECTED_GATEWAY_API_VERSION = "v1.7.0"
+EXPECTED_GATEWAY_API_VERSION = "v1.7.1"
 EXPECTED_GATEWAY_API_CHANNEL = "experimental"
 
-# Pinned Gateway API v1.7.0 profile expectations: (min_core_passed, min_extended_passed).
+# Pinned Gateway API v1.7.1 profile expectations: (min_core_passed, min_extended_passed).
 EXPECTED_PROFILES = {
     "GATEWAY-HTTP": (40, 64),
     "GATEWAY-GRPC": (17, 13),
@@ -18,7 +18,7 @@ EXPECTED_PROFILES = {
     "GATEWAY-UDP": (21, 11),
 }
 
-# Pinned distinct direct-child `TestConformance/<case>` cases for v1.7.0 across all 5 profiles.
+# Pinned distinct direct-child `TestConformance/<case>` cases for v1.7.1 across all 5 profiles.
 EXPECTED_CASES = frozenset({
     "BackendTLSPolicy",
     "BackendTLSPolicyConflictResolution",
@@ -212,7 +212,7 @@ def _stat(stats: dict, key: str) -> int:
 
 
 def validate_full_run(report_yaml: str | None, passed_cases: set[str]) -> list[str]:
-    """Verify full v1.7.0 coverage across all 147 cases and all 5 profiles."""
+    """Verify full v1.7.1 coverage across all 147 cases and all 5 profiles."""
     errors: list[str] = []
 
     missing_cases = sorted(EXPECTED_CASES - passed_cases)
@@ -320,7 +320,7 @@ def main() -> int:
     parser.add_argument(
         "--require-full",
         action="store_true",
-        help="Require full v1.7.0 coverage across all 147 cases and all 5 profiles with 0 failures and 0 skips.",
+        help="Require full v1.7.1 coverage across all 147 cases and all 5 profiles with 0 failures and 0 skips.",
     )
     parser.add_argument("log_path")
     parser.add_argument("report_path")

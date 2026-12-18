@@ -2,7 +2,7 @@
 """Live k3s Phase 4b HA upgrade, failover, and autoscaling e2e suite.
 
 Exercises MIP-0001 Phase 4b end-to-end against a running Kubernetes cluster with
-Gateway API v1.7.0 experimental CRDs:
+Gateway API v1.7.1 experimental CRDs:
 
   1. Single-step `v0.5.0 -> target` upgrade on a Gateway idle >120s under
      continuous ClusterIP traffic + `/readyz` polling, verifying the §2.3

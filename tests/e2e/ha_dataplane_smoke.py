@@ -2,7 +2,7 @@
 """Live k3s Phase 2 HA smoke test for minkgw dataplane rolling restart and eviction.
 
 Exercises MIP-0001 Phase 2 behavior against a running Kubernetes cluster with
-Gateway API v1.7.0 experimental CRDs and minkgw installed with default Phase 2
+Gateway API v1.7.1 experimental CRDs and minkgw installed with default Phase 2
 settings (`replicasPerGateway: 2`, `preStopSeconds: 5`, `drainSeconds: 25`,
 `pdb.enabled: true`, `pdb.maxUnavailable: 1`, `topologySpread.enabled: true`):
 

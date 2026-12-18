@@ -5,8 +5,8 @@ go 1.27.0
 require (
 	github.com/stretchr/testify v1.12.1
 	k8s.io/apimachinery v0.37.1
-	sigs.k8s.io/gateway-api v1.7.0
-	sigs.k8s.io/gateway-api/conformance v1.7.0
+	sigs.k8s.io/gateway-api v1.7.1
+	sigs.k8s.io/gateway-api/conformance v1.7.1
 	sigs.k8s.io/yaml v1.6.0
 )
 

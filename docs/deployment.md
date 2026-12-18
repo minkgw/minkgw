@@ -12,11 +12,11 @@ minkgw is a Kubernetes Gateway API implementation in Rust. It deploys as a contr
 
 ### Gateway API CRDs
 
-Gateway API v1.7.0's standard bundle (`standard-install.yaml`) includes all ten CRDs; experimental `ExternalAuth` filters (GEP-1494 / GEP-5224) and CI conformance tests require the experimental bundle:
+Gateway API v1.7.1's standard bundle (`standard-install.yaml`) includes all ten CRDs; experimental `ExternalAuth` filters (GEP-1494 / GEP-5224) and CI conformance tests require the experimental bundle:
 
 ```bash
 kubectl apply --server-side --force-conflicts \
-  -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
+  -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.1/experimental-install.yaml
 ```
 
 On k3s >= v1.37, set `--disable=gateway-api-crd` before first start so its bundled chart does not overwrite the Gateway API CRDs.
