@@ -3,7 +3,7 @@
 A minimalist Kubernetes Gateway API implementation in Rust, serving traffic on [Rama](https://github.com/plabayo/rama).
 
 <!-- badges -->
-[![Gateway API Conformance](https://img.shields.io/badge/Gateway%20API-v1.7.0%20%C2%B7%20147%2F147-blue)](https://gateway-api.sigs.k8s.io/)
+[![Gateway API Conformance](https://img.shields.io/badge/Gateway%20API-v1.7.1%20%C2%B7%20147%2F147-blue)](https://gateway-api.sigs.k8s.io/)
 [![Tests](https://github.com/minkgw/minkgw/raw/badges/main/tests.svg)](https://github.com/minkgw/minkgw/actions/workflows/ci-checks.yml?query=branch%3Amain)
 [![Coverage](https://github.com/minkgw/minkgw/raw/badges/main/coverage.svg)](https://github.com/minkgw/minkgw/actions/workflows/ci-checks.yml?query=branch%3Amain)
 [![Rust](https://img.shields.io/badge/rust-1.100.1%2B-orange)](https://www.rust-lang.org/)
@@ -11,7 +11,7 @@ A minimalist Kubernetes Gateway API implementation in Rust, serving traffic on [
 
 ## What minkgw is
 
-- **Standard Gateway API, nothing extra.** Gateway API v1.7.0: `GatewayClass`,
+- **Standard Gateway API, nothing extra.** Gateway API v1.7.1: `GatewayClass`,
   `Gateway`, `ListenerSet`, `HTTPRoute`, `GRPCRoute`, `TLSRoute`, `TCPRoute`, `UDPRoute`,
   `ReferenceGrant`, and `BackendTLSPolicy`. No custom CRDs.
 - **Direct compilation over mTLS gRPC.** The controller watches Gateway API resources, compiles them
@@ -27,9 +27,9 @@ A minimalist Kubernetes Gateway API implementation in Rust, serving traffic on [
 Prerequisites: a Kubernetes 1.32+ cluster, `kubectl`, Helm 3.8+.
 
 ```bash
-# Gateway API v1.7.0 CRDs (experimental-install.yaml is required for ExternalAuth filters and is CI-tested)
+# Gateway API v1.7.1 CRDs (experimental-install.yaml is required for ExternalAuth filters and is CI-tested)
 kubectl apply --server-side --force-conflicts \
-  -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
+  -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.1/experimental-install.yaml
 
 # minkgw: controller, GatewayClass `minkgw`, mTLS material for the config stream
 helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.7.1 \
@@ -87,7 +87,7 @@ curl -H "Host: app.example.com" http://$ADDR/
 
 ## Gateway API Conformance
 
-Gateway API **v1.7.0** (`experimental` channel) across all five conformance profiles (**147/147** tests, 0 failures, 0 skips):
+Gateway API **v1.7.1** (`experimental` channel) across all five conformance profiles (**147/147** tests, 0 failures, 0 skips):
 
 | Profile | Core | Extended |
 |---------|------|----------|
@@ -120,7 +120,7 @@ See [`docs/`](docs/) for detailed design and operational guides:
 
 - **Architecture:** [`docs/architecture.md`](docs/architecture.md) — controller/dataplane split, config stream, routing, TLS, and `ExternalAuth` design
 - **Deployment & Operations:** [`docs/deployment.md`](docs/deployment.md) — Helm values, upgrades, observability, mTLS, and local k3d setup
-- **Compliance & Feature Matrix:** [`docs/compliance-matrix.md`](docs/compliance-matrix.md) — Gateway API v1.7.0 profile coverage, extended features, and `ExternalAuth` support
+- **Compliance & Feature Matrix:** [`docs/compliance-matrix.md`](docs/compliance-matrix.md) — Gateway API v1.7.1 profile coverage, extended features, and `ExternalAuth` support
 - **ExternalAuth Design:** [`docs/auth-design.md`](docs/auth-design.md) — pre-routing (GEP-5224) and post-routing (GEP-1494) Envoy `ext_authz` v3 architecture
 
 ## Configuration

@@ -47,7 +47,7 @@ EXPECTED_CRDS: tuple[str, ...] = (
 )
 
 EXPECTED_CRDS_BY_BUNDLE: dict[tuple[str, str], tuple[str, ...]] = {
-    ("v1.7.0", "experimental"): EXPECTED_CRDS,
+    ("v1.7.1", "experimental"): EXPECTED_CRDS,
 }
 
 

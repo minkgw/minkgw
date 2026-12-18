@@ -3,7 +3,7 @@
 
 Exercises GEP-5224 (Gateway / ListenerSet pre-routing ExternalAuth) and GEP-1494
 (HTTPRoute post-routing ExternalAuth) against a running Kubernetes cluster with
-Gateway API v1.7.0 experimental CRDs and minkgw already installed:
+Gateway API v1.7.1 experimental CRDs and minkgw already installed:
 
   1. Unprotected listener baseline (no ext-authz invocation).
   2. Post-routing HTTPRoute ExternalAuth, grpc.allowedHeaders filtering, deny/allow,

@@ -15,7 +15,7 @@ from unittest import mock
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(os.path.dirname(SCRIPTS_DIR))
-GATEWAY_API_VERSION = "v1.7.0"
+GATEWAY_API_VERSION = "v1.7.1"
 
 
 def _load_module(name: str, path: str):
@@ -334,7 +334,7 @@ class ExtractReportV17Tests(unittest.TestCase):
         )
 
     def test_v170_full_run_passes_validator_and_cli(self) -> None:
-        self.assertEqual(self.extract_report.EXPECTED_GATEWAY_API_VERSION, "v1.7.0")
+        self.assertEqual(self.extract_report.EXPECTED_GATEWAY_API_VERSION, "v1.7.1")
         self.assertEqual(len(self.extract_report.EXPECTED_CASES), 147)
         self.assertIn("GatewayInfrastructureMetadata", self.extract_report.EXPECTED_CASES)
         self.assertIn("GatewayStaticAddresses", self.extract_report.EXPECTED_CASES)
@@ -410,7 +410,7 @@ class ExtractReportV17Tests(unittest.TestCase):
 
 class CheckGatewayCrdsTests(unittest.TestCase):
     # Independently specified inventory of all 14 CustomResourceDefinitions in
-    # Gateway API v1.7.0 experimental-install.yaml (never derived from mod.EXPECTED_CRDS).
+    # Gateway API v1.7.1 experimental-install.yaml (never derived from mod.EXPECTED_CRDS).
     OFFICIAL_V17_EXPERIMENTAL_CRDS: tuple[str, ...] = (
         "backendtlspolicies.gateway.networking.k8s.io",
         "gatewayclasses.gateway.networking.k8s.io",
@@ -649,7 +649,7 @@ class CheckGatewayCrdsTests(unittest.TestCase):
                 )
 
     def test_detects_mixed_version_standard_channel_missing_and_stale_extra_crds(self) -> None:
-        # Gateways is v1.7.0 experimental, but httproutes is v1.6.3 and tcproutes is standard,
+        # Gateways is v1.7.1 experimental, but httproutes is v1.6.3 and tcproutes is standard,
         # udproutes is missing, and a stale CRD from an older bundle (xlistenersets v1.4.0) remains.
         items = self._full_v17_crds()
         self._set_annotation(items, "httproutes.gateway.networking.k8s.io", self.mod.VERSION_ANNOTATION, "v1.6.3")
