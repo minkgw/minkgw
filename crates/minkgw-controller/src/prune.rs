@@ -14,8 +14,9 @@ use crate::gateway_types::{
     TCPRoute, TLSRoute, UDPRoute,
 };
 use crate::promotion::{InstalledOptionalApis, discover_installed_with_retry};
+use crate::reconcilers::policy_common::remove_policy;
 use crate::registry::{ReflectorClosedError, ReflectorReady};
-use crate::store::{ConfigStore, Event, NamespacedName, auth_backend_names};
+use crate::store::{ConfigStore, NamespacedName, RouteKind, RouteState};
 
 /// Reflector stores for every kind the prune task reconciles against.
 pub struct PruneReaders {
@@ -88,13 +89,22 @@ where
     removed
 }
 
-/// Remove entries from `map` whose (namespace, name) is no longer in the live set.
-fn prune_map<V>(
-    map: &DashMap<NamespacedName, V>,
+/// Remove stale route entries from `map` through the route eviction hook, so
+/// the parents they were attached to recompute their status (#51).
+fn prune_routes<S: RouteState>(
+    store: &ConfigStore,
+    map: &DashMap<NamespacedName, S>,
     live: &HashSet<(String, String)>,
+    kind: RouteKind,
     label: &str,
 ) -> usize {
-    prune_map_with(map, live, label, |key| map.remove(key).is_some())
+    prune_map_with(map, live, label, |key| {
+        #[cfg(all(test, not(coverage)))]
+        if crate::esr_model::mutations::raw_prune_removal() {
+            return map.remove(key).is_some();
+        }
+        crate::reconcilers::remove_route(store, map, kind, key)
+    })
 }
 
 impl PruneReaders {
@@ -144,9 +154,13 @@ impl PruneReaders {
     /// One prune cycle using an explicit LKG Secret namespace (tests override namespace).
     pub fn prune_with_lkg_ns(&self, store: &ConfigStore, lkg_ns: &str) -> usize {
         let mut pruned = 0;
-        pruned += prune_map(
+        // Every kind is evicted the way its controller's "object gone" hook
+        // evicts it, events included, so dependents see the removal (#51).
+        pruned += prune_routes(
+            store,
             &store.http_routes,
             &live_names(&self.http_routes),
+            RouteKind::Http,
             "HTTPRoute",
         );
         let live_gw = live_names(&self.gateways);
@@ -154,49 +168,63 @@ impl PruneReaders {
             store.evict_gateway(key)
         });
         if self.listener_set_ready.is_ready() {
-            let live_ls = live_names(&self.listener_sets);
-            let stale_ls_auth: Vec<_> = store
-                .listener_sets
-                .iter()
-                .filter(|e| {
-                    !live_ls.contains(&(e.key().namespace.clone(), e.key().name.clone()))
-                        && e.value().accepted
-                })
-                .flat_map(|e| auth_backend_names(&e.value().listeners))
-                .collect();
-            pruned += prune_map(&store.listener_sets, &live_ls, "ListenerSet");
-            if !stale_ls_auth.is_empty() {
-                store.publish(Event::AuthBackends(stale_ls_auth));
-            }
+            pruned += prune_map_with(
+                &store.listener_sets,
+                &live_names(&self.listener_sets),
+                "ListenerSet",
+                |key| store.evict_listener_set(key),
+            );
         }
         if self.reference_grant_ready.is_ready() {
-            pruned += prune_map(
+            pruned += prune_map_with(
                 &store.reference_grants,
                 &live_names(&self.reference_grants),
                 "ReferenceGrant",
+                |key| store.evict_reference_grant(key),
             );
         }
         if self.grpc_route_ready.is_ready() {
-            pruned += prune_map(
+            pruned += prune_routes(
+                store,
                 &store.grpc_routes,
                 &live_names(&self.grpc_routes),
+                RouteKind::Grpc,
                 "GRPCRoute",
             );
         }
         if self.tls_route_ready.is_ready() {
-            pruned += prune_map(&store.tls_routes, &live_names(&self.tls_routes), "TLSRoute");
+            pruned += prune_routes(
+                store,
+                &store.tls_routes,
+                &live_names(&self.tls_routes),
+                RouteKind::Tls,
+                "TLSRoute",
+            );
         }
         if self.tcp_route_ready.is_ready() {
-            pruned += prune_map(&store.tcp_routes, &live_names(&self.tcp_routes), "TCPRoute");
+            pruned += prune_routes(
+                store,
+                &store.tcp_routes,
+                &live_names(&self.tcp_routes),
+                RouteKind::Tcp,
+                "TCPRoute",
+            );
         }
         if self.udp_route_ready.is_ready() {
-            pruned += prune_map(&store.udp_routes, &live_names(&self.udp_routes), "UDPRoute");
+            pruned += prune_routes(
+                store,
+                &store.udp_routes,
+                &live_names(&self.udp_routes),
+                RouteKind::Udp,
+                "UDPRoute",
+            );
         }
         if self.backend_tls_policy_ready.is_ready() {
-            pruned += prune_map(
+            pruned += prune_map_with(
                 &store.backend_tls_policies,
                 &live_names(&self.backend_tls_policies),
                 "BackendTLSPolicy",
+                |key| remove_policy(store, "BackendTLSPolicy", &store.backend_tls_policies, key),
             );
         }
         if self.endpoint_slice_ready.is_ready() {
@@ -208,7 +236,7 @@ impl PruneReaders {
                 .map(|entry| entry.key().clone())
                 .collect();
             for (ns, slice_name) in stale_slices {
-                if store.evict_endpointslice_pods(&ns, &slice_name) {
+                if store.evict_endpointslice(&ns, &slice_name) {
                     pruned += 1;
                     log::info!("pruned stale EndpointSlice {ns}/{slice_name} from store");
                 }
@@ -434,7 +462,7 @@ mod tests {
 
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
-    use crate::store::{GRPCRouteState, SecretState};
+    use crate::store::{Event, GRPCRouteState, SecretState};
     use crate::test_support::{TestWriters, mark_writer_ready};
 
     #[test]
@@ -442,34 +470,7 @@ mod tests {
         let store = ConfigStore::new();
         let (_, mut events) = store.subscribe_sequenced_events();
         let (mut writers, syncs) = TestWriters::new();
-        let readers = PruneReaders {
-            http_routes: writers.http_route.as_reader(),
-            gateways: writers.gateway.as_reader(),
-            listener_sets: writers.listener_set.as_reader(),
-            reference_grants: writers.reference_grant.as_reader(),
-            grpc_routes: writers.grpc_route.as_reader(),
-            tls_routes: writers.tls_route.as_reader(),
-            tcp_routes: writers.tcp_route.as_reader(),
-            udp_routes: writers.udp_route.as_reader(),
-            backend_tls_policies: writers.backend_tls_policy.as_reader(),
-            endpoint_slices: writers.endpoint_slice.as_reader(),
-            secrets: writers.secret.as_reader(),
-            config_maps: writers.config_map.as_reader(),
-            gateway_classes: writers.gateway_class.as_reader(),
-            http_route_ready: syncs.http_route.reflector_ready(),
-            gateway_ready: syncs.gateway.reflector_ready(),
-            listener_set_ready: syncs.listener_set.reflector_ready(),
-            reference_grant_ready: syncs.reference_grant.reflector_ready(),
-            grpc_route_ready: syncs.grpc_route.reflector_ready(),
-            tls_route_ready: syncs.tls_route.reflector_ready(),
-            tcp_route_ready: syncs.tcp_route.reflector_ready(),
-            udp_route_ready: syncs.udp_route.reflector_ready(),
-            backend_tls_policy_ready: syncs.backend_tls_policy.reflector_ready(),
-            endpoint_slice_ready: syncs.endpoint_slice.reflector_ready(),
-            secret_ready: syncs.secret.reflector_ready(),
-            config_map_ready: syncs.config_map.reflector_ready(),
-            gateway_class_ready: syncs.gateway_class.reflector_ready(),
-        };
+        let readers = writers.prune_readers(&syncs);
         writers.mark_all_ready();
 
         let live_cm = ConfigMap {
@@ -564,38 +565,218 @@ mod tests {
         );
     }
 
+    /// #51: prune evicts through the same functions as the eviction hooks, so
+    /// it tells each pruned entry's dependents what the hook would have.
+    #[test]
+    fn prune_publishes_the_eviction_event_of_every_kind() {
+        use crate::store::{
+            BackendTLSPolicyState, HTTPRouteState, L4RouteState, ListenerSetState, ParentKind,
+            ParentRefState, PolicyTargetKey, ReferenceGrantState, RouteKind, TLSRouteState,
+        };
+
+        let store = ConfigStore::new();
+        let (_, mut events) = store.subscribe_sequenced_events();
+        let (mut writers, syncs) = TestWriters::new();
+        let readers = writers.prune_readers(&syncs);
+        writers.mark_all_ready();
+
+        let key = NamespacedName {
+            namespace: "apps".into(),
+            name: "stale".into(),
+        };
+        let gw = NamespacedName {
+            namespace: "infra".into(),
+            name: "gw".into(),
+        };
+        let parent_refs = vec![ParentRefState {
+            parent_kind: ParentKind::Gateway,
+            gateway_namespace: gw.namespace.clone(),
+            gateway_name: gw.name.clone(),
+            section_name: None,
+            port: None,
+            accepted: true,
+            resolved_refs: true,
+            reject_reason: None,
+        }];
+        let l4 = L4RouteState {
+            namespace: key.namespace.clone(),
+            parent_refs: parent_refs.clone(),
+            backend_refs: vec![],
+            generation: 1,
+            creation_timestamp: None,
+            resolved_refs_reason: None,
+        };
+        store.http_routes.insert(
+            key.clone(),
+            HTTPRouteState {
+                namespace: key.namespace.clone(),
+                hostnames: vec![],
+                parent_refs: parent_refs.clone(),
+                rules: vec![],
+                generation: 1,
+                creation_timestamp: None,
+            },
+        );
+        store.grpc_routes.insert(
+            key.clone(),
+            GRPCRouteState {
+                namespace: key.namespace.clone(),
+                hostnames: vec![],
+                parent_refs: parent_refs.clone(),
+                rules: vec![],
+                generation: 1,
+                creation_timestamp: None,
+            },
+        );
+        store.tls_routes.insert(
+            key.clone(),
+            TLSRouteState {
+                namespace: key.namespace.clone(),
+                hostnames: vec![],
+                parent_refs: parent_refs.clone(),
+                backend_refs: vec![],
+                generation: 1,
+                creation_timestamp: None,
+                resolved_reason: String::new(),
+            },
+        );
+        store.tcp_routes.insert(key.clone(), l4.clone());
+        store.udp_routes.insert(key.clone(), l4);
+        store.listener_sets.insert(
+            key.clone(),
+            ListenerSetState {
+                name: key.name.clone(),
+                namespace: key.namespace.clone(),
+                parent_gateway: gw.clone(),
+                listeners: vec![],
+                accepted: true,
+                generation: 1,
+                not_accepted_reason: None,
+                creation_timestamp: 0,
+            },
+        );
+        store.reference_grants.insert(
+            key.clone(),
+            ReferenceGrantState {
+                namespace: key.namespace.clone(),
+                from: vec![],
+                to: vec![],
+            },
+        );
+        let target = PolicyTargetKey {
+            group: String::new(),
+            kind: "Service".into(),
+            namespace: key.namespace.clone(),
+            name: "backend".into(),
+            section_name: None,
+        };
+        store.backend_tls_policies.insert(
+            key.clone(),
+            BackendTLSPolicyState {
+                target: target.clone(),
+                ca_cert_pem: String::new(),
+                hostname: "backend.example".into(),
+                subject_alt_names: vec![],
+                generation: 1,
+                creation_timestamp: None,
+                accepted: true,
+            },
+        );
+
+        assert_eq!(readers.prune(&store), 8);
+        let mut emitted = Vec::new();
+        while let Ok((_, ev)) = events.try_recv() {
+            emitted.push(ev);
+        }
+        for kind in [
+            RouteKind::Http,
+            RouteKind::Grpc,
+            RouteKind::Tls,
+            RouteKind::Tcp,
+            RouteKind::Udp,
+        ] {
+            assert!(
+                emitted.iter().any(|ev| matches!(
+                    ev,
+                    Event::Route { kind: k, key: rk, parents, .. }
+                        if *k == kind && *rk == key && parents.contains(&(ParentKind::Gateway, gw.clone()))
+                )),
+                "no route event for pruned {kind:?}: {emitted:?}"
+            );
+        }
+        assert!(emitted.contains(&Event::ListenerSet {
+            key: key.clone(),
+            parent: gw.clone(),
+        }));
+        assert!(emitted.contains(&Event::ReferenceGrant {
+            namespace: key.namespace.clone(),
+        }));
+        assert!(emitted.contains(&Event::Policy {
+            kind: "BackendTLSPolicy",
+            key: key.clone(),
+            target,
+        }));
+    }
+
+    /// #64: periodic prune must clear `store.endpoints` (even for slices
+    /// without Pod `targetRef`s) alongside `service_ready_pods`.
+    #[test]
+    fn prune_evicts_stale_endpointslice_endpoints() {
+        use crate::reconcilers::endpointslice::reconcile_endpointslice_inner;
+        use crate::store::ServiceKey;
+        use k8s_openapi::api::discovery::v1::{
+            Endpoint, EndpointConditions, EndpointPort, EndpointSlice,
+        };
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+        use std::collections::BTreeMap;
+
+        let store = ConfigStore::new();
+        let (mut writers, syncs) = TestWriters::new();
+        let readers = writers.prune_readers(&syncs);
+        writers.mark_all_ready();
+
+        let eps = EndpointSlice {
+            metadata: ObjectMeta {
+                name: Some("stale-eps".into()),
+                namespace: Some("apps".into()),
+                labels: Some(BTreeMap::from([(
+                    "kubernetes.io/service-name".into(),
+                    "backend".into(),
+                )])),
+                ..Default::default()
+            },
+            address_type: "IPv4".into(),
+            ports: Some(vec![EndpointPort {
+                port: Some(8080),
+                ..Default::default()
+            }]),
+            endpoints: Some(vec![Endpoint {
+                addresses: vec!["10.0.0.1".into()],
+                conditions: Some(EndpointConditions {
+                    ready: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+        };
+        reconcile_endpointslice_inner(&eps, &store).unwrap();
+        let svc_key = ServiceKey {
+            namespace: "apps".into(),
+            name: "backend".into(),
+            port: 8080,
+        };
+        assert!(store.endpoints.contains_key(&svc_key));
+
+        assert_eq!(readers.prune(&store), 1);
+        assert!(!store.endpoints.contains_key(&svc_key));
+        assert!(store.endpointslice_service.is_empty());
+    }
+
     #[tokio::test]
     async fn prune_wait_until_ready_ignores_uninstalled_optional_crds() {
         let store = ConfigStore::new();
         let (mut writers, syncs) = TestWriters::new();
-        let readers = PruneReaders {
-            http_routes: writers.http_route.as_reader(),
-            gateways: writers.gateway.as_reader(),
-            listener_sets: writers.listener_set.as_reader(),
-            reference_grants: writers.reference_grant.as_reader(),
-            grpc_routes: writers.grpc_route.as_reader(),
-            tls_routes: writers.tls_route.as_reader(),
-            tcp_routes: writers.tcp_route.as_reader(),
-            udp_routes: writers.udp_route.as_reader(),
-            backend_tls_policies: writers.backend_tls_policy.as_reader(),
-            endpoint_slices: writers.endpoint_slice.as_reader(),
-            secrets: writers.secret.as_reader(),
-            config_maps: writers.config_map.as_reader(),
-            gateway_classes: writers.gateway_class.as_reader(),
-            http_route_ready: syncs.http_route.reflector_ready(),
-            gateway_ready: syncs.gateway.reflector_ready(),
-            listener_set_ready: syncs.listener_set.reflector_ready(),
-            reference_grant_ready: syncs.reference_grant.reflector_ready(),
-            grpc_route_ready: syncs.grpc_route.reflector_ready(),
-            tls_route_ready: syncs.tls_route.reflector_ready(),
-            tcp_route_ready: syncs.tcp_route.reflector_ready(),
-            udp_route_ready: syncs.udp_route.reflector_ready(),
-            backend_tls_policy_ready: syncs.backend_tls_policy.reflector_ready(),
-            endpoint_slice_ready: syncs.endpoint_slice.reflector_ready(),
-            secret_ready: syncs.secret.reflector_ready(),
-            config_map_ready: syncs.config_map.reflector_ready(),
-            gateway_class_ready: syncs.gateway_class.reflector_ready(),
-        };
+        let readers = writers.prune_readers(&syncs);
 
         // Mark only the 5 core kinds (plus Namespace/Service/EndpointSlice via mark_core_ready),
         // leaving all 7 optional CRDs unready/pending.
@@ -642,34 +823,7 @@ mod tests {
     fn mip0002_prune_preserves_deleted_class_when_lkg_secret_disappears_while_referenced() {
         let store = ConfigStore::new();
         let (mut writers, syncs) = TestWriters::new();
-        let readers = PruneReaders {
-            http_routes: writers.http_route.as_reader(),
-            gateways: writers.gateway.as_reader(),
-            listener_sets: writers.listener_set.as_reader(),
-            reference_grants: writers.reference_grant.as_reader(),
-            grpc_routes: writers.grpc_route.as_reader(),
-            tls_routes: writers.tls_route.as_reader(),
-            tcp_routes: writers.tcp_route.as_reader(),
-            udp_routes: writers.udp_route.as_reader(),
-            backend_tls_policies: writers.backend_tls_policy.as_reader(),
-            endpoint_slices: writers.endpoint_slice.as_reader(),
-            secrets: writers.secret.as_reader(),
-            config_maps: writers.config_map.as_reader(),
-            gateway_classes: writers.gateway_class.as_reader(),
-            http_route_ready: syncs.http_route.reflector_ready(),
-            gateway_ready: syncs.gateway.reflector_ready(),
-            listener_set_ready: syncs.listener_set.reflector_ready(),
-            reference_grant_ready: syncs.reference_grant.reflector_ready(),
-            grpc_route_ready: syncs.grpc_route.reflector_ready(),
-            tls_route_ready: syncs.tls_route.reflector_ready(),
-            tcp_route_ready: syncs.tcp_route.reflector_ready(),
-            udp_route_ready: syncs.udp_route.reflector_ready(),
-            backend_tls_policy_ready: syncs.backend_tls_policy.reflector_ready(),
-            endpoint_slice_ready: syncs.endpoint_slice.reflector_ready(),
-            secret_ready: syncs.secret.reflector_ready(),
-            config_map_ready: syncs.config_map.reflector_ready(),
-            gateway_class_ready: syncs.gateway_class.reflector_ready(),
-        };
+        let readers = writers.prune_readers(&syncs);
 
         let crate::tls_policy::ValidatedTlsPolicy::Active(policy) =
             crate::tls_policy::validate_tls_policy_yaml(
@@ -804,34 +958,7 @@ mod tests {
         let lkg_ns = "minkgw-test-prune-lkg";
         let store = ConfigStore::new();
         let (mut writers, syncs) = TestWriters::new();
-        let readers = PruneReaders {
-            http_routes: writers.http_route.as_reader(),
-            gateways: writers.gateway.as_reader(),
-            listener_sets: writers.listener_set.as_reader(),
-            reference_grants: writers.reference_grant.as_reader(),
-            grpc_routes: writers.grpc_route.as_reader(),
-            tls_routes: writers.tls_route.as_reader(),
-            tcp_routes: writers.tcp_route.as_reader(),
-            udp_routes: writers.udp_route.as_reader(),
-            backend_tls_policies: writers.backend_tls_policy.as_reader(),
-            endpoint_slices: writers.endpoint_slice.as_reader(),
-            secrets: writers.secret.as_reader(),
-            config_maps: writers.config_map.as_reader(),
-            gateway_classes: writers.gateway_class.as_reader(),
-            http_route_ready: syncs.http_route.reflector_ready(),
-            gateway_ready: syncs.gateway.reflector_ready(),
-            listener_set_ready: syncs.listener_set.reflector_ready(),
-            reference_grant_ready: syncs.reference_grant.reflector_ready(),
-            grpc_route_ready: syncs.grpc_route.reflector_ready(),
-            tls_route_ready: syncs.tls_route.reflector_ready(),
-            tcp_route_ready: syncs.tcp_route.reflector_ready(),
-            udp_route_ready: syncs.udp_route.reflector_ready(),
-            backend_tls_policy_ready: syncs.backend_tls_policy.reflector_ready(),
-            endpoint_slice_ready: syncs.endpoint_slice.reflector_ready(),
-            secret_ready: syncs.secret.reflector_ready(),
-            config_map_ready: syncs.config_map.reflector_ready(),
-            gateway_class_ready: syncs.gateway_class.reflector_ready(),
-        };
+        let readers = writers.prune_readers(&syncs);
 
         let crate::tls_policy::ValidatedTlsPolicy::Active(policy) =
             crate::tls_policy::validate_tls_policy_yaml(
@@ -1238,34 +1365,7 @@ mod tests {
         let lkg_ns = "minkgw-test-prune-lkg";
         let store = ConfigStore::new();
         let (mut writers, syncs) = TestWriters::new();
-        let readers = PruneReaders {
-            http_routes: writers.http_route.as_reader(),
-            gateways: writers.gateway.as_reader(),
-            listener_sets: writers.listener_set.as_reader(),
-            reference_grants: writers.reference_grant.as_reader(),
-            grpc_routes: writers.grpc_route.as_reader(),
-            tls_routes: writers.tls_route.as_reader(),
-            tcp_routes: writers.tcp_route.as_reader(),
-            udp_routes: writers.udp_route.as_reader(),
-            backend_tls_policies: writers.backend_tls_policy.as_reader(),
-            endpoint_slices: writers.endpoint_slice.as_reader(),
-            secrets: writers.secret.as_reader(),
-            config_maps: writers.config_map.as_reader(),
-            gateway_classes: writers.gateway_class.as_reader(),
-            http_route_ready: syncs.http_route.reflector_ready(),
-            gateway_ready: syncs.gateway.reflector_ready(),
-            listener_set_ready: syncs.listener_set.reflector_ready(),
-            reference_grant_ready: syncs.reference_grant.reflector_ready(),
-            grpc_route_ready: syncs.grpc_route.reflector_ready(),
-            tls_route_ready: syncs.tls_route.reflector_ready(),
-            tcp_route_ready: syncs.tcp_route.reflector_ready(),
-            udp_route_ready: syncs.udp_route.reflector_ready(),
-            backend_tls_policy_ready: syncs.backend_tls_policy.reflector_ready(),
-            endpoint_slice_ready: syncs.endpoint_slice.reflector_ready(),
-            secret_ready: syncs.secret.reflector_ready(),
-            config_map_ready: syncs.config_map.reflector_ready(),
-            gateway_class_ready: syncs.gateway_class.reflector_ready(),
-        };
+        let readers = writers.prune_readers(&syncs);
 
         let initial_live =
             mk_lkg_record_json("cls-live", "5", "audit:\n  blockedKeyAlgorithms: [P-256]\n");

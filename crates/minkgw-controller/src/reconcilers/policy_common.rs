@@ -42,6 +42,26 @@ where
     Ok(conditions)
 }
 
+/// Remove a policy's state and TLS policy metrics, publishing [`Event::Policy`]
+/// for its target so siblings re-evaluate. Returns whether it was stored.
+pub fn remove_policy<S: PolicyState>(
+    store: &ConfigStore,
+    kind: &'static str,
+    policies: &DashMap<NamespacedName, S>,
+    key: &NamespacedName,
+) -> bool {
+    crate::tls_policy::TLS_POLICY_METRICS.clear_owner_noncompliant(kind, &key.namespace, &key.name);
+    let Some((_, gone)) = store.remove_and_notify(policies, key) else {
+        return false;
+    };
+    store.publish(Event::Policy {
+        kind,
+        key: key.clone(),
+        target: gone.target().clone(),
+    });
+    true
+}
+
 /// Trait implemented by all policy state structs in the ConfigStore.
 ///
 /// Provides the common fields needed for conflict resolution:

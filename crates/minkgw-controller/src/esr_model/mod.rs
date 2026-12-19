@@ -22,6 +22,8 @@ pub(crate) mod mutations {
         static IGNORE_GATEWAY_ATTACHED_ROUTES_CHANGE: Cell<bool> = const { Cell::new(false) };
         static SKIP_ROUTE_STATUS_CLEANUP: Cell<bool> = const { Cell::new(false) };
         static FORCE_GATEWAY_STATUS_REWRITE: Cell<bool> = const { Cell::new(false) };
+        static RAW_PRUNE_REMOVAL: Cell<bool> = const { Cell::new(false) };
+        static BLIND_SPEC_CHANGES: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(crate) struct MutationGuard {
@@ -70,5 +72,21 @@ pub(crate) mod mutations {
 
     pub(crate) fn with_force_gateway_status_rewrite() -> MutationGuard {
         set(&FORCE_GATEWAY_STATUS_REWRITE)
+    }
+
+    pub(crate) fn raw_prune_removal() -> bool {
+        RAW_PRUNE_REMOVAL.with(Cell::get)
+    }
+
+    pub(crate) fn with_raw_prune_removal() -> MutationGuard {
+        set(&RAW_PRUNE_REMOVAL)
+    }
+
+    pub(crate) fn blind_spec_changes() -> bool {
+        BLIND_SPEC_CHANGES.with(Cell::get)
+    }
+
+    pub(crate) fn with_blind_spec_changes() -> MutationGuard {
+        set(&BLIND_SPEC_CHANGES)
     }
 }

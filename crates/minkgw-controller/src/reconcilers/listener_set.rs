@@ -699,27 +699,10 @@ pub async fn reconcile_listener_set(
 
     // Skip deleted objects
     if ls.metadata.deletion_timestamp.is_some() {
-        let key = NamespacedName {
+        ctx.store.evict_listener_set(&NamespacedName {
             namespace: namespace.clone(),
             name: name.clone(),
-        };
-        crate::tls_policy::TLS_POLICY_METRICS.clear_owner_noncompliant(
-            "ListenerSet",
-            &namespace,
-            &name,
-        );
-        if let Some((_, gone)) = ctx.store.remove_and_notify(&ctx.store.listener_sets, &key) {
-            if gone.accepted {
-                let old_auth = crate::store::auth_backend_names(&gone.listeners);
-                if !old_auth.is_empty() {
-                    ctx.store.publish(Event::AuthBackends(old_auth));
-                }
-            }
-            ctx.store.publish(Event::ListenerSet {
-                key,
-                parent: gone.parent_gateway,
-            });
-        }
+        });
         return Ok(Action::await_change());
     }
 
@@ -942,21 +925,29 @@ pub async fn reconcile_listener_set(
         listener_set_listeners_changed(ls.status.as_ref(), &per_listener, &listener_statuses);
 
     let api: Api<ListenerSet> = Api::namespaced(ctx.client.clone(), &namespace);
+    let mut status_stale = false;
     if listener_status_changed || !status::conditions_equal(&owned_current_top, &owned_desired_top)
     {
         let pp = kube::api::PatchParams::apply("minkgw").force();
-        status::with_write_timeout(
+        let updated = status::with_write_timeout(
             "ListenerSet status patch",
             api.patch_status(&name, &pp, &kube::api::Patch::Apply(desired_status)),
         )
         .await?;
+        ctx.store.note_status_written(&updated);
+    } else {
+        status_stale = ctx.store.note_status_unchanged(ls.as_ref());
     }
 
     crate::tls_policy::emit_policy_warning_events(&ctx.client, &audit.warning_events).await;
 
     // Parent Gateway, siblings, attached routes, Namespace labels and data
     // plane acks all re-run this ListenerSet through the store's events.
-    Ok(Action::await_change())
+    if status_stale {
+        Ok(Action::requeue(std::time::Duration::ZERO))
+    } else {
+        Ok(Action::await_change())
+    }
 }
 
 /// Condition types owned by minkgw on `ListenerSet.status.conditions`.

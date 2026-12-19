@@ -162,23 +162,27 @@ pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
         < before;
     let svc_key = (namespace.to_string(), name.to_string());
     let pods_removed = store.service_ready_pods.remove(&svc_key).is_some();
+    let slice_endpoints_removed = store.service_slice_endpoints.remove(&svc_key).is_some();
+    let endpoints_before = store.endpoints.len();
+    store.endpoints.retain(|k, _| !mine(k));
+    let endpoints_removed = store.endpoints.len() < endpoints_before || slice_endpoints_removed;
     store.endpointslice_service.retain(|_, svc| svc != &svc_key);
     if pods_removed {
         store.refresh_policy_pending_pods();
     }
-    if removed {
+    if removed || endpoints_removed {
         store.notify_change();
     }
     store
         .service_replacements
         .retain(|_, st| !st.should_clear_on_service_delete(namespace, name));
-    if removed || !store.static_address_conflicts.is_empty() {
+    if removed || endpoints_removed || !store.static_address_conflicts.is_empty() {
         store.publish(Event::Service(NamespacedName {
             namespace: namespace.to_string(),
             name: name.to_string(),
         }));
     }
-    removed || pods_removed
+    removed || pods_removed || endpoints_removed
 }
 
 /// Main reconcile function for Service resources.
@@ -513,5 +517,70 @@ mod tests {
         };
         // Named target port can't be resolved, defaults to service port
         assert_eq!(*store.service_port_map.get(&key).unwrap(), 8080);
+    }
+
+    /// #64: deleting a Service must clear its `store.endpoints` entries and
+    /// publish `Event::Service` even when only endpoints were cached.
+    #[test]
+    fn forget_clears_endpoints_and_publishes_service_event() {
+        use crate::reconcilers::endpointslice::reconcile_endpointslice_inner;
+        use crate::store::{Event, NamespacedName};
+        use k8s_openapi::api::discovery::v1::{
+            Endpoint, EndpointConditions, EndpointPort, EndpointSlice,
+        };
+
+        let store = make_store();
+        let (_, mut events) = store.subscribe_sequenced_events();
+
+        let eps = EndpointSlice {
+            metadata: ObjectMeta {
+                name: Some("backend-eps".into()),
+                namespace: Some("default".into()),
+                labels: Some(std::collections::BTreeMap::from([(
+                    "kubernetes.io/service-name".into(),
+                    "backend".into(),
+                )])),
+                ..Default::default()
+            },
+            address_type: "IPv4".into(),
+            ports: Some(vec![EndpointPort {
+                port: Some(8080),
+                ..Default::default()
+            }]),
+            endpoints: Some(vec![Endpoint {
+                addresses: vec!["10.0.0.1".into()],
+                conditions: Some(EndpointConditions {
+                    ready: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+        };
+        reconcile_endpointslice_inner(&eps, &store).unwrap();
+        let key = ServiceKey {
+            namespace: "default".into(),
+            name: "backend".into(),
+            port: 8080,
+        };
+        assert!(store.endpoints.contains_key(&key));
+
+        store
+            .dirty
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(forget(&store, "default", "backend"));
+        assert!(!store.endpoints.contains_key(&key));
+        assert!(store.endpointslice_service.is_empty());
+        assert!(store.dirty.load(std::sync::atomic::Ordering::SeqCst));
+        let mut emitted = Vec::new();
+        while let Ok((_, ev)) = events.try_recv() {
+            emitted.push(ev);
+        }
+        assert!(
+            emitted.contains(&Event::Service(NamespacedName {
+                namespace: "default".into(),
+                name: "backend".into(),
+            })),
+            "forget must publish Event::Service when endpoints were removed: {emitted:?}"
+        );
     }
 }

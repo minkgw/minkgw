@@ -7,15 +7,17 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use super::api_server::{
-    Cluster, Key, Kind, ObjKey, TwinHasher, canonical_observable, canonical_observable_status,
-    client_for, extract_rv, finalize_rv_ranks, hash_for_digest, incarnation_of, is_provisioned,
-    is_reconciled_gateway_api_resource, record_rv,
+    ApiFault, Cluster, Key, Kind, ObjKey, TwinHasher, canonical_observable,
+    canonical_observable_status, client_for, extract_rv, finalize_rv_ranks, hash_for_digest,
+    incarnation_of, is_provisioned, is_reconciled_gateway_api_resource, record_rv,
 };
 use super::kinds::{ModelKind, Sched, new_model};
 use super::world::{Op, UserAction, World};
+use crate::gateway_types::{Gateway, GatewayClass};
 use crate::reconcilers::provisioner::DataplaneTemplate;
 use crate::reconcilers::{ReconcileContext, ReconcileError};
 use crate::store::{ConfigStore, Event, GatewayClassState};
+use crate::test_support::{TestWriters, mark_writer_ready};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Step {
@@ -24,6 +26,9 @@ pub(crate) enum Step {
     Finalize(ObjKey),
     /// Kubernetes garbage collector reaps objects whose ownerReferences are gone.
     Gc,
+    /// Kubernetes' EndpointSlice controller publishes the slice of a Service
+    /// whose Deployment's pods have become ready.
+    Endpoints(ObjKey),
     Watch(Kind),
     Bus(Kind),
     Reconcile(Kind, Key),
@@ -32,12 +37,23 @@ pub(crate) enum Step {
     /// A timed requeue comes due. Only when the controller has nothing else
     /// to do: a second is long next to everything else it does.
     Timer(Kind, Key),
+    /// The controller process restarts: its store, caches, queues, timers and
+    /// pending events are lost, and every watch starts again with a LIST.
+    Restart,
+    /// The next API request fails once.
+    Fault(ApiFault),
+    /// The periodic prune (`PruneReaders::prune`) runs.
+    Prune,
 }
 
 impl Step {
-    /// Steps that happen with nobody touching the cluster.
+    /// Steps that happen with nobody touching the cluster and nothing going
+    /// wrong.
     pub(crate) fn is_system(&self) -> bool {
-        !matches!(self, Step::User(_))
+        !matches!(
+            self,
+            Step::User(_) | Step::Restart | Step::Fault(_) | Step::Prune
+        )
     }
 
     pub(crate) fn is_timer(&self) -> bool {
@@ -90,10 +106,16 @@ pub(crate) struct Sim {
     pub(crate) kinds: BTreeMap<Kind, Box<dyn ModelKind>>,
     pub(crate) user_budget: u8,
     pub(crate) allowed_actions: Vec<UserAction>,
+    /// How many fault steps (`Restart`, `Fault`, `Prune`) may still happen.
+    pub(crate) fault_budget: u8,
+    /// The fault steps in play.
+    pub(crate) allowed_faults: Vec<Step>,
     pub(crate) managed_classes: BTreeSet<String>,
     pub(crate) recovery_evidence: BTreeSet<ObjKey>,
     pub(crate) initial_gateways: BTreeSet<Key>,
-    pub(crate) initial_gw_watch_remaining: usize,
+    /// Per kind, the events of the initial LIST not yet delivered (no entry
+    /// once the reflector is ready).
+    pub(crate) listing: BTreeMap<Kind, usize>,
     pub(crate) settled_initial_gateways: BTreeSet<Key>,
 }
 
@@ -156,13 +178,15 @@ impl Sim {
             }
         }
         let mut initial_gateways = BTreeSet::new();
-        let mut initial_gw_watch_remaining = 0usize;
+        let mut listing = BTreeMap::new();
         for (key, obj) in objects {
-            if let Some(kind) = Kind::of_resource(&key.0) {
+            if let Some(kind) = Kind::of_resource(&key.0)
+                && world.kinds.contains(&kind)
+            {
                 if kind == Kind::Gateway {
                     initial_gateways.insert((key.1.clone(), key.2.clone()));
-                    initial_gw_watch_remaining += 1;
                 }
+                *listing.entry(kind).or_insert(0) += 1;
                 cluster
                     .watch
                     .entry(kind)
@@ -183,10 +207,12 @@ impl Sim {
             store,
             tap,
             user_budget,
+            fault_budget: 0,
+            allowed_faults: Vec::new(),
             managed_classes: BTreeSet::from(["minkgw".to_string()]),
             recovery_evidence: BTreeSet::new(),
             initial_gateways,
-            initial_gw_watch_remaining,
+            listing,
             settled_initial_gateways: BTreeSet::new(),
         }
     }
@@ -212,12 +238,55 @@ impl Sim {
             kinds: self.kinds.iter().map(|(&k, m)| (k, m.fork())).collect(),
             user_budget: self.user_budget,
             allowed_actions: self.allowed_actions.clone(),
+            fault_budget: self.fault_budget,
+            allowed_faults: self.allowed_faults.clone(),
             managed_classes: self.managed_classes.clone(),
             recovery_evidence: self.recovery_evidence.clone(),
             initial_gateways: self.initial_gateways.clone(),
-            initial_gw_watch_remaining: self.initial_gw_watch_remaining,
+            listing: self.listing.clone(),
             settled_initial_gateways: self.settled_initial_gateways.clone(),
         }
+    }
+
+    /// `Step::Restart`: a new controller process of the same world on the same
+    /// API server, which keeps its objects, versions and UID allocator (and
+    /// any armed fault).
+    fn restart(&mut self) {
+        let mut fresh = Self::starting_in(
+            Arc::clone(&self.world),
+            &self.cluster.objects,
+            self.user_budget,
+            true,
+        );
+        fresh.cluster.rv = self.cluster.rv;
+        fresh.cluster.incarnations = std::mem::take(&mut self.cluster.incarnations);
+        fresh.cluster.fault = self.cluster.fault;
+        fresh.fault_budget = self.fault_budget;
+        fresh.allowed_faults = std::mem::take(&mut self.allowed_faults);
+        fresh.allowed_actions = std::mem::take(&mut self.allowed_actions);
+        fresh.managed_classes = std::mem::take(&mut self.managed_classes);
+        fresh.recovery_evidence = std::mem::take(&mut self.recovery_evidence);
+        *self = fresh;
+    }
+
+    /// `Step::Prune`: the real prune, against reflectors holding what the
+    /// model's caches hold. The GatewayClass is fixed, so its reflector holds
+    /// it.
+    fn prune(&self) {
+        let (mut writers, syncs) = TestWriters::new();
+        writers.mark_all_ready();
+        let class: GatewayClass = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass",
+            "metadata": {"name": "minkgw"},
+            "spec": {"controllerName": crate::reconcilers::CONTROLLER_NAME}
+        }))
+        .expect("GatewayClass deserializes");
+        mark_writer_ready(&mut writers.gateway_class, &[class]);
+        for model in self.kinds.values() {
+            model.fill_prune_reader(&mut writers);
+        }
+        let pruned = writers.prune_readers(&syncs).prune(&self.store);
+        assert!(pruned > 0, "Prune is enabled only with a stale store entry");
     }
 
     pub(crate) fn kind(&self, kind: Kind) -> &dyn ModelKind {
@@ -308,6 +377,22 @@ impl Sim {
                 record_rv(&mut collected, &obj_key, Some(rv));
             }
         }
+        for entry in self.store.status_watch_gate.iter() {
+            let obj_key = entry.key();
+            if let Some(n) = entry
+                .value()
+                .latest_rv
+                .as_deref()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                record_rv(&mut collected, obj_key, Some(n));
+            }
+            for rv in &entry.value().expected_rvs {
+                if let Ok(n) = rv.parse::<u64>() {
+                    record_rv(&mut collected, obj_key, Some(n));
+                }
+            }
+        }
         finalize_rv_ranks(collected)
     }
 
@@ -333,7 +418,13 @@ impl Sim {
             model.hash_into(&rv_ranks, &mut h);
         }
         self.user_budget.hash(&mut h);
-        self.initial_gw_watch_remaining.hash(&mut h);
+        self.fault_budget.hash(&mut h);
+        self.cluster.fault.hash(&mut h);
+        self.initial_gw_watch_remaining().hash(&mut h);
+        // The other kinds' initial LISTs matter only to `Prune`.
+        if self.fault_budget > 0 {
+            self.listing.hash(&mut h);
+        }
         self.initial_gateways.hash(&mut h);
         self.settled_initial_gateways.hash(&mut h);
         if self.user_budget > 0 {
@@ -351,9 +442,13 @@ impl Sim {
         h.finish_u128()
     }
 
+    fn initial_gw_watch_remaining(&self) -> usize {
+        self.listing.get(&Kind::Gateway).copied().unwrap_or(0)
+    }
+
     fn can_sync_parents(&self) -> bool {
         !self.store.parents_synced()
-            && self.initial_gw_watch_remaining == 0
+            && self.initial_gw_watch_remaining() == 0
             && self.initial_gateways.iter().all(|k| {
                 self.settled_initial_gateways.contains(k) || !self.kind(Kind::Gateway).is_cached(k)
             })
@@ -361,6 +456,102 @@ impl Sim {
 
     fn is_terminating(obj: &Value) -> bool {
         !obj["metadata"]["deletionTimestamp"].is_null()
+    }
+
+    /// The Gateway controller's reflector contents.
+    fn cached_gateways(&self) -> Vec<Arc<Gateway>> {
+        self.kinds
+            .get(&Kind::Gateway)
+            .map(|m| {
+                m.cached()
+                    .iter()
+                    .map(|v| Arc::new(serde_json::from_value((**v).clone()).expect("Gateway")))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Services with no EndpointSlice yet whose selector matches the pod
+    /// template of a Deployment: its pods become ready, and nothing else in
+    /// the model makes pods. A Service that selects no modelled pods gets no
+    /// slice.
+    fn services_awaiting_endpoints(&self) -> impl Iterator<Item = ObjKey> + '_ {
+        let live = |resource: &'static str| {
+            self.cluster
+                .objects
+                .iter()
+                .filter(move |(k, o)| k.0 == resource && !Self::is_terminating(o))
+        };
+        live("services")
+            .filter(move |(svc_key, svc)| {
+                let Some(selector) = svc["spec"]["selector"]
+                    .as_object()
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                let selects = live("deployments").any(|(k, d)| {
+                    k.1 == svc_key.1
+                        && selector.iter().all(|(label, value)| {
+                            d["spec"]["template"]["metadata"]["labels"][label] == *value
+                        })
+                });
+                let sliced = self.cluster.objects.iter().any(|(k, o)| {
+                    k.0 == "endpointslices"
+                        && k.1 == svc_key.1
+                        && o["metadata"]["labels"]["kubernetes.io/service-name"].as_str()
+                            == Some(svc_key.2.as_str())
+                });
+                selects && !sliced
+            })
+            .map(|(k, _)| k.clone())
+    }
+
+    /// What the EndpointSlice controller writes for `svc`: its labels plus
+    /// `kubernetes.io/service-name`, owned by it, with one ready pod on each
+    /// of its target ports.
+    fn endpoint_slice_of(&self, svc: &ObjKey) -> (ObjKey, Value) {
+        let service = &self.cluster.objects[svc];
+        let (_, ns, name) = svc;
+        let mut labels = service["metadata"]["labels"].clone();
+        if !labels.is_object() {
+            labels = json!({});
+        }
+        labels["kubernetes.io/service-name"] = json!(name);
+        labels["endpointslice.kubernetes.io/managed-by"] = json!("endpointslice-controller.k8s.io");
+        let ports: Vec<Value> = service["spec"]["ports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| {
+                let port = p["targetPort"]
+                    .as_i64()
+                    .map_or_else(|| p["port"].clone(), |t| json!(t));
+                json!({"name": p["name"], "port": port, "protocol": p["protocol"]})
+            })
+            .collect();
+        let slice_name = format!("{name}-eps");
+        let slice = json!({
+            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+            "metadata": {
+                "name": slice_name,
+                "namespace": ns,
+                "labels": labels,
+                "ownerReferences": [{
+                    "apiVersion": "v1", "kind": "Service", "name": name,
+                    "uid": service["metadata"]["uid"],
+                    "controller": true, "blockOwnerDeletion": true
+                }]
+            },
+            "addressType": "IPv4",
+            "endpoints": [{
+                "addresses": ["10.0.0.1"],
+                "conditions": {"ready": true},
+                "targetRef": {"kind": "Pod", "namespace": ns, "name": format!("{name}-pod")}
+            }],
+            "ports": ports
+        });
+        (("endpointslices".into(), ns.clone(), slice_name), slice)
     }
 
     pub(crate) fn enabled(&self) -> Vec<Step> {
@@ -379,10 +570,31 @@ impl Sim {
                 }
             }
         }
+        if self.fault_budget > 0 {
+            for fault in &self.allowed_faults {
+                let possible = match fault {
+                    Step::Restart => true,
+                    Step::Fault(_) => self.cluster.fault.is_none(),
+                    // Prune waits for every reflector to be ready; one that
+                    // would remove nothing changes nothing.
+                    Step::Prune => {
+                        self.listing.is_empty()
+                            && self.kinds.values().any(|m| m.has_stale(&self.store))
+                    }
+                    _ => unreachable!("not a fault step: {fault:?}"),
+                };
+                if possible {
+                    steps.push(fault.clone());
+                }
+            }
+        }
         for (key, obj) in &self.cluster.objects {
             if Self::is_terminating(obj) {
                 steps.push(Step::Finalize(key.clone()));
             }
+        }
+        if self.kinds.contains_key(&Kind::EndpointSlice) {
+            steps.extend(self.services_awaiting_endpoints().map(Step::Endpoints));
         }
         for &kind in self.kinds.keys() {
             if self.cluster.watch.get(&kind).is_some_and(|q| !q.is_empty()) {
@@ -414,6 +626,7 @@ impl Sim {
                     | Step::Reconcile(..)
                     | Step::SyncParents
                     | Step::Finalize(_)
+                    | Step::Endpoints(_)
             )
         });
         if !busy {
@@ -482,8 +695,24 @@ impl Sim {
                 self.user_budget -= 1;
                 self.apply_user(action);
             }
+            Step::Restart => {
+                self.fault_budget -= 1;
+                self.restart();
+            }
+            Step::Fault(fault) => {
+                self.fault_budget -= 1;
+                self.cluster.fault = Some(*fault);
+            }
+            Step::Prune => {
+                self.fault_budget -= 1;
+                self.prune();
+            }
             Step::Finalize(key) => drop(self.cluster.remove(key)),
             Step::Gc => self.cluster.gc_orphans(),
+            Step::Endpoints(svc) => {
+                let (key, slice) = self.endpoint_slice_of(svc);
+                self.cluster.create(key, slice);
+            }
             Step::SyncParents => {
                 self.store.mark_parents_synced();
                 self.initial_gateways.clear();
@@ -497,16 +726,27 @@ impl Sim {
                     .and_then(std::collections::VecDeque::pop_front)
                     .expect("enabled");
                 let short = (key.1.clone(), key.2.clone());
-                if *kind == Kind::Gateway {
-                    self.initial_gw_watch_remaining =
-                        self.initial_gw_watch_remaining.saturating_sub(1);
+                if let Some(left) = self.listing.get_mut(kind) {
+                    *left -= 1;
+                    if *left == 0 {
+                        self.listing.remove(kind);
+                    }
                 }
                 for (owner_kind, owner) in self.kind(*kind).owners(&short, obj.as_ref()) {
                     if let Some(model) = self.kinds.get_mut(&owner_kind) {
                         model.sched_mut().queue.insert(owner);
                     }
                 }
-                self.kind_mut(*kind).deliver(short, obj);
+                let woken = self
+                    .kind(*kind)
+                    .cache_then(&short, obj.as_ref(), &self.store, &|| {
+                        self.cached_gateways()
+                    });
+                if let Some(model) = self.kinds.get_mut(&Kind::Gateway) {
+                    model.sched_mut().queue.extend(woken);
+                }
+                let store = Arc::clone(&self.store);
+                self.kind_mut(*kind).deliver(short, obj, &store);
             }
             Step::Bus(kind) => {
                 let store = Arc::clone(&self.store);

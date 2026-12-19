@@ -1,5 +1,5 @@
 use dashmap::DashMap;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -80,6 +80,8 @@ pub struct ConfigStore {
     pub data_plane_applied: DashMap<String, AppliedState>,
     /// Ready pod names per `(svc_namespace, svc_name)`, partitioned by EndpointSlice name.
     pub service_ready_pods: DashMap<(String, String), HashMap<String, Vec<String>>>,
+    /// Ready endpoints per `(svc_namespace, svc_name)`, partitioned by EndpointSlice name and port.
+    pub service_slice_endpoints: DashMap<(String, String), HashMap<String, SlicePortEndpoints>>,
     /// Reverse index mapping `(slice_namespace, slice_name)` -> `(svc_namespace, svc_name)`.
     pub endpointslice_service: DashMap<(String, String), (String, String)>,
     /// Provisioned dataplane Service `(svc_namespace, svc_name)` per Gateway.
@@ -131,6 +133,9 @@ pub struct ConfigStore {
     /// loops after failed replacements during backoff.
     pub service_replacements:
         DashMap<NamespacedName, crate::reconcilers::provisioner::ServiceReplacementState>,
+    /// Per-object RV tracking for [`crate::registry::spec_changes`], keyed by
+    /// `(resource_plural, namespace, name)` (#65).
+    pub status_watch_gate: DashMap<StatusGateKey, StatusGateEntry>,
 }
 
 /// How many events a slow subscriber may fall behind before it is told it
@@ -268,6 +273,7 @@ impl ConfigStore {
             superseded_slices: DashMap::new(),
             data_plane_applied: DashMap::new(),
             service_ready_pods: DashMap::new(),
+            service_slice_endpoints: DashMap::new(),
             endpointslice_service: DashMap::new(),
             gateway_dataplane_service: DashMap::new(),
             provisioned_gateways: DashMap::new(),
@@ -286,6 +292,7 @@ impl ConfigStore {
             events: broadcast::channel(EVENT_CAPACITY).0,
             static_address_conflicts: DashMap::new(),
             service_replacements: DashMap::new(),
+            status_watch_gate: DashMap::new(),
         }
     }
 
@@ -431,6 +438,46 @@ impl ConfigStore {
         } else {
             false
         }
+    }
+
+    /// Remove a ListenerSet and its TLS policy metrics, waking the compiler and
+    /// publishing [`Event::ListenerSet`] (plus [`Event::AuthBackends`] for the
+    /// auth backends an accepted entry referenced) if an entry was removed.
+    pub fn evict_listener_set(&self, key: &NamespacedName) -> bool {
+        crate::tls_policy::TLS_POLICY_METRICS.clear_owner_noncompliant(
+            "ListenerSet",
+            &key.namespace,
+            &key.name,
+        );
+        let Some((_, gone)) = self.remove_and_notify(&self.listener_sets, key) else {
+            return false;
+        };
+        if gone.accepted {
+            let old_auth = auth_backend_names(&gone.listeners);
+            if !old_auth.is_empty() {
+                self.publish(Event::AuthBackends(old_auth));
+            }
+        }
+        self.publish(Event::ListenerSet {
+            key: key.clone(),
+            parent: gone.parent_gateway,
+        });
+        true
+    }
+
+    /// Remove a ReferenceGrant, waking the compiler and publishing
+    /// [`Event::ReferenceGrant`] for its namespace if an entry was removed.
+    pub fn evict_reference_grant(&self, key: &NamespacedName) -> bool {
+        if self
+            .remove_and_notify(&self.reference_grants, key)
+            .is_none()
+        {
+            return false;
+        }
+        self.publish(Event::ReferenceGrant {
+            namespace: key.namespace.clone(),
+        });
+        true
     }
 
     /// Evict a Gateway and all derived state/metrics from the store.
@@ -861,52 +908,140 @@ impl ConfigStore {
         }
     }
 
-    /// Evict ready pod tracking for a deleted or unlabelled EndpointSlice using `endpointslice_service`.
-    pub fn evict_endpointslice_pods(&self, namespace: &str, slice_name: &str) -> bool {
+    /// Recompute aggregated `endpoints` entries for `ports` of `svc_key` from
+    /// `service_slice_endpoints`. Returns true if any `store.endpoints` entry changed.
+    fn recompute_service_endpoints(
+        &self,
+        svc_key: &(String, String),
+        ports: BTreeSet<u16>,
+    ) -> bool {
+        if ports.is_empty() {
+            return false;
+        }
+        let updates: Vec<(ServiceKey, Vec<BackendEndpoint>)> = {
+            let slices = self.service_slice_endpoints.get(svc_key);
+            ports
+                .into_iter()
+                .map(|port| {
+                    let mut aggregated = Vec::new();
+                    if let Some(ref map) = slices {
+                        for slice_ports in map.values() {
+                            if let Some(eps) = slice_ports.get(&port) {
+                                aggregated.extend(eps.iter().cloned());
+                            }
+                        }
+                    }
+                    aggregated.sort_by(|a, b| (&a.address, a.port).cmp(&(&b.address, b.port)));
+                    aggregated.dedup_by(|a, b| a.address == b.address && a.port == b.port);
+                    (
+                        ServiceKey {
+                            namespace: svc_key.0.clone(),
+                            name: svc_key.1.clone(),
+                            port,
+                        },
+                        aggregated,
+                    )
+                })
+                .collect()
+        };
+
+        let mut changed = false;
+        for (service_key, aggregated) in updates {
+            if aggregated.is_empty() {
+                changed |= self.endpoints.remove(&service_key).is_some();
+            } else if self
+                .endpoints
+                .get(&service_key)
+                .is_none_or(|existing| *existing != aggregated)
+            {
+                self.endpoints.insert(service_key, aggregated);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Evict ready pod tracking and endpoint contributions for a deleted,
+    /// unlabelled, or pruned EndpointSlice using `endpointslice_service`.
+    pub fn evict_endpointslice(&self, namespace: &str, slice_name: &str) -> bool {
         let slice_key = (namespace.to_string(), slice_name.to_string());
         let Some((_, svc_key)) = self.endpointslice_service.remove(&slice_key) else {
             return false;
         };
-        let mut removed = false;
+        let mut pods_removed = false;
         if let Some(mut slices) = self.service_ready_pods.get_mut(&svc_key) {
-            removed = slices.remove(slice_name).is_some();
+            pods_removed = slices.remove(slice_name).is_some();
         }
-        if removed {
+        if pods_removed {
             self.service_ready_pods
                 .remove_if(&svc_key, |_, m| m.is_empty());
             self.refresh_policy_pending_pods();
         }
-        removed
+
+        let old_ports: BTreeSet<u16> = self
+            .service_slice_endpoints
+            .get_mut(&svc_key)
+            .and_then(|mut slices| slices.remove(slice_name))
+            .map(|ports| ports.into_keys().collect())
+            .unwrap_or_default();
+        if !old_ports.is_empty() {
+            self.service_slice_endpoints
+                .remove_if(&svc_key, |_, m| m.is_empty());
+        }
+        let endpoints_changed = self.recompute_service_endpoints(&svc_key, old_ports);
+        if endpoints_changed {
+            self.notify_change();
+        }
+        pods_removed || endpoints_changed
     }
 
-    /// Update ready pod membership for an EndpointSlice, evicting any previous Service entry if relabeled.
-    pub fn update_endpointslice_pods(
+    /// Update ready pod membership and endpoint contributions for an EndpointSlice,
+    /// evicting any previous Service entry if relabeled and notifying the compiler
+    /// only when aggregated `endpoints` actually change.
+    pub fn update_endpointslice(
         &self,
         namespace: &str,
         slice_name: &str,
         service_name: &str,
         ready_pods: Vec<String>,
+        mut port_endpoints: BTreeMap<u16, Vec<BackendEndpoint>>,
     ) -> bool {
+        port_endpoints.retain(|_, eps| !eps.is_empty());
+        let has_pods = !ready_pods.is_empty();
+        let has_endpoints = !port_endpoints.is_empty();
         let slice_key = (namespace.to_string(), slice_name.to_string());
         let svc_key = (namespace.to_string(), service_name.to_string());
-        let mut changed = false;
+        let mut pods_changed = false;
+        let mut endpoints_changed = false;
 
-        if let Some(prev) = self.endpointslice_service.get(&slice_key)
-            && *prev != svc_key
-        {
-            let prev_svc_key = prev.value().clone();
-            drop(prev);
+        let prev_svc_key = self
+            .endpointslice_service
+            .get(&slice_key)
+            .filter(|prev| **prev != svc_key)
+            .map(|prev| prev.value().clone());
+        if let Some(prev_svc_key) = prev_svc_key {
             if let Some(mut slices) = self.service_ready_pods.get_mut(&prev_svc_key)
                 && slices.remove(slice_name).is_some()
             {
-                changed = true;
+                pods_changed = true;
             }
             self.service_ready_pods
                 .remove_if(&prev_svc_key, |_, m| m.is_empty());
+
+            let prev_ports: BTreeSet<u16> = self
+                .service_slice_endpoints
+                .get_mut(&prev_svc_key)
+                .and_then(|mut slices| slices.remove(slice_name))
+                .map(|ports| ports.into_keys().collect())
+                .unwrap_or_default();
+            if !prev_ports.is_empty() {
+                self.service_slice_endpoints
+                    .remove_if(&prev_svc_key, |_, m| m.is_empty());
+                endpoints_changed |= self.recompute_service_endpoints(&prev_svc_key, prev_ports);
+            }
         }
 
-        if ready_pods.is_empty() {
-            self.endpointslice_service.remove(&slice_key);
+        if !has_pods {
             let mut removed = false;
             if let Some(mut slices) = self.service_ready_pods.get_mut(&svc_key) {
                 removed = slices.remove(slice_name).is_some();
@@ -914,22 +1049,162 @@ impl ConfigStore {
             if removed {
                 self.service_ready_pods
                     .remove_if(&svc_key, |_, m| m.is_empty());
-                changed = true;
+                pods_changed = true;
             }
         } else {
-            self.endpointslice_service
-                .insert(slice_key, svc_key.clone());
-            let mut entry = self.service_ready_pods.entry(svc_key).or_default();
+            let mut entry = self.service_ready_pods.entry(svc_key.clone()).or_default();
             if entry.get(slice_name) != Some(&ready_pods) {
                 entry.insert(slice_name.to_string(), ready_pods);
-                changed = true;
+                pods_changed = true;
             }
         }
 
-        if changed {
+        let mut affected_ports: BTreeSet<u16> = port_endpoints.keys().copied().collect();
+        if !has_endpoints {
+            let old_ports: BTreeSet<u16> = self
+                .service_slice_endpoints
+                .get_mut(&svc_key)
+                .and_then(|mut slices| slices.remove(slice_name))
+                .map(|ports| ports.into_keys().collect())
+                .unwrap_or_default();
+            if !old_ports.is_empty() {
+                self.service_slice_endpoints
+                    .remove_if(&svc_key, |_, m| m.is_empty());
+                affected_ports.extend(old_ports);
+            }
+        } else {
+            let old = {
+                let mut entry = self
+                    .service_slice_endpoints
+                    .entry(svc_key.clone())
+                    .or_default();
+                entry.insert(slice_name.to_string(), port_endpoints)
+            };
+            if let Some(old_ports) = old {
+                affected_ports.extend(old_ports.into_keys());
+            }
+        }
+        endpoints_changed |= self.recompute_service_endpoints(&svc_key, affected_ports);
+
+        if !has_pods && !has_endpoints {
+            self.endpointslice_service.remove(&slice_key);
+        } else {
+            self.endpointslice_service.insert(slice_key, svc_key);
+        }
+
+        if pods_changed {
             self.refresh_policy_pending_pods();
         }
-        changed
+        if endpoints_changed {
+            self.notify_change();
+        }
+        pods_changed || endpoints_changed
+    }
+
+    fn status_gate_key<K: kube::Resource<DynamicType = ()>>(obj: &K) -> StatusGateKey {
+        (
+            K::plural(&()).into_owned(),
+            obj.meta().namespace.clone().unwrap_or_default(),
+            obj.meta().name.clone().unwrap_or_default(),
+        )
+    }
+
+    /// Record an `Apply`/`InitApply` watch event for a `spec_controller` kind and
+    /// return `true` when it must trigger a reconcile.
+    ///
+    /// Drops only an uncontested echo of one of our own expected status RVs
+    /// (same `spec_change_key` and `resourceVersion` in `expected_rvs`),
+    /// preventing both the flip-back race after a stale-cache skip (#65) and
+    /// spurious wakeups from superseded back-to-back self-writes.
+    pub fn observe_spec_watch_apply<K: kube::Resource<DynamicType = ()>>(&self, obj: &K) -> bool {
+        let key = Self::status_gate_key(obj);
+        let spec_key = crate::registry::spec_change_key(obj);
+        let rv = obj
+            .meta()
+            .resource_version
+            .clone()
+            .filter(|s| !s.is_empty());
+        let mut entry = self.status_watch_gate.entry(key).or_default();
+        let spec_changed = entry.seen_spec != Some(spec_key);
+        entry.seen_spec = Some(spec_key);
+        entry.latest_rv = rv.clone();
+        #[cfg(all(test, not(coverage)))]
+        if crate::esr_model::mutations::blind_spec_changes() {
+            return spec_changed;
+        }
+        let is_expected_echo = if !spec_changed
+            && let Some(rv) = rv.as_deref()
+            && let Some(pos) = entry.expected_rvs.iter().position(|e| e == rv)
+        {
+            if pos + 1 < entry.expected_rvs.len() {
+                // Superseded self-write: newer self-writes are still in flight.
+                entry.expected_rvs.drain(..=pos);
+            } else if pos > 0 {
+                // Caught up to the newest self-write (earlier echoes coalesced);
+                // keep only this settled RV.
+                entry.expected_rvs.drain(..pos);
+            }
+            true
+        } else {
+            false
+        };
+        !is_expected_echo
+    }
+
+    /// Forget `status_watch_gate` tracking for a deleted object so a recreate
+    /// starts fresh (#65).
+    pub fn observe_spec_watch_delete<K: kube::Resource<DynamicType = ()>>(&self, obj: &K) {
+        let key = Self::status_gate_key(obj);
+        self.status_watch_gate.remove(&key);
+    }
+
+    /// Record the server-returned `resourceVersion` of a status patch we just
+    /// wrote (or verified live on a 409 re-read) so its watch echo can be
+    /// suppressed unless superseded by a stale-cache skip (#65).
+    pub fn note_status_written<K: kube::Resource<DynamicType = ()>>(&self, updated: &K) {
+        const MAX_EXPECTED_STATUS_RVS: usize = 16;
+        let rv = updated
+            .meta()
+            .resource_version
+            .clone()
+            .filter(|s| !s.is_empty());
+        if let Some(rv) = rv {
+            let key = Self::status_gate_key(updated);
+            let mut entry = self.status_watch_gate.entry(key).or_default();
+            // Drop any expected RVs already delivered on the watch stream.
+            if let Some(latest) = entry.latest_rv.as_deref()
+                && let Some(pos) = entry.expected_rvs.iter().position(|e| e == latest)
+            {
+                entry.expected_rvs.drain(..=pos);
+            }
+            if entry.expected_rvs.last() != Some(&rv) {
+                entry.expected_rvs.retain(|existing| existing != &rv);
+                if entry.expected_rvs.len() >= MAX_EXPECTED_STATUS_RVS {
+                    entry.expected_rvs.remove(0);
+                }
+                entry.expected_rvs.push(rv);
+            }
+        }
+    }
+
+    /// Record that a reconcile skipped patching status because cached `obj`
+    /// already matched desired status. Returns `true` if the watch stream has
+    /// already moved `latest_rv` past `obj.resourceVersion` (meaning the skip
+    /// used a stale snapshot after a watch event may already have been
+    /// suppressed, so the caller must requeue immediately) (#65).
+    pub fn note_status_unchanged<K: kube::Resource<DynamicType = ()>>(&self, obj: &K) -> bool {
+        let key = Self::status_gate_key(obj);
+        let rv = obj
+            .meta()
+            .resource_version
+            .clone()
+            .filter(|s| !s.is_empty());
+        let mut entry = self.status_watch_gate.entry(key).or_default();
+        entry.expected_rvs.clear();
+        if let Some(rv) = rv.clone() {
+            entry.expected_rvs.push(rv);
+        }
+        entry.latest_rv.is_some() && entry.latest_rv != rv
     }
 
     /// Returns true if the given secret (namespace, name) is referenced by any
@@ -1149,6 +1424,7 @@ impl ConfigStore {
             superseded_slices: model_map(),
             data_plane_applied: model_map(),
             service_ready_pods: model_map(),
+            service_slice_endpoints: model_map(),
             endpointslice_service: model_map(),
             gateway_dataplane_service: model_map(),
             provisioned_gateways: model_map(),
@@ -1167,6 +1443,7 @@ impl ConfigStore {
             events: broadcast::channel(64).0,
             static_address_conflicts: model_map(),
             service_replacements: model_map(),
+            status_watch_gate: model_map(),
         }
     }
 
@@ -1201,6 +1478,7 @@ impl ConfigStore {
             superseded_slices,
             data_plane_applied,
             service_ready_pods,
+            service_slice_endpoints,
             endpointslice_service,
             gateway_dataplane_service,
             provisioned_gateways,
@@ -1219,6 +1497,7 @@ impl ConfigStore {
             events: _,
             static_address_conflicts,
             service_replacements,
+            status_watch_gate,
         } = self;
 
         Self {
@@ -1251,6 +1530,7 @@ impl ConfigStore {
             superseded_slices: clone_model_map(superseded_slices),
             data_plane_applied: clone_model_map(data_plane_applied),
             service_ready_pods: clone_model_map(service_ready_pods),
+            service_slice_endpoints: clone_model_map(service_slice_endpoints),
             endpointslice_service: clone_model_map(endpointslice_service),
             gateway_dataplane_service: clone_model_map(gateway_dataplane_service),
             provisioned_gateways: clone_model_map(provisioned_gateways),
@@ -1269,6 +1549,7 @@ impl ConfigStore {
             events: broadcast::channel(64).0,
             static_address_conflicts: clone_model_map(static_address_conflicts),
             service_replacements: clone_model_map(service_replacements),
+            status_watch_gate: clone_model_map(status_watch_gate),
         }
     }
 
@@ -1305,6 +1586,7 @@ impl ConfigStore {
             superseded_slices,
             data_plane_applied,
             service_ready_pods,
+            service_slice_endpoints,
             endpointslice_service,
             gateway_dataplane_service,
             provisioned_gateways,
@@ -1323,6 +1605,7 @@ impl ConfigStore {
             events,
             static_address_conflicts,
             service_replacements,
+            status_watch_gate,
         } = self;
 
         let _ = (
@@ -1341,6 +1624,7 @@ impl ConfigStore {
             event_seq,
             event_publish_lock,
             events,
+            status_watch_gate,
         );
 
         let mut out = String::new();
@@ -1471,6 +1755,21 @@ impl ConfigStore {
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             out.push_str(&format!("service_ready_pods: {entries:?}\n"));
         }
+        if !service_slice_endpoints.is_empty() {
+            let mut entries: Vec<_> = service_slice_endpoints
+                .iter()
+                .map(|e| {
+                    let sorted_slices: BTreeMap<String, BTreeMap<u16, Vec<BackendEndpoint>>> = e
+                        .value()
+                        .iter()
+                        .map(|(slice, ports)| (slice.clone(), ports.clone()))
+                        .collect();
+                    (e.key().clone(), sorted_slices)
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            out.push_str(&format!("service_slice_endpoints: {entries:?}\n"));
+        }
         dump_ord_map(&mut out, "endpointslice_service", endpointslice_service);
         dump_ord_map(
             &mut out,
@@ -1549,6 +1848,7 @@ impl ConfigStore {
             superseded_slices,
             data_plane_applied,
             service_ready_pods,
+            service_slice_endpoints,
             endpointslice_service,
             gateway_dataplane_service,
             provisioned_gateways,
@@ -1567,6 +1867,7 @@ impl ConfigStore {
             events,
             static_address_conflicts,
             service_replacements,
+            status_watch_gate,
         } = self;
 
         let _ = (
@@ -1806,6 +2107,35 @@ impl ConfigStore {
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             entries.hash(h);
         }
+        if !service_slice_endpoints.is_empty() {
+            "service_slice_endpoints".hash(h);
+            let mut entries: Vec<_> = service_slice_endpoints
+                .iter()
+                .map(|e| {
+                    let sorted_slices: BTreeMap<String, BTreeMap<u16, Vec<(String, u32)>>> = e
+                        .value()
+                        .iter()
+                        .map(|(slice, ports)| {
+                            let ports = ports
+                                .iter()
+                                .map(|(&port, eps)| {
+                                    (
+                                        port,
+                                        eps.iter()
+                                            .map(|ep| (ep.address.clone(), ep.port))
+                                            .collect(),
+                                    )
+                                })
+                                .collect();
+                            (slice.clone(), ports)
+                        })
+                        .collect();
+                    (e.key().clone(), sorted_slices)
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.hash(h);
+        }
         hash_ord_map("endpointslice_service", endpointslice_service, h);
         hash_ord_map("gateway_dataplane_service", gateway_dataplane_service, h);
         hash_ord_map("provisioned_gateways", provisioned_gateways, h);
@@ -1854,10 +2184,61 @@ impl ConfigStore {
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             entries.hash(h);
         }
+        if !status_watch_gate.is_empty() {
+            "status_watch_gate".hash(h);
+            let mut entries: Vec<(StatusGateKey, StatusGateEntry)> = status_watch_gate
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.len().hash(h);
+            let hash_rv = |k: &StatusGateKey, rv: &str, h: &mut _| {
+                if let Some(rank) = rv.parse::<u64>().ok().and_then(|n| {
+                    rv_ranks
+                        .get(k)
+                        .and_then(|ranks| ranks.iter().position(|&x| x == n))
+                        .map(|i| i + 1)
+                }) {
+                    (1u8, rank).hash(h);
+                } else {
+                    (2u8, rv).hash(h);
+                }
+            };
+            for (k, v) in entries {
+                k.hash(h);
+                v.seen_spec.hash(h);
+                match &v.latest_rv {
+                    None => 0u8.hash(h),
+                    Some(rv) => hash_rv(&k, rv, h),
+                }
+                v.expected_rvs.len().hash(h);
+                for rv in &v.expected_rvs {
+                    hash_rv(&k, rv, h);
+                }
+            }
+        }
     }
 }
 
 // -- State types --
+
+/// Ready endpoints of one `EndpointSlice`, keyed by port.
+pub type SlicePortEndpoints = BTreeMap<u16, Vec<BackendEndpoint>>;
+
+/// Key into [`ConfigStore::status_watch_gate`]: `(resource_plural, namespace, name)`.
+pub type StatusGateKey = (String, String, String);
+
+/// Per-object watch/status RV tracking for [`crate::registry::spec_changes`] (#65).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatusGateEntry {
+    pub seen_spec: Option<u64>,
+    /// Latest `metadata.resourceVersion` observed on the watch stream.
+    pub latest_rv: Option<String>,
+    /// In-flight `metadata.resourceVersion` values written to `/status` by our
+    /// reconciler (in write order), or the single cached RV deemed up-to-date
+    /// when skipping a status patch.
+    pub expected_rvs: Vec<String>,
+}
 
 /// What every stored route kind exposes for dependency events.
 pub trait RouteState {

@@ -17,6 +17,7 @@
 use std::sync::Arc;
 
 use futures::{Stream, StreamExt};
+use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::Resource;
 use kube::runtime::reflector::{ObjectRef, Store};
 use tokio::sync::broadcast;
@@ -483,6 +484,41 @@ pub fn gateway_references_listener_cert_secret(gw: &Gateway, ns: &str, name: &st
         })
 }
 
+/// Map a dataplane Service's `EndpointSlice` back to its owning `Gateway`(s).
+///
+/// Reads labels first and keeps an O(1) direct lookup for literal short names
+/// without snapshotting the Gateway reflector cache. Only consults
+/// `load_gateways` when `LABEL_GATEWAY_NAME` carries an encoded long-name label
+/// (`is_encoded_gateway_label`, using `_` which is forbidden in Gateway names).
+pub fn gateways_for_endpointslice<F>(
+    eps: &EndpointSlice,
+    load_gateways: F,
+) -> Vec<ObjectRef<Gateway>>
+where
+    F: FnOnce() -> Vec<Arc<Gateway>>,
+{
+    let labels = eps.metadata.labels.as_ref();
+    let (Some(label_name), Some(ns)) = (
+        labels.and_then(|l| l.get(crate::reconcilers::provisioner::LABEL_GATEWAY_NAME)),
+        labels.and_then(|l| l.get(crate::reconcilers::provisioner::LABEL_GATEWAY_NAMESPACE)),
+    ) else {
+        return Vec::new();
+    };
+    if !crate::reconcilers::provisioner::is_encoded_gateway_label(label_name) {
+        return vec![ObjectRef::new(label_name).within(ns)];
+    }
+    load_gateways()
+        .into_iter()
+        .filter(|gw| {
+            gw.metadata.namespace.as_deref() == Some(ns.as_str())
+                && gw.metadata.name.as_deref().is_some_and(|gw_name| {
+                    crate::reconcilers::provisioner::label_gateway_name(gw_name) == *label_name
+                })
+        })
+        .map(|gw| ObjectRef::from_obj(gw.as_ref()))
+        .collect()
+}
+
 pub fn gateways_for(
     event: &Event,
     gateways: &[Arc<Gateway>],
@@ -696,6 +732,8 @@ mod tests {
     };
     use crate::store::{ListenerSetState, RouteKind};
     use kube::api::ObjectMeta;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn nn(ns: &str, name: &str) -> NamespacedName {
         NamespacedName {
@@ -1671,5 +1709,71 @@ mod tests {
         assert!(gateways_for(&Event::ParentsSynced, &gws, &store).is_empty());
         assert!(listener_sets_for(&Event::ParentsSynced, &sets).is_empty());
         assert!(backend_tls_policies_for(&Event::ParentsSynced, &policies).is_empty());
+    }
+
+    fn make_eps(gw_ns: &str, gw_name: &str) -> EndpointSlice {
+        EndpointSlice {
+            metadata: ObjectMeta {
+                namespace: Some(gw_ns.to_string()),
+                name: Some("svc-abc".to_string()),
+                labels: Some(BTreeMap::from([
+                    (
+                        crate::reconcilers::provisioner::LABEL_GATEWAY_NAME.to_string(),
+                        crate::reconcilers::provisioner::label_gateway_name(gw_name),
+                    ),
+                    (
+                        crate::reconcilers::provisioner::LABEL_GATEWAY_NAMESPACE.to_string(),
+                        gw_ns.to_string(),
+                    ),
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn gateways_for_endpointslice_maps_253_char_names_and_avoids_snapshots_otherwise() {
+        let long_name = format!("{}.{}", "g".repeat(126), "h".repeat(126));
+        assert_eq!(long_name.len(), 253);
+
+        let gws = vec![
+            Arc::new(gateway("infra", "short-gw", "minkgw")),
+            Arc::new(gateway("infra", &long_name, "minkgw")),
+            Arc::new(gateway("other", &long_name, "minkgw")),
+        ];
+
+        let snapshot_calls = AtomicUsize::new(0);
+        let load = || {
+            snapshot_calls.fetch_add(1, Ordering::SeqCst);
+            gws.clone()
+        };
+
+        // Unrelated EndpointSlice without minkgw labels returns nothing and
+        // never snapshots the Gateway reflector cache.
+        let unrelated = EndpointSlice::default();
+        assert!(gateways_for_endpointslice(&unrelated, load).is_empty());
+        assert_eq!(snapshot_calls.load(Ordering::SeqCst), 0);
+
+        // Literal short Gateway name resolves in O(1) without snapshotting.
+        let eps_short = make_eps("infra", "short-gw");
+        let refs = gateways_for_endpointslice(&eps_short, load);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].name, "short-gw");
+        assert_eq!(refs[0].namespace.as_deref(), Some("infra"));
+        assert_eq!(snapshot_calls.load(Ordering::SeqCst), 0);
+
+        // Encoded 253-char Gateway label consults the reflector and resolves to
+        // the exact full Gateway name in the matching namespace.
+        let eps_long = make_eps("infra", &long_name);
+        let refs = gateways_for_endpointslice(&eps_long, load);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].name, long_name);
+        assert_eq!(refs[0].namespace.as_deref(), Some("infra"));
+        assert_eq!(snapshot_calls.load(Ordering::SeqCst), 1);
+
+        // Encoded label with no matching cached Gateway yet returns empty
+        // rather than fabricating a nonexistent ObjectRef with `_`.
+        assert!(gateways_for_endpointslice(&eps_long, Vec::new).is_empty());
     }
 }

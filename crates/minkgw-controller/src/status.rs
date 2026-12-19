@@ -389,7 +389,7 @@ pub async fn patch_route_parent_status<K, F>(
     desired: &[DesiredParentStatus],
     parents_synced: bool,
     mut existing_parents: F,
-) -> Result<(), kube::Error>
+) -> Result<StatusWrite<K>, kube::Error>
 where
     K: Resource + Serialize + DeserializeOwned + Clone + Debug,
     F: FnMut(&K) -> &[RouteParentStatus],
@@ -485,6 +485,30 @@ where
 /// concurrency.
 const MAX_ATOMIC_STATUS_CONFLICT_RETRIES: usize = 4;
 
+/// Outcome of an optimistic status write helper, used to update
+/// [`crate::store::ConfigStore::status_watch_gate`] (#65).
+#[derive(Debug, Clone)]
+pub enum StatusWrite<K> {
+    /// Status was patched (or verified live after a 409 re-read) at this server snapshot.
+    Written(K),
+    /// Cached snapshot already matched desired status; no patch was sent.
+    Unchanged,
+}
+
+impl<K: Resource<DynamicType = ()>> StatusWrite<K> {
+    /// Update `store.status_watch_gate` for `cached` and return `true` if the
+    /// watch stream already advanced past `cached`, requiring an immediate requeue (#65).
+    pub fn record(self, store: &crate::store::ConfigStore, cached: &K) -> bool {
+        match self {
+            Self::Written(updated) => {
+                store.note_status_written(&updated);
+                false
+            }
+            Self::Unchanged => store.note_status_unchanged(cached),
+        }
+    }
+}
+
 /// Patch an atomic status list (`status.parents` on routes, `status.ancestors`
 /// on policies) with optimistic `resourceVersion` concurrency so a concurrent
 /// write by another controller is never clobbered by a stale force-apply.
@@ -503,7 +527,7 @@ pub async fn patch_atomic_status_with_rv<K, F>(
     name: &str,
     initial: &K,
     mut build: F,
-) -> Result<(), kube::Error>
+) -> Result<StatusWrite<K>, kube::Error>
 where
     K: Resource + Serialize + DeserializeOwned + Clone + Debug,
     F: FnMut(&K) -> Option<serde_json::Value>,
@@ -515,7 +539,11 @@ where
 
     for attempt in 0..MAX_ATOMIC_STATUS_CONFLICT_RETRIES {
         let Some(mut payload) = build(&current) else {
-            return Ok(());
+            return Ok(if attempt == 0 {
+                StatusWrite::Unchanged
+            } else {
+                StatusWrite::Written(current)
+            });
         };
         if let Some(rv) = current
             .meta()
@@ -533,7 +561,7 @@ where
         )
         .await
         {
-            Ok(_) => return Ok(()),
+            Ok(updated) => return Ok(StatusWrite::Written(updated)),
             Err(err)
                 if api_code(&err) == Some(409)
                     && attempt + 1 < MAX_ATOMIC_STATUS_CONFLICT_RETRIES =>
@@ -558,7 +586,7 @@ pub async fn apply_status<K>(
     api: &Api<K>,
     name: &str,
     desired_status: serde_json::Value,
-) -> Result<(), kube::Error>
+) -> Result<K, kube::Error>
 where
     K: Resource + Serialize + DeserializeOwned + Clone + Debug,
 {
@@ -567,8 +595,7 @@ where
         "status patch",
         api.patch_status(name, &pp, &Patch::Apply(desired_status)),
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 /// Patch the status subresource only if the desired conditions differ from
@@ -580,14 +607,14 @@ pub async fn patch_status_if_changed<K>(
     desired_status: serde_json::Value,
     current_conditions: &[Condition],
     desired_conditions: &[Condition],
-) -> Result<(), kube::Error>
+) -> Result<Option<K>, kube::Error>
 where
     K: Resource + Serialize + DeserializeOwned + Clone + Debug,
 {
     if conditions_equal(current_conditions, desired_conditions) {
-        return Ok(());
+        return Ok(None);
     }
-    apply_status(api, name, desired_status).await
+    apply_status(api, name, desired_status).await.map(Some)
 }
 
 #[cfg(test)]

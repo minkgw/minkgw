@@ -12,6 +12,7 @@ pub(crate) enum Kind {
     Gateway,
     TcpRoute,
     Service,
+    EndpointSlice,
 }
 
 impl Kind {
@@ -20,6 +21,7 @@ impl Kind {
             "gateways" => Some(Kind::Gateway),
             "tcproutes" => Some(Kind::TcpRoute),
             "services" => Some(Kind::Service),
+            "endpointslices" => Some(Kind::EndpointSlice),
             _ => None,
         }
     }
@@ -45,6 +47,26 @@ pub(crate) struct Cluster {
     pub(crate) watch: BTreeMap<Kind, VecDeque<WatchEvent>>,
     /// REST writes issued during the most recent `Sim::apply` (not part of state digest).
     pub(crate) last_writes: Vec<(ObjKey, Option<String>)>,
+    /// A failure the next request gets instead of being served (`Step::Fault`).
+    pub(crate) fault: Option<ApiFault>,
+}
+
+/// A retryable failure of one API request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ApiFault {
+    /// `500 InternalError`.
+    ServerError,
+    /// `429 TooManyRequests`, with `Retry-After: 1`.
+    Throttled,
+}
+
+impl ApiFault {
+    fn response(self) -> (u16, Value) {
+        match self {
+            ApiFault::ServerError => status_failure(500, "InternalError"),
+            ApiFault::Throttled => status_failure(429, "TooManyRequests"),
+        }
+    }
 }
 
 /// Two independently seeded 64-bit hashers combined into a 128-bit digest.
@@ -289,8 +311,28 @@ pub(crate) fn clean_for_oracle(
     managed_classes: &BTreeSet<String>,
     recovery_evidence: &BTreeSet<ObjKey>,
 ) -> BTreeMap<ObjKey, Arc<Value>> {
+    // Objects that Kubernetes derives from our outputs (the EndpointSlice of
+    // the dataplane Service) go with them.
+    let dropped_uids: BTreeSet<&str> = objects
+        .iter()
+        .filter(|(key, obj)| is_provisioned(obj) && !recovery_evidence.contains(*key))
+        .filter_map(|(_, obj)| obj["metadata"]["uid"].as_str())
+        .collect();
     let mut out = BTreeMap::new();
     for (key, obj) in objects {
+        let derived = obj["metadata"]["ownerReferences"]
+            .as_array()
+            .is_some_and(|refs| {
+                !refs.is_empty()
+                    && refs.iter().all(|r| {
+                        r["uid"]
+                            .as_str()
+                            .is_some_and(|uid| dropped_uids.contains(uid))
+                    })
+            });
+        if derived && !is_provisioned(obj) {
+            continue;
+        }
         if is_provisioned(obj) {
             if recovery_evidence.contains(key) {
                 let mut evidence = serde_json::Map::new();
@@ -619,6 +661,9 @@ impl Cluster {
         path: &str,
         body: &[u8],
     ) -> (u16, Value) {
+        if let Some(fault) = self.fault.take() {
+            return fault.response();
+        }
         let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         let rest = match segs.as_slice() {
             ["api", _, rest @ ..] => rest,
@@ -713,11 +758,14 @@ pub(crate) fn client_for(slot: Arc<Mutex<Cluster>>) -> kube::Client {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .handle(&method, &path, &body);
+            let mut response = http::Response::builder()
+                .status(code)
+                .header("content-type", "application/json");
+            if code == 429 {
+                response = response.header("retry-after", "1");
+            }
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                http::Response::builder()
-                    .status(code)
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&val)?))?,
+                response.body(Body::from(serde_json::to_vec(&val)?))?,
             )
         }
     });
