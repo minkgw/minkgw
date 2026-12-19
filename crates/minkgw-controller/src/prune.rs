@@ -719,15 +719,20 @@ mod tests {
     }
 
     /// #64: periodic prune must clear `store.endpoints` (even for slices
-    /// without Pod `targetRef`s) alongside `service_ready_pods`.
+    /// without Pod `targetRef`s) alongside `service_ready_pods`, and wake any
+    /// Gateway whose dataplane Service lost its last ready endpoint even when
+    /// no watch delete event arrived.
     #[test]
     fn prune_evicts_stale_endpointslice_endpoints() {
+        use crate::gateway_types::{Gateway, GatewaySpec};
         use crate::reconcilers::endpointslice::reconcile_endpointslice_inner;
-        use crate::store::ServiceKey;
+        use crate::store::{Event, NamespacedName, ServiceKey};
+        use crate::triggers::gateways_for;
         use k8s_openapi::api::discovery::v1::{
             Endpoint, EndpointConditions, EndpointPort, EndpointSlice,
         };
         use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+        use kube::runtime::reflector::ObjectRef;
         use std::collections::BTreeMap;
 
         let store = ConfigStore::new();
@@ -735,13 +740,13 @@ mod tests {
         let readers = writers.prune_readers(&syncs);
         writers.mark_all_ready();
 
-        let eps = EndpointSlice {
+        let mk_slice = |ns: &str, name: &str, svc: &str, addr: &str| EndpointSlice {
             metadata: ObjectMeta {
-                name: Some("stale-eps".into()),
-                namespace: Some("apps".into()),
+                name: Some(name.into()),
+                namespace: Some(ns.into()),
                 labels: Some(BTreeMap::from([(
                     "kubernetes.io/service-name".into(),
-                    "backend".into(),
+                    svc.into(),
                 )])),
                 ..Default::default()
             },
@@ -751,7 +756,7 @@ mod tests {
                 ..Default::default()
             }]),
             endpoints: Some(vec![Endpoint {
-                addresses: vec!["10.0.0.1".into()],
+                addresses: vec![addr.into()],
                 conditions: Some(EndpointConditions {
                     ready: Some(true),
                     ..Default::default()
@@ -759,17 +764,72 @@ mod tests {
                 ..Default::default()
             }]),
         };
-        reconcile_endpointslice_inner(&eps, &store).unwrap();
-        let svc_key = ServiceKey {
+
+        let backend_eps = mk_slice("apps", "stale-eps", "backend", "10.0.0.1");
+        let gw_eps = mk_slice("infra", "minkgw-gw-eps", "minkgw-gw", "10.0.0.2");
+        let gw_key = NamespacedName {
+            namespace: "infra".into(),
+            name: "gw".into(),
+        };
+        store
+            .gateway_dataplane_service
+            .insert(gw_key.clone(), ("infra".into(), "minkgw-gw".into()));
+        let gw_obj = Arc::new(Gateway {
+            metadata: ObjectMeta {
+                name: Some("gw".into()),
+                namespace: Some("infra".into()),
+                ..Default::default()
+            },
+            spec: GatewaySpec {
+                gateway_class_name: "minkgw".into(),
+                listeners: vec![],
+                addresses: vec![],
+                infrastructure: None,
+                allowed_listeners: None,
+                tls: None,
+            },
+            status: None,
+        });
+
+        reconcile_endpointslice_inner(&backend_eps, &store).unwrap();
+        reconcile_endpointslice_inner(&gw_eps, &store).unwrap();
+        let backend_key = ServiceKey {
             namespace: "apps".into(),
             name: "backend".into(),
             port: 8080,
         };
-        assert!(store.endpoints.contains_key(&svc_key));
+        let gw_svc_key = ServiceKey {
+            namespace: "infra".into(),
+            name: "minkgw-gw".into(),
+            port: 8080,
+        };
+        assert!(store.endpoints.contains_key(&backend_key));
+        assert!(store.endpoints.contains_key(&gw_svc_key));
 
-        assert_eq!(readers.prune(&store), 1);
-        assert!(!store.endpoints.contains_key(&svc_key));
+        // Subscribe after initial populate so we observe only events emitted by prune
+        // (with no watch delete arriving for either slice).
+        let (_, mut events) = store.subscribe_sequenced_events();
+        assert_eq!(readers.prune(&store), 2);
+        assert!(!store.endpoints.contains_key(&backend_key));
+        assert!(!store.endpoints.contains_key(&gw_svc_key));
         assert!(store.endpointslice_service.is_empty());
+
+        let mut emitted = Vec::new();
+        while let Ok((_, ev)) = events.try_recv() {
+            emitted.push(ev);
+        }
+        assert!(
+            emitted.contains(&Event::Programmed(gw_key.clone())),
+            "pruning a dataplane Service's last ready slice must emit Event::Programmed: {emitted:?}"
+        );
+        let woken_gws: Vec<ObjectRef<Gateway>> = emitted
+            .iter()
+            .flat_map(|ev| gateways_for(ev, std::slice::from_ref(&gw_obj), &store))
+            .collect();
+        assert!(
+            woken_gws.contains(&ObjectRef::<Gateway>::new("gw").within("infra")),
+            "prune must wake the Gateway whose dataplane lost its last ready endpoint: {woken_gws:?}"
+        );
     }
 
     #[tokio::test]

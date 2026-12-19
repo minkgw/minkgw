@@ -114,7 +114,8 @@ pub fn reconcile_service_inner(svc: &Service, store: &ConfigStore) -> Result<(),
         }
     });
 
-    if snapshot(store, namespace, name) != before {
+    let endpoints_restored = store.republish_service_endpoints(namespace, name);
+    if snapshot(store, namespace, name) != before || endpoints_restored {
         store.notify_change();
         store.publish(Event::Service(NamespacedName {
             namespace: namespace.to_string(),
@@ -147,7 +148,10 @@ fn snapshot(
     v
 }
 
-/// Drop a Service's port mappings (deleted); routes naming it re-run.
+/// Drop a Service's port mappings and published endpoints (deleted); routes
+/// naming it re-run. Live EndpointSlice contributions remain tracked in
+/// `service_slice_endpoints` so a recreated selectorless Service whose manual
+/// EndpointSlice survived deletion rebuilds its backends immediately.
 pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
     let mine = |key: &ServiceKey| key.namespace == namespace && key.name == name;
     let before = store.service_port_map.len()
@@ -160,16 +164,7 @@ pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
         + store.service_app_protocols.len()
         + store.service_port_names.len()
         < before;
-    let svc_key = (namespace.to_string(), name.to_string());
-    let pods_removed = store.service_ready_pods.remove(&svc_key).is_some();
-    let slice_endpoints_removed = store.service_slice_endpoints.remove(&svc_key).is_some();
-    let endpoints_before = store.endpoints.len();
-    store.endpoints.retain(|k, _| !mine(k));
-    let endpoints_removed = store.endpoints.len() < endpoints_before || slice_endpoints_removed;
-    store.endpointslice_service.retain(|_, svc| svc != &svc_key);
-    if pods_removed {
-        store.refresh_policy_pending_pods();
-    }
+    let endpoints_removed = store.clear_published_service_endpoints(namespace, name);
     if removed || endpoints_removed {
         store.notify_change();
     }
@@ -182,7 +177,7 @@ pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
             name: name.to_string(),
         }));
     }
-    removed || pods_removed || endpoints_removed
+    removed || endpoints_removed
 }
 
 /// Main reconcile function for Service resources.
@@ -569,7 +564,14 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(forget(&store, "default", "backend"));
         assert!(!store.endpoints.contains_key(&key));
-        assert!(store.endpointslice_service.is_empty());
+        // Live EndpointSlice state stays tracked until the slice itself is
+        // deleted/pruned so a recreated selectorless Service can rebuild its
+        // endpoints immediately without an intervening slice event.
+        assert!(
+            store
+                .endpointslice_service
+                .contains_key(&("default".into(), "backend-eps".into()))
+        );
         assert!(store.dirty.load(std::sync::atomic::Ordering::SeqCst));
         let mut emitted = Vec::new();
         while let Ok((_, ev)) = events.try_recv() {
@@ -582,5 +584,136 @@ mod tests {
             })),
             "forget must publish Event::Service when endpoints were removed: {emitted:?}"
         );
+        // Deleting/pruning the slice afterward removes its live tracking cleanly.
+        assert!(store.evict_endpointslice("default", "backend-eps"));
+        assert!(store.endpointslice_service.is_empty());
+        assert!(store.service_slice_endpoints.is_empty());
+    }
+
+    /// Recreating a selectorless Service whose manual EndpointSlice (linked by
+    /// label, no ownerReference) survived Service deletion must rebuild
+    /// `store.endpoints` immediately without an intervening EndpointSlice event.
+    #[test]
+    fn delete_and_recreate_selectorless_service_rebuilds_endpoints_without_slice_event() {
+        use crate::reconcilers::endpointslice::reconcile_endpointslice_inner;
+        use crate::store::{Event, NamespacedName};
+        use k8s_openapi::api::discovery::v1::{
+            Endpoint, EndpointConditions, EndpointPort, EndpointSlice,
+        };
+        use std::sync::atomic::Ordering;
+
+        let store = make_store();
+        let (_, mut events) = store.subscribe_sequenced_events();
+
+        let svc = make_service(
+            "manual",
+            "default",
+            vec![ServicePort {
+                port: 80,
+                target_port: Some(IntOrString::Int(8080)),
+                ..Default::default()
+            }],
+        );
+        let manual_slice = EndpointSlice {
+            metadata: ObjectMeta {
+                name: Some("manual-eps".into()),
+                namespace: Some("default".into()),
+                labels: Some(std::collections::BTreeMap::from([(
+                    "kubernetes.io/service-name".into(),
+                    "manual".into(),
+                )])),
+                ..Default::default()
+            },
+            address_type: "IPv4".into(),
+            ports: Some(vec![EndpointPort {
+                port: Some(8080),
+                ..Default::default()
+            }]),
+            endpoints: Some(vec![Endpoint {
+                addresses: vec!["10.0.0.9".into()],
+                conditions: Some(EndpointConditions {
+                    ready: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+        };
+
+        reconcile_service_inner(&svc, &store).unwrap();
+        reconcile_endpointslice_inner(&manual_slice, &store).unwrap();
+        let ep_key = ServiceKey {
+            namespace: "default".into(),
+            name: "manual".into(),
+            port: 8080,
+        };
+        assert_eq!(store.endpoints.get(&ep_key).unwrap().len(), 1);
+
+        // Delete the Service: published endpoints and port mappings clear,
+        // while the surviving manual EndpointSlice stays tracked.
+        assert!(forget(&store, "default", "manual"));
+        assert!(!store.endpoints.contains_key(&ep_key));
+        assert!(store.service_port_map.is_empty());
+
+        while events.try_recv().is_ok() {}
+        store.dirty.store(false, Ordering::SeqCst);
+
+        // Recreate the Service with NO intervening EndpointSlice event.
+        reconcile_service_inner(&svc, &store).unwrap();
+        let restored = store
+            .endpoints
+            .get(&ep_key)
+            .expect("recreating selectorless Service must rebuild endpoints from surviving slice")
+            .clone();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].address, "10.0.0.9");
+        assert_eq!(restored[0].port, 8080);
+        assert!(store.dirty.load(Ordering::SeqCst));
+        let mut emitted = Vec::new();
+        while let Ok((_, ev)) = events.try_recv() {
+            emitted.push(ev);
+        }
+        assert!(emitted.contains(&Event::Service(NamespacedName {
+            namespace: "default".into(),
+            name: "manual".into(),
+        })));
+
+        // Portless headless selectorless Service delete -> recreate also
+        // restores published endpoints and emits notify_change + Event::Service.
+        let headless = Service {
+            metadata: ObjectMeta {
+                name: Some("manual".into()),
+                namespace: Some("default".into()),
+                ..Default::default()
+            },
+            spec: Some(ServiceSpec {
+                cluster_ip: Some("None".into()),
+                ports: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(forget(&store, "default", "manual"));
+        assert!(!store.endpoints.contains_key(&ep_key));
+        while events.try_recv().is_ok() {}
+        store.dirty.store(false, Ordering::SeqCst);
+
+        reconcile_service_inner(&headless, &store).unwrap();
+        assert_eq!(
+            store
+                .endpoints
+                .get(&ep_key)
+                .expect("portless headless Service recreate must rebuild endpoints")
+                .len(),
+            1
+        );
+        assert!(store.dirty.load(Ordering::SeqCst));
+        let mut emitted = Vec::new();
+        while let Ok((_, ev)) = events.try_recv() {
+            emitted.push(ev);
+        }
+        assert!(emitted.contains(&Event::Service(NamespacedName {
+            namespace: "default".into(),
+            name: "manual".into(),
+        })));
     }
 }

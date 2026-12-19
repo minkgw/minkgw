@@ -388,7 +388,7 @@ A new scenario supplies the objects of its world, its user actions, and the kind
 | **Reconcile entry point** | The closure passed to the controller | The step under test. |
 | **Spec filter** | `spec_controller` for Gateway API kinds, `controller` for core kinds | Decides which watch events are dropped. A wrong choice silently hides data changes of core kinds. |
 | **Owned kinds** | `Controller::owns` (a Gateway owns its Service and Deployment) | A change to an owned object wakes the owner. |
-| **Extra watches** | `Controller::reconcile_on` with `registry::watch_cache_then` (#66) | Some wake-ups never pass through the event bus. An EndpointSlice publishes no store event and wakes a Gateway only through its watch mapper. Rotation of the gRPC TLS source Secret is wired only in the Gateway's Secret watch. `watch_cache_then` caches on `Apply`/`InitApply` and evicts on `Delete` before enqueueing dependents. |
+| **Extra watches** | `Controller::reconcile_on` with `registry::watch_cache_then` (#66) | Some wake-ups never pass through the event bus. Normal EndpointSlice updates wake a Gateway through its watch mapper (with store events reserved for eviction/prune or relabel readiness flips and effective Service existence changes). Rotation of the gRPC TLS source Secret is wired only in the Gateway's Secret watch. `watch_cache_then` caches on `Apply`/`InitApply` and evicts on `Delete` before enqueueing dependents. |
 | **Trigger function** | `triggers::*_for` | Maps store events to keys. |
 | **Eviction hook** | The "object gone" closure | Must be the same code that the `deletionTimestamp` branch and the prune use. |
 
