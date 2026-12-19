@@ -8,7 +8,9 @@ use std::hash::Hash;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use dashmap::DashMap;
 use k8s_openapi::api::core::v1::Service;
+use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::Resource;
 use kube::runtime::controller::Action;
 use kube::runtime::reflector::ObjectRef;
@@ -20,13 +22,17 @@ use crate::gateway_types::{Gateway, TCPRoute};
 use crate::reconcilers::provisioner::DataplaneTemplate;
 use crate::reconcilers::{self, ReconcileContext, ReconcileError};
 use crate::store::{ConfigStore, Event, NamespacedName, RouteKind};
-use crate::triggers::{gateways_for, routes_for};
+use crate::test_support::{TestWriters, mark_writer_ready};
+use crate::triggers::{gateways_for, gateways_for_endpointslice, routes_for};
 
 pub(crate) type ReconcileFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Action, ReconcileError>> + 'a>>;
 
 /// A `triggers::*_for` function: store event and reflector cache to keys.
 pub(crate) type TriggerFn<K> = fn(&Event, &[Arc<K>], &ConfigStore) -> Vec<Key>;
+
+/// A lazy read of the Gateway controller's reflector.
+pub(crate) type LoadGateways<'a> = dyn Fn() -> Vec<Arc<Gateway>> + 'a;
 
 /// How one kind is wired in `main.rs`.
 pub(crate) struct Descriptor<K: 'static> {
@@ -43,18 +49,39 @@ pub(crate) struct Descriptor<K: 'static> {
         for<'a> fn(Arc<K>, Arc<ReconcileContext>, &'a DataplaneTemplate) -> ReconcileFuture<'a>,
     /// The "object gone" hook of `registry` (run on `ObjectNotFound`).
     pub(crate) gone: fn(&ConfigStore, &Key),
+    /// What `PruneReaders::prune` reads for this kind, or `None` if it never
+    /// looks at the kind.
+    pub(crate) pruned: Option<Pruned<K>>,
+    /// Another controller's `watches` on this kind through
+    /// `registry::cache_then`, or `None`.
+    pub(crate) cache_then: Option<CacheThen<K>>,
+}
+
+/// `Controller::watches(api, cache_then(store, cache, dependents))` on the
+/// Gateway controller: every watch event of the kind first runs the owning
+/// reconciler's store update, then wakes the Gateways `dependents` names.
+pub(crate) struct CacheThen<K: 'static> {
+    pub(crate) cache: fn(&K, &ConfigStore) -> Result<(), ReconcileError>,
+    pub(crate) dependents: fn(&K, &LoadGateways<'_>) -> Vec<Key>,
+}
+
+/// One kind's part in `PruneReaders::prune`.
+pub(crate) struct Pruned<K: 'static> {
+    /// The keys of the store map that prune checks against the reflector.
+    pub(crate) stored: fn(&ConfigStore) -> Vec<Key>,
+    /// Load the kind's reflector, ready, with these objects.
+    pub(crate) fill: fn(&mut TestWriters, &[K]),
 }
 
 /// What `kube-runtime` and the event bus hold for one controller apart from
 /// its reflector cache: the keys waiting for a reconcile, timed requeues not
-/// yet due, store events not yet mapped, and what `registry::spec_changes`
-/// last saw per object.
+/// yet due, and store events not yet mapped. Spec-change / status-echo state
+/// lives in [`ConfigStore::status_watch_gate`], shared with production.
 #[derive(Clone, Default)]
 pub(crate) struct Sched {
     pub(crate) queue: BTreeSet<Key>,
     pub(crate) timers: BTreeSet<Key>,
     pub(crate) pending: VecDeque<Event>,
-    pub(crate) seen: BTreeMap<Key, u64>,
 }
 
 /// One kind's controller in the model, independent of its Rust type.
@@ -66,7 +93,7 @@ pub(crate) trait ModelKind {
     fn is_cached(&self, key: &Key) -> bool;
     /// A watch event reaches the reflector, then (if it is a change a
     /// reconcile can observe) the scheduler.
-    fn deliver(&mut self, key: Key, obj: Option<Arc<Value>>);
+    fn deliver(&mut self, key: Key, obj: Option<Arc<Value>>, store: &ConfigStore);
     /// The owners a watch event for `key` wakes: from the cached object, or
     /// from the event's object when nothing is cached yet.
     fn owners(&self, key: &Key, obj: Option<&Arc<Value>>) -> Vec<(Kind, Key)>;
@@ -82,6 +109,23 @@ pub(crate) trait ModelKind {
         template: &DataplaneTemplate,
     ) -> Option<Result<Action, ReconcileError>>;
     fn gone(&self, store: &ConfigStore, key: &Key);
+    /// Whether prune would remove a store entry of this kind: one whose
+    /// object is not in the reflector cache.
+    fn has_stale(&self, store: &ConfigStore) -> bool;
+    /// Give prune's reflector for this kind the cached objects.
+    fn fill_prune_reader(&self, writers: &mut TestWriters);
+    /// Run the kind's `cache_then` mapper for a watch event of `key` (on a
+    /// delete, for the last object delivered), returning the Gateways it
+    /// wakes. Must run before [`Self::deliver`].
+    fn cache_then(
+        &self,
+        key: &Key,
+        obj: Option<&Arc<Value>>,
+        store: &ConfigStore,
+        gateways: &LoadGateways<'_>,
+    ) -> Vec<Key>;
+    /// The cached objects, as the API server sent them.
+    fn cached(&self) -> Vec<Arc<Value>>;
     fn collect_rvs(&self, out: &mut HashMap<ObjKey, Vec<u64>>);
     fn hash_into(&self, rv_ranks: &HashMap<ObjKey, Vec<u64>>, h: &mut TwinHasher);
 }
@@ -100,7 +144,7 @@ impl<K: 'static> KindModel<K> {
 
 impl<K> ModelKind for KindModel<K>
 where
-    K: Resource<DynamicType = ()> + DeserializeOwned + 'static,
+    K: Resource<DynamicType = ()> + DeserializeOwned + Clone + 'static,
 {
     fn fork(&self) -> Box<dyn ModelKind> {
         Box::new(Self {
@@ -126,20 +170,26 @@ where
         self.cache.contains_key(key)
     }
 
-    fn deliver(&mut self, key: Key, obj: Option<Arc<Value>>) {
+    fn deliver(&mut self, key: Key, obj: Option<Arc<Value>>, store: &ConfigStore) {
         match obj {
             Some(obj) => {
                 let typed: K = serde_json::from_value((*obj).clone()).expect("object deserializes");
-                let spec_key = crate::registry::spec_change_key(&typed);
+                let enqueue = if self.desc.spec_filter {
+                    store.observe_spec_watch_apply(&typed)
+                } else {
+                    true
+                };
                 self.cache.insert(key.clone(), (Arc::new(typed), obj));
-                let changed = self.sched.seen.insert(key.clone(), spec_key) != Some(spec_key);
-                if changed || !self.desc.spec_filter {
+                if enqueue {
                     self.sched.queue.insert(key);
                 }
             }
             None => {
-                self.cache.remove(&key);
-                self.sched.seen.remove(&key);
+                if let Some((prev, _)) = self.cache.remove(&key)
+                    && self.desc.spec_filter
+                {
+                    store.observe_spec_watch_delete(prev.as_ref());
+                }
                 self.sched.queue.insert(key);
             }
         }
@@ -194,6 +244,56 @@ where
         (self.desc.gone)(store, key);
     }
 
+    fn has_stale(&self, store: &ConfigStore) -> bool {
+        self.desc.pruned.as_ref().is_some_and(|pruned| {
+            (pruned.stored)(store)
+                .iter()
+                .any(|key| !self.cache.contains_key(key))
+        })
+    }
+
+    fn fill_prune_reader(&self, writers: &mut TestWriters) {
+        if let Some(pruned) = &self.desc.pruned {
+            let objects: Vec<K> = self.cache.values().map(|(o, _)| (**o).clone()).collect();
+            (pruned.fill)(writers, &objects);
+        }
+    }
+
+    fn cache_then(
+        &self,
+        key: &Key,
+        obj: Option<&Arc<Value>>,
+        store: &ConfigStore,
+        gateways: &LoadGateways<'_>,
+    ) -> Vec<Key> {
+        let Some(mapper) = &self.desc.cache_then else {
+            return Vec::new();
+        };
+        let typed: Option<Arc<K>> = match obj {
+            Some(obj) => {
+                let typed =
+                    Arc::new(serde_json::from_value((**obj).clone()).expect("object deserializes"));
+                // `cache_then_events` ignores the store update's only failure, missing metadata.
+                let _ = (mapper.cache)(&typed, store);
+                Some(typed)
+            }
+            None => {
+                // Production `watch_cache_then` evicts on `Event::Delete` rather than
+                // re-caching the deleted object (#66).
+                (self.desc.gone)(store, key);
+                self.cache.get(key).map(|(o, _)| Arc::clone(o))
+            }
+        };
+        let Some(typed) = typed else {
+            return Vec::new();
+        };
+        (mapper.dependents)(&typed, gateways)
+    }
+
+    fn cached(&self) -> Vec<Arc<Value>> {
+        self.cache.values().map(|(_, v)| Arc::clone(v)).collect()
+    }
+
     fn collect_rvs(&self, out: &mut HashMap<ObjKey, Vec<u64>>) {
         for (key, (_, source)) in &self.cache {
             record_rv(out, &self.obj_key(key), extract_rv(source));
@@ -217,7 +317,6 @@ where
         self.sched.timers.hash(h);
         let _ =
             std::fmt::Write::write_fmt(&mut HashFmt(h), format_args!("{:?}", self.sched.pending));
-        self.sched.seen.hash(h);
     }
 }
 
@@ -226,6 +325,12 @@ where
     K: Resource<DynamicType = ()>,
 {
     (r.namespace.unwrap_or_default(), r.name)
+}
+
+fn keys<V>(map: &DashMap<NamespacedName, V>) -> Vec<Key> {
+    map.iter()
+        .map(|e| (e.key().namespace.clone(), e.key().name.clone()))
+        .collect()
 }
 
 fn nn(key: &Key) -> NamespacedName {
@@ -277,6 +382,11 @@ static GATEWAY: Descriptor<Gateway> = Descriptor {
     gone: |store, key| {
         store.evict_gateway(&nn(key));
     },
+    pruned: Some(Pruned {
+        stored: |store| keys(&store.gateways),
+        fill: |writers, objects| mark_writer_ready(&mut writers.gateway, objects),
+    }),
+    cache_then: None,
 };
 
 static TCP_ROUTE: Descriptor<TCPRoute> = Descriptor {
@@ -288,6 +398,11 @@ static TCP_ROUTE: Descriptor<TCPRoute> = Descriptor {
     gone: |store, key| {
         reconcilers::remove_route(store, &store.tcp_routes, RouteKind::Tcp, &nn(key));
     },
+    pruned: Some(Pruned {
+        stored: |store| keys(&store.tcp_routes),
+        fill: |writers, objects| mark_writer_ready(&mut writers.tcp_route, objects),
+    }),
+    cache_then: None,
 };
 
 static SERVICE: Descriptor<Service> = Descriptor {
@@ -300,11 +415,55 @@ static SERVICE: Descriptor<Service> = Descriptor {
     gone: |store, key| {
         reconcilers::service::forget(store, &key.0, &key.1);
     },
+    // `PruneReaders` has no Service reflector: only the eviction hook
+    // forgets Service state.
+    pruned: None,
+    cache_then: None,
+};
+
+fn reconcile_endpoint_slice<'a>(
+    eps: Arc<EndpointSlice>,
+    ctx: Arc<ReconcileContext>,
+    _: &'a DataplaneTemplate,
+) -> ReconcileFuture<'a> {
+    Box::pin(reconcilers::endpointslice::reconcile_endpointslice(
+        eps, ctx,
+    ))
+}
+
+static ENDPOINT_SLICE: Descriptor<EndpointSlice> = Descriptor {
+    resource: "endpointslices",
+    spec_filter: false,
+    wakes_owners: &[],
+    triggers: None,
+    reconcile: reconcile_endpoint_slice,
+    gone: |store, key| {
+        store.evict_endpointslice(&key.0, &key.1);
+    },
+    pruned: Some(Pruned {
+        stored: |store| {
+            store
+                .endpointslice_service
+                .iter()
+                .map(|e| e.key().clone())
+                .collect()
+        },
+        fill: |writers, objects| mark_writer_ready(&mut writers.endpoint_slice, objects),
+    }),
+    cache_then: Some(CacheThen {
+        cache: reconcilers::endpointslice::reconcile_endpointslice_inner,
+        dependents: |eps, gateways| {
+            gateways_for_endpointslice(eps, gateways)
+                .into_iter()
+                .map(key_of)
+                .collect()
+        },
+    }),
 };
 
 fn model<K>(desc: &'static Descriptor<K>) -> Box<dyn ModelKind>
 where
-    K: Resource<DynamicType = ()> + DeserializeOwned + 'static,
+    K: Resource<DynamicType = ()> + DeserializeOwned + Clone + 'static,
 {
     Box::new(KindModel {
         desc,
@@ -318,6 +477,7 @@ pub(crate) fn new_model(kind: Kind) -> Box<dyn ModelKind> {
     match kind {
         Kind::Gateway => model(&GATEWAY),
         Kind::TcpRoute => model(&TCP_ROUTE),
+        Kind::EndpointSlice => model(&ENDPOINT_SLICE),
         Kind::Service => model(&SERVICE),
     }
 }

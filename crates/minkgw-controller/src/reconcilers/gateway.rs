@@ -2134,6 +2134,7 @@ pub(crate) async fn reconcile_gateway_with_template(
         addresses_changed || crate::esr_model::mutations::force_gateway_status_rewrite();
 
     let api: Api<Gateway> = Api::namespaced(ctx.client.clone(), namespace);
+    let mut status_stale = false;
     if attached_routes_changed || addresses_changed {
         log::info!(
             "Gateway {}/{}: patching status (attached_routes_changed={}, addresses_changed={})",
@@ -2149,11 +2150,14 @@ pub(crate) async fn reconcile_gateway_with_template(
         )
         .await
         {
-            Ok(_) => log::info!(
-                "Gateway {}/{}: status patched successfully",
-                namespace,
-                name
-            ),
+            Ok(updated) => {
+                ctx.store.note_status_written(&updated);
+                log::info!(
+                    "Gateway {}/{}: status patched successfully",
+                    namespace,
+                    name
+                );
+            }
             Err(e) => {
                 log::error!("Gateway {}/{}: status patch FAILED: {}", namespace, name, e);
                 return Err(e.into());
@@ -2174,11 +2178,17 @@ pub(crate) async fn reconcile_gateway_with_template(
         )
         .await
         {
-            Ok(_) => log::info!(
-                "Gateway {}/{}: status patched successfully",
-                namespace,
-                name
-            ),
+            Ok(Some(updated)) => {
+                ctx.store.note_status_written(&updated);
+                log::info!(
+                    "Gateway {}/{}: status patched successfully",
+                    namespace,
+                    name
+                );
+            }
+            Ok(None) => {
+                status_stale = ctx.store.note_status_unchanged(gw.as_ref());
+            }
             Err(e) => {
                 log::error!("Gateway {}/{}: status patch FAILED: {}", namespace, name, e);
                 return Err(e.into());
@@ -2190,6 +2200,7 @@ pub(crate) async fn reconcile_gateway_with_template(
             namespace,
             name
         );
+        status_stale = ctx.store.note_status_unchanged(gw.as_ref());
     }
 
     emit_policy_warning_events(&ctx.client, &audit.warning_events).await;
@@ -2200,7 +2211,9 @@ pub(crate) async fn reconcile_gateway_with_template(
     // see `triggers::gateways_for`. Two cases without an immediate Gateway event:
     // kube-proxy programming the ClusterIP (polls while withheld) and external
     // static IP contention (exponential backoff in addition to Service events).
-    if addresses_withheld {
+    if status_stale {
+        Ok(Action::requeue(std::time::Duration::ZERO))
+    } else if addresses_withheld {
         Ok(Action::requeue(ADDRESS_PROBE_INTERVAL))
     } else if let Some(delay) = deferred_requeue {
         Ok(Action::requeue(delay))
@@ -5568,7 +5581,20 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             );
         }
 
-        // 4. Gen 3 drops denied port 82 while keeping 10.96.0.44 -> recovers immediately during backoff!
+        // 4. EndpointSlice for the replacement Service becomes ready (service::forget
+        //    at step 3 evicted the old Service's endpoints, #64), and Gen 3 drops
+        //    denied port 82 while keeping 10.96.0.44 -> recovers immediately during backoff!
+        store.endpoints.insert(
+            ServiceKey {
+                namespace: "infra".into(),
+                name: expected_svc_name.clone(),
+                port: 80,
+            },
+            vec![BackendEndpoint {
+                address: "10.0.0.5".into(),
+                port: 80,
+            }],
+        );
         let act3 = reconcile_gateway_with_template(
             mk_gw(3, "10.96.0.44", &[80, 81], Some(gen2_status)),
             Arc::clone(&ctx),

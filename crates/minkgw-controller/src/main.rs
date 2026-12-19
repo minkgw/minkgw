@@ -35,21 +35,21 @@ use minkgw_controller::reconcilers::{
     tls_route::reconcile_tls_route,
 };
 use minkgw_controller::registry::{
-    self, ControllerSync, cache_then, controller, spawn_shutdown, spawn_with_sync_shutdown,
-    spec_controller,
+    self, ControllerSync, controller, evict_by_key, spawn_shutdown, spawn_with_sync_shutdown,
+    spec_controller, watch_cache_then,
 };
 use minkgw_controller::shutdown::{
     LeaderRuntime, LeaderShutdown, ThreadDrain, wait_for_comp_exit, wait_for_grpc_exit,
     wait_for_leader_lost,
 };
-use minkgw_controller::store::{self, ConfigStore, Event, NamespacedName, RouteKind};
+use minkgw_controller::store::{self, ConfigStore, NamespacedName, RouteKind};
 use minkgw_controller::tls::GrpcTlsPaths;
 use minkgw_controller::tls_policy;
 use minkgw_controller::triggers::{
     RouteRefs, backend_tls_policies_for, backend_tls_policy_references_ca_config_map,
     gateway_class_references_config_map, gateway_classes_for, gateway_references_ca_config_map,
     gateway_references_client_cert_secret, gateway_references_listener_cert_secret, gateways_for,
-    listener_sets_for, on_events_tracked, routes_for,
+    gateways_for_endpointslice, listener_sets_for, on_events_tracked, routes_for,
 };
 use minkgw_types::proto::minkgw::config::v1::config_distribution_server::ConfigDistributionServer;
 use minkgw_types::*;
@@ -203,9 +203,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // map the event to their objects. Kubernetes `watches` remain only where
     // the dependency is a Kubernetes object we do not otherwise reconcile in
     // order (ConfigMap, Secret, the dataplane's EndpointSlice), wrapped in
-    // `cache_then` so the cache is written before the dependent runs.
+    // `watch_cache_then` so apply caches and delete evicts before the dependent runs.
     let lkg_ns = tls_policy::controller_namespace();
-    let (gc_ctrl, gc_ready) = spec_controller::<GatewayClass>(&client);
+    let (gc_ctrl, gc_ready) = spec_controller::<GatewayClass>(&client, &ctx.store);
     let gc_reader_for_cm = gc_ctrl.store();
     let gc_reader_for_secret = gc_ctrl.store();
     let gc_reader_for_events = gc_ctrl.store();
@@ -215,10 +215,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gc_lkg_ns_events = lkg_ns.clone();
     let gc_lkg_ns_gone = lkg_ns.clone();
     let gc_ctrl = gc_ctrl
-        .watches(
+        .reconcile_on(watch_cache_then(
             Api::<ConfigMap>::all(client.clone()),
-            Default::default(),
-            cache_then(ctx.store.clone(), reconcile_configmap_inner, move |cm| {
+            ctx.store.clone(),
+            reconcile_configmap_inner,
+            |cm, store| evict_by_key(cm, |k| store.evict_config_map(k)),
+            move |cm| {
                 let (Some(ns), Some(name)) = (
                     cm.metadata.namespace.as_deref(),
                     cm.metadata.name.as_deref(),
@@ -231,12 +233,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .filter(|gc| gateway_class_references_config_map(gc, ns, name))
                     .map(|gc| ObjectRef::from_obj(gc.as_ref()))
                     .collect::<Vec<_>>()
-            }),
-        )
-        .watches(
+            },
+        ))
+        .reconcile_on(watch_cache_then(
             Api::<Secret>::namespaced(client.clone(), &lkg_ns),
-            Default::default(),
-            cache_then(ctx.store.clone(), reconcile_secret_inner, move |sec| {
+            ctx.store.clone(),
+            reconcile_secret_inner,
+            |sec, store| evict_by_key(sec, |k| store.evict_secret(k)),
+            move |sec| {
                 if sec.metadata.namespace.as_deref() != Some(gc_lkg_ns_secret.as_str())
                     || sec.metadata.name.as_deref() != Some(tls_policy::LKG_SECRET_NAME)
                 {
@@ -251,8 +255,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .iter()
                     .map(|gc| ObjectRef::from_obj(gc.as_ref()))
                     .collect::<Vec<_>>()
-            }),
-        )
+            },
+        ))
         .reconcile_on(on_events_tracked(
             &ctx.store,
             gc_reader_for_events,
@@ -279,7 +283,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // dataplane Service (address publication); everything else (class, routes,
     // ListenerSets, Programmed acks, ReferenceGrants, Namespace labels) arrives
     // as store events.
-    let (gw_ctrl, gw_ready) = spec_controller::<Gateway>(&client);
+    let (gw_ctrl, gw_ready) = spec_controller::<Gateway>(&client, &ctx.store);
     let gw_ctrl = gw_ctrl
         .owns(Api::<Service>::all(client.clone()), Default::default())
         .owns(
@@ -293,10 +297,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gw_sync = ControllerSync::new("Gateway", gw_reader_for_events.clone(), gw_ready, true);
     let gw_event_store = ctx.store.clone();
     let gw_ctrl = gw_ctrl
-        .watches(
+        .reconcile_on(watch_cache_then(
             Api::<k8s_openapi::api::core::v1::ConfigMap>::all(client.clone()),
-            Default::default(),
-            cache_then(ctx.store.clone(), reconcile_configmap_inner, move |cm| {
+            ctx.store.clone(),
+            reconcile_configmap_inner,
+            |cm, store| evict_by_key(cm, |k| store.evict_config_map(k)),
+            move |cm| {
                 let (Some(ns), Some(name)) = (
                     cm.metadata.namespace.as_deref(),
                     cm.metadata.name.as_deref(),
@@ -309,12 +315,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .filter(|gw| gateway_references_ca_config_map(gw, ns, name))
                     .map(|gw| ObjectRef::from_obj(gw.as_ref()))
                     .collect::<Vec<_>>()
-            }),
-        )
-        .watches(
+            },
+        ))
+        .reconcile_on(watch_cache_then(
             Api::<Secret>::all(client.clone()),
-            Default::default(),
-            cache_then(ctx.store.clone(), reconcile_secret_inner, move |secret| {
+            ctx.store.clone(),
+            reconcile_secret_inner,
+            |sec, store| evict_by_key(sec, |k| store.evict_secret(k)),
+            move |secret| {
                 let (Some(ns), Some(name)) = (
                     secret.metadata.namespace.as_deref(),
                     secret.metadata.name.as_deref(),
@@ -335,17 +343,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     })
                     .map(|gw| ObjectRef::from_obj(gw.as_ref()))
                     .collect::<Vec<_>>()
-            }),
-        )
-        .watches(
+            },
+        ))
+        .reconcile_on(watch_cache_then(
             Api::<EndpointSlice>::all(client.clone()),
-            Default::default(),
-            cache_then(
-                ctx.store.clone(),
-                reconcile_endpointslice_inner,
-                move |eps| gateways_for_endpointslice(eps, || gw_reader_for_eps.state()),
-            ),
-        )
+            ctx.store.clone(),
+            reconcile_endpointslice_inner,
+            |eps, store| {
+                eps.metadata.name.as_deref().is_some_and(|name| {
+                    store.evict_endpointslice(
+                        eps.metadata.namespace.as_deref().unwrap_or_default(),
+                        name,
+                    )
+                })
+            },
+            move |eps| gateways_for_endpointslice(eps, || gw_reader_for_eps.state()),
+        ))
         .reconcile_on(on_events_tracked(
             &ctx.store,
             gw_reader_for_events,
@@ -371,7 +384,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     leader_tasks.push(gw_handle);
 
-    let (ls_ctrl, ls_ready) = spec_controller::<ListenerSet>(&client);
+    let (ls_ctrl, ls_ready) = spec_controller::<ListenerSet>(&client, &ctx.store);
     let ls_event_reader = ls_ctrl.store();
     let ls_sync = ControllerSync::new("ListenerSet", ls_event_reader.clone(), ls_ready, true);
     let ls_ctrl = ls_ctrl.reconcile_on(on_events_tracked(
@@ -391,27 +404,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     namespace: ns.unwrap_or_default().to_string(),
                     name: name.to_string(),
                 };
-                tls_policy::TLS_POLICY_METRICS.clear_owner_noncompliant(
-                    "ListenerSet",
-                    &key.namespace,
-                    &key.name,
-                );
-                match store.remove_and_notify(&store.listener_sets, &key) {
-                    Some((_, gone)) => {
-                        if gone.accepted {
-                            let old_auth = store::auth_backend_names(&gone.listeners);
-                            if !old_auth.is_empty() {
-                                store.publish(Event::AuthBackends(old_auth));
-                            }
-                        }
-                        store.publish(Event::ListenerSet {
-                            key,
-                            parent: gone.parent_gateway,
-                        });
-                        true
-                    }
-                    None => false,
-                }
+                store.evict_listener_set(&key)
             },
         )),
         ls_sync.clone(),
@@ -492,7 +485,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         leader_shutdown.clone(),
     );
     leader_tasks.push(ns_handle);
-    let (rg_ctrl, rg_ready) = spec_controller::<ReferenceGrant>(&client);
+    let (rg_ctrl, rg_ready) = spec_controller::<ReferenceGrant>(&client, &ctx.store);
     let (rg_reader, rg_sync, rg_handle) = spawn_shutdown(
         "ReferenceGrant",
         rg_ctrl,
@@ -501,27 +494,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctx.clone(),
         Some(Arc::new(
             |store: &ConfigStore, ns: Option<&str>, name: &str| {
-                let namespace = ns.unwrap_or_default().to_string();
-                let key = NamespacedName {
-                    namespace: namespace.clone(),
+                store.evict_reference_grant(&NamespacedName {
+                    namespace: ns.unwrap_or_default().to_string(),
                     name: name.to_string(),
-                };
-                let removed = store
-                    .remove_and_notify(&store.reference_grants, &key)
-                    .is_some();
-                if removed {
-                    store.publish(Event::ReferenceGrant { namespace });
-                }
-                removed
+                })
             },
         )),
         leader_shutdown.clone(),
     );
     leader_tasks.push(rg_handle);
-    // EndpointSlices are keyed by their Service; the eviction hook only knows the
-    // slice name, so deleted slices are reconciled away by the periodic prune of
-    // `store.endpoints` against live Services (below) and by the reconciler
-    // storing an empty set when the slice reports none.
+    // EndpointSlices are tracked per slice via `endpointslice_service`, so
+    // deletion and periodic prune both evict the slice's ready pods and
+    // recompute its owning Service's `store.endpoints` (#64).
     let (eps_ctrl, eps_ready) = controller::<EndpointSlice>(&client);
     let (eps_reader, eps_sync, eps_handle) = spawn_shutdown(
         "EndpointSlice",
@@ -531,7 +515,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctx.clone(),
         Some(Arc::new(
             |store: &ConfigStore, ns: Option<&str>, name: &str| {
-                store.evict_endpointslice_pods(ns.unwrap_or_default(), name)
+                store.evict_endpointslice(ns.unwrap_or_default(), name)
             },
         )),
         leader_shutdown.clone(),
@@ -556,7 +540,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // BackendTLSPolicy: re-run when the ConfigMap holding its CA changes, and
     // (as store events) on acks, siblings, and routes using its target Service
     // (ancestors).
-    let (btls_ctrl, btls_ready) = spec_controller::<BackendTLSPolicy>(&client);
+    let (btls_ctrl, btls_ready) = spec_controller::<BackendTLSPolicy>(&client, &ctx.store);
     let btls_cm_reader = btls_ctrl.store();
     let btls_event_reader = btls_ctrl.store();
     let btls_sync = ControllerSync::new(
@@ -566,10 +550,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         true,
     );
     let btls_ctrl = btls_ctrl
-        .watches(
+        .reconcile_on(watch_cache_then(
             Api::<k8s_openapi::api::core::v1::ConfigMap>::all(client.clone()),
-            Default::default(),
-            cache_then(ctx.store.clone(), reconcile_configmap_inner, move |cm| {
+            ctx.store.clone(),
+            reconcile_configmap_inner,
+            |cm, store| evict_by_key(cm, |k| store.evict_config_map(k)),
+            move |cm| {
                 let (Some(ns), Some(name)) = (
                     cm.metadata.namespace.as_deref(),
                     cm.metadata.name.as_deref(),
@@ -582,8 +568,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .filter(|p| backend_tls_policy_references_ca_config_map(p, ns, name))
                     .map(|p| ObjectRef::from_obj(p.as_ref()))
                     .collect::<Vec<_>>()
-            }),
-        )
+            },
+        ))
         .reconcile_on(on_events_tracked(
             &ctx.store,
             btls_event_reader,
@@ -882,7 +868,7 @@ fn route_controller<K>(
 where
     K: RouteRefs + std::fmt::Debug + serde::de::DeserializeOwned,
 {
-    let (ctrl, ready) = spec_controller::<K>(client);
+    let (ctrl, ready) = spec_controller::<K>(client, store);
     let reader = ctrl.store();
     let sync = ControllerSync::new(kind, reader.clone(), ready, true);
     let ctrl = ctrl.reconcile_on(on_events_tracked(
@@ -924,143 +910,6 @@ where
             namespace: ns.unwrap_or_default().to_string(),
             name: name.to_string(),
         };
-        tls_policy::TLS_POLICY_METRICS.clear_owner_noncompliant(kind, &key.namespace, &key.name);
-        match store.remove_and_notify(map(store), &key) {
-            Some((_, gone)) => {
-                store.publish(Event::Policy {
-                    kind,
-                    key,
-                    target: gone.target().clone(),
-                });
-                true
-            }
-            None => false,
-        }
+        reconcilers::policy_common::remove_policy(store, kind, map(store), &key)
     })
-}
-
-/// Map a dataplane Service's `EndpointSlice` back to its owning `Gateway`(s).
-///
-/// Reads labels first and keeps an O(1) direct lookup for literal short names
-/// without snapshotting the Gateway reflector cache. Only consults
-/// `load_gateways` when `LABEL_GATEWAY_NAME` carries an encoded long-name label
-/// (`is_encoded_gateway_label`, using `_` which is forbidden in Gateway names).
-fn gateways_for_endpointslice<F>(eps: &EndpointSlice, load_gateways: F) -> Vec<ObjectRef<Gateway>>
-where
-    F: FnOnce() -> Vec<Arc<Gateway>>,
-{
-    let labels = eps.metadata.labels.as_ref();
-    let (Some(label_name), Some(ns)) = (
-        labels.and_then(|l| l.get(reconcilers::provisioner::LABEL_GATEWAY_NAME)),
-        labels.and_then(|l| l.get(reconcilers::provisioner::LABEL_GATEWAY_NAMESPACE)),
-    ) else {
-        return Vec::new();
-    };
-    if !reconcilers::provisioner::is_encoded_gateway_label(label_name) {
-        return vec![ObjectRef::new(label_name).within(ns)];
-    }
-    load_gateways()
-        .into_iter()
-        .filter(|gw| {
-            gw.metadata.namespace.as_deref() == Some(ns.as_str())
-                && gw.metadata.name.as_deref().is_some_and(|gw_name| {
-                    reconcilers::provisioner::label_gateway_name(gw_name) == *label_name
-                })
-        })
-        .map(|gw| ObjectRef::from_obj(gw.as_ref()))
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-    use minkgw_controller::gateway_types::GatewaySpec;
-    use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    fn make_gw(ns: &str, name: &str) -> Arc<Gateway> {
-        Arc::new(Gateway {
-            metadata: ObjectMeta {
-                namespace: Some(ns.to_string()),
-                name: Some(name.to_string()),
-                ..Default::default()
-            },
-            spec: GatewaySpec {
-                gateway_class_name: "minkgw".to_string(),
-                listeners: vec![],
-                addresses: vec![],
-                infrastructure: None,
-                allowed_listeners: None,
-                tls: None,
-            },
-            status: None,
-        })
-    }
-
-    fn make_eps(gw_ns: &str, gw_name: &str) -> EndpointSlice {
-        EndpointSlice {
-            metadata: ObjectMeta {
-                namespace: Some(gw_ns.to_string()),
-                name: Some("svc-abc".to_string()),
-                labels: Some(BTreeMap::from([
-                    (
-                        reconcilers::provisioner::LABEL_GATEWAY_NAME.to_string(),
-                        reconcilers::provisioner::label_gateway_name(gw_name),
-                    ),
-                    (
-                        reconcilers::provisioner::LABEL_GATEWAY_NAMESPACE.to_string(),
-                        gw_ns.to_string(),
-                    ),
-                ])),
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn gateways_for_endpointslice_maps_253_char_names_and_avoids_snapshots_otherwise() {
-        let long_name = format!("{}.{}", "g".repeat(126), "h".repeat(126));
-        assert_eq!(long_name.len(), 253);
-
-        let gws = vec![
-            make_gw("infra", "short-gw"),
-            make_gw("infra", &long_name),
-            make_gw("other", &long_name),
-        ];
-
-        let snapshot_calls = AtomicUsize::new(0);
-        let load = || {
-            snapshot_calls.fetch_add(1, Ordering::SeqCst);
-            gws.clone()
-        };
-
-        // Unrelated EndpointSlice without minkgw labels returns nothing and
-        // never snapshots the Gateway reflector cache.
-        let unrelated = EndpointSlice::default();
-        assert!(gateways_for_endpointslice(&unrelated, load).is_empty());
-        assert_eq!(snapshot_calls.load(Ordering::SeqCst), 0);
-
-        // Literal short Gateway name resolves in O(1) without snapshotting.
-        let eps_short = make_eps("infra", "short-gw");
-        let refs = gateways_for_endpointslice(&eps_short, load);
-        assert_eq!(refs.len(), 1);
-        assert_eq!(refs[0].name, "short-gw");
-        assert_eq!(refs[0].namespace.as_deref(), Some("infra"));
-        assert_eq!(snapshot_calls.load(Ordering::SeqCst), 0);
-
-        // Encoded 253-char Gateway label consults the reflector and resolves to
-        // the exact full Gateway name in the matching namespace.
-        let eps_long = make_eps("infra", &long_name);
-        let refs = gateways_for_endpointslice(&eps_long, load);
-        assert_eq!(refs.len(), 1);
-        assert_eq!(refs[0].name, long_name);
-        assert_eq!(refs[0].namespace.as_deref(), Some("infra"));
-        assert_eq!(snapshot_calls.load(Ordering::SeqCst), 1);
-
-        // Encoded label with no matching cached Gateway yet returns empty
-        // rather than fabricating a nonexistent ObjectRef with `_`.
-        assert!(gateways_for_endpointslice(&eps_long, Vec::new).is_empty());
-    }
 }

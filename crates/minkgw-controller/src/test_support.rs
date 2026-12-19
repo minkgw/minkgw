@@ -785,4 +785,36 @@ impl TestWriters {
         mark_writer_ready(&mut self.udp_route, &[]);
         mark_writer_ready(&mut self.backend_tls_policy, &[]);
     }
+
+    /// The prune task's view of these reflectors and their readiness.
+    pub(crate) fn prune_readers(&self, syncs: &PromotionSyncs) -> crate::prune::PruneReaders {
+        crate::prune::PruneReaders {
+            http_routes: self.http_route.as_reader(),
+            gateways: self.gateway.as_reader(),
+            listener_sets: self.listener_set.as_reader(),
+            reference_grants: self.reference_grant.as_reader(),
+            grpc_routes: self.grpc_route.as_reader(),
+            tls_routes: self.tls_route.as_reader(),
+            tcp_routes: self.tcp_route.as_reader(),
+            udp_routes: self.udp_route.as_reader(),
+            backend_tls_policies: self.backend_tls_policy.as_reader(),
+            endpoint_slices: self.endpoint_slice.as_reader(),
+            secrets: self.secret.as_reader(),
+            config_maps: self.config_map.as_reader(),
+            gateway_classes: self.gateway_class.as_reader(),
+            http_route_ready: syncs.http_route.reflector_ready(),
+            gateway_ready: syncs.gateway.reflector_ready(),
+            listener_set_ready: syncs.listener_set.reflector_ready(),
+            reference_grant_ready: syncs.reference_grant.reflector_ready(),
+            grpc_route_ready: syncs.grpc_route.reflector_ready(),
+            tls_route_ready: syncs.tls_route.reflector_ready(),
+            tcp_route_ready: syncs.tcp_route.reflector_ready(),
+            udp_route_ready: syncs.udp_route.reflector_ready(),
+            backend_tls_policy_ready: syncs.backend_tls_policy.reflector_ready(),
+            endpoint_slice_ready: syncs.endpoint_slice.reflector_ready(),
+            secret_ready: syncs.secret.reflector_ready(),
+            config_map_ready: syncs.config_map.reflector_ready(),
+            gateway_class_ready: syncs.gateway_class.reflector_ready(),
+        }
+    }
 }

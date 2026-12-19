@@ -528,31 +528,86 @@ where
     })
 }
 
-/// A `watches` mapper that caches the watched object in the [`ConfigStore`]
-/// before naming the objects that depend on it.
+/// Object-shaped eviction helper for [`watch_cache_then`] on kinds whose
+/// [`ConfigStore`] eviction takes a [`NamespacedName`].
+pub fn evict_by_key<O, F>(obj: &O, evict: F) -> bool
+where
+    O: Resource,
+    F: FnOnce(&NamespacedName) -> bool,
+{
+    let Some(name) = obj.meta().name.as_deref() else {
+        return false;
+    };
+    evict(&NamespacedName {
+        namespace: obj.meta().namespace.clone().unwrap_or_default(),
+        name: name.to_string(),
+    })
+}
+
+/// Update `store` from a raw watch event stream before emitting dependent
+/// `ObjectRef<K>`s for `Controller::reconcile_on`.
 ///
 /// Dependents (a BackendTLSPolicy reading a CA ConfigMap, a Gateway reading a
-/// client-cert Secret) resolve their references from the store, and the
-/// controller that owns the cache runs on its own schedule. Without this the
-/// dependent reconcile can run first and see the previous contents; the
-/// conformance suite's "change the CA ConfigMap" step catches exactly that.
-/// `cache` is the owning reconciler's pure store update, so both writers agree.
-pub fn cache_then<O, K, D>(
+/// client-cert Secret or dataplane EndpointSlice) resolve their references from
+/// the store, and the controller that owns the cache runs on its own schedule.
+/// Unlike `Controller::watches` (which decodes via `touched_objects` and passes
+/// deleted objects with `deletionTimestamp == None` to the same mapper as live
+/// objects), inspecting `watcher::Event` runs `cache` on `Apply`/`InitApply`
+/// and `evict` on `Delete`, so a late delete event on a dependent watch cannot
+/// resurrect an already-evicted entry (#66).
+pub fn cache_then_events<O, K, S, D>(
+    stream: S,
     store: Arc<ConfigStore>,
     cache: fn(&O, &ConfigStore) -> Result<(), ReconcileError>,
+    evict: fn(&O, &ConfigStore) -> bool,
     dependents: D,
-) -> impl Fn(O) -> Vec<ObjectRef<K>> + Send + Sync + 'static
+) -> impl futures::Stream<Item = ObjectRef<K>> + Send + 'static
 where
-    O: Send + Sync + 'static,
-    K: Resource<DynamicType = ()>,
+    O: Resource + Send + Sync + 'static,
+    K: Resource<DynamicType = ()> + 'static,
+    S: futures::Stream<Item = Result<watcher::Event<O>, watcher::Error>> + Send + 'static,
     D: Fn(&O) -> Vec<ObjectRef<K>> + Send + Sync + 'static,
 {
-    move |obj: O| {
-        // The only failure is missing metadata, and such an object has no
-        // dependents to name either.
-        let _ = cache(&obj, &store);
-        dependents(&obj)
-    }
+    stream
+        .filter_map(move |item| {
+            let refs = match item {
+                Ok(watcher::Event::Apply(obj)) | Ok(watcher::Event::InitApply(obj)) => {
+                    // The only failure is missing metadata, and such an object has no
+                    // dependents to name either.
+                    let _ = cache(&obj, &store);
+                    dependents(&obj)
+                }
+                Ok(watcher::Event::Delete(obj)) => {
+                    evict(&obj, &store);
+                    dependents(&obj)
+                }
+                Ok(watcher::Event::Init | watcher::Event::InitDone) => Vec::new(),
+                Err(e) => {
+                    log::warn!("dependent watch error: {e}");
+                    Vec::new()
+                }
+            };
+            futures::future::ready((!refs.is_empty()).then_some(refs))
+        })
+        .flat_map(futures::stream::iter)
+}
+
+/// Watch `api` with default backoff, running `cache` on apply and `evict` on
+/// delete before emitting dependent `ObjectRef<K>`s to `Controller::reconcile_on` (#66).
+pub fn watch_cache_then<O, K, D>(
+    api: Api<O>,
+    store: Arc<ConfigStore>,
+    cache: fn(&O, &ConfigStore) -> Result<(), ReconcileError>,
+    evict: fn(&O, &ConfigStore) -> bool,
+    dependents: D,
+) -> impl futures::Stream<Item = ObjectRef<K>> + Send + 'static
+where
+    O: Resource<DynamicType = ()> + Clone + Debug + DeserializeOwned + Send + Sync + 'static,
+    K: Resource<DynamicType = ()> + 'static,
+    D: Fn(&O) -> Vec<ObjectRef<K>> + Send + Sync + 'static,
+{
+    let stream = watcher(api, watcher::Config::default()).default_backoff();
+    cache_then_events(stream, store, cache, evict, dependents)
 }
 
 /// Per-kind reconcile statistics, exposed as Prometheus text on the
@@ -677,27 +732,32 @@ where
     )
 }
 
-/// The controller for a Gateway API kind: [`controller`] plus a filter that
-/// drops watch events carrying no change to what a reconcile reads.
+/// The controller for a Gateway API kind: [`controller`] plus an RV-validated
+/// echo filter backed by [`ConfigStore::status_watch_gate`].
 ///
 /// Every status write the controller makes comes straight back on the kind's
-/// own watch as an `Apply`, so without the filter each route event cost a
+/// own watch as an `Apply`, so without filtering each route event cost a
 /// second Gateway reconcile that found nothing to do (the attached-routes bench
-/// reconciled Gateways about twice per route). The filter keys on
-/// `metadata.generation` (the API server bumps it on spec changes only, for
-/// kinds with a status subresource), labels, annotations and whether a
-/// deletion timestamp is set; a status-only or `managedFields`-only update
-/// hashes the same and is skipped. The reflector still sees every event, so
-/// the store the reconcilers read stays current. Only for kinds whose
-/// `generation` is maintained: core kinds without a status subresource
-/// (Service, EndpointSlice, Secret, ConfigMap, Namespace) never bump it, and
-/// the filter would swallow their data changes; they keep [`controller`].
-pub fn spec_controller<K>(client: &kube::Client) -> (Controller<K>, ReflectorReady)
+/// reconciled Gateways about twice per route). Dropping every status-only
+/// update blindly is unsound (#65): if another trigger runs the reconciler
+/// before our own status write echoes back, the reconciler compares desired
+/// status against the stale reflector cache, may skip writing, and the
+/// delayed echo would then be dropped permanently.
+///
+/// Instead, [`spec_changes`] drops an `Apply`/`InitApply` only when
+/// [`spec_change_key`] is unchanged **and** `metadata.resourceVersion` equals
+/// the RV our most recent reconcile wrote or verified up-to-date. External
+/// status edits, timed-out writes, and flip-back races therefore still trigger
+/// reconciliation. Core kinds without a status subresource keep [`controller`].
+pub fn spec_controller<K>(
+    client: &kube::Client,
+    store: &Arc<ConfigStore>,
+) -> (Controller<K>, ReflectorReady)
 where
     K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
 {
     let (reader, stream, ready) = tracked_watch::<K>(client);
-    let stream = spec_changes(stream).touched_objects();
+    let stream = spec_changes(stream, Arc::clone(store)).touched_objects();
     (Controller::for_stream(stream, reader), ready)
 }
 
@@ -722,25 +782,26 @@ pub(crate) fn spec_change_key<K: Resource>(obj: &K) -> u64 {
     h.finish()
 }
 
-/// Drop `Apply`/`InitApply` events whose [`spec_change_key`] matches the last
-/// one seen for the object; pass everything else (deletes, init markers,
-/// errors) through. Deletes forget the object so a recreate is a change.
+/// Drop `Apply`/`InitApply` events that are uncontested echoes of our own
+/// expected status RV (unchanged [`spec_change_key`] and matching
+/// `metadata.resourceVersion` in [`ConfigStore::status_watch_gate`]); pass
+/// everything else (spec/metadata changes, unexpected status RVs, deletes,
+/// init markers, errors) through (#65).
 pub fn spec_changes<K, S>(
     stream: S,
+    store: Arc<ConfigStore>,
 ) -> impl futures::Stream<Item = Result<watcher::Event<K>, watcher::Error>>
 where
     K: Resource<DynamicType = ()> + 'static,
     S: futures::Stream<Item = Result<watcher::Event<K>, watcher::Error>>,
 {
-    let mut seen: std::collections::HashMap<ObjectRef<K>, u64> = std::collections::HashMap::new();
     stream.filter_map(move |item| {
         let keep = match &item {
             Ok(watcher::Event::Apply(obj)) | Ok(watcher::Event::InitApply(obj)) => {
-                let key = spec_change_key(obj);
-                seen.insert(ObjectRef::from_obj(obj), key) != Some(key)
+                store.observe_spec_watch_apply(obj)
             }
             Ok(watcher::Event::Delete(obj)) => {
-                seen.remove(&ObjectRef::from_obj(obj));
+                store.observe_spec_watch_delete(obj);
                 true
             }
             _ => true,
@@ -938,13 +999,14 @@ mod tests {
         );
     }
 
-    fn gateway(generation: i64, programmed: &str) -> crate::gateway_types::Gateway {
+    fn gateway(generation: i64, rv: &str, programmed: &str) -> crate::gateway_types::Gateway {
         use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
         let mut gw = crate::gateway_types::Gateway::new("gw", Default::default());
         gw.metadata = ObjectMeta {
             name: Some("gw".into()),
             namespace: Some("ns".into()),
             generation: Some(generation),
+            resource_version: Some(rv.into()),
             ..Default::default()
         };
         gw.status = Some(serde_json::from_value(serde_json::json!({
@@ -954,15 +1016,26 @@ mod tests {
         gw
     }
 
-    fn passed(events: Vec<watcher::Event<crate::gateway_types::Gateway>>) -> Vec<String> {
+    fn passed(
+        store: Arc<ConfigStore>,
+        events: Vec<watcher::Event<crate::gateway_types::Gateway>>,
+    ) -> Vec<String> {
         futures::executor::block_on(async {
-            spec_changes(futures::stream::iter(events.into_iter().map(Ok)))
+            spec_changes(futures::stream::iter(events.into_iter().map(Ok)), store)
                 .map(|e| match e.expect("no errors") {
                     watcher::Event::Apply(o) => {
-                        format!("apply gen={}", o.metadata.generation.unwrap_or(0))
+                        format!(
+                            "apply gen={} rv={}",
+                            o.metadata.generation.unwrap_or(0),
+                            o.metadata.resource_version.as_deref().unwrap_or("")
+                        )
                     }
                     watcher::Event::InitApply(o) => {
-                        format!("init-apply gen={}", o.metadata.generation.unwrap_or(0))
+                        format!(
+                            "init-apply gen={} rv={}",
+                            o.metadata.generation.unwrap_or(0),
+                            o.metadata.resource_version.as_deref().unwrap_or("")
+                        )
                     }
                     watcher::Event::Delete(_) => "delete".to_string(),
                     watcher::Event::Init => "init".to_string(),
@@ -973,24 +1046,153 @@ mod tests {
         })
     }
 
-    /// The controller's own status write comes back on the watch as an Apply
-    /// with the same generation: it must not cost a reconcile. A spec change
-    /// (generation bump) must.
+    /// An uncontested echo of our own status write (same generation and matching
+    /// `expected_rv`) is dropped; spec changes and unrecognised status RVs pass (#65).
     #[test]
-    fn spec_changes_drops_status_only_applies_and_keeps_spec_changes() {
+    fn spec_changes_drops_expected_status_echo_and_keeps_spec_and_unexpected_status() {
         use watcher::Event::*;
-        let got = passed(vec![
-            Init,
-            InitApply(gateway(1, "False")),
-            InitDone,
-            Apply(gateway(1, "True")),  // our Programmed write echoed back
-            Apply(gateway(1, "True")),  // attachedRoutes bump, still generation 1
-            Apply(gateway(2, "True")),  // user edited the spec
-            Apply(gateway(2, "False")), // status only again
-        ]);
+        let store = Arc::new(ConfigStore::new());
+        let g1_rv1 = gateway(1, "1", "False");
+        let g1_rv2 = gateway(1, "2", "True");
+        let g1_rv3 = gateway(1, "3", "False");
+        let g2_rv4 = gateway(2, "4", "True");
+        let g2_rv5 = gateway(2, "5", "False");
+
         assert_eq!(
-            got,
-            vec!["init", "init-apply gen=1", "init-done", "apply gen=2"]
+            passed(Arc::clone(&store), vec![Init, InitApply(g1_rv1), InitDone],),
+            vec!["init", "init-apply gen=1 rv=1", "init-done"]
+        );
+
+        // Our status patch returned rv=2: its watch echo is dropped.
+        store.note_status_written(&g1_rv2);
+        assert!(passed(Arc::clone(&store), vec![Apply(g1_rv2)]).is_empty());
+
+        // An unexpected status RV (external edit or timed-out write) must pass.
+        assert_eq!(
+            passed(Arc::clone(&store), vec![Apply(g1_rv3)]),
+            vec!["apply gen=1 rv=3"]
+        );
+
+        // A spec edit (generation bump) always passes, even if rv happened to match.
+        store.note_status_written(&g2_rv4);
+        assert_eq!(
+            passed(Arc::clone(&store), vec![Apply(g2_rv4)]),
+            vec!["apply gen=2 rv=4"]
+        );
+
+        // Subsequent own status write at gen=2 is dropped again.
+        store.note_status_written(&g2_rv5);
+        assert!(passed(Arc::clone(&store), vec![Apply(g2_rv5)]).is_empty());
+    }
+
+    /// #65: flip-back race in both linearizations:
+    /// 1. Stale-cache skip runs BEFORE the earlier status echo arrives -> the
+    ///    skip resets `expected_rv` to the stale RV, so the echo passes.
+    /// 2. The earlier status echo arrives and is suppressed AFTER kube-runtime
+    ///    grabbed the stale snapshot -> `note_status_unchanged` detects
+    ///    `latest_rv != cached.rv` and requests an immediate requeue.
+    #[test]
+    fn spec_changes_closes_flip_back_race_in_both_orders() {
+        use watcher::Event::*;
+
+        // Order 1: skip runs before watch delivers our earlier status patch (rv=7).
+        let store = Arc::new(ConfigStore::new());
+        let rv5 = gateway(1, "5", "True");
+        let rv7 = gateway(1, "7", "False");
+        assert_eq!(
+            passed(Arc::clone(&store), vec![InitApply(rv5.clone())]),
+            vec!["init-apply gen=1 rv=5"]
+        );
+        // Step A: reconcile writes status -> server returns rv=7.
+        store.note_status_written(&rv7);
+        // Step B: next reconcile runs with stale rv=5, desired flipped back -> skips.
+        assert!(
+            !store.note_status_unchanged(&rv5),
+            "watch has not yet moved past rv=5"
+        );
+        // Step C: watch delivers rv=7 -> must NOT be dropped because expected_rv is 5!
+        assert_eq!(
+            passed(Arc::clone(&store), vec![Apply(rv7.clone())]),
+            vec!["apply gen=1 rv=7"]
+        );
+
+        // Order 2: watch delivers rv=7 and suppresses it while reconcile holds stale rv=5.
+        let store2 = Arc::new(ConfigStore::new());
+        assert_eq!(
+            passed(Arc::clone(&store2), vec![InitApply(rv5.clone())]),
+            vec!["init-apply gen=1 rv=5"]
+        );
+        store2.note_status_written(&rv7);
+        assert!(
+            passed(Arc::clone(&store2), vec![Apply(rv7)]).is_empty(),
+            "echo matches expected_rv=7 before stale skip runs"
+        );
+        assert!(
+            store2.note_status_unchanged(&rv5),
+            "skip against stale rv=5 must detect latest_rv=7 and requeue"
+        );
+    }
+
+    /// Back-to-back self-writes ahead of the watch stream suppress both
+    /// superseded and final echoes (including coalesced echoes), while a
+    /// stale-cache skip clears the queue so subsequent writes still pass.
+    #[test]
+    fn spec_changes_suppresses_back_to_back_self_writes_and_coalesced_echoes() {
+        use watcher::Event::*;
+        let rv5 = gateway(1, "5", "True");
+        let rv6 = gateway(1, "6", "False");
+        let rv7 = gateway(1, "7", "True");
+        let rv8 = gateway(1, "8", "True");
+
+        // In-order delivery of two back-to-back self-writes.
+        let store = Arc::new(ConfigStore::new());
+        assert_eq!(
+            passed(Arc::clone(&store), vec![InitApply(rv5.clone())]),
+            vec!["init-apply gen=1 rv=5"]
+        );
+        store.note_status_written(&rv6);
+        store.note_status_written(&rv7);
+        assert!(
+            passed(
+                Arc::clone(&store),
+                vec![Apply(rv6.clone()), Apply(rv7.clone())]
+            )
+            .is_empty(),
+            "both back-to-back self-writes must be suppressed"
+        );
+        // Settled RV stays suppressed on relist, and next write trims already-seen rv=7.
+        store.note_status_written(&rv8);
+        assert!(
+            passed(Arc::clone(&store), vec![Apply(rv8.clone())]).is_empty(),
+            "next write after catch-up must be suppressed"
+        );
+
+        // Coalesced echo (apiserver skips rv=6 and delivers rv=7 directly).
+        let store_coalesced = Arc::new(ConfigStore::new());
+        assert_eq!(
+            passed(Arc::clone(&store_coalesced), vec![InitApply(rv5.clone())]),
+            vec!["init-apply gen=1 rv=5"]
+        );
+        store_coalesced.note_status_written(&rv6);
+        store_coalesced.note_status_written(&rv7);
+        assert!(
+            passed(Arc::clone(&store_coalesced), vec![Apply(rv7.clone())]).is_empty(),
+            "coalesced newest self-write must be suppressed"
+        );
+
+        // Stale skip invalidates queued self-writes so pending echoes pass.
+        let store_skip = Arc::new(ConfigStore::new());
+        assert_eq!(
+            passed(Arc::clone(&store_skip), vec![InitApply(rv5.clone())]),
+            vec!["init-apply gen=1 rv=5"]
+        );
+        store_skip.note_status_written(&rv6);
+        store_skip.note_status_written(&rv7);
+        assert!(!store_skip.note_status_unchanged(&rv5));
+        assert_eq!(
+            passed(Arc::clone(&store_skip), vec![Apply(rv6), Apply(rv7)]),
+            vec!["apply gen=1 rv=6", "apply gen=1 rv=7"],
+            "stale skip must invalidate earlier queued self-writes"
         );
     }
 
@@ -1000,40 +1202,47 @@ mod tests {
     #[test]
     fn spec_changes_keeps_metadata_changes_and_deletes() {
         use watcher::Event::*;
-        let mut relabelled = gateway(1, "True");
+        let store = Arc::new(ConfigStore::new());
+        let base = gateway(1, "1", "True");
+        let mut relabelled = gateway(1, "2", "True");
         relabelled.metadata.labels = Some(
             [("team".to_string(), "a".to_string())]
                 .into_iter()
                 .collect(),
         );
-        let mut annotated = gateway(1, "True");
+        let mut annotated = gateway(1, "3", "True");
         annotated.metadata.annotations = Some(
             [("note".to_string(), "b".to_string())]
                 .into_iter()
                 .collect(),
         );
-        let mut deleting = gateway(1, "True");
+        let mut deleting = gateway(1, "4", "True");
         deleting.metadata.deletion_timestamp =
             Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
                 k8s_openapi::jiff::Timestamp::now(),
             ));
-        let got = passed(vec![
-            Apply(gateway(1, "True")),
-            Apply(relabelled),
-            Apply(annotated),
-            Apply(deleting),
-            Delete(gateway(1, "True")),
-            Apply(gateway(1, "True")), // recreated at generation 1
-        ]);
+        // Even if expected_rv matched, metadata/deletion changes and recreate after delete pass.
+        store.note_status_written(&relabelled);
+        let got = passed(
+            Arc::clone(&store),
+            vec![
+                Apply(base.clone()),
+                Apply(relabelled),
+                Apply(annotated),
+                Apply(deleting),
+                Delete(base.clone()),
+                Apply(base), // recreated at generation 1
+            ],
+        );
         assert_eq!(
             got,
             vec![
-                "apply gen=1",
-                "apply gen=1",
-                "apply gen=1",
-                "apply gen=1",
+                "apply gen=1 rv=1",
+                "apply gen=1 rv=2",
+                "apply gen=1 rv=3",
+                "apply gen=1 rv=4",
                 "delete",
-                "apply gen=1"
+                "apply gen=1 rv=1"
             ]
         );
     }
@@ -1058,46 +1267,152 @@ mod tests {
         assert!(text.find("kind=\"Gateway\"").unwrap() < text.find("kind=\"HTTPRoute\"").unwrap());
     }
 
-    #[test]
-    fn cache_then_stores_the_object_before_naming_dependents() {
-        use crate::gateway_types::BackendTLSPolicy;
-        use k8s_openapi::api::core::v1::ConfigMap;
+    #[tokio::test]
+    async fn cache_then_events_caches_on_apply_and_evicts_on_delete() {
+        use crate::gateway_types::{BackendTLSPolicy, Gateway};
+        use crate::store::ServiceKey;
+        use k8s_openapi::ByteString;
+        use k8s_openapi::api::core::v1::{ConfigMap, Secret};
+        use k8s_openapi::api::discovery::v1::{
+            Endpoint, EndpointConditions, EndpointPort, EndpointSlice,
+        };
         use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+        use std::collections::BTreeMap;
 
+        // 1. ConfigMap: Apply caches before fan-out; Delete (deletion_timestamp=None)
+        // evicts rather than resurrecting, and still wakes dependents.
         let store = Arc::new(ConfigStore::new());
-        let seen_by_dependents = Arc::clone(&store);
-        let mapper = cache_then::<ConfigMap, BackendTLSPolicy, _>(
-            Arc::clone(&store),
-            crate::reconcilers::configmap::reconcile_configmap_inner,
-            move |cm: &ConfigMap| {
-                let key = NamespacedName {
-                    namespace: "ns".into(),
-                    name: "ca".into(),
-                };
-                let cached = seen_by_dependents
-                    .config_maps
-                    .get(&key)
-                    .expect("cached before fan-out");
-                assert_eq!(cached.data.get("ca.crt").map(String::as_str), Some("NEW"));
-                assert_eq!(cm.metadata.name.as_deref(), Some("ca"));
-                vec![ObjectRef::new("policy").within("ns")]
-            },
-        );
-        let refs = mapper(ConfigMap {
+        let cm = ConfigMap {
             metadata: ObjectMeta {
                 name: Some("ca".into()),
                 namespace: Some("ns".into()),
                 ..Default::default()
             },
-            data: Some(
-                [("ca.crt".to_string(), "NEW".to_string())]
-                    .into_iter()
-                    .collect(),
-            ),
+            data: Some(BTreeMap::from([("ca.crt".into(), "NEW".into())])),
             ..Default::default()
-        });
-        assert_eq!(refs.len(), 1);
-        assert_eq!(refs[0].name, "policy");
+        };
+        let key = NamespacedName {
+            namespace: "ns".into(),
+            name: "ca".into(),
+        };
+        let seen_states = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_for_dep = Arc::clone(&seen_states);
+        let store_for_dep = Arc::clone(&store);
+        let key_for_dep = key.clone();
+        let refs: Vec<ObjectRef<BackendTLSPolicy>> = cache_then_events(
+            futures::stream::iter([
+                Ok(watcher::Event::Init),
+                Ok(watcher::Event::Apply(cm.clone())),
+                Ok(watcher::Event::Delete(cm.clone())),
+                // Late duplicate Delete after already evicted must not resurrect.
+                Ok(watcher::Event::Delete(cm)),
+                Ok(watcher::Event::InitDone),
+            ]),
+            Arc::clone(&store),
+            crate::reconcilers::configmap::reconcile_configmap_inner,
+            |obj, s| evict_by_key(obj, |k| s.evict_config_map(k)),
+            move |_| {
+                seen_for_dep.lock().unwrap().push(
+                    store_for_dep
+                        .config_maps
+                        .get(&key_for_dep)
+                        .and_then(|v| v.data.get("ca.crt").cloned()),
+                );
+                vec![ObjectRef::new("policy").within("ns")]
+            },
+        )
+        .collect()
+        .await;
+        assert_eq!(refs.len(), 3);
+        assert_eq!(
+            *seen_states.lock().unwrap(),
+            vec![Some("NEW".into()), None, None]
+        );
+        assert!(!store.config_maps.contains_key(&key));
+
+        // 2. Secret: Delete after prior eviction must not resurrect.
+        let sec = Secret {
+            metadata: ObjectMeta {
+                name: Some("tls".into()),
+                namespace: Some("ns".into()),
+                ..Default::default()
+            },
+            data: Some(BTreeMap::from([(
+                "tls.crt".into(),
+                ByteString(b"CERT".to_vec()),
+            )])),
+            ..Default::default()
+        };
+        let sec_key = NamespacedName {
+            namespace: "ns".into(),
+            name: "tls".into(),
+        };
+        let sec_refs: Vec<ObjectRef<Gateway>> = cache_then_events(
+            futures::stream::iter([
+                Ok(watcher::Event::InitApply(sec.clone())),
+                Ok(watcher::Event::Delete(sec)),
+            ]),
+            Arc::clone(&store),
+            crate::reconcilers::secret::reconcile_inner,
+            |obj, s| evict_by_key(obj, |k| s.evict_secret(k)),
+            |_| vec![ObjectRef::new("gw").within("ns")],
+        )
+        .collect()
+        .await;
+        assert_eq!(sec_refs.len(), 2);
+        assert!(!store.secrets.contains_key(&sec_key));
+
+        // 3. EndpointSlice: Delete evicts both store.endpoints and endpointslice_service.
+        let eps = EndpointSlice {
+            metadata: ObjectMeta {
+                name: Some("svc-eps".into()),
+                namespace: Some("ns".into()),
+                labels: Some(BTreeMap::from([(
+                    "kubernetes.io/service-name".into(),
+                    "svc".into(),
+                )])),
+                ..Default::default()
+            },
+            address_type: "IPv4".into(),
+            ports: Some(vec![EndpointPort {
+                port: Some(8080),
+                ..Default::default()
+            }]),
+            endpoints: Some(vec![Endpoint {
+                addresses: vec!["10.0.0.1".into()],
+                conditions: Some(EndpointConditions {
+                    ready: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+        };
+        let eps_refs: Vec<ObjectRef<Gateway>> = cache_then_events(
+            futures::stream::iter([
+                Ok(watcher::Event::Apply(eps.clone())),
+                Ok(watcher::Event::Delete(eps)),
+            ]),
+            Arc::clone(&store),
+            crate::reconcilers::endpointslice::reconcile_endpointslice_inner,
+            |obj, s| {
+                obj.metadata.name.as_deref().is_some_and(|name| {
+                    s.evict_endpointslice(
+                        obj.metadata.namespace.as_deref().unwrap_or_default(),
+                        name,
+                    )
+                })
+            },
+            |_| vec![ObjectRef::new("gw").within("ns")],
+        )
+        .collect()
+        .await;
+        assert_eq!(eps_refs.len(), 2);
+        assert!(!store.endpoints.contains_key(&ServiceKey {
+            namespace: "ns".into(),
+            name: "svc".into(),
+            port: 8080,
+        }));
+        assert!(store.endpointslice_service.is_empty());
     }
 
     #[test]

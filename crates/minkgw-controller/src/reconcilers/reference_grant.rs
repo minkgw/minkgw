@@ -36,14 +36,7 @@ pub fn reconcile_reference_grant_inner(
 
     // Check for deletion -- if deletion_timestamp is set, remove from store
     if grant.metadata.deletion_timestamp.is_some() {
-        if store
-            .remove_and_notify(&store.reference_grants, &key)
-            .is_some()
-        {
-            store.publish(Event::ReferenceGrant {
-                namespace: namespace.to_string(),
-            });
-        }
+        store.evict_reference_grant(&key);
         return Ok(());
     }
 

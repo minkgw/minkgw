@@ -87,7 +87,12 @@ impl World {
     /// create or delete any of them, or delete the Gateway under a finalizer.
     pub(crate) fn tcp() -> Self {
         Self {
-            kinds: vec![Kind::Gateway, Kind::TcpRoute, Kind::Service],
+            kinds: vec![
+                Kind::Gateway,
+                Kind::TcpRoute,
+                Kind::Service,
+                Kind::EndpointSlice,
+            ],
             templates: BTreeMap::from([
                 (gw_key(), gateway_object()),
                 (route_key(), route_object()),
@@ -113,6 +118,16 @@ impl World {
                 UserAction::delete(svc_key()),
             ],
         }
+    }
+
+    /// The TCP world without the `EndpointSlice` controller (Phase 1's 3-kind
+    /// world). Used in the PR fast tier for settled-world / route-cleanup
+    /// checks whose 4-kind equivalents run in the `#[ignore]` deep tier, and
+    /// for tests that specifically need Gateway's address-probe timer active.
+    pub(crate) fn tcp_without_endpoint_slice() -> Self {
+        let mut world = Self::tcp();
+        world.kinds.retain(|k| *k != Kind::EndpointSlice);
+        world
     }
 }
 

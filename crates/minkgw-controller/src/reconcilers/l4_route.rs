@@ -393,7 +393,7 @@ pub async fn reconcile_l4_route<K: L4Route>(
     #[cfg(test)]
     super::run_before_route_status_patch_hook();
     let api: Api<K> = Api::namespaced(ctx.client.clone(), namespace);
-    if let Err(e) = status::patch_route_parent_status(
+    let status_write = match status::patch_route_parent_status(
         &api,
         K::KIND,
         name,
@@ -405,17 +405,24 @@ pub async fn reconcile_l4_route<K: L4Route>(
     )
     .await
     {
-        log::warn!(
-            "failed to write {} status for {}/{}: {}; retrying",
-            K::KIND,
-            namespace,
-            name,
-            e
-        );
-        return Err(e.into());
-    }
+        Ok(write) => write,
+        Err(e) => {
+            log::warn!(
+                "failed to write {} status for {}/{}: {}; retrying",
+                K::KIND,
+                namespace,
+                name,
+                e
+            );
+            return Err(e.into());
+        }
+    };
 
-    Ok(Action::await_change())
+    if status_write.record(&ctx.store, route.as_ref()) {
+        Ok(Action::requeue(std::time::Duration::ZERO))
+    } else {
+        Ok(Action::await_change())
+    }
 }
 
 #[cfg(test)]

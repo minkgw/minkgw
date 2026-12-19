@@ -31,12 +31,12 @@ pub fn reconcile_endpointslice_inner(
     let slice_name = eps.metadata.name.as_deref().unwrap_or("");
     if eps.metadata.deletion_timestamp.is_some() {
         if !slice_name.is_empty() {
-            store.evict_endpointslice_pods(namespace, slice_name);
+            store.evict_endpointslice(namespace, slice_name);
         }
         return Ok(());
     }
 
-    // Extract owning service name from label; evict any previous pod membership if removed.
+    // Extract owning service name from label; evict any previous pod/endpoint membership if removed.
     let service_name = match eps
         .metadata
         .labels
@@ -46,91 +46,87 @@ pub fn reconcile_endpointslice_inner(
         Some(name) => name.clone(),
         None => {
             if !slice_name.is_empty() {
-                store.evict_endpointslice_pods(namespace, slice_name);
+                store.evict_endpointslice(namespace, slice_name);
             }
             return Ok(()); // Not service-backed, skip
         }
     };
 
-    let mut changed = false;
-
-    if !slice_name.is_empty() {
-        let mut ready_pods: Vec<String> = Vec::new();
-        for endpoint in eps.endpoints.iter().flatten() {
-            let is_ready = endpoint
-                .conditions
-                .as_ref()
-                .and_then(|c| c.ready)
-                .unwrap_or(true);
-            if !is_ready {
-                continue;
-            }
-            if let Some(target) = endpoint.target_ref.as_ref()
-                && target.kind.as_deref() == Some("Pod")
-                && let Some(pod_name) = target.name.as_deref()
-            {
-                ready_pods.push(pod_name.to_string());
-            }
+    let mut ready_pods: Vec<String> = Vec::new();
+    let mut ready_addresses: Vec<String> = Vec::new();
+    for endpoint in eps.endpoints.iter().flatten() {
+        // Check readiness: ready if conditions.ready is true or conditions is absent
+        let is_ready = endpoint
+            .conditions
+            .as_ref()
+            .and_then(|c| c.ready)
+            .unwrap_or(true);
+        if !is_ready {
+            continue;
         }
-        ready_pods.sort();
-        ready_pods.dedup();
-        store.update_endpointslice_pods(namespace, slice_name, &service_name, ready_pods);
+        if !slice_name.is_empty()
+            && let Some(target) = endpoint.target_ref.as_ref()
+            && target.kind.as_deref() == Some("Pod")
+            && let Some(pod_name) = target.name.as_deref()
+        {
+            ready_pods.push(pod_name.to_string());
+        }
+        ready_addresses.extend(endpoint.addresses.iter().cloned());
     }
+    ready_pods.sort();
+    ready_pods.dedup();
+    ready_addresses.sort();
+    ready_addresses.dedup();
 
     // Process each port in the EndpointSlice
     let ports = eps.ports.as_deref().unwrap_or(&[]);
+    let mut port_endpoints = std::collections::BTreeMap::new();
     for ep_port in ports {
         let port_number = match ep_port.port {
             Some(p) => p as u16,
             None => continue, // No port number, skip
         };
 
-        let service_key = ServiceKey {
-            namespace: namespace.to_string(),
-            name: service_name.clone(),
-            port: port_number,
-        };
-
-        // Collect ready endpoint addresses
-        let mut endpoints = Vec::new();
-        for endpoint in eps.endpoints.iter().flatten() {
-            // Check readiness: ready if conditions.ready is true or conditions is absent
-            let is_ready = endpoint
-                .conditions
-                .as_ref()
-                .and_then(|c| c.ready)
-                .unwrap_or(true); // Default to ready when conditions absent
-
-            if !is_ready {
-                continue;
-            }
-
-            for address in &endpoint.addresses {
-                endpoints.push(BackendEndpoint {
-                    address: address.clone(),
-                    port: port_number as u32,
-                });
-            }
-        }
-
-        // Insert or remove based on whether we have endpoints. Only a change
-        // wakes the compiler: pod churn re-lists slices whose ready set is the
-        // same, and each wake is a full recompile.
-        endpoints.sort_by(|a, b| (&a.address, a.port).cmp(&(&b.address, b.port)));
-        if endpoints.is_empty() {
-            changed |= store.endpoints.remove(&service_key).is_some();
-        } else if store
-            .endpoints
-            .get(&service_key)
-            .is_none_or(|existing| *existing != endpoints)
-        {
-            store.endpoints.insert(service_key, endpoints);
-            changed = true;
-        }
+        let endpoints: Vec<BackendEndpoint> = ready_addresses
+            .iter()
+            .map(|address| BackendEndpoint {
+                address: address.clone(),
+                port: port_number as u32,
+            })
+            .collect();
+        port_endpoints.insert(port_number, endpoints);
     }
 
-    if changed {
-        store.notify_change();
+    if !slice_name.is_empty() {
+        store.update_endpointslice(
+            namespace,
+            slice_name,
+            &service_name,
+            ready_pods,
+            port_endpoints,
+        );
+    } else {
+        let mut changed = false;
+        for (port_number, endpoints) in port_endpoints {
+            let service_key = ServiceKey {
+                namespace: namespace.to_string(),
+                name: service_name.clone(),
+                port: port_number,
+            };
+            if endpoints.is_empty() {
+                changed |= store.endpoints.remove(&service_key).is_some();
+            } else if store
+                .endpoints
+                .get(&service_key)
+                .is_none_or(|existing| *existing != endpoints)
+            {
+                store.endpoints.insert(service_key, endpoints);
+                changed = true;
+            }
+        }
+        if changed {
+            store.notify_change();
+        }
     }
     Ok(())
 }
@@ -620,7 +616,7 @@ mod tests {
             crate::tls_policy::TLS_POLICY_METRICS.pending_pods("testing", "gw-a"),
             2
         );
-        assert!(store.evict_endpointslice_pods("testing", "s1"));
+        assert!(store.evict_endpointslice("testing", "s1"));
         let remaining = store
             .service_ready_pods
             .get(&("testing".into(), "svc-a".into()))
@@ -631,5 +627,121 @@ mod tests {
             crate::tls_policy::TLS_POLICY_METRICS.pending_pods("testing", "gw-a"),
             1
         );
+    }
+
+    /// #64: store.endpoints must aggregate across sibling slices and evict
+    /// a slice's contribution on deletion, deletionTimestamp, relabel,
+    /// label removal, and port removal (even without Pod targetRefs).
+    #[test]
+    fn endpointslice_eviction_relabel_and_siblings_update_store_endpoints() {
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+        use k8s_openapi::jiff::Timestamp;
+
+        let store = make_store();
+        let key_for = |svc: &str, port: u16| ServiceKey {
+            namespace: "testing".into(),
+            name: svc.into(),
+            port,
+        };
+        let addrs = |svc: &str, port: u16| -> Option<Vec<String>> {
+            store
+                .endpoints
+                .get(&key_for(svc, port))
+                .map(|eps| eps.iter().map(|e| e.address.clone()).collect())
+        };
+
+        let s1 = make_endpoint_slice(
+            "s1",
+            "testing",
+            "svc-a",
+            vec![EndpointPort {
+                port: Some(8080),
+                ..Default::default()
+            }],
+            vec![make_ready_endpoint(vec!["10.0.0.1"])],
+        );
+        let s2 = make_endpoint_slice(
+            "s2",
+            "testing",
+            "svc-a",
+            vec![EndpointPort {
+                port: Some(8080),
+                ..Default::default()
+            }],
+            vec![make_ready_endpoint(vec!["10.0.0.2"])],
+        );
+
+        // 1. Sibling slices aggregate rather than overwriting each other.
+        reconcile_endpointslice_inner(&s1, &store).unwrap();
+        reconcile_endpointslice_inner(&s2, &store).unwrap();
+        assert_eq!(
+            addrs("svc-a", 8080),
+            Some(vec!["10.0.0.1".into(), "10.0.0.2".into()])
+        );
+
+        // 2. Evicting s1 leaves sibling s2's endpoints intact.
+        assert!(store.evict_endpointslice("testing", "s1"));
+        assert_eq!(addrs("svc-a", 8080), Some(vec!["10.0.0.2".into()]));
+
+        // 3. Relabeling s2 to svc-b removes svc-a endpoints and populates svc-b.
+        let s2_relabelled = make_endpoint_slice(
+            "s2",
+            "testing",
+            "svc-b",
+            vec![EndpointPort {
+                port: Some(8080),
+                ..Default::default()
+            }],
+            vec![make_ready_endpoint(vec!["10.0.0.2"])],
+        );
+        reconcile_endpointslice_inner(&s2_relabelled, &store).unwrap();
+        assert_eq!(addrs("svc-a", 8080), None);
+        assert_eq!(addrs("svc-b", 8080), Some(vec!["10.0.0.2".into()]));
+
+        // 4. Removing the service-name label evicts svc-b's endpoints.
+        let mut s2_unlabelled = s2_relabelled.clone();
+        s2_unlabelled.metadata.labels = None;
+        reconcile_endpointslice_inner(&s2_unlabelled, &store).unwrap();
+        assert_eq!(addrs("svc-b", 8080), None);
+
+        // 5. Removing a port from a slice clears that port's ServiceKey.
+        let s3_two_ports = make_endpoint_slice(
+            "s3",
+            "testing",
+            "svc-c",
+            vec![
+                EndpointPort {
+                    port: Some(8080),
+                    ..Default::default()
+                },
+                EndpointPort {
+                    port: Some(9090),
+                    ..Default::default()
+                },
+            ],
+            vec![make_ready_endpoint(vec!["10.0.0.3"])],
+        );
+        reconcile_endpointslice_inner(&s3_two_ports, &store).unwrap();
+        assert_eq!(addrs("svc-c", 8080), Some(vec!["10.0.0.3".into()]));
+        assert_eq!(addrs("svc-c", 9090), Some(vec!["10.0.0.3".into()]));
+        let s3_one_port = make_endpoint_slice(
+            "s3",
+            "testing",
+            "svc-c",
+            vec![EndpointPort {
+                port: Some(8080),
+                ..Default::default()
+            }],
+            vec![make_ready_endpoint(vec!["10.0.0.3"])],
+        );
+        reconcile_endpointslice_inner(&s3_one_port, &store).unwrap();
+        assert_eq!(addrs("svc-c", 8080), Some(vec!["10.0.0.3".into()]));
+        assert_eq!(addrs("svc-c", 9090), None);
+
+        // 6. deletionTimestamp evicts endpoints even without Pod targetRefs.
+        let mut s3_terminating = s3_one_port;
+        s3_terminating.metadata.deletion_timestamp = Some(Time(Timestamp::UNIX_EPOCH));
+        reconcile_endpointslice_inner(&s3_terminating, &store).unwrap();
+        assert_eq!(addrs("svc-c", 8080), None);
     }
 }

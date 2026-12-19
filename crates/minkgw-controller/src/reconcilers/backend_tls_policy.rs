@@ -732,20 +732,11 @@ pub async fn reconcile_backend_tls_policy(
             namespace: namespace.to_string(),
             name: name.to_string(),
         };
-        if let Some((_, gone)) = ctx
-            .store
-            .remove_and_notify(&ctx.store.backend_tls_policies, &key)
-        {
-            ctx.store.publish(crate::store::Event::Policy {
-                kind: "BackendTLSPolicy",
-                key,
-                target: gone.target,
-            });
-        }
-        crate::tls_policy::TLS_POLICY_METRICS.clear_owner_noncompliant(
+        crate::reconcilers::policy_common::remove_policy(
+            &ctx.store,
             "BackendTLSPolicy",
-            namespace,
-            name,
+            &ctx.store.backend_tls_policies,
+            &key,
         );
         return Ok(Action::await_change());
     }
@@ -774,42 +765,47 @@ pub async fn reconcile_backend_tls_policy(
     let mut overflow_events = Vec::new();
 
     let api: Api<BackendTLSPolicy> = Api::namespaced(ctx.client.clone(), namespace);
-    if let Err(e) = status::patch_atomic_status_with_rv(&api, name, policy.as_ref(), |current| {
-        let existing_ancestors: &[PolicyAncestorStatus] = current
-            .status
-            .as_ref()
-            .map(|s| s.ancestors.as_slice())
-            .unwrap_or(&[]);
-        let plan = plan_ancestor_status(existing_ancestors, &all_ancestors);
-        overflow_events = overflow_events_for_plan(namespace, name, &plan);
-        let current_conditions = own_ancestor_conditions(
-            existing_ancestors,
-            namespace,
-            &plan.publishable,
-            &desired_conditions,
-        );
-        if status::conditions_equal(&current_conditions, &desired_conditions) {
-            return None;
-        }
-        Some(build_status_payload(
-            name,
-            namespace,
-            &plan,
-            &desired_conditions,
-        ))
-    })
-    .await
-    {
-        // Surface the failure so error_policy_backend_tls requeues in 30 s
-        // rather than leaving the policy without status for 300 s.
-        log::warn!(
-            "failed to write BackendTLSPolicy status for {}/{}: {}; retrying shortly",
-            namespace,
-            name,
-            e
-        );
-        return Err(e.into());
-    }
+    let status_write =
+        match status::patch_atomic_status_with_rv(&api, name, policy.as_ref(), |current| {
+            let existing_ancestors: &[PolicyAncestorStatus] = current
+                .status
+                .as_ref()
+                .map(|s| s.ancestors.as_slice())
+                .unwrap_or(&[]);
+            let plan = plan_ancestor_status(existing_ancestors, &all_ancestors);
+            overflow_events = overflow_events_for_plan(namespace, name, &plan);
+            let current_conditions = own_ancestor_conditions(
+                existing_ancestors,
+                namespace,
+                &plan.publishable,
+                &desired_conditions,
+            );
+            if status::conditions_equal(&current_conditions, &desired_conditions) {
+                return None;
+            }
+            Some(build_status_payload(
+                name,
+                namespace,
+                &plan,
+                &desired_conditions,
+            ))
+        })
+        .await
+        {
+            Ok(write) => write,
+            Err(e) => {
+                // Surface the failure so error_policy_backend_tls requeues in 30 s
+                // rather than leaving the policy without status for 300 s.
+                log::warn!(
+                    "failed to write BackendTLSPolicy status for {}/{}: {}; retrying shortly",
+                    namespace,
+                    name,
+                    e
+                );
+                return Err(e.into());
+            }
+        };
+    let status_stale = status_write.record(&ctx.store, policy.as_ref());
 
     // Reconcile overflow events independently of whether policy status patched:
     // adding a 17th ancestor that sorts last leaves the 16 published entries
@@ -847,7 +843,11 @@ pub async fn reconcile_backend_tls_policy(
 
     // Siblings on the same target and data plane acks re-run this policy
     // through the store's events.
-    Ok(Action::await_change())
+    if status_stale {
+        Ok(Action::requeue(std::time::Duration::ZERO))
+    } else {
+        Ok(Action::await_change())
+    }
 }
 
 #[cfg(test)]

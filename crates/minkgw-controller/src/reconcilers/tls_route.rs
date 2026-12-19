@@ -464,7 +464,7 @@ pub async fn reconcile_tls_route(
     #[cfg(test)]
     super::run_before_route_status_patch_hook();
     let api: Api<TLSRoute> = Api::namespaced(ctx.client.clone(), namespace);
-    if let Err(e) = status::patch_route_parent_status(
+    let status_write = match status::patch_route_parent_status(
         &api,
         "TLSRoute",
         name,
@@ -482,16 +482,23 @@ pub async fn reconcile_tls_route(
     )
     .await
     {
-        log::warn!(
-            "failed to write TLSRoute status for {}/{}: {}; retrying",
-            namespace,
-            name,
-            e
-        );
-        return Err(e.into());
-    }
+        Ok(write) => write,
+        Err(e) => {
+            log::warn!(
+                "failed to write TLSRoute status for {}/{}: {}; retrying",
+                namespace,
+                name,
+                e
+            );
+            return Err(e.into());
+        }
+    };
 
-    Ok(Action::await_change())
+    if status_write.record(&ctx.store, route.as_ref()) {
+        Ok(Action::requeue(std::time::Duration::ZERO))
+    } else {
+        Ok(Action::await_change())
+    }
 }
 
 #[cfg(test)]
