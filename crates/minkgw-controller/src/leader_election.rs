@@ -973,6 +973,14 @@ impl LeaderElector {
             .clone()
     }
 
+    #[cfg(all(test, not(coverage)))]
+    pub(crate) fn set_last_observation_for_test(&self, obs: Option<LeaseObservation>) {
+        *self
+            .last_observation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = obs;
+    }
+
     pub fn client(&self) -> &kube::Client {
         &self.client
     }

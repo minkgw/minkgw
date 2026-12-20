@@ -420,7 +420,7 @@ impl DataplaneTemplate {
             ),
             controller_addr: var("MINKGW_CONTROLLER_ADDR")
                 .unwrap_or_else(|| "minkgw-controller:50051".into()),
-            controller_namespace: var("MINKGW_NAMESPACE").unwrap_or_else(|| "minkgw".into()),
+            controller_namespace: crate::tls_policy::controller_namespace(),
             grpc_tls_secret: var("MINKGW_GRPC_TLS_SECRET"),
             log_level: var("MINKGW_DATAPLANE_LOG_LEVEL").unwrap_or_else(|| "info".into()),
             access_log: var("MINKGW_DATAPLANE_ACCESS_LOG").is_some_and(|v| parse_bool(&v)),

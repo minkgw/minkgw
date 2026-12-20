@@ -2065,7 +2065,7 @@ mod tests {
 
         // Also check standby LeaseObservation.observed_at and pending Lease renewTime
         // are reflected in the digest even when clocks, deadlines, and RV ranks match.
-        let mut obs_drv = ElectionDriver::new(&rt, &cfg);
+        let obs_drv = ElectionDriver::new(&rt, &cfg);
         assert!(obs_drv.insts[1].elector.last_observation().is_some());
         let d_obs_1 = obs_drv.digest();
         let obs_orig = obs_drv.insts[1]
@@ -2076,14 +2076,6 @@ mod tests {
             observed_at: obs_orig.observed_at + Duration::from_secs(1),
             ..obs_orig.clone()
         };
-        obs_drv.insts[1].elector = LeaderElector::with_clock(
-            obs_drv.insts[1].elector.client().clone(),
-            obs_drv.insts[1].elector.config().clone(),
-            cfg.timing,
-            Arc::clone(&obs_drv.insts[1].metrics),
-            Arc::clone(&obs_drv.insts[1].clock) as Arc<dyn MonotonicClock>,
-            None,
-        );
         // Directly compare hash_lease_payload on pending Lease PUTs with differing renewTime.
         let mut h1 = TwinHasher::default();
         let mut h2 = TwinHasher::default();
@@ -2133,22 +2125,21 @@ mod tests {
             h2.finish_u128(),
             "digest must distinguish pending Lease renewTime values"
         );
-        // Check shifted LeaseObservation differs when compared with identical server state.
+        // Directly exercise ElectionDriver::digest for shifted observed_at and absent observation.
+        obs_drv.insts[1]
+            .elector
+            .set_last_observation_for_test(Some(obs_shifted));
+        let d_obs_shifted = obs_drv.digest();
+        assert_ne!(
+            d_obs_1, d_obs_shifted,
+            "ElectionDriver::digest must distinguish standby LeaseObservation.observed_at"
+        );
+        obs_drv.insts[1].elector.set_last_observation_for_test(None);
         let d_obs_none = obs_drv.digest();
         assert_ne!(
             d_obs_1, d_obs_none,
-            "digest must distinguish present vs absent standby LeaseObservation"
+            "ElectionDriver::digest must distinguish present vs absent standby LeaseObservation"
         );
-        let mut h_obs_1 = TwinHasher::default();
-        let mut h_obs_2 = TwinHasher::default();
-        for (h, obs) in [(&mut h_obs_1, &obs_orig), (&mut h_obs_2, &obs_shifted)] {
-            1u8.hash(h);
-            obs.holder_identity.hash(h);
-            obs.renew_time.map(|t| t.as_nanosecond()).hash(h);
-            obs.lease_transitions.hash(h);
-            obs.observed_at.hash(h);
-        }
-        assert_ne!(h_obs_1.finish_u128(), h_obs_2.finish_u128());
     }
 
     #[test]

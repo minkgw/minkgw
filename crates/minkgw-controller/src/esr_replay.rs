@@ -626,17 +626,86 @@ fn diff_json_with_allowlist(
     }
 }
 
+fn parse_store_sections(dump: &str) -> (BTreeMap<&str, &str>, Vec<&str>) {
+    let mut sections = BTreeMap::new();
+    let mut unsectioned = Vec::new();
+    for line in dump.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((name, body)) = line.split_once(": ") {
+            sections.insert(name, body);
+        } else {
+            unsectioned.push(line);
+        }
+    }
+    (sections, unsectioned)
+}
+
+fn diff_store_dumps(model: &str, real: &str, diffs: &mut Vec<String>) {
+    if model == real {
+        return;
+    }
+    let before = diffs.len();
+    let (m_secs, m_unsec) = parse_store_sections(model);
+    let (r_secs, r_unsec) = parse_store_sections(real);
+    let all_sections: BTreeSet<&str> = m_secs.keys().chain(r_secs.keys()).copied().collect();
+    for section in all_sections {
+        let is_secret = section == "secrets";
+        match (m_secs.get(section), r_secs.get(section)) {
+            (Some(m), Some(r)) if m != r => {
+                if is_secret {
+                    diffs.push(
+                        "store_dump section `secrets` mismatch (cached Secret payload values redacted)"
+                            .to_string(),
+                    );
+                } else {
+                    diffs.push(format!(
+                        "store_dump section `{section}` mismatch:\n  model: {m}\n  real:  {r}"
+                    ));
+                }
+            }
+            (Some(m), None) => {
+                if is_secret {
+                    diffs.push(
+                        "store_dump section `secrets` missing on real server (cached Secret payload values redacted)"
+                            .to_string(),
+                    );
+                } else {
+                    diffs.push(format!(
+                        "store_dump section `{section}` missing on real server (model={m})"
+                    ));
+                }
+            }
+            (None, Some(r)) => {
+                if is_secret {
+                    diffs.push(
+                        "store_dump section `secrets` unexpected on real server (cached Secret payload values redacted)"
+                            .to_string(),
+                    );
+                } else {
+                    diffs.push(format!(
+                        "store_dump section `{section}` unexpected on real server (real={r})"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    if m_unsec != r_unsec {
+        diffs.push("store_dump unsectioned lines differ".to_string());
+    }
+    if diffs.len() == before {
+        diffs.push("store_dump mismatch (whitespace or line-order difference)".to_string());
+    }
+}
+
 pub(crate) fn compare_observables(
     model: &ReplayObservable,
     real: &ReplayObservable,
 ) -> Result<(), Vec<String>> {
     let mut diffs = Vec::new();
-    if model.store_dump != real.store_dump {
-        diffs.push(format!(
-            "store_dump mismatch:\n--- model ---\n{}\n--- real ---\n{}",
-            model.store_dump, real.store_dump
-        ));
-    }
+    diff_store_dumps(&model.store_dump, &real.store_dump, &mut diffs);
 
     let all_status_keys: BTreeSet<&String> =
         model.statuses.keys().chain(real.statuses.keys()).collect();
@@ -1143,6 +1212,17 @@ mod tests {
         })
     }
 
+    fn k8s_forbidden(path: &str) -> Value {
+        json!({
+            "kind": "Status",
+            "apiVersion": "v1",
+            "status": "Failure",
+            "message": format!("forbidden delete on {path}"),
+            "reason": "Forbidden",
+            "code": 403
+        })
+    }
+
     #[test]
     fn offline_replay_traces_match_model_self_consistency() {
         let h = Harness::new();
@@ -1401,6 +1481,102 @@ mod tests {
             errs.iter()
                 .any(|e| e.contains("lkg_secret presence mismatch")),
             "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn checkpoint_diagnostics_omit_cached_secret_sentinel_on_store_mismatch() {
+        let model_sentinel = "CACHED-SECRET-SENTINEL-98765";
+        let real_sentinel = "CACHED-SECRET-SENTINEL-REAL-54321";
+        let sec_key = crate::store::NamespacedName {
+            namespace: "infra".into(),
+            name: "tls-cert".into(),
+        };
+
+        let store_m = ConfigStore::new_for_model();
+        let store_r = ConfigStore::new_for_model();
+        store_m.secrets.insert(
+            sec_key.clone(),
+            crate::store::SecretState {
+                data: std::collections::HashMap::from([(
+                    "tls.key".into(),
+                    model_sentinel.to_string(),
+                )]),
+            },
+        );
+        store_r.secrets.insert(
+            sec_key.clone(),
+            crate::store::SecretState {
+                data: std::collections::HashMap::from([(
+                    "tls.key".into(),
+                    model_sentinel.to_string(),
+                )]),
+            },
+        );
+        store_m.namespace_labels.insert(
+            "apps".into(),
+            BTreeMap::from([("team".into(), "alpha".into())]),
+        );
+        store_r.namespace_labels.insert(
+            "apps".into(),
+            BTreeMap::from([("team".into(), "beta".into())]),
+        );
+
+        let tracked = BTreeSet::new();
+        let empty = BTreeMap::new();
+        let cp_m = ReplayCheckpoint {
+            step_index: 0,
+            observable: extract_observable_scoped(&store_m, &empty, &tracked, "minkgw", &[]),
+        };
+        let cp_r = ReplayCheckpoint {
+            step_index: 0,
+            observable: extract_observable_scoped(&store_r, &empty, &tracked, "minkgw", &[]),
+        };
+        let errs = compare_checkpoints(&[cp_m], &[cp_r]).unwrap_err();
+        assert!(
+            errs.iter().any(|e| {
+                e.contains("checkpoint #0 (step 0):")
+                    && e.contains("store_dump section `namespace_labels` mismatch")
+            }),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().all(|e| !e.contains(model_sentinel)),
+            "must not leak cached Secret sentinel on unrelated store diff: {errs:?}"
+        );
+
+        // Now align namespace_labels and mutate only the cached Secret payload.
+        store_r.namespace_labels.insert(
+            "apps".into(),
+            BTreeMap::from([("team".into(), "alpha".into())]),
+        );
+        store_r.secrets.insert(
+            sec_key,
+            crate::store::SecretState {
+                data: std::collections::HashMap::from([(
+                    "tls.key".into(),
+                    real_sentinel.to_string(),
+                )]),
+            },
+        );
+        let cp_m2 = ReplayCheckpoint {
+            step_index: 0,
+            observable: extract_observable_scoped(&store_m, &empty, &tracked, "minkgw", &[]),
+        };
+        let cp_r2 = ReplayCheckpoint {
+            step_index: 0,
+            observable: extract_observable_scoped(&store_r, &empty, &tracked, "minkgw", &[]),
+        };
+        let errs = compare_checkpoints(&[cp_m2], &[cp_r2]).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("store_dump section `secrets` mismatch")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .all(|e| !e.contains(model_sentinel) && !e.contains(real_sentinel)),
+            "must not leak cached Secret sentinels on secrets diff: {errs:?}"
         );
     }
 
@@ -1741,13 +1917,26 @@ mod tests {
                 format!("/api/v1/namespaces/{run_apps}/secrets/unrelated-secret"),
                 json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "unrelated-secret", "namespace": run_apps}}),
             ),
+            // Unrelated PVC as the ONLY object inside run_backend (unlisted kind) -> must never be cascade-deleted.
+            (
+                format!("/api/v1/namespaces/{run_backend}/persistentvolumeclaims/unrelated-pvc"),
+                json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": "unrelated-pvc", "namespace": run_backend}}),
+            ),
+            // Unrelated Secret named default-token-example inside run_infra -> must never be skipped into a namespace DELETE.
+            (
+                format!("/api/v1/namespaces/{run_infra}/secrets/default-token-example"),
+                json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "default-token-example", "namespace": run_infra}}),
+            ),
         ])));
 
         let objects_c = Arc::clone(&objects);
+        let deleted_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let deleted_paths_c = Arc::clone(&deleted_paths);
         let svc = tower::service_fn(move |req: http::Request<kube::client::Body>| {
             let method = req.method().clone();
             let path = req.uri().path().to_string();
             let objects_c = Arc::clone(&objects_c);
+            let deleted_paths_c = Arc::clone(&deleted_paths_c);
             async move {
                 let mut store = objects_c.lock().unwrap();
                 match method {
@@ -1788,6 +1977,7 @@ mod tests {
                         Ok(mock_http_response(404, &k8s_not_found("resource", &path)))
                     }
                     http::Method::DELETE => {
+                        deleted_paths_c.lock().unwrap().push(path.clone());
                         store.remove(&path);
                         Ok(mock_http_response(200, &json!({"status": "Success"})))
                     }
@@ -1801,8 +1991,17 @@ mod tests {
             .await
             .expect("cleanup succeeds");
 
+        let deleted = deleted_paths.lock().unwrap();
+        assert!(
+            !deleted.iter().any(|p| {
+                p.starts_with("/api/v1/namespaces/")
+                    && !p["/api/v1/namespaces/".len()..].contains('/')
+            }),
+            "cleanup_run must never DELETE namespaces (got {deleted:?})"
+        );
+
         let remaining = objects.lock().unwrap();
-        // Owned objects and empty owned namespaces are removed.
+        // Owned fixtures are removed.
         assert!(!remaining.contains_key(&format!(
             "/apis/gateway.networking.k8s.io/v1/namespaces/{run_infra}/gateways/gw"
         )));
@@ -1816,17 +2015,215 @@ mod tests {
         assert!(!remaining.contains_key(&format!(
             "/apis/gateway.networking.k8s.io/v1/gatewayclasses/{run_gc}"
         )));
-        assert!(!remaining.contains_key(&format!("/api/v1/namespaces/{run_infra}")));
-        assert!(!remaining.contains_key(&format!("/api/v1/namespaces/{run_backend}")));
-        assert!(!remaining.contains_key(&format!("/api/v1/namespaces/{run_lkg}")));
 
-        // Unrelated objects and the namespace holding an unrelated object survive.
+        // Unrelated objects and all run namespaces survive.
         assert!(remaining.contains_key("/api/v1/namespaces/apps/secrets/prod-db"));
         assert!(remaining.contains_key("/apis/gateway.networking.k8s.io/v1/gatewayclasses/minkgw"));
         assert!(remaining.contains_key(&format!(
             "/api/v1/namespaces/{run_apps}/secrets/unrelated-secret"
         )));
+        assert!(remaining.contains_key(&format!(
+            "/api/v1/namespaces/{run_backend}/persistentvolumeclaims/unrelated-pvc"
+        )));
+        assert!(remaining.contains_key(&format!(
+            "/api/v1/namespaces/{run_infra}/secrets/default-token-example"
+        )));
+        assert!(remaining.contains_key(&format!("/api/v1/namespaces/{run_infra}")));
         assert!(remaining.contains_key(&format!("/api/v1/namespaces/{run_apps}")));
+        assert!(remaining.contains_key(&format!("/api/v1/namespaces/{run_backend}")));
+        assert!(remaining.contains_key(&format!("/api/v1/namespaces/{run_lkg}")));
+    }
+
+    #[tokio::test]
+    async fn cleanup_run_and_delete_propagate_forbidden_confirm_and_timeout_errors() {
+        let scope = live::ReplayRunScope::with_run_id("minkgw", "cleanerr1");
+        let run_infra = scope.live_ns("infra").to_string();
+        let run_gc = scope.class_name.clone();
+        let gw_path =
+            format!("/apis/gateway.networking.k8s.io/v1/namespaces/{run_infra}/gateways/gw");
+        let gc_path = format!("/apis/gateway.networking.k8s.io/v1/gatewayclasses/{run_gc}");
+
+        // Case 1: 403 on GatewayClass DELETE still deletes Gateway and returns error mentioning DELETE + class.
+        let objects_1: Arc<Mutex<BTreeMap<String, Value>>> = Arc::new(Mutex::new(BTreeMap::from(
+            [
+                (
+                    format!("/api/v1/namespaces/{run_infra}"),
+                    json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": run_infra, "labels": {live::REPLAY_OWNER_LABEL_KEY: "cleanerr1"}}}),
+                ),
+                (
+                    gw_path.clone(),
+                    json!({"apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway", "metadata": {"name": "gw", "namespace": run_infra, "labels": {live::REPLAY_OWNER_LABEL_KEY: "cleanerr1"}}}),
+                ),
+                (
+                    gc_path.clone(),
+                    json!({"apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass", "metadata": {"name": run_gc, "labels": {live::REPLAY_OWNER_LABEL_KEY: "cleanerr1"}}}),
+                ),
+            ],
+        )));
+        let obj1_c = Arc::clone(&objects_1);
+        let gc_path_c = gc_path.clone();
+        let svc1 = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let method = req.method().clone();
+            let path = req.uri().path().to_string();
+            let obj1_c = Arc::clone(&obj1_c);
+            let gc_path_c = gc_path_c.clone();
+            async move {
+                let mut store = obj1_c.lock().unwrap();
+                match method {
+                    http::Method::GET => {
+                        if let Some(obj) = store.get(&path) {
+                            return Ok::<_, std::convert::Infallible>(mock_http_response(200, obj));
+                        }
+                        let prefix = format!("{path}/");
+                        let items: Vec<Value> = store
+                            .iter()
+                            .filter(|(k, _)| {
+                                k.starts_with(&prefix) && !k[prefix.len()..].contains('/')
+                            })
+                            .map(|(_, v)| v.clone())
+                            .collect();
+                        if path.contains("/namespaces/") {
+                            return Ok(mock_http_response(
+                                200,
+                                &json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": items}),
+                            ));
+                        }
+                        Ok(mock_http_response(404, &k8s_not_found("resource", &path)))
+                    }
+                    http::Method::DELETE => {
+                        if path == gc_path_c {
+                            return Ok(mock_http_response(403, &k8s_forbidden(&path)));
+                        }
+                        store.remove(&path);
+                        Ok(mock_http_response(200, &json!({"status": "Success"})))
+                    }
+                    _ => panic!("unexpected HTTP method {method} on {path}"),
+                }
+            }
+        });
+        let client1 = kube::Client::new(svc1, "default");
+        let err1 = live::cleanup_run(&client1, &scope, &BTreeSet::new())
+            .await
+            .expect_err("403 on GatewayClass DELETE must fail cleanup");
+        assert!(
+            err1.contains("DELETE")
+                && err1.contains(&run_gc)
+                && (err1.contains("403") || err1.contains("Forbidden")),
+            "unexpected 403 error: {err1}"
+        );
+        {
+            let rem1 = objects_1.lock().unwrap();
+            assert!(!rem1.contains_key(&gw_path));
+            assert!(rem1.contains_key(&gc_path));
+        }
+
+        // Case 2: 500 during confirmation GET after DELETE must fail cleanup.
+        let objects_2: Arc<Mutex<BTreeMap<String, Value>>> = Arc::new(Mutex::new(BTreeMap::from(
+            [
+                (
+                    format!("/api/v1/namespaces/{run_infra}"),
+                    json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": run_infra, "labels": {live::REPLAY_OWNER_LABEL_KEY: "cleanerr1"}}}),
+                ),
+                (
+                    gw_path.clone(),
+                    json!({"apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway", "metadata": {"name": "gw", "namespace": run_infra, "labels": {live::REPLAY_OWNER_LABEL_KEY: "cleanerr1"}}}),
+                ),
+            ],
+        )));
+        let obj2_c = Arc::clone(&objects_2);
+        let gw_path_c = gw_path.clone();
+        let gw_deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gw_deleted_c = Arc::clone(&gw_deleted);
+        let svc2 = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let method = req.method().clone();
+            let path = req.uri().path().to_string();
+            let obj2_c = Arc::clone(&obj2_c);
+            let gw_path_c = gw_path_c.clone();
+            let gw_deleted_c = Arc::clone(&gw_deleted_c);
+            async move {
+                let mut store = obj2_c.lock().unwrap();
+                match method {
+                    http::Method::GET => {
+                        if path == gw_path_c && gw_deleted_c.load(Ordering::SeqCst) {
+                            return Ok::<_, std::convert::Infallible>(mock_http_response(
+                                500,
+                                &k8s_server_error(),
+                            ));
+                        }
+                        if let Some(obj) = store.get(&path) {
+                            return Ok(mock_http_response(200, obj));
+                        }
+                        let prefix = format!("{path}/");
+                        let items: Vec<Value> = store
+                            .iter()
+                            .filter(|(k, _)| {
+                                k.starts_with(&prefix) && !k[prefix.len()..].contains('/')
+                            })
+                            .map(|(_, v)| v.clone())
+                            .collect();
+                        if path.contains("/namespaces/") {
+                            return Ok(mock_http_response(
+                                200,
+                                &json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": items}),
+                            ));
+                        }
+                        Ok(mock_http_response(404, &k8s_not_found("resource", &path)))
+                    }
+                    http::Method::DELETE => {
+                        if path == gw_path_c {
+                            gw_deleted_c.store(true, Ordering::SeqCst);
+                        }
+                        store.remove(&path);
+                        Ok(mock_http_response(200, &json!({"status": "Success"})))
+                    }
+                    _ => panic!("unexpected HTTP method {method} on {path}"),
+                }
+            }
+        });
+        let client2 = kube::Client::new(svc2, "default");
+        let err2 = live::cleanup_run(&client2, &scope, &BTreeSet::new())
+            .await
+            .expect_err("500 on confirmation GET must fail cleanup");
+        assert!(
+            err2.contains("confirm GET")
+                && (err2.contains("500") || err2.contains("InternalError")),
+            "unexpected confirm GET error: {err2}"
+        );
+
+        // Case 3: exhausting deletion wait poll budget must return timeout error.
+        let svc3 = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let method = req.method().clone();
+            let run_infra = run_infra.clone();
+            async move {
+                match method {
+                    http::Method::GET => Ok::<_, std::convert::Infallible>(mock_http_response(
+                        200,
+                        &json!({"apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway", "metadata": {"name": "stuck", "namespace": run_infra}}),
+                    )),
+                    http::Method::DELETE => {
+                        Ok(mock_http_response(200, &json!({"status": "Success"})))
+                    }
+                    _ => panic!("unexpected HTTP method {method}"),
+                }
+            }
+        });
+        let client3 = kube::Client::new(svc3, "default");
+        let err3 = live::delete_if_exists_and_wait_with_budget(
+            &client3,
+            &(
+                "gateways".into(),
+                scope.live_ns("infra").to_string(),
+                "stuck".into(),
+            ),
+            2,
+            std::time::Duration::from_millis(1),
+        )
+        .await
+        .expect_err("stuck deletion must time out");
+        assert!(
+            err3.contains("timed out"),
+            "unexpected timeout error: {err3}"
+        );
     }
 
     #[tokio::test]
@@ -2421,7 +2818,11 @@ pub(crate) mod live {
         })
     }
 
-    async fn ensure_namespace(client: &kube::Client, scope: &ReplayRunScope, live_name: &str) {
+    async fn ensure_namespace(
+        client: &kube::Client,
+        scope: &ReplayRunScope,
+        live_name: &str,
+    ) -> Result<(), String> {
         let api = api_for(client, "namespaces", "");
         let obj: DynamicObject = serde_json::from_value(json!({
             "apiVersion": "v1",
@@ -2434,13 +2835,26 @@ pub(crate) mod live {
         .expect("ns obj");
         api.create(&PostParams::default(), &obj)
             .await
-            .unwrap_or_else(|e| panic!("create run namespace {live_name}: {e}"));
+            .map_err(|e| format!("create run namespace {live_name}: {e}"))?;
+        Ok(())
     }
 
-    async fn delete_if_exists_and_wait(client: &kube::Client, key: &ObjKey) {
+    pub(crate) async fn delete_if_exists_and_wait_with_budget(
+        client: &kube::Client,
+        key: &ObjKey,
+        max_polls: usize,
+        poll_interval: std::time::Duration,
+    ) -> Result<(), String> {
         let api = api_for(client, &key.0, &key.1);
-        let Some(existing) = api.get_opt(&key.2).await.unwrap_or(None) else {
-            return;
+        let existing = match api.get_opt(&key.2).await {
+            Ok(Some(obj)) => obj,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                return Err(format!(
+                    "GET {}/{} {} before delete failed: {e}",
+                    key.0, key.1, key.2
+                ));
+            }
         };
         if existing
             .metadata
@@ -2448,21 +2862,58 @@ pub(crate) mod live {
             .as_ref()
             .is_some_and(|fs| fs.iter().any(|f| f == REPLAY_FINALIZER))
         {
-            let _ = api
+            match api
                 .patch(
                     &key.2,
                     &PatchParams::default(),
                     &Patch::Merge(json!({"metadata": {"finalizers": null}})),
                 )
-                .await;
-        }
-        let _ = api.delete(&key.2, &DeleteParams::default()).await;
-        for _ in 0..200 {
-            if api.get_opt(&key.2).await.unwrap_or(None).is_none() {
-                return;
+                .await
+            {
+                Ok(_) => {}
+                Err(e) if crate::status::api_code(&e) == Some(404) => return Ok(()),
+                Err(e) => {
+                    return Err(format!(
+                        "PATCH finalizers on {}/{} {} failed: {e}",
+                        key.0, key.1, key.2
+                    ));
+                }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        match api.delete(&key.2, &DeleteParams::default()).await {
+            Ok(_) => {}
+            Err(e) if crate::status::api_code(&e) == Some(404) => return Ok(()),
+            Err(e) => {
+                return Err(format!("DELETE {}/{} {} failed: {e}", key.0, key.1, key.2));
+            }
+        }
+        for _ in 0..max_polls {
+            match api.get_opt(&key.2).await {
+                Ok(None) => return Ok(()),
+                Ok(Some(_)) => {}
+                Err(e) => {
+                    return Err(format!(
+                        "confirm GET {}/{} {} after delete failed: {e}",
+                        key.0, key.1, key.2
+                    ));
+                }
+            }
+            tokio::time::sleep(poll_interval).await;
+        }
+        Err(format!(
+            "timed out waiting for deletion of {}/{} {}",
+            key.0, key.1, key.2
+        ))
+    }
+
+    async fn delete_if_exists_and_wait(client: &kube::Client, key: &ObjKey) -> Result<(), String> {
+        delete_if_exists_and_wait_with_budget(
+            client,
+            key,
+            200,
+            std::time::Duration::from_millis(50),
+        )
+        .await
     }
 
     pub(crate) async fn cleanup_run(
@@ -2486,7 +2937,9 @@ pub(crate) mod live {
                 continue;
             }
 
-            let mut has_unrelated = false;
+            // Delete only verified run-owned fixtures; leave namespace teardown
+            // to disposal of the disposable cluster so unlisted kinds (e.g. PVC,
+            // Job) or unrelated objects can never be cascade-deleted.
             for plural in [
                 "listenersets",
                 "httproutes",
@@ -2508,7 +2961,6 @@ pub(crate) mod live {
                 let list = match api.list(&ListParams::default()).await {
                     Ok(list) => list,
                     Err(e) => {
-                        has_unrelated = true;
                         errors.push(format!("LIST {plural} in {live_ns} during cleanup: {e}"));
                         continue;
                     }
@@ -2517,36 +2969,28 @@ pub(crate) mod live {
                     let Some(name) = obj.metadata.name.clone() else {
                         continue;
                     };
-                    if plural == "secrets" && name.starts_with("default-token") {
-                        continue;
-                    }
-                    if plural == "configmaps" && name == "kube-root-ca.crt" {
-                        continue;
-                    }
                     let is_run_lkg = plural == "secrets"
                         && live_ns == scope.live_lkg_ns()
                         && name == crate::tls_policy::LKG_SECRET_NAME;
-                    if has_owner_label(&obj, &scope.run_id)
+                    if (has_owner_label(&obj, &scope.run_id)
                         || is_owned_by_gateway_uids(&obj, owned_gateway_uids)
-                        || is_run_lkg
+                        || is_run_lkg)
+                        && let Err(err) = delete_if_exists_and_wait(
+                            client,
+                            &(plural.into(), live_ns.clone(), name),
+                        )
+                        .await
                     {
-                        delete_if_exists_and_wait(client, &(plural.into(), live_ns.clone(), name))
-                            .await;
-                    } else {
-                        has_unrelated = true;
+                        errors.push(err);
                     }
                 }
-            }
-
-            if !has_unrelated {
-                let _ = ns_api.delete(&live_ns, &DeleteParams::default()).await;
             }
         }
 
         let gc_api = api_for(client, "gatewayclasses", "");
         match gc_api.get_opt(&scope.class_name).await {
             Ok(Some(gc)) if has_owner_label(&gc, &scope.run_id) => {
-                delete_if_exists_and_wait(
+                if let Err(err) = delete_if_exists_and_wait(
                     client,
                     &(
                         "gatewayclasses".into(),
@@ -2554,7 +2998,10 @@ pub(crate) mod live {
                         scope.class_name.clone(),
                     ),
                 )
-                .await;
+                .await
+                {
+                    errors.push(err);
+                }
             }
             Ok(_) => {}
             Err(e) => errors.push(format!(
@@ -2987,7 +3434,7 @@ pub(crate) mod live {
             .collect();
         for ns in &namespaces {
             if !seeded_namespaces.contains(ns) {
-                ensure_namespace(client, scope, ns).await;
+                ensure_namespace(client, scope, ns).await?;
             }
         }
         if trace.needs_fixed_class {
@@ -3042,7 +3489,7 @@ pub(crate) mod live {
                             }
                         }
                         Op::Delete => {
-                            delete_if_exists_and_wait(client, &live_key).await;
+                            delete_if_exists_and_wait(client, &live_key).await?;
                         }
                         Op::DeleteForeground => {
                             api.patch(
@@ -3078,7 +3525,7 @@ pub(crate) mod live {
                 }
                 ReplayStep::Finalize(key) => {
                     let live_key = scope.rewrite_key(key);
-                    delete_if_exists_and_wait(client, &live_key).await;
+                    delete_if_exists_and_wait(client, &live_key).await?;
                     // Allow k3s GC controller a brief moment to reap owned objects.
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }

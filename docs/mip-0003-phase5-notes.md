@@ -32,7 +32,7 @@ Restart-survival pointers for Phase 5 of `docs/mip-0003-verification.md`.
   - Drives two real `LeaderElector` instances (`ctrl-a`, `ctrl-b`) and `LeaderRuntime::shutdown_with_timeout` against a shared modelled `Lease` / `Pod` / `Gateway /status` API server with per-instance `TestClock`, bounded monotonic drift, wall-clock skew (`±30s`), and two-stage (`OnWire` → `Committed` → `DeliverResponse`) HTTP interception tracking client cancellation via `oneshot::Sender::is_closed()`.
   - Checks four safety invariants: `NO_DUAL_WRITER`, `NO_PREMATURE_RELEASE`, `NO_STALE_WRITE_COMMIT`, and `NO_LEASE_CLOBBER`.
   - Parameterized initial `Lease` duration from `cfg.timing.lease_duration_secs` and checked voluntary shutdown write authority via live `write_in_progress || !grpc_shutdown.is_cancelled()` (clean voluntary shutdown intentionally does not call `cancel_forceful()`).
-  - State digest hashes bounded `LeaderWrite` age (`age.min(max_net_delay + 1ns)`), pending `Lease` payload fields (including `renewTime`), and standby `LeaseObservation` (including `observed_at`, mirrored on `LeaderElector` under `#[cfg(all(test, not(coverage)))]`).
+  - State digest hashes bounded `LeaderWrite` age (`age.min(max_net_delay + 1ns)`), pending `Lease` payload fields (including `renewTime`), and standby `LeaseObservation` (including `observed_at`, mirrored on `LeaderElector` under `#[cfg(all(test, not(coverage)))]`, with `set_last_observation_for_test` so the regression test exercises `ElectionDriver::digest()` directly).
   - `InstState::spawned_aborts` tracks every spawned task handle across all phases, and `ElectionDriver::drop` drains `insts` and clears `in_flight` before yielding so both aborted tasks and `kube::Client` `tower::buffer` workers finish cleanly before returning.
   - Fast-tier safe sweeps use scaled `9s / 6s / 3s` timing (exact 3:2 ratio of production `15s / 10s / 2s`) with `max_net_delay = 1s` (`2s` for no-drift voluntary shutdown); all 4 mutations and all 5 deep-tier sub-sweeps (3 pairwise combined sweeps + stalled GET + pod shutdown) run production `15s / 10s / 2s` timing with `max_net_delay = 3s`.
   - TLA+ fallback was not needed.
@@ -41,9 +41,9 @@ Restart-survival pointers for Phase 5 of `docs/mip-0003-verification.md`.
 
 - Created `crates/minkgw-controller/src/esr_replay.rs` (exported at crate root under `#[cfg(all(test, not(coverage)))]`, outside `esr_model::` so `esr-deep.yml`'s `esr_model:: --ignored` never invokes live-cluster tests).
 - Replays **10 selected traces** covering all **12 modelled kinds** (asserted by offline test `selected_traces_cover_all_twelve_modelled_kinds_and_deliver_endpoint_slice`): `tcp_empty_create_and_settle`, `tcp_foreground_delete_gateway`, `tcp_route_spec_edit_detach_reattach`, `http_two_parent_route_failover`, `listener_set_and_reference_grant`, `reference_grant_cross_namespace`, `backend_tls_policy_and_configmap_edit`, `namespace_label_selector_toggle`, `policy_gateway_class_and_lkg_secret`, and `backend_endpoint_slice_lifecycle`.
-- Compares observables after **every `DrainSystem` checkpoint** (`27/27` checkpoints across the 10 traces, reporting step index on diffs), including direct comparison of the persisted `minkgw-tls-policy-lkg` Secret presence and decoded `LkgPolicyRecord` (normalizing only numeric `cm_rv`, never dumping secret payload contents).
-- Isolates live runs before any write: requires explicit `MINKGW_ESR_REPLAY_KUBECONFIG` (never calls `try_default()`), checks read-only `kube-system/minkgw-esr-replay-disposable` ConfigMap (`disposable=true`), uses run-owned namespaces (`esr-<run_id>-<logical>`) and unique `GatewayClass` (`esr-<run_id>-gc`), refuses collisions, propagates LIST errors in `sync_watch`/`snapshot_objects` (never synthesizing deletes), and cleans up only run-owned objects (preserving unrelated objects even inside a run-owned namespace).
-- Added `template.controller_namespace` parameterization in `descriptors.rs` (`reconcile_gateway_class_fut`) and `esr_model/kinds.rs` (`bus_with_lkg_ns`, `gone_with_lkg_ns`, `cache_then`) so live runs scope LKG Secrets without mutating process env.
+- Compares observables after **every `DrainSystem` checkpoint** (`27/27` checkpoints across the 10 traces, reporting step index on diffs), including direct comparison of the persisted `minkgw-tls-policy-lkg` Secret presence and decoded `LkgPolicyRecord` (normalizing only numeric `cm_rv`, never dumping secret payload contents). Store mismatch diagnostics emit only differing sections and redact cached `secrets` payload values.
+- Isolates live runs before any write: requires explicit `MINKGW_ESR_REPLAY_KUBECONFIG` (never calls `try_default()`), checks read-only `kube-system/minkgw-esr-replay-disposable` ConfigMap (`disposable=true`), uses run-owned namespaces (`esr-<run_id>-<logical>`) and unique `GatewayClass` (`esr-<run_id>-gc`), refuses collisions, propagates LIST errors in `sync_watch`/`snapshot_objects` (never synthesizing deletes), deletes only verified run-owned fixtures (leaving namespace teardown to disposal of the disposable cluster so unlisted kinds such as PVCs or Jobs cannot be cascade-deleted), and propagates GET/PATCH/DELETE/confirmation failures and timeouts in `delete_if_exists_and_wait` and `cleanup_run`.
+- Added `template.controller_namespace` parameterization in `descriptors.rs` (`reconcile_gateway_class_fut`), `provisioner.rs` (`DataplaneTemplate::from_env` initialized via `tls_policy::controller_namespace()` so `MINKGW_NAMESPACE` trimming matches watches/callbacks), `tls_policy.rs` (`parse_controller_namespace`), and `esr_model/kinds.rs` (`bus_with_lkg_ns`, `gone_with_lkg_ns`, `cache_then`) so live runs scope LKG Secrets without mutating process env.
 - Added strict value-checked `is_allowed_provisioned_spec_default` (exact 13 `Deployment.spec` and 9 `Service.spec` defaults; zero status defaults) and targeted normalizers (`creation_timestamp`, `ListenerSet` integer `creation_timestamp`, embedded LKG Secret JSON `cm_rv`, numeric policy ConfigMap `(rv=<digits>)` / `cm_rv=<digits>,` in `GatewayClass` messages, Gateway-scoped provisioned names when `prefix8` repeats across model Gateways, and `kubernetes.io/metadata.name` / `minkgw.dev/esr-replay-run` namespace labels).
 - Added advisory nightly workflow `.github/workflows/esr-replay.yml` (creates `kube-system/minkgw-esr-replay-disposable`, passes `MINKGW_ESR_REPLAY_KUBECONFIG: /etc/rancher/k3s/k3s.yaml`, and runs `esr_replay::live:: --ignored --nocapture --test-threads=1` on `cron: "0 5 * * *"` and `workflow_dispatch`).
 
@@ -57,7 +57,7 @@ Across all 10 traces (`27/27` checkpoints), **zero** status, `metadata.generatio
 
 ## Verified Measurements
 
-- **Fast leader election sweeps (`esr_model::election::`, debug, `32.75 s` total, `10` passed, `0` failed, `2` ignored):**
+- **Fast leader election sweeps (`esr_model::election::`, debug, `33.74 s` total, `10` passed, `0` failed, `2` ignored):**
   - `election_stalled_renewal_stalled_get_never_overlap`: `541` states, `902` edges — safe
   - `election_stalled_renewal_stalled_put_never_overlap`: `877` states, `1,399` edges — safe
   - `election_delayed_success_acquire_and_renew_never_overlap`: `1,002` states, `1,636` edges — safe
@@ -79,7 +79,7 @@ Across all 10 traces (`27/27` checkpoints), **zero** status, `metadata.generatio
   - `converges_from_a_settled_world`: `2,116` states, `7,023` transitions, `4` resting places
   - `converges_from_an_empty_cluster`: `1,596` states, `5,462` transitions, `4` resting places
 - **Trace replay (`esr_replay`):**
-  - Offline unit tests (`esr_replay::tests::`): `10` passed, `0` failed (`4.17 s`).
+  - Offline unit tests (`esr_replay::tests::`): `12` passed, `0` failed (`15.17 s`).
   - Live k3s replay (`esr_replay::live:: --ignored`, `rancher/k3s:v1.37.2-k3s1` + Gateway API `v1.7.1` experimental CRDs): **`10` passed, `0` failed across `27` checkpoints (`24.83 s`)**.
 
 ## Completion Status
