@@ -3460,3 +3460,267 @@ fn deep_converges_from_a_settled_world_budget_2() {
     );
     assert_converges(&report);
 }
+
+/// Regression test for PR #72 (`PRRT_kwDOWBGQrc7GseLg`): split `GatewayClass`
+/// LKG persistence must apply the mirrored Secret, `gateway_classes` entry, and
+/// `Event::GatewayClass` bus events to the live store right after LKG write
+/// succeeds (before delivering any Secret watch and before patching `/status`),
+/// matching atomic execution.
+#[test]
+fn split_policy_gateway_class_lkg_matches_atomic_before_secret_watch() {
+    use super::world::{
+        gc_key, lkg_secret_key, policy_cm_key, policy_config_map_object,
+        policy_gateway_class_object,
+    };
+
+    let h = Harness::new();
+    let lkg_ns = crate::tls_policy::controller_namespace();
+    let gc_short = (String::new(), "minkgw".to_string());
+    let cm_key = policy_cm_key(&lkg_ns);
+    let cm_short = (cm_key.1.clone(), cm_key.2.clone());
+    let lkg_key = lkg_secret_key(&lkg_ns);
+    let lkg_store_key = NamespacedName {
+        namespace: lkg_ns.clone(),
+        name: crate::tls_policy::LKG_SECRET_NAME.to_string(),
+    };
+
+    let make_sim = |split: bool| {
+        let mut cluster = Cluster::default();
+        cluster.put(gc_key(), policy_gateway_class_object(&lkg_ns));
+        cluster.put(gw_key(), gateway_object());
+        cluster.put(cm_key.clone(), policy_config_map_object(&lkg_ns, true));
+        let mut sim = Sim::starting_in(
+            Arc::new(World::policy_gateway_class()),
+            &cluster.objects,
+            0,
+            true,
+        );
+        sim.split_api_calls = split;
+        sim.apply(&Step::Watch(Kind::GatewayClass), &h);
+        sim.apply(&Step::Watch(Kind::ConfigMap), &h);
+        sim.apply(&Step::Reconcile(Kind::ConfigMap, cm_short.clone()), &h);
+        assert!(sim.store.policy_inputs_synced());
+        while sim.enabled().contains(&Step::Bus(Kind::GatewayClass)) {
+            sim.apply(&Step::Bus(Kind::GatewayClass), &h);
+        }
+        sim
+    };
+
+    let mut atomic = make_sim(false);
+    atomic.apply(&Step::Reconcile(Kind::GatewayClass, gc_short.clone()), &h);
+    let atomic_gc = atomic
+        .store
+        .gateway_classes
+        .get("minkgw")
+        .expect("atomic class inserted")
+        .clone();
+    let atomic_lkg = atomic
+        .store
+        .secrets
+        .get(&lkg_store_key)
+        .expect("atomic LKG mirrored")
+        .clone();
+    let atomic_gc_events: Vec<_> = atomic
+        .sched(Kind::Gateway)
+        .pending
+        .iter()
+        .filter(|ev| matches!(ev, crate::store::Event::GatewayClass(n) if n == "minkgw"))
+        .cloned()
+        .collect();
+    assert!(!atomic_gc_events.is_empty());
+
+    let mut split = make_sim(true);
+    split.apply(&Step::Reconcile(Kind::GatewayClass, gc_short.clone()), &h);
+    let cont_gc = Step::Continue(Kind::GatewayClass, gc_short);
+    assert!(
+        split.enabled().contains(&cont_gc),
+        "split GatewayClass must pause before LKG Secret write"
+    );
+    assert!(
+        !split.cluster.objects.contains_key(&lkg_key),
+        "LKG Secret must not be written before first Continue"
+    );
+
+    // Advance until LKG Secret is persisted (before final status PATCH Continue
+    // and without delivering any Secret watch).
+    let mut steps = 0usize;
+    while !split.cluster.objects.contains_key(&lkg_key) {
+        steps += 1;
+        assert!(steps <= 8, "LKG write did not complete within 8 Continues");
+        split.apply(&cont_gc, &h);
+    }
+    // Wait until status patch stage is reached (so post-LKG live store apply has run).
+    let mut post_steps = 0usize;
+    while !split.store.gateway_classes.contains_key("minkgw") && split.enabled().contains(&cont_gc)
+    {
+        post_steps += 1;
+        assert!(post_steps <= 8, "post-LKG store apply did not run");
+        split.apply(&cont_gc, &h);
+    }
+    assert!(
+        split.cluster.objects[&gc_key()].get("status").is_none(),
+        "GatewayClass status PATCH must pause on its own Continue step"
+    );
+    let split_gc = split
+        .store
+        .gateway_classes
+        .get("minkgw")
+        .expect("split live class must exist right after LKG persistence")
+        .clone();
+    let split_lkg = split
+        .store
+        .secrets
+        .get(&lkg_store_key)
+        .expect("split mirrored LKG Secret must exist before Secret watch")
+        .clone();
+    let split_gc_events: Vec<_> = split
+        .sched(Kind::Gateway)
+        .pending
+        .iter()
+        .filter(|ev| matches!(ev, crate::store::Event::GatewayClass(n) if n == "minkgw"))
+        .cloned()
+        .collect();
+
+    assert_eq!(split_gc, atomic_gc);
+    assert_eq!(split_lkg.data, atomic_lkg.data);
+    assert_eq!(split_gc_events, atomic_gc_events);
+
+    // Final Continue patches GatewayClass status cleanly.
+    while split.enabled().contains(&cont_gc) {
+        split.apply(&cont_gc, &h);
+    }
+    assert!(
+        split.cluster.objects[&gc_key()]["status"]["conditions"]
+            .as_array()
+            .is_some_and(|cs| cs
+                .iter()
+                .any(|c| c["type"] == "Accepted" && c["status"] == "True"))
+    );
+}
+
+/// Regression test for PR #72 (`PRRT_kwDOWBGQrc7GseLh`): `Sim::digest()` must
+/// distinguish two otherwise-identical paused split `Gateway` reconciles whose
+/// frozen `gw_ref.ports` differ (port `80` only vs ports `80` + `8080` from an
+/// accepted `ListenerSet`), because advancing them provisions different Service
+/// ports.
+#[test]
+fn split_gateway_provisioning_digest_distinguishes_frozen_listener_set_ports() {
+    use super::world::{http_gateway_object, listener_set_object, ls_key};
+
+    let h = Harness::new();
+    let gw_short = ("infra".to_string(), "gw".to_string());
+    let ls_short = ("infra".to_string(), "ls".to_string());
+    let cont_gw = Step::Continue(Kind::Gateway, gw_short.clone());
+
+    let mut cluster = Cluster::default();
+    cluster.put(gw_key(), http_gateway_object("gw", "*.example.com", true));
+    cluster.put(ls_key(), listener_set_object());
+
+    // State 1: pause Gateway BEFORE ListenerSet is accepted (frozen ports = [80]).
+    let mut s1 = Sim::starting_in(Arc::new(World::listener_set()), &cluster.objects, 0, true);
+    s1.split_api_calls = true;
+    while s1.enabled().contains(&Step::Watch(Kind::Gateway)) {
+        s1.apply(&Step::Watch(Kind::Gateway), &h);
+    }
+    while s1.enabled().contains(&Step::Watch(Kind::ListenerSet)) {
+        s1.apply(&Step::Watch(Kind::ListenerSet), &h);
+    }
+    s1.apply(&Step::Reconcile(Kind::Gateway, gw_short.clone()), &h);
+    assert!(s1.enabled().contains(&cont_gw));
+    // Now reconcile ListenerSet (atomic flag off temporarily) so BOTH states
+    // have identical live store, cluster, caches, and queues.
+    s1.split_api_calls = false;
+    s1.apply(&Step::Reconcile(Kind::ListenerSet, ls_short.clone()), &h);
+    s1.split_api_calls = true;
+    while s1.enabled().contains(&Step::Bus(Kind::Gateway)) {
+        s1.apply(&Step::Bus(Kind::Gateway), &h);
+    }
+    while s1.enabled().contains(&Step::Bus(Kind::ListenerSet)) {
+        s1.apply(&Step::Bus(Kind::ListenerSet), &h);
+    }
+
+    // State 2: re-plan Gateway AFTER ListenerSet is accepted (frozen ports = [80, 8080]).
+    let mut s2 = s1.fork();
+    s2.in_flight.remove(&(Kind::Gateway, gw_short.clone()));
+    s2.sched_mut(Kind::Gateway).queue.insert(gw_short.clone());
+    s2.apply(&Step::Reconcile(Kind::Gateway, gw_short.clone()), &h);
+    assert!(s2.enabled().contains(&cont_gw));
+
+    // Clear the Gateway queue entry from s1 so live store, cluster, caches,
+    // queues, and empty `responses` match identically across s1 and s2.
+    s1.sched_mut(Kind::Gateway).queue.remove(&gw_short);
+    s2.sched_mut(Kind::Gateway).queue.remove(&gw_short);
+
+    assert_ne!(
+        s1.digest(),
+        s2.digest(),
+        "digest must distinguish frozen Gateway provisioning plans with different ports"
+    );
+
+    // Advance both states through provisioning and verify generated Service ports differ.
+    let service_ports = |mut sim: Sim| -> Vec<i64> {
+        let mut guard = 0usize;
+        while sim.enabled().contains(&cont_gw) {
+            guard += 1;
+            assert!(guard <= 32, "Gateway Continue loop did not terminate");
+            sim.apply(&cont_gw, &h);
+        }
+        let svc_val = sim
+            .cluster
+            .objects
+            .iter()
+            .find(|(k, _)| k.0 == "services" && k.1 == "infra")
+            .map(|(_, v)| v.clone())
+            .expect("provisioned Service must exist");
+        let mut ports: Vec<i64> = svc_val["spec"]["ports"]
+            .as_array()
+            .expect("Service ports array")
+            .iter()
+            .filter_map(|p| p["port"].as_i64())
+            .collect();
+        ports.sort_unstable();
+        ports
+    };
+    assert_eq!(service_ports(s1), vec![80]);
+    assert_eq!(service_ports(s2), vec![80, 8080]);
+}
+
+/// Regression test for PR #72 (`PRRT_kwDOWBGQrc7GseLi`): for a retained deleted
+/// `GatewayClass` with no cached `provisioned_gateways` entry, split
+/// `Reconcile(Gateway)` must pause BEFORE the owned `Deployment` GET (leaving
+/// any armed API fault untouched), and the first `Continue` must issue the GET
+/// and consume the fault.
+#[test]
+fn split_gateway_retained_class_pauses_before_owned_deployment_lookup() {
+    let h = Harness::new();
+    let lkg_secret = deleted_class_lkg_secret("minkgw");
+    let setup = settled_world_without_endpoint_slice(&h, &[(gw_key(), gateway_object())], 0);
+    let mut world = World::tcp_without_endpoint_slice();
+    world.kinds = vec![Kind::Gateway];
+
+    let mut sim = Sim::starting_in(Arc::new(world), &setup.cluster.objects, 0, true)
+        .with_seed_secrets(vec![lkg_secret]);
+    sim.split_api_calls = true;
+    while sim.enabled().contains(&Step::Watch(Kind::Gateway)) {
+        sim.apply(&Step::Watch(Kind::Gateway), &h);
+    }
+    sim.cluster.fault = Some(ApiFault::ServerError);
+
+    let gw_short = (gw_key().1, gw_key().2);
+    sim.apply(&Step::Reconcile(Kind::Gateway, gw_short.clone()), &h);
+    let cont_gw = Step::Continue(Kind::Gateway, gw_short);
+    assert!(
+        sim.cluster.fault.is_some(),
+        "Reconcile(Gateway) must NOT execute owned Deployment GET before Continue"
+    );
+    assert!(
+        sim.enabled().contains(&cont_gw),
+        "Reconcile(Gateway) must pause on Continue(Gateway) before Deployment lookup"
+    );
+
+    sim.apply(&cont_gw, &h);
+    assert!(
+        sim.cluster.fault.is_none(),
+        "first Continue(Gateway) must execute the owned Deployment GET and consume the fault"
+    );
+}

@@ -19,12 +19,16 @@ use crate::reconcilers::gateway::{
     self as gw_rec, DeploymentLookup, GatewayPostReconcile, GatewayPreReconcile, GatewayPrepared,
     GatewayProvisionPlan, ProbeOutcome, ProvisioningOutcome, TcpProbeCheck,
 };
+use crate::reconcilers::gateway_class::{
+    self as gc_rec, GatewayClassEvaluation, LkgAction, LkgLookup,
+};
 use crate::reconcilers::provisioner::{
     self, DataplaneTemplate, GatewayRef, RequestedStaticAddress,
 };
 use crate::reconcilers::{ReconcileContext, ReconcileError};
-use crate::store::{ConfigStore, Event, GatewayClassState};
+use crate::store::{ConfigStore, Event, GatewayClassPolicyState, GatewayClassState};
 use crate::test_support::{TestWriters, mark_writer_ready};
+use crate::tls_policy;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Step {
@@ -68,6 +72,22 @@ impl Step {
     pub(crate) fn is_timer(&self) -> bool {
         matches!(self, Step::Timer(..))
     }
+}
+
+#[derive(Clone)]
+pub(crate) enum GatewayClassStage {
+    ForeignDeleteLkg {
+        lkg_ns: String,
+        responses: Vec<RecordedResponse>,
+    },
+    LkgWrite {
+        lkg_ns: String,
+        eval: Box<GatewayClassEvaluation>,
+        responses: Vec<RecordedResponse>,
+    },
+    StatusPatch {
+        desired_status: Value,
+    },
 }
 
 pub(crate) enum GatewayStage {
@@ -117,8 +137,8 @@ impl Clone for GatewayStage {
 }
 
 pub(crate) enum InFlightReconcile {
-    /// Non-Gateway reconcile stepped by replaying recorded API responses on a
-    /// forked `start_store` scratch copy and running the next call live.
+    /// Non-Gateway/non-GatewayClass reconcile stepped by replaying recorded API
+    /// responses on a forked `start_store` scratch copy and running the next call live.
     Replay {
         object: Arc<Value>,
         start_store: Arc<ConfigStore>,
@@ -129,6 +149,13 @@ pub(crate) enum InFlightReconcile {
     Gateway {
         object: Arc<Value>,
         stage: GatewayStage,
+    },
+    /// GatewayClass reconcile stepped across explicit LKG persistence, live
+    /// store application, and `/status` patch stages so post-await side effects
+    /// always land on the live `ConfigStore`.
+    GatewayClass {
+        object: Arc<Value>,
+        stage: GatewayClassStage,
     },
 }
 
@@ -141,10 +168,15 @@ impl InFlightReconcile {
                 responses,
             } => Self::Replay {
                 object: Arc::clone(object),
-                start_store: Arc::new(start_store.fork_for_model()),
+                // `start_store` is never mutated after snapshot capture; share via Arc.
+                start_store: Arc::clone(start_store),
                 responses: responses.clone(),
             },
             Self::Gateway { object, stage } => Self::Gateway {
+                object: Arc::clone(object),
+                stage: stage.clone(),
+            },
+            Self::GatewayClass { object, stage } => Self::GatewayClass {
                 object: Arc::clone(object),
                 stage: stage.clone(),
             },
@@ -689,6 +721,37 @@ impl Sim {
                         }
                     }
                 }
+                InFlightReconcile::GatewayClass { object, stage } => {
+                    record_rv(&mut collected, &fallback_key, extract_rv(object));
+                    match stage {
+                        GatewayClassStage::ForeignDeleteLkg { responses, .. } => {
+                            for resp in responses {
+                                let rk = resp_obj_key(&resp.body, &fallback_key);
+                                record_rv(&mut collected, &rk, extract_rv(&resp.body));
+                            }
+                        }
+                        GatewayClassStage::LkgWrite {
+                            eval, responses, ..
+                        } => {
+                            if let GatewayClassPolicyState::Active {
+                                cm_namespace,
+                                cm_name,
+                                cm_rv,
+                                ..
+                            } = &eval.state.policy_state
+                            {
+                                let cm_key =
+                                    ("configmaps".into(), cm_namespace.clone(), cm_name.clone());
+                                record_rv(&mut collected, &cm_key, cm_rv.parse::<u64>().ok());
+                            }
+                            for resp in responses {
+                                let rk = resp_obj_key(&resp.body, &fallback_key);
+                                record_rv(&mut collected, &rk, extract_rv(&resp.body));
+                            }
+                        }
+                        GatewayClassStage::StatusPatch { .. } => {}
+                    }
+                }
             }
         }
         finalize_rv_ranks(collected)
@@ -740,21 +803,28 @@ impl Sim {
                         1u8.hash(&mut h);
                         hash_for_digest(&fallback_key, object, &rv_ranks, &mut h);
                         match stage {
-                            GatewayStage::LookupThenPre { deploy_name, .. } => {
+                            GatewayStage::LookupThenPre {
+                                deploy_name,
+                                gw_ref,
+                            } => {
                                 0u8.hash(&mut h);
                                 deploy_name.hash(&mut h);
+                                hash_gateway_ref(gw_ref, &mut h);
                             }
                             GatewayStage::Provisioning {
                                 prepared,
                                 gw_ref,
+                                static_addrs,
                                 responses,
-                                ..
                             } => {
                                 1u8.hash(&mut h);
-                                prepared.gw_accepted.hash(&mut h);
-                                prepared.gc_accepted.hash(&mut h);
-                                prepared.generation.hash(&mut h);
-                                gw_ref.uid.hash(&mut h);
+                                hash_gateway_prepared(prepared, &mut h);
+                                hash_gateway_ref(gw_ref, &mut h);
+                                static_addrs.len().hash(&mut h);
+                                for addr in static_addrs {
+                                    addr.value.hash(&mut h);
+                                    addr.ip.hash(&mut h);
+                                }
                                 responses.len().hash(&mut h);
                                 for resp in responses {
                                     resp.status.hash(&mut h);
@@ -764,14 +834,49 @@ impl Sim {
                             }
                             GatewayStage::StatusPatch { prepared, post } => {
                                 2u8.hash(&mut h);
-                                prepared.gw_accepted.hash(&mut h);
-                                prepared.gc_accepted.hash(&mut h);
-                                prepared.generation.hash(&mut h);
+                                hash_gateway_prepared(prepared, &mut h);
                                 post.attached_routes_changed.hash(&mut h);
                                 post.addresses_changed.hash(&mut h);
                                 post.conditions_changed.hash(&mut h);
-                                (post.action != Action::await_change()).hash(&mut h);
+                                format!("{:?}", post.action).hash(&mut h);
                                 post.desired_status.to_string().hash(&mut h);
+                                format!("{:?}", post.all_current_conditions).hash(&mut h);
+                                format!("{:?}", post.all_desired_conditions).hash(&mut h);
+                            }
+                        }
+                    }
+                    InFlightReconcile::GatewayClass { object, stage } => {
+                        2u8.hash(&mut h);
+                        hash_for_digest(&fallback_key, object, &rv_ranks, &mut h);
+                        match stage {
+                            GatewayClassStage::ForeignDeleteLkg { lkg_ns, responses } => {
+                                0u8.hash(&mut h);
+                                lkg_ns.hash(&mut h);
+                                responses.len().hash(&mut h);
+                                for resp in responses {
+                                    resp.status.hash(&mut h);
+                                    let rk = resp_obj_key(&resp.body, &fallback_key);
+                                    hash_for_digest(&rk, &resp.body, &rv_ranks, &mut h);
+                                }
+                            }
+                            GatewayClassStage::LkgWrite {
+                                lkg_ns,
+                                eval,
+                                responses,
+                            } => {
+                                1u8.hash(&mut h);
+                                lkg_ns.hash(&mut h);
+                                hash_gateway_class_eval(eval, &rv_ranks, &mut h);
+                                responses.len().hash(&mut h);
+                                for resp in responses {
+                                    resp.status.hash(&mut h);
+                                    let rk = resp_obj_key(&resp.body, &fallback_key);
+                                    hash_for_digest(&rk, &resp.body, &rv_ranks, &mut h);
+                                }
+                            }
+                            GatewayClassStage::StatusPatch { desired_status } => {
+                                2u8.hash(&mut h);
+                                desired_status.to_string().hash(&mut h);
                             }
                         }
                     }
@@ -1301,13 +1406,26 @@ impl Sim {
             self.kind(kind).gone(&self.store, &key);
             return;
         };
+        if kind == Kind::GatewayClass {
+            self.apply_reconcile_gateway_class_split(key, object);
+            return;
+        }
         if kind == Kind::Gateway {
             let gw: Gateway =
                 serde_json::from_value((*object).clone()).expect("Gateway deserializes");
             if let Some((deploy_name, gw_ref)) =
                 gw_rec::needs_owned_deployment_lookup(&gw, &self.store)
             {
-                self.run_gateway_lookup_and_pre(key, object, deploy_name, Box::new(gw_ref), h);
+                self.in_flight.insert(
+                    (Kind::Gateway, key),
+                    InFlightReconcile::Gateway {
+                        object,
+                        stage: GatewayStage::LookupThenPre {
+                            deploy_name,
+                            gw_ref: Box::new(gw_ref),
+                        },
+                    },
+                );
             } else {
                 match gw_rec::reconcile_gateway_pre(&gw, &self.store, DeploymentLookup::NotNeeded) {
                     Ok(GatewayPreReconcile::Skip(action)) => {
@@ -1319,7 +1437,16 @@ impl Sim {
                         deploy_name,
                         gw_ref,
                     }) => {
-                        self.run_gateway_lookup_and_pre(key, object, deploy_name, gw_ref, h);
+                        self.in_flight.insert(
+                            (Kind::Gateway, key),
+                            InFlightReconcile::Gateway {
+                                object,
+                                stage: GatewayStage::LookupThenPre {
+                                    deploy_name,
+                                    gw_ref,
+                                },
+                            },
+                        );
                     }
                     Ok(GatewayPreReconcile::Continue(prepared)) => {
                         self.in_flight_gateway_after_pre(key, object, gw, prepared, &h.template, h);
@@ -1360,6 +1487,129 @@ impl Sim {
                         responses: Vec::new(),
                     },
                 );
+            }
+        }
+    }
+
+    fn apply_reconcile_gateway_class_split(&mut self, key: Key, object: Arc<Value>) {
+        let gc: GatewayClass =
+            serde_json::from_value((*object).clone()).expect("GatewayClass deserializes");
+        let lkg_ns = tls_policy::controller_namespace();
+        let Some(name) = gc.metadata.name.as_deref() else {
+            let _ = self.settle(
+                Kind::GatewayClass,
+                key,
+                Err(ReconcileError::MissingField("metadata.name".to_string())),
+            );
+            return;
+        };
+
+        if gc.metadata.deletion_timestamp.is_some() {
+            gc_rec::on_deleted(&self.store, name, &lkg_ns);
+            if self.settle(Kind::GatewayClass, key.clone(), Ok(Action::await_change())) {
+                self.record_settlement(Kind::GatewayClass, &key);
+            }
+            return;
+        }
+
+        let Some(eval) = gc_rec::evaluate_gateway_class_with_support(
+            &gc,
+            &self.store,
+            &lkg_ns,
+            tls_policy::CONTROLLER_SUPPORTS_ENFORCE,
+        ) else {
+            if !matches!(
+                gc_rec::lkg_lookup(&self.store, &lkg_ns, name),
+                LkgLookup::Missing
+            ) {
+                self.in_flight.insert(
+                    (Kind::GatewayClass, key),
+                    InFlightReconcile::GatewayClass {
+                        object,
+                        stage: GatewayClassStage::ForeignDeleteLkg {
+                            lkg_ns,
+                            responses: Vec::new(),
+                        },
+                    },
+                );
+                return;
+            }
+            self.store.pending_lkg_cleanups.remove(name);
+            gc_rec::release_foreign(&self.store, name);
+            if self.settle(Kind::GatewayClass, key.clone(), Ok(Action::await_change())) {
+                self.record_settlement(Kind::GatewayClass, &key);
+            }
+            return;
+        };
+
+        self.store.pending_lkg_cleanups.remove(name);
+        if eval.hold_status_patch {
+            if self.store.insert_and_notify(
+                &self.store.gateway_classes,
+                name.to_string(),
+                eval.state,
+            ) {
+                self.store.publish(Event::GatewayClass(name.to_string()));
+            }
+            self.store.mark_unresolved_gateways();
+            if self.settle(
+                Kind::GatewayClass,
+                key.clone(),
+                Ok(Action::requeue(std::time::Duration::from_millis(200))),
+            ) {
+                self.record_settlement(Kind::GatewayClass, &key);
+            }
+            return;
+        }
+
+        if !matches!(eval.lkg_action, LkgAction::None) {
+            self.in_flight.insert(
+                (Kind::GatewayClass, key),
+                InFlightReconcile::GatewayClass {
+                    object,
+                    stage: GatewayClassStage::LkgWrite {
+                        lkg_ns,
+                        eval: Box::new(eval),
+                        responses: Vec::new(),
+                    },
+                },
+            );
+            return;
+        }
+
+        self.finish_gateway_class_post_lkg(key, object, &gc, &lkg_ns, eval);
+    }
+
+    fn finish_gateway_class_post_lkg(
+        &mut self,
+        key: Key,
+        object: Arc<Value>,
+        gc: &GatewayClass,
+        lkg_ns: &str,
+        eval: GatewayClassEvaluation,
+    ) {
+        let name = gc.metadata.name.as_deref().unwrap_or_default();
+        let desired_conditions =
+            gc_rec::apply_gateway_class_eval_to_store(&self.store, name, lkg_ns, eval);
+        match gc_rec::plan_gateway_class_status_patch(gc, desired_conditions) {
+            Some(desired_status) => {
+                self.in_flight.insert(
+                    (Kind::GatewayClass, key),
+                    InFlightReconcile::GatewayClass {
+                        object,
+                        stage: GatewayClassStage::StatusPatch { desired_status },
+                    },
+                );
+            }
+            None => {
+                let action = if self.store.note_status_unchanged(gc) {
+                    Action::requeue(std::time::Duration::ZERO)
+                } else {
+                    Action::await_change()
+                };
+                if self.settle(Kind::GatewayClass, key.clone(), Ok(action)) {
+                    self.record_settlement(Kind::GatewayClass, &key);
+                }
             }
         }
     }
@@ -1614,6 +1864,137 @@ impl Sim {
                     }
                 }
             },
+            InFlightReconcile::GatewayClass { object, stage } => {
+                let gc: GatewayClass =
+                    serde_json::from_value((*object).clone()).expect("GatewayClass deserializes");
+                let name = gc.metadata.name.as_deref().unwrap_or_default().to_string();
+                let client = h.client.clone();
+                match stage {
+                    GatewayClassStage::ForeignDeleteLkg {
+                        lkg_ns,
+                        mut responses,
+                    } => {
+                        let run = Self::run_step_transport(
+                            &mut self.cluster,
+                            h,
+                            responses.clone(),
+                            true,
+                            tls_policy::delete_lkg_entry(&client, &lkg_ns, &name),
+                        );
+                        match run {
+                            StepRun::Paused(live_resp) => {
+                                if let Some(resp) = live_resp {
+                                    responses.push(resp);
+                                }
+                                self.in_flight.insert(
+                                    (Kind::GatewayClass, key),
+                                    InFlightReconcile::GatewayClass {
+                                        object,
+                                        stage: GatewayClassStage::ForeignDeleteLkg {
+                                            lkg_ns,
+                                            responses,
+                                        },
+                                    },
+                                );
+                            }
+                            StepRun::Finished(Err(e)) => {
+                                tls_policy::TLS_POLICY_METRICS.inc_error(&name, "lkg_write_failed");
+                                let _ = self.settle(
+                                    Kind::GatewayClass,
+                                    key,
+                                    Err(ReconcileError::Kube(e)),
+                                );
+                            }
+                            StepRun::Finished(Ok(())) => {
+                                gc_rec::mirror_lkg_cache_remove(&self.store, &lkg_ns, &name);
+                                self.store.pending_lkg_cleanups.remove(&name);
+                                gc_rec::release_foreign(&self.store, &name);
+                                if self.settle(
+                                    Kind::GatewayClass,
+                                    key.clone(),
+                                    Ok(Action::await_change()),
+                                ) {
+                                    self.record_settlement(Kind::GatewayClass, &key);
+                                }
+                            }
+                        }
+                    }
+                    GatewayClassStage::LkgWrite {
+                        lkg_ns,
+                        eval,
+                        mut responses,
+                    } => {
+                        let run = match &eval.lkg_action {
+                            LkgAction::None => StepRun::Finished(Ok(())),
+                            LkgAction::PersistActive(bytes) => Self::run_step_transport(
+                                &mut self.cluster,
+                                h,
+                                responses.clone(),
+                                true,
+                                tls_policy::persist_lkg_active(
+                                    &client,
+                                    &lkg_ns,
+                                    &name,
+                                    bytes.clone(),
+                                ),
+                            ),
+                            LkgAction::DeleteIfPresent => Self::run_step_transport(
+                                &mut self.cluster,
+                                h,
+                                responses.clone(),
+                                true,
+                                tls_policy::delete_lkg_entry(&client, &lkg_ns, &name),
+                            ),
+                        };
+                        match run {
+                            StepRun::Paused(live_resp) => {
+                                if let Some(resp) = live_resp {
+                                    responses.push(resp);
+                                }
+                                self.in_flight.insert(
+                                    (Kind::GatewayClass, key),
+                                    InFlightReconcile::GatewayClass {
+                                        object,
+                                        stage: GatewayClassStage::LkgWrite {
+                                            lkg_ns,
+                                            eval,
+                                            responses,
+                                        },
+                                    },
+                                );
+                            }
+                            StepRun::Finished(Err(e)) => {
+                                tls_policy::TLS_POLICY_METRICS.inc_error(&name, "lkg_write_failed");
+                                let _ = self.settle(
+                                    Kind::GatewayClass,
+                                    key,
+                                    Err(ReconcileError::Kube(e)),
+                                );
+                            }
+                            StepRun::Finished(Ok(())) => {
+                                self.finish_gateway_class_post_lkg(
+                                    key, object, &gc, &lkg_ns, *eval,
+                                );
+                            }
+                        }
+                    }
+                    GatewayClassStage::StatusPatch { desired_status } => {
+                        *h.slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                            std::mem::take(&mut self.cluster);
+                        let res = h.rt.block_on(gc_rec::apply_gateway_class_status_patch(
+                            &name,
+                            desired_status,
+                            &client,
+                            &self.store,
+                        ));
+                        self.cluster =
+                            std::mem::take(&mut *h.slot.lock().unwrap_or_else(|e| e.into_inner()));
+                        if self.settle(Kind::GatewayClass, key.clone(), res) {
+                            self.record_settlement(Kind::GatewayClass, &key);
+                        }
+                    }
+                }
+            }
             InFlightReconcile::Replay {
                 object,
                 start_store,
@@ -1653,15 +2034,6 @@ impl Sim {
                             &scratch,
                             cached_rv,
                         );
-                        if kind == Kind::GatewayClass {
-                            if let Some(cleanup) = scratch.pending_lkg_cleanups.get(&key.1) {
-                                self.store
-                                    .pending_lkg_cleanups
-                                    .insert(key.1.clone(), cleanup.value().clone());
-                            } else {
-                                self.store.pending_lkg_cleanups.remove(&key.1);
-                            }
-                        }
                         let res = match res {
                             Ok(_) if stale_skip => Ok(Action::requeue(std::time::Duration::ZERO)),
                             other => other,
@@ -1806,6 +2178,142 @@ impl Sim {
             self.observable()
         );
     }
+}
+
+fn hash_gateway_ref(gw_ref: &GatewayRef, h: &mut TwinHasher) {
+    gw_ref.namespace.hash(h);
+    gw_ref.name.hash(h);
+    gw_ref.uid.hash(h);
+    gw_ref.ports.len().hash(h);
+    for p in &gw_ref.ports {
+        p.port.hash(h);
+        format!("{:?}", p.protocol).hash(h);
+    }
+    gw_ref.infra_labels.hash(h);
+    gw_ref.infra_annotations.hash(h);
+    gw_ref.static_addresses.len().hash(h);
+    for addr in &gw_ref.static_addresses {
+        addr.value.hash(h);
+        addr.ip.hash(h);
+    }
+}
+
+fn hash_gateway_prepared(prepared: &GatewayPrepared, h: &mut TwinHasher) {
+    prepared.key.namespace.hash(h);
+    prepared.key.name.hash(h);
+    prepared.generation.hash(h);
+    prepared.gc_accepted.hash(h);
+    prepared.gw_accepted.hash(h);
+    prepared.gw_reason.hash(h);
+    prepared.gw_message.hash(h);
+    format!("{:?}", prepared.gateway_tls.frontend_default).hash(h);
+    let mut per_port: Vec<_> = prepared.gateway_tls.frontend_per_port.iter().collect();
+    per_port.sort_by_key(|(port, _)| *port);
+    per_port.len().hash(h);
+    for (port, outcome) in per_port {
+        port.hash(h);
+        format!("{outcome:?}").hash(h);
+    }
+    prepared
+        .gateway_tls
+        .backend_client_cert_ref
+        .as_ref()
+        .map(|k| (&k.namespace, &k.name))
+        .hash(h);
+    prepared.gateway_tls.backend_client_cert_blocked.hash(h);
+    prepared.backend_resolved_refs.hash(h);
+    format!("{:?}", prepared.per_listener_conditions).hash(h);
+
+    let mut nc_listeners: Vec<_> = prepared.audit.noncompliant_listeners.iter().collect();
+    nc_listeners.sort();
+    nc_listeners.hash(h);
+    let mut nc_fe: Vec<_> = prepared.audit.noncompliant_frontend_cas.iter().collect();
+    nc_fe.sort();
+    nc_fe.hash(h);
+    let mut nc_be: Vec<_> = prepared.audit.noncompliant_backend_client.iter().collect();
+    nc_be.sort();
+    nc_be.hash(h);
+    format!("{:?}", prepared.audit.warning_events).hash(h);
+}
+
+fn hash_gateway_class_eval(
+    eval: &GatewayClassEvaluation,
+    rv_ranks: &HashMap<ObjKey, Vec<u64>>,
+    h: &mut TwinHasher,
+) {
+    eval.state.accepted.hash(h);
+    eval.state.generation.hash(h);
+    eval.state.deleted.hash(h);
+    match &eval.state.policy_state {
+        GatewayClassPolicyState::Default => 0u8.hash(h),
+        GatewayClassPolicyState::Active {
+            policy,
+            cm_namespace,
+            cm_name,
+            cm_rv,
+        } => {
+            1u8.hash(h);
+            format!("{policy:?}").hash(h);
+            cm_namespace.hash(h);
+            cm_name.hash(h);
+            let cm_key = ("configmaps".into(), cm_namespace.clone(), cm_name.clone());
+            if let Some(rank) = cm_rv.parse::<u64>().ok().and_then(|n| {
+                rv_ranks
+                    .get(&cm_key)
+                    .and_then(|ranks| ranks.iter().position(|&x| x == n))
+                    .map(|i| i + 1)
+            }) {
+                (0u8, rank).hash(h);
+            } else {
+                (1u8, cm_rv).hash(h);
+            }
+        }
+        GatewayClassPolicyState::Retained {
+            policy,
+            cm_rv,
+            enforce_digest,
+            audit_digest,
+            reason,
+            message,
+        } => {
+            2u8.hash(h);
+            format!("{policy:?}").hash(h);
+            cm_rv.is_some().hash(h);
+            enforce_digest.hash(h);
+            audit_digest.hash(h);
+            reason.hash(h);
+            message.hash(h);
+        }
+        GatewayClassPolicyState::Unresolved {
+            reason,
+            message,
+            pre_sync,
+        } => {
+            3u8.hash(h);
+            reason.hash(h);
+            message.hash(h);
+            pre_sync.hash(h);
+        }
+    }
+    eval.conditions.len().hash(h);
+    for c in &eval.conditions {
+        c.type_.hash(h);
+        c.status.hash(h);
+        c.reason.hash(h);
+        c.message.hash(h);
+        c.observed_generation.hash(h);
+    }
+    match &eval.lkg_action {
+        LkgAction::None => 0u8.hash(h),
+        LkgAction::PersistActive(bytes) => {
+            1u8.hash(h);
+            bytes.hash(h);
+        }
+        LkgAction::DeleteIfPresent => 2u8.hash(h),
+    }
+    eval.metric_invalid.hash(h);
+    eval.error_reason.hash(h);
+    eval.hold_status_patch.hash(h);
 }
 
 fn resp_obj_key(body: &Value, fallback: &ObjKey) -> ObjKey {

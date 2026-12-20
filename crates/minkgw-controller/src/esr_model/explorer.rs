@@ -64,10 +64,22 @@ pub(crate) struct GraphNode {
     pub(crate) sleep_blocked: bool,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum ViolationOrigin {
+    State(usize),
+    Edge { from: usize, step: Step },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct InvariantViolation {
+    pub(crate) origin: ViolationOrigin,
+    pub(crate) message: String,
+}
+
 pub(crate) struct Graph {
     pub(crate) nodes: Vec<GraphNode>,
     pub(crate) edges: usize,
-    pub(crate) invariant_violation: Option<(usize, String)>,
+    pub(crate) invariant_violation: Option<Box<InvariantViolation>>,
 }
 
 pub(crate) enum ExploreResult {
@@ -116,7 +128,7 @@ fn fill_shortest_paths(nodes: &mut [GraphNode]) {
     }
 }
 
-fn check_step_properties(
+pub(crate) fn check_step_properties(
     step: &Step,
     before: &Sim,
     after: &Sim,
@@ -153,12 +165,15 @@ fn explore_full(
     let mut ids: HashMap<u128, usize> = HashMap::new();
     let mut nodes: Vec<GraphNode> = vec![GraphNode::default()];
     let mut edges = 0usize;
-    let mut invariant_violation: Option<(usize, String)> = None;
+    let mut invariant_violation: Option<Box<InvariantViolation>> = None;
 
     if let Some(inv) = state_invariant
         && let Err(msg) = inv(&initial)
     {
-        invariant_violation = Some((0, msg));
+        invariant_violation = Some(Box::new(InvariantViolation {
+            origin: ViolationOrigin::State(0),
+            message: msg,
+        }));
     }
 
     ids.insert(initial.digest(), 0);
@@ -192,7 +207,10 @@ fn explore_full(
                         && let Some(inv) = state_invariant
                         && let Err(msg) = inv(&next)
                     {
-                        invariant_violation = Some((new_id, msg));
+                        invariant_violation = Some(Box::new(InvariantViolation {
+                            origin: ViolationOrigin::State(new_id),
+                            message: msg,
+                        }));
                     }
                     ids.insert(digest, new_id);
                     nodes.push(GraphNode::default());
@@ -203,7 +221,13 @@ fn explore_full(
             if invariant_violation.is_none()
                 && let Some(msg) = prop_err
             {
-                invariant_violation = Some((next_id, msg));
+                invariant_violation = Some(Box::new(InvariantViolation {
+                    origin: ViolationOrigin::Edge {
+                        from: id,
+                        step: step.clone(),
+                    },
+                    message: msg,
+                }));
             }
             nodes[id].edges.push(Edge {
                 step,
@@ -532,12 +556,15 @@ fn explore_reduced(
     let mut best_sleep: Vec<Option<HashSet<Step>>> = vec![None];
     let mut on_stack: Vec<bool> = vec![false];
     let mut stats = ReduceStats::default();
-    let mut invariant_violation: Option<(usize, String)> = None;
+    let mut invariant_violation: Option<Box<InvariantViolation>> = None;
 
     if let Some(inv) = state_invariant
         && let Err(msg) = inv(&initial)
     {
-        invariant_violation = Some((0, msg));
+        invariant_violation = Some(Box::new(InvariantViolation {
+            origin: ViolationOrigin::State(0),
+            message: msg,
+        }));
     }
 
     ids.insert(initial.digest(), 0);
@@ -552,7 +579,7 @@ fn explore_reduced(
                       best_sleep: &mut Vec<Option<HashSet<Step>>>,
                       on_stack: &mut Vec<bool>,
                       stats: &mut ReduceStats,
-                      invariant_violation: &mut Option<(usize, String)>|
+                      invariant_violation: &mut Option<Box<InvariantViolation>>|
      -> Result<(), ExploreResult> {
         loop {
             let enabled = sim.enabled();
@@ -616,7 +643,10 @@ fn explore_reduced(
                             && let Some(inv) = state_invariant
                             && let Err(msg) = inv(&next)
                         {
-                            *invariant_violation = Some((new_id, msg));
+                            *invariant_violation = Some(Box::new(InvariantViolation {
+                                origin: ViolationOrigin::State(new_id),
+                                message: msg,
+                            }));
                         }
                         ids.insert(digest, new_id);
                         nodes.push(GraphNode::default());
@@ -629,7 +659,13 @@ fn explore_reduced(
                 if invariant_violation.is_none()
                     && let Some(msg) = prop_err
                 {
-                    *invariant_violation = Some((next_id, msg));
+                    *invariant_violation = Some(Box::new(InvariantViolation {
+                        origin: ViolationOrigin::Edge {
+                            from: id,
+                            step: step.clone(),
+                        },
+                        message: msg,
+                    }));
                 }
                 if edge_seen[id].insert(step.clone()) {
                     nodes[id].edges.push(Edge {
@@ -748,7 +784,10 @@ fn explore_reduced(
                     && let Some(inv) = state_invariant
                     && let Err(msg) = inv(&next)
                 {
-                    invariant_violation = Some((new_id, msg));
+                    invariant_violation = Some(Box::new(InvariantViolation {
+                        origin: ViolationOrigin::State(new_id),
+                        message: msg,
+                    }));
                 }
                 ids.insert(digest, new_id);
                 nodes.push(GraphNode::default());
@@ -761,7 +800,13 @@ fn explore_reduced(
         if invariant_violation.is_none()
             && let Some(msg) = prop_err
         {
-            invariant_violation = Some((next_id, msg));
+            invariant_violation = Some(Box::new(InvariantViolation {
+                origin: ViolationOrigin::Edge {
+                    from: id,
+                    step: step.clone(),
+                },
+                message: msg,
+            }));
         }
         if edge_seen[id].insert(step.clone()) {
             nodes[id].edges.push(Edge {
