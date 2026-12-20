@@ -2076,7 +2076,7 @@ fn deterministic_http_route_parent_swap_covers_issue_52() {
             ),
             (svc_key(), service_object()),
         ],
-        budget(2),
+        2,
     );
 
     let initial_route = sim.cluster.objects[&http_route_key()].clone();
@@ -2126,27 +2126,14 @@ fn deterministic_http_route_parent_swap_covers_issue_52() {
         .collect();
     assert_eq!(after_parents.len(), 1);
     assert_eq!(after_parents[0]["parentRef"]["name"], "gw-b");
-    // Strip lastTransitionTime so we verify the conditions themselves matched.
-    let strip_ltt = |conds: &Value| -> Vec<(String, String, String)> {
-        let mut v: Vec<_> = conds
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| {
-                (
-                    c["type"].as_str().unwrap_or_default().to_string(),
-                    c["status"].as_str().unwrap_or_default().to_string(),
-                    c["reason"].as_str().unwrap_or_default().to_string(),
-                )
-            })
-            .collect();
-        v.sort();
-        v
-    };
-    assert_eq!(
-        strip_ltt(&after_parents[0]["conditions"]),
-        strip_ltt(&initial_conds),
-        "parent swap with identical conditions must still replace parentRef (#52)"
+    let initial_conds: Vec<k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition> =
+        serde_json::from_value(initial_conds).expect("deserialize initial HTTPRoute conditions");
+    let after_conds: Vec<k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition> =
+        serde_json::from_value(after_parents[0]["conditions"].clone())
+            .expect("deserialize updated HTTPRoute conditions");
+    assert!(
+        crate::status::conditions_equal(&after_conds, &initial_conds),
+        "parent swap with identical conditions must still replace parentRef (#52): before={initial_conds:?}, after={after_conds:?}"
     );
 }
 
@@ -2205,6 +2192,7 @@ fn converges_phase_2c_from_empty() {
     assert_eq!(before_rr["reason"], "RefNotPermitted");
 
     let mut rg_trace = rg_sim.fork();
+    rg_trace.user_budget = 1;
     rg_trace.apply(&Step::User(UserAction::create(ref_grant_key())), &h);
     rg_trace.user_budget = 0;
     rg_trace.run_to_rest(&h);
@@ -2327,14 +2315,15 @@ fn deep_converges_gateway_class_and_gateway_lifecycle() {
     settled_pf.allowed_actions = vec![UserAction::delete(gw_key())];
     assert_converges(&check(settled_pf, &h, MAX_STATES));
 
-    // 1c. Policy-free Gateway create under an existing GatewayClass.
+    // 1c. Policy-free Gateway create or GatewayClass delete (no Gateway present)
+    //     under a settled GatewayClass.
     let mut create_gw = settled_world_in(
         &h,
         World::gateway_with_class(),
         &[(gc_key(), gateway_class_object())],
         budget(1),
     );
-    create_gw.allowed_actions = vec![UserAction::create(gw_key())];
+    create_gw.allowed_actions = vec![UserAction::create(gw_key()), UserAction::delete(gc_key())];
     assert_converges(&check(create_gw, &h, MAX_STATES));
 
     // 2. Deleted policy-bearing GatewayClass (LKG Secret seeded) with Gateway,

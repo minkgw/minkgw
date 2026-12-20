@@ -5,7 +5,7 @@ Restart-survival pointers for Phase 2c of `docs/mip-0003-verification.md`.
 ## Branch & PR Stack
 
 - **Branch:** `feat/mip-0003-phase-2c`
-- **Base branch:** `feat/mip-0003-phase-2b` (PR #67 @ `fae4816`, rebased after review fixes)
+- **Base branch:** `feat/mip-0003-phase-2b` (PR #67 @ `6be5c9f`, rebased after review fixes)
 - **Related issues:** #52 (already closed on GitHub; fix in `status::patch_route_parent_status` with unit tests across `http_route.rs`, `grpc_route.rs`, `tls_route.rs`, `l4_route.rs`, and `status.rs`), #47 (deleted-class LKG recovery).
 
 ## Key Files & Symbols
@@ -31,22 +31,22 @@ Restart-survival pointers for Phase 2c of `docs/mip-0003-verification.md`.
 
 ## Design Notes & Boundaries
 
-- **Policy-free vs policy-bearing deleted `GatewayClass`:** Deleting a policy-free Default `GatewayClass` while a `Gateway` references it intentionally keeps cached Gateways serving on the running leader while a restart ends adoption (`docs/mip-0002-ca.md`). `deep_converges_gateway_class_and_gateway_lifecycle` therefore covers policy-free class create/delete without a Gateway (1a), Gateway delete under a policy-free class (1b), Gateway create under a policy-free class (1c), and deleted policy-bearing class with LKG Secret + owned Deployment `recovery_evidence` + `Service` + `EndpointSlice` (2). Live deletion of a policy-bearing `GatewayClass` awaits Phase 2d (`ConfigMap` and `Secret` watches).
+- **Policy-free vs policy-bearing deleted `GatewayClass`:** Deleting a policy-free Default `GatewayClass` while a `Gateway` references it intentionally keeps cached Gateways serving on the running leader while a restart ends adoption (`docs/mip-0002-ca.md`). `deep_converges_gateway_class_and_gateway_lifecycle` therefore covers policy-free class create from empty (1a), Gateway delete under a policy-free class (1b), Gateway create or policy-free class delete with no Gateway present (1c), and deleted policy-bearing class with LKG Secret + owned Deployment `recovery_evidence` + `Service` + `EndpointSlice` (2). Live deletion of a policy-bearing `GatewayClass` awaits Phase 2d (`ConfigMap` and `Secret` watches).
 - **`withheld_gateways`:** Intentionally cleared only by `compiler.rs::commit_compiled_withheld` (not by `evict_gateway`). In `converges_gateway_under_deleted_class_with_and_without_deployment`, the LKG fixture uses canonicalized `CanonicalRuleSet` via `minkgw_types::validate_and_canonicalize_rule_set`.
 
-## Verified Measurements (rebased on `c363c48`)
+## Verified Measurements (rebased on `c363c48`; Case 1c/2 re-verified on `6be5c9f`)
 
 Release deep-tier builds use `CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`.
 
-### Batch A (`136.16 s` runtime, `4m51s` build)
+### Batch A (`136.16 s` runtime, `4m51s` build; Case 1c/2 rerun `69.79 s`, `4m50s` build)
 
 | Test | States | Transitions | Resting Places |
 |:---|---:|---:|---:|
 | `deep_converges_from_a_settled_world_with_endpoint_slice` | 28,662 | 128,596 | 4 |
 | `deep_converges_gateway_class_and_gateway_lifecycle` (1a) | 11 | 15 | 2 |
 | `deep_converges_gateway_class_and_gateway_lifecycle` (1b) | 17 | 20 | 3 |
-| `deep_converges_gateway_class_and_gateway_lifecycle` (1c) | 12 | 17 | 2 |
-| `deep_converges_gateway_class_and_gateway_lifecycle` (2) | 107,034 | 407,319 | 2 |
+| `deep_converges_gateway_class_and_gateway_lifecycle` (1c) | 18 | 24 | 3 |
+| `deep_converges_gateway_class_and_gateway_lifecycle` (2) | 104,880 | 400,190 | 2 |
 | `deep_converges_listener_set_full` | 30,983 | 136,419 | 4 |
 | `deep_converges_two_parent_http_route_from_empty` | 2,073 | 6,976 | 3 |
 | `deep_converges_two_parent_http_route_settled` | 2,939 | 10,015 | 3 |
