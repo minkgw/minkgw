@@ -1390,8 +1390,12 @@ fn converges_through_an_api_fault() {
 }
 
 /// Fast-tier periodic prune check: 4-kind settled route/service delete plus
-/// Gateway+Service delete (exercises `Prune` on every modelled kind, covering
-/// #51). Full settled 4-kind start runs in the deep tier.
+/// Gateway+Service delete (exercises `Prune` on the watch-driven kinds
+/// `Gateway`, `TCPRoute`, and `Service`, covering #51). Because
+/// `Step::Watch(Kind::EndpointSlice)` runs `cache_then` and `deliver`
+/// atomically (§3.3), `EndpointSlice` stale eviction is tested directly in
+/// `step_prune_evicts_stale_endpoint_slice_from_store`. Full settled 4-kind
+/// start runs in the deep tier.
 #[test]
 fn converges_through_a_prune() {
     let h = Harness::new();
@@ -1415,6 +1419,91 @@ fn converges_through_a_prune() {
         &h,
         MAX_STATES,
     ));
+}
+
+/// Directly exercise `Step::Prune` against a stale `EndpointSlice` in
+/// `ConfigStore` (unreachable from atomic `Watch(EndpointSlice)` steps): the
+/// orphan slice must be evicted while the live dataplane slice is preserved.
+#[test]
+fn step_prune_evicts_stale_endpoint_slice_from_store() {
+    use crate::store::ServiceKey;
+    use minkgw_types::BackendEndpoint;
+
+    let h = Harness::new();
+    let mut sim = with_faults(
+        settled_world(&h, &tcp_world_objects(), 0),
+        vec![Step::Prune],
+    );
+    let live_slice_key = sim
+        .store
+        .endpointslice_service
+        .iter()
+        .find(|e| e.value().0 == "infra")
+        .map(|e| e.key().clone())
+        .expect("settled dataplane EndpointSlice must be tracked");
+    let live_svc_key = sim
+        .store
+        .endpointslice_service
+        .get(&live_slice_key)
+        .unwrap()
+        .value()
+        .clone();
+
+    let orphan_slice = ("apps".to_string(), "orphan-eps".to_string());
+    let orphan_svc = ("apps".to_string(), "backend".to_string());
+    let orphan_ep_key = ServiceKey {
+        namespace: "apps".into(),
+        name: "backend".into(),
+        port: 8080,
+    };
+    sim.store.update_endpointslice(
+        "apps",
+        "orphan-eps",
+        "backend",
+        None,
+        vec![],
+        BTreeMap::from([(
+            8080u16,
+            vec![BackendEndpoint {
+                address: "10.0.0.99".into(),
+                port: 8080,
+            }],
+        )]),
+    );
+    assert!(sim.store.endpointslice_service.contains_key(&orphan_slice));
+    assert!(sim.store.service_slice_endpoints.contains_key(&orphan_svc));
+    assert!(sim.store.endpoints.contains_key(&orphan_ep_key));
+    assert!(
+        sim.enabled().contains(&Step::Prune),
+        "stale EndpointSlice in store must enable Step::Prune"
+    );
+
+    sim.apply(&Step::Prune, &h);
+    assert!(
+        !sim.store.endpointslice_service.contains_key(&orphan_slice),
+        "Step::Prune must evict stale orphan EndpointSlice"
+    );
+    assert!(
+        !sim.store.service_slice_endpoints.contains_key(&orphan_svc),
+        "Step::Prune must drop stale orphan slice endpoints"
+    );
+    assert!(
+        !sim.store.endpoints.contains_key(&orphan_ep_key),
+        "Step::Prune must drop published endpoints of stale orphan slice"
+    );
+    assert!(
+        sim.store
+            .endpointslice_service
+            .contains_key(&live_slice_key),
+        "Step::Prune must keep live dataplane EndpointSlice"
+    );
+    assert!(
+        sim.store
+            .endpoints
+            .iter()
+            .any(|e| e.key().namespace == live_svc_key.0 && e.key().name == live_svc_key.1),
+        "Step::Prune must keep published endpoints of live dataplane slice"
+    );
 }
 
 // ---------------------------------------------------------------------------

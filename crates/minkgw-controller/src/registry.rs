@@ -795,16 +795,34 @@ where
     K: Resource<DynamicType = ()> + 'static,
     S: futures::Stream<Item = Result<watcher::Event<K>, watcher::Error>>,
 {
+    let mut init_seen: Option<std::collections::HashSet<crate::store::StatusGateKey>> = None;
     stream.filter_map(move |item| {
         let keep = match &item {
-            Ok(watcher::Event::Apply(obj)) | Ok(watcher::Event::InitApply(obj)) => {
+            Ok(watcher::Event::Init) => {
+                init_seen = Some(std::collections::HashSet::new());
+                true
+            }
+            Ok(watcher::Event::InitApply(obj)) => {
+                if let Some(seen) = init_seen.as_mut() {
+                    seen.insert(ConfigStore::status_gate_key(obj));
+                }
                 store.observe_spec_watch_apply(obj)
             }
+            Ok(watcher::Event::InitDone) => {
+                if let Some(seen) = init_seen.take() {
+                    store.prune_spec_watch_gate::<K>(&seen);
+                }
+                true
+            }
+            Ok(watcher::Event::Apply(obj)) => store.observe_spec_watch_apply(obj),
             Ok(watcher::Event::Delete(obj)) => {
                 store.observe_spec_watch_delete(obj);
                 true
             }
-            _ => true,
+            Err(_) => {
+                init_seen = None;
+                true
+            }
         };
         futures::future::ready(keep.then_some(item))
     })
@@ -1245,6 +1263,71 @@ mod tests {
                 "apply gen=1 rv=1"
             ]
         );
+    }
+
+    #[test]
+    fn spec_changes_prunes_status_watch_gate_on_relist_and_ignores_aborted_init() {
+        use watcher::Event::*;
+        let store = Arc::new(ConfigStore::new());
+        let mk_gw = |name: &str, rv: &str| {
+            let mut gw = gateway(1, rv, "True");
+            gw.metadata.name = Some(name.into());
+            gw
+        };
+        let keep = mk_gw("gw-keep", "1");
+        let gone = mk_gw("gw-gone", "2");
+        let keep_key = (
+            "gateways".to_string(),
+            "ns".to_string(),
+            "gw-keep".to_string(),
+        );
+        let gone_key = (
+            "gateways".to_string(),
+            "ns".to_string(),
+            "gw-gone".to_string(),
+        );
+        let other_kind_key = (
+            "tcproutes".to_string(),
+            "ns".to_string(),
+            "route-1".to_string(),
+        );
+
+        assert!(store.observe_spec_watch_apply(&keep));
+        assert!(store.observe_spec_watch_apply(&gone));
+        store
+            .status_watch_gate
+            .insert(other_kind_key.clone(), Default::default());
+
+        // Aborted relist (Err between Init and InitDone) must not prune gw-gone.
+        let run =
+            |events: Vec<Result<watcher::Event<crate::gateway_types::Gateway>, watcher::Error>>| {
+                let s = Arc::clone(&store);
+                futures::executor::block_on(async {
+                    spec_changes(futures::stream::iter(events), s)
+                        .collect::<Vec<_>>()
+                        .await
+                })
+            };
+        let _ = run(vec![
+            Ok(Init),
+            Ok(InitApply(keep.clone())),
+            Err(watcher::Error::NoResourceVersion),
+            Ok(InitDone),
+        ]);
+        assert!(store.status_watch_gate.contains_key(&keep_key));
+        assert!(store.status_watch_gate.contains_key(&gone_key));
+        assert!(store.status_watch_gate.contains_key(&other_kind_key));
+
+        // Completed relist containing only gw-keep prunes gw-gone and preserves other kinds.
+        let _ = run(vec![Ok(Init), Ok(InitApply(keep)), Ok(InitDone)]);
+        assert!(store.status_watch_gate.contains_key(&keep_key));
+        assert!(!store.status_watch_gate.contains_key(&gone_key));
+        assert!(store.status_watch_gate.contains_key(&other_kind_key));
+
+        // Empty completed relist prunes gw-keep while preserving other kinds.
+        let _ = run(vec![Ok(Init), Ok(InitDone)]);
+        assert!(!store.status_watch_gate.contains_key(&keep_key));
+        assert!(store.status_watch_gate.contains_key(&other_kind_key));
     }
 
     #[test]

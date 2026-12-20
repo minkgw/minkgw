@@ -485,7 +485,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         leader_shutdown.clone(),
     );
     leader_tasks.push(ns_handle);
-    let (rg_ctrl, rg_ready) = spec_controller::<ReferenceGrant>(&client, &ctx.store);
+    let (rg_ctrl, rg_ready) = controller::<ReferenceGrant>(&client);
     let (rg_reader, rg_sync, rg_handle) = spawn_shutdown(
         "ReferenceGrant",
         rg_ctrl,

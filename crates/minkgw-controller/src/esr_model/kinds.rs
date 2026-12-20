@@ -440,6 +440,13 @@ static ENDPOINT_SLICE: Descriptor<EndpointSlice> = Descriptor {
     gone: |store, key| {
         store.evict_endpointslice(&key.0, &key.1);
     },
+    // `fill` is required so `Step::Prune` supplies live slices to
+    // `PruneReaders::prune_with_lkg_ns` (preventing false eviction). Because
+    // `Step::Watch(Kind::EndpointSlice)` runs `cache_then` and `deliver`
+    // atomically (§3.3), reachable `esr_model` schedules never open a
+    // `store`-vs-`cache` gap on `EndpointSlice`; stale-slice eviction is
+    // covered directly by `step_prune_evicts_stale_endpoint_slice_from_store`
+    // and `prune.rs` unit tests.
     pruned: Some(Pruned {
         stored: |store| {
             store

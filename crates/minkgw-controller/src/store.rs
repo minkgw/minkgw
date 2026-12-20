@@ -1406,7 +1406,7 @@ impl ConfigStore {
         changed
     }
 
-    fn status_gate_key<K: kube::Resource<DynamicType = ()>>(obj: &K) -> StatusGateKey {
+    pub(crate) fn status_gate_key<K: kube::Resource<DynamicType = ()>>(obj: &K) -> StatusGateKey {
         (
             K::plural(&()).into_owned(),
             obj.meta().namespace.clone().unwrap_or_default(),
@@ -1461,6 +1461,19 @@ impl ConfigStore {
     pub fn observe_spec_watch_delete<K: kube::Resource<DynamicType = ()>>(&self, obj: &K) {
         let key = Self::status_gate_key(obj);
         self.status_watch_gate.remove(&key);
+    }
+
+    /// Drop `status_watch_gate` entries for kind `K` that were absent from a
+    /// completed watch relist (`Event::Init` .. `Event::InitDone`), bounding
+    /// entries for both managed and foreign objects removed during disconnect.
+    pub fn prune_spec_watch_gate<K: kube::Resource<DynamicType = ()>>(
+        &self,
+        live_keys: &std::collections::HashSet<StatusGateKey>,
+    ) {
+        let plural = K::plural(&());
+        let plural_ref = plural.as_ref();
+        self.status_watch_gate
+            .retain(|k, _| k.0 != plural_ref || live_keys.contains(k));
     }
 
     /// Record the server-returned `resourceVersion` of a status patch we just
