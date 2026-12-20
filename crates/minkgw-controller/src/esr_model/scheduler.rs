@@ -11,9 +11,9 @@ use super::api_server::{
     canonical_observable_status, client_for, extract_rv, finalize_rv_ranks, hash_for_digest,
     incarnation_of, is_provisioned, is_reconciled_gateway_api_resource, record_rv,
 };
-use super::kinds::{ModelKind, Sched, new_model};
+use super::kinds::{ModelKind, Sched, WatchCaches, new_model};
 use super::world::{Op, UserAction, World};
-use crate::gateway_types::{Gateway, GatewayClass};
+use crate::gateway_types::{BackendTLSPolicy, Gateway, GatewayClass};
 use crate::reconcilers::provisioner::DataplaneTemplate;
 use crate::reconcilers::{ReconcileContext, ReconcileError};
 use crate::store::{ConfigStore, Event, GatewayClassState};
@@ -122,6 +122,8 @@ pub(crate) struct Sim {
     /// Optional fixed Secrets seeded into the store at startup (used before
     /// `Kind::Secret` is modeled, e.g. for deleted-class LKG recovery #47).
     pub(crate) seed_secrets: Vec<k8s_openapi::api::core::v1::Secret>,
+    /// Stage 0.5 deleted-class LKG synthesis already ran (or is not needed).
+    pub(crate) synthesized_lkg_classes: bool,
 }
 
 fn fresh_store(has_gateway_class_kind: bool) -> ConfigStore {
@@ -208,6 +210,14 @@ impl Sim {
         if gate_parents && !objects.is_empty() {
             store.enable_parent_sync_gate();
         }
+        if world.kinds.contains(&Kind::GatewayClass)
+            && (listing.contains_key(&Kind::ConfigMap) || listing.contains_key(&Kind::Secret))
+        {
+            store.enable_policy_sync_gate();
+        }
+        let synthesized_lkg_classes = !(world.kinds.contains(&Kind::GatewayClass)
+            && world.kinds.contains(&Kind::Secret)
+            && listing.contains_key(&Kind::Secret));
         let tap = store.events.subscribe();
         Self {
             kinds: world.kinds.iter().map(|&k| (k, new_model(k))).collect(),
@@ -227,6 +237,7 @@ impl Sim {
             settled_initial_gateways: BTreeSet::new(),
             settled_initial_listener_sets: BTreeSet::new(),
             seed_secrets: Vec::new(),
+            synthesized_lkg_classes,
         }
     }
 
@@ -307,6 +318,7 @@ impl Sim {
             settled_initial_gateways: self.settled_initial_gateways.clone(),
             settled_initial_listener_sets: self.settled_initial_listener_sets.clone(),
             seed_secrets: self.seed_secrets.clone(),
+            synthesized_lkg_classes: self.synthesized_lkg_classes,
         }
     }
 
@@ -347,7 +359,7 @@ impl Sim {
             .expect("GatewayClass deserializes");
             mark_writer_ready(&mut writers.gateway_class, &[class]);
         }
-        if !self.seed_secrets.is_empty() {
+        if !self.seed_secrets.is_empty() && !self.kinds.contains_key(&Kind::Secret) {
             mark_writer_ready(&mut writers.secret, &self.seed_secrets);
         }
         for model in self.kinds.values() {
@@ -383,12 +395,17 @@ impl Sim {
         let mut out = self.store.canonical_dump_for_model();
         for (key, obj) in &self.cluster.objects {
             if is_reconciled_gateway_api_resource(&key.0) {
+                let mut status_str = canonical_observable_status(&obj["status"]).to_string();
+                if key.0 == "gatewayclasses" {
+                    let lkg_prefix = format!(
+                        "retaining LKG policy from {} (",
+                        crate::tls_policy::LKG_SECRET_NAME
+                    );
+                    status_str = status_str.replace(&lkg_prefix, "retaining prior policy (");
+                }
                 out.push_str(&format!(
-                    "status {} {}/{}: {}\n",
-                    key.0,
-                    key.1,
-                    key.2,
-                    canonical_observable_status(&obj["status"])
+                    "status {} {}/{}: {status_str}\n",
+                    key.0, key.1, key.2,
                 ));
             }
             if is_provisioned(obj) {
@@ -493,10 +510,14 @@ impl Sim {
         self.cluster.fault.hash(&mut h);
         self.initial_gw_watch_remaining().hash(&mut h);
         self.initial_ls_watch_remaining().hash(&mut h);
-        // The other kinds' initial LISTs matter only to `Prune`.
-        if self.fault_budget > 0 {
+        // Initial LISTs matter to `Prune`, Stage 0 policy sync, and Stage 0.5 LKG synthesis.
+        if self.fault_budget > 0
+            || !self.store.policy_inputs_synced()
+            || !self.synthesized_lkg_classes
+        {
             self.listing.hash(&mut h);
         }
+        self.synthesized_lkg_classes.hash(&mut h);
         self.initial_gateways.hash(&mut h);
         self.settled_initial_gateways.hash(&mut h);
         self.initial_listener_sets.hash(&mut h);
@@ -542,16 +563,20 @@ impl Sim {
     }
 
     /// The Gateway controller's reflector contents.
-    fn cached_gateways(&self) -> Vec<Arc<Gateway>> {
+    fn cached_of<K: serde::de::DeserializeOwned>(&self, kind: Kind) -> Vec<Arc<K>> {
         self.kinds
-            .get(&Kind::Gateway)
+            .get(&kind)
             .map(|m| {
                 m.cached()
                     .iter()
-                    .map(|v| Arc::new(serde_json::from_value((**v).clone()).expect("Gateway")))
+                    .map(|v| Arc::new(serde_json::from_value((**v).clone()).expect("cached kind")))
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn cached_gateways(&self) -> Vec<Arc<Gateway>> {
+        self.cached_of(Kind::Gateway)
     }
 
     /// Services with no EndpointSlice yet whose selector matches the pod
@@ -822,16 +847,50 @@ impl Sim {
                         model.sched_mut().queue.insert(owner);
                     }
                 }
-                let woken = self
-                    .kind(*kind)
-                    .cache_then(&short, obj.as_ref(), &self.store, &|| {
-                        self.cached_gateways()
-                    });
-                if let Some(model) = self.kinds.get_mut(&Kind::Gateway) {
-                    model.sched_mut().queue.extend(woken);
+                let woken = {
+                    let gcs = || self.cached_of::<GatewayClass>(Kind::GatewayClass);
+                    let gws = || self.cached_gateways();
+                    let btls = || self.cached_of::<BackendTLSPolicy>(Kind::BackendTLSPolicy);
+                    let caches = WatchCaches {
+                        gateway_classes: &gcs,
+                        gateways: &gws,
+                        backend_tls_policies: &btls,
+                        template: &h.template,
+                    };
+                    self.kind(*kind)
+                        .cache_then(&short, obj.as_ref(), &self.store, &caches)
+                };
+                for (dep_kind, dep_key) in woken {
+                    if let Some(model) = self.kinds.get_mut(&dep_kind) {
+                        model.sched_mut().queue.insert(dep_key);
+                    }
                 }
                 let store = Arc::clone(&self.store);
                 self.kind_mut(*kind).deliver(short, obj, &store);
+                if matches!(kind, Kind::ConfigMap | Kind::Secret)
+                    && !self.listing.contains_key(&Kind::ConfigMap)
+                    && !self.listing.contains_key(&Kind::Secret)
+                    && !self.store.policy_inputs_synced()
+                {
+                    self.store.mark_policy_inputs_synced();
+                }
+                if !self.synthesized_lkg_classes
+                    && self.store.policy_inputs_synced()
+                    && !self.listing.contains_key(&Kind::GatewayClass)
+                {
+                    self.synthesized_lkg_classes = true;
+                    let live_gc_names: std::collections::HashSet<String> = self
+                        .cached_of::<GatewayClass>(Kind::GatewayClass)
+                        .into_iter()
+                        .filter_map(|gc| gc.metadata.name.clone())
+                        .collect();
+                    let lkg_ns = crate::tls_policy::controller_namespace();
+                    crate::reconcilers::gateway_class::synthesize_deleted_class_lkg_states(
+                        &self.store,
+                        &live_gc_names,
+                        &lkg_ns,
+                    );
+                }
             }
             Step::Bus(kind) => {
                 let store = Arc::clone(&self.store);

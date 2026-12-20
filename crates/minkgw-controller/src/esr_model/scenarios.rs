@@ -2415,3 +2415,371 @@ fn deep_converges_two_parent_http_route_from_empty() {
     );
     assert_converges(&check(sim, &h, MAX_STATES));
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2d scenarios: Secret, ConfigMap, BackendTLSPolicy, Namespace
+// ---------------------------------------------------------------------------
+
+#[test]
+fn observable_detects_mutations_to_phase_2d_kinds() {
+    use super::world::{
+        apps_ns_key, backend_tls_policy_object, btls_key, ca_cm_key, ca_config_map_object,
+        http_gateway_object, http_route_key, http_route_object, https_gateway_object,
+        namespace_object, selector_gateway_object, tls_secret_key, tls_secret_object,
+    };
+    let h = Harness::new();
+
+    // Secret store data
+    let sec_sim = settled_world_in(
+        &h,
+        World::tls_secret(),
+        &[
+            (gw_key(), https_gateway_object()),
+            (tls_secret_key(), tls_secret_object(true)),
+        ],
+        0,
+    );
+    let sec_base = sec_sim.observable();
+    let sec_mut = sec_sim.fork();
+    sec_mut.store.secrets.remove(&NamespacedName {
+        namespace: "infra".into(),
+        name: "tls-cert".into(),
+    });
+    assert_ne!(sec_mut.observable(), sec_base, "store.secrets mutation");
+
+    // ConfigMap + BackendTLSPolicy status & store
+    let btls_sim = settled_world_in(
+        &h,
+        World::backend_tls_policy(),
+        &[
+            (gw_key(), http_gateway_object("gw", "*.example.com", false)),
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+                    json!(["app.example.com"]),
+                    None,
+                ),
+            ),
+            (svc_key(), service_object()),
+            (btls_key(), backend_tls_policy_object()),
+            (ca_cm_key(), ca_config_map_object(true)),
+        ],
+        0,
+    );
+    let btls_base = btls_sim.observable();
+    let mut btls_status_mut = btls_sim.fork();
+    Arc::make_mut(
+        btls_status_mut
+            .cluster
+            .objects
+            .get_mut(&btls_key())
+            .unwrap(),
+    )["status"]["ancestors"][0]["conditions"][0]["status"] = json!("False");
+    assert_ne!(
+        btls_status_mut.observable(),
+        btls_base,
+        "BackendTLSPolicy.status mutation"
+    );
+    let cm_mut = btls_sim.fork();
+    cm_mut.store.config_maps.remove(&NamespacedName {
+        namespace: "apps".into(),
+        name: "backend-ca".into(),
+    });
+    assert_ne!(cm_mut.observable(), btls_base, "store.config_maps mutation");
+
+    // Namespace labels
+    let ns_sim = settled_world_in(
+        &h,
+        World::namespace_selector(),
+        &[
+            (gw_key(), selector_gateway_object()),
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+                    json!(["app.example.com"]),
+                    None,
+                ),
+            ),
+            (svc_key(), service_object()),
+            (apps_ns_key(), namespace_object("alpha")),
+        ],
+        0,
+    );
+    let ns_base = ns_sim.observable();
+    let ns_mut = ns_sim.fork();
+    ns_mut.store.namespace_labels.remove("apps");
+    assert_ne!(
+        ns_mut.observable(),
+        ns_base,
+        "store.namespace_labels mutation"
+    );
+}
+
+#[test]
+fn converges_tls_listener_secret_lifecycle() {
+    use super::world::{
+        EDIT_SECRET_INVALID_KEY, EDIT_SECRET_VALID_KEY, https_gateway_object, tls_secret_key,
+        tls_secret_object,
+    };
+    let h = Harness::new();
+
+    // Settled valid Secret -> rotate to mismatched key or delete.
+    let mut sim = settled_world_in(
+        &h,
+        World::tls_secret(),
+        &[
+            (gw_key(), https_gateway_object()),
+            (tls_secret_key(), tls_secret_object(true)),
+        ],
+        budget(1),
+    );
+    sim.allowed_actions = vec![
+        UserAction::edit(tls_secret_key(), EDIT_SECRET_INVALID_KEY),
+        UserAction::delete(tls_secret_key()),
+    ];
+    assert_converges(&check(sim, &h, MAX_STATES));
+
+    // Missing Secret -> create valid Secret; mismatched Secret -> rotate to valid key.
+    let mut missing_sim = settled_world_in(
+        &h,
+        World::tls_secret(),
+        &[(gw_key(), https_gateway_object())],
+        budget(1),
+    );
+    missing_sim.allowed_actions = vec![UserAction::create(tls_secret_key())];
+    assert_converges(&check(missing_sim, &h, MAX_STATES));
+
+    let mut invalid_sim = settled_world_in(
+        &h,
+        World::tls_secret(),
+        &[
+            (gw_key(), https_gateway_object()),
+            (tls_secret_key(), tls_secret_object(false)),
+        ],
+        budget(1),
+    );
+    invalid_sim.allowed_actions = vec![UserAction::edit(tls_secret_key(), EDIT_SECRET_VALID_KEY)];
+    assert_converges(&check(invalid_sim, &h, MAX_STATES));
+}
+
+#[test]
+fn converges_backend_tls_policy_and_ca_configmap() {
+    use super::world::{
+        EDIT_CA_CM_EMPTY, EDIT_CA_CM_VALID, backend_tls_policy_object, btls_key, ca_cm_key,
+        ca_config_map_object, http_gateway_object, http_route_key, http_route_object,
+    };
+    let h = Harness::new();
+
+    let base_objects = [
+        (gw_key(), http_gateway_object("gw", "*.example.com", false)),
+        (
+            http_route_key(),
+            http_route_object(
+                json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+                json!(["app.example.com"]),
+                None,
+            ),
+        ),
+        (svc_key(), service_object()),
+        (btls_key(), backend_tls_policy_object()),
+        (ca_cm_key(), ca_config_map_object(true)),
+    ];
+    let mut sim = settled_world_in(&h, World::backend_tls_policy(), &base_objects, budget(1));
+    sim.allowed_actions = vec![
+        UserAction::edit(ca_cm_key(), EDIT_CA_CM_EMPTY),
+        UserAction::delete(ca_cm_key()),
+        UserAction::delete(btls_key()),
+    ];
+    assert_converges(&check(sim, &h, MAX_STATES));
+
+    // Recover from empty CA ConfigMap by restoring valid ca.crt.
+    let mut recover_sim = settled_world_in(
+        &h,
+        World::backend_tls_policy(),
+        &[
+            (gw_key(), http_gateway_object("gw", "*.example.com", false)),
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+                    json!(["app.example.com"]),
+                    None,
+                ),
+            ),
+            (svc_key(), service_object()),
+            (btls_key(), backend_tls_policy_object()),
+            (ca_cm_key(), ca_config_map_object(false)),
+        ],
+        budget(1),
+    );
+    recover_sim.allowed_actions = vec![UserAction::edit(ca_cm_key(), EDIT_CA_CM_VALID)];
+    assert_converges(&check(recover_sim, &h, MAX_STATES));
+}
+
+#[test]
+fn converges_namespace_label_selector() {
+    use super::world::{
+        EDIT_NS_LABEL_ALPHA, EDIT_NS_LABEL_BETA, apps_ns_key, http_route_key, http_route_object,
+        namespace_object, selector_gateway_object,
+    };
+    let h = Harness::new();
+
+    let mut sim = settled_world_in(
+        &h,
+        World::namespace_selector(),
+        &[
+            (gw_key(), selector_gateway_object()),
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+                    json!(["app.example.com"]),
+                    None,
+                ),
+            ),
+            (svc_key(), service_object()),
+            (apps_ns_key(), namespace_object("alpha")),
+        ],
+        budget(1),
+    );
+    sim.allowed_actions = vec![
+        UserAction::edit(apps_ns_key(), EDIT_NS_LABEL_BETA),
+        UserAction::delete(apps_ns_key()),
+    ];
+    assert_converges(&check(sim, &h, MAX_STATES));
+
+    let mut flip_back = settled_world_in(
+        &h,
+        World::namespace_selector(),
+        &[
+            (gw_key(), selector_gateway_object()),
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+                    json!(["app.example.com"]),
+                    None,
+                ),
+            ),
+            (svc_key(), service_object()),
+            (apps_ns_key(), namespace_object("beta")),
+        ],
+        budget(1),
+    );
+    flip_back.allowed_actions = vec![UserAction::edit(apps_ns_key(), EDIT_NS_LABEL_ALPHA)];
+    assert_converges(&check(flip_back, &h, MAX_STATES));
+}
+
+#[test]
+fn converges_policy_gateway_class_configmap_and_lkg() {
+    use super::world::{
+        EDIT_POLICY_CM_INVALID, gc_key, lkg_secret_key, policy_cm_key, policy_config_map_object,
+        policy_gateway_class_object,
+    };
+    let h = Harness::new();
+    let lkg_ns = crate::tls_policy::controller_namespace();
+
+    let mut sim = settled_world_in(
+        &h,
+        World::policy_gateway_class(),
+        &[
+            (gc_key(), policy_gateway_class_object(&lkg_ns)),
+            (gw_key(), gateway_object()),
+            (
+                policy_cm_key(&lkg_ns),
+                policy_config_map_object(&lkg_ns, true),
+            ),
+        ],
+        budget(1),
+    );
+    assert!(
+        sim.cluster.objects.contains_key(&lkg_secret_key(&lkg_ns)),
+        "policy-bearing GatewayClass must persist minkgw-tls-policy-lkg"
+    );
+    let deploy_key = sim
+        .cluster
+        .objects
+        .keys()
+        .find(|k| k.0 == "deployments" && k.1 == "infra")
+        .expect("provisioned Deployment must exist")
+        .clone();
+    sim.recovery_evidence.insert(deploy_key);
+    sim.allowed_actions = vec![
+        UserAction::edit(policy_cm_key(&lkg_ns), EDIT_POLICY_CM_INVALID),
+        UserAction::delete(policy_cm_key(&lkg_ns)),
+    ];
+    assert_converges(&check(sim, &h, MAX_STATES));
+}
+
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_converges_phase_2d_settled_worlds() {
+    use super::world::{
+        EDIT_BTLS_HOSTNAME, EDIT_CA_CM_EMPTY, backend_tls_policy_object, btls_key, ca_cm_key,
+        ca_config_map_object, gc_key, http_gateway_object, http_route_key, http_route_object,
+        lkg_secret_key, policy_cm_key, policy_config_map_object, policy_gateway_class_object,
+    };
+    let h = Harness::new();
+    let lkg_ns = crate::tls_policy::controller_namespace();
+
+    // 1. Policy-bearing GatewayClass live deletion with LKG Secret retained.
+    let mut gc_sim = settled_world_in(
+        &h,
+        World::policy_gateway_class(),
+        &[
+            (gc_key(), policy_gateway_class_object(&lkg_ns)),
+            (gw_key(), gateway_object()),
+            (
+                policy_cm_key(&lkg_ns),
+                policy_config_map_object(&lkg_ns, true),
+            ),
+        ],
+        budget(1),
+    );
+    assert!(
+        gc_sim
+            .cluster
+            .objects
+            .contains_key(&lkg_secret_key(&lkg_ns))
+    );
+    let deploy_key = gc_sim
+        .cluster
+        .objects
+        .keys()
+        .find(|k| k.0 == "deployments" && k.1 == "infra")
+        .expect("provisioned Deployment must exist")
+        .clone();
+    gc_sim.recovery_evidence.insert(deploy_key);
+    gc_sim.allowed_actions = vec![UserAction::delete(gc_key())];
+    assert_converges(&check(gc_sim, &h, MAX_STATES));
+
+    // 2. Full BackendTLSPolicy + CA ConfigMap action sweep (including spec edit).
+    let mut btls_sim = settled_world_in(
+        &h,
+        World::backend_tls_policy(),
+        &[
+            (gw_key(), http_gateway_object("gw", "*.example.com", false)),
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+                    json!(["app.example.com"]),
+                    None,
+                ),
+            ),
+            (svc_key(), service_object()),
+            (btls_key(), backend_tls_policy_object()),
+            (ca_cm_key(), ca_config_map_object(true)),
+        ],
+        budget(1),
+    );
+    btls_sim.allowed_actions = vec![
+        UserAction::edit(ca_cm_key(), EDIT_CA_CM_EMPTY),
+        UserAction::edit(btls_key(), EDIT_BTLS_HOSTNAME),
+        UserAction::delete(ca_cm_key()),
+        UserAction::delete(btls_key()),
+    ];
+    assert_converges(&check(btls_sim, &h, MAX_STATES));
+}

@@ -9,7 +9,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use dashmap::DashMap;
-use k8s_openapi::api::core::v1::Service;
+use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::Resource;
 use kube::runtime::controller::Action;
@@ -19,14 +19,17 @@ use serde_json::Value;
 
 use super::api_server::{Key, Kind, ObjKey, TwinHasher, extract_rv, hash_for_digest, record_rv};
 use crate::gateway_types::{
-    Gateway, GatewayClass, HTTPRoute, ListenerSet, ReferenceGrant, TCPRoute,
+    BackendTLSPolicy, Gateway, GatewayClass, HTTPRoute, ListenerSet, ReferenceGrant, TCPRoute,
 };
 use crate::reconcilers::provisioner::DataplaneTemplate;
 use crate::reconcilers::{self, ReconcileContext, ReconcileError};
 use crate::store::{ConfigStore, Event, NamespacedName, RouteKind};
 use crate::test_support::{TestWriters, mark_writer_ready};
 use crate::triggers::{
-    gateway_classes_for, gateways_for, gateways_for_endpointslice, listener_sets_for, routes_for,
+    backend_tls_policies_for, backend_tls_policy_references_ca_config_map,
+    gateway_class_references_config_map, gateway_classes_for, gateway_references_ca_config_map,
+    gateway_references_client_cert_secret, gateway_references_listener_cert_secret, gateways_for,
+    gateways_for_endpointslice, listener_sets_for, routes_for,
 };
 
 pub(crate) type ReconcileFuture<'a> =
@@ -35,8 +38,13 @@ pub(crate) type ReconcileFuture<'a> =
 /// A `triggers::*_for` function: store event and reflector cache to keys.
 pub(crate) type TriggerFn<K> = fn(&Event, &[Arc<K>], &ConfigStore) -> Vec<Key>;
 
-/// A lazy read of the Gateway controller's reflector.
-pub(crate) type LoadGateways<'a> = dyn Fn() -> Vec<Arc<Gateway>> + 'a;
+/// Lazy readers exposed to `watch_cache_then` dependency mappers.
+pub(crate) struct WatchCaches<'a> {
+    pub(crate) gateway_classes: &'a (dyn Fn() -> Vec<Arc<GatewayClass>> + 'a),
+    pub(crate) gateways: &'a (dyn Fn() -> Vec<Arc<Gateway>> + 'a),
+    pub(crate) backend_tls_policies: &'a (dyn Fn() -> Vec<Arc<BackendTLSPolicy>> + 'a),
+    pub(crate) template: &'a DataplaneTemplate,
+}
 
 /// How one kind is wired in `main.rs`.
 pub(crate) struct Descriptor<K: 'static> {
@@ -56,17 +64,17 @@ pub(crate) struct Descriptor<K: 'static> {
     /// What `PruneReaders::prune` reads for this kind, or `None` if it never
     /// looks at the kind.
     pub(crate) pruned: Option<Pruned<K>>,
-    /// Another controller's `watches` on this kind through
-    /// `registry::cache_then`, or `None`.
+    /// Another controller's `reconcile_on(watch_cache_then(...))` watches on
+    /// this kind, or `None`.
     pub(crate) cache_then: Option<CacheThen<K>>,
 }
 
-/// `Controller::watches(api, cache_then(store, cache, dependents))` on the
-/// Gateway controller: every watch event of the kind first runs the owning
-/// reconciler's store update, then wakes the Gateways `dependents` names.
+/// `Controller::reconcile_on(watch_cache_then(...))` across one or more
+/// dependent controllers: every watch event first updates (or evicts from) the
+/// store, then wakes all matching `(Kind, Key)` dependents.
 pub(crate) struct CacheThen<K: 'static> {
     pub(crate) cache: fn(&K, &ConfigStore) -> Result<(), ReconcileError>,
-    pub(crate) dependents: fn(&K, &LoadGateways<'_>) -> Vec<Key>,
+    pub(crate) dependents: fn(&K, &ConfigStore, &WatchCaches<'_>) -> Vec<(Kind, Key)>,
 }
 
 /// One kind's part in `PruneReaders::prune`.
@@ -118,16 +126,16 @@ pub(crate) trait ModelKind {
     fn has_stale(&self, store: &ConfigStore) -> bool;
     /// Give prune's reflector for this kind the cached objects.
     fn fill_prune_reader(&self, writers: &mut TestWriters);
-    /// Run the kind's `cache_then` mapper for a watch event of `key` (on a
-    /// delete, for the last object delivered), returning the Gateways it
-    /// wakes. Must run before [`Self::deliver`].
+    /// Run the kind's `watch_cache_then` mapper for a watch event of `key` (on
+    /// a delete, for the last object delivered), returning the `(Kind, Key)`
+    /// dependents it wakes. Must run before [`Self::deliver`].
     fn cache_then(
         &self,
         key: &Key,
         obj: Option<&Arc<Value>>,
         store: &ConfigStore,
-        gateways: &LoadGateways<'_>,
-    ) -> Vec<Key>;
+        caches: &WatchCaches<'_>,
+    ) -> Vec<(Kind, Key)>;
     /// The cached objects, as the API server sent them.
     fn cached(&self) -> Vec<Arc<Value>>;
     fn collect_rvs(&self, out: &mut HashMap<ObjKey, Vec<u64>>);
@@ -268,8 +276,8 @@ where
         key: &Key,
         obj: Option<&Arc<Value>>,
         store: &ConfigStore,
-        gateways: &LoadGateways<'_>,
-    ) -> Vec<Key> {
+        caches: &WatchCaches<'_>,
+    ) -> Vec<(Kind, Key)> {
         let Some(mapper) = &self.desc.cache_then else {
             return Vec::new();
         };
@@ -277,7 +285,7 @@ where
             Some(obj) => {
                 let typed =
                     Arc::new(serde_json::from_value((**obj).clone()).expect("object deserializes"));
-                // `cache_then_events` ignores the store update's only failure, missing metadata.
+                // `watch_cache_then` ignores the store update's only failure, missing metadata.
                 let _ = (mapper.cache)(&typed, store);
                 Some(typed)
             }
@@ -291,7 +299,7 @@ where
         let Some(typed) = typed else {
             return Vec::new();
         };
-        (mapper.dependents)(&typed, gateways)
+        (mapper.dependents)(&typed, store, caches)
     }
 
     fn cached(&self) -> Vec<Arc<Value>> {
@@ -612,13 +620,181 @@ static ENDPOINT_SLICE: Descriptor<EndpointSlice> = Descriptor {
     }),
     cache_then: Some(CacheThen {
         cache: reconcilers::endpointslice::reconcile_endpointslice_inner,
-        dependents: |eps, gateways| {
-            gateways_for_endpointslice(eps, gateways)
+        dependents: |eps, _, caches| {
+            gateways_for_endpointslice(eps, caches.gateways)
                 .into_iter()
-                .map(key_of)
+                .map(|r| (Kind::Gateway, key_of(r)))
                 .collect()
         },
     }),
+};
+
+fn reconcile_backend_tls_policy<'a>(
+    policy: Arc<BackendTLSPolicy>,
+    ctx: Arc<ReconcileContext>,
+    _: &'a DataplaneTemplate,
+) -> ReconcileFuture<'a> {
+    Box::pin(reconcilers::backend_tls_policy::reconcile_backend_tls_policy(policy, ctx))
+}
+
+static BACKEND_TLS_POLICY: Descriptor<BackendTLSPolicy> = Descriptor {
+    resource: "backendtlspolicies",
+    spec_filter: true,
+    wakes_owners: &[],
+    triggers: Some(|event, cache, _| {
+        backend_tls_policies_for(event, cache)
+            .into_iter()
+            .map(key_of)
+            .collect()
+    }),
+    reconcile: reconcile_backend_tls_policy,
+    gone: |store, key| {
+        reconcilers::policy_common::remove_policy(
+            store,
+            "BackendTLSPolicy",
+            &store.backend_tls_policies,
+            &nn(key),
+        );
+    },
+    pruned: Some(Pruned {
+        stored: |store| keys(&store.backend_tls_policies),
+        fill: |writers, objects| mark_writer_ready(&mut writers.backend_tls_policy, objects),
+    }),
+    cache_then: None,
+};
+
+fn reconcile_secret<'a>(
+    secret: Arc<Secret>,
+    ctx: Arc<ReconcileContext>,
+    _: &'a DataplaneTemplate,
+) -> ReconcileFuture<'a> {
+    Box::pin(reconcilers::secret::reconcile_secret(secret, ctx))
+}
+
+static SECRET: Descriptor<Secret> = Descriptor {
+    resource: "secrets",
+    spec_filter: false,
+    wakes_owners: &[],
+    triggers: None,
+    reconcile: reconcile_secret,
+    gone: |store, key| {
+        let lkg_ns = crate::tls_policy::controller_namespace();
+        let evicted = store.evict_secret(&nn(key));
+        if evicted && key.0 == lkg_ns && key.1 == crate::tls_policy::LKG_SECRET_NAME {
+            reconcilers::gateway_class::refresh_deleted_classes_from_lkg(store, &lkg_ns);
+        }
+    },
+    pruned: Some(Pruned {
+        stored: |store| keys(&store.secrets),
+        fill: |writers, objects| mark_writer_ready(&mut writers.secret, objects),
+    }),
+    cache_then: Some(CacheThen {
+        cache: reconcilers::secret::reconcile_inner,
+        dependents: |secret, store, caches| {
+            let (Some(ns), Some(name)) = (
+                secret.metadata.namespace.as_deref(),
+                secret.metadata.name.as_deref(),
+            ) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            // GatewayClass watches the LKG Secret in controller_namespace.
+            let lkg_ns = crate::tls_policy::controller_namespace();
+            if ns == lkg_ns && name == crate::tls_policy::LKG_SECRET_NAME {
+                reconcilers::gateway_class::refresh_deleted_classes_from_lkg(store, &lkg_ns);
+                for gc in (caches.gateway_classes)() {
+                    out.push((Kind::GatewayClass, key_of(ObjectRef::from_obj(gc.as_ref()))));
+                }
+            }
+            // Gateway watches gRPC TLS source Secret + client/listener cert Secrets.
+            let tls_source = caches.template.is_grpc_tls_source(ns, name);
+            for gw in (caches.gateways)() {
+                if tls_source
+                    || gateway_references_client_cert_secret(&gw, ns, name)
+                    || gateway_references_listener_cert_secret(&gw, ns, name)
+                {
+                    out.push((Kind::Gateway, key_of(ObjectRef::from_obj(gw.as_ref()))));
+                }
+            }
+            out
+        },
+    }),
+};
+
+fn reconcile_config_map<'a>(
+    cm: Arc<ConfigMap>,
+    ctx: Arc<ReconcileContext>,
+    _: &'a DataplaneTemplate,
+) -> ReconcileFuture<'a> {
+    Box::pin(reconcilers::configmap::reconcile_configmap(cm, ctx))
+}
+
+static CONFIG_MAP: Descriptor<ConfigMap> = Descriptor {
+    resource: "configmaps",
+    spec_filter: false,
+    wakes_owners: &[],
+    triggers: None,
+    reconcile: reconcile_config_map,
+    gone: |store, key| {
+        store.evict_config_map(&nn(key));
+    },
+    pruned: Some(Pruned {
+        stored: |store| keys(&store.config_maps),
+        fill: |writers, objects| mark_writer_ready(&mut writers.config_map, objects),
+    }),
+    cache_then: Some(CacheThen {
+        cache: reconcilers::configmap::reconcile_configmap_inner,
+        dependents: |cm, _, caches| {
+            let (Some(ns), Some(name)) = (
+                cm.metadata.namespace.as_deref(),
+                cm.metadata.name.as_deref(),
+            ) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for gc in (caches.gateway_classes)() {
+                if gateway_class_references_config_map(&gc, ns, name) {
+                    out.push((Kind::GatewayClass, key_of(ObjectRef::from_obj(gc.as_ref()))));
+                }
+            }
+            for gw in (caches.gateways)() {
+                if gateway_references_ca_config_map(&gw, ns, name) {
+                    out.push((Kind::Gateway, key_of(ObjectRef::from_obj(gw.as_ref()))));
+                }
+            }
+            for policy in (caches.backend_tls_policies)() {
+                if backend_tls_policy_references_ca_config_map(&policy, ns, name) {
+                    out.push((
+                        Kind::BackendTLSPolicy,
+                        key_of(ObjectRef::from_obj(policy.as_ref())),
+                    ));
+                }
+            }
+            out
+        },
+    }),
+};
+
+fn reconcile_namespace<'a>(
+    ns: Arc<Namespace>,
+    ctx: Arc<ReconcileContext>,
+    _: &'a DataplaneTemplate,
+) -> ReconcileFuture<'a> {
+    Box::pin(reconcilers::namespace::reconcile_namespace(ns, ctx))
+}
+
+static NAMESPACE: Descriptor<Namespace> = Descriptor {
+    resource: "namespaces",
+    spec_filter: false,
+    wakes_owners: &[],
+    triggers: None,
+    reconcile: reconcile_namespace,
+    gone: |store, key| {
+        reconcilers::namespace::forget(store, &key.1);
+    },
+    // `PruneReaders` does not hold a `Namespace` reflector store.
+    pruned: None,
+    cache_then: None,
 };
 
 fn model<K>(desc: &'static Descriptor<K>) -> Box<dyn ModelKind>
@@ -641,7 +817,11 @@ pub(crate) fn new_model(kind: Kind) -> Box<dyn ModelKind> {
         Kind::HttpRoute => model(&HTTP_ROUTE),
         Kind::TcpRoute => model(&TCP_ROUTE),
         Kind::ReferenceGrant => model(&REFERENCE_GRANT),
+        Kind::BackendTLSPolicy => model(&BACKEND_TLS_POLICY),
         Kind::EndpointSlice => model(&ENDPOINT_SLICE),
         Kind::Service => model(&SERVICE),
+        Kind::Secret => model(&SECRET),
+        Kind::ConfigMap => model(&CONFIG_MAP),
+        Kind::Namespace => model(&NAMESPACE),
     }
 }

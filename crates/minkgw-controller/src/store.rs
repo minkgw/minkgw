@@ -1781,8 +1781,13 @@ fn format_redacted_gc(gc: &GatewayClassState) -> String {
             message,
         } => {
             let rv = cm_rv.as_ref().map(|_| "<rv>");
+            let lkg_prefix = format!(
+                "retaining LKG policy from {} (",
+                crate::tls_policy::LKG_SECRET_NAME
+            );
+            let norm_msg = message.replace(&lkg_prefix, "retaining prior policy (");
             format!(
-                "Retained {{ policy: {policy:?}, cm_rv: {rv:?}, enforce_digest: {enforce_digest:?}, audit_digest: {audit_digest:?}, reason: {reason:?}, message: {message:?} }}"
+                "Retained {{ policy: {policy:?}, cm_rv: {rv:?}, enforce_digest: {enforce_digest:?}, audit_digest: {audit_digest:?}, reason: {reason:?}, message: {norm_msg:?} }}"
             )
         }
         GatewayClassPolicyState::Unresolved {
@@ -1793,9 +1798,14 @@ fn format_redacted_gc(gc: &GatewayClassState) -> String {
             "Unresolved {{ reason: {reason:?}, message: {message:?}, pre_sync: {pre_sync:?} }}"
         ),
     };
+    let generation = if gc.deleted {
+        "<deleted>".to_string()
+    } else {
+        gc.generation.to_string()
+    };
     format!(
-        "GatewayClassState {{ accepted: {}, generation: {}, deleted: {}, policy_state: {policy_str} }}",
-        gc.accepted, gc.generation, gc.deleted
+        "GatewayClassState {{ accepted: {}, generation: {generation}, deleted: {}, policy_state: {policy_str} }}",
+        gc.accepted, gc.deleted
     )
 }
 

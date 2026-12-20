@@ -15,8 +15,12 @@ pub(crate) enum Kind {
     HttpRoute,
     TcpRoute,
     ReferenceGrant,
+    BackendTLSPolicy,
     Service,
     EndpointSlice,
+    Secret,
+    ConfigMap,
+    Namespace,
 }
 
 impl Kind {
@@ -28,8 +32,12 @@ impl Kind {
             "httproutes" => Some(Kind::HttpRoute),
             "tcproutes" => Some(Kind::TcpRoute),
             "referencegrants" => Some(Kind::ReferenceGrant),
+            "backendtlspolicies" => Some(Kind::BackendTLSPolicy),
             "services" => Some(Kind::Service),
             "endpointslices" => Some(Kind::EndpointSlice),
+            "secrets" => Some(Kind::Secret),
+            "configmaps" => Some(Kind::ConfigMap),
+            "namespaces" => Some(Kind::Namespace),
             _ => None,
         }
     }
@@ -669,6 +677,16 @@ impl Cluster {
         path: &str,
         body: &[u8],
     ) -> (u16, Value) {
+        self.handle_with_content_type(method, path, body, None)
+    }
+
+    pub(crate) fn handle_with_content_type(
+        &mut self,
+        method: &http::Method,
+        path: &str,
+        body: &[u8],
+        content_type: Option<&str>,
+    ) -> (u16, Value) {
         if let Some(fault) = self.fault.take() {
             return fault.response();
         }
@@ -679,6 +697,7 @@ impl Cluster {
             _ => return status_failure(404, "NotFound"),
         };
         let (ns, resource, name, sub) = match rest {
+            ["namespaces", name, "status"] => ("", "namespaces", Some(*name), Some("status")),
             ["namespaces", ns, res] => (*ns, *res, None, None),
             ["namespaces", ns, res, name] => (*ns, *res, Some(*name), None),
             ["namespaces", ns, res, name, sub] => (*ns, *res, Some(*name), Some(*sub)),
@@ -710,6 +729,10 @@ impl Cluster {
                 .as_str()
                 .is_some_and(|rv| cur["metadata"]["resourceVersion"] != rv)
         };
+        let is_non_apply_patch = method == http::Method::PATCH
+            && content_type.is_some_and(|ct| {
+                ct.contains("merge-patch+json") || ct.contains("strategic-merge-patch+json")
+            });
         match method.as_str() {
             "GET" => current.map_or(status_failure(404, "NotFound"), |o| (200, (*o).clone())),
             "DELETE" => {
@@ -745,6 +768,10 @@ impl Cluster {
                     // A JSON patch (managedFields surgery): nothing we model.
                     (None, Some(_)) if body.is_array() => {}
                     (None, None) if body.is_array() => return status_failure(404, "NotFound"),
+                    // Merge/strategic-merge PATCH requires the object to exist (unlike SSA).
+                    (None, None) if is_non_apply_patch => {
+                        return status_failure(404, "NotFound");
+                    }
                     (None, _) => self.patch_main(key.clone(), &body),
                 }
                 (200, (*self.objects[&key]).clone())
@@ -762,11 +789,16 @@ pub(crate) fn client_for(slot: Arc<Mutex<Cluster>>) -> kube::Client {
         async move {
             let method = req.method().clone();
             let path = req.uri().path().to_string();
+            let content_type = req
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
             let body = req.into_body().collect_bytes().await?;
             let (code, val) = slot
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .handle(&method, &path, &body);
+                .handle_with_content_type(&method, &path, &body, content_type.as_deref());
             let mut response = http::Response::builder()
                 .status(code)
                 .header("content-type", "application/json");
@@ -1079,5 +1111,111 @@ mod tests {
             &serde_json::to_vec(&json!({"status": {}})).unwrap(),
         );
         assert_eq!(code, 404, "ReferenceGrant has no status subresource");
+    }
+
+    #[test]
+    fn phase_2d_kinds_status_subresource_namespace_and_merge_patch_404() {
+        let mut cluster = Cluster::default();
+
+        // Cluster-scoped Namespace create/get/list and /status routing.
+        let ns_created = send(
+            &mut cluster,
+            http::Method::POST,
+            "/api/v1/namespaces",
+            json!({
+                "apiVersion": "v1",
+                "kind": "Namespace",
+                "metadata": {"name": "apps", "labels": {"env": "prod"}}
+            }),
+        );
+        assert!(ns_created["metadata"].get("generation").is_none());
+        let (code, ns_get) = cluster.handle(&http::Method::GET, "/api/v1/namespaces/apps", &[]);
+        assert_eq!(code, 200);
+        assert_eq!(ns_get["metadata"]["labels"]["env"], "prod");
+        let (code, ns_status) = cluster.handle(
+            &http::Method::PATCH,
+            "/api/v1/namespaces/apps/status",
+            &serde_json::to_vec(&json!({"status": {"phase": "Active"}})).unwrap(),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(ns_status["status"]["phase"], "Active");
+
+        // Secret merge-patch returns 404 when absent, 200 after POST create, and /status is 404.
+        let (code, _) = cluster.handle_with_content_type(
+            &http::Method::PATCH,
+            "/api/v1/namespaces/apps/secrets/tls",
+            &serde_json::to_vec(&json!({"data": {"k": "dmFs"}})).unwrap(),
+            Some("application/merge-patch+json"),
+        );
+        assert_eq!(code, 404, "merge-patch on missing Secret must return 404");
+
+        let secret = send(
+            &mut cluster,
+            http::Method::POST,
+            "/api/v1/namespaces/apps/secrets",
+            json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": "tls", "namespace": "apps"},
+                "data": {"k": "dmFs"}
+            }),
+        );
+        assert!(secret["metadata"].get("generation").is_none());
+        let (code, _) = cluster.handle(
+            &http::Method::PATCH,
+            "/api/v1/namespaces/apps/secrets/tls/status",
+            &serde_json::to_vec(&json!({"status": {}})).unwrap(),
+        );
+        assert_eq!(code, 404, "Secret has no status subresource");
+
+        // ConfigMap has no generation and /status is 404.
+        let cm = send(
+            &mut cluster,
+            http::Method::POST,
+            "/api/v1/namespaces/apps/configmaps",
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "ca", "namespace": "apps"},
+                "data": {"ca.crt": "pem"}
+            }),
+        );
+        assert!(cm["metadata"].get("generation").is_none());
+        let (code, _) = cluster.handle(
+            &http::Method::PATCH,
+            "/api/v1/namespaces/apps/configmaps/ca/status",
+            &serde_json::to_vec(&json!({"status": {}})).unwrap(),
+        );
+        assert_eq!(code, 404, "ConfigMap has no status subresource");
+
+        // BackendTLSPolicy has generation and /status subresource.
+        let btls = send(
+            &mut cluster,
+            http::Method::POST,
+            "/apis/gateway.networking.k8s.io/v1/namespaces/apps/backendtlspolicies",
+            json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "BackendTLSPolicy",
+                "metadata": {"name": "pol", "namespace": "apps"},
+                "spec": {"targetRefs": [], "validation": {"hostname": "svc.local"}},
+                "status": {"ancestors": []}
+            }),
+        );
+        assert!(btls.get("status").is_none(), "create drops status");
+        assert_eq!(btls["metadata"]["generation"], 1);
+        let (code, btls_patched) = cluster.handle(
+            &http::Method::PATCH,
+            "/apis/gateway.networking.k8s.io/v1/namespaces/apps/backendtlspolicies/pol/status",
+            &serde_json::to_vec(&json!({
+                "status": {"ancestors": [{"controllerName": CONTROLLER_NAME}]}
+            }))
+            .unwrap(),
+        );
+        assert_eq!(code, 200);
+        assert_eq!(btls_patched["metadata"]["generation"], 1);
+        assert_eq!(
+            btls_patched["status"]["ancestors"][0]["controllerName"],
+            CONTROLLER_NAME
+        );
     }
 }

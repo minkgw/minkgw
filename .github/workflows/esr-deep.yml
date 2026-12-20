@@ -1,0 +1,43 @@
+# Nightly deep-tier ESR model checking (MIP-0003 §6.1).
+# Runs the `#[ignore]` scenarios under `esr_model::` with release optimizations
+# (scoped to `esr_model::` so live-apiserver ignored tests are never invoked).
+name: esr-deep
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: esr-deep-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: 1.100.1
+  CARGO_PROFILE_RELEASE_LTO: thin
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+
+jobs:
+  esr-deep:
+    name: ESR deep tier (release)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      - name: Run ignored esr_model deep-tier scenarios
+        run: >-
+          cargo test --locked --release -p minkgw-controller --lib --
+          esr_model:: --ignored --nocapture --test-threads=1
