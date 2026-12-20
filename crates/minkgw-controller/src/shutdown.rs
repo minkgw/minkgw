@@ -156,9 +156,13 @@ impl LeaderRuntime {
         self.renewal_shutdown.cancel();
         if let Some(handle) = self.renewal_handle.take() {
             let abort = handle.abort_handle();
-            if tokio::time::timeout(RENEWAL_TASK_JOIN_TIMEOUT, handle)
-                .await
-                .is_err()
+            if crate::clock::timeout(
+                self.elector.clock().as_ref(),
+                RENEWAL_TASK_JOIN_TIMEOUT,
+                handle,
+            )
+            .await
+            .is_err()
             {
                 abort.abort();
             }
@@ -169,7 +173,7 @@ impl LeaderRuntime {
         if let ThreadDrain::Pending(rx) =
             std::mem::replace(&mut self.grpc_done, ThreadDrain::Exited { drained: false })
         {
-            let _ = tokio::time::timeout(cap, rx).await;
+            let _ = crate::clock::timeout(self.elector.clock().as_ref(), cap, rx).await;
         }
     }
 
@@ -221,7 +225,8 @@ impl LeaderRuntime {
         };
 
         let mut leader_drained = false;
-        let drain_fut = tokio::time::timeout(stop_timeout, async {
+        let drain_clock = Arc::clone(self.elector.clock());
+        let drain_fut = crate::clock::timeout(drain_clock.as_ref(), stop_timeout, async {
             let tasks_fut = futures::future::join_all(leader_tasks);
             let comp_fut = async {
                 match comp_done {
@@ -279,7 +284,12 @@ impl LeaderRuntime {
                     fenced = true;
                     self.fence_now();
                     let cap = INVOLUNTARY_LABEL_CLEANUP_TIMEOUT;
-                    let rem_label = tokio::time::timeout(cap, &mut label_fut);
+                    let rem_clock = Arc::clone(self.elector.clock());
+                    let rem_label = crate::clock::timeout(
+                        rem_clock.as_ref(),
+                        cap,
+                        &mut label_fut,
+                    );
                     let _ = tokio::join!(rem_label, self.drain_grpc_bounded(cap));
                 }
                 _ = &mut label_fut => {}
@@ -298,14 +308,16 @@ impl LeaderRuntime {
                     }
                 }
                 ThreadDrain::Pending(rx) => {
-                    let grpc_wait = tokio::time::timeout(stop_timeout, rx);
+                    let grpc_clock = Arc::clone(self.elector.clock());
+                    let grpc_wait = crate::clock::timeout(grpc_clock.as_ref(), stop_timeout, rx);
                     tokio::pin!(grpc_wait);
                     tokio::select! {
                         biased;
                         _ = self.until_fenced() => {
                             fenced = true;
                             self.fence_now();
-                            let _ = tokio::time::timeout(
+                            let _ = crate::clock::timeout(
+                                self.elector.clock().as_ref(),
                                 INVOLUNTARY_LABEL_CLEANUP_TIMEOUT,
                                 &mut grpc_wait,
                             )
@@ -325,7 +337,17 @@ impl LeaderRuntime {
             self.stop_renewal().await;
 
             let ownership_confirmed = !fenced && *self.leader_lost_rx.borrow();
-            if leader_drained && grpc_drained && ownership_confirmed {
+            #[cfg(all(test, not(coverage)))]
+            let should_release =
+                if crate::esr_model::mutations::release_lease_despite_unconfirmed_drain() {
+                    ownership_confirmed
+                } else {
+                    leader_drained && grpc_drained && ownership_confirmed
+                };
+            #[cfg(not(all(test, not(coverage))))]
+            let should_release = leader_drained && grpc_drained && ownership_confirmed;
+
+            if should_release {
                 self.elector.release().await;
             } else {
                 log::warn!(
@@ -1365,7 +1387,7 @@ mod tests {
             LeaseTiming::default(),
             Arc::clone(&metrics),
         );
-        let t0 = tokio::time::Instant::now();
+        let t0 = elector.clock().now();
         let (leader_lost_rx, renewal_handle) = elector.spawn_renewal(
             t0,
             leader_shutdown.graceful_token(),
@@ -1449,7 +1471,7 @@ mod tests {
             LeaseTiming::default(),
             Arc::clone(&metrics),
         );
-        let t0 = tokio::time::Instant::now();
+        let t0 = elector.clock().now();
         let (leader_lost_rx, renewal_handle) = elector.spawn_renewal(
             t0,
             leader_shutdown.graceful_token(),
@@ -1560,7 +1582,7 @@ mod tests {
             LeaseTiming::default(),
             metrics,
         );
-        let t0 = tokio::time::Instant::now();
+        let t0 = elector.clock().now();
         let (leader_lost_rx, renewal_handle) = elector.spawn_renewal(
             t0,
             leader_shutdown.graceful_token(),

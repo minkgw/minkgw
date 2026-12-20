@@ -33,6 +33,12 @@ pub struct ApiWriteTimeout {
     timeout: Duration,
 }
 
+/// Build an API write timeout error for callers enforcing `API_WRITE_TIMEOUT`
+/// against an injectable monotonic clock.
+pub(crate) fn api_write_timeout_error(what: &'static str, timeout: Duration) -> kube::Error {
+    kube::Error::Service(Box::new(ApiWriteTimeout { what, timeout }))
+}
+
 /// Run an API write with an explicit deadline, mapping expiry to
 /// `kube::Error::Service` so callers keep their existing error handling.
 pub async fn with_timeout<T, F>(
@@ -45,10 +51,7 @@ where
 {
     match tokio::time::timeout(timeout, fut).await {
         Ok(result) => result,
-        Err(_) => Err(kube::Error::Service(Box::new(ApiWriteTimeout {
-            what,
-            timeout,
-        }))),
+        Err(_) => Err(api_write_timeout_error(what, timeout)),
     }
 }
 

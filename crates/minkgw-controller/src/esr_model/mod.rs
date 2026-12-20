@@ -8,6 +8,7 @@
 
 pub(crate) mod api_server;
 pub(crate) mod checker;
+pub(crate) mod election;
 pub(crate) mod explorer;
 pub(crate) mod kinds;
 pub(crate) mod properties;
@@ -29,6 +30,9 @@ pub(crate) mod mutations {
         static RETAIN_DANGLING_ROUTE_PARENT: Cell<bool> = const { Cell::new(false) };
         static CORRUPT_COMPILED_CONFIG_ON_NON_FRESH: Cell<bool> = const { Cell::new(false) };
         static COMPILING_FRESH_ORACLE: Cell<bool> = const { Cell::new(false) };
+        static ANCHOR_LEASE_AT_RESPONSE_TIME: Cell<bool> = const { Cell::new(false) };
+        static RELEASE_LEASE_DESPITE_UNCONFIRMED_DRAIN: Cell<bool> = const { Cell::new(false) };
+        static COMPARE_WALL_CLOCK_FOR_TAKEOVER: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(crate) struct MutationGuard {
@@ -125,5 +129,29 @@ pub(crate) mod mutations {
 
     pub(crate) fn with_compiling_fresh_oracle() -> MutationGuard {
         set(&COMPILING_FRESH_ORACLE)
+    }
+
+    pub(crate) fn anchor_lease_at_response_time() -> bool {
+        ANCHOR_LEASE_AT_RESPONSE_TIME.with(Cell::get)
+    }
+
+    pub(crate) fn with_anchor_lease_at_response_time() -> MutationGuard {
+        set(&ANCHOR_LEASE_AT_RESPONSE_TIME)
+    }
+
+    pub(crate) fn release_lease_despite_unconfirmed_drain() -> bool {
+        RELEASE_LEASE_DESPITE_UNCONFIRMED_DRAIN.with(Cell::get)
+    }
+
+    pub(crate) fn with_release_lease_despite_unconfirmed_drain() -> MutationGuard {
+        set(&RELEASE_LEASE_DESPITE_UNCONFIRMED_DRAIN)
+    }
+
+    pub(crate) fn compare_wall_clock_for_takeover() -> bool {
+        COMPARE_WALL_CLOCK_FOR_TAKEOVER.with(Cell::get)
+    }
+
+    pub(crate) fn with_compare_wall_clock_for_takeover() -> MutationGuard {
+        set(&COMPARE_WALL_CLOCK_FOR_TAKEOVER)
     }
 }

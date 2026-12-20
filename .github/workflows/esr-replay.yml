@@ -1,0 +1,72 @@
+# Nightly advisory real-API-server trace replay (MIP-0003 Phase 5, §6.1).
+# Runs `esr_replay::live::` against a real k3s cluster with Gateway API v1.7.1 CRDs.
+name: esr-replay
+
+on:
+  schedule:
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: esr-replay-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: 1.100.1
+  K3S_VERSION: v1.37.2+k3s1
+  GATEWAY_API_VERSION: v1.7.1
+
+jobs:
+  esr-replay:
+    name: ESR live k3s trace replay
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-kubectl@v5
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      - name: Install and start k3s
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://get.k3s.io | \
+            INSTALL_K3S_VERSION="${K3S_VERSION}" \
+            sh -s - \
+              --disable=traefik \
+              --disable=servicelb \
+              --disable=gateway-api-crd \
+              --write-kubeconfig-mode=644
+          echo "KUBECONFIG=/etc/rancher/k3s/k3s.yaml" >> "$GITHUB_ENV"
+          export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+          for i in $(seq 1 60); do
+            if [ -n "$(kubectl get nodes -o name 2>/dev/null || true)" ]; then
+              break
+            fi
+            sleep 2
+          done
+          kubectl wait --for=condition=Ready node --all --timeout=120s
+
+      - name: Install and verify Gateway API CRDs
+        run: |
+          set -euo pipefail
+          kubectl apply --server-side --force-conflicts \
+            -f "https://github.com/kubernetes-sigs/gateway-api/releases/download/${GATEWAY_API_VERSION}/experimental-install.yaml"
+          kubectl get crd -o json | python3 deploy/conformance/check-gateway-crds.py \
+            --expected-version "${GATEWAY_API_VERSION}" \
+            --expected-channel experimental
+
+      - name: Run live API server trace replay tests
+        run: >-
+          cargo test --locked -p minkgw-controller --lib --
+          esr_replay::live:: --ignored --nocapture --test-threads=1
