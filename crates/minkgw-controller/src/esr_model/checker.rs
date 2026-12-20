@@ -142,7 +142,7 @@ fn bfs_distances_and_parents(graph: &CheckGraph) -> (Vec<usize>, Vec<Option<(usi
     (dist, parent)
 }
 
-fn trace_from_parents(parent: &[Option<(usize, String)>], mut id: usize) -> String {
+fn trace_steps_from_parents(parent: &[Option<(usize, String)>], mut id: usize) -> Vec<String> {
     let mut steps = Vec::new();
     while let Some((p, label)) = &parent[id] {
         steps.push(label.clone());
@@ -150,10 +150,18 @@ fn trace_from_parents(parent: &[Option<(usize, String)>], mut id: usize) -> Stri
     }
     steps.reverse();
     steps
-        .into_iter()
+}
+
+fn format_trace(steps: &[String]) -> String {
+    steps
+        .iter()
         .enumerate()
         .map(|(i, s)| format!("  {:>2}. {s}\n", i + 1))
         .collect()
+}
+
+fn trace_from_parents(parent: &[Option<(usize, String)>], id: usize) -> String {
+    format_trace(&trace_steps_from_parents(parent, id))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -397,20 +405,26 @@ pub(crate) fn check_abstract_graph_with_properties(
             .iter()
             .min_by_key(|&&m| dist[m])
             .expect("non-empty component");
-        if let Some((from, edge_idx, write_label)) = members.iter().find_map(|&m| {
-            graph.nodes[m]
-                .edges
-                .iter()
-                .enumerate()
-                .find(|(_, e)| e.is_system && comp_of[e.to] == c && e.mutated_server)
-                .map(|(ei, e)| (m, ei, e.label.clone()))
-        }) {
+        if let Some((from, edge_idx, write_label)) = members
+            .iter()
+            .filter_map(|&m| {
+                graph.nodes[m]
+                    .edges
+                    .iter()
+                    .enumerate()
+                    .find(|(_, e)| e.is_system && comp_of[e.to] == c && e.mutated_server)
+                    .map(|(ei, e)| (m, ei, e.label.clone()))
+            })
+            .min_by_key(|&(m, _, _)| (dist[m], m))
+        {
+            let mut steps = trace_steps_from_parents(&parent, from);
+            steps.push(write_label.clone());
             violations.push((
-                dist[first],
+                dist[from].saturating_add(1),
                 BadWitness::WriteEdge { from, edge_idx },
                 format!(
                     "WRITE LOOP: resting place mutates the API server ({write_label}), reached by\n{}",
-                    trace_from_parents(&parent, first)
+                    format_trace(&steps)
                 ),
             ));
             continue;
@@ -990,6 +1004,60 @@ mod tests {
             matches!(outcome, Outcome::Violations(ref v) if v[0].contains("WRITE LOOP")),
             "got {outcome:?}"
         );
+    }
+
+    #[test]
+    fn checker_write_loop_report_includes_steps_to_writing_state_and_write() {
+        let g = CheckGraph {
+            nodes: vec![
+                CheckNode {
+                    edges: vec![timer_edge("Timer(a)", 1)],
+                    sleep_blocked: false,
+                },
+                CheckNode {
+                    edges: vec![CheckEdge {
+                        is_system: true,
+                        is_timer: true,
+                        mutated_server: true,
+                        label: "Reconcile(Gateway)".into(),
+                        to: 0,
+                    }],
+                    sleep_blocked: false,
+                },
+            ],
+        };
+        let (resting, outcome, witnesses) = check_abstract_graph_with_properties(
+            &g,
+            |_| "same".into(),
+            |_| "same".into(),
+            |_| Vec::new(),
+        );
+        assert_eq!(resting, 1);
+        assert_eq!(
+            witnesses,
+            vec![BadWitness::WriteEdge {
+                from: 1,
+                edge_idx: 0,
+            }]
+        );
+        match outcome {
+            Outcome::Violations(v) => {
+                assert_eq!(v.len(), 1, "expected 1 violation, got {v:?}");
+                let msg = &v[0];
+                assert!(msg.contains("WRITE LOOP"), "got:\n{msg}");
+                let timer_pos = msg
+                    .find("   1. Timer(a)\n")
+                    .unwrap_or_else(|| panic!("missing timer step before write:\n{msg}"));
+                let write_pos = msg
+                    .find("   2. Reconcile(Gateway)\n")
+                    .unwrap_or_else(|| panic!("missing final write step:\n{msg}"));
+                assert!(
+                    timer_pos < write_pos,
+                    "expected timer step before write step:\n{msg}"
+                );
+            }
+            other => panic!("expected Violations, got {other:?}"),
+        }
     }
 
     #[test]
