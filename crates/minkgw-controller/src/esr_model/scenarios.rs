@@ -1640,3 +1640,530 @@ fn deep_converges_through_a_prune() {
         MAX_STATES,
     ));
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2c: HTTPRoute hostname intersection, two-parent route (#52),
+// ListenerSet, ReferenceGrant cross-namespace backend, and deleted
+// GatewayClass with/without owned Deployment recovery evidence (#47, §2.3).
+// ---------------------------------------------------------------------------
+
+fn deleted_class_lkg_secret(class_name: &str) -> k8s_openapi::api::core::v1::Secret {
+    use crate::tls_policy::{
+        CanonicalTlsPolicy, LKG_SECRET_NAME, LkgPolicyRecord, controller_namespace, lkg_entry_key,
+    };
+    use k8s_openapi::ByteString;
+    use k8s_openapi::api::core::v1::Secret;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+
+    let canonical_audit =
+        minkgw_types::validate_and_canonicalize_rule_set(&minkgw_types::TlsCryptoRuleSet {
+            min_tls_version: "1.2".into(),
+            ..Default::default()
+        })
+        .expect("valid audit rule set");
+    let policy = CanonicalTlsPolicy::from_rule_sets(
+        None,
+        Some(crate::tls_policy::CanonicalRuleSet::from(&canonical_audit)),
+    )
+    .expect("non-empty audit policy");
+    let rec = LkgPolicyRecord {
+        version: LkgPolicyRecord::CURRENT_VERSION,
+        gateway_class: class_name.into(),
+        cm_namespace: controller_namespace(),
+        cm_name: "tls-policy".into(),
+        cm_rv: "1".into(),
+        policy,
+    };
+    let raw = serde_json::to_string(&rec).expect("serialize LKG record");
+    Secret {
+        metadata: ObjectMeta {
+            name: Some(LKG_SECRET_NAME.into()),
+            namespace: Some(controller_namespace()),
+            resource_version: Some("1".into()),
+            ..Default::default()
+        },
+        data: Some(BTreeMap::from([(
+            lkg_entry_key(class_name),
+            ByteString(raw.into_bytes()),
+        )])),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn observable_detects_mutations_to_phase_2c_kinds() {
+    use super::world::{
+        gateway_class_object, gc_key, http_gateway_object, http_route_key, http_route_object,
+        listener_set_object, ls_key,
+    };
+    let h = Harness::new();
+
+    // GatewayClass status
+    let gc_sim = settled_world_in(
+        &h,
+        World::gateway_with_class(),
+        &[
+            (gc_key(), gateway_class_object()),
+            (gw_key(), gateway_object()),
+        ],
+        0,
+    );
+    let gc_base = gc_sim.observable();
+    let mut gc_mut = gc_sim.fork();
+    Arc::make_mut(gc_mut.cluster.objects.get_mut(&gc_key()).unwrap())["status"]["conditions"][0]
+        ["status"] = json!("False");
+    assert_ne!(gc_mut.observable(), gc_base, "GatewayClass.status mutation");
+
+    // HTTPRoute status
+    let hr_obj = http_route_object(
+        json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+        json!(["app.example.com"]),
+        None,
+    );
+    let hr_sim = settled_world_in(
+        &h,
+        World::http_hostname(),
+        &[
+            (gw_key(), http_gateway_object("gw", "*.example.com", false)),
+            (http_route_key(), hr_obj),
+            (svc_key(), service_object()),
+        ],
+        0,
+    );
+    let hr_base = hr_sim.observable();
+    let mut hr_mut = hr_sim.fork();
+    Arc::make_mut(hr_mut.cluster.objects.get_mut(&http_route_key()).unwrap())["status"]["parents"]
+        [0]["conditions"][0]["status"] = json!("False");
+    assert_ne!(hr_mut.observable(), hr_base, "HTTPRoute.status mutation");
+
+    // ListenerSet status
+    let ls_route = http_route_object(
+        json!([{"group": "gateway.networking.k8s.io", "kind": "ListenerSet", "name": "ls", "namespace": "infra"}]),
+        json!(["ls.example.com"]),
+        None,
+    );
+    let ls_sim = settled_world_in(
+        &h,
+        World::listener_set(),
+        &[
+            (gw_key(), http_gateway_object("gw", "*.example.com", true)),
+            (ls_key(), listener_set_object()),
+            (http_route_key(), ls_route),
+            (svc_key(), service_object()),
+        ],
+        0,
+    );
+    let ls_base = ls_sim.observable();
+    let mut ls_mut = ls_sim.fork();
+    Arc::make_mut(ls_mut.cluster.objects.get_mut(&ls_key()).unwrap())["status"]["conditions"][0]
+        ["status"] = json!("False");
+    assert_ne!(ls_mut.observable(), ls_base, "ListenerSet.status mutation");
+}
+
+#[test]
+fn converges_http_route_hostname_intersection() {
+    use super::world::{
+        EDIT_HOSTNAME_MATCH, EDIT_HOSTNAME_MISMATCH, http_gateway_object, http_route_key,
+        http_route_object,
+    };
+    let h = Harness::new();
+    let mut sim = settled_world_in(
+        &h,
+        World::http_hostname(),
+        &[
+            (gw_key(), http_gateway_object("gw", "*.example.com", false)),
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+                    json!(["app.example.com"]),
+                    None,
+                ),
+            ),
+            (svc_key(), service_object()),
+        ],
+        budget(1),
+    );
+    // Focus on toggling hostname compatibility and deleting/recreating the route.
+    sim.allowed_actions = vec![
+        UserAction::edit(http_route_key(), EDIT_HOSTNAME_MISMATCH),
+        UserAction::edit(http_route_key(), EDIT_HOSTNAME_MATCH),
+        UserAction::delete(http_route_key()),
+    ];
+    assert_converges(&check(sim, &h, MAX_STATES));
+}
+
+#[test]
+fn converges_two_parent_http_route() {
+    use super::world::{gw_a_key, http_gateway_object, http_route_key, http_route_object};
+    let h = Harness::new();
+    let mut sim = settled_world_in(
+        &h,
+        World::http_two_parents(),
+        &[
+            (
+                gw_a_key(),
+                http_gateway_object("gw-a", "*.example.com", false),
+            ),
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([
+                        {"name": "gw-a", "namespace": "infra"},
+                        {"name": "gw-b", "namespace": "infra"}
+                    ]),
+                    json!(["app.example.com"]),
+                    None,
+                ),
+            ),
+            (svc_key(), service_object()),
+        ],
+        budget(1),
+    );
+    // Single-action fast check for parent cleanup; the 2-action gw-a/gw-b sweep
+    // runs in `deep_converges_two_parent_http_route_settled`.
+    sim.allowed_actions = vec![UserAction::delete(gw_a_key())];
+    assert_converges(&check(sim, &h, MAX_STATES));
+}
+
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_converges_two_parent_http_route_settled() {
+    use super::world::{
+        gw_a_key, gw_b_key, http_gateway_object, http_route_key, http_route_object,
+    };
+    let h = Harness::new();
+    let mut sim = settled_world_in(
+        &h,
+        World::http_two_parents(),
+        &[
+            (
+                gw_a_key(),
+                http_gateway_object("gw-a", "*.example.com", false),
+            ),
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([
+                        {"name": "gw-a", "namespace": "infra"},
+                        {"name": "gw-b", "namespace": "infra"}
+                    ]),
+                    json!(["app.example.com"]),
+                    None,
+                ),
+            ),
+            (svc_key(), service_object()),
+        ],
+        budget(1),
+    );
+    sim.allowed_actions = vec![
+        UserAction::delete(gw_a_key()),
+        UserAction::create(gw_b_key()),
+    ];
+    assert_converges(&check(sim, &h, MAX_STATES));
+}
+
+#[test]
+fn converges_reference_grant_cross_namespace() {
+    use super::world::{
+        backend_service_object, backend_svc_key, http_gateway_object, http_route_key,
+        http_route_object, ref_grant_key, reference_grant_object,
+    };
+    let h = Harness::new();
+    let mut sim = settled_world_in(
+        &h,
+        World::reference_grant(),
+        &[
+            (gw_key(), http_gateway_object("gw", "*.example.com", false)),
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([{"name": "gw", "namespace": "infra"}]),
+                    json!(["app.example.com"]),
+                    Some("backend-ns"),
+                ),
+            ),
+            (backend_svc_key(), backend_service_object()),
+            (ref_grant_key(), reference_grant_object()),
+        ],
+        budget(1),
+    );
+    sim.allowed_actions = vec![
+        UserAction::delete(ref_grant_key()),
+        UserAction::delete(backend_svc_key()),
+    ];
+    assert_converges(&check(sim, &h, MAX_STATES));
+}
+
+#[test]
+fn converges_listener_set() {
+    use super::world::{
+        http_gateway_object, http_route_key, http_route_object, listener_set_object, ls_key,
+    };
+    let h = Harness::new();
+    let mut ls_world = World::listener_set();
+    ls_world.kinds.retain(|k| *k != Kind::Service);
+    let mut sim = settled_world_in(
+        &h,
+        ls_world,
+        &[
+            (gw_key(), http_gateway_object("gw", "*.example.com", true)),
+            (ls_key(), listener_set_object()),
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([{"group": "gateway.networking.k8s.io", "kind": "ListenerSet", "name": "ls", "namespace": "infra"}]),
+                    json!(["ls.example.com"]),
+                    None,
+                ),
+            ),
+        ],
+        budget(1),
+    );
+    sim.allowed_actions = vec![UserAction::delete(ls_key())];
+    assert_converges(&check(sim, &h, MAX_STATES));
+}
+
+/// MIP-0003 §2.3 & #47: under a deleted `GatewayClass` whose LKG policy is
+/// retained in `minkgw-tls-policy-lkg`, a Gateway WITHOUT an owned Deployment
+/// is evicted with no status write, while a Gateway WITH an owned Deployment
+/// kept as recovery evidence is retained and matches a fresh oracle controller.
+#[test]
+fn converges_gateway_under_deleted_class_with_and_without_deployment() {
+    let h = Harness::new();
+    let lkg_secret = deleted_class_lkg_secret("minkgw");
+
+    // 1. Without an owned Deployment: Gateway must be evicted cleanly.
+    let mut no_dep_world = World::tcp_without_endpoint_slice();
+    no_dep_world.kinds = vec![Kind::Gateway];
+    no_dep_world.actions = vec![UserAction::delete(gw_key())];
+    let mut no_dep_cluster = Cluster::default();
+    no_dep_cluster.put(gw_key(), gateway_object());
+    let no_dep_sim = Sim::starting_in(
+        Arc::new(no_dep_world),
+        &no_dep_cluster.objects,
+        budget(1),
+        true,
+    )
+    .with_seed_secrets(vec![lkg_secret.clone()]);
+    let mut rested_no_dep = no_dep_sim.fork();
+    rested_no_dep.user_budget = 0;
+    rested_no_dep.run_to_rest(&h);
+    assert!(
+        rested_no_dep.store.gateways.is_empty(),
+        "Gateway under deleted class without owned Deployment must be evicted"
+    );
+    assert!(
+        rested_no_dep.cluster.objects[&gw_key()]
+            .get("status")
+            .is_none(),
+        "deleted-class eviction without Deployment must not write Gateway.status"
+    );
+    assert_converges(&check(no_dep_sim, &h, MAX_STATES));
+
+    // 2. With an owned Deployment (provisioned while the class existed, kept as
+    //    recovery evidence): Gateway must stay accepted and converge to oracle.
+    let mut setup = settled_world_without_endpoint_slice(&h, &[(gw_key(), gateway_object())], 0);
+    let deploy_key = setup
+        .cluster
+        .objects
+        .keys()
+        .find(|k| k.0 == "deployments" && k.1 == "infra")
+        .expect("provisioned Deployment must exist")
+        .clone();
+    // Restart onto the same cluster with the deleted-class LKG Secret and mark
+    // the owned Deployment as recovery evidence (§2.3).
+    let mut with_dep_world = World::tcp_without_endpoint_slice();
+    with_dep_world.kinds = vec![Kind::Gateway];
+    with_dep_world.actions = vec![UserAction::delete(gw_key())];
+    let mut with_dep_sim = Sim::starting_in(
+        Arc::new(with_dep_world),
+        &setup.cluster.objects,
+        budget(1),
+        true,
+    )
+    .with_seed_secrets(vec![lkg_secret]);
+    with_dep_sim.recovery_evidence.insert(deploy_key.clone());
+    let mut rested_with_dep = with_dep_sim.fork();
+    rested_with_dep.user_budget = 0;
+    rested_with_dep.run_to_rest(&h);
+    assert!(
+        rested_with_dep
+            .store
+            .gateways
+            .contains_key(&NamespacedName {
+                namespace: "infra".into(),
+                name: "gw".into(),
+            }),
+        "Gateway under deleted class WITH owned Deployment must be retained"
+    );
+    // Also verify clean_for_oracle keeps the Deployment identity while stripping spec.
+    let cleaned = clean_for_oracle(
+        &setup.cluster.objects,
+        &with_dep_sim.managed_classes,
+        &with_dep_sim.recovery_evidence,
+    );
+    let cleaned_dep = cleaned
+        .get(&deploy_key)
+        .expect("recovery evidence Deployment must survive clean_for_oracle");
+    assert!(cleaned_dep.get("spec").is_none());
+    assert!(cleaned_dep["metadata"]["ownerReferences"].is_array());
+    assert_converges(&check(with_dep_sim, &h, MAX_STATES));
+
+    setup.allowed_actions.clear();
+}
+
+#[test]
+fn converges_phase_2c_from_empty() {
+    use super::world::{gc_key, http_route_key, ls_key, ref_grant_key};
+    let h = Harness::new();
+
+    // GatewayClass + Gateway from empty cluster.
+    let mut gc_world = World::gateway_with_class();
+    gc_world.actions = vec![UserAction::create(gc_key())];
+    let mut gc_cluster = Cluster::default();
+    gc_cluster.put(gw_key(), gateway_object());
+    let gc_sim = Sim::starting_in(Arc::new(gc_world), &gc_cluster.objects, budget(1), true);
+    assert_converges(&check(gc_sim, &h, MAX_STATES));
+
+    // HTTPRoute hostname intersection from empty route.
+    let mut hr_world = World::http_hostname();
+    hr_world.actions = vec![UserAction::create(http_route_key())];
+    let hr_sim = Sim::starting_in(Arc::new(hr_world), &BTreeMap::new(), budget(1), true);
+    assert_converges(&check(hr_sim, &h, MAX_STATES));
+
+    // ReferenceGrant cross-namespace from empty grant.
+    let mut rg_world = World::reference_grant();
+    rg_world.actions = vec![UserAction::create(ref_grant_key())];
+    let rg_sim = Sim::starting_in(Arc::new(rg_world), &BTreeMap::new(), budget(1), true);
+    assert_converges(&check(rg_sim, &h, MAX_STATES));
+
+    // ListenerSet from empty cluster (Gateway present, ListenerSet created).
+    let mut ls_world = World::listener_set();
+    ls_world.kinds.retain(|k| *k != Kind::Service);
+    ls_world.actions = vec![UserAction::create(ls_key())];
+    let ls_sim = Sim::starting_in(Arc::new(ls_world), &BTreeMap::new(), budget(1), true);
+    assert_converges(&check(ls_sim, &h, MAX_STATES));
+}
+
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_converges_gateway_class_and_gateway_lifecycle() {
+    use super::world::{gateway_class_object, gc_key};
+    let h = Harness::new();
+
+    // 1a. Policy-free GatewayClass create/delete with no Gateway present.
+    let mut gc_only_world = World::gateway_with_class();
+    gc_only_world.actions = vec![UserAction::create(gc_key()), UserAction::delete(gc_key())];
+    let gc_only = Sim::starting_in(Arc::new(gc_only_world), &BTreeMap::new(), budget(1), true);
+    assert_converges(&check(gc_only, &h, MAX_STATES));
+
+    // 1b. Policy-free settled (GatewayClass, Gateway): deleting the Gateway converges.
+    //     (Deleting a policy-free Default class while a Gateway exists intentionally
+    //     keeps cached Gateways serving on the running leader while a restart drops
+    //     adoption; see docs/mip-0002-ca.md and docs/mip-0003-verification.md §3.3.)
+    let mut settled_pf = settled_world_in(
+        &h,
+        World::gateway_with_class(),
+        &[
+            (gc_key(), gateway_class_object()),
+            (gw_key(), gateway_object()),
+        ],
+        budget(1),
+    );
+    settled_pf.allowed_actions = vec![UserAction::delete(gw_key())];
+    assert_converges(&check(settled_pf, &h, MAX_STATES));
+
+    // 1c. Policy-free Gateway create under an existing GatewayClass.
+    let mut create_gw = settled_world_in(
+        &h,
+        World::gateway_with_class(),
+        &[(gc_key(), gateway_class_object())],
+        budget(1),
+    );
+    create_gw.allowed_actions = vec![UserAction::create(gw_key())];
+    assert_converges(&check(create_gw, &h, MAX_STATES));
+
+    // 2. Deleted policy-bearing GatewayClass (LKG Secret seeded) with Gateway,
+    //    Service, EndpointSlice, and owned Deployment kept as recovery evidence.
+    //    (Live deletion of a policy-bearing class requires ConfigMap+Secret
+    //    watches, deferred to Phase 2d.)
+    let mk_gw_eps_world = || {
+        let mut w = World::tcp();
+        w.kinds.retain(|k| *k != Kind::TcpRoute);
+        w
+    };
+    let setup = settled_world_in(&h, mk_gw_eps_world(), &[(gw_key(), gateway_object())], 0);
+    let deploy_key = setup
+        .cluster
+        .objects
+        .keys()
+        .find(|k| k.0 == "deployments" && k.1 == "infra")
+        .expect("provisioned Deployment must exist")
+        .clone();
+    let mut with_dep_sim = Sim::starting_in(
+        Arc::new(mk_gw_eps_world()),
+        &setup.cluster.objects,
+        budget(1),
+        true,
+    )
+    .with_seed_secrets(vec![deleted_class_lkg_secret("minkgw")]);
+    with_dep_sim.recovery_evidence.insert(deploy_key);
+    with_dep_sim.allowed_actions = vec![UserAction::delete(gw_key())];
+    assert_converges(&check(with_dep_sim, &h, MAX_STATES));
+}
+
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_converges_listener_set_full() {
+    use super::world::{
+        http_gateway_object, http_route_key, http_route_object, listener_set_object, ls_key,
+    };
+    let h = Harness::new();
+    let sim = settled_world_in(
+        &h,
+        World::listener_set(),
+        &[
+            (gw_key(), http_gateway_object("gw", "*.example.com", true)),
+            (ls_key(), listener_set_object()),
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([{"group": "gateway.networking.k8s.io", "kind": "ListenerSet", "name": "ls", "namespace": "infra"}]),
+                    json!(["ls.example.com"]),
+                    None,
+                ),
+            ),
+            (svc_key(), service_object()),
+        ],
+        budget(1),
+    );
+    assert_converges(&check(sim, &h, MAX_STATES));
+}
+
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_converges_two_parent_http_route_from_empty() {
+    use super::world::{http_route_key, http_route_object};
+    let h = Harness::new();
+    let sim = settled_world_in(
+        &h,
+        World::http_two_parents(),
+        &[
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([
+                        {"name": "gw-a", "namespace": "infra"},
+                        {"name": "gw-b", "namespace": "infra"}
+                    ]),
+                    json!(["app.example.com"]),
+                    None,
+                ),
+            ),
+            (svc_key(), service_object()),
+        ],
+        budget(1),
+    );
+    assert_converges(&check(sim, &h, MAX_STATES));
+}
