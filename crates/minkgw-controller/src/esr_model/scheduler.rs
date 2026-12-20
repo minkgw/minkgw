@@ -353,8 +353,11 @@ impl Sim {
         for model in self.kinds.values() {
             model.fill_prune_reader(&mut writers);
         }
-        let pruned = writers.prune_readers(&syncs).prune(&self.store);
-        assert!(pruned > 0, "Prune is enabled only with a stale store entry");
+        let _pruned = writers.prune_readers(&syncs).prune(&self.store);
+        // A retained deleted GatewayClass referenced by a live Gateway is in
+        // `store.gateway_classes` and absent from the reflector (so `has_stale`
+        // is true), yet `reconcile_deleted_class` returns `Kept` and counts 0
+        // removals (and may still refresh state without evicting it).
     }
 
     pub(crate) fn kind(&self, kind: Kind) -> &dyn ModelKind {

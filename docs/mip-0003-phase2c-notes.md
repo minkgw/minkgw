@@ -5,7 +5,7 @@ Restart-survival pointers for Phase 2c of `docs/mip-0003-verification.md`.
 ## Branch & PR Stack
 
 - **Branch:** `feat/mip-0003-phase-2c`
-- **Base branch:** `feat/mip-0003-phase-2b` (PR #67 @ `c363c48`, `MERGEABLE`/`CLEAN`)
+- **Base branch:** `feat/mip-0003-phase-2b` (PR #67 @ `fae4816`, rebased after review fixes)
 - **Related issues:** #52 (already closed on GitHub; fix in `status::patch_route_parent_status` with unit tests across `http_route.rs`, `grpc_route.rs`, `tls_route.rs`, `l4_route.rs`, and `status.rs`), #47 (deleted-class LKG recovery).
 
 ## Key Files & Symbols

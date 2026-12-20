@@ -2010,15 +2010,155 @@ fn converges_gateway_under_deleted_class_with_and_without_deployment() {
     assert!(cleaned_dep["metadata"]["ownerReferences"].is_array());
     assert_converges(&check(with_dep_sim, &h, MAX_STATES));
 
+    // 3. Stepping Prune with Kind::GatewayClass enabled when the seeded LKG
+    //    class is still referenced by the live Gateway must not panic even if
+    //    prune returns 0 removals (`Kept`), and the deleted class must survive.
+    let mut prune_world = World::gateway_with_class();
+    prune_world.kinds = vec![Kind::GatewayClass, Kind::Gateway];
+    prune_world.actions = vec![];
+    let mut prune_sim = with_faults(
+        Sim::starting_in(
+            Arc::new(prune_world),
+            &setup.cluster.objects,
+            budget(0),
+            true,
+        )
+        .with_seed_secrets(vec![deleted_class_lkg_secret("minkgw")]),
+        vec![Step::Prune],
+    );
+    prune_sim.recovery_evidence.insert(deploy_key);
+    prune_sim.run_to_rest(&h);
+    assert!(
+        prune_sim.enabled().contains(&Step::Prune),
+        "retained deleted GatewayClass absent from reflector makes Step::Prune enabled"
+    );
+    prune_sim.apply(&Step::Prune, &h);
+    assert!(
+        prune_sim
+            .store
+            .gateway_classes
+            .get("minkgw")
+            .is_some_and(|gc| gc.deleted),
+        "prune must retain deleted GatewayClass still referenced by a live Gateway"
+    );
+    prune_sim.run_to_rest(&h);
+
     setup.allowed_actions.clear();
+}
+
+/// Deterministic trace exercising issue #52: moving an HTTPRoute's sole known
+/// parent from `gw-a` to `gw-b` with equal conditions and unchanged route
+/// generation must replace the owned `status.parents` entry with `gw-b`.
+#[test]
+fn deterministic_http_route_parent_swap_covers_issue_52() {
+    use super::world::{
+        gw_a_key, gw_b_key, http_gateway_object, http_route_key, http_route_object,
+    };
+    let h = Harness::new();
+    let mut sim = settled_world_in(
+        &h,
+        World::http_two_parents(),
+        &[
+            (
+                gw_a_key(),
+                http_gateway_object("gw-a", "*.example.com", false),
+            ),
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([
+                        {"name": "gw-a", "namespace": "infra"},
+                        {"name": "gw-b", "namespace": "infra"}
+                    ]),
+                    json!(["app.example.com"]),
+                    None,
+                ),
+            ),
+            (svc_key(), service_object()),
+        ],
+        budget(2),
+    );
+
+    let initial_route = sim.cluster.objects[&http_route_key()].clone();
+    let initial_gen = initial_route["metadata"]["generation"].clone();
+    let initial_parents: Vec<&Value> = initial_route["status"]["parents"]
+        .as_array()
+        .expect("initial HTTPRoute status.parents")
+        .iter()
+        .filter(|p| p["controllerName"] == crate::reconcilers::CONTROLLER_NAME)
+        .collect();
+    assert_eq!(initial_parents.len(), 1);
+    assert_eq!(initial_parents[0]["parentRef"]["name"], "gw-a");
+    let initial_conds = initial_parents[0]["conditions"].clone();
+
+    // Delete gw-a and create gw-b, processing both Gateway changes before
+    // running the queued HTTPRoute reconcile.
+    sim.apply(&Step::User(UserAction::delete(gw_a_key())), &h);
+    sim.apply(&Step::User(UserAction::create(gw_b_key())), &h);
+    let hr_short = (http_route_key().1, http_route_key().2);
+    let mut steps = 0;
+    loop {
+        let next = sim.enabled().into_iter().find(|s| {
+            !matches!(s, Step::User(_))
+                && !matches!(s, Step::Reconcile(Kind::HttpRoute, k) if *k == hr_short)
+        });
+        let Some(step) = next else {
+            break;
+        };
+        sim.apply(&step, &h);
+        steps += 1;
+        assert!(steps < 200, "unexpected loop while settling gw-a -> gw-b");
+    }
+    assert!(
+        sim.sched(Kind::HttpRoute).queue.contains(&hr_short),
+        "HTTPRoute must be queued after gw-a deletion and gw-b creation"
+    );
+    sim.apply(&Step::Reconcile(Kind::HttpRoute, hr_short), &h);
+    sim.run_to_rest(&h);
+
+    let after_route = sim.cluster.objects[&http_route_key()].clone();
+    assert_eq!(after_route["metadata"]["generation"], initial_gen);
+    let after_parents: Vec<&Value> = after_route["status"]["parents"]
+        .as_array()
+        .expect("updated HTTPRoute status.parents")
+        .iter()
+        .filter(|p| p["controllerName"] == crate::reconcilers::CONTROLLER_NAME)
+        .collect();
+    assert_eq!(after_parents.len(), 1);
+    assert_eq!(after_parents[0]["parentRef"]["name"], "gw-b");
+    // Strip lastTransitionTime so we verify the conditions themselves matched.
+    let strip_ltt = |conds: &Value| -> Vec<(String, String, String)> {
+        let mut v: Vec<_> = conds
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["type"].as_str().unwrap_or_default().to_string(),
+                    c["status"].as_str().unwrap_or_default().to_string(),
+                    c["reason"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(
+        strip_ltt(&after_parents[0]["conditions"]),
+        strip_ltt(&initial_conds),
+        "parent swap with identical conditions must still replace parentRef (#52)"
+    );
 }
 
 #[test]
 fn converges_phase_2c_from_empty() {
-    use super::world::{gc_key, http_route_key, ls_key, ref_grant_key};
+    use super::world::{
+        backend_service_object, backend_svc_key, gc_key, http_gateway_object, http_route_key,
+        http_route_object, ls_key, ref_grant_key,
+    };
     let h = Harness::new();
 
-    // GatewayClass + Gateway from empty cluster.
+    // GatewayClass + Gateway from empty class.
     let mut gc_world = World::gateway_with_class();
     gc_world.actions = vec![UserAction::create(gc_key())];
     let mut gc_cluster = Cluster::default();
@@ -2032,18 +2172,131 @@ fn converges_phase_2c_from_empty() {
     let hr_sim = Sim::starting_in(Arc::new(hr_world), &BTreeMap::new(), budget(1), true);
     assert_converges(&check(hr_sim, &h, MAX_STATES));
 
-    // ReferenceGrant cross-namespace from empty grant.
-    let mut rg_world = World::reference_grant();
-    rg_world.actions = vec![UserAction::create(ref_grant_key())];
-    let rg_sim = Sim::starting_in(Arc::new(rg_world), &BTreeMap::new(), budget(1), true);
+    // ReferenceGrant cross-namespace: start with Gateway, HTTPRoute, and
+    // cross-namespace backend Service settled (no grant yet), verify
+    // RefNotPermitted, then create only the grant and assert ResolvedRefs
+    // flips True without editing the route.
+    let mut rg_sim = settled_world_in(
+        &h,
+        World::reference_grant(),
+        &[
+            (gw_key(), http_gateway_object("gw", "*.example.com", false)),
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([{"name": "gw", "namespace": "infra"}]),
+                    json!(["app.example.com"]),
+                    Some("backend-ns"),
+                ),
+            ),
+            (backend_svc_key(), backend_service_object()),
+        ],
+        budget(1),
+    );
+    let route_before_grant = &rg_sim.cluster.objects[&http_route_key()];
+    let before_gen = route_before_grant["metadata"]["generation"].clone();
+    let before_rr = route_before_grant["status"]["parents"][0]["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["type"] == "ResolvedRefs")
+        .expect("ResolvedRefs condition before grant");
+    assert_eq!(before_rr["status"], "False");
+    assert_eq!(before_rr["reason"], "RefNotPermitted");
+
+    let mut rg_trace = rg_sim.fork();
+    rg_trace.apply(&Step::User(UserAction::create(ref_grant_key())), &h);
+    rg_trace.user_budget = 0;
+    rg_trace.run_to_rest(&h);
+    let route_after_grant = &rg_trace.cluster.objects[&http_route_key()];
+    assert_eq!(route_after_grant["metadata"]["generation"], before_gen);
+    let after_rr = route_after_grant["status"]["parents"][0]["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["type"] == "ResolvedRefs")
+        .expect("ResolvedRefs condition after grant");
+    assert_eq!(
+        after_rr["status"], "True",
+        "creating ReferenceGrant must wake HTTPRoute and flip ResolvedRefs=True"
+    );
+
+    rg_sim.allowed_actions = vec![UserAction::create(ref_grant_key())];
     assert_converges(&check(rg_sim, &h, MAX_STATES));
 
-    // ListenerSet from empty cluster (Gateway present, ListenerSet created).
+    // ListenerSet from settled Gateway (ListenerSet created; the cold-start
+    // SyncParents gate is verified by `listener_set_cold_start_holds_sync_parents_until_settled`).
     let mut ls_world = World::listener_set();
     ls_world.kinds.retain(|k| *k != Kind::Service);
-    ls_world.actions = vec![UserAction::create(ls_key())];
-    let ls_sim = Sim::starting_in(Arc::new(ls_world), &BTreeMap::new(), budget(1), true);
+    let mut ls_sim = settled_world_in(
+        &h,
+        ls_world,
+        &[(gw_key(), http_gateway_object("gw", "*.example.com", true))],
+        budget(1),
+    );
+    ls_sim.allowed_actions = vec![UserAction::create(ls_key())];
     assert_converges(&check(ls_sim, &h, MAX_STATES));
+}
+
+/// Cold-start check for the ListenerSet startup gate: `Step::SyncParents` must
+/// stay disabled after Gateway settles until ListenerSet's watch is delivered
+/// AND reconciled.
+#[test]
+fn listener_set_cold_start_holds_sync_parents_until_settled() {
+    use super::world::{http_gateway_object, listener_set_object, ls_key};
+    let h = Harness::new();
+    let mut ls_world = World::listener_set();
+    ls_world.kinds.retain(|k| *k != Kind::Service);
+    let mut cluster = Cluster::default();
+    cluster.put(gw_key(), http_gateway_object("gw", "*.example.com", true));
+    cluster.put(ls_key(), listener_set_object());
+    let mut sim = Sim::starting_in(Arc::new(ls_world), &cluster.objects, budget(0), true);
+
+    // 1. Settle Gateway without delivering Watch(ListenerSet).
+    for _ in 0..100 {
+        let next = sim.enabled().into_iter().find(|s| {
+            matches!(
+                s,
+                Step::Watch(Kind::Gateway)
+                    | Step::Bus(Kind::Gateway)
+                    | Step::Reconcile(Kind::Gateway, _)
+                    | Step::Bus(Kind::ListenerSet)
+            )
+        });
+        let Some(step) = next else {
+            break;
+        };
+        sim.apply(&step, &h);
+    }
+    assert!(
+        !sim.enabled().contains(&Step::SyncParents),
+        "SyncParents must stay disabled before Watch(ListenerSet)"
+    );
+
+    // 2. Deliver Watch(ListenerSet) without reconciling it yet.
+    sim.apply(&Step::Watch(Kind::ListenerSet), &h);
+    assert!(
+        !sim.enabled().contains(&Step::SyncParents),
+        "SyncParents must stay disabled after Watch(ListenerSet) before Reconcile(ListenerSet)"
+    );
+
+    // 3. Reconcile ListenerSet (and drain any resulting bus events on Gateway/LS).
+    let ls_short = (ls_key().1, ls_key().2);
+    sim.apply(&Step::Reconcile(Kind::ListenerSet, ls_short), &h);
+    for _ in 0..50 {
+        let next = sim
+            .enabled()
+            .into_iter()
+            .find(|s| matches!(s, Step::Bus(Kind::Gateway) | Step::Bus(Kind::ListenerSet)));
+        let Some(step) = next else {
+            break;
+        };
+        sim.apply(&step, &h);
+    }
+    assert!(
+        sim.enabled().contains(&Step::SyncParents),
+        "SyncParents must become enabled once Gateway and ListenerSet settle"
+    );
 }
 
 #[test]
