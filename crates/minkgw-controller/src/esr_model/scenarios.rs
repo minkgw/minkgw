@@ -8,8 +8,10 @@ use super::api_server::{
     ApiFault, Cluster, Kind, canonical_observable_status, clean_for_oracle,
     eq_without_rv_and_managed, model_uid,
 };
-use super::checker::{Outcome, assert_converges, check, check_sim};
-use super::explorer::{MAX_STATES, budget, replay};
+use super::checker::{
+    Outcome, assert_converges, check, check_reduced, check_sim, check_sim_with_mode,
+};
+use super::explorer::{MAX_STATES, ReductionMode, budget, replay};
 use super::mutations;
 use super::scheduler::{Harness, Sim, Step};
 use super::world::{
@@ -3100,4 +3102,361 @@ fn deep_converges_phase_2d_settled_worlds() {
         UserAction::delete(btls_key()),
     ];
     assert_converges(&check(btls_sim, &h, MAX_STATES));
+}
+
+#[test]
+fn mutation_property_foreign_status_dropped() {
+    let h = Harness::new();
+    let foreign_entry = json!({
+        "parentRef": {"name": "foreign-gw", "namespace": "other"},
+        "controllerName": "foreign.example/ctrl",
+        "conditions": [{
+            "type": "Accepted", "status": "True", "reason": "Accepted",
+            "message": "foreign", "observedGeneration": 1,
+            "lastTransitionTime": "2025-01-01T00:00:00Z"
+        }]
+    });
+    let mut shared = route_object();
+    shared["spec"]["parentRefs"] = json!([
+        {"name": "foreign-gw", "namespace": "other"},
+        {"name": "gw", "namespace": "infra"}
+    ]);
+    shared["status"] = json!({"parents": [foreign_entry]});
+
+    let mut initial = settled_world_without_endpoint_slice(
+        &h,
+        &[
+            (gw_key(), gateway_object()),
+            (route_key(), shared),
+            (svc_key(), service_object()),
+        ],
+        1,
+    );
+    initial.allowed_actions = vec![UserAction::delete(gw_key())];
+    let _guard = mutations::with_drop_foreign_status_entries();
+    let report = check(initial, &h, MAX_STATES);
+    let Outcome::Violations(violations) = report.outcome else {
+        panic!(
+            "expected FOREIGN STATUS violation, got {:?}",
+            report.outcome
+        );
+    };
+    assert!(
+        violations.iter().any(|v| v.contains("FOREIGN STATUS")),
+        "got: {violations:?}"
+    );
+}
+
+#[test]
+fn mutation_property_dangling_store_parent() {
+    let _guard = mutations::with_retain_dangling_route_parent();
+    let h = Harness::new();
+    let mut initial = settled_world_without_endpoint_slice(&h, &tcp_world_objects(), 1);
+    initial.allowed_actions = vec![UserAction::delete(gw_key())];
+    let report = check(initial, &h, MAX_STATES);
+    let Outcome::Violations(violations) = report.outcome else {
+        panic!(
+            "expected DANGLING STORE PARENT violation, got {:?}",
+            report.outcome
+        );
+    };
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("DANGLING STORE PARENT")),
+        "got: {violations:?}"
+    );
+}
+
+#[test]
+fn mutation_property_compiled_config_mismatch() {
+    let _guard = mutations::with_corrupt_compiled_config_on_non_fresh();
+    let h = Harness::new();
+    let initial = settled_world_without_endpoint_slice(&h, &tcp_world_objects(), 0);
+    let report = check(initial, &h, MAX_STATES);
+    let Outcome::Violations(violations) = report.outcome else {
+        panic!(
+            "expected COMPILED CONFIG MISMATCH violation, got {:?}",
+            report.outcome
+        );
+    };
+    assert!(
+        violations[0].contains("COMPILED CONFIG MISMATCH"),
+        "expected Property 3 failure first, got:\n{}",
+        violations[0]
+    );
+}
+
+#[test]
+fn per_api_call_steps_split_gateway_provisioning_and_route_status_patch() {
+    let h = Harness::new();
+    let mut cluster = Cluster::default();
+    for (k, v) in tcp_world_objects() {
+        cluster.put(k, v);
+    }
+    let mut sim = Sim::starting_in(
+        Arc::new(World::tcp_without_endpoint_slice()),
+        &cluster.objects,
+        0,
+        true,
+    );
+    sim.cluster.incarnations = cluster.incarnations;
+    sim.split_api_calls = true;
+
+    let gw_short = (gw_key().1, gw_key().2);
+    let r_short = (route_key().1, route_key().2);
+    let svc_short = (svc_key().1, svc_key().2);
+
+    // Drain initial watches for Gateway, Service, and TcpRoute.
+    while sim.enabled().contains(&Step::Watch(Kind::Gateway)) {
+        sim.apply(&Step::Watch(Kind::Gateway), &h);
+    }
+    while sim.enabled().contains(&Step::Watch(Kind::Service)) {
+        sim.apply(&Step::Watch(Kind::Service), &h);
+    }
+    while sim.enabled().contains(&Step::Watch(Kind::TcpRoute)) {
+        sim.apply(&Step::Watch(Kind::TcpRoute), &h);
+    }
+
+    // Reconcile Gateway -> pauses before provisioning's 1st API call.
+    sim.apply(&Step::Reconcile(Kind::Gateway, gw_short.clone()), &h);
+    let cont_gw = Step::Continue(Kind::Gateway, gw_short.clone());
+    assert!(
+        sim.enabled().contains(&cont_gw),
+        "Gateway reconcile must pause for Step::Continue before provisioning"
+    );
+    let mut gw_continue_steps = 0usize;
+    while sim.enabled().contains(&cont_gw) {
+        gw_continue_steps += 1;
+        sim.apply(&cont_gw, &h);
+        assert!(gw_continue_steps <= 32, "Gateway Continue loop did not end");
+    }
+    assert!(
+        gw_continue_steps >= 2,
+        "expected multiple Gateway Continue steps (provisioning + status patch), got {gw_continue_steps}; objects={:?}; timers={:?}; last_writes={:?}",
+        sim.cluster.objects.keys().collect::<Vec<_>>(),
+        sim.sched(Kind::Gateway).timers,
+        sim.cluster.last_writes
+    );
+    assert!(
+        sim.cluster
+            .objects
+            .keys()
+            .any(|k| k.0 == "deployments" && k.1 == "infra"),
+        "Gateway provisioning must create a Deployment"
+    );
+    assert!(
+        !sim.cluster.objects[&gw_key()]["status"].is_null(),
+        "Gateway status must be written after Continue steps finish"
+    );
+
+    // Finish Service + SyncParents so TcpRoute writes status.
+    sim.apply(&Step::Reconcile(Kind::Service, svc_short), &h);
+    while sim.enabled().contains(&Step::Bus(Kind::Gateway)) {
+        sim.apply(&Step::Bus(Kind::Gateway), &h);
+    }
+    while sim.enabled().contains(&Step::Bus(Kind::TcpRoute)) {
+        sim.apply(&Step::Bus(Kind::TcpRoute), &h);
+    }
+    if sim.enabled().contains(&Step::SyncParents) {
+        sim.apply(&Step::SyncParents, &h);
+    }
+
+    // Reconcile TcpRoute -> writes store synchronously, pauses before PATCH /status.
+    let route_store_key = NamespacedName {
+        namespace: r_short.0.clone(),
+        name: r_short.1.clone(),
+    };
+    sim.apply(&Step::Reconcile(Kind::TcpRoute, r_short.clone()), &h);
+    let cont_route = Step::Continue(Kind::TcpRoute, r_short);
+    assert!(
+        sim.store.tcp_routes.contains_key(&route_store_key),
+        "TcpRoute store write must happen on Step::Reconcile before status patch"
+    );
+    assert!(
+        sim.cluster.objects[&route_key()]["status"]["parents"].is_null(),
+        "TcpRoute status patch must NOT execute before Step::Continue"
+    );
+    assert!(
+        sim.enabled().contains(&cont_route),
+        "TcpRoute reconcile must pause for Step::Continue before PATCH /status"
+    );
+    while sim.enabled().contains(&cont_route) {
+        sim.apply(&cont_route, &h);
+    }
+    assert!(
+        sim.cluster.objects[&route_key()]["status"]["parents"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "TcpRoute status.parents must be written after Step::Continue completes"
+    );
+}
+
+#[test]
+fn converges_with_per_api_call_interleaving() {
+    let h = Harness::new();
+    let mut initial = settled_world_without_endpoint_slice(&h, &tcp_world_objects(), 1);
+    initial.split_api_calls = true;
+    initial.allowed_actions = vec![UserAction::delete(gw_key())];
+    assert_converges(&check(initial, &h, MAX_STATES));
+}
+
+fn resting_observables_of(
+    root: &Sim,
+    graph: &super::explorer::Graph,
+    h: &Harness,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (id, node) in graph.nodes.iter().enumerate() {
+        let only_timers = !node.sleep_blocked
+            && node
+                .edges
+                .iter()
+                .all(|e| !e.step.is_system() || e.step.is_timer());
+        if only_timers {
+            out.insert(replay(root, &graph.nodes, id, h).observable());
+        }
+    }
+    out
+}
+
+#[test]
+fn reduced_and_full_search_agree_at_budget_1() {
+    let h = Harness::new();
+    let starts = [
+        ("empty", Sim::starting_on(&BTreeMap::new(), 1)),
+        (
+            "settled",
+            settled_world_without_endpoint_slice(&h, &tcp_world_objects(), 1),
+        ),
+    ];
+    for (name, initial) in starts {
+        let root_full = initial.fork();
+        let root_red = initial.fork();
+        let (full, full_graph) =
+            check_sim_with_mode(initial.fork(), &h, MAX_STATES, None, ReductionMode::Full);
+        assert_converges(&full);
+        let (reduced, red_graph) =
+            check_sim_with_mode(initial, &h, MAX_STATES, None, ReductionMode::Reduced);
+        assert_converges(&reduced);
+
+        eprintln!(
+            "{name} budget=1: full={}/{}/{}, reduced={}/{}/{}",
+            full.states, full.edges, full.resting, reduced.states, reduced.edges, reduced.resting
+        );
+        assert_eq!(
+            reduced.resting, full.resting,
+            "{name} resting count mismatch"
+        );
+        assert!(
+            reduced.states <= full.states,
+            "{name}: reduced states {} > full {}",
+            reduced.states,
+            full.states
+        );
+        assert!(
+            reduced.edges <= full.edges,
+            "{name}: reduced edges {} > full {}",
+            reduced.edges,
+            full.edges
+        );
+        let full_obs = resting_observables_of(&root_full, full_graph.as_ref().unwrap(), &h);
+        let red_obs = resting_observables_of(&root_red, red_graph.as_ref().unwrap(), &h);
+        assert_eq!(red_obs, full_obs, "{name} resting observables mismatch");
+    }
+}
+
+#[test]
+fn reduced_search_detects_seeded_failures_and_replays_in_full_model() {
+    let h = Harness::new();
+
+    // 1. #49 omitted Gateway deletion event
+    {
+        let mut initial = settled_world_without_endpoint_slice(&h, &tcp_world_objects(), 1);
+        initial.allowed_actions = vec![UserAction::delete_foreground(gw_key())];
+        let _guard = mutations::with_omit_gateway_deletion_event();
+        let report = check_reduced(initial, &h, MAX_STATES);
+        let Outcome::Violations(v) = report.outcome else {
+            panic!("expected #49 violation in reduced search");
+        };
+        assert!(v[0].contains("NOT CONVERGED"), "{}", v[0]);
+    }
+
+    // 2. Property 1: foreign status dropped
+    {
+        let foreign_entry = json!({
+            "parentRef": {"name": "foreign-gw", "namespace": "other"},
+            "controllerName": "foreign.example/ctrl",
+            "conditions": [{
+                "type": "Accepted", "status": "True", "reason": "Accepted",
+                "message": "foreign", "observedGeneration": 1,
+                "lastTransitionTime": "2025-01-01T00:00:00Z"
+            }]
+        });
+        let mut shared = route_object();
+        shared["spec"]["parentRefs"] = json!([
+            {"name": "foreign-gw", "namespace": "other"},
+            {"name": "gw", "namespace": "infra"}
+        ]);
+        shared["status"] = json!({"parents": [foreign_entry]});
+        let mut initial = settled_world_without_endpoint_slice(
+            &h,
+            &[
+                (gw_key(), gateway_object()),
+                (route_key(), shared),
+                (svc_key(), service_object()),
+            ],
+            1,
+        );
+        initial.allowed_actions = vec![UserAction::delete(gw_key())];
+        let _guard = mutations::with_drop_foreign_status_entries();
+        let report = check_reduced(initial, &h, MAX_STATES);
+        let Outcome::Violations(v) = report.outcome else {
+            panic!("expected FOREIGN STATUS violation in reduced search");
+        };
+        assert!(v.iter().any(|m| m.contains("FOREIGN STATUS")), "{v:?}");
+    }
+
+    // 3. Property 2: dangling store parent
+    {
+        let _guard = mutations::with_retain_dangling_route_parent();
+        let mut initial = settled_world_without_endpoint_slice(&h, &tcp_world_objects(), 1);
+        initial.allowed_actions = vec![UserAction::delete(gw_key())];
+        let report = check_reduced(initial, &h, MAX_STATES);
+        let Outcome::Violations(v) = report.outcome else {
+            panic!("expected DANGLING STORE PARENT violation in reduced search");
+        };
+        assert!(
+            v.iter().any(|m| m.contains("DANGLING STORE PARENT")),
+            "{v:?}"
+        );
+    }
+
+    // 4. Property 3: compiled config mismatch
+    {
+        let _guard = mutations::with_corrupt_compiled_config_on_non_fresh();
+        let initial = settled_world_without_endpoint_slice(&h, &tcp_world_objects(), 0);
+        let report = check_reduced(initial, &h, MAX_STATES);
+        let Outcome::Violations(v) = report.outcome else {
+            panic!("expected COMPILED CONFIG MISMATCH violation in reduced search");
+        };
+        assert!(v[0].contains("COMPILED CONFIG MISMATCH"), "{}", v[0]);
+    }
+}
+
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_converges_from_a_settled_world_budget_2() {
+    let h = Harness::new();
+    let t0 = Instant::now();
+    let report = check_reduced(
+        settled_world_without_endpoint_slice(&h, &tcp_world_objects(), budget(2)),
+        &h,
+        MAX_STATES,
+    );
+    eprintln!(
+        "deep_converges_from_a_settled_world_budget_2 finished in {:.2}s",
+        t0.elapsed().as_secs_f64()
+    );
+    assert_converges(&report);
 }

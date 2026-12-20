@@ -138,6 +138,10 @@ pub fn merge_route_parents(
     existing: &[RouteParentStatus],
     ours: Vec<serde_json::Value>,
 ) -> Vec<serde_json::Value> {
+    #[cfg(all(test, not(coverage)))]
+    if crate::esr_model::mutations::drop_foreign_status_entries() {
+        return ours;
+    }
     existing
         .iter()
         .filter(|p| p.controller_name != CONTROLLER_NAME)

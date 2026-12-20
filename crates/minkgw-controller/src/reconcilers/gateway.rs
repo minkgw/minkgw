@@ -1271,6 +1271,7 @@ pub(crate) fn needs_owned_deployment_lookup(
 
 /// Synchronous state produced by [`reconcile_gateway_pre`] and consumed by
 /// [`reconcile_gateway_post`].
+#[derive(Clone)]
 pub(crate) struct GatewayPrepared {
     pub(crate) key: NamespacedName,
     pub(crate) generation: i64,
@@ -1680,6 +1681,7 @@ pub(crate) fn needs_tcp_probe(
 
 /// Synchronous status computation and requeue decision produced by
 /// [`reconcile_gateway_post`].
+#[derive(Clone)]
 pub(crate) struct GatewayPostReconcile {
     pub(crate) desired_status: serde_json::Value,
     pub(crate) attached_routes_changed: bool,
@@ -2314,7 +2316,7 @@ pub async fn reconcile_gateway(
     reconcile_gateway_with_template(gw, ctx, dataplane_template()).await
 }
 
-async fn fetch_owned_deployment_lookup(
+pub(crate) async fn fetch_owned_deployment_lookup(
     client: &kube::Client,
     namespace: &str,
     deploy_name: &str,
@@ -2329,6 +2331,132 @@ async fn fetch_owned_deployment_lookup(
         Ok(DeploymentLookup::Present)
     } else {
         Ok(DeploymentLookup::Absent)
+    }
+}
+
+pub(crate) enum GatewayProvisionPlan {
+    Outcome(ProvisioningOutcome),
+    Apply {
+        gw_ref: Box<super::provisioner::GatewayRef>,
+        static_addrs: Vec<super::provisioner::RequestedStaticAddress>,
+    },
+}
+
+pub(crate) fn plan_gateway_provisioning(
+    gw: &Gateway,
+    store: &ConfigStore,
+    prepared: &GatewayPrepared,
+    template: &super::provisioner::DataplaneTemplate,
+) -> GatewayProvisionPlan {
+    if !prepared.gw_accepted {
+        return GatewayProvisionPlan::Outcome(ProvisioningOutcome::NotAccepted);
+    }
+    let static_addrs =
+        match super::provisioner::resolve_static_addresses(&gw.spec.addresses, template) {
+            Ok(addrs) => addrs,
+            Err(msg) => {
+                return GatewayProvisionPlan::Outcome(ProvisioningOutcome::StaticAddressUnusable(
+                    msg,
+                ));
+            }
+        };
+    let namespace = prepared.key.namespace.as_str();
+    let name = prepared.key.name.as_str();
+    use super::provisioner::{L4Protocol, ListenerPort};
+    let mut ports: Vec<ListenerPort> = gw
+        .spec
+        .listeners
+        .iter()
+        .map(|l| ListenerPort {
+            port: l.port,
+            protocol: L4Protocol::of_listener(&l.protocol),
+        })
+        .collect();
+    ports.extend(
+        store
+            .listener_sets
+            .iter()
+            .filter(|e| {
+                let ls = e.value();
+                ls.accepted
+                    && ls.parent_gateway.namespace == namespace
+                    && ls.parent_gateway.name == name
+            })
+            .flat_map(|e| {
+                e.value()
+                    .listeners
+                    .iter()
+                    .map(|l| ListenerPort {
+                        port: l.port,
+                        protocol: L4Protocol::of_listener(&l.protocol),
+                    })
+                    .collect::<Vec<_>>()
+            }),
+    );
+    match super::provisioner::gateway_ref(gw, ports) {
+        Some(mut gw_ref) => {
+            gw_ref.static_addresses = static_addrs.clone();
+            GatewayProvisionPlan::Apply {
+                gw_ref: Box::new(gw_ref),
+                static_addrs,
+            }
+        }
+        None => GatewayProvisionPlan::Outcome(ProvisioningOutcome::MissingGatewayRef),
+    }
+}
+
+pub(crate) fn map_provision_result(
+    result: Result<k8s_openapi::api::core::v1::Service, super::provisioner::ProvisionError>,
+    static_addrs: Vec<super::provisioner::RequestedStaticAddress>,
+    uid: String,
+    namespace: &str,
+    name: &str,
+) -> Result<ProvisioningOutcome, ReconcileError> {
+    match result {
+        Ok(svc) => Ok(ProvisioningOutcome::Provisioned {
+            service: Box::new(svc),
+            static_addrs,
+            uid,
+        }),
+        Err(super::provisioner::ProvisionError::AddressNotUsable { message, retryable }) => Ok(
+            ProvisioningOutcome::Failed(ProvisionFailure::AddressNotUsable { message, retryable }),
+        ),
+        Err(super::provisioner::ProvisionError::ServiceNotOwned { message }) => Ok(
+            ProvisioningOutcome::Failed(ProvisionFailure::ServiceNotOwned { message }),
+        ),
+        Err(super::provisioner::ProvisionError::ServiceTerminating {
+            namespace: svc_ns,
+            name: svc_name,
+        }) => Ok(ProvisioningOutcome::Failed(
+            ProvisionFailure::ServiceTerminating {
+                namespace: svc_ns,
+                name: svc_name,
+            },
+        )),
+        Err(super::provisioner::ProvisionError::ServiceReplacementDeferred {
+            reason,
+            message,
+            requeue_after,
+            wake_on_service_event,
+        }) => Ok(ProvisioningOutcome::Failed(
+            ProvisionFailure::ServiceReplacementDeferred {
+                reason,
+                message,
+                requeue_after,
+                wake_on_service_event,
+            },
+        )),
+        Err(super::provisioner::ProvisionError::Kube(ref ke))
+            if matches!(crate::status::api_code(ke), Some(403 | 422)) =>
+        {
+            Ok(ProvisioningOutcome::Failed(ProvisionFailure::ApiRejected {
+                message: ke.to_string(),
+            }))
+        }
+        Err(e) => {
+            log::error!("Gateway {}/{}: provisioning failed: {}", namespace, name, e);
+            Err(e.into())
+        }
     }
 }
 
@@ -2366,119 +2494,27 @@ pub(crate) async fn reconcile_gateway_with_template(
         }
     };
 
-    let namespace = prepared.key.namespace.as_str();
-    let name = prepared.key.name.as_str();
-    let outcome = if prepared.gw_accepted {
-        match super::provisioner::resolve_static_addresses(&gw.spec.addresses, template) {
-            Err(msg) => ProvisioningOutcome::StaticAddressUnusable(msg),
-            Ok(static_addrs) => {
-                use super::provisioner::{L4Protocol, ListenerPort};
-                let mut ports: Vec<ListenerPort> = gw
-                    .spec
-                    .listeners
-                    .iter()
-                    .map(|l| ListenerPort {
-                        port: l.port,
-                        protocol: L4Protocol::of_listener(&l.protocol),
-                    })
-                    .collect();
-                ports.extend(
-                    ctx.store
-                        .listener_sets
-                        .iter()
-                        .filter(|e| {
-                            let ls = e.value();
-                            ls.accepted
-                                && ls.parent_gateway.namespace == namespace
-                                && ls.parent_gateway.name == name
-                        })
-                        .flat_map(|e| {
-                            e.value()
-                                .listeners
-                                .iter()
-                                .map(|l| ListenerPort {
-                                    port: l.port,
-                                    protocol: L4Protocol::of_listener(&l.protocol),
-                                })
-                                .collect::<Vec<_>>()
-                        }),
-                );
-                match super::provisioner::gateway_ref(&gw, ports) {
-                    Some(mut gw_ref) => {
-                        gw_ref.static_addresses = static_addrs.clone();
-                        match Box::pin(super::provisioner::apply_with_store(
-                            &ctx.client,
-                            &ctx.store,
-                            &gw_ref,
-                            template,
-                        ))
-                        .await
-                        {
-                            Ok(svc) => ProvisioningOutcome::Provisioned {
-                                service: Box::new(svc),
-                                static_addrs,
-                                uid: gw_ref.uid,
-                            },
-                            Err(super::provisioner::ProvisionError::AddressNotUsable {
-                                message,
-                                retryable,
-                            }) => ProvisioningOutcome::Failed(ProvisionFailure::AddressNotUsable {
-                                message,
-                                retryable,
-                            }),
-                            Err(super::provisioner::ProvisionError::ServiceNotOwned {
-                                message,
-                            }) => ProvisioningOutcome::Failed(ProvisionFailure::ServiceNotOwned {
-                                message,
-                            }),
-                            Err(super::provisioner::ProvisionError::ServiceTerminating {
-                                namespace: svc_ns,
-                                name: svc_name,
-                            }) => {
-                                ProvisioningOutcome::Failed(ProvisionFailure::ServiceTerminating {
-                                    namespace: svc_ns,
-                                    name: svc_name,
-                                })
-                            }
-                            Err(
-                                super::provisioner::ProvisionError::ServiceReplacementDeferred {
-                                    reason,
-                                    message,
-                                    requeue_after,
-                                    wake_on_service_event,
-                                },
-                            ) => ProvisioningOutcome::Failed(
-                                ProvisionFailure::ServiceReplacementDeferred {
-                                    reason,
-                                    message,
-                                    requeue_after,
-                                    wake_on_service_event,
-                                },
-                            ),
-                            Err(super::provisioner::ProvisionError::Kube(ref ke))
-                                if matches!(crate::status::api_code(ke), Some(403 | 422)) =>
-                            {
-                                ProvisioningOutcome::Failed(ProvisionFailure::ApiRejected {
-                                    message: ke.to_string(),
-                                })
-                            }
-                            Err(e) => {
-                                log::error!(
-                                    "Gateway {}/{}: provisioning failed: {}",
-                                    namespace,
-                                    name,
-                                    e
-                                );
-                                return Err(e.into());
-                            }
-                        }
-                    }
-                    None => ProvisioningOutcome::MissingGatewayRef,
-                }
-            }
+    let outcome = match plan_gateway_provisioning(&gw, &ctx.store, &prepared, template) {
+        GatewayProvisionPlan::Outcome(outcome) => outcome,
+        GatewayProvisionPlan::Apply {
+            gw_ref,
+            static_addrs,
+        } => {
+            let res = Box::pin(super::provisioner::apply_with_store(
+                &ctx.client,
+                &ctx.store,
+                &gw_ref,
+                template,
+            ))
+            .await;
+            map_provision_result(
+                res,
+                static_addrs,
+                gw_ref.uid,
+                prepared.key.namespace.as_str(),
+                prepared.key.name.as_str(),
+            )?
         }
-    } else {
-        ProvisioningOutcome::NotAccepted
     };
 
     let probe_outcome = match &outcome {
@@ -2497,7 +2533,19 @@ pub(crate) async fn reconcile_gateway_with_template(
     };
 
     let post = reconcile_gateway_post(&gw, &ctx.store, &prepared, template, outcome, probe_outcome);
+    apply_gateway_status_tail(&gw, &ctx, &prepared, post).await
+}
 
+/// Async status-patch and warning-event tail of Gateway reconciliation,
+/// separated so per-API-call model checking can pause before the status write.
+pub(crate) async fn apply_gateway_status_tail(
+    gw: &Gateway,
+    ctx: &ReconcileContext,
+    prepared: &GatewayPrepared,
+    post: GatewayPostReconcile,
+) -> Result<Action, ReconcileError> {
+    let namespace = prepared.key.namespace.as_str();
+    let name = prepared.key.name.as_str();
     let api: Api<Gateway> = Api::namespaced(ctx.client.clone(), namespace);
     let mut status_stale = false;
     if post.attached_routes_changed || post.addresses_changed {
@@ -2552,7 +2600,7 @@ pub(crate) async fn reconcile_gateway_with_template(
                 );
             }
             Ok(None) => {
-                status_stale = ctx.store.note_status_unchanged(gw.as_ref());
+                status_stale = ctx.store.note_status_unchanged(gw);
             }
             Err(e) => {
                 log::error!("Gateway {}/{}: status patch FAILED: {}", namespace, name, e);
@@ -2565,7 +2613,7 @@ pub(crate) async fn reconcile_gateway_with_template(
             namespace,
             name
         );
-        status_stale = ctx.store.note_status_unchanged(gw.as_ref());
+        status_stale = ctx.store.note_status_unchanged(gw);
     }
 
     emit_policy_warning_events(&ctx.client, &prepared.audit.warning_events).await;

@@ -280,6 +280,22 @@ pub fn reconcile_l4_route_inner<K: L4Route>(
         name: name.to_string(),
     };
     if !super::any_parent_known(store, &parent_refs) {
+        #[cfg(all(test, not(coverage)))]
+        if crate::esr_model::mutations::retain_dangling_route_parent() {
+            if let Some(first) = parent_refs.first_mut() {
+                first.accepted = true;
+            }
+            let state = L4RouteState {
+                namespace: namespace.to_string(),
+                parent_refs,
+                backend_refs,
+                generation,
+                creation_timestamp: meta.creation_timestamp.clone(),
+                resolved_refs_reason,
+            };
+            super::store_route(store, K::routes(store), K::ROUTE_KIND, key, state);
+            return Ok(());
+        }
         super::remove_route(store, K::routes(store), K::ROUTE_KIND, &key);
         return Ok(());
     }

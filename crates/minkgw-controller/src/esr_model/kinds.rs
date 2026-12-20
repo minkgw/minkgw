@@ -64,6 +64,15 @@ pub(crate) trait ModelKind {
         rt: &tokio::runtime::Runtime,
         template: &DataplaneTemplate,
     ) -> Option<Result<Action, ReconcileError>>;
+    /// Snapshot the cached raw JSON object for `key`.
+    fn cached_value(&self, key: &Key) -> Option<Arc<Value>>;
+    /// Reconcile a pre-snapshotted raw JSON object as a future (used by per-API-call replay).
+    fn reconcile_obj_async<'a>(
+        &self,
+        obj: &Value,
+        ctx: Arc<ReconcileContext>,
+        template: &'a DataplaneTemplate,
+    ) -> crate::descriptors::ReconcileFuture<'a>;
     fn gone(&self, store: &ConfigStore, key: &Key);
     /// Whether prune would remove a store entry of this kind: one whose
     /// object is not in the reflector cache.
@@ -206,6 +215,20 @@ where
     ) -> Option<Result<Action, ReconcileError>> {
         let (obj, _) = self.cache.get(key)?;
         Some(rt.block_on((self.desc.reconcile)(Arc::clone(obj), ctx, template)))
+    }
+
+    fn cached_value(&self, key: &Key) -> Option<Arc<Value>> {
+        self.cache.get(key).map(|(_, raw)| Arc::clone(raw))
+    }
+
+    fn reconcile_obj_async<'a>(
+        &self,
+        obj: &Value,
+        ctx: Arc<ReconcileContext>,
+        template: &'a DataplaneTemplate,
+    ) -> crate::descriptors::ReconcileFuture<'a> {
+        let typed: K = serde_json::from_value(obj.clone()).expect("object deserializes");
+        (self.desc.reconcile)(Arc::new(typed), ctx, template)
     }
 
     fn gone(&self, store: &ConfigStore, key: &Key) {

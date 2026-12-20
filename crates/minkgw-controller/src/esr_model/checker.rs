@@ -1,8 +1,15 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use super::api_server::{canonical_observable, clean_for_oracle};
-use super::explorer::{ExploreResult, Graph, GraphNode, StateInvariant, explore, path_to, replay};
-use super::scheduler::{Harness, Sim};
+use super::explorer::{
+    ExploreResult, Graph, GraphNode, ReductionMode, StateInvariant, explore_with_mode, path_to,
+    replay,
+};
+use super::properties;
+use super::scheduler::{Harness, Sim, Step};
+use crate::store::ConfigStore;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CheckEdge {
@@ -16,6 +23,7 @@ pub(crate) struct CheckEdge {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CheckNode {
     pub(crate) edges: Vec<CheckEdge>,
+    pub(crate) sleep_blocked: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -195,9 +203,20 @@ fn shortest_cycle_in_comp(
 
 pub(crate) fn check_abstract_graph(
     graph: &CheckGraph,
+    observable_of: impl FnMut(usize) -> String,
+    oracle_of: impl FnMut(usize) -> String,
+) -> (usize, Outcome) {
+    let (resting, outcome, _) =
+        check_abstract_graph_with_properties(graph, observable_of, oracle_of, |_| Vec::new());
+    (resting, outcome)
+}
+
+pub(crate) fn check_abstract_graph_with_properties(
+    graph: &CheckGraph,
     mut observable_of: impl FnMut(usize) -> String,
     mut oracle_of: impl FnMut(usize) -> String,
-) -> (usize, Outcome) {
+    mut resting_properties_of: impl FnMut(usize) -> Vec<String>,
+) -> (usize, Outcome, Vec<usize>) {
     let n = graph.nodes.len();
     let (dist, parent) = bfs_distances_and_parents(graph);
 
@@ -233,7 +252,7 @@ pub(crate) fn check_abstract_graph(
         .collect();
     let nontimer_comps = tarjan_sccs(&nontimer_adj);
 
-    let mut violations: Vec<(usize, String)> = Vec::new();
+    let mut violations: Vec<(usize, usize, String)> = Vec::new();
     let mut non_timer_bad_nodes: HashSet<usize> = HashSet::new();
 
     // Check 1A: no cycle of system steps outside a closed resting place.
@@ -255,6 +274,7 @@ pub(crate) fn check_abstract_graph(
                 let cycle = shortest_cycle_in_comp(graph, entry, &member_set, true);
                 violations.push((
                     dist[entry],
+                    entry,
                     format!(
                         "TERMINATION (cycle outside resting place): {}\n  reached by\n{}",
                         cycle.join(" -> "),
@@ -280,6 +300,7 @@ pub(crate) fn check_abstract_graph(
             let cycle = shortest_cycle_in_comp(graph, entry, &member_set, false);
             violations.push((
                 dist[entry],
+                entry,
                 format!(
                     "TERMINATION (non-timer livelock): {}\n  reached by\n{}",
                     cycle.join(" -> "),
@@ -300,6 +321,9 @@ pub(crate) fn check_abstract_graph(
         if leaves {
             continue;
         }
+        if members.iter().any(|&m| graph.nodes[m].sleep_blocked) {
+            continue;
+        }
         resting += 1;
         if members.iter().any(|m| non_timer_bad_nodes.contains(m)) {
             continue;
@@ -317,6 +341,7 @@ pub(crate) fn check_abstract_graph(
         }) {
             violations.push((
                 dist[first],
+                first,
                 format!(
                     "WRITE LOOP: resting place mutates the API server ({}), reached by\n{}",
                     write_edge.label,
@@ -332,6 +357,7 @@ pub(crate) fn check_abstract_graph(
         {
             violations.push((
                 dist[first],
+                first,
                 format!(
                     "LIVELOCK: {} states the controller cycles through for ever, reached by\n{}",
                     members.len(),
@@ -341,10 +367,22 @@ pub(crate) fn check_abstract_graph(
             continue;
         }
 
+        for prop_err in resting_properties_of(first) {
+            violations.push((
+                dist[first],
+                first,
+                format!(
+                    "{prop_err}\n  reached by\n{}",
+                    trace_from_parents(&parent, first)
+                ),
+            ));
+        }
+
         let expected = oracle_of(first);
         if actual != expected {
             violations.push((
                 dist[first],
+                first,
                 format!(
                     "NOT CONVERGED after\n{}--- the controller rests with\n{actual}--- a fresh controller on the same cluster computes\n{expected}",
                     trace_from_parents(&parent, first)
@@ -353,14 +391,19 @@ pub(crate) fn check_abstract_graph(
         }
     }
 
-    violations.sort_by_key(|(d, msg)| (*d, msg.len()));
-    let violations: Vec<String> = violations.into_iter().map(|(_, msg)| msg).collect();
+    violations.sort_by_key(|(d, _, msg)| {
+        let is_supplementary =
+            msg.starts_with("DANGLING STORE PARENT") || msg.starts_with("COMPILED CONFIG MISMATCH");
+        (*d, is_supplementary, msg.len())
+    });
+    let bad_nodes: Vec<usize> = violations.iter().map(|(_, id, _)| *id).collect();
+    let violations: Vec<String> = violations.into_iter().map(|(_, _, msg)| msg).collect();
     let outcome = if violations.is_empty() {
         Outcome::Converged
     } else {
         Outcome::Violations(violations)
     };
-    (resting, outcome)
+    (resting, outcome, bad_nodes)
 }
 
 fn to_check_graph(nodes: &[GraphNode]) -> CheckGraph {
@@ -379,19 +422,33 @@ fn to_check_graph(nodes: &[GraphNode]) -> CheckGraph {
                         to: e.to,
                     })
                     .collect(),
+                sleep_blocked: n.sleep_blocked,
             })
             .collect(),
     }
 }
 
-pub(crate) fn check_sim(
+fn assert_trace_enabled_in_full_model(root: &Sim, steps: &[Step], h: &Harness) {
+    let mut sim = root.fork();
+    for (i, step) in steps.iter().enumerate() {
+        assert!(
+            sim.enabled().contains(step),
+            "reduced trace step {} ({step:?}) is not enabled in the full model",
+            i + 1
+        );
+        sim.apply(step, h);
+    }
+}
+
+pub(crate) fn check_sim_with_mode(
     initial: Sim,
     h: &Harness,
     max_states: usize,
     state_invariant: Option<StateInvariant<'_>>,
+    mode: ReductionMode,
 ) -> (Report, Option<Graph>) {
     let replay_root = initial.fork();
-    let graph = match explore(initial, h, max_states, state_invariant) {
+    let graph = match explore_with_mode(initial, h, max_states, state_invariant, mode) {
         ExploreResult::CapHit {
             states,
             edges,
@@ -415,7 +472,11 @@ pub(crate) fn check_sim(
     };
 
     if let Some((bad_id, msg)) = &graph.invariant_violation {
-        let trace: String = path_to(&graph.nodes, *bad_id)
+        let steps = path_to(&graph.nodes, *bad_id);
+        if mode == ReductionMode::Reduced {
+            assert_trace_enabled_in_full_model(&replay_root, &steps, h);
+        }
+        let trace: String = steps
             .iter()
             .enumerate()
             .map(|(i, s)| format!("  {:>2}. {s:?}\n", i + 1))
@@ -434,41 +495,85 @@ pub(crate) fn check_sim(
     }
 
     let check_graph = to_check_graph(&graph.nodes);
-    let mut obs_cache: HashMap<usize, String> = HashMap::new();
-    let mut oracle_cache: HashMap<String, String> = HashMap::new();
+    let sim_cache: RefCell<HashMap<usize, Sim>> = RefCell::new(HashMap::new());
+    let obs_cache: RefCell<HashMap<usize, String>> = RefCell::new(HashMap::new());
+    let oracle_cache: RefCell<HashMap<String, (String, Arc<ConfigStore>)>> =
+        RefCell::new(HashMap::new());
 
-    let (resting, outcome) = check_abstract_graph(
+    let get_oracle = |sim: &Sim| -> (String, Arc<ConfigStore>) {
+        let cleaned = clean_for_oracle(
+            &sim.cluster.objects,
+            &sim.managed_classes,
+            &sim.recovery_evidence,
+        );
+        let cluster_key = format!(
+            "{:?}",
+            cleaned
+                .iter()
+                .map(|(k, v)| (k, canonical_observable(v)))
+                .collect::<Vec<_>>()
+        );
+        oracle_cache
+            .borrow_mut()
+            .entry(cluster_key)
+            .or_insert_with(|| {
+                let mut fresh = sim.fresh_controller_on(&cleaned);
+                fresh.run_to_rest(h);
+                let obs = fresh.observable();
+                let store = Arc::clone(&fresh.store);
+                (obs, store)
+            })
+            .clone()
+    };
+
+    let (resting, outcome, bad_nodes) = check_abstract_graph_with_properties(
         &check_graph,
         |id| {
-            obs_cache
-                .entry(id)
-                .or_insert_with(|| replay(&replay_root, &graph.nodes, id, h).observable())
-                .clone()
+            if let Some(obs) = obs_cache.borrow().get(&id) {
+                return obs.clone();
+            }
+            let obs = {
+                let mut sims = sim_cache.borrow_mut();
+                let sim = sims
+                    .entry(id)
+                    .or_insert_with(|| replay(&replay_root, &graph.nodes, id, h));
+                sim.observable()
+            };
+            obs_cache.borrow_mut().insert(id, obs.clone());
+            obs
         },
         |id| {
-            let sim = replay(&replay_root, &graph.nodes, id, h);
-            let cleaned = clean_for_oracle(
-                &sim.cluster.objects,
-                &sim.managed_classes,
-                &sim.recovery_evidence,
-            );
-            let cluster_key = format!(
-                "{:?}",
-                cleaned
-                    .iter()
-                    .map(|(k, v)| (k, canonical_observable(v)))
-                    .collect::<Vec<_>>()
-            );
-            oracle_cache
-                .entry(cluster_key)
-                .or_insert_with(|| {
-                    let mut fresh = sim.fresh_controller_on(&cleaned);
-                    fresh.run_to_rest(h);
-                    fresh.observable()
-                })
-                .clone()
+            let mut sims = sim_cache.borrow_mut();
+            let sim = sims
+                .entry(id)
+                .or_insert_with(|| replay(&replay_root, &graph.nodes, id, h));
+            get_oracle(sim).0
+        },
+        |id| {
+            let mut sims = sim_cache.borrow_mut();
+            let sim = sims
+                .entry(id)
+                .or_insert_with(|| replay(&replay_root, &graph.nodes, id, h));
+            let mut errs = Vec::new();
+            if let Err(msg) = properties::check_no_dangling_store_parents(&sim.store) {
+                errs.push(msg);
+            }
+            let (_, fresh_store) = get_oracle(sim);
+            if let Err(msg) =
+                properties::check_compiled_config_matches_fresh(&sim.store, &fresh_store)
+            {
+                errs.push(msg);
+            }
+            errs
         },
     );
+
+    if mode == ReductionMode::Reduced {
+        for bad_id in bad_nodes {
+            let steps = path_to(&graph.nodes, bad_id);
+            assert_trace_enabled_in_full_model(&replay_root, &steps, h);
+        }
+    }
 
     let report = Report {
         states: graph.nodes.len(),
@@ -479,8 +584,21 @@ pub(crate) fn check_sim(
     (report, Some(graph))
 }
 
+pub(crate) fn check_sim(
+    initial: Sim,
+    h: &Harness,
+    max_states: usize,
+    state_invariant: Option<StateInvariant<'_>>,
+) -> (Report, Option<Graph>) {
+    check_sim_with_mode(initial, h, max_states, state_invariant, ReductionMode::Full)
+}
+
 pub(crate) fn check(initial: Sim, h: &Harness, max_states: usize) -> Report {
     check_sim(initial, h, max_states, None).0
+}
+
+pub(crate) fn check_reduced(initial: Sim, h: &Harness, max_states: usize) -> Report {
+    check_sim_with_mode(initial, h, max_states, None, ReductionMode::Reduced).0
 }
 
 #[cfg(test)]
@@ -515,8 +633,12 @@ mod tests {
             nodes: vec![
                 CheckNode {
                     edges: vec![sys_edge("Reconcile", 0), sys_edge("Watch", 1)],
+                    sleep_blocked: false,
                 },
-                CheckNode { edges: vec![] },
+                CheckNode {
+                    edges: vec![],
+                    ..Default::default()
+                },
             ],
         };
         let (_, outcome) = check_abstract_graph(&g, |_| "same".into(), |_| "same".into());
@@ -529,8 +651,12 @@ mod tests {
             nodes: vec![
                 CheckNode {
                     edges: vec![timer_edge("Timer", 0), sys_edge("Watch", 1)],
+                    sleep_blocked: false,
                 },
-                CheckNode { edges: vec![] },
+                CheckNode {
+                    edges: vec![],
+                    ..Default::default()
+                },
             ],
         };
         let (_, outcome) = check_abstract_graph(&g, |_| "same".into(), |_| "same".into());
@@ -545,9 +671,11 @@ mod tests {
             nodes: vec![
                 CheckNode {
                     edges: vec![sys_edge("Bus", 1)],
+                    sleep_blocked: false,
                 },
                 CheckNode {
                     edges: vec![sys_edge("Reconcile", 0)],
+                    sleep_blocked: false,
                 },
             ],
         };
@@ -561,9 +689,11 @@ mod tests {
             nodes: vec![
                 CheckNode {
                     edges: vec![sys_edge("Bus", 1), timer_edge("Timer", 0)],
+                    sleep_blocked: false,
                 },
                 CheckNode {
                     edges: vec![sys_edge("Reconcile", 0)],
+                    sleep_blocked: false,
                 },
             ],
         };
@@ -577,9 +707,11 @@ mod tests {
             nodes: vec![
                 CheckNode {
                     edges: vec![timer_edge("Timer(a)", 1)],
+                    sleep_blocked: false,
                 },
                 CheckNode {
                     edges: vec![timer_edge("Timer(b)", 0)],
+                    sleep_blocked: false,
                 },
             ],
         };
@@ -594,9 +726,11 @@ mod tests {
             nodes: vec![
                 CheckNode {
                     edges: vec![timer_edge("Timer(a)", 1)],
+                    sleep_blocked: false,
                 },
                 CheckNode {
                     edges: vec![timer_edge("Timer(b)", 0)],
+                    sleep_blocked: false,
                 },
             ],
         };
@@ -611,7 +745,10 @@ mod tests {
     #[test]
     fn checker_rejects_convergence_mismatch_with_oracle() {
         let g = CheckGraph {
-            nodes: vec![CheckNode { edges: vec![] }],
+            nodes: vec![CheckNode {
+                edges: vec![],
+                ..Default::default()
+            }],
         };
         let (resting, outcome) = check_abstract_graph(&g, |_| "stale".into(), |_| "fresh".into());
         assert_eq!(resting, 1);
@@ -647,9 +784,11 @@ mod tests {
                         label: "Reconcile(Gateway)".into(),
                         to: 1,
                     }],
+                    sleep_blocked: false,
                 },
                 CheckNode {
                     edges: vec![timer_edge("Watch(Gateway)", 0)],
+                    sleep_blocked: false,
                 },
             ],
         };
@@ -666,12 +805,20 @@ mod tests {
             nodes: vec![
                 CheckNode {
                     edges: vec![sys_edge("one-step", 1), sys_edge("to-mid", 2)],
+                    sleep_blocked: false,
                 },
-                CheckNode { edges: vec![] },
+                CheckNode {
+                    edges: vec![],
+                    ..Default::default()
+                },
                 CheckNode {
                     edges: vec![sys_edge("two-step", 3)],
+                    sleep_blocked: false,
                 },
-                CheckNode { edges: vec![] },
+                CheckNode {
+                    edges: vec![],
+                    ..Default::default()
+                },
             ],
         };
         let long_obs = "x".repeat(200);
