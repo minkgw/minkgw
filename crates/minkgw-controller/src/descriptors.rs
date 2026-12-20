@@ -158,8 +158,9 @@ pub type ReconcileFuture<'a> =
 pub type TriggerFn<K> = fn(&Event, &[Arc<K>], &ConfigStore, &str) -> Vec<ObjectRef<K>>;
 
 /// Maps a watched auxiliary resource event to dependent `ObjectRef`s.
+/// The cache loader is only invoked when the mapper needs to scan cached objects.
 pub type CacheWatchMapFn<K, W> =
-    fn(&W, &[Arc<K>], &ConfigStore, &DataplaneTemplate, &str) -> Vec<ObjectRef<K>>;
+    fn(&W, &dyn Fn() -> Vec<Arc<K>>, &ConfigStore, &DataplaneTemplate, &str) -> Vec<ObjectRef<K>>;
 
 /// Returns keys currently stored in `ConfigStore` for a prunable kind.
 pub type StoredKeysFn = fn(&ConfigStore) -> Vec<(String, String)>;
@@ -244,27 +245,36 @@ pub fn dependents_for_config_map(
 ) -> Vec<(ControllerKind, (String, String))> {
     let mut out = Vec::new();
     if let Some(watch) = &GATEWAY_CLASS.config_map_watch {
-        let gcs = (caches.gateway_classes)();
         push_refs(
             &mut out,
             ControllerKind::GatewayClass,
-            (watch.map)(cm, &gcs, store, caches.template, caches.lkg_ns),
+            (watch.map)(
+                cm,
+                caches.gateway_classes,
+                store,
+                caches.template,
+                caches.lkg_ns,
+            ),
         );
     }
     if let Some(watch) = &GATEWAY.config_map_watch {
-        let gws = (caches.gateways)();
         push_refs(
             &mut out,
             ControllerKind::Gateway,
-            (watch.map)(cm, &gws, store, caches.template, caches.lkg_ns),
+            (watch.map)(cm, caches.gateways, store, caches.template, caches.lkg_ns),
         );
     }
     if let Some(watch) = &BACKEND_TLS_POLICY.config_map_watch {
-        let btls = (caches.backend_tls_policies)();
         push_refs(
             &mut out,
             ControllerKind::BackendTLSPolicy,
-            (watch.map)(cm, &btls, store, caches.template, caches.lkg_ns),
+            (watch.map)(
+                cm,
+                caches.backend_tls_policies,
+                store,
+                caches.template,
+                caches.lkg_ns,
+            ),
         );
     }
     out
@@ -278,19 +288,29 @@ pub fn dependents_for_secret(
 ) -> Vec<(ControllerKind, (String, String))> {
     let mut out = Vec::new();
     if let Some(watch) = &GATEWAY_CLASS.secret_watch {
-        let gcs = (caches.gateway_classes)();
         push_refs(
             &mut out,
             ControllerKind::GatewayClass,
-            (watch.map)(secret, &gcs, store, caches.template, caches.lkg_ns),
+            (watch.map)(
+                secret,
+                caches.gateway_classes,
+                store,
+                caches.template,
+                caches.lkg_ns,
+            ),
         );
     }
     if let Some(watch) = &GATEWAY.secret_watch {
-        let gws = (caches.gateways)();
         push_refs(
             &mut out,
             ControllerKind::Gateway,
-            (watch.map)(secret, &gws, store, caches.template, caches.lkg_ns),
+            (watch.map)(
+                secret,
+                caches.gateways,
+                store,
+                caches.template,
+                caches.lkg_ns,
+            ),
         );
     }
     out
@@ -304,11 +324,10 @@ pub fn dependents_for_endpoint_slice(
 ) -> Vec<(ControllerKind, (String, String))> {
     let mut out = Vec::new();
     if let Some(watch) = &GATEWAY.endpoint_slice_watch {
-        let gws = (caches.gateways)();
         push_refs(
             &mut out,
             ControllerKind::Gateway,
-            (watch.map)(eps, &gws, store, caches.template, caches.lkg_ns),
+            (watch.map)(eps, caches.gateways, store, caches.template, caches.lkg_ns),
         );
     }
     out
@@ -477,14 +496,15 @@ pub static GATEWAY_CLASS: KindDescriptor<GatewayClass> = KindDescriptor {
     cache_apply: None,
     config_map_watch: Some(CacheWatch {
         scope: WatchScope::All,
-        map: |cm, gcs, _, _, _| {
+        map: |cm, load_gcs, _, _, _| {
             let (Some(ns), Some(name)) = (
                 cm.metadata.namespace.as_deref(),
                 cm.metadata.name.as_deref(),
             ) else {
                 return Vec::new();
             };
-            gcs.iter()
+            load_gcs()
+                .iter()
                 .filter(|gc| gateway_class_references_config_map(gc, ns, name))
                 .map(|gc| ObjectRef::from_obj(gc.as_ref()))
                 .collect()
@@ -492,14 +512,15 @@ pub static GATEWAY_CLASS: KindDescriptor<GatewayClass> = KindDescriptor {
     }),
     secret_watch: Some(CacheWatch {
         scope: WatchScope::ControllerNamespace,
-        map: |sec, gcs, store, _, lkg_ns| {
+        map: |sec, load_gcs, store, _, lkg_ns| {
             if sec.metadata.namespace.as_deref() != Some(lkg_ns)
                 || sec.metadata.name.as_deref() != Some(crate::tls_policy::LKG_SECRET_NAME)
             {
                 return Vec::new();
             }
             reconcilers::gateway_class::refresh_deleted_classes_from_lkg(store, lkg_ns);
-            gcs.iter()
+            load_gcs()
+                .iter()
                 .map(|gc| ObjectRef::from_obj(gc.as_ref()))
                 .collect()
         },
@@ -521,14 +542,15 @@ pub static GATEWAY: KindDescriptor<Gateway> = KindDescriptor {
     cache_apply: None,
     config_map_watch: Some(CacheWatch {
         scope: WatchScope::All,
-        map: |cm, gws, _, _, _| {
+        map: |cm, load_gws, _, _, _| {
             let (Some(ns), Some(name)) = (
                 cm.metadata.namespace.as_deref(),
                 cm.metadata.name.as_deref(),
             ) else {
                 return Vec::new();
             };
-            gws.iter()
+            load_gws()
+                .iter()
                 .filter(|gw| gateway_references_ca_config_map(gw, ns, name))
                 .map(|gw| ObjectRef::from_obj(gw.as_ref()))
                 .collect()
@@ -536,7 +558,7 @@ pub static GATEWAY: KindDescriptor<Gateway> = KindDescriptor {
     }),
     secret_watch: Some(CacheWatch {
         scope: WatchScope::All,
-        map: |secret, gws, _, template, _| {
+        map: |secret, load_gws, _, template, _| {
             let (Some(ns), Some(name)) = (
                 secret.metadata.namespace.as_deref(),
                 secret.metadata.name.as_deref(),
@@ -544,7 +566,8 @@ pub static GATEWAY: KindDescriptor<Gateway> = KindDescriptor {
                 return Vec::new();
             };
             let tls_source = template.is_grpc_tls_source(ns, name);
-            gws.iter()
+            load_gws()
+                .iter()
                 .filter(|gw| {
                     tls_source
                         || gateway_references_client_cert_secret(gw, ns, name)
@@ -556,7 +579,7 @@ pub static GATEWAY: KindDescriptor<Gateway> = KindDescriptor {
     }),
     endpoint_slice_watch: Some(CacheWatch {
         scope: WatchScope::All,
-        map: |eps, gws, _, _, _| gateways_for_endpointslice(eps, || gws.to_vec()),
+        map: |eps, load_gws, _, _, _| gateways_for_endpointslice(eps, load_gws),
     }),
 };
 
@@ -805,14 +828,14 @@ pub static BACKEND_TLS_POLICY: KindDescriptor<BackendTLSPolicy> = KindDescriptor
     cache_apply: None,
     config_map_watch: Some(CacheWatch {
         scope: WatchScope::All,
-        map: |cm, policies, _, _, _| {
+        map: |cm, load_policies, _, _, _| {
             let (Some(ns), Some(name)) = (
                 cm.metadata.namespace.as_deref(),
                 cm.metadata.name.as_deref(),
             ) else {
                 return Vec::new();
             };
-            policies
+            load_policies()
                 .iter()
                 .filter(|p| backend_tls_policy_references_ca_config_map(p, ns, name))
                 .map(|p| ObjectRef::from_obj(p.as_ref()))
@@ -908,10 +931,9 @@ where
             reconcilers::configmap::reconcile_configmap_inner,
             |cm, s| evict_by_key(cm, |k| s.evict_config_map(k)),
             move |cm| {
-                let objs = reader.state();
                 map_fn(
                     cm,
-                    &objs,
+                    &|| reader.state(),
                     &store,
                     reconcilers::gateway::dataplane_template(),
                     &lkg_ns_cb,
@@ -935,10 +957,9 @@ where
             reconcilers::secret::reconcile_inner,
             |sec, s| evict_by_key(sec, |k| s.evict_secret(k)),
             move |sec| {
-                let objs = reader.state();
                 map_fn(
                     sec,
-                    &objs,
+                    &|| reader.state(),
                     &store,
                     reconcilers::gateway::dataplane_template(),
                     &lkg_ns_cb,
@@ -971,10 +992,9 @@ where
                 })
             },
             move |eps| {
-                let objs = reader.state();
                 map_fn(
                     eps,
-                    &objs,
+                    &|| reader.state(),
                     &store,
                     reconcilers::gateway::dataplane_template(),
                     &lkg_ns_cb,
@@ -1346,12 +1366,78 @@ mod tests {
         assert!((UDP_ROUTE.triggers.unwrap())(&ev, &[], &store, lkg_ns).is_empty());
         assert!((BACKEND_TLS_POLICY.triggers.unwrap())(&ev, &btlss(), &store, lkg_ns).is_empty());
 
-        let eps: EndpointSlice = serde_json::from_value(json!({
+        let load_count = std::sync::atomic::AtomicUsize::new(0);
+        let long_name = "a".repeat(70);
+        let encoded_label = reconcilers::provisioner::label_gateway_name(&long_name);
+        let long_gw: Arc<Gateway> = Arc::new(
+            serde_json::from_value(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "Gateway",
+                "metadata": {"name": long_name, "namespace": "infra"},
+                "spec": {"gatewayClassName": "minkgw", "listeners": []}
+            }))
+            .unwrap(),
+        );
+        let counting_gws = || {
+            load_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            vec![Arc::clone(&gw), Arc::clone(&long_gw)]
+        };
+        let counting_caches = WatchDependentCaches {
+            gateway_classes: &gcs,
+            gateways: &counting_gws,
+            backend_tls_policies: &btlss,
+            template: &tpl,
+            lkg_ns,
+        };
+
+        // Missing labels: 0 Gateway cache snapshots.
+        let eps_unlabeled: EndpointSlice = serde_json::from_value(json!({
             "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
             "metadata": {"name": "gw-eps", "namespace": "infra"},
             "addressType": "IPv4"
         }))
         .unwrap();
-        assert!(dependents_for_endpoint_slice(&eps, &store, &caches).is_empty());
+        assert!(dependents_for_endpoint_slice(&eps_unlabeled, &store, &counting_caches).is_empty());
+        assert_eq!(load_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Literal short name: 0 Gateway cache snapshots.
+        let eps_short: EndpointSlice = serde_json::from_value(json!({
+            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+            "metadata": {
+                "name": "gw-eps",
+                "namespace": "infra",
+                "labels": {
+                    reconcilers::provisioner::LABEL_GATEWAY_NAME: "gw",
+                    reconcilers::provisioner::LABEL_GATEWAY_NAMESPACE: "infra",
+                }
+            },
+            "addressType": "IPv4"
+        }))
+        .unwrap();
+        assert_eq!(
+            dependents_for_endpoint_slice(&eps_short, &store, &counting_caches),
+            vec![(ControllerKind::Gateway, ("infra".into(), "gw".into()))]
+        );
+        assert_eq!(load_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Encoded long name: exactly 1 Gateway cache snapshot.
+        let eps_encoded: EndpointSlice = serde_json::from_value(json!({
+            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+            "metadata": {
+                "name": "long-gw-eps",
+                "namespace": "infra",
+                "labels": {
+                    reconcilers::provisioner::LABEL_GATEWAY_NAME: encoded_label,
+                    reconcilers::provisioner::LABEL_GATEWAY_NAMESPACE: "infra",
+                }
+            },
+            "addressType": "IPv4"
+        }))
+        .unwrap();
+        assert_eq!(
+            dependents_for_endpoint_slice(&eps_encoded, &store, &counting_caches),
+            vec![(ControllerKind::Gateway, ("infra".into(), long_name))]
+        );
+        assert_eq!(load_count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
