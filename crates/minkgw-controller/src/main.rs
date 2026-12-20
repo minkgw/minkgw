@@ -522,7 +522,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     leader_tasks.push(eps_handle);
     let (svc_ctrl, svc_ready) = controller::<Service>(&client);
-    let (_svc_reader, svc_sync, svc_handle) = spawn_shutdown(
+    let (svc_reader, svc_sync, svc_handle) = spawn_shutdown(
         "Service",
         svc_ctrl,
         svc_ready,
@@ -671,6 +671,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             udp_routes: udp_reader,
             backend_tls_policies: btls_reader,
             endpoint_slices: eps_reader,
+            services: svc_reader,
             secrets: secret_reader,
             config_maps: cm_reader,
             gateway_classes: gc_reader,
@@ -684,6 +685,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             udp_route_ready: promo_syncs.udp_route.reflector_ready(),
             backend_tls_policy_ready: promo_syncs.backend_tls_policy.reflector_ready(),
             endpoint_slice_ready: promo_syncs.endpoint_slice.reflector_ready(),
+            service_ready: promo_syncs.service.reflector_ready(),
             secret_ready: promo_syncs.secret.reflector_ready(),
             config_map_ready: promo_syncs.config_map.reflector_ready(),
             gateway_class_ready: promo_syncs.gateway_class.reflector_ready(),

@@ -165,7 +165,7 @@ pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
         + store.service_app_protocols.len()
         + store.service_port_names.len()
         < before;
-    let endpoints_removed = store.clear_published_service_endpoints(namespace, name);
+    let (endpoints_removed, state_changed) = store.forget_service_endpoint_state(namespace, name);
     if removed || endpoints_removed {
         store.notify_change();
     }
@@ -178,7 +178,7 @@ pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
             name: name.to_string(),
         }));
     }
-    removed || endpoints_removed
+    removed || endpoints_removed || state_changed
 }
 
 /// Main reconcile function for Service resources.
@@ -794,6 +794,10 @@ mod tests {
             reconcile_endpointslice_inner(&mk_slice("slice-a", Some("uid-a"), "10.0.0.1"), &store)
                 .unwrap();
             assert!(service_has_ready_endpoints(&store, &svc_a));
+            assert!(
+                !service_has_ready_endpoints(&store, &svc_b),
+                "replacement Service B must be withheld even before the Service watch forgets A"
+            );
 
             assert!(forget(&store, "default", "svc"));
             assert!(!service_has_ready_endpoints(&store, &svc_a));

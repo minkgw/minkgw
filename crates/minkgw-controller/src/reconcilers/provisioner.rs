@@ -1455,10 +1455,7 @@ pub fn service_has_ready_endpoints(store: &crate::store::ConfigStore, svc: &Serv
     ) else {
         return false;
     };
-    store
-        .endpoints
-        .iter()
-        .any(|e| e.key().namespace == ns && e.key().name == name && !e.value().is_empty())
+    store.has_ready_endpoints_for_service(ns, name, svc.metadata.uid.as_deref())
 }
 
 /// The ClusterIP and first TCP port a reachability probe should target, or
@@ -2353,12 +2350,15 @@ pub(super) mod tests {
 
     #[test]
     fn address_is_withheld_until_the_service_has_a_ready_endpoint() {
-        use crate::store::{ConfigStore, ServiceKey};
+        use crate::store::ConfigStore;
+        use std::collections::BTreeMap;
+
         let store = ConfigStore::new();
         let svc = Service {
             metadata: ObjectMeta {
                 name: Some("minkgw-gw-abcdef12".into()),
                 namespace: Some("infra".into()),
+                uid: Some("uid-a".into()),
                 ..Default::default()
             },
             ..Default::default()
@@ -2368,27 +2368,49 @@ pub(super) mod tests {
             "no EndpointSlice seen yet"
         );
         // A slice with zero ready addresses (pod still starting) is not enough.
-        store.endpoints.insert(
-            ServiceKey {
-                namespace: "infra".into(),
-                name: "minkgw-gw-abcdef12".into(),
-                port: 443,
-            },
+        store.update_endpointslice(
+            "infra",
+            "slice-1",
+            "minkgw-gw-abcdef12",
+            Some("uid-a".into()),
             vec![],
+            BTreeMap::new(),
         );
         assert!(!service_has_ready_endpoints(&store, &svc));
-        store.endpoints.insert(
-            ServiceKey {
-                namespace: "infra".into(),
-                name: "minkgw-gw-abcdef12".into(),
-                port: 443,
-            },
-            vec![minkgw_types::BackendEndpoint {
-                address: "10.42.0.9".into(),
-                port: 443,
-            }],
+        store.update_endpointslice(
+            "infra",
+            "slice-1",
+            "minkgw-gw-abcdef12",
+            Some("uid-a".into()),
+            vec![],
+            BTreeMap::from([(
+                443,
+                vec![minkgw_types::BackendEndpoint {
+                    address: "10.42.0.9".into(),
+                    port: 443,
+                }],
+            )]),
         );
+        // Unobserved Service UID must stay withheld until Service reconcile records it.
+        assert!(!service_has_ready_endpoints(&store, &svc));
+        store.republish_service_endpoints("infra", "minkgw-gw-abcdef12", Some("uid-a"));
         assert!(service_has_ready_endpoints(&store, &svc));
+
+        // A replacement Service with a different UID must stay withheld even
+        // before the Service watch forgets uid-a.
+        let svc_b = Service {
+            metadata: ObjectMeta {
+                name: Some("minkgw-gw-abcdef12".into()),
+                namespace: Some("infra".into()),
+                uid: Some("uid-b".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!service_has_ready_endpoints(&store, &svc_b));
+        store.republish_service_endpoints("infra", "minkgw-gw-abcdef12", Some("uid-b"));
+        assert!(!service_has_ready_endpoints(&store, &svc_b));
+
         // Another Service's endpoints do not count.
         let other = Service {
             metadata: ObjectMeta {

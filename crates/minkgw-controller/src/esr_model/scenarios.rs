@@ -1322,14 +1322,49 @@ fn endpoint_slice_model_step_and_cache_then_wake_gateway() {
         "cache_then must enqueue the owning Gateway"
     );
 
-    // Reconcile(Gateway) sees ready endpoints and stops polling.
+    // Reconcile(Gateway) before Service watch/reconcile observes dp_svc's UID
+    // still withholds readiness (probe timer remains armed).
+    sim.apply(
+        &Step::Reconcile(Kind::Gateway, ("infra".into(), "gw".into())),
+        &h,
+    );
+    assert!(
+        sim.sched(Kind::Gateway)
+            .timers
+            .contains(&("infra".into(), "gw".into())),
+        "Gateway must withhold readiness until Service UID is observed"
+    );
+
+    // Deliver and reconcile the dataplane Service so Live(uid) is recorded and
+    // Event::Programmed wakes the Gateway.
+    while sim
+        .cluster
+        .watch
+        .get(&Kind::Service)
+        .is_some_and(|q| !q.is_empty())
+    {
+        sim.apply(&Step::Watch(Kind::Service), &h);
+    }
+    sim.apply(
+        &Step::Reconcile(Kind::Service, (dp_svc.1.clone(), dp_svc.2.clone())),
+        &h,
+    );
+    if !sim.sched(Kind::Gateway).pending.is_empty() {
+        sim.apply(&Step::Bus(Kind::Gateway), &h);
+    }
+    assert!(
+        sim.sched(Kind::Gateway)
+            .queue
+            .contains(&("infra".into(), "gw".into())),
+        "recording Live(uid) with published endpoints must wake Gateway"
+    );
     sim.apply(
         &Step::Reconcile(Kind::Gateway, ("infra".into(), "gw".into())),
         &h,
     );
     assert!(
         sim.sched(Kind::Gateway).timers.is_empty(),
-        "Gateway with ready dataplane endpoints must stop polling"
+        "Gateway with ready dataplane endpoints for observed Service UID must stop polling"
     );
 
     // Deleting the Gateway cascades through the Service to the EndpointSlice,
@@ -1390,12 +1425,11 @@ fn converges_through_an_api_fault() {
 }
 
 /// Fast-tier periodic prune check: 4-kind settled route/service delete plus
-/// Gateway+Service delete (exercises `Prune` on the watch-driven kinds
-/// `Gateway`, `TCPRoute`, and `Service`, covering #51). Because
-/// `Step::Watch(Kind::EndpointSlice)` runs `cache_then` and `deliver`
-/// atomically (§3.3), `EndpointSlice` stale eviction is tested directly in
-/// `step_prune_evicts_stale_endpoint_slice_from_store`. Full settled 4-kind
-/// start runs in the deep tier.
+/// Gateway+Service delete (exercises `Prune` on `Gateway`, `TCPRoute`, and
+/// `Service`, covering #51). Because `Step::Watch(Kind::EndpointSlice)` runs
+/// `cache_then` and `deliver` atomically (§3.3), `EndpointSlice` stale
+/// eviction is tested directly in `step_prune_evicts_stale_endpoint_slice_from_store`.
+/// Full settled 4-kind start runs in the deep tier.
 #[test]
 fn converges_through_a_prune() {
     let h = Harness::new();

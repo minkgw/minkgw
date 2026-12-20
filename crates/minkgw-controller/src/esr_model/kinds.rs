@@ -415,9 +415,36 @@ static SERVICE: Descriptor<Service> = Descriptor {
     gone: |store, key| {
         reconcilers::service::forget(store, &key.0, &key.1);
     },
-    // `PruneReaders` has no Service reflector: only the eviction hook
-    // forgets Service state.
-    pruned: None,
+    pruned: Some(Pruned {
+        stored: |store| {
+            let mut out = BTreeSet::new();
+            for k in store
+                .service_port_map
+                .iter()
+                .map(|e| (e.key().namespace.clone(), e.key().name.clone()))
+                .chain(
+                    store
+                        .service_app_protocols
+                        .iter()
+                        .map(|e| (e.key().namespace.clone(), e.key().name.clone())),
+                )
+                .chain(
+                    store
+                        .service_port_names
+                        .iter()
+                        .map(|e| (e.key().namespace.clone(), e.key().name.clone())),
+                )
+                .chain(store.service_endpoint_state.iter().filter_map(|e| {
+                    matches!(e.value(), crate::store::ServiceEndpointState::Live(_))
+                        .then(|| e.key().clone())
+                }))
+            {
+                out.insert(k);
+            }
+            out.into_iter().collect()
+        },
+        fill: |writers, objects| mark_writer_ready(&mut writers.service, objects),
+    }),
     cache_then: None,
 };
 

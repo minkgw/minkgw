@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dashmap::DashMap;
-use k8s_openapi::api::core::v1::{ConfigMap, Secret};
+use k8s_openapi::api::core::v1::{ConfigMap, Secret, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::runtime::reflector::Store;
 use kube::{Resource, ResourceExt};
@@ -30,6 +30,7 @@ pub struct PruneReaders {
     pub udp_routes: Store<UDPRoute>,
     pub backend_tls_policies: Store<BackendTLSPolicy>,
     pub endpoint_slices: Store<EndpointSlice>,
+    pub services: Store<Service>,
     pub secrets: Store<Secret>,
     pub config_maps: Store<ConfigMap>,
     pub gateway_classes: Store<GatewayClass>,
@@ -43,6 +44,7 @@ pub struct PruneReaders {
     pub udp_route_ready: ReflectorReady,
     pub backend_tls_policy_ready: ReflectorReady,
     pub endpoint_slice_ready: ReflectorReady,
+    pub service_ready: ReflectorReady,
     pub secret_ready: ReflectorReady,
     pub config_map_ready: ReflectorReady,
     pub gateway_class_ready: ReflectorReady,
@@ -115,6 +117,7 @@ impl PruneReaders {
         for ready in [
             &self.http_route_ready,
             &self.gateway_ready,
+            &self.service_ready,
             &self.endpoint_slice_ready,
             &self.secret_ready,
             &self.config_map_ready,
@@ -226,6 +229,44 @@ impl PruneReaders {
                 "BackendTLSPolicy",
                 |key| remove_policy(store, "BackendTLSPolicy", &store.backend_tls_policies, key),
             );
+        }
+        if self.service_ready.is_ready() {
+            let live_svcs = live_names(&self.services);
+            let mut stale_svcs: HashSet<(String, String)> = HashSet::new();
+            for entry in store.service_endpoint_state.iter() {
+                if matches!(entry.value(), crate::store::ServiceEndpointState::Live(_))
+                    && !live_svcs.contains(entry.key())
+                {
+                    stale_svcs.insert(entry.key().clone());
+                }
+            }
+            for key in store
+                .service_port_map
+                .iter()
+                .map(|e| (e.key().namespace.clone(), e.key().name.clone()))
+                .chain(
+                    store
+                        .service_app_protocols
+                        .iter()
+                        .map(|e| (e.key().namespace.clone(), e.key().name.clone())),
+                )
+                .chain(
+                    store
+                        .service_port_names
+                        .iter()
+                        .map(|e| (e.key().namespace.clone(), e.key().name.clone())),
+                )
+            {
+                if !live_svcs.contains(&key) {
+                    stale_svcs.insert(key);
+                }
+            }
+            for (ns, name) in stale_svcs {
+                if crate::reconcilers::service::forget(store, &ns, &name) {
+                    pruned += 1;
+                    log::info!("pruned stale Service {ns}/{name} from store");
+                }
+            }
         }
         if self.endpoint_slice_ready.is_ready() {
             let live_eps = live_names(&self.endpoint_slices);
@@ -2041,6 +2082,114 @@ mod tests {
         assert_eq!(
             eval.lkg_action,
             crate::reconcilers::gateway_class::LkgAction::DeleteIfPresent
+        );
+    }
+
+    #[test]
+    fn prune_forgets_stale_services_including_portless_after_empty_relist() {
+        use crate::store::{ServiceEndpointState, ServiceKey};
+        use k8s_openapi::api::core::v1::{ServicePort, ServiceSpec};
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+
+        let store = ConfigStore::new();
+        let (mut writers, syncs) = TestWriters::new();
+        writers.mark_all_ready();
+        // Keep api-eps live so only the Service reflector is empty (relist with no Delete).
+        let surviving_slice: EndpointSlice = serde_json::from_value(serde_json::json!({
+            "apiVersion": "discovery.k8s.io/v1",
+            "kind": "EndpointSlice",
+            "metadata": {
+                "name": "api-eps",
+                "namespace": "apps",
+                "labels": { "kubernetes.io/service-name": "api" }
+            },
+            "addressType": "IPv4"
+        }))
+        .unwrap();
+        mark_writer_ready(&mut writers.endpoint_slice, &[surviving_slice]);
+        // Simulate a completed empty Service relist with no Delete events.
+        mark_writer_ready(&mut writers.service, &[]);
+
+        // 1. Port-bearing Service with published endpoints.
+        let svc_ported = Service {
+            metadata: ObjectMeta {
+                name: Some("api".into()),
+                namespace: Some("apps".into()),
+                uid: Some("uid-api".into()),
+                ..Default::default()
+            },
+            spec: Some(ServiceSpec {
+                ports: Some(vec![ServicePort {
+                    port: 8080,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        crate::reconcilers::service::reconcile_service_inner(&svc_ported, &store).unwrap();
+        store.update_endpointslice(
+            "apps",
+            "api-eps",
+            "api",
+            Some("uid-api".into()),
+            vec![],
+            std::collections::BTreeMap::from([(
+                8080,
+                vec![minkgw_types::BackendEndpoint {
+                    address: "10.0.0.10".into(),
+                    port: 8080,
+                }],
+            )]),
+        );
+
+        // 2. Portless Service with no EndpointSlices (only Live(uid) in service_endpoint_state).
+        let svc_portless = Service {
+            metadata: ObjectMeta {
+                name: Some("headless".into()),
+                namespace: Some("apps".into()),
+                uid: Some("uid-portless".into()),
+                ..Default::default()
+            },
+            spec: Some(ServiceSpec {
+                cluster_ip: Some("None".into()),
+                ports: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        crate::reconcilers::service::reconcile_service_inner(&svc_portless, &store).unwrap();
+
+        let api_key = ("apps".to_string(), "api".to_string());
+        let portless_key = ("apps".to_string(), "headless".to_string());
+        let ep_key = ServiceKey {
+            namespace: "apps".into(),
+            name: "api".into(),
+            port: 8080,
+        };
+        assert!(store.endpoints.contains_key(&ep_key));
+        assert_eq!(
+            store.service_endpoint_state.get(&portless_key).as_deref(),
+            Some(&ServiceEndpointState::Live(Some("uid-portless".into())))
+        );
+
+        let readers = writers.prune_readers(&syncs);
+        let pruned = readers.prune(&store);
+        assert!(
+            pruned >= 2,
+            "expected both stale Services to be pruned, got {pruned}"
+        );
+
+        assert!(!store.service_port_map.contains_key(&ep_key));
+        assert!(!store.endpoints.contains_key(&ep_key));
+        assert_eq!(
+            store.service_endpoint_state.get(&api_key).as_deref(),
+            Some(&ServiceEndpointState::Deleted),
+            "api still has a slice tracked, so its state transitions to Deleted"
+        );
+        assert!(
+            !store.service_endpoint_state.contains_key(&portless_key),
+            "portless Service without slices must be removed completely on prune"
         );
     }
 }
