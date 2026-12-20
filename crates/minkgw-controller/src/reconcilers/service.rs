@@ -114,7 +114,8 @@ pub fn reconcile_service_inner(svc: &Service, store: &ConfigStore) -> Result<(),
         }
     });
 
-    let endpoints_restored = store.republish_service_endpoints(namespace, name);
+    let endpoints_restored =
+        store.republish_service_endpoints(namespace, name, svc.metadata.uid.as_deref());
     if snapshot(store, namespace, name) != before || endpoints_restored {
         store.notify_change();
         store.publish(Event::Service(NamespacedName {
@@ -715,5 +716,135 @@ mod tests {
             namespace: "default".into(),
             name: "manual".into(),
         })));
+    }
+
+    #[test]
+    fn recreating_service_with_new_uid_ignores_old_owned_slice_but_keeps_manual_slices() {
+        use crate::reconcilers::endpointslice::reconcile_endpointslice_inner;
+        use k8s_openapi::api::discovery::v1::{
+            Endpoint, EndpointConditions, EndpointPort, EndpointSlice,
+        };
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
+        use std::collections::BTreeMap;
+
+        let mk_svc = |uid: &str| Service {
+            metadata: ObjectMeta {
+                name: Some("svc".into()),
+                namespace: Some("default".into()),
+                uid: Some(uid.into()),
+                ..Default::default()
+            },
+            spec: Some(ServiceSpec {
+                ports: Some(vec![ServicePort {
+                    port: 8080,
+                    target_port: Some(IntOrString::Int(8080)),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mk_slice = |name: &str, owner_uid: Option<&str>, addr: &str| EndpointSlice {
+            metadata: ObjectMeta {
+                name: Some(name.into()),
+                namespace: Some("default".into()),
+                labels: Some(BTreeMap::from([(
+                    "kubernetes.io/service-name".into(),
+                    "svc".into(),
+                )])),
+                owner_references: owner_uid.map(|uid| {
+                    vec![OwnerReference {
+                        api_version: "v1".into(),
+                        kind: "Service".into(),
+                        name: "svc".into(),
+                        uid: uid.into(),
+                        ..Default::default()
+                    }]
+                }),
+                ..Default::default()
+            },
+            address_type: "IPv4".into(),
+            ports: Some(vec![EndpointPort {
+                port: Some(8080),
+                ..Default::default()
+            }]),
+            endpoints: Some(vec![Endpoint {
+                addresses: vec![addr.into()],
+                conditions: Some(EndpointConditions {
+                    ready: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+        };
+        let ep_key = ServiceKey {
+            namespace: "default".into(),
+            name: "svc".into(),
+            port: 8080,
+        };
+
+        // 1. Owned-only case: Service B (uid-b) must NOT inherit Service A's (uid-a) slice.
+        {
+            use crate::reconcilers::provisioner::service_has_ready_endpoints;
+
+            let store = make_store();
+            let svc_a = mk_svc("uid-a");
+            let svc_b = mk_svc("uid-b");
+            reconcile_service_inner(&svc_a, &store).unwrap();
+            reconcile_endpointslice_inner(&mk_slice("slice-a", Some("uid-a"), "10.0.0.1"), &store)
+                .unwrap();
+            assert!(service_has_ready_endpoints(&store, &svc_a));
+
+            assert!(forget(&store, "default", "svc"));
+            assert!(!service_has_ready_endpoints(&store, &svc_a));
+
+            reconcile_service_inner(&svc_b, &store).unwrap();
+            assert!(
+                !store.endpoints.contains_key(&ep_key),
+                "recreated Service B must not inherit A's owned EndpointSlice"
+            );
+            assert!(!service_has_ready_endpoints(&store, &svc_b));
+        }
+
+        // 2. Mixed owned + manual ownerless slice: manual slice survives recreate;
+        //    later slice B appears and subsequent updates/deletes of slice A cannot affect B.
+        {
+            let store = make_store();
+            reconcile_service_inner(&mk_svc("uid-a"), &store).unwrap();
+            reconcile_endpointslice_inner(&mk_slice("slice-a", Some("uid-a"), "10.0.0.1"), &store)
+                .unwrap();
+            reconcile_endpointslice_inner(&mk_slice("slice-manual", None, "10.0.0.9"), &store)
+                .unwrap();
+
+            assert!(forget(&store, "default", "svc"));
+            reconcile_service_inner(&mk_svc("uid-b"), &store).unwrap();
+
+            let addrs = || -> Vec<String> {
+                store
+                    .endpoints
+                    .get(&ep_key)
+                    .map(|eps| eps.iter().map(|e| e.address.clone()).collect())
+                    .unwrap_or_default()
+            };
+            assert_eq!(addrs(), vec!["10.0.0.9"]);
+
+            reconcile_endpointslice_inner(&mk_slice("slice-b", Some("uid-b"), "10.0.0.2"), &store)
+                .unwrap();
+            assert_eq!(addrs(), vec!["10.0.0.2", "10.0.0.9"]);
+
+            reconcile_endpointslice_inner(&mk_slice("slice-a", Some("uid-a"), "10.0.0.99"), &store)
+                .unwrap();
+            assert_eq!(addrs(), vec!["10.0.0.2", "10.0.0.9"]);
+
+            store
+                .dirty
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            assert!(store.evict_endpointslice("default", "slice-a"));
+            assert!(
+                !store.dirty.load(std::sync::atomic::Ordering::SeqCst),
+                "evicting mismatched UID slice must not change published endpoints"
+            );
+            assert_eq!(addrs(), vec!["10.0.0.2", "10.0.0.9"]);
+        }
     }
 }

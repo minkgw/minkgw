@@ -521,15 +521,29 @@ fn observable_detects_mutations_to_every_component() {
             ("apps".into(), "backend".into()),
             HashMap::from([(
                 "eps-1".into(),
-                BTreeMap::from([(
-                    8080,
-                    vec![minkgw_types::BackendEndpoint {
-                        address: "10.0.0.1".into(),
-                        port: 8080,
-                    }],
-                )]),
+                crate::store::SliceEndpoints {
+                    owner_service_uid: Some("uid-1".into()),
+                    ports: BTreeMap::from([(
+                        8080,
+                        vec![minkgw_types::BackendEndpoint {
+                            address: "10.0.0.1".into(),
+                            port: 8080,
+                        }],
+                    )]),
+                },
             )]),
         );
+    });
+    assert_mutated("store.service_endpoint_state", &|s| {
+        s.store.service_endpoint_state.insert(
+            ("apps".into(), "backend".into()),
+            crate::store::ServiceEndpointState::Deleted,
+        );
+    });
+    assert_mutated("store.service_published_ports", &|s| {
+        s.store
+            .service_published_ports
+            .insert(("apps".into(), "backend".into()), BTreeSet::from([8080]));
     });
     assert_mutated("store.endpointslice_service", &|s| {
         s.store.endpointslice_service.insert(

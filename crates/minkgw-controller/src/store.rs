@@ -80,8 +80,12 @@ pub struct ConfigStore {
     pub data_plane_applied: DashMap<String, AppliedState>,
     /// Ready pod names per `(svc_namespace, svc_name)`, partitioned by EndpointSlice name.
     pub service_ready_pods: DashMap<(String, String), HashMap<String, Vec<String>>>,
-    /// Ready endpoints per `(svc_namespace, svc_name)`, partitioned by EndpointSlice name and port.
-    pub service_slice_endpoints: DashMap<(String, String), HashMap<String, SlicePortEndpoints>>,
+    /// Ready endpoints per `(svc_namespace, svc_name)`, partitioned by EndpointSlice name.
+    pub service_slice_endpoints: DashMap<(String, String), HashMap<String, SliceEndpoints>>,
+    /// Live (with optional UID) vs Deleted state per `(svc_namespace, svc_name)` when slices exist.
+    pub service_endpoint_state: DashMap<(String, String), ServiceEndpointState>,
+    /// Ports currently published in `endpoints` per `(svc_namespace, svc_name)` for O(1) presence checks and eviction.
+    pub service_published_ports: DashMap<(String, String), BTreeSet<u16>>,
     /// Reverse index mapping `(slice_namespace, slice_name)` -> `(svc_namespace, svc_name)`.
     pub endpointslice_service: DashMap<(String, String), (String, String)>,
     /// Provisioned dataplane Service `(svc_namespace, svc_name)` per Gateway.
@@ -287,6 +291,8 @@ impl ConfigStore {
             data_plane_applied: DashMap::new(),
             service_ready_pods: DashMap::new(),
             service_slice_endpoints: DashMap::new(),
+            service_endpoint_state: DashMap::new(),
+            service_published_ports: DashMap::new(),
             endpointslice_service: DashMap::new(),
             gateway_dataplane_service: DashMap::new(),
             provisioned_gateways: DashMap::new(),
@@ -927,15 +933,66 @@ impl ConfigStore {
         svc_key: &(String, String),
         _guard: &std::sync::MutexGuard<'_, ()>,
     ) -> bool {
-        self.endpoints
-            .iter()
-            .any(|e| e.key().namespace == svc_key.0 && e.key().name == svc_key.1)
+        self.service_published_ports
+            .get(svc_key)
+            .is_some_and(|ports| !ports.is_empty())
     }
 
     fn has_service_ports(&self, svc_key: &(String, String)) -> bool {
         self.service_port_map
             .iter()
             .any(|e| e.key().namespace == svc_key.0 && e.key().name == svc_key.1)
+    }
+
+    fn slice_matches_service(
+        slice_owner_uid: Option<&str>,
+        svc_state: Option<&ServiceEndpointState>,
+    ) -> bool {
+        match (svc_state, slice_owner_uid) {
+            (Some(ServiceEndpointState::Deleted), _) => false,
+            (_, None) => true,
+            (Some(ServiceEndpointState::Live(Some(svc_uid))), Some(slice_uid)) => {
+                slice_uid == svc_uid
+            }
+            _ => true,
+        }
+    }
+
+    fn clear_deleted_state_if_no_slices_locked(
+        &self,
+        svc_key: &(String, String),
+        _guard: &std::sync::MutexGuard<'_, ()>,
+    ) {
+        if !self.service_slice_endpoints.contains_key(svc_key)
+            && matches!(
+                self.service_endpoint_state.get(svc_key).as_deref(),
+                Some(ServiceEndpointState::Deleted)
+            )
+        {
+            self.service_endpoint_state.remove(svc_key);
+        }
+    }
+
+    fn set_published_port_locked(
+        &self,
+        svc_key: &(String, String),
+        port: u16,
+        present: bool,
+        _guard: &std::sync::MutexGuard<'_, ()>,
+    ) {
+        if present {
+            self.service_published_ports
+                .entry(svc_key.clone())
+                .or_default()
+                .insert(port);
+        } else if let Some(mut ports) = self.service_published_ports.get_mut(svc_key) {
+            ports.remove(&port);
+            if ports.is_empty() {
+                drop(ports);
+                self.service_published_ports
+                    .remove_if(svc_key, |_, s| s.is_empty());
+            }
+        }
     }
 
     fn gateways_for_dataplane_service(&self, svc_key: &(String, String)) -> Vec<NamespacedName> {
@@ -956,8 +1013,8 @@ impl ConfigStore {
         for (svc_key, wake_dataplane_gateways) in transitions {
             // Routes treat `service_port_map || endpoints` as Service existence.
             // When no port mapping exists (e.g. a delayed slice Apply/Delete or
-            // relabel after `service::forget`, or a portless Service), flipping
-            // endpoint presence flips effective existence, so routes must re-run.
+            // relabel for an unseen or portless Service), flipping endpoint
+            // presence flips effective existence, so routes must re-run.
             if !self.has_service_ports(&svc_key) {
                 self.publish(Event::Service(NamespacedName {
                     namespace: svc_key.0.clone(),
@@ -996,36 +1053,46 @@ impl ConfigStore {
         &self,
         svc_key: &(String, String),
         slice_name: &str,
-        _guard: &std::sync::MutexGuard<'_, ()>,
+        guard: &std::sync::MutexGuard<'_, ()>,
     ) -> BTreeSet<u16> {
         let old_ports: BTreeSet<u16> = self
             .service_slice_endpoints
             .get_mut(svc_key)
             .and_then(|mut slices| slices.remove(slice_name))
-            .map(|ports| ports.into_keys().collect())
+            .map(|entry| entry.ports.into_keys().collect())
             .unwrap_or_default();
         if !old_ports.is_empty() {
             self.service_slice_endpoints
                 .remove_if(svc_key, |_, m| m.is_empty());
         }
+        self.clear_deleted_state_if_no_slices_locked(svc_key, guard);
         old_ports
     }
 
     /// Recompute aggregated `endpoints` entries for `ports` of `svc_key` from
-    /// `service_slice_endpoints` under `endpoint_lock`. When `publish_when_empty`
-    /// is `false` (removal/eviction paths), a Service whose published endpoints
-    /// were already cleared (e.g. by `service::forget`) is left empty so
-    /// removing one slice cannot resurrect a sibling slice. Returns `(changed,
+    /// `service_slice_endpoints` under `endpoint_lock`. Returns `(changed,
     /// readiness_flipped)`.
+    ///
+    /// - Returns early when `ports` is empty without scanning `endpoints`.
+    /// - Never publishes slices while `service_endpoint_state[svc_key]` is
+    ///   `Deleted` (delayed Applies stay cached until the Service returns).
+    /// - Skips slices whose `owner_service_uid` mismatches a known live Service
+    ///   UID while keeping ownerless manual slices.
     fn recompute_service_endpoints_locked(
         &self,
         svc_key: &(String, String),
         ports: BTreeSet<u16>,
-        publish_when_empty: bool,
         guard: &std::sync::MutexGuard<'_, ()>,
     ) -> (bool, bool) {
+        if ports.is_empty() {
+            return (false, false);
+        }
+        let svc_state = self
+            .service_endpoint_state
+            .get(svc_key)
+            .map(|e| e.value().clone());
         let had_endpoints = self.has_published_endpoints_locked(svc_key, guard);
-        if ports.is_empty() || (!publish_when_empty && !had_endpoints) {
+        if matches!(svc_state, Some(ServiceEndpointState::Deleted)) && !had_endpoints {
             return (false, false);
         }
         let updates: Vec<(ServiceKey, Vec<BackendEndpoint>)> = {
@@ -1035,8 +1102,14 @@ impl ConfigStore {
                 .map(|port| {
                     let mut aggregated = Vec::new();
                     if let Some(ref map) = slices {
-                        for slice_ports in map.values() {
-                            if let Some(eps) = slice_ports.get(&port) {
+                        for slice in map.values() {
+                            if !Self::slice_matches_service(
+                                slice.owner_service_uid.as_deref(),
+                                svc_state.as_ref(),
+                            ) {
+                                continue;
+                            }
+                            if let Some(eps) = slice.ports.get(&port) {
                                 aggregated.extend(eps.iter().cloned());
                             }
                         }
@@ -1062,14 +1135,19 @@ impl ConfigStore {
 
         let mut changed = false;
         for (service_key, aggregated) in updates {
+            let port = service_key.port;
             if aggregated.is_empty() {
-                changed |= self.endpoints.remove(&service_key).is_some();
+                if self.endpoints.remove(&service_key).is_some() {
+                    self.set_published_port_locked(svc_key, port, false, guard);
+                    changed = true;
+                }
             } else if self
                 .endpoints
                 .get(&service_key)
                 .is_none_or(|existing| *existing != aggregated)
             {
                 self.endpoints.insert(service_key, aggregated);
+                self.set_published_port_locked(svc_key, port, true, guard);
                 changed = true;
             }
         }
@@ -1090,7 +1168,7 @@ impl ConfigStore {
             let old_ports = self.remove_slice_endpoints_locked(&svc_key, slice_name, &guard);
             let slice_endpoints_removed = !old_ports.is_empty();
             let (endpoints_changed, flipped) =
-                self.recompute_service_endpoints_locked(&svc_key, old_ports, false, &guard);
+                self.recompute_service_endpoints_locked(&svc_key, old_ports, &guard);
             let transitions = flipped.then_some((svc_key, true)).into_iter().collect();
             (
                 pods_removed,
@@ -1111,15 +1189,16 @@ impl ConfigStore {
 
     /// Update ready pod membership and endpoint contributions for an EndpointSlice,
     /// evicting any previous Service entry if relabeled, skipping redundant
-    /// recomputation when a slice's normalized contribution is unchanged, and
-    /// notifying the compiler/dependents only on actual changes.
+    /// recomputation when a slice's normalized contribution (including owner UID)
+    /// is unchanged, and notifying the compiler/dependents only on actual changes.
     pub fn update_endpointslice(
         &self,
         namespace: &str,
         slice_name: &str,
         service_name: &str,
+        owner_service_uid: Option<String>,
         mut ready_pods: Vec<String>,
-        mut port_endpoints: BTreeMap<u16, Vec<BackendEndpoint>>,
+        mut port_endpoints: SlicePortEndpoints,
     ) -> bool {
         ready_pods.sort();
         ready_pods.dedup();
@@ -1130,6 +1209,7 @@ impl ConfigStore {
         port_endpoints.retain(|_, eps| !eps.is_empty());
         let has_pods = !ready_pods.is_empty();
         let has_endpoints = !port_endpoints.is_empty();
+        let owner_service_uid = owner_service_uid.filter(|u| !u.is_empty());
         let slice_key = (namespace.to_string(), slice_name.to_string());
         let svc_key = (namespace.to_string(), service_name.to_string());
 
@@ -1148,12 +1228,8 @@ impl ConfigStore {
                 pods_changed |= self.remove_slice_pods_locked(&prev_svc_key, slice_name, &guard);
                 let prev_ports =
                     self.remove_slice_endpoints_locked(&prev_svc_key, slice_name, &guard);
-                let (changed, flipped) = self.recompute_service_endpoints_locked(
-                    &prev_svc_key,
-                    prev_ports,
-                    false,
-                    &guard,
-                );
+                let (changed, flipped) =
+                    self.recompute_service_endpoints_locked(&prev_svc_key, prev_ports, &guard);
                 endpoints_changed |= changed;
                 if flipped {
                     transitions.push((prev_svc_key, true));
@@ -1173,35 +1249,35 @@ impl ConfigStore {
             if !has_endpoints {
                 let old_ports = self.remove_slice_endpoints_locked(&svc_key, slice_name, &guard);
                 let (changed, flipped) =
-                    self.recompute_service_endpoints_locked(&svc_key, old_ports, false, &guard);
+                    self.recompute_service_endpoints_locked(&svc_key, old_ports, &guard);
                 endpoints_changed |= changed;
                 if flipped {
                     transitions.push((svc_key.clone(), false));
                 }
             } else {
+                let new_slice = SliceEndpoints {
+                    owner_service_uid,
+                    ports: port_endpoints,
+                };
                 let unchanged = self
                     .service_slice_endpoints
                     .get(&svc_key)
-                    .is_some_and(|slices| slices.get(slice_name) == Some(&port_endpoints));
+                    .is_some_and(|slices| slices.get(slice_name) == Some(&new_slice));
                 if !unchanged {
                     let mut affected_ports: BTreeSet<u16> =
-                        port_endpoints.keys().copied().collect();
+                        new_slice.ports.keys().copied().collect();
                     let old = {
                         let mut entry = self
                             .service_slice_endpoints
                             .entry(svc_key.clone())
                             .or_default();
-                        entry.insert(slice_name.to_string(), port_endpoints)
+                        entry.insert(slice_name.to_string(), new_slice)
                     };
-                    if let Some(old_ports) = old {
-                        affected_ports.extend(old_ports.into_keys());
+                    if let Some(old_entry) = old {
+                        affected_ports.extend(old_entry.ports.into_keys());
                     }
-                    let (changed, flipped) = self.recompute_service_endpoints_locked(
-                        &svc_key,
-                        affected_ports,
-                        true,
-                        &guard,
-                    );
+                    let (changed, flipped) =
+                        self.recompute_service_endpoints_locked(&svc_key, affected_ports, &guard);
                     endpoints_changed |= changed;
                     if flipped {
                         transitions.push((svc_key.clone(), false));
@@ -1227,36 +1303,107 @@ impl ConfigStore {
         pods_changed || endpoints_changed
     }
 
-    /// Remove published `store.endpoints` entries for a deleted Service while
-    /// preserving live slice data (`service_slice_endpoints`,
-    /// `service_ready_pods`, `endpointslice_service`) so a selectorless Service
-    /// recreated with the same surviving manual `EndpointSlice` can rebuild its
-    /// endpoints without an intervening slice event.
-    pub fn clear_published_service_endpoints(&self, namespace: &str, name: &str) -> bool {
-        let _guard = self.endpoint_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let before = self.endpoints.len();
-        self.endpoints
-            .retain(|k, _| !(k.namespace == namespace && k.name == name));
-        self.endpoints.len() < before
+    /// Update published endpoints for a nameless EndpointSlice (rare fallback)
+    /// while keeping `service_published_ports` in sync under `endpoint_lock`.
+    pub fn set_anonymous_service_endpoints(
+        &self,
+        namespace: &str,
+        service_name: &str,
+        port_endpoints: SlicePortEndpoints,
+    ) -> bool {
+        let svc_key = (namespace.to_string(), service_name.to_string());
+        let guard = self.endpoint_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        for (port_number, endpoints) in port_endpoints {
+            let service_key = ServiceKey {
+                namespace: namespace.to_string(),
+                name: service_name.to_string(),
+                port: port_number,
+            };
+            if endpoints.is_empty() {
+                if self.endpoints.remove(&service_key).is_some() {
+                    self.set_published_port_locked(&svc_key, port_number, false, &guard);
+                    changed = true;
+                }
+            } else if self
+                .endpoints
+                .get(&service_key)
+                .is_none_or(|existing| *existing != endpoints)
+            {
+                self.endpoints.insert(service_key, endpoints);
+                self.set_published_port_locked(&svc_key, port_number, true, &guard);
+                changed = true;
+            }
+        }
+        changed
     }
 
-    /// Rebuild published `store.endpoints` entries for a (re)created Service
-    /// from any live slices still tracked in `service_slice_endpoints`.
-    pub fn republish_service_endpoints(&self, namespace: &str, name: &str) -> bool {
+    /// Remove published `store.endpoints` entries for a deleted Service in O(ports)
+    /// while preserving live slice data (`service_slice_endpoints`,
+    /// `service_ready_pods`, `endpointslice_service`) so a selectorless Service
+    /// recreated with the same surviving manual `EndpointSlice` can rebuild its
+    /// endpoints without an intervening slice event. Marks `service_endpoint_state`
+    /// as `Deleted` only while slices remain tracked so delayed Applies stay
+    /// unpublished and no tombstone lingers after the last slice leaves.
+    pub fn clear_published_service_endpoints(&self, namespace: &str, name: &str) -> bool {
         let svc_key = (namespace.to_string(), name.to_string());
-        let guard = self.endpoint_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let ports: BTreeSet<u16> = self
-            .service_slice_endpoints
-            .get(&svc_key)
-            .map(|slices| {
-                slices
-                    .values()
-                    .flat_map(|slice_ports| slice_ports.keys().copied())
-                    .collect()
-            })
-            .unwrap_or_default();
-        self.recompute_service_endpoints_locked(&svc_key, ports, true, &guard)
-            .0
+        let _guard = self.endpoint_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed = false;
+        if let Some((_, ports)) = self.service_published_ports.remove(&svc_key) {
+            for port in ports {
+                let service_key = ServiceKey {
+                    namespace: namespace.to_string(),
+                    name: name.to_string(),
+                    port,
+                };
+                removed |= self.endpoints.remove(&service_key).is_some();
+            }
+        }
+        if self.service_slice_endpoints.contains_key(&svc_key) {
+            self.service_endpoint_state
+                .insert(svc_key, ServiceEndpointState::Deleted);
+        } else {
+            self.service_endpoint_state.remove(&svc_key);
+        }
+        removed
+    }
+
+    /// Record a live Service's UID (clearing any `Deleted` marker) and rebuild
+    /// published `store.endpoints` entries from compatible slices in
+    /// `service_slice_endpoints` (clearing any stale ports from a prior UID).
+    pub fn republish_service_endpoints(
+        &self,
+        namespace: &str,
+        name: &str,
+        service_uid: Option<&str>,
+    ) -> bool {
+        let svc_key = (namespace.to_string(), name.to_string());
+        let uid = service_uid.filter(|u| !u.is_empty()).map(str::to_string);
+        let (changed, flipped) = {
+            let guard = self.endpoint_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.service_endpoint_state
+                .insert(svc_key.clone(), ServiceEndpointState::Live(uid));
+            let mut ports: BTreeSet<u16> = self
+                .service_published_ports
+                .get(&svc_key)
+                .map(|p| p.value().clone())
+                .unwrap_or_default();
+            if let Some(slices) = self.service_slice_endpoints.get(&svc_key) {
+                ports.extend(
+                    slices
+                        .values()
+                        .flat_map(|slice| slice.ports.keys().copied()),
+                );
+            }
+            if ports.is_empty() {
+                return false;
+            }
+            self.recompute_service_endpoints_locked(&svc_key, ports, &guard)
+        };
+        if flipped {
+            self.notify_dataplane_gateways(&svc_key);
+        }
+        changed
     }
 
     fn status_gate_key<K: kube::Resource<DynamicType = ()>>(obj: &K) -> StatusGateKey {
@@ -1583,6 +1730,8 @@ impl ConfigStore {
             data_plane_applied: model_map(),
             service_ready_pods: model_map(),
             service_slice_endpoints: model_map(),
+            service_endpoint_state: model_map(),
+            service_published_ports: model_map(),
             endpointslice_service: model_map(),
             gateway_dataplane_service: model_map(),
             provisioned_gateways: model_map(),
@@ -1638,6 +1787,8 @@ impl ConfigStore {
             data_plane_applied,
             service_ready_pods,
             service_slice_endpoints,
+            service_endpoint_state,
+            service_published_ports,
             endpointslice_service,
             gateway_dataplane_service,
             provisioned_gateways,
@@ -1691,6 +1842,8 @@ impl ConfigStore {
             data_plane_applied: clone_model_map(data_plane_applied),
             service_ready_pods: clone_model_map(service_ready_pods),
             service_slice_endpoints: clone_model_map(service_slice_endpoints),
+            service_endpoint_state: clone_model_map(service_endpoint_state),
+            service_published_ports: clone_model_map(service_published_ports),
             endpointslice_service: clone_model_map(endpointslice_service),
             gateway_dataplane_service: clone_model_map(gateway_dataplane_service),
             provisioned_gateways: clone_model_map(provisioned_gateways),
@@ -1748,6 +1901,8 @@ impl ConfigStore {
             data_plane_applied,
             service_ready_pods,
             service_slice_endpoints,
+            service_endpoint_state,
+            service_published_ports,
             endpointslice_service,
             gateway_dataplane_service,
             provisioned_gateways,
@@ -1922,10 +2077,27 @@ impl ConfigStore {
             let mut entries: Vec<_> = service_slice_endpoints
                 .iter()
                 .map(|e| {
-                    let sorted_slices: BTreeMap<String, BTreeMap<u16, Vec<BackendEndpoint>>> = e
+                    let svc_state = service_endpoint_state
+                        .get(e.key())
+                        .map(|s| s.value().clone());
+                    let sorted_slices: BTreeMap<String, _> = e
                         .value()
                         .iter()
-                        .map(|(slice, ports)| (slice.clone(), ports.clone()))
+                        .map(|(slice, entry)| {
+                            let uid_relation = match (&entry.owner_service_uid, svc_state.as_ref())
+                            {
+                                (None, _) => "ownerless",
+                                (
+                                    Some(slice_uid),
+                                    Some(ServiceEndpointState::Live(Some(svc_uid))),
+                                ) if slice_uid == svc_uid => "matches-live",
+                                (Some(_), Some(ServiceEndpointState::Live(Some(_)))) => {
+                                    "mismatches-live"
+                                }
+                                (Some(_), _) => "owned",
+                            };
+                            (slice.clone(), (uid_relation, entry.ports.clone()))
+                        })
                         .collect();
                     (e.key().clone(), sorted_slices)
                 })
@@ -1933,6 +2105,22 @@ impl ConfigStore {
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             out.push_str(&format!("service_slice_endpoints: {entries:?}\n"));
         }
+        if !service_endpoint_state.is_empty() {
+            let mut entries: Vec<((String, String), &str)> = service_endpoint_state
+                .iter()
+                .map(|e| {
+                    let summary = match e.value() {
+                        ServiceEndpointState::Deleted => "Deleted",
+                        ServiceEndpointState::Live(Some(_)) => "Live(uid)",
+                        ServiceEndpointState::Live(None) => "Live(none)",
+                    };
+                    (e.key().clone(), summary)
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            out.push_str(&format!("service_endpoint_state: {entries:?}\n"));
+        }
+        dump_ord_map(&mut out, "service_published_ports", service_published_ports);
         dump_ord_map(&mut out, "endpointslice_service", endpointslice_service);
         dump_ord_map(
             &mut out,
@@ -2012,6 +2200,8 @@ impl ConfigStore {
             data_plane_applied,
             service_ready_pods,
             service_slice_endpoints,
+            service_endpoint_state,
+            service_published_ports,
             endpointslice_service,
             gateway_dataplane_service,
             provisioned_gateways,
@@ -2277,11 +2467,12 @@ impl ConfigStore {
             let mut entries: Vec<_> = service_slice_endpoints
                 .iter()
                 .map(|e| {
-                    let sorted_slices: BTreeMap<String, BTreeMap<u16, Vec<(String, u32)>>> = e
+                    let sorted_slices: BTreeMap<String, _> = e
                         .value()
                         .iter()
-                        .map(|(slice, ports)| {
-                            let ports = ports
+                        .map(|(slice, entry)| {
+                            let ports: BTreeMap<u16, Vec<(String, u32)>> = entry
+                                .ports
                                 .iter()
                                 .map(|(&port, eps)| {
                                     (
@@ -2292,7 +2483,7 @@ impl ConfigStore {
                                     )
                                 })
                                 .collect();
-                            (slice.clone(), ports)
+                            (slice.clone(), (entry.owner_service_uid.clone(), ports))
                         })
                         .collect();
                     (e.key().clone(), sorted_slices)
@@ -2301,6 +2492,8 @@ impl ConfigStore {
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             entries.hash(h);
         }
+        hash_ord_map("service_endpoint_state", service_endpoint_state, h);
+        hash_ord_map("service_published_ports", service_published_ports, h);
         hash_ord_map("endpointslice_service", endpointslice_service, h);
         hash_ord_map("gateway_dataplane_service", gateway_dataplane_service, h);
         hash_ord_map("provisioned_gateways", provisioned_gateways, h);
@@ -2389,6 +2582,20 @@ impl ConfigStore {
 
 /// Ready endpoints of one `EndpointSlice`, keyed by port.
 pub type SlicePortEndpoints = BTreeMap<u16, Vec<BackendEndpoint>>;
+
+/// Cached endpoints and optional owning `Service` UID for one `EndpointSlice`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliceEndpoints {
+    pub owner_service_uid: Option<String>,
+    pub ports: SlicePortEndpoints,
+}
+
+/// Lifecycle state for a Service's endpoint aggregation under `endpoint_lock`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ServiceEndpointState {
+    Live(Option<String>),
+    Deleted,
+}
 
 /// Key into [`ConfigStore::status_watch_gate`]: `(resource_plural, namespace, name)`.
 pub type StatusGateKey = (String, String, String);
@@ -3630,8 +3837,22 @@ mod tests {
                 }],
             )])
         };
-        assert!(store.update_endpointslice("apps", "slice-a", "svc", vec![], mk_eps("10.0.0.1")));
-        assert!(store.update_endpointslice("apps", "slice-b", "svc", vec![], mk_eps("10.0.0.2")));
+        assert!(store.update_endpointslice(
+            "apps",
+            "slice-a",
+            "svc",
+            None,
+            vec![],
+            mk_eps("10.0.0.1"),
+        ));
+        assert!(store.update_endpointslice(
+            "apps",
+            "slice-b",
+            "svc",
+            None,
+            vec![],
+            mk_eps("10.0.0.2"),
+        ));
 
         let (entered_tx, entered_rx) = mpsc::channel();
         let evict_done = Arc::new(AtomicBool::new(false));
@@ -3653,7 +3874,14 @@ mod tests {
                     );
                 }));
             });
-            store_t1.update_endpointslice("apps", "slice-a", "svc", vec![], mk_eps("10.0.0.10"))
+            store_t1.update_endpointslice(
+                "apps",
+                "slice-a",
+                "svc",
+                None,
+                vec![],
+                mk_eps("10.0.0.10"),
+            )
         });
 
         let store_t2 = Arc::clone(&store);
@@ -3695,10 +3923,10 @@ mod tests {
         );
     }
 
-    /// Evicting one slice of a Service whose published endpoints were already
-    /// cleared by `service::forget` must not resurrect a sibling slice into
-    /// `store.endpoints`, while a subsequent Service recreation restores only
-    /// the surviving sibling.
+    /// After `service::forget`, a delayed Apply modifying slice A must stay
+    /// cached but unpublished, evicting A must not resurrect sibling B,
+    /// recreating the Service restores only surviving sibling B, and evicting
+    /// the last slice after `forget` clears the `Deleted` tombstone.
     #[test]
     fn evicting_one_slice_after_service_forget_does_not_resurrect_sibling() {
         let store = ConfigStore::new();
@@ -3711,23 +3939,60 @@ mod tests {
                 }],
             )])
         };
-        store.update_endpointslice("apps", "slice-a", "svc", vec![], mk_eps("10.0.0.1"));
-        store.update_endpointslice("apps", "slice-b", "svc", vec![], mk_eps("10.0.0.2"));
-        assert!(store.clear_published_service_endpoints("apps", "svc"));
+        let svc_key = ("apps".to_string(), "svc".to_string());
         let key = ServiceKey {
             namespace: "apps".into(),
             name: "svc".into(),
             port: 8080,
         };
-        assert!(!store.endpoints.contains_key(&key));
 
+        store.update_endpointslice("apps", "slice-a", "svc", None, vec![], mk_eps("10.0.0.1"));
+        store.update_endpointslice("apps", "slice-b", "svc", None, vec![], mk_eps("10.0.0.2"));
+        assert!(store.clear_published_service_endpoints("apps", "svc"));
+        assert!(!store.endpoints.contains_key(&key));
+        assert_eq!(
+            store.service_endpoint_state.get(&svc_key).as_deref(),
+            Some(&ServiceEndpointState::Deleted)
+        );
+
+        // Intervening delayed Apply on slice-a must remain cached but unpublished.
+        assert!(!store.update_endpointslice(
+            "apps",
+            "slice-a",
+            "svc",
+            None,
+            vec![],
+            mk_eps("10.0.0.99"),
+        ));
+        assert!(
+            !store.endpoints.contains_key(&key),
+            "delayed Apply after forget must not publish slice-a or sibling slice-b"
+        );
+        assert!(
+            !store.service_published_ports.contains_key(&svc_key),
+            "service_published_ports must stay empty while Deleted"
+        );
+
+        // Evicting slice-a must still leave slice-b unpublished.
+        store
+            .dirty
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(store.evict_endpointslice("apps", "slice-a"));
+        assert!(
+            !store.dirty.load(std::sync::atomic::Ordering::SeqCst),
+            "evicting slice-a after forget must not publish changes"
+        );
         assert!(
             !store.endpoints.contains_key(&key),
             "evicting slice-a after forget must not resurrect slice-b"
         );
+        assert_eq!(
+            store.service_endpoint_state.get(&svc_key).as_deref(),
+            Some(&ServiceEndpointState::Deleted)
+        );
 
-        assert!(store.republish_service_endpoints("apps", "svc"));
+        // Recreating the Service restores surviving sibling slice-b.
+        assert!(store.republish_service_endpoints("apps", "svc", None));
         assert_eq!(
             *store.endpoints.get(&key).unwrap(),
             vec![BackendEndpoint {
@@ -3735,12 +4000,37 @@ mod tests {
                 port: 8080,
             }]
         );
+        assert_eq!(
+            store.service_published_ports.get(&svc_key).as_deref(),
+            Some(&BTreeSet::from([8080]))
+        );
+
+        // Forgetting again and evicting the last slice removes the Deleted tombstone.
+        assert!(store.clear_published_service_endpoints("apps", "svc"));
+        assert_eq!(
+            store.service_endpoint_state.get(&svc_key).as_deref(),
+            Some(&ServiceEndpointState::Deleted)
+        );
+        store
+            .dirty
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(store.evict_endpointslice("apps", "slice-b"));
+        assert!(
+            !store.dirty.load(std::sync::atomic::Ordering::SeqCst),
+            "evicting last slice after forget must not publish changes"
+        );
+        assert!(
+            !store.service_endpoint_state.contains_key(&svc_key),
+            "last slice eviction must remove Deleted tombstone"
+        );
     }
 
-    /// P2: if a delayed EndpointSlice Apply lands after `service::forget` and
-    /// a route reconciles between that Apply and the slice Delete (or relabel),
-    /// deleting or relabeling the last slice must publish `Event::Service` so
-    /// the route re-runs and flips `ResolvedRefs=False (BackendNotFound)`.
+    /// Verify delayed EndpointSlice Apply behavior:
+    /// - After `service::forget`, a delayed Apply stays unpublished so a route
+    ///   immediately sees `ResolvedRefs=False (BackendNotFound)`.
+    /// - For an unseen or portless Service (no `forget` tombstone), deleting or
+    ///   relabeling the last slice publishes `Event::Service` so the route
+    ///   re-runs and flips `ResolvedRefs=False (BackendNotFound)`.
     #[test]
     fn delayed_slice_apply_then_delete_or_relabel_requeues_routes() {
         use crate::gateway_types::{
@@ -3783,7 +4073,7 @@ mod tests {
             }]),
         };
 
-        let run_case = |relabel_instead_of_delete: bool| {
+        let mk_store_and_route = || {
             let store = ConfigStore::new();
             store.gateways.insert(
                 NamespacedName {
@@ -3814,22 +4104,6 @@ mod tests {
                     ..Default::default()
                 },
             );
-
-            let svc = Service {
-                metadata: ObjectMeta {
-                    name: Some("backend".into()),
-                    namespace: Some("apps".into()),
-                    ..Default::default()
-                },
-                spec: Some(ServiceSpec {
-                    ports: Some(vec![ServicePort {
-                        port: 8080,
-                        ..Default::default()
-                    }]),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
             let route = Arc::new(TCPRoute {
                 metadata: ObjectMeta {
                     name: Some("r1".into()),
@@ -3857,26 +4131,59 @@ mod tests {
                 namespace: "apps".into(),
                 name: "r1".into(),
             };
+            (store, route, route_key)
+        };
 
-            // 1. Service + EndpointSlice + Route initially resolved.
+        // Case 1: known Service deleted (`forget`), delayed Apply arrives.
+        // Because of `ServiceEndpointState::Deleted`, endpoints remain empty
+        // and the route immediately flips to BackendNotFound.
+        {
+            let (store, route, route_key) = mk_store_and_route();
+            let svc = Service {
+                metadata: ObjectMeta {
+                    name: Some("backend".into()),
+                    namespace: Some("apps".into()),
+                    ..Default::default()
+                },
+                spec: Some(ServiceSpec {
+                    ports: Some(vec![ServicePort {
+                        port: 8080,
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
             reconcile_service_inner(&svc, &store).unwrap();
             reconcile_endpointslice_inner(&mk_slice("backend-eps", "backend", "10.0.0.1"), &store)
                 .unwrap();
             reconcile_l4_route_inner(route.as_ref(), &store).unwrap();
             assert!(store.tcp_routes.get(&route_key).unwrap().parent_refs[0].resolved_refs);
 
-            // 2. Service is deleted (`forget`), then a delayed slice Apply lands
-            //    with an updated address BEFORE the route processes Event::Service.
             assert!(forget(&store, "apps", "backend"));
             reconcile_endpointslice_inner(&mk_slice("backend-eps", "backend", "10.0.0.2"), &store)
                 .unwrap();
+            assert!(store.endpoints.is_empty());
 
-            // 3. Route reconciles between the delayed Apply and the Delete/relabel:
-            //    it still sees `store.endpoints` and keeps ResolvedRefs=True.
+            reconcile_l4_route_inner(route.as_ref(), &store).unwrap();
+            let stored = store.tcp_routes.get(&route_key).unwrap();
+            assert!(!stored.parent_refs[0].resolved_refs);
+            assert_eq!(
+                stored.resolved_refs_reason.as_deref(),
+                Some("BackendNotFound")
+            );
+        }
+
+        // Case 2: unseen/portless Service (no `forget` tombstone): slice Apply
+        // publishes endpoints, then Delete or relabel emits Event::Service.
+        let run_case = |relabel_instead_of_delete: bool| {
+            let (store, route, route_key) = mk_store_and_route();
+
+            reconcile_endpointslice_inner(&mk_slice("backend-eps", "backend", "10.0.0.2"), &store)
+                .unwrap();
             reconcile_l4_route_inner(route.as_ref(), &store).unwrap();
             assert!(store.tcp_routes.get(&route_key).unwrap().parent_refs[0].resolved_refs);
 
-            // 4. Subscribe now, then deliver the final slice Delete or relabel.
             let (_, mut events) = store.subscribe_sequenced_events();
             if relabel_instead_of_delete {
                 reconcile_endpointslice_inner(
@@ -3909,7 +4216,6 @@ mod tests {
                 "Event::Service must requeue TCPRoute (relabel={relabel_instead_of_delete}): {woken:?}"
             );
 
-            // 5. Re-reconciling the woken route flips ResolvedRefs=False (BackendNotFound).
             reconcile_l4_route_inner(route.as_ref(), &store).unwrap();
             let stored = store.tcp_routes.get(&route_key).unwrap();
             assert!(!stored.parent_refs[0].resolved_refs);
@@ -3921,6 +4227,68 @@ mod tests {
 
         run_case(false);
         run_case(true);
+    }
+
+    /// `service_published_ports` must stay in exact sync with `store.endpoints`
+    /// across slice updates, anonymous updates, and clears, and republishing a
+    /// Service with no slices or published ports must skip recomputation.
+    #[test]
+    fn service_published_ports_tracks_updates_and_skips_empty_republish() {
+        let store = ConfigStore::new();
+        let svc_key = ("apps".to_string(), "svc".to_string());
+        let mk_eps = |port: u16, addr: &str| {
+            BTreeMap::from([(
+                port,
+                vec![BackendEndpoint {
+                    address: addr.to_string(),
+                    port: u32::from(port),
+                }],
+            )])
+        };
+
+        AFTER_ENDPOINT_SNAPSHOT.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|| {
+                panic!("republish_service_endpoints with no slices/ports must not recompute");
+            }));
+        });
+        assert!(!store.republish_service_endpoints("apps", "svc", Some("uid-1")));
+        AFTER_ENDPOINT_SNAPSHOT.with(|slot| {
+            assert!(slot.borrow_mut().take().is_some());
+        });
+        assert!(!store.service_published_ports.contains_key(&svc_key));
+
+        assert!(store.update_endpointslice(
+            "apps",
+            "slice-1",
+            "svc",
+            Some("uid-1".into()),
+            vec![],
+            mk_eps(8080, "10.0.0.1"),
+        ));
+        assert_eq!(
+            store.service_published_ports.get(&svc_key).as_deref(),
+            Some(&BTreeSet::from([8080]))
+        );
+
+        assert!(store.set_anonymous_service_endpoints("apps", "svc", mk_eps(9090, "10.0.0.2")));
+        assert_eq!(
+            store.service_published_ports.get(&svc_key).as_deref(),
+            Some(&BTreeSet::from([8080, 9090]))
+        );
+
+        assert!(store.set_anonymous_service_endpoints(
+            "apps",
+            "svc",
+            BTreeMap::from([(9090u16, vec![])]),
+        ));
+        assert_eq!(
+            store.service_published_ports.get(&svc_key).as_deref(),
+            Some(&BTreeSet::from([8080]))
+        );
+
+        assert!(store.clear_published_service_endpoints("apps", "svc"));
+        assert!(!store.service_published_ports.contains_key(&svc_key));
+        assert!(store.endpoints.is_empty());
     }
 
     /// Duplicate delivery of an identical slice (even with unsorted/duplicate
@@ -3947,6 +4315,7 @@ mod tests {
             "apps",
             "slice-1",
             "svc",
+            None,
             vec!["pod-b".into(), "pod-a".into()],
             eps_first,
         ));
@@ -3979,6 +4348,7 @@ mod tests {
             "apps",
             "slice-1",
             "svc",
+            None,
             vec!["pod-a".into(), "pod-b".into(), "pod-a".into()],
             eps_dup,
         ));

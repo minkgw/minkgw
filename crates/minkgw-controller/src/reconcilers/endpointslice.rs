@@ -7,7 +7,7 @@
 //! Uses the `kubernetes.io/service-name` label to identify the owning Service.
 
 use super::{ReconcileContext, ReconcileError};
-use crate::store::{ConfigStore, ServiceKey};
+use crate::store::ConfigStore;
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::runtime::controller::Action;
 use minkgw_types::BackendEndpoint;
@@ -98,35 +98,21 @@ pub fn reconcile_endpointslice_inner(
     }
 
     if !slice_name.is_empty() {
+        let owner_service_uid = eps.metadata.owner_references.as_deref().and_then(|refs| {
+            refs.iter()
+                .find(|r| r.kind == "Service" && r.name == service_name && !r.uid.is_empty())
+                .map(|r| r.uid.clone())
+        });
         store.update_endpointslice(
             namespace,
             slice_name,
             &service_name,
+            owner_service_uid,
             ready_pods,
             port_endpoints,
         );
-    } else {
-        let mut changed = false;
-        for (port_number, endpoints) in port_endpoints {
-            let service_key = ServiceKey {
-                namespace: namespace.to_string(),
-                name: service_name.clone(),
-                port: port_number,
-            };
-            if endpoints.is_empty() {
-                changed |= store.endpoints.remove(&service_key).is_some();
-            } else if store
-                .endpoints
-                .get(&service_key)
-                .is_none_or(|existing| *existing != endpoints)
-            {
-                store.endpoints.insert(service_key, endpoints);
-                changed = true;
-            }
-        }
-        if changed {
-            store.notify_change();
-        }
+    } else if store.set_anonymous_service_endpoints(namespace, &service_name, port_endpoints) {
+        store.notify_change();
     }
     Ok(())
 }
@@ -143,7 +129,7 @@ pub async fn reconcile_endpointslice(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::ConfigStore;
+    use crate::store::{ConfigStore, ServiceKey};
     use k8s_openapi::api::discovery::v1::{
         Endpoint, EndpointConditions, EndpointPort, EndpointSlice,
     };
