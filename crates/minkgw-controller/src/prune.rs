@@ -24,6 +24,10 @@ std::thread_local! {
     /// after snapshotting `stale_svcs` and before revalidating/forgetting.
     static BEFORE_SERVICE_PRUNE_EVICT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Optional one-shot hook run inside `PruneReaders::prune_with_lkg_ns`
+    /// after snapshotting `live_eps` and before scanning/evicting EndpointSlices.
+    static BEFORE_ENDPOINTSLICE_PRUNE_EVICT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Reflector stores for every kind the prune task reconciles against.
@@ -292,6 +296,12 @@ impl PruneReaders {
         }
         if self.endpoint_slice_ready.is_ready() {
             let live_eps = live_names(&self.endpoint_slices);
+            #[cfg(test)]
+            if let Some(hook) =
+                BEFORE_ENDPOINTSLICE_PRUNE_EVICT.with(|slot| slot.borrow_mut().take())
+            {
+                hook();
+            }
             let stale_slices: Vec<(String, String)> = store
                 .endpointslice_service
                 .iter()
@@ -299,7 +309,12 @@ impl PruneReaders {
                 .map(|entry| entry.key().clone())
                 .collect();
             for (ns, slice_name) in stale_slices {
-                if store.evict_endpointslice(&ns, &slice_name) {
+                let obj_ref =
+                    kube::runtime::reflector::ObjectRef::<EndpointSlice>::new(&slice_name)
+                        .within(&ns);
+                if store.evict_endpointslice_if_absent(&ns, &slice_name, || {
+                    self.endpoint_slices.get(&obj_ref).is_none()
+                }) {
                     pruned += 1;
                     log::info!("pruned stale EndpointSlice {ns}/{slice_name} from store");
                 }
@@ -2477,24 +2492,18 @@ mod tests {
         crate::reconcilers::service::reconcile_service_inner(&old_svc, &store).unwrap();
 
         let readers = writers.prune_readers(&syncs);
+        let mut svc_writer = writers.service;
         let store_for_hook = Arc::clone(&store);
         let api_svc_for_hook = api_svc.clone();
         let api_slice_for_hook = api_slice.clone();
         let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let hook_ran_flag = Arc::clone(&hook_ran);
-        // SAFETY: `writers.service` outlives `readers.prune(&store)` on this thread,
-        // `readers` holds only an `Arc`-backed `Store` reader (not a reference to `writers.service`),
-        // and the hook is taken and dropped inside `readers.prune` before `writers.service` is used again.
-        let writer_ptr: *mut crate::test_support::TestReflectorWriter<Service> =
-            &mut writers.service;
         BEFORE_SERVICE_PRUNE_EVICT.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move || {
                 hook_ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 // Deliver Apply(apps/api) and reconcile Service + EndpointSlice between
                 // prune's snapshot and its per-Service forget_if_absent check.
-                unsafe {
-                    (*writer_ptr).apply_watcher_event(&Event::Apply(api_svc_for_hook.clone()));
-                }
+                svc_writer.apply_watcher_event(&Event::Apply(api_svc_for_hook.clone()));
                 crate::reconcilers::service::reconcile_service_inner(
                     &api_svc_for_hook,
                     &store_for_hook,
@@ -2525,6 +2534,117 @@ mod tests {
             Some(&ServiceEndpointState::Live(Some("uid-new".into())))
         );
         assert!(store.service_port_map.contains_key(&ep_key));
+        assert!(store.endpoints.contains_key(&ep_key));
+    }
+
+    #[test]
+    fn prune_revalidates_endpointslice_absence_when_apply_races_after_snapshot() {
+        use crate::store::ServiceKey;
+        use k8s_openapi::api::core::v1::{ObjectReference, ServicePort, ServiceSpec};
+        use k8s_openapi::api::discovery::v1::{
+            Endpoint, EndpointConditions, EndpointPort, EndpointSlice,
+        };
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+        use kube::runtime::watcher::Event;
+        use std::collections::BTreeMap;
+
+        let store = Arc::new(ConfigStore::new());
+        let (mut writers, syncs) = TestWriters::new();
+        writers.mark_all_ready();
+
+        let api_svc = Service {
+            metadata: ObjectMeta {
+                name: Some("api".into()),
+                namespace: Some("apps".into()),
+                uid: Some("uid-api".into()),
+                ..Default::default()
+            },
+            spec: Some(ServiceSpec {
+                ports: Some(vec![ServicePort {
+                    port: 8080,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        mark_writer_ready(&mut writers.service, std::slice::from_ref(&api_svc));
+        crate::reconcilers::service::reconcile_service_inner(&api_svc, &store).unwrap();
+        // Initial EndpointSlice snapshot omits apps/api-eps.
+        mark_writer_ready(&mut writers.endpoint_slice, &[]);
+
+        let api_slice = EndpointSlice {
+            metadata: ObjectMeta {
+                name: Some("api-eps".into()),
+                namespace: Some("apps".into()),
+                labels: Some(BTreeMap::from([(
+                    "kubernetes.io/service-name".into(),
+                    "api".into(),
+                )])),
+                ..Default::default()
+            },
+            address_type: "IPv4".into(),
+            ports: Some(vec![EndpointPort {
+                port: Some(8080),
+                ..Default::default()
+            }]),
+            endpoints: Some(vec![Endpoint {
+                addresses: vec!["10.0.0.42".into()],
+                conditions: Some(EndpointConditions {
+                    ready: Some(true),
+                    ..Default::default()
+                }),
+                target_ref: Some(ObjectReference {
+                    kind: Some("Pod".into()),
+                    name: Some("pod-1".into()),
+                    namespace: Some("apps".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+        };
+
+        let readers = writers.prune_readers(&syncs);
+        let mut eps_writer = writers.endpoint_slice;
+        let store_for_hook = Arc::clone(&store);
+        let api_slice_for_hook = api_slice.clone();
+        let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_ran_flag = Arc::clone(&hook_ran);
+        BEFORE_ENDPOINTSLICE_PRUNE_EVICT.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                hook_ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                // Deliver Apply(apps/api-eps) and reconcile it between prune's
+                // live_eps snapshot and its per-slice evict_endpointslice_if_absent check.
+                eps_writer.apply_watcher_event(&Event::Apply(api_slice_for_hook.clone()));
+                crate::reconcilers::endpointslice::reconcile_endpointslice_inner(
+                    &api_slice_for_hook,
+                    &store_for_hook,
+                )
+                .unwrap();
+            }));
+        });
+
+        let pruned = readers.prune(&store);
+        BEFORE_ENDPOINTSLICE_PRUNE_EVICT.with(|slot| {
+            let _ = slot.borrow_mut().take();
+        });
+        assert!(hook_ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(pruned, 0);
+        let slice_key = ("apps".to_string(), "api-eps".to_string());
+        let svc_key = ("apps".to_string(), "api".to_string());
+        let ep_key = ServiceKey {
+            namespace: "apps".into(),
+            name: "api".into(),
+            port: 8080,
+        };
+        assert!(store.endpointslice_service.contains_key(&slice_key));
+        assert_eq!(
+            store
+                .service_ready_pods
+                .get(&svc_key)
+                .and_then(|m| m.get("api-eps").cloned()),
+            Some(vec!["pod-1".to_string()])
+        );
         assert!(store.endpoints.contains_key(&ep_key));
     }
 }

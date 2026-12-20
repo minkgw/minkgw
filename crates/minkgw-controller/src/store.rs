@@ -1192,12 +1192,21 @@ impl ConfigStore {
         (changed, had_endpoints != has_endpoints)
     }
 
-    /// Evict ready pod tracking and endpoint contributions for a deleted,
-    /// unlabelled, or pruned EndpointSlice using `endpointslice_service`.
-    pub fn evict_endpointslice(&self, namespace: &str, slice_name: &str) -> bool {
+    /// Evict ready pod tracking and endpoint contributions for an EndpointSlice
+    /// if `is_absent` holds under `endpoint_lock` (preventing a prune TOCTOU
+    /// race against a concurrent `update_endpointslice`).
+    pub(crate) fn evict_endpointslice_if_absent<F: FnOnce() -> bool>(
+        &self,
+        namespace: &str,
+        slice_name: &str,
+        is_absent: F,
+    ) -> bool {
         let slice_key = (namespace.to_string(), slice_name.to_string());
         let (pods_removed, slice_removed, endpoints_changed, transitions) = {
             let guard = self.endpoint_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !is_absent() {
+                return false;
+            }
             let Some((_, svc_key)) = self.endpointslice_service.remove(&slice_key) else {
                 return false;
             };
@@ -1217,6 +1226,12 @@ impl ConfigStore {
         }
         self.emit_endpoint_transitions(transitions);
         pods_removed || slice_removed || endpoints_changed
+    }
+
+    /// Evict ready pod tracking and endpoint contributions for a deleted,
+    /// unlabelled, or pruned EndpointSlice using `endpointslice_service`.
+    pub fn evict_endpointslice(&self, namespace: &str, slice_name: &str) -> bool {
+        self.evict_endpointslice_if_absent(namespace, slice_name, || true)
     }
 
     /// Update ready pod membership and endpoint contributions for an EndpointSlice,

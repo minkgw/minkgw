@@ -90,6 +90,8 @@ pub fn reconcile_service_inner(svc: &Service, store: &ConfigStore) -> Result<(),
                 store
                     .service_port_names
                     .insert(key.clone(), port_name.clone());
+            } else {
+                store.service_port_names.remove(&key);
             }
 
             current_keys.push(key);
@@ -922,5 +924,57 @@ mod tests {
             );
             assert_eq!(addrs(), vec!["10.0.0.2", "10.0.0.7", "10.0.0.9"]);
         }
+    }
+
+    #[test]
+    fn reconcile_service_clears_port_name_when_port_becomes_unnamed() {
+        let store = ConfigStore::new();
+        let make_svc = |port_name: Option<&str>| Service {
+            metadata: ObjectMeta {
+                name: Some("api".into()),
+                namespace: Some("apps".into()),
+                uid: Some("uid-api".into()),
+                ..Default::default()
+            },
+            spec: Some(ServiceSpec {
+                ports: Some(vec![ServicePort {
+                    name: port_name.map(str::to_string),
+                    port: 443,
+                    target_port: Some(IntOrString::Int(8443)),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let key = ServiceKey {
+            namespace: "apps".into(),
+            name: "api".into(),
+            port: 443,
+        };
+
+        reconcile_service_inner(&make_svc(Some("https")), &store).unwrap();
+        assert_eq!(
+            store.service_port_names.get(&key).as_deref(),
+            Some(&"https".to_string())
+        );
+
+        let (_, mut events) = store.subscribe_sequenced_events();
+        reconcile_service_inner(&make_svc(None), &store).unwrap();
+        assert!(
+            !store.service_port_names.contains_key(&key),
+            "port becoming unnamed must clear stale service_port_names entry"
+        );
+        let mut emitted = Vec::new();
+        while let Ok((_, ev)) = events.try_recv() {
+            emitted.push(ev);
+        }
+        assert!(
+            emitted.contains(&Event::Service(NamespacedName {
+                namespace: "apps".into(),
+                name: "api".into(),
+            })),
+            "named-to-unnamed port change must emit Event::Service: {emitted:?}"
+        );
     }
 }
