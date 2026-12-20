@@ -457,7 +457,8 @@ impl World {
     }
 
     /// HTTPS listener TLS Secret world: Gateway referencing `infra/tls-cert`
-    /// with edits rotating valid ↔ mismatched private key.
+    /// with edits covering malformed key (`InvalidCertificateRef`), mismatched
+    /// key (valid PKCS#8 data rotation), and valid key recovery.
     pub(crate) fn tls_secret() -> Self {
         Self {
             kinds: vec![Kind::Gateway, Kind::Secret],
@@ -467,7 +468,11 @@ impl World {
             ]),
             edits: BTreeMap::from([
                 (
-                    (tls_secret_key(), Arc::from(EDIT_SECRET_INVALID_KEY)),
+                    (tls_secret_key(), Arc::from(EDIT_SECRET_MALFORMED_KEY)),
+                    json!({"data": {"tls.key": b64("not-a-valid-pem-key")}}),
+                ),
+                (
+                    (tls_secret_key(), Arc::from(EDIT_SECRET_MISMATCHED_KEY)),
                     json!({"data": {"tls.key": b64(crate::test_support::MISMATCHED_KEY_PEM)}}),
                 ),
                 (
@@ -478,7 +483,8 @@ impl World {
             actions: vec![
                 UserAction::create(tls_secret_key()),
                 UserAction::delete(tls_secret_key()),
-                UserAction::edit(tls_secret_key(), EDIT_SECRET_INVALID_KEY),
+                UserAction::edit(tls_secret_key(), EDIT_SECRET_MALFORMED_KEY),
+                UserAction::edit(tls_secret_key(), EDIT_SECRET_MISMATCHED_KEY),
                 UserAction::edit(tls_secret_key(), EDIT_SECRET_VALID_KEY),
             ],
         }
@@ -616,7 +622,8 @@ impl World {
     }
 }
 
-pub(crate) const EDIT_SECRET_INVALID_KEY: &str = "secret-invalid-key";
+pub(crate) const EDIT_SECRET_MALFORMED_KEY: &str = "secret-malformed-key";
+pub(crate) const EDIT_SECRET_MISMATCHED_KEY: &str = "secret-mismatched-key";
 pub(crate) const EDIT_SECRET_VALID_KEY: &str = "secret-valid-key";
 pub(crate) const EDIT_CA_CM_EMPTY: &str = "ca-cm-empty";
 pub(crate) const EDIT_CA_CM_VALID: &str = "ca-cm-valid";
@@ -686,7 +693,7 @@ pub(crate) fn tls_secret_object(valid_key: bool) -> Value {
     let key_pem = if valid_key {
         crate::reconcilers::gateway::tests::TEST_KEY_PEM
     } else {
-        crate::test_support::MISMATCHED_KEY_PEM
+        "not-a-valid-pem-key"
     };
     json!({
         "apiVersion": "v1", "kind": "Secret",

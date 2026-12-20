@@ -41,3 +41,17 @@ jobs:
         run: >-
           cargo test --locked --release -p minkgw-controller --lib --
           esr_model:: --ignored --nocapture --test-threads=1
+
+      - name: Run budget-2 selected scenario sweeps
+        env:
+          MODEL_BUDGET: "2"
+        run: >-
+          cargo test --locked --release -p minkgw-controller --lib --
+          esr_model::scenarios::converges_http_route_hostname_intersection
+          esr_model::scenarios::converges_two_parent_http_route
+          esr_model::scenarios::converges_reference_grant_cross_namespace
+          esr_model::scenarios::converges_listener_set
+          esr_model::scenarios::converges_tls_listener_secret_lifecycle
+          esr_model::scenarios::converges_namespace_label_selector
+          esr_model::scenarios::converges_policy_gateway_class_configmap_and_lkg
+          --exact --nocapture --test-threads=1

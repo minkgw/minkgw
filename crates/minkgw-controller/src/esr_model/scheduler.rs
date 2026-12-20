@@ -112,6 +112,10 @@ pub(crate) struct Sim {
     pub(crate) allowed_faults: Vec<Step>,
     pub(crate) managed_classes: BTreeSet<String>,
     pub(crate) recovery_evidence: BTreeSet<ObjKey>,
+    pub(crate) initial_policy_inputs: BTreeSet<(Kind, Key)>,
+    pub(crate) settled_policy_inputs: BTreeSet<(Kind, Key)>,
+    pub(crate) initial_gateway_classes: BTreeSet<Key>,
+    pub(crate) settled_initial_gateway_classes: BTreeSet<Key>,
     pub(crate) initial_gateways: BTreeSet<Key>,
     pub(crate) initial_listener_sets: BTreeSet<Key>,
     /// Per kind, the events of the initial LIST not yet delivered (no entry
@@ -124,6 +128,13 @@ pub(crate) struct Sim {
     pub(crate) seed_secrets: Vec<k8s_openapi::api::core::v1::Secret>,
     /// Stage 0.5 deleted-class LKG synthesis already ran (or is not needed).
     pub(crate) synthesized_lkg_classes: bool,
+    /// Stage 0.5 completed (initial GatewayClasses settled after Stage 0 and
+    /// deleted-class LKG synthesis ran).
+    pub(crate) stage05_done: bool,
+    /// Pending `GatewayClass` bus events snapshot right after Stage 0 completed.
+    pub(crate) gc_pending_before_stage05: usize,
+    /// Pending `Gateway` bus events snapshot right after Stage 0.5 completed.
+    pub(crate) gw_pending_before_stage1: usize,
 }
 
 fn fresh_store(has_gateway_class_kind: bool) -> ConfigStore {
@@ -186,6 +197,7 @@ impl Sim {
                 *seen = (*seen).max(n);
             }
         }
+        let mut initial_gateway_classes = BTreeSet::new();
         let mut initial_gateways = BTreeSet::new();
         let mut initial_listener_sets = BTreeSet::new();
         let mut listing = BTreeMap::new();
@@ -193,7 +205,9 @@ impl Sim {
             if let Some(kind) = Kind::of_resource(&key.0)
                 && world.kinds.contains(&kind)
             {
-                if kind == Kind::Gateway {
+                if kind == Kind::GatewayClass {
+                    initial_gateway_classes.insert((key.1.clone(), key.2.clone()));
+                } else if kind == Kind::Gateway {
                     initial_gateways.insert((key.1.clone(), key.2.clone()));
                 } else if kind == Kind::ListenerSet {
                     initial_listener_sets.insert((key.1.clone(), key.2.clone()));
@@ -210,14 +224,26 @@ impl Sim {
         if gate_parents && !objects.is_empty() {
             store.enable_parent_sync_gate();
         }
+        let mut initial_policy_inputs = BTreeSet::new();
         if world.kinds.contains(&Kind::GatewayClass)
             && (listing.contains_key(&Kind::ConfigMap) || listing.contains_key(&Kind::Secret))
         {
             store.enable_policy_sync_gate();
+            for key in objects.keys() {
+                if let Some(kind @ (Kind::ConfigMap | Kind::Secret)) = Kind::of_resource(&key.0)
+                    && world.kinds.contains(&kind)
+                {
+                    initial_policy_inputs.insert((kind, (key.1.clone(), key.2.clone())));
+                }
+            }
         }
         let synthesized_lkg_classes = !(world.kinds.contains(&Kind::GatewayClass)
             && world.kinds.contains(&Kind::Secret)
             && listing.contains_key(&Kind::Secret));
+        let stage05_done = !(world.kinds.contains(&Kind::GatewayClass)
+            && (!store.policy_inputs_synced()
+                || !initial_gateway_classes.is_empty()
+                || !synthesized_lkg_classes));
         let tap = store.events.subscribe();
         Self {
             kinds: world.kinds.iter().map(|&k| (k, new_model(k))).collect(),
@@ -231,6 +257,10 @@ impl Sim {
             allowed_faults: Vec::new(),
             managed_classes: BTreeSet::from(["minkgw".to_string()]),
             recovery_evidence: BTreeSet::new(),
+            initial_policy_inputs,
+            settled_policy_inputs: BTreeSet::new(),
+            initial_gateway_classes,
+            settled_initial_gateway_classes: BTreeSet::new(),
             initial_gateways,
             initial_listener_sets,
             listing,
@@ -238,6 +268,9 @@ impl Sim {
             settled_initial_listener_sets: BTreeSet::new(),
             seed_secrets: Vec::new(),
             synthesized_lkg_classes,
+            stage05_done,
+            gc_pending_before_stage05: 0,
+            gw_pending_before_stage1: 0,
         }
     }
 
@@ -312,6 +345,10 @@ impl Sim {
             allowed_faults: self.allowed_faults.clone(),
             managed_classes: self.managed_classes.clone(),
             recovery_evidence: self.recovery_evidence.clone(),
+            initial_policy_inputs: self.initial_policy_inputs.clone(),
+            settled_policy_inputs: self.settled_policy_inputs.clone(),
+            initial_gateway_classes: self.initial_gateway_classes.clone(),
+            settled_initial_gateway_classes: self.settled_initial_gateway_classes.clone(),
             initial_gateways: self.initial_gateways.clone(),
             initial_listener_sets: self.initial_listener_sets.clone(),
             listing: self.listing.clone(),
@@ -319,6 +356,9 @@ impl Sim {
             settled_initial_listener_sets: self.settled_initial_listener_sets.clone(),
             seed_secrets: self.seed_secrets.clone(),
             synthesized_lkg_classes: self.synthesized_lkg_classes,
+            stage05_done: self.stage05_done,
+            gc_pending_before_stage05: self.gc_pending_before_stage05,
+            gw_pending_before_stage1: self.gw_pending_before_stage1,
         }
     }
 
@@ -511,13 +551,17 @@ impl Sim {
         self.initial_gw_watch_remaining().hash(&mut h);
         self.initial_ls_watch_remaining().hash(&mut h);
         // Initial LISTs matter to `Prune`, Stage 0 policy sync, and Stage 0.5 LKG synthesis.
-        if self.fault_budget > 0
-            || !self.store.policy_inputs_synced()
-            || !self.synthesized_lkg_classes
-        {
+        if self.fault_budget > 0 || !self.store.policy_inputs_synced() || !self.stage05_done {
             self.listing.hash(&mut h);
         }
         self.synthesized_lkg_classes.hash(&mut h);
+        self.stage05_done.hash(&mut h);
+        self.gc_pending_before_stage05.hash(&mut h);
+        self.gw_pending_before_stage1.hash(&mut h);
+        self.initial_policy_inputs.hash(&mut h);
+        self.settled_policy_inputs.hash(&mut h);
+        self.initial_gateway_classes.hash(&mut h);
+        self.settled_initial_gateway_classes.hash(&mut h);
         self.initial_gateways.hash(&mut h);
         self.settled_initial_gateways.hash(&mut h);
         self.initial_listener_sets.hash(&mut h);
@@ -547,6 +591,9 @@ impl Sim {
 
     fn can_sync_parents(&self) -> bool {
         !self.store.parents_synced()
+            && self.store.policy_inputs_synced()
+            && self.stage05_done
+            && self.gw_pending_before_stage1 == 0
             && self.initial_gw_watch_remaining() == 0
             && self.initial_ls_watch_remaining() == 0
             && self.initial_gateways.iter().all(|k| {
@@ -867,34 +914,48 @@ impl Sim {
                 }
                 let store = Arc::clone(&self.store);
                 self.kind_mut(*kind).deliver(short, obj, &store);
-                if matches!(kind, Kind::ConfigMap | Kind::Secret)
-                    && !self.listing.contains_key(&Kind::ConfigMap)
-                    && !self.listing.contains_key(&Kind::Secret)
-                    && !self.store.policy_inputs_synced()
-                {
-                    self.store.mark_policy_inputs_synced();
-                }
-                if !self.synthesized_lkg_classes
-                    && self.store.policy_inputs_synced()
-                    && !self.listing.contains_key(&Kind::GatewayClass)
-                {
-                    self.synthesized_lkg_classes = true;
-                    let live_gc_names: std::collections::HashSet<String> = self
-                        .cached_of::<GatewayClass>(Kind::GatewayClass)
-                        .into_iter()
-                        .filter_map(|gc| gc.metadata.name.clone())
-                        .collect();
-                    let lkg_ns = crate::tls_policy::controller_namespace();
-                    crate::reconcilers::gateway_class::synthesize_deleted_class_lkg_states(
-                        &self.store,
-                        &live_gc_names,
-                        &lkg_ns,
-                    );
-                }
             }
             Step::Bus(kind) => {
                 let store = Arc::clone(&self.store);
                 self.kind_mut(*kind).bus(&store);
+                match kind {
+                    Kind::GatewayClass => {
+                        if self.gc_pending_before_stage05 > 0 {
+                            let queued: Vec<Key> = self
+                                .sched(Kind::GatewayClass)
+                                .queue
+                                .iter()
+                                .cloned()
+                                .collect();
+                            for k in queued {
+                                self.settled_initial_gateway_classes.remove(&k);
+                            }
+                            self.gc_pending_before_stage05 -= 1;
+                        }
+                    }
+                    Kind::Gateway => {
+                        if self.gw_pending_before_stage1 > 0 {
+                            let queued: Vec<Key> =
+                                self.sched(Kind::Gateway).queue.iter().cloned().collect();
+                            for k in queued {
+                                self.settled_initial_gateways.remove(&k);
+                            }
+                            self.gw_pending_before_stage1 -= 1;
+                        }
+                    }
+                    Kind::ListenerSet => {
+                        let queued: Vec<Key> = self
+                            .sched(Kind::ListenerSet)
+                            .queue
+                            .iter()
+                            .cloned()
+                            .collect();
+                        for k in queued {
+                            self.settled_initial_listener_sets.remove(&k);
+                        }
+                    }
+                    _ => {}
+                }
             }
             Step::Timer(kind, key) => {
                 let sched = self.sched_mut(*kind);
@@ -923,19 +984,103 @@ impl Sim {
                     }
                     Some(result) => self.settle(*kind, key.clone(), result),
                 };
-                if *kind == Kind::Gateway && settled && self.initial_gateways.contains(key) {
-                    self.settled_initial_gateways.insert(key.clone());
-                } else if *kind == Kind::ListenerSet
-                    && settled
-                    && self.initial_listener_sets.contains(key)
-                {
-                    self.settled_initial_listener_sets.insert(key.clone());
+                if settled {
+                    match kind {
+                        Kind::ConfigMap | Kind::Secret
+                            if !self.store.policy_inputs_synced()
+                                && self.initial_policy_inputs.contains(&(*kind, key.clone())) =>
+                        {
+                            self.settled_policy_inputs.insert((*kind, key.clone()));
+                        }
+                        Kind::GatewayClass
+                            if self.store.policy_inputs_synced()
+                                && self.gc_pending_before_stage05 == 0
+                                && self.initial_gateway_classes.contains(key) =>
+                        {
+                            self.settled_initial_gateway_classes.insert(key.clone());
+                        }
+                        Kind::Gateway
+                            if self.stage05_done
+                                && self.gw_pending_before_stage1 == 0
+                                && self.initial_gateways.contains(key) =>
+                        {
+                            self.settled_initial_gateways.insert(key.clone());
+                        }
+                        Kind::ListenerSet
+                            if self.stage05_done
+                                && self.gw_pending_before_stage1 == 0
+                                && self.initial_listener_sets.contains(key) =>
+                        {
+                            self.settled_initial_listener_sets.insert(key.clone());
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
+        self.drain_tap();
+        self.advance_startup_stages();
+    }
+
+    fn drain_tap(&mut self) {
         while let Ok((_, event)) = self.tap.try_recv() {
             for model in self.kinds.values_mut().filter(|m| m.subscribed()) {
                 model.sched_mut().pending.push_back(event.clone());
+            }
+        }
+    }
+
+    fn advance_startup_stages(&mut self) {
+        // Stage 0 -> 0.5: wait for initial ConfigMap/Secret LISTs AND reconciles.
+        if !self.store.policy_inputs_synced()
+            && !self.listing.contains_key(&Kind::ConfigMap)
+            && !self.listing.contains_key(&Kind::Secret)
+            && self.initial_policy_inputs.iter().all(|(k, key)| {
+                self.settled_policy_inputs.contains(&(*k, key.clone()))
+                    || !self.kind(*k).is_cached(key)
+            })
+        {
+            self.store.mark_policy_inputs_synced();
+            self.drain_tap();
+            self.initial_policy_inputs.clear();
+            self.settled_policy_inputs.clear();
+            if self.kinds.contains_key(&Kind::GatewayClass) {
+                self.gc_pending_before_stage05 = self.sched(Kind::GatewayClass).pending.len();
+            }
+        }
+
+        // Stage 0.5 -> 1: wait for Stage 0 events to reach GatewayClass and
+        // initial GatewayClasses to settle, then synthesize deleted-class LKG
+        // states before allowing Stage 1 Gateways to settle.
+        if !self.stage05_done
+            && self.store.policy_inputs_synced()
+            && !self.listing.contains_key(&Kind::GatewayClass)
+            && self.gc_pending_before_stage05 == 0
+            && self.initial_gateway_classes.iter().all(|key| {
+                self.settled_initial_gateway_classes.contains(key)
+                    || !self.kind(Kind::GatewayClass).is_cached(key)
+            })
+        {
+            if !self.synthesized_lkg_classes {
+                self.synthesized_lkg_classes = true;
+                let live_gc_names: std::collections::HashSet<String> = self
+                    .cached_of::<GatewayClass>(Kind::GatewayClass)
+                    .into_iter()
+                    .filter_map(|gc| gc.metadata.name.clone())
+                    .collect();
+                let lkg_ns = crate::tls_policy::controller_namespace();
+                crate::reconcilers::gateway_class::synthesize_deleted_class_lkg_states(
+                    &self.store,
+                    &live_gc_names,
+                    &lkg_ns,
+                );
+                self.drain_tap();
+            }
+            self.stage05_done = true;
+            self.initial_gateway_classes.clear();
+            self.settled_initial_gateway_classes.clear();
+            if self.kinds.contains_key(&Kind::Gateway) {
+                self.gw_pending_before_stage1 = self.sched(Kind::Gateway).pending.len();
             }
         }
     }

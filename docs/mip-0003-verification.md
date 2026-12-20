@@ -374,7 +374,7 @@ A passing run means: for this world, this budget, and this model, every schedule
 | Tier | When | Scope | Wall-time budget | Status |
 |:---|:---|:---|:---|:---|
 | **Fast** | Every pull request, inside the existing `cargo test --workspace` step | Phase 1 3-kind settled & route-cleanup checks; 4-kind (`+EndpointSlice`) empty-cluster, spec-edit, cold-restart, and Gateway-delete checks; scoped `Prune`, `Fault`, and `Restart` checks; all mutations (#49, #51, #65, Gateway status, route cleanup); checker tests. | Under 30 s added, measured in CI's own configuration | Required from Phase 1 |
-| **Deep** | Nightly on `main`, optimised profile (`.github/workflows/esr-deep.yml`, `#[ignore]`) | Full 4-kind (`+EndpointSlice`) settled-world and shared-route sweeps; full fault-budget sweeps (`deep_converges_through_*`); Phase 2c/2d settled-world sweeps; selected scenarios at `MODEL_BUDGET=2`. | Under 15 minutes | Advisory until runtime is stable |
+| **Deep** | Nightly on `main`, optimised profile (`.github/workflows/esr-deep.yml`, `#[ignore]`) | Full 4-kind (`+EndpointSlice`) settled-world and shared-route sweeps; full fault-budget sweeps (`deep_converges_through_*`); Phase 2c/2d settled-world sweeps; selected Phase 2c/2d scenarios at `MODEL_BUDGET=2` (full 4-kind empty/settled budget-2 sweeps await Phase 4 state-space reduction). | Under 15 minutes | Advisory until runtime is stable |
 | **Replay** | Nightly, from Phase 5 | Selected traces against a real API server | To be measured | Advisory |
 
 The fast tier needs no new job, because the scenarios are ordinary `#[test]` functions in a job that is already required. Three properties of the existing workflow constrain it.

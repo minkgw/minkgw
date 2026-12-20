@@ -2520,12 +2520,12 @@ fn observable_detects_mutations_to_phase_2d_kinds() {
 #[test]
 fn converges_tls_listener_secret_lifecycle() {
     use super::world::{
-        EDIT_SECRET_INVALID_KEY, EDIT_SECRET_VALID_KEY, https_gateway_object, tls_secret_key,
-        tls_secret_object,
+        EDIT_SECRET_MALFORMED_KEY, EDIT_SECRET_MISMATCHED_KEY, EDIT_SECRET_VALID_KEY,
+        https_gateway_object, tls_secret_key, tls_secret_object,
     };
     let h = Harness::new();
 
-    // Settled valid Secret -> rotate to mismatched key or delete.
+    // Settled valid Secret -> rotate to malformed key (InvalidCertificateRef) or delete.
     let mut sim = settled_world_in(
         &h,
         World::tls_secret(),
@@ -2536,12 +2536,28 @@ fn converges_tls_listener_secret_lifecycle() {
         budget(1),
     );
     sim.allowed_actions = vec![
-        UserAction::edit(tls_secret_key(), EDIT_SECRET_INVALID_KEY),
+        UserAction::edit(tls_secret_key(), EDIT_SECRET_MALFORMED_KEY),
         UserAction::delete(tls_secret_key()),
     ];
     assert_converges(&check(sim, &h, MAX_STATES));
 
-    // Missing Secret -> create valid Secret; mismatched Secret -> rotate to valid key.
+    // Separate valid -> mismatched (parseable PKCS#8) data rotation check.
+    let mut mismatch_sim = settled_world_in(
+        &h,
+        World::tls_secret(),
+        &[
+            (gw_key(), https_gateway_object()),
+            (tls_secret_key(), tls_secret_object(true)),
+        ],
+        budget(1),
+    );
+    mismatch_sim.allowed_actions = vec![UserAction::edit(
+        tls_secret_key(),
+        EDIT_SECRET_MISMATCHED_KEY,
+    )];
+    assert_converges(&check(mismatch_sim, &h, MAX_STATES));
+
+    // Missing Secret -> create valid Secret; malformed Secret -> rotate to valid key.
     let mut missing_sim = settled_world_in(
         &h,
         World::tls_secret(),
@@ -2551,7 +2567,7 @@ fn converges_tls_listener_secret_lifecycle() {
     missing_sim.allowed_actions = vec![UserAction::create(tls_secret_key())];
     assert_converges(&check(missing_sim, &h, MAX_STATES));
 
-    let mut invalid_sim = settled_world_in(
+    let mut malformed_sim = settled_world_in(
         &h,
         World::tls_secret(),
         &[
@@ -2560,8 +2576,207 @@ fn converges_tls_listener_secret_lifecycle() {
         ],
         budget(1),
     );
-    invalid_sim.allowed_actions = vec![UserAction::edit(tls_secret_key(), EDIT_SECRET_VALID_KEY)];
-    assert_converges(&check(invalid_sim, &h, MAX_STATES));
+    malformed_sim.allowed_actions = vec![UserAction::edit(tls_secret_key(), EDIT_SECRET_VALID_KEY)];
+    assert_converges(&check(malformed_sim, &h, MAX_STATES));
+}
+
+/// Deterministic, timer-free trace proving a Secret edit to a malformed PEM key
+/// wakes the referencing HTTPS Gateway and drives `ResolvedRefs`:
+/// `True` -> `False (InvalidCertificateRef)` -> `True (ResolvedRefs)`.
+#[test]
+fn deterministic_tls_secret_malformed_rotation_updates_resolved_refs() {
+    use super::world::{
+        EDIT_SECRET_MALFORMED_KEY, EDIT_SECRET_VALID_KEY, https_gateway_object, tls_secret_key,
+        tls_secret_object,
+    };
+    let h = Harness::new();
+    let mut sim = settled_world_in(
+        &h,
+        World::tls_secret(),
+        &[
+            (gw_key(), https_gateway_object()),
+            (tls_secret_key(), tls_secret_object(true)),
+        ],
+        2,
+    );
+    let gw_short = (gw_key().1, gw_key().2);
+    let resolved_refs = |sim: &Sim| -> (String, String) {
+        let gw = &sim.cluster.objects[&gw_key()];
+        let listener = gw["status"]["listeners"]
+            .as_array()
+            .expect("Gateway status.listeners")
+            .iter()
+            .find(|l| l["name"] == "https")
+            .expect("https listener status");
+        let cond = listener["conditions"]
+            .as_array()
+            .expect("https listener conditions")
+            .iter()
+            .find(|c| c["type"] == "ResolvedRefs")
+            .expect("ResolvedRefs condition");
+        (
+            cond["status"].as_str().unwrap_or_default().to_string(),
+            cond["reason"].as_str().unwrap_or_default().to_string(),
+        )
+    };
+    let drain_secret_and_bus = |sim: &mut Sim| {
+        for _ in 0..100 {
+            let next = sim.enabled().into_iter().find(|s| {
+                matches!(
+                    s,
+                    Step::Watch(Kind::Secret) | Step::Reconcile(Kind::Secret, _) | Step::Bus(_)
+                )
+            });
+            let Some(step) = next else {
+                break;
+            };
+            sim.apply(&step, &h);
+        }
+    };
+
+    assert_eq!(resolved_refs(&sim).0, "True");
+
+    // Rotate to malformed key without firing any timer.
+    sim.apply(
+        &Step::User(UserAction::edit(
+            tls_secret_key(),
+            EDIT_SECRET_MALFORMED_KEY,
+        )),
+        &h,
+    );
+    drain_secret_and_bus(&mut sim);
+    assert!(
+        sim.sched(Kind::Gateway).queue.contains(&gw_short),
+        "malformed Secret edit must enqueue referencing Gateway without timers"
+    );
+    sim.apply(&Step::Reconcile(Kind::Gateway, gw_short.clone()), &h);
+    assert_eq!(
+        resolved_refs(&sim),
+        ("False".to_string(), "InvalidCertificateRef".to_string())
+    );
+    // Deliver the Gateway's own status-patch watch echo (no timers) so the
+    // reflector reflects `ResolvedRefs=False` before the recovery edit.
+    while sim.enabled().contains(&Step::Watch(Kind::Gateway)) {
+        sim.apply(&Step::Watch(Kind::Gateway), &h);
+    }
+
+    // Rotate back to valid key without firing any timer.
+    sim.apply(
+        &Step::User(UserAction::edit(tls_secret_key(), EDIT_SECRET_VALID_KEY)),
+        &h,
+    );
+    drain_secret_and_bus(&mut sim);
+    assert!(
+        sim.sched(Kind::Gateway).queue.contains(&gw_short),
+        "valid Secret recovery edit must enqueue referencing Gateway without timers"
+    );
+    sim.apply(&Step::Reconcile(Kind::Gateway, gw_short), &h);
+    assert_eq!(
+        resolved_refs(&sim),
+        ("True".to_string(), "ResolvedRefs".to_string())
+    );
+}
+
+/// Cold-start trace for Stage 0 -> 0.5 -> 1 ordering: no GatewayClass status or
+/// LKG Secret write before policy ConfigMap settles, and `Step::SyncParents`
+/// remains blocked through a pre-sync Gateway early return until the post-sync
+/// `GatewayClass` event reaches the Gateway and it reconciles again.
+#[test]
+fn policy_gate_cold_start_blocks_status_lkg_and_sync_parents_until_settled() {
+    use super::world::{
+        gc_key, lkg_secret_key, policy_cm_key, policy_config_map_object,
+        policy_gateway_class_object,
+    };
+    let h = Harness::new();
+    let lkg_ns = crate::tls_policy::controller_namespace();
+    let gc_short = (String::new(), "minkgw".to_string());
+    let gw_short = ("infra".to_string(), "gw".to_string());
+    let cm_key = policy_cm_key(&lkg_ns);
+    let cm_short = (cm_key.1.clone(), cm_key.2.clone());
+    let lkg_key = lkg_secret_key(&lkg_ns);
+    let gw_store_key = NamespacedName {
+        namespace: "infra".to_string(),
+        name: "gw".to_string(),
+    };
+
+    let mut cluster = Cluster::default();
+    cluster.put(gc_key(), policy_gateway_class_object(&lkg_ns));
+    cluster.put(gw_key(), gateway_object());
+    cluster.put(cm_key.clone(), policy_config_map_object(&lkg_ns, true));
+    let mut sim = Sim::starting_in(
+        Arc::new(World::policy_gateway_class()),
+        &cluster.objects,
+        0,
+        true,
+    );
+
+    // 1. Watch and reconcile GatewayClass before policy ConfigMap arrives.
+    sim.apply(&Step::Watch(Kind::GatewayClass), &h);
+    sim.apply(&Step::Reconcile(Kind::GatewayClass, gc_short.clone()), &h);
+    assert!(
+        sim.cluster.objects[&gc_key()].get("status").is_none(),
+        "GatewayClass must not write status before Stage 0 policy inputs sync"
+    );
+    assert!(
+        !sim.cluster.objects.contains_key(&lkg_key),
+        "LKG Secret must not be written before Stage 0 policy inputs sync"
+    );
+    assert!(!sim.store.policy_inputs_synced());
+    assert!(!sim.enabled().contains(&Step::SyncParents));
+
+    // 2. Watch and reconcile Gateway before sync (early return must NOT settle).
+    sim.apply(&Step::Watch(Kind::Gateway), &h);
+    sim.apply(&Step::Reconcile(Kind::Gateway, gw_short.clone()), &h);
+    assert!(sim.cluster.objects[&gw_key()].get("status").is_none());
+    assert!(!sim.store.gateways.contains_key(&gw_store_key));
+    assert!(!sim.enabled().contains(&Step::SyncParents));
+
+    // 3. Watch ConfigMap without reconciling it yet.
+    sim.apply(&Step::Watch(Kind::ConfigMap), &h);
+    assert!(!sim.store.policy_inputs_synced());
+    assert!(sim.cluster.objects[&gc_key()].get("status").is_none());
+    assert!(!sim.cluster.objects.contains_key(&lkg_key));
+    assert!(!sim.enabled().contains(&Step::SyncParents));
+
+    // 4. Reconcile ConfigMap -> Stage 0 completes, but Stage 0.5/1 remain open.
+    sim.apply(&Step::Reconcile(Kind::ConfigMap, cm_short), &h);
+    assert!(sim.store.policy_inputs_synced());
+    assert!(!sim.enabled().contains(&Step::SyncParents));
+
+    // 5. Drain GatewayClass bus events and reconcile GatewayClass -> status & LKG
+    //    are written, yet SyncParents must stay blocked until Gateway processes
+    //    the post-sync GatewayClass event.
+    while sim.enabled().contains(&Step::Bus(Kind::GatewayClass)) {
+        sim.apply(&Step::Bus(Kind::GatewayClass), &h);
+    }
+    sim.apply(&Step::Reconcile(Kind::GatewayClass, gc_short), &h);
+    let gc_status = sim.cluster.objects[&gc_key()]["status"]["conditions"]
+        .as_array()
+        .expect("GatewayClass status conditions after sync");
+    assert!(
+        gc_status
+            .iter()
+            .any(|c| c["type"] == "Accepted" && c["status"] == "True"),
+        "GatewayClass must become Accepted=True after policy inputs sync"
+    );
+    assert!(
+        sim.cluster.objects.contains_key(&lkg_key),
+        "LKG Secret must be persisted after policy GatewayClass reconciles post-sync"
+    );
+    assert!(!sim.enabled().contains(&Step::SyncParents));
+
+    // 6. Drain Gateway bus events -> Gateway is queued, SyncParents still blocked.
+    while sim.enabled().contains(&Step::Bus(Kind::Gateway)) {
+        sim.apply(&Step::Bus(Kind::Gateway), &h);
+    }
+    assert!(sim.sched(Kind::Gateway).queue.contains(&gw_short));
+    assert!(!sim.enabled().contains(&Step::SyncParents));
+
+    // 7. Reconcile Gateway -> now Gateway is stored, status written, and SyncParents enables.
+    sim.apply(&Step::Reconcile(Kind::Gateway, gw_short), &h);
+    assert!(sim.store.gateways.contains_key(&gw_store_key));
+    assert!(sim.cluster.objects[&gw_key()].get("status").is_some());
+    assert!(sim.enabled().contains(&Step::SyncParents));
 }
 
 #[test]
