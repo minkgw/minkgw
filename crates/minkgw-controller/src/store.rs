@@ -121,6 +121,10 @@ pub struct ConfigStore {
     /// Serializes `event_seq` allocation with `events` broadcast and
     /// subscription creation so delivery order matches sequence order.
     event_publish_lock: std::sync::Mutex<()>,
+    /// Striped per-Service locks serializing `reconcile_service_inner` against
+    /// `prune`'s absence check + `forget_if_absent`. Lock order: acquire
+    /// `service_locks` before `endpoint_lock`; drop both before publishing events.
+    service_locks: Box<[std::sync::Mutex<()>; 64]>,
     /// Serializes EndpointSlice mutations (`service_ready_pods`,
     /// `service_slice_endpoints`, `endpointslice_service`) and published
     /// `endpoints` updates across concurrent writers and `service::forget`.
@@ -308,12 +312,44 @@ impl ConfigStore {
             dirty: AtomicBool::new(true),
             event_seq: AtomicU64::new(0),
             event_publish_lock: std::sync::Mutex::new(()),
+            service_locks: Self::new_service_locks(),
             endpoint_lock: std::sync::Mutex::new(()),
             events: broadcast::channel(EVENT_CAPACITY).0,
             static_address_conflicts: DashMap::new(),
             service_replacements: DashMap::new(),
             status_watch_gate: DashMap::new(),
         }
+    }
+
+    fn new_service_locks() -> Box<[std::sync::Mutex<()>; 64]> {
+        let mut locks = Vec::with_capacity(64);
+        for _ in 0..64 {
+            locks.push(std::sync::Mutex::new(()));
+        }
+        // Always has length 64.
+        let boxed = locks.into_boxed_slice();
+        match boxed.try_into() {
+            Ok(arr) => arr,
+            Err(_) => unreachable!("service_locks length is always 64"),
+        }
+    }
+
+    /// Acquire the striped per-Service mutex for `(namespace, name)`.
+    /// Lock order: always acquire before `endpoint_lock`, and always drop
+    /// before emitting notifications or events.
+    pub(crate) fn lock_service(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> std::sync::MutexGuard<'_, ()> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        namespace.hash(&mut h);
+        name.hash(&mut h);
+        let idx = (h.finish() as usize) % self.service_locks.len();
+        self.service_locks[idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// Signal the compilation task that something changed.
@@ -1003,7 +1039,7 @@ impl ConfigStore {
             .collect()
     }
 
-    fn notify_dataplane_gateways(&self, svc_key: &(String, String)) {
+    pub(crate) fn notify_dataplane_gateways(&self, svc_key: &(String, String)) {
         for gw in self.gateways_for_dataplane_service(svc_key) {
             self.publish(Event::Programmed(gw));
         }
@@ -1391,43 +1427,56 @@ impl ConfigStore {
     /// Record a live Service's UID (clearing any `Deleted` marker) and rebuild
     /// published `store.endpoints` entries from compatible slices in
     /// `service_slice_endpoints` (clearing any stale ports from a prior UID).
+    /// Returns `(changed, wake_dataplane_gateways)` without emitting events so
+    /// callers holding a per-Service lock can notify after releasing it.
+    pub(crate) fn republish_service_endpoints_inner(
+        &self,
+        namespace: &str,
+        name: &str,
+        service_uid: Option<&str>,
+    ) -> (bool, bool) {
+        let svc_key = (namespace.to_string(), name.to_string());
+        let uid = service_uid.filter(|u| !u.is_empty()).map(str::to_string);
+        let guard = self.endpoint_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let new_state = ServiceEndpointState::Live(uid);
+        let prev_state = self
+            .service_endpoint_state
+            .insert(svc_key.clone(), new_state.clone());
+        let state_changed = prev_state.as_ref() != Some(&new_state);
+        let mut ports: BTreeSet<u16> = self
+            .service_published_ports
+            .get(&svc_key)
+            .map(|p| p.value().clone())
+            .unwrap_or_default();
+        if let Some(slices) = self.service_slice_endpoints.get(&svc_key) {
+            ports.extend(
+                slices
+                    .values()
+                    .flat_map(|slice| slice.ports.keys().copied()),
+            );
+        }
+        if ports.is_empty() {
+            return (false, false);
+        }
+        let (changed, flipped) = self.recompute_service_endpoints_locked(&svc_key, ports, &guard);
+        let has_endpoints = self.has_published_endpoints_locked(&svc_key, &guard);
+        (changed, flipped || (state_changed && has_endpoints))
+    }
+
+    /// Record a live Service's UID (clearing any `Deleted` marker), rebuild
+    /// published `store.endpoints` entries from compatible slices, and wake
+    /// dataplane Gateways if readiness flipped or `Live` state changed while
+    /// endpoints are already published.
     pub fn republish_service_endpoints(
         &self,
         namespace: &str,
         name: &str,
         service_uid: Option<&str>,
     ) -> bool {
-        let svc_key = (namespace.to_string(), name.to_string());
-        let uid = service_uid.filter(|u| !u.is_empty()).map(str::to_string);
-        let (changed, flipped, state_changed, has_endpoints) = {
-            let guard = self.endpoint_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let new_state = ServiceEndpointState::Live(uid);
-            let prev_state = self
-                .service_endpoint_state
-                .insert(svc_key.clone(), new_state.clone());
-            let state_changed = prev_state.as_ref() != Some(&new_state);
-            let mut ports: BTreeSet<u16> = self
-                .service_published_ports
-                .get(&svc_key)
-                .map(|p| p.value().clone())
-                .unwrap_or_default();
-            if let Some(slices) = self.service_slice_endpoints.get(&svc_key) {
-                ports.extend(
-                    slices
-                        .values()
-                        .flat_map(|slice| slice.ports.keys().copied()),
-                );
-            }
-            if ports.is_empty() {
-                return false;
-            }
-            let (changed, flipped) =
-                self.recompute_service_endpoints_locked(&svc_key, ports, &guard);
-            let has_endpoints = self.has_published_endpoints_locked(&svc_key, &guard);
-            (changed, flipped, state_changed, has_endpoints)
-        };
-        if flipped || (state_changed && has_endpoints) {
-            self.notify_dataplane_gateways(&svc_key);
+        let (changed, wake_dataplane) =
+            self.republish_service_endpoints_inner(namespace, name, service_uid);
+        if wake_dataplane {
+            self.notify_dataplane_gateways(&(namespace.to_string(), name.to_string()));
         }
         changed
     }
@@ -1786,6 +1835,7 @@ impl ConfigStore {
             dirty: AtomicBool::new(true),
             event_seq: AtomicU64::new(0),
             event_publish_lock: std::sync::Mutex::new(()),
+            service_locks: Self::new_service_locks(),
             endpoint_lock: std::sync::Mutex::new(()),
             events: broadcast::channel(64).0,
             static_address_conflicts: model_map(),
@@ -1843,6 +1893,7 @@ impl ConfigStore {
             dirty,
             event_seq: _,
             event_publish_lock: _,
+            service_locks: _,
             endpoint_lock: _,
             events: _,
             static_address_conflicts,
@@ -1898,6 +1949,7 @@ impl ConfigStore {
             dirty: AtomicBool::new(dirty.load(Ordering::Relaxed)),
             event_seq: AtomicU64::new(0),
             event_publish_lock: std::sync::Mutex::new(()),
+            service_locks: Self::new_service_locks(),
             endpoint_lock: std::sync::Mutex::new(()),
             events: broadcast::channel(64).0,
             static_address_conflicts: clone_model_map(static_address_conflicts),
@@ -1957,6 +2009,7 @@ impl ConfigStore {
             dirty,
             event_seq,
             event_publish_lock,
+            service_locks,
             endpoint_lock,
             events,
             static_address_conflicts,
@@ -1979,6 +2032,7 @@ impl ConfigStore {
             dirty,
             event_seq,
             event_publish_lock,
+            service_locks,
             endpoint_lock,
             events,
             status_watch_gate,
@@ -2256,6 +2310,7 @@ impl ConfigStore {
             dirty,
             event_seq,
             event_publish_lock,
+            service_locks,
             endpoint_lock,
             events,
             static_address_conflicts,
@@ -2273,6 +2328,7 @@ impl ConfigStore {
             dirty,
             event_seq,
             event_publish_lock,
+            service_locks,
             endpoint_lock,
             events,
         );

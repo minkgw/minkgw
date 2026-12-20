@@ -18,6 +18,14 @@ use crate::reconcilers::policy_common::remove_policy;
 use crate::registry::{ReflectorClosedError, ReflectorReady};
 use crate::store::{ConfigStore, NamespacedName, RouteKind, RouteState};
 
+#[cfg(test)]
+std::thread_local! {
+    /// Optional one-shot hook run inside `PruneReaders::prune_with_lkg_ns`
+    /// after snapshotting `stale_svcs` and before revalidating/forgetting.
+    static BEFORE_SERVICE_PRUNE_EVICT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Reflector stores for every kind the prune task reconciles against.
 pub struct PruneReaders {
     pub http_routes: Store<HTTPRoute>,
@@ -241,9 +249,15 @@ impl PruneReaders {
                 }
             }
             for key in store
-                .service_port_map
+                .service_published_ports
                 .iter()
-                .map(|e| (e.key().namespace.clone(), e.key().name.clone()))
+                .map(|e| e.key().clone())
+                .chain(
+                    store
+                        .service_port_map
+                        .iter()
+                        .map(|e| (e.key().namespace.clone(), e.key().name.clone())),
+                )
                 .chain(
                     store
                         .service_app_protocols
@@ -261,8 +275,16 @@ impl PruneReaders {
                     stale_svcs.insert(key);
                 }
             }
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_SERVICE_PRUNE_EVICT.with(|slot| slot.borrow_mut().take()) {
+                hook();
+            }
             for (ns, name) in stale_svcs {
-                if crate::reconcilers::service::forget(store, &ns, &name) {
+                let obj_ref =
+                    kube::runtime::reflector::ObjectRef::<Service>::new(&name).within(&ns);
+                if crate::reconcilers::service::forget_if_absent(store, &ns, &name, || {
+                    self.services.get(&obj_ref).is_none()
+                }) {
                     pruned += 1;
                     log::info!("pruned stale Service {ns}/{name} from store");
                 }
@@ -834,6 +856,7 @@ mod tests {
 
         reconcile_endpointslice_inner(&backend_eps, &store).unwrap();
         reconcile_endpointslice_inner(&gw_eps, &store).unwrap();
+        store.republish_service_endpoints("infra", "minkgw-gw", Some("gw-svc-uid"));
         let backend_key = ServiceKey {
             namespace: "apps".into(),
             name: "backend".into(),
@@ -850,7 +873,9 @@ mod tests {
         // Subscribe after initial populate so we observe only events emitted by prune
         // (with no watch delete arriving for either slice).
         let (_, mut events) = store.subscribe_sequenced_events();
-        assert_eq!(readers.prune(&store), 2);
+        // 2 stale Services (apps/backend via service_published_ports and
+        // infra/minkgw-gw via Live(uid)/service_published_ports) + 2 stale slices.
+        assert_eq!(readers.prune(&store), 4);
         assert!(!store.endpoints.contains_key(&backend_key));
         assert!(!store.endpoints.contains_key(&gw_svc_key));
         assert!(store.endpointslice_service.is_empty());
@@ -2191,5 +2216,315 @@ mod tests {
             !store.service_endpoint_state.contains_key(&portless_key),
             "portless Service without slices must be removed completely on prune"
         );
+
+        // 3. Fresh store populated ONLY from a surviving manual EndpointSlice
+        //    (no Live entry and no port mappings): prune must still find it via
+        //    service_published_ports, withdraw its endpoint, wake the route, and
+        //    allow a later Service recreate to restore the manual slice.
+        {
+            use crate::gateway_types::{
+                L4BackendRef, L4RouteRule, ParentReference, TCPRoute, TCPRouteSpec,
+            };
+            use crate::reconcilers::endpointslice::reconcile_endpointslice_inner;
+            use crate::reconcilers::l4_route::reconcile_l4_route_inner;
+            use crate::store::{
+                AllowedRoutesState, Event, GatewayState, ListenerState, NamespacedName,
+            };
+            use crate::triggers::routes_for;
+            use k8s_openapi::api::discovery::v1::{
+                Endpoint, EndpointConditions, EndpointPort, EndpointSlice,
+            };
+            use std::collections::BTreeMap;
+
+            let store = ConfigStore::new();
+            let (mut writers, syncs) = TestWriters::new();
+            writers.mark_all_ready();
+            mark_writer_ready(&mut writers.service, &[]);
+
+            let manual_slice: EndpointSlice = EndpointSlice {
+                metadata: ObjectMeta {
+                    name: Some("manual-eps".into()),
+                    namespace: Some("apps".into()),
+                    labels: Some(BTreeMap::from([(
+                        "kubernetes.io/service-name".into(),
+                        "manual".into(),
+                    )])),
+                    ..Default::default()
+                },
+                address_type: "IPv4".into(),
+                ports: Some(vec![EndpointPort {
+                    port: Some(8080),
+                    ..Default::default()
+                }]),
+                endpoints: Some(vec![Endpoint {
+                    addresses: vec!["10.0.0.77".into()],
+                    conditions: Some(EndpointConditions {
+                        ready: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }]),
+            };
+            mark_writer_ready(
+                &mut writers.endpoint_slice,
+                std::slice::from_ref(&manual_slice),
+            );
+            store.gateways.insert(
+                NamespacedName {
+                    namespace: "apps".into(),
+                    name: "gw".into(),
+                },
+                GatewayState {
+                    name: "gw".into(),
+                    namespace: "apps".into(),
+                    listeners: vec![ListenerState {
+                        name: "tcp".into(),
+                        port: 9000,
+                        protocol: "TCP".into(),
+                        hostname: None,
+                        accepted: true,
+                        conflicted: false,
+                        resolved_refs: true,
+                        allowed_routes: AllowedRoutesState {
+                            namespaces_from: "Same".into(),
+                            namespace_selector: None,
+                        },
+                        tls_cert_refs: vec![],
+                        tls_mode: None,
+                        external_auth_filters: vec![],
+                        tls_cert_blocked: false,
+                    }],
+                    generation: 1,
+                    ..Default::default()
+                },
+            );
+            let route = Arc::new(TCPRoute {
+                metadata: ObjectMeta {
+                    name: Some("r-manual".into()),
+                    namespace: Some("apps".into()),
+                    generation: Some(1),
+                    ..Default::default()
+                },
+                spec: TCPRouteSpec {
+                    parent_refs: vec![ParentReference {
+                        name: "gw".into(),
+                        section_name: Some("tcp".into()),
+                        ..Default::default()
+                    }],
+                    rules: vec![L4RouteRule {
+                        backend_refs: vec![L4BackendRef {
+                            name: "manual".into(),
+                            port: Some(8080),
+                            ..Default::default()
+                        }],
+                    }],
+                },
+                status: None,
+            });
+            let route_key = NamespacedName {
+                namespace: "apps".into(),
+                name: "r-manual".into(),
+            };
+            let manual_key = ("apps".to_string(), "manual".to_string());
+            let manual_ep_key = ServiceKey {
+                namespace: "apps".into(),
+                name: "manual".into(),
+                port: 8080,
+            };
+
+            let gw_obj: crate::gateway_types::Gateway = serde_json::from_value(serde_json::json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "Gateway",
+                "metadata": { "namespace": "apps", "name": "gw" },
+                "spec": {
+                    "gatewayClassName": "minkgw",
+                    "listeners": [{ "name": "tcp", "protocol": "TCP", "port": 9000 }]
+                }
+            }))
+            .unwrap();
+            mark_writer_ready(&mut writers.gateway, std::slice::from_ref(&gw_obj));
+            mark_writer_ready(&mut writers.tcp_route, std::slice::from_ref(route.as_ref()));
+
+            reconcile_endpointslice_inner(&manual_slice, &store).unwrap();
+            reconcile_l4_route_inner(route.as_ref(), &store).unwrap();
+            assert!(store.tcp_routes.get(&route_key).unwrap().parent_refs[0].resolved_refs);
+            assert!(store.service_published_ports.contains_key(&manual_key));
+            assert!(!store.service_endpoint_state.contains_key(&manual_key));
+
+            let (_, mut events) = store.subscribe_sequenced_events();
+            let readers = writers.prune_readers(&syncs);
+            assert_eq!(readers.prune(&store), 1);
+            assert!(!store.endpoints.contains_key(&manual_ep_key));
+            assert!(!store.service_published_ports.contains_key(&manual_key));
+            assert_eq!(
+                store.service_endpoint_state.get(&manual_key).as_deref(),
+                Some(&ServiceEndpointState::Deleted)
+            );
+            let mut emitted = Vec::new();
+            while let Ok((_, ev)) = events.try_recv() {
+                emitted.push(ev);
+            }
+            assert!(emitted.contains(&Event::Service(NamespacedName {
+                namespace: "apps".into(),
+                name: "manual".into(),
+            })));
+            let woken = emitted
+                .iter()
+                .flat_map(|ev| routes_for(ev, std::slice::from_ref(&route)))
+                .collect::<Vec<_>>();
+            assert!(woken.contains(
+                &kube::runtime::reflector::ObjectRef::<TCPRoute>::new("r-manual").within("apps")
+            ));
+
+            reconcile_l4_route_inner(route.as_ref(), &store).unwrap();
+            assert!(!store.tcp_routes.get(&route_key).unwrap().parent_refs[0].resolved_refs);
+
+            // Recreating the selectorless Service restores the surviving manual slice.
+            let manual_svc = Service {
+                metadata: ObjectMeta {
+                    name: Some("manual".into()),
+                    namespace: Some("apps".into()),
+                    uid: Some("uid-manual".into()),
+                    ..Default::default()
+                },
+                spec: Some(ServiceSpec {
+                    ports: Some(vec![ServicePort {
+                        port: 8080,
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            crate::reconcilers::service::reconcile_service_inner(&manual_svc, &store).unwrap();
+            assert!(store.endpoints.contains_key(&manual_ep_key));
+            assert!(store.service_published_ports.contains_key(&manual_key));
+            reconcile_l4_route_inner(route.as_ref(), &store).unwrap();
+            assert!(store.tcp_routes.get(&route_key).unwrap().parent_refs[0].resolved_refs);
+        }
+    }
+
+    #[test]
+    fn prune_revalidates_service_absence_when_apply_races_after_snapshot() {
+        use crate::store::{ServiceEndpointState, ServiceKey};
+        use k8s_openapi::api::core::v1::{ServicePort, ServiceSpec};
+        use k8s_openapi::api::discovery::v1::{
+            Endpoint, EndpointConditions, EndpointPort, EndpointSlice,
+        };
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+        use kube::runtime::watcher::Event;
+        use std::collections::BTreeMap;
+
+        let store = Arc::new(ConfigStore::new());
+        let (mut writers, syncs) = TestWriters::new();
+        writers.mark_all_ready();
+        // Initial Service snapshot omits apps/api.
+        mark_writer_ready(&mut writers.service, &[]);
+
+        let api_svc = Service {
+            metadata: ObjectMeta {
+                name: Some("api".into()),
+                namespace: Some("apps".into()),
+                uid: Some("uid-new".into()),
+                ..Default::default()
+            },
+            spec: Some(ServiceSpec {
+                ports: Some(vec![ServicePort {
+                    port: 8080,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let api_slice = EndpointSlice {
+            metadata: ObjectMeta {
+                name: Some("api-eps".into()),
+                namespace: Some("apps".into()),
+                labels: Some(BTreeMap::from([(
+                    "kubernetes.io/service-name".into(),
+                    "api".into(),
+                )])),
+                ..Default::default()
+            },
+            address_type: "IPv4".into(),
+            ports: Some(vec![EndpointPort {
+                port: Some(8080),
+                ..Default::default()
+            }]),
+            endpoints: Some(vec![Endpoint {
+                addresses: vec!["10.0.0.20".into()],
+                conditions: Some(EndpointConditions {
+                    ready: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+        };
+        mark_writer_ready(
+            &mut writers.endpoint_slice,
+            std::slice::from_ref(&api_slice),
+        );
+
+        // Seed stale prior state so apps/api is included in stale_svcs snapshot.
+        let old_svc = Service {
+            metadata: ObjectMeta {
+                uid: Some("uid-old".into()),
+                ..api_svc.metadata.clone()
+            },
+            ..api_svc.clone()
+        };
+        crate::reconcilers::service::reconcile_service_inner(&old_svc, &store).unwrap();
+
+        let readers = writers.prune_readers(&syncs);
+        let store_for_hook = Arc::clone(&store);
+        let api_svc_for_hook = api_svc.clone();
+        let api_slice_for_hook = api_slice.clone();
+        let hook_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_ran_flag = Arc::clone(&hook_ran);
+        // SAFETY: `writers.service` outlives `readers.prune(&store)` on this thread,
+        // `readers` holds only an `Arc`-backed `Store` reader (not a reference to `writers.service`),
+        // and the hook is taken and dropped inside `readers.prune` before `writers.service` is used again.
+        let writer_ptr: *mut crate::test_support::TestReflectorWriter<Service> =
+            &mut writers.service;
+        BEFORE_SERVICE_PRUNE_EVICT.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                hook_ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                // Deliver Apply(apps/api) and reconcile Service + EndpointSlice between
+                // prune's snapshot and its per-Service forget_if_absent check.
+                unsafe {
+                    (*writer_ptr).apply_watcher_event(&Event::Apply(api_svc_for_hook.clone()));
+                }
+                crate::reconcilers::service::reconcile_service_inner(
+                    &api_svc_for_hook,
+                    &store_for_hook,
+                )
+                .unwrap();
+                crate::reconcilers::endpointslice::reconcile_endpointslice_inner(
+                    &api_slice_for_hook,
+                    &store_for_hook,
+                )
+                .unwrap();
+            }));
+        });
+
+        let pruned = readers.prune(&store);
+        BEFORE_SERVICE_PRUNE_EVICT.with(|slot| {
+            let _ = slot.borrow_mut().take();
+        });
+        assert!(hook_ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(pruned, 0);
+        let api_key = ("apps".to_string(), "api".to_string());
+        let ep_key = ServiceKey {
+            namespace: "apps".into(),
+            name: "api".into(),
+            port: 8080,
+        };
+        assert_eq!(
+            store.service_endpoint_state.get(&api_key).as_deref(),
+            Some(&ServiceEndpointState::Live(Some("uid-new".into())))
+        );
+        assert!(store.service_port_map.contains_key(&ep_key));
+        assert!(store.endpoints.contains_key(&ep_key));
     }
 }

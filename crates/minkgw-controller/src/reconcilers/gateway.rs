@@ -6181,11 +6181,26 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 .unwrap();
             let gw3_uid = gw3.metadata.uid.as_deref().unwrap().to_string();
             let svc3_name = provisioner::service_object_name("gw-swap", &gw3_uid);
+
+            let act_init = reconcile_gateway_with_template(Arc::new(gw3), Arc::clone(&ctx), &tpl)
+                .await
+                .unwrap();
+            assert_eq!(
+                act_init,
+                Action::requeue(Duration::from_secs(1)),
+                "initial reconcile must withhold readiness until Service UID and EndpointSlice are observed"
+            );
+            let init_svc3 = svcs_api.get(&svc3_name).await.unwrap();
+            assert_eq!(
+                init_svc3.spec.as_ref().unwrap().cluster_ip.as_deref(),
+                Some("10.96.0.47")
+            );
+            crate::reconcilers::service::reconcile_service_inner(&init_svc3, &store).unwrap();
             store.update_endpointslice(
                 ns,
                 "gw-swap-eps",
                 &svc3_name,
-                None,
+                init_svc3.metadata.uid.clone(),
                 vec![],
                 std::collections::BTreeMap::from([(
                     5353,
@@ -6195,22 +6210,12 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                     }],
                 )]),
             );
-
-            let act_init = reconcile_gateway_with_template(Arc::new(gw3), Arc::clone(&ctx), &tpl)
-                .await
-                .unwrap();
-            assert_eq!(act_init, Action::await_change());
-            assert_eq!(
-                svcs_api
-                    .get(&svc3_name)
+            let gw3_ready = gws_api.get("gw-swap").await.unwrap();
+            let act_init_ready =
+                reconcile_gateway_with_template(Arc::new(gw3_ready), Arc::clone(&ctx), &tpl)
                     .await
-                    .unwrap()
-                    .spec
-                    .unwrap()
-                    .cluster_ip
-                    .as_deref(),
-                Some("10.96.0.47")
-            );
+                    .unwrap();
+            assert_eq!(act_init_ready, Action::await_change());
 
             // Update Gateway to already-allocated 10.96.0.46.
             let gw3_gen2 = gws_api
@@ -6273,7 +6278,11 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 reconcile_gateway_with_template(Arc::new(live_gw3), Arc::clone(&ctx), &tpl)
                     .await
                     .unwrap();
-            assert_eq!(act_recovered, Action::await_change());
+            assert_eq!(
+                act_recovered,
+                Action::requeue(Duration::from_secs(1)),
+                "replacement Service must withhold readiness until its UID and EndpointSlice are observed"
+            );
             assert!(store.static_address_conflicts.is_empty());
 
             let recovered_svc3 = svcs_api.get(&svc3_name).await.unwrap();
@@ -6281,6 +6290,28 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 recovered_svc3.spec.as_ref().unwrap().cluster_ip.as_deref(),
                 Some("10.96.0.46")
             );
+            assert_ne!(recovered_svc3.metadata.uid, init_svc3.metadata.uid);
+            crate::reconcilers::service::reconcile_service_inner(&recovered_svc3, &store).unwrap();
+            store.update_endpointslice(
+                ns,
+                "gw-swap-eps-2",
+                &svc3_name,
+                recovered_svc3.metadata.uid.clone(),
+                vec![],
+                std::collections::BTreeMap::from([(
+                    5353,
+                    vec![BackendEndpoint {
+                        address: "10.0.0.6".into(),
+                        port: 5353,
+                    }],
+                )]),
+            );
+            let gw3_recovered = gws_api.get("gw-swap").await.unwrap();
+            let act_recovered_ready =
+                reconcile_gateway_with_template(Arc::new(gw3_recovered), Arc::clone(&ctx), &tpl)
+                    .await
+                    .unwrap();
+            assert_eq!(act_recovered_ready, Action::await_change());
 
             let dep3_name = provisioner::object_name("gw-swap", &gw3_uid);
             let _ = deps_api.delete(&dep3_name, &DeleteParams::default()).await;

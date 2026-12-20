@@ -434,6 +434,12 @@ static SERVICE: Descriptor<Service> = Descriptor {
                         .iter()
                         .map(|e| (e.key().namespace.clone(), e.key().name.clone())),
                 )
+                .chain(
+                    store
+                        .service_published_ports
+                        .iter()
+                        .map(|e| e.key().clone()),
+                )
                 .chain(store.service_endpoint_state.iter().filter_map(|e| {
                     matches!(e.value(), crate::store::ServiceEndpointState::Live(_))
                         .then(|| e.key().clone())

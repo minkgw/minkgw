@@ -33,90 +33,100 @@ pub fn reconcile_service_inner(svc: &Service, store: &ConfigStore) -> Result<(),
         return Ok(());
     }
 
-    let before = snapshot(store, namespace, name);
-
     let spec = match &svc.spec {
         Some(s) => s,
         None => return Ok(()),
     };
 
-    // Collect current service port keys so we can remove stale mappings
-    let mut current_keys = Vec::new();
+    let (changed, endpoints_restored, wake_dataplane) = {
+        let _svc_guard = store.lock_service(namespace, name);
+        let before = snapshot(store, namespace, name);
 
-    for port in spec.ports.as_deref().unwrap_or(&[]) {
-        let service_port = match port.port {
-            p if p > 0 => p as u16,
-            _ => continue,
-        };
+        // Collect current service port keys so we can remove stale mappings
+        let mut current_keys = Vec::new();
 
-        // Resolve target port: can be a number or a named port.
-        // For our purposes, we only handle numeric target ports.
-        // If targetPort is unset, it defaults to the service port.
-        let target_port = match &port.target_port {
-            Some(k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::Int(p)) => *p as u16,
-            Some(k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::String(_)) => {
-                // Named target port — we can't resolve this without pod spec.
-                // Skip; the EndpointSlice already uses the resolved numeric port.
-                // Fall back to assuming service_port == target_port.
-                service_port
+        for port in spec.ports.as_deref().unwrap_or(&[]) {
+            let service_port = match port.port {
+                p if p > 0 => p as u16,
+                _ => continue,
+            };
+
+            // Resolve target port: can be a number or a named port.
+            // For our purposes, we only handle numeric target ports.
+            // If targetPort is unset, it defaults to the service port.
+            let target_port = match &port.target_port {
+                Some(k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::Int(p)) => {
+                    *p as u16
+                }
+                Some(k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::String(_)) => {
+                    // Named target port — we can't resolve this without pod spec.
+                    // Skip; the EndpointSlice already uses the resolved numeric port.
+                    // Fall back to assuming service_port == target_port.
+                    service_port
+                }
+                None => service_port,
+            };
+
+            let key = ServiceKey {
+                namespace: namespace.to_string(),
+                name: name.to_string(),
+                port: service_port,
+            };
+            store.service_port_map.insert(key.clone(), target_port);
+
+            // Store appProtocol if present (used for H2C, WebSocket backend detection)
+            if let Some(ref app_protocol) = port.app_protocol {
+                store
+                    .service_app_protocols
+                    .insert(key.clone(), app_protocol.clone());
+            } else {
+                store.service_app_protocols.remove(&key);
             }
-            None => service_port,
-        };
 
-        let key = ServiceKey {
-            namespace: namespace.to_string(),
-            name: name.to_string(),
-            port: service_port,
-        };
-        store.service_port_map.insert(key.clone(), target_port);
+            // Store port name if present (used for BackendTLSPolicy sectionName resolution)
+            if let Some(ref port_name) = port.name
+                && !port_name.is_empty()
+            {
+                store
+                    .service_port_names
+                    .insert(key.clone(), port_name.clone());
+            }
 
-        // Store appProtocol if present (used for H2C, WebSocket backend detection)
-        if let Some(ref app_protocol) = port.app_protocol {
-            store
-                .service_app_protocols
-                .insert(key.clone(), app_protocol.clone());
-        } else {
-            store.service_app_protocols.remove(&key);
+            current_keys.push(key);
         }
 
-        // Store port name if present (used for BackendTLSPolicy sectionName resolution)
-        if let Some(ref port_name) = port.name
-            && !port_name.is_empty()
-        {
-            store
-                .service_port_names
-                .insert(key.clone(), port_name.clone());
-        }
+        // Remove stale mappings for ports that no longer exist on this service
+        store.service_port_map.retain(|key, _| {
+            if key.namespace == namespace && key.name == name {
+                current_keys.contains(key)
+            } else {
+                true
+            }
+        });
+        store.service_app_protocols.retain(|key, _| {
+            if key.namespace == namespace && key.name == name {
+                current_keys.contains(key)
+            } else {
+                true
+            }
+        });
+        store.service_port_names.retain(|key, _| {
+            if key.namespace == namespace && key.name == name {
+                current_keys.contains(key)
+            } else {
+                true
+            }
+        });
 
-        current_keys.push(key);
+        let (endpoints_restored, wake_dataplane) =
+            store.republish_service_endpoints_inner(namespace, name, svc.metadata.uid.as_deref());
+        let changed = snapshot(store, namespace, name) != before;
+        (changed, endpoints_restored, wake_dataplane)
+    };
+    if wake_dataplane {
+        store.notify_dataplane_gateways(&(namespace.to_string(), name.to_string()));
     }
-
-    // Remove stale mappings for ports that no longer exist on this service
-    store.service_port_map.retain(|key, _| {
-        if key.namespace == namespace && key.name == name {
-            current_keys.contains(key)
-        } else {
-            true
-        }
-    });
-    store.service_app_protocols.retain(|key, _| {
-        if key.namespace == namespace && key.name == name {
-            current_keys.contains(key)
-        } else {
-            true
-        }
-    });
-    store.service_port_names.retain(|key, _| {
-        if key.namespace == namespace && key.name == name {
-            current_keys.contains(key)
-        } else {
-            true
-        }
-    });
-
-    let endpoints_restored =
-        store.republish_service_endpoints(namespace, name, svc.metadata.uid.as_deref());
-    if snapshot(store, namespace, name) != before || endpoints_restored {
+    if changed || endpoints_restored {
         store.notify_change();
         store.publish(Event::Service(NamespacedName {
             namespace: namespace.to_string(),
@@ -149,36 +159,75 @@ fn snapshot(
     v
 }
 
-/// Drop a Service's port mappings and published endpoints (deleted); routes
-/// naming it re-run. Live EndpointSlice contributions remain tracked in
-/// `service_slice_endpoints` so a recreated selectorless Service whose manual
-/// EndpointSlice survived deletion rebuilds its backends immediately.
-pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
-    let mine = |key: &ServiceKey| key.namespace == namespace && key.name == name;
-    let before = store.service_port_map.len()
-        + store.service_app_protocols.len()
-        + store.service_port_names.len();
-    store.service_port_map.retain(|k, _| !mine(k));
-    store.service_app_protocols.retain(|k, _| !mine(k));
-    store.service_port_names.retain(|k, _| !mine(k));
-    let removed = store.service_port_map.len()
-        + store.service_app_protocols.len()
-        + store.service_port_names.len()
-        < before;
-    let (endpoints_removed, state_changed) = store.forget_service_endpoint_state(namespace, name);
+/// Drop a Service's port mappings and published endpoints if `is_absent` holds
+/// under the per-Service lock (preventing a prune TOCTOU race against a
+/// concurrent `reconcile_service_inner`).
+pub(crate) fn forget_if_absent<F: FnOnce() -> bool>(
+    store: &ConfigStore,
+    namespace: &str,
+    name: &str,
+    is_absent: F,
+) -> bool {
+    let (removed, endpoints_removed, state_changed, has_conflicts) = {
+        let _svc_guard = store.lock_service(namespace, name);
+        if !is_absent() {
+            return false;
+        }
+        let mine = |key: &ServiceKey| key.namespace == namespace && key.name == name;
+        let mut removed = false;
+        store.service_port_map.retain(|k, _| {
+            if mine(k) {
+                removed = true;
+                false
+            } else {
+                true
+            }
+        });
+        store.service_app_protocols.retain(|k, _| {
+            if mine(k) {
+                removed = true;
+                false
+            } else {
+                true
+            }
+        });
+        store.service_port_names.retain(|k, _| {
+            if mine(k) {
+                removed = true;
+                false
+            } else {
+                true
+            }
+        });
+        let (endpoints_removed, state_changed) =
+            store.forget_service_endpoint_state(namespace, name);
+        store
+            .service_replacements
+            .retain(|_, st| !st.should_clear_on_service_delete(namespace, name));
+        let has_conflicts = !store.static_address_conflicts.is_empty();
+        (removed, endpoints_removed, state_changed, has_conflicts)
+    };
     if removed || endpoints_removed {
         store.notify_change();
     }
-    store
-        .service_replacements
-        .retain(|_, st| !st.should_clear_on_service_delete(namespace, name));
-    if removed || endpoints_removed || !store.static_address_conflicts.is_empty() {
+    if endpoints_removed {
+        store.notify_dataplane_gateways(&(namespace.to_string(), name.to_string()));
+    }
+    if removed || endpoints_removed || has_conflicts {
         store.publish(Event::Service(NamespacedName {
             namespace: namespace.to_string(),
             name: name.to_string(),
         }));
     }
     removed || endpoints_removed || state_changed
+}
+
+/// Drop a Service's port mappings and published endpoints (deleted); routes
+/// naming it re-run. Live EndpointSlice contributions remain tracked in
+/// `service_slice_endpoints` so a recreated selectorless Service whose manual
+/// EndpointSlice survived deletion rebuilds its backends immediately.
+pub fn forget(store: &ConfigStore, namespace: &str, name: &str) -> bool {
+    forget_if_absent(store, namespace, name, || true)
 }
 
 /// Main reconcile function for Service resources.
