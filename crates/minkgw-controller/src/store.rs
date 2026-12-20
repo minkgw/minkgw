@@ -2,8 +2,10 @@ use dashmap::DashMap;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{Notify, broadcast, watch};
+
+use crate::clock::{MonotonicClock, MonotonicInstant};
 
 use minkgw_types::{BackendEndpoint, DIGEST_DEFAULT, DIGEST_NONE};
 
@@ -74,7 +76,9 @@ pub struct ConfigStore {
     /// moment each was superseded. A data plane still running one of these
     /// keeps the Gateway Programmed for [`PROGRAMMED_GRACE`] while it picks up
     /// the new slice; entries older than that are pruned as they are seen.
-    pub superseded_slices: DashMap<NamespacedName, Vec<(u64, Instant)>>,
+    pub superseded_slices: DashMap<NamespacedName, Vec<(u64, MonotonicInstant)>>,
+    /// Monotonic clock used for `PROGRAMMED_GRACE` expiry and the compile loop.
+    clock: std::sync::Arc<dyn MonotonicClock>,
     /// node_id -> what that data plane runs: which Gateway it is dedicated to
     /// and the fingerprint / policy digests of the config it has applied.
     pub data_plane_applied: DashMap<String, AppliedState>,
@@ -264,6 +268,10 @@ std::thread_local! {
 
 impl ConfigStore {
     pub fn new() -> Self {
+        Self::with_clock(std::sync::Arc::new(crate::clock::TokioClock::new()))
+    }
+
+    pub fn with_clock(clock: std::sync::Arc<dyn MonotonicClock>) -> Self {
         Self {
             gateway_classes: DashMap::new(),
             gateways: DashMap::new(),
@@ -292,6 +300,7 @@ impl ConfigStore {
             compiled_gateway_fingerprints: DashMap::new(),
             compiled_gateway_policy_digests: DashMap::new(),
             superseded_slices: DashMap::new(),
+            clock,
             data_plane_applied: DashMap::new(),
             service_ready_pods: DashMap::new(),
             service_slice_endpoints: DashMap::new(),
@@ -319,6 +328,10 @@ impl ConfigStore {
             service_replacements: DashMap::new(),
             status_watch_gate: DashMap::new(),
         }
+    }
+
+    pub fn clock(&self) -> std::sync::Arc<dyn MonotonicClock> {
+        std::sync::Arc::clone(&self.clock)
     }
 
     fn new_service_locks() -> Box<[std::sync::Mutex<()>; 64]> {
@@ -735,9 +748,11 @@ impl ConfigStore {
         {
             return true;
         }
+        let now = self.clock.now();
         self.superseded_slices.get(gateway).is_some_and(|old| {
             old.iter().any(|(fp, superseded_at)| {
-                *fp == fingerprint && superseded_at.elapsed() < PROGRAMMED_GRACE
+                *fp == fingerprint
+                    && now.saturating_duration_since(*superseded_at) < PROGRAMMED_GRACE
             })
         })
     }
@@ -795,9 +810,10 @@ impl ConfigStore {
             match previous {
                 Some(prev) if prev == fingerprint => false,
                 Some(prev) => {
+                    let now = self.clock.now();
                     let mut old = self.superseded_slices.entry(gateway.clone()).or_default();
-                    old.retain(|(_, at)| at.elapsed() < PROGRAMMED_GRACE);
-                    old.push((prev, Instant::now()));
+                    old.retain(|(_, at)| now.saturating_duration_since(*at) < PROGRAMMED_GRACE);
+                    old.push((prev, now));
                     true
                 }
                 None => true,
@@ -822,12 +838,13 @@ impl ConfigStore {
     /// [`PROGRAMMED_GRACE`] after every slice change, since nothing else would
     /// wake the Gateway's reconciler for a data plane that never caught up.
     pub fn expire_programmed_grace(&self, gateway: &NamespacedName) {
+        let now = self.clock.now();
         let had_grace = self
             .superseded_slices
             .get_mut(gateway)
             .map(|mut old| {
                 let before = old.len();
-                old.retain(|(_, at)| at.elapsed() < PROGRAMMED_GRACE);
+                old.retain(|(_, at)| now.saturating_duration_since(*at) < PROGRAMMED_GRACE);
                 before > old.len()
             })
             .unwrap_or(false);
@@ -1840,6 +1857,7 @@ impl ConfigStore {
             compiled_gateway_fingerprints: model_map(),
             compiled_gateway_policy_digests: model_map(),
             superseded_slices: model_map(),
+            clock: std::sync::Arc::new(crate::clock::TestClock::new()),
             data_plane_applied: model_map(),
             service_ready_pods: model_map(),
             service_slice_endpoints: model_map(),
@@ -1898,6 +1916,7 @@ impl ConfigStore {
             compiled_gateway_fingerprints,
             compiled_gateway_policy_digests,
             superseded_slices,
+            clock,
             data_plane_applied,
             service_ready_pods,
             service_slice_endpoints,
@@ -1954,6 +1973,7 @@ impl ConfigStore {
             compiled_gateway_fingerprints: clone_model_map(compiled_gateway_fingerprints),
             compiled_gateway_policy_digests: clone_model_map(compiled_gateway_policy_digests),
             superseded_slices: clone_model_map(superseded_slices),
+            clock: std::sync::Arc::new(crate::clock::TestClock::at(clock.now())),
             data_plane_applied: clone_model_map(data_plane_applied),
             service_ready_pods: clone_model_map(service_ready_pods),
             service_slice_endpoints: clone_model_map(service_slice_endpoints),
@@ -2014,6 +2034,7 @@ impl ConfigStore {
             compiled_gateway_fingerprints,
             compiled_gateway_policy_digests,
             superseded_slices,
+            clock: _,
             data_plane_applied,
             service_ready_pods,
             service_slice_endpoints,
@@ -2315,6 +2336,7 @@ impl ConfigStore {
             compiled_gateway_fingerprints,
             compiled_gateway_policy_digests,
             superseded_slices,
+            clock: _,
             data_plane_applied,
             service_ready_pods,
             service_slice_endpoints,
@@ -3759,26 +3781,25 @@ mod tests {
 
     #[test]
     fn programmed_lapses_when_the_grace_window_passes() {
-        let store = ConfigStore::new();
+        let clock = std::sync::Arc::new(crate::clock::TestClock::new());
+        let store = ConfigStore::with_clock(clock.clone());
         store.compiled_fingerprint.store(1, Ordering::Release);
         store.set_compiled_slice(&gw("ns", "gw"), 0xa);
         store.record_applied("dp", gw("ns", "gw"), 0xa);
         store.set_compiled_slice(&gw("ns", "gw"), 0xb);
-        // Age the superseded slice past the window.
-        let long_ago = std::time::Instant::now()
-            .checked_sub(PROGRAMMED_GRACE * 2)
-            .expect("clock");
-        for entry in store
-            .superseded_slices
-            .get_mut(&gw("ns", "gw"))
-            .expect("recorded")
-            .iter_mut()
-        {
-            entry.1 = long_ago;
-        }
+
+        // One millisecond before the deadline the superseded slice keeps it Programmed.
+        clock.advance(PROGRAMMED_GRACE - Duration::from_millis(1));
+        assert!(store.is_programmed_for(&gw("ns", "gw")));
+        assert!(store.is_programmed());
+        let mut rx = store.events.subscribe();
+        store.expire_programmed_grace(&gw("ns", "gw"));
+        assert!(rx.try_recv().is_err(), "grace window has not elapsed yet");
+
+        // Reaching PROGRAMMED_GRACE ends the grace window and announces the lapse.
+        clock.advance(Duration::from_millis(1));
         assert!(!store.is_programmed_for(&gw("ns", "gw")));
         assert!(!store.is_programmed());
-        let mut rx = store.events.subscribe();
         store.expire_programmed_grace(&gw("ns", "gw"));
         assert_eq!(
             rx.try_recv().unwrap().1,

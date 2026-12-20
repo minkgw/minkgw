@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(test)]
 use tokio::time::Instant;
 
 use log;
@@ -2283,6 +2284,7 @@ pub async fn compilation_loop_until<F>(
 ) where
     F: std::future::Future<Output = ()> + Send,
 {
+    let clock = store.clock();
     tokio::pin!(shutdown);
     let mut version: u64 = 0;
     let mut last_fingerprint: u64 = 0;
@@ -2293,16 +2295,19 @@ pub async fn compilation_loop_until<F>(
             _ = &mut shutdown => return,
             _ = store.change_notify.notified() => {}
         }
-        let deadline = Instant::now() + COMPILE_DEBOUNCE;
+        let deadline = clock.now() + COMPILE_DEBOUNCE;
         loop {
-            let quiet_sleep = tokio::time::timeout(COMPILE_QUIET, store.change_notify.notified());
+            let quiet = clock.sleep(COMPILE_QUIET);
             tokio::select! {
                 biased;
                 _ = &mut shutdown => return,
-                res = quiet_sleep => match res {
-                    Ok(()) if Instant::now() < deadline => continue,
-                    _ => break,
+                _ = store.change_notify.notified() => {
+                    if clock.now() < deadline {
+                        continue;
+                    }
+                    break;
                 }
+                _ = quiet => break,
             }
         }
         // Clear the dirty flag *before* compiling so writes that race with this
@@ -2391,8 +2396,9 @@ pub async fn compilation_loop_until<F>(
                 let slice_fp = scoped.fingerprint;
                 if store.set_compiled_slice(&key, slice_fp) {
                     let store = Arc::clone(&store);
+                    let grace_sleep = clock.sleep(crate::store::PROGRAMMED_GRACE);
                     tokio::spawn(async move {
-                        tokio::time::sleep(crate::store::PROGRAMMED_GRACE).await;
+                        grace_sleep.await;
                         store.expire_programmed_grace(&key);
                     });
                 }
@@ -4380,6 +4386,87 @@ mod tests {
             );
             assert_eq!(published.listeners[0].port, u32::from(port));
         }
+    }
+
+    #[tokio::test]
+    async fn compilation_loop_with_test_clock_debounce_and_grace_expiry() {
+        use crate::clock::MonotonicClock;
+        let clock = Arc::new(crate::clock::TestClock::new());
+        let store = Arc::new(ConfigStore::with_clock(clock.clone()));
+        let (tx, rx) = watch::channel(CompiledConfig::default());
+        let mut worker = std::pin::pin!(compilation_loop(Arc::clone(&store), tx));
+        let key = NamespacedName {
+            namespace: "default".into(),
+            name: "gw".into(),
+        };
+
+        // 1. Quiet period: stays uncompiled at COMPILE_QUIET - 1ms, compiles at COMPILE_QUIET.
+        store.insert_and_notify(&store.gateways, key.clone(), bench_gateway(&[80]));
+        assert!(futures::poll!(&mut worker).is_pending());
+        clock.advance(COMPILE_QUIET - Duration::from_millis(1));
+        assert!(futures::poll!(&mut worker).is_pending());
+        assert_eq!(rx.borrow().version, 0);
+        clock.advance(Duration::from_millis(1));
+        assert!(futures::poll!(&mut worker).is_pending());
+        assert_eq!(rx.borrow().version, 1);
+
+        // Acknowledge v1 slice on a dataplane.
+        let v1_fp = store
+            .compiled_gateway_fingerprints
+            .get(&key)
+            .map(|e| *e)
+            .expect("v1 slice fp");
+        store.record_applied("dp-1", key.clone(), v1_fp);
+        assert!(store.is_programmed_for(&key));
+
+        // 2. Continuous churn inside quiet windows coalesces until COMPILE_DEBOUNCE.
+        let mut ev_rx = store.events.subscribe();
+        let deadline = clock.now() + COMPILE_DEBOUNCE;
+        let tick = COMPILE_QUIET / 2;
+        let mut port = 9000u16;
+        loop {
+            port += 1;
+            store.insert_and_notify(&store.gateways, key.clone(), bench_gateway(&[port]));
+            assert!(futures::poll!(&mut worker).is_pending());
+            if clock.now() >= deadline {
+                break;
+            }
+            assert_eq!(rx.borrow().version, 1, "writes inside debounce coalesce");
+            let step = tick.min(deadline.saturating_duration_since(clock.now()));
+            clock.advance(step);
+        }
+        assert_eq!(rx.borrow().version, 2);
+        assert_eq!(rx.borrow().listeners[0].port, u32::from(port));
+
+        // Let the spawned grace expiry task poll once to capture the v2 deadline.
+        tokio::task::yield_now().await;
+        assert!(store.is_programmed_for(&key));
+
+        // 3. Spawned grace expiry stays active at PROGRAMMED_GRACE - 1ms and
+        //    fires immediately once the TestClock reaches PROGRAMMED_GRACE.
+        clock.advance(crate::store::PROGRAMMED_GRACE - Duration::from_millis(1));
+        tokio::task::yield_now().await;
+        assert!(store.is_programmed_for(&key));
+        assert!(ev_rx.try_recv().is_err());
+
+        clock.advance(Duration::from_millis(1));
+        let mut saw_programmed = false;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+            while let Ok((_, ev)) = ev_rx.try_recv() {
+                if ev == crate::store::Event::Programmed(key.clone()) {
+                    saw_programmed = true;
+                }
+            }
+            if saw_programmed {
+                break;
+            }
+        }
+        assert!(!store.is_programmed_for(&key));
+        assert!(
+            saw_programmed,
+            "spawned grace expiry must emit Event::Programmed"
+        );
     }
 
     #[tokio::test]

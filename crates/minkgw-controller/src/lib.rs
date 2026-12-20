@@ -1,6 +1,8 @@
+pub mod clock;
 pub mod compiler;
 #[cfg(test)]
 mod conformance_tests;
+pub mod descriptors;
 #[cfg(all(test, not(coverage)))]
 pub(crate) mod esr_model;
 pub mod gateway_types;

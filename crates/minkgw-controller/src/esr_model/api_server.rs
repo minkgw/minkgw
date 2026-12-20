@@ -7,41 +7,7 @@ use serde_json::{Value, json};
 
 use crate::reconcilers::CONTROLLER_NAME;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum Kind {
-    GatewayClass,
-    Gateway,
-    ListenerSet,
-    HttpRoute,
-    TcpRoute,
-    ReferenceGrant,
-    BackendTLSPolicy,
-    Service,
-    EndpointSlice,
-    Secret,
-    ConfigMap,
-    Namespace,
-}
-
-impl Kind {
-    pub(crate) fn of_resource(resource: &str) -> Option<Kind> {
-        match resource {
-            "gatewayclasses" => Some(Kind::GatewayClass),
-            "gateways" => Some(Kind::Gateway),
-            "listenersets" => Some(Kind::ListenerSet),
-            "httproutes" => Some(Kind::HttpRoute),
-            "tcproutes" => Some(Kind::TcpRoute),
-            "referencegrants" => Some(Kind::ReferenceGrant),
-            "backendtlspolicies" => Some(Kind::BackendTLSPolicy),
-            "services" => Some(Kind::Service),
-            "endpointslices" => Some(Kind::EndpointSlice),
-            "secrets" => Some(Kind::Secret),
-            "configmaps" => Some(Kind::ConfigMap),
-            "namespaces" => Some(Kind::Namespace),
-            _ => None,
-        }
-    }
-}
+pub(crate) use crate::descriptors::ControllerKind as Kind;
 
 /// (resource, namespace, name)
 pub(crate) type ObjKey = (String, String, String);

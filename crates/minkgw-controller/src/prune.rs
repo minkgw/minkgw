@@ -9,14 +9,14 @@ use kube::runtime::reflector::Store;
 use kube::{Resource, ResourceExt};
 use tokio_util::sync::CancellationToken;
 
+use crate::descriptors::{self, KindDescriptor};
 use crate::gateway_types::{
     BackendTLSPolicy, GRPCRoute, Gateway, GatewayClass, HTTPRoute, ListenerSet, ReferenceGrant,
     TCPRoute, TLSRoute, UDPRoute,
 };
 use crate::promotion::{InstalledOptionalApis, discover_installed_with_retry};
-use crate::reconcilers::policy_common::remove_policy;
 use crate::registry::{ReflectorClosedError, ReflectorReady};
-use crate::store::{ConfigStore, NamespacedName, RouteKind, RouteState};
+use crate::store::{ConfigStore, NamespacedName, RouteState};
 
 #[cfg(test)]
 std::thread_local! {
@@ -103,21 +103,54 @@ where
     removed
 }
 
-/// Remove stale route entries from `map` through the route eviction hook, so
-/// the parents they were attached to recompute their status (#51).
-fn prune_routes<S: RouteState>(
+/// Remove stale entries for `desc` using its shared `stored_keys` and `gone`
+/// hooks from `crate::descriptors`.
+fn prune_with_descriptor<K>(
+    desc: &KindDescriptor<K>,
+    store: &ConfigStore,
+    reader: &Store<K>,
+    lkg_ns: &str,
+) -> usize
+where
+    K: Resource<DynamicType = ()> + Clone + 'static,
+{
+    let Some(stored_keys) = desc.stored_keys else {
+        return 0;
+    };
+    let live = live_names(reader);
+    let stale: Vec<(String, String)> = stored_keys(store)
+        .into_iter()
+        .filter(|key| !live.contains(key))
+        .collect();
+    let mut removed = 0;
+    for (ns, name) in stale {
+        if (desc.gone)(store, Some(&ns), &name, lkg_ns) {
+            removed += 1;
+            log::info!("pruned stale {} {ns}/{name} from store", desc.kind);
+        }
+    }
+    removed
+}
+
+/// Remove stale route entries from `map` through the descriptor's route eviction
+/// hook, so the parents they were attached to recompute their status (#51).
+fn prune_routes<K, S>(
+    desc: &KindDescriptor<K>,
     store: &ConfigStore,
     map: &DashMap<NamespacedName, S>,
-    live: &HashSet<(String, String)>,
-    kind: RouteKind,
-    label: &str,
-) -> usize {
-    prune_map_with(map, live, label, |key| {
+    reader: &Store<K>,
+    lkg_ns: &str,
+) -> usize
+where
+    K: Resource<DynamicType = ()> + Clone + 'static,
+    S: RouteState,
+{
+    prune_map_with(map, &live_names(reader), desc.kind, |key| {
         #[cfg(all(test, not(coverage)))]
         if crate::esr_model::mutations::raw_prune_removal() {
             return map.remove(key).is_some();
         }
-        crate::reconcilers::remove_route(store, map, kind, key)
+        (desc.gone)(store, Some(&key.namespace), &key.name, lkg_ns)
     })
 }
 
@@ -169,128 +202,99 @@ impl PruneReaders {
     /// One prune cycle using an explicit LKG Secret namespace (tests override namespace).
     pub fn prune_with_lkg_ns(&self, store: &ConfigStore, lkg_ns: &str) -> usize {
         let mut pruned = 0;
-        // Every kind is evicted the way its controller's "object gone" hook
-        // evicts it, events included, so dependents see the removal (#51).
+        // Every kind is evicted through its descriptor's shared "object gone"
+        // hook, events included, so dependents see the removal (#51).
         pruned += prune_routes(
+            &descriptors::HTTP_ROUTE,
             store,
             &store.http_routes,
-            &live_names(&self.http_routes),
-            RouteKind::Http,
-            "HTTPRoute",
+            &self.http_routes,
+            lkg_ns,
         );
-        let live_gw = live_names(&self.gateways);
-        pruned += prune_map_with(&store.gateways, &live_gw, "Gateway", |key| {
-            store.evict_gateway(key)
-        });
+        pruned += prune_with_descriptor(&descriptors::GATEWAY, store, &self.gateways, lkg_ns);
         if self.listener_set_ready.is_ready() {
-            pruned += prune_map_with(
-                &store.listener_sets,
-                &live_names(&self.listener_sets),
-                "ListenerSet",
-                |key| store.evict_listener_set(key),
+            pruned += prune_with_descriptor(
+                &descriptors::LISTENER_SET,
+                store,
+                &self.listener_sets,
+                lkg_ns,
             );
         }
         if self.reference_grant_ready.is_ready() {
-            pruned += prune_map_with(
-                &store.reference_grants,
-                &live_names(&self.reference_grants),
-                "ReferenceGrant",
-                |key| store.evict_reference_grant(key),
+            pruned += prune_with_descriptor(
+                &descriptors::REFERENCE_GRANT,
+                store,
+                &self.reference_grants,
+                lkg_ns,
             );
         }
         if self.grpc_route_ready.is_ready() {
             pruned += prune_routes(
+                &descriptors::GRPC_ROUTE,
                 store,
                 &store.grpc_routes,
-                &live_names(&self.grpc_routes),
-                RouteKind::Grpc,
-                "GRPCRoute",
+                &self.grpc_routes,
+                lkg_ns,
             );
         }
         if self.tls_route_ready.is_ready() {
             pruned += prune_routes(
+                &descriptors::TLS_ROUTE,
                 store,
                 &store.tls_routes,
-                &live_names(&self.tls_routes),
-                RouteKind::Tls,
-                "TLSRoute",
+                &self.tls_routes,
+                lkg_ns,
             );
         }
         if self.tcp_route_ready.is_ready() {
             pruned += prune_routes(
+                &descriptors::TCP_ROUTE,
                 store,
                 &store.tcp_routes,
-                &live_names(&self.tcp_routes),
-                RouteKind::Tcp,
-                "TCPRoute",
+                &self.tcp_routes,
+                lkg_ns,
             );
         }
         if self.udp_route_ready.is_ready() {
             pruned += prune_routes(
+                &descriptors::UDP_ROUTE,
                 store,
                 &store.udp_routes,
-                &live_names(&self.udp_routes),
-                RouteKind::Udp,
-                "UDPRoute",
+                &self.udp_routes,
+                lkg_ns,
             );
         }
         if self.backend_tls_policy_ready.is_ready() {
-            pruned += prune_map_with(
-                &store.backend_tls_policies,
-                &live_names(&self.backend_tls_policies),
-                "BackendTLSPolicy",
-                |key| remove_policy(store, "BackendTLSPolicy", &store.backend_tls_policies, key),
+            pruned += prune_with_descriptor(
+                &descriptors::BACKEND_TLS_POLICY,
+                store,
+                &self.backend_tls_policies,
+                lkg_ns,
             );
         }
         if self.service_ready.is_ready() {
             let live_svcs = live_names(&self.services);
-            let mut stale_svcs: HashSet<(String, String)> = HashSet::new();
-            for entry in store.service_endpoint_state.iter() {
-                if matches!(entry.value(), crate::store::ServiceEndpointState::Live(_))
-                    && !live_svcs.contains(entry.key())
-                {
-                    stale_svcs.insert(entry.key().clone());
-                }
-            }
-            for key in store
-                .service_published_ports
-                .iter()
-                .map(|e| e.key().clone())
-                .chain(
-                    store
-                        .service_port_map
-                        .iter()
-                        .map(|e| (e.key().namespace.clone(), e.key().name.clone())),
-                )
-                .chain(
-                    store
-                        .service_app_protocols
-                        .iter()
-                        .map(|e| (e.key().namespace.clone(), e.key().name.clone())),
-                )
-                .chain(
-                    store
-                        .service_port_names
-                        .iter()
-                        .map(|e| (e.key().namespace.clone(), e.key().name.clone())),
-                )
-            {
-                if !live_svcs.contains(&key) {
-                    stale_svcs.insert(key);
-                }
-            }
+            let stale_svcs: HashSet<(String, String)> = descriptors::SERVICE
+                .stored_keys
+                .map(|f| f(store))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|key| !live_svcs.contains(key))
+                .collect();
             #[cfg(test)]
             if let Some(hook) = BEFORE_SERVICE_PRUNE_EVICT.with(|slot| slot.borrow_mut().take()) {
                 hook();
             }
-            for (ns, name) in stale_svcs {
-                let obj_ref =
-                    kube::runtime::reflector::ObjectRef::<Service>::new(&name).within(&ns);
-                if crate::reconcilers::service::forget_if_absent(store, &ns, &name, || {
-                    self.services.get(&obj_ref).is_none()
-                }) {
-                    pruned += 1;
-                    log::info!("pruned stale Service {ns}/{name} from store");
+            if let Some(evict_if_absent) = descriptors::SERVICE.evict_if_absent {
+                for (ns, name) in stale_svcs {
+                    let obj_ref =
+                        kube::runtime::reflector::ObjectRef::<Service>::new(&name).within(&ns);
+                    if evict_if_absent(store, &ns, &name, &mut || {
+                        self.services.get(&obj_ref).is_none()
+                    }) {
+                        pruned += 1;
+                        log::info!("pruned stale Service {ns}/{name} from store");
+                    }
                 }
             }
         }
@@ -302,39 +306,32 @@ impl PruneReaders {
             {
                 hook();
             }
-            let stale_slices: Vec<(String, String)> = store
-                .endpointslice_service
-                .iter()
-                .filter(|entry| !live_eps.contains(entry.key()))
-                .map(|entry| entry.key().clone())
+            let stale_slices: Vec<(String, String)> = descriptors::ENDPOINT_SLICE
+                .stored_keys
+                .map(|f| f(store))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|key| !live_eps.contains(key))
                 .collect();
-            for (ns, slice_name) in stale_slices {
-                let obj_ref =
-                    kube::runtime::reflector::ObjectRef::<EndpointSlice>::new(&slice_name)
-                        .within(&ns);
-                if store.evict_endpointslice_if_absent(&ns, &slice_name, || {
-                    self.endpoint_slices.get(&obj_ref).is_none()
-                }) {
-                    pruned += 1;
-                    log::info!("pruned stale EndpointSlice {ns}/{slice_name} from store");
+            if let Some(evict_if_absent) = descriptors::ENDPOINT_SLICE.evict_if_absent {
+                for (ns, slice_name) in stale_slices {
+                    let obj_ref =
+                        kube::runtime::reflector::ObjectRef::<EndpointSlice>::new(&slice_name)
+                            .within(&ns);
+                    if evict_if_absent(store, &ns, &slice_name, &mut || {
+                        self.endpoint_slices.get(&obj_ref).is_none()
+                    }) {
+                        pruned += 1;
+                        log::info!("pruned stale EndpointSlice {ns}/{slice_name} from store");
+                    }
                 }
             }
         }
         // Secrets/ConfigMaps deleted from Kubernetes must not linger in memory,
         // and pruning must emit the same dependency events as normal eviction so
         // Gateway and BackendTLSPolicy reconcilers recompute derived state.
-        pruned += prune_map_with(
-            &store.secrets,
-            &live_names(&self.secrets),
-            "Secret",
-            |key| store.evict_secret(key),
-        );
-        pruned += prune_map_with(
-            &store.config_maps,
-            &live_names(&self.config_maps),
-            "ConfigMap",
-            |key| store.evict_config_map(key),
-        );
+        pruned += prune_with_descriptor(&descriptors::SECRET, store, &self.secrets, lkg_ns);
+        pruned += prune_with_descriptor(&descriptors::CONFIG_MAP, store, &self.config_maps, lkg_ns);
 
         // GatewayClass is cluster-scoped and keyed by name. Share deleted-class
         // retention/withholding/cleanup with on_deleted so missing or corrupt
@@ -373,11 +370,13 @@ impl PruneReaders {
                 .any(|gw| gw.spec.gateway_class_name == class_name)
                 || store.has_gateways_for_class(class_name)
         };
-        let stale: Vec<String> = store
-            .gateway_classes
-            .iter()
-            .filter(|entry| !live_gc.contains(entry.key()))
-            .map(|entry| entry.key().clone())
+        let stale: Vec<String> = descriptors::GATEWAY_CLASS
+            .stored_keys
+            .map(|f| f(store))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, name)| name)
+            .filter(|name| !live_gc.contains(name))
             .collect();
         let mut pruned_gc = 0;
         for key in &stale {
