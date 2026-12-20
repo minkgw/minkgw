@@ -845,6 +845,29 @@ mod tests {
                 "evicting mismatched UID slice must not change published endpoints"
             );
             assert_eq!(addrs(), vec!["10.0.0.2", "10.0.0.9"]);
+
+            // Non-core CRD with kind: Service must be ignored when extracting
+            // owner_service_uid so its slice stays ownerless and published.
+            let mut knative_slice = mk_slice("slice-knative", None, "10.0.0.7");
+            knative_slice.metadata.owner_references = Some(vec![OwnerReference {
+                api_version: "serving.knative.dev/v1".into(),
+                kind: "Service".into(),
+                name: "svc".into(),
+                uid: "knative-uid".into(),
+                ..Default::default()
+            }]);
+            reconcile_endpointslice_inner(&knative_slice, &store).unwrap();
+            assert_eq!(
+                store
+                    .service_slice_endpoints
+                    .get(&("default".into(), "svc".into()))
+                    .unwrap()
+                    .get("slice-knative")
+                    .unwrap()
+                    .owner_service_uid,
+                None
+            );
+            assert_eq!(addrs(), vec!["10.0.0.2", "10.0.0.7", "10.0.0.9"]);
         }
     }
 }

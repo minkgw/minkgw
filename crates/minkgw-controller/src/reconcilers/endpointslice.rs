@@ -100,7 +100,12 @@ pub fn reconcile_endpointslice_inner(
     if !slice_name.is_empty() {
         let owner_service_uid = eps.metadata.owner_references.as_deref().and_then(|refs| {
             refs.iter()
-                .find(|r| r.kind == "Service" && r.name == service_name && !r.uid.is_empty())
+                .find(|r| {
+                    r.api_version == "v1"
+                        && r.kind == "Service"
+                        && r.name == service_name
+                        && !r.uid.is_empty()
+                })
                 .map(|r| r.uid.clone())
         });
         store.update_endpointslice(
