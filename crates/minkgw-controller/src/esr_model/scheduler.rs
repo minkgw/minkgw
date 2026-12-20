@@ -135,6 +135,10 @@ pub(crate) struct Sim {
     pub(crate) gc_pending_before_stage05: usize,
     /// Pending `Gateway` bus events snapshot right after Stage 0.5 completed.
     pub(crate) gw_pending_before_stage1: usize,
+    /// Stage 1 completed (initial Gateways settled after Stage 0/0.5).
+    pub(crate) stage1_done: bool,
+    /// Pending `ListenerSet` bus events snapshot right after Stage 1 completed.
+    pub(crate) ls_pending_before_stage2: usize,
 }
 
 fn fresh_store(has_gateway_class_kind: bool) -> ConfigStore {
@@ -244,6 +248,8 @@ impl Sim {
             && (!store.policy_inputs_synced()
                 || !initial_gateway_classes.is_empty()
                 || !synthesized_lkg_classes));
+        let stage1_done =
+            stage05_done && !listing.contains_key(&Kind::Gateway) && initial_gateways.is_empty();
         let tap = store.events.subscribe();
         Self {
             kinds: world.kinds.iter().map(|&k| (k, new_model(k))).collect(),
@@ -271,6 +277,8 @@ impl Sim {
             stage05_done,
             gc_pending_before_stage05: 0,
             gw_pending_before_stage1: 0,
+            stage1_done,
+            ls_pending_before_stage2: 0,
         }
     }
 
@@ -359,6 +367,8 @@ impl Sim {
             stage05_done: self.stage05_done,
             gc_pending_before_stage05: self.gc_pending_before_stage05,
             gw_pending_before_stage1: self.gw_pending_before_stage1,
+            stage1_done: self.stage1_done,
+            ls_pending_before_stage2: self.ls_pending_before_stage2,
         }
     }
 
@@ -550,14 +560,20 @@ impl Sim {
         self.cluster.fault.hash(&mut h);
         self.initial_gw_watch_remaining().hash(&mut h);
         self.initial_ls_watch_remaining().hash(&mut h);
-        // Initial LISTs matter to `Prune`, Stage 0 policy sync, and Stage 0.5 LKG synthesis.
-        if self.fault_budget > 0 || !self.store.policy_inputs_synced() || !self.stage05_done {
+        // Initial LISTs matter to `Prune`, Stage 0 policy sync, Stage 0.5 LKG synthesis, and Stage 1.
+        if self.fault_budget > 0
+            || !self.store.policy_inputs_synced()
+            || !self.stage05_done
+            || !self.stage1_done
+        {
             self.listing.hash(&mut h);
         }
         self.synthesized_lkg_classes.hash(&mut h);
         self.stage05_done.hash(&mut h);
         self.gc_pending_before_stage05.hash(&mut h);
         self.gw_pending_before_stage1.hash(&mut h);
+        self.stage1_done.hash(&mut h);
+        self.ls_pending_before_stage2.hash(&mut h);
         self.initial_policy_inputs.hash(&mut h);
         self.settled_policy_inputs.hash(&mut h);
         self.initial_gateway_classes.hash(&mut h);
@@ -591,14 +607,9 @@ impl Sim {
 
     fn can_sync_parents(&self) -> bool {
         !self.store.parents_synced()
-            && self.store.policy_inputs_synced()
-            && self.stage05_done
-            && self.gw_pending_before_stage1 == 0
-            && self.initial_gw_watch_remaining() == 0
+            && self.stage1_done
+            && self.ls_pending_before_stage2 == 0
             && self.initial_ls_watch_remaining() == 0
-            && self.initial_gateways.iter().all(|k| {
-                self.settled_initial_gateways.contains(k) || !self.kind(Kind::Gateway).is_cached(k)
-            })
             && self.initial_listener_sets.iter().all(|k| {
                 self.settled_initial_listener_sets.contains(k)
                     || !self.kind(Kind::ListenerSet).is_cached(k)
@@ -874,6 +885,7 @@ impl Sim {
                 self.settled_initial_gateways.clear();
                 self.initial_listener_sets.clear();
                 self.settled_initial_listener_sets.clear();
+                self.ls_pending_before_stage2 = 0;
             }
             Step::Watch(kind) => {
                 let (key, obj) = self
@@ -917,42 +929,28 @@ impl Sim {
             }
             Step::Bus(kind) => {
                 let store = Arc::clone(&self.store);
-                self.kind_mut(*kind).bus(&store);
+                let woken = self.kind_mut(*kind).bus(&store);
                 match kind {
-                    Kind::GatewayClass => {
-                        if self.gc_pending_before_stage05 > 0 {
-                            let queued: Vec<Key> = self
-                                .sched(Kind::GatewayClass)
-                                .queue
-                                .iter()
-                                .cloned()
-                                .collect();
-                            for k in queued {
-                                self.settled_initial_gateway_classes.remove(&k);
-                            }
-                            self.gc_pending_before_stage05 -= 1;
+                    Kind::GatewayClass if !self.stage05_done => {
+                        for k in woken {
+                            self.settled_initial_gateway_classes.remove(&k);
                         }
+                        self.gc_pending_before_stage05 =
+                            self.gc_pending_before_stage05.saturating_sub(1);
                     }
-                    Kind::Gateway => {
-                        if self.gw_pending_before_stage1 > 0 {
-                            let queued: Vec<Key> =
-                                self.sched(Kind::Gateway).queue.iter().cloned().collect();
-                            for k in queued {
-                                self.settled_initial_gateways.remove(&k);
-                            }
-                            self.gw_pending_before_stage1 -= 1;
+                    Kind::Gateway if !self.stage1_done => {
+                        for k in woken {
+                            self.settled_initial_gateways.remove(&k);
                         }
+                        self.gw_pending_before_stage1 =
+                            self.gw_pending_before_stage1.saturating_sub(1);
                     }
-                    Kind::ListenerSet => {
-                        let queued: Vec<Key> = self
-                            .sched(Kind::ListenerSet)
-                            .queue
-                            .iter()
-                            .cloned()
-                            .collect();
-                        for k in queued {
+                    Kind::ListenerSet if !self.store.parents_synced() => {
+                        for k in woken {
                             self.settled_initial_listener_sets.remove(&k);
                         }
+                        self.ls_pending_before_stage2 =
+                            self.ls_pending_before_stage2.saturating_sub(1);
                     }
                     _ => {}
                 }
@@ -993,22 +991,17 @@ impl Sim {
                             self.settled_policy_inputs.insert((*kind, key.clone()));
                         }
                         Kind::GatewayClass
-                            if self.store.policy_inputs_synced()
-                                && self.gc_pending_before_stage05 == 0
-                                && self.initial_gateway_classes.contains(key) =>
+                            if !self.stage05_done && self.initial_gateway_classes.contains(key) =>
                         {
                             self.settled_initial_gateway_classes.insert(key.clone());
                         }
                         Kind::Gateway
-                            if self.stage05_done
-                                && self.gw_pending_before_stage1 == 0
-                                && self.initial_gateways.contains(key) =>
+                            if !self.stage1_done && self.initial_gateways.contains(key) =>
                         {
                             self.settled_initial_gateways.insert(key.clone());
                         }
                         Kind::ListenerSet
-                            if self.stage05_done
-                                && self.gw_pending_before_stage1 == 0
+                            if !self.store.parents_synced()
                                 && self.initial_listener_sets.contains(key) =>
                         {
                             self.settled_initial_listener_sets.insert(key.clone());
@@ -1081,6 +1074,26 @@ impl Sim {
             self.settled_initial_gateway_classes.clear();
             if self.kinds.contains_key(&Kind::Gateway) {
                 self.gw_pending_before_stage1 = self.sched(Kind::Gateway).pending.len();
+            }
+        }
+
+        // Stage 1 -> 2: wait for Stage 0/0.5 events to reach Gateway and initial
+        // Gateways to settle, then snapshot the ListenerSet event boundary before
+        // allowing SyncParents.
+        if !self.stage1_done
+            && self.stage05_done
+            && !self.listing.contains_key(&Kind::Gateway)
+            && self.gw_pending_before_stage1 == 0
+            && self.initial_gateways.iter().all(|key| {
+                self.settled_initial_gateways.contains(key)
+                    || !self.kind(Kind::Gateway).is_cached(key)
+            })
+        {
+            self.stage1_done = true;
+            self.initial_gateways.clear();
+            self.settled_initial_gateways.clear();
+            if self.kinds.contains_key(&Kind::ListenerSet) {
+                self.ls_pending_before_stage2 = self.sched(Kind::ListenerSet).pending.len();
             }
         }
     }

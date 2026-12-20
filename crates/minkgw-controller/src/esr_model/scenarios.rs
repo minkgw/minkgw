@@ -2780,6 +2780,109 @@ fn policy_gate_cold_start_blocks_status_lkg_and_sync_parents_until_settled() {
 }
 
 #[test]
+fn missing_class_gateway_settlement_survives_unrelated_bus_events() {
+    use super::world::{policy_cm_key, policy_config_map_object};
+    let h = Harness::new();
+    let lkg_ns = crate::tls_policy::controller_namespace();
+    let cm_key = policy_cm_key(&lkg_ns);
+    let cm_short = (cm_key.1.clone(), cm_key.2.clone());
+    let gw_short = ("infra".to_string(), "gw".to_string());
+
+    let mut cluster = Cluster::default();
+    cluster.put(gw_key(), gateway_object());
+    cluster.put(cm_key, policy_config_map_object(&lkg_ns, true));
+    let mut sim = Sim::starting_in(
+        Arc::new(World::policy_gateway_class()),
+        &cluster.objects,
+        0,
+        true,
+    );
+
+    // 1. Complete Stage 0 (ConfigMap watch + reconcile).
+    sim.apply(&Step::Watch(Kind::ConfigMap), &h);
+    sim.apply(&Step::Reconcile(Kind::ConfigMap, cm_short), &h);
+    assert!(sim.store.policy_inputs_synced());
+
+    // 2. Drain GatewayClass bus events so Stage 0.5 finishes (no live class or LKG).
+    while sim.enabled().contains(&Step::Bus(Kind::GatewayClass)) {
+        sim.apply(&Step::Bus(Kind::GatewayClass), &h);
+    }
+    assert!(sim.stage05_done);
+    assert!(
+        sim.enabled().contains(&Step::Bus(Kind::Gateway)),
+        "Gateway bus still holds unrelated Stage 0 events"
+    );
+
+    // 3. Reconcile the missing-class Gateway before draining its bus; it returns
+    //    await_change() and settles, while SyncParents still waits on the barrier.
+    sim.apply(&Step::Watch(Kind::Gateway), &h);
+    sim.apply(&Step::Reconcile(Kind::Gateway, gw_short), &h);
+    assert!(!sim.enabled().contains(&Step::SyncParents));
+
+    // 4. Draining unrelated Gateway bus events must not discard the settlement.
+    while sim.enabled().contains(&Step::Bus(Kind::Gateway)) {
+        sim.apply(&Step::Bus(Kind::Gateway), &h);
+    }
+    assert!(
+        sim.enabled().contains(&Step::SyncParents),
+        "SyncParents must become enabled without a timer after unrelated Gateway bus events drain"
+    );
+}
+
+#[test]
+fn listener_set_cold_start_reversed_order_waits_for_stage1_gateway_event() {
+    use super::world::{http_gateway_object, listener_set_object, ls_key};
+    let h = Harness::new();
+    let mut ls_world = World::listener_set();
+    ls_world.kinds.retain(|k| *k != Kind::Service);
+    let mut cluster = Cluster::default();
+    cluster.put(gw_key(), http_gateway_object("gw", "*.example.com", true));
+    cluster.put(ls_key(), listener_set_object());
+    let mut sim = Sim::starting_in(Arc::new(ls_world), &cluster.objects, budget(0), true);
+
+    let ls_short = (ls_key().1, ls_key().2);
+    let gw_short = (gw_key().1, gw_key().2);
+    let ls_store_key = NamespacedName {
+        namespace: ls_short.0.clone(),
+        name: ls_short.1.clone(),
+    };
+
+    // 1. Watch and reconcile ListenerSet FIRST while its parent Gateway is absent.
+    sim.apply(&Step::Watch(Kind::ListenerSet), &h);
+    sim.apply(&Step::Reconcile(Kind::ListenerSet, ls_short.clone()), &h);
+    assert!(!sim.enabled().contains(&Step::SyncParents));
+
+    // 2. Watch and reconcile Gateway; Stage 1 completes and snapshots the
+    //    ListenerSet bus boundary containing Event::Gateway.
+    sim.apply(&Step::Watch(Kind::Gateway), &h);
+    sim.apply(&Step::Reconcile(Kind::Gateway, gw_short), &h);
+    assert!(sim.enabled().contains(&Step::Bus(Kind::ListenerSet)));
+    assert!(
+        !sim.enabled().contains(&Step::SyncParents),
+        "SyncParents must wait for ListenerSet to consume Stage 1 Event::Gateway"
+    );
+
+    // 3. Drain ListenerSet bus events (Event::ListenerSet from step 1 followed by
+    //    Event::Gateway from step 2); Event::Gateway invalidates ListenerSet so
+    //    SyncParents stays disabled until ListenerSet reconciles again.
+    while sim.enabled().contains(&Step::Bus(Kind::ListenerSet)) {
+        sim.apply(&Step::Bus(Kind::ListenerSet), &h);
+    }
+    assert!(sim.sched(Kind::ListenerSet).queue.contains(&ls_short));
+    assert!(!sim.enabled().contains(&Step::SyncParents));
+
+    // 4. Reconcile ListenerSet again -> accepted and SyncParents becomes enabled.
+    sim.apply(&Step::Reconcile(Kind::ListenerSet, ls_short), &h);
+    assert!(
+        sim.store
+            .listener_sets
+            .get(&ls_store_key)
+            .is_some_and(|s| s.accepted)
+    );
+    assert!(sim.enabled().contains(&Step::SyncParents));
+}
+
+#[test]
 fn converges_backend_tls_policy_and_ca_configmap() {
     use super::world::{
         EDIT_CA_CM_EMPTY, EDIT_CA_CM_VALID, backend_tls_policy_object, btls_key, ca_cm_key,

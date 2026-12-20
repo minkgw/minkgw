@@ -109,8 +109,9 @@ pub(crate) trait ModelKind {
     /// The owners a watch event for `key` wakes: from the cached object, or
     /// from the event's object when nothing is cached yet.
     fn owners(&self, key: &Key, obj: Option<&Arc<Value>>) -> Vec<(Kind, Key)>;
-    /// Map the oldest pending store event through the trigger function.
-    fn bus(&mut self, store: &ConfigStore);
+    /// Map the oldest pending store event through the trigger function,
+    /// returning the keys it enqueued.
+    fn bus(&mut self, store: &ConfigStore) -> Vec<Key>;
     /// Run the real reconcile for a cached `key` (`None`: not in the
     /// reflector, the runtime's `ObjectNotFound`).
     fn reconcile(
@@ -232,13 +233,15 @@ where
             .collect()
     }
 
-    fn bus(&mut self, store: &ConfigStore) {
+    fn bus(&mut self, store: &ConfigStore) -> Vec<Key> {
         let event = self.sched.pending.pop_front().expect("enabled");
         let Some(triggers) = self.desc.triggers else {
-            return;
+            return Vec::new();
         };
         let cache: Vec<Arc<K>> = self.cache.values().map(|(o, _)| Arc::clone(o)).collect();
-        self.sched.queue.extend(triggers(&event, &cache, store));
+        let keys = triggers(&event, &cache, store);
+        self.sched.queue.extend(keys.iter().cloned());
+        keys
     }
 
     fn reconcile(
