@@ -66,7 +66,16 @@ jobs:
             --expected-version "${GATEWAY_API_VERSION}" \
             --expected-channel experimental
 
+      - name: Mark CI k3s cluster as disposable for ESR replay
+        run: |
+          set -euo pipefail
+          kubectl -n kube-system create configmap minkgw-esr-replay-disposable \
+            --from-literal=disposable=true \
+            --dry-run=client -o yaml | kubectl apply -f -
+
       - name: Run live API server trace replay tests
+        env:
+          MINKGW_ESR_REPLAY_KUBECONFIG: /etc/rancher/k3s/k3s.yaml
         run: >-
           cargo test --locked -p minkgw-controller --lib --
           esr_replay::live:: --ignored --nocapture --test-threads=1

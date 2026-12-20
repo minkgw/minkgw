@@ -349,9 +349,16 @@ fn nn(ns: Option<&str>, name: &str) -> NamespacedName {
 fn reconcile_gateway_class_fut<'a>(
     gc: Arc<GatewayClass>,
     ctx: Arc<ReconcileContext>,
-    _: &'a DataplaneTemplate,
+    template: &'a DataplaneTemplate,
 ) -> ReconcileFuture<'a> {
-    Box::pin(reconcilers::gateway_class::reconcile_gateway_class(gc, ctx))
+    Box::pin(
+        reconcilers::gateway_class::reconcile_gateway_class_with_support(
+            gc,
+            ctx,
+            &template.controller_namespace,
+            crate::tls_policy::CONTROLLER_SUPPORTS_ENFORCE,
+        ),
+    )
 }
 
 fn reconcile_gateway_fut<'a>(

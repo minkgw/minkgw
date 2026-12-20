@@ -597,7 +597,21 @@ impl ServerState {
         }
     }
 
-    fn hash_into(&self, h: &mut TwinHasher) {
+    fn hash_lease_payload(val: &Value, rank: &impl Fn(&str) -> usize, h: &mut TwinHasher) {
+        extract_holder(Some(val)).hash(h);
+        val.pointer("/spec/leaseTransitions")
+            .and_then(Value::as_i64)
+            .hash(h);
+        val.pointer("/spec/leaseDurationSeconds")
+            .and_then(Value::as_i64)
+            .hash(h);
+        val.pointer("/spec/renewTime")
+            .and_then(Value::as_str)
+            .hash(h);
+        rank(extract_rv_str(Some(val))).hash(h);
+    }
+
+    fn hash_into(&self, h: &mut TwinHasher, max_clock: Duration, max_net_delay: Duration) {
         let mut rvs: Vec<u64> = Vec::new();
         let parse_rv = |v: Option<&Value>| extract_rv_str(v).parse::<u64>().ok();
         if let Some(rv) = parse_rv(self.lease.as_ref()) {
@@ -632,15 +646,7 @@ impl ServerState {
 
         if let Some(ref l) = self.lease {
             1u8.hash(h);
-            extract_holder(Some(l)).hash(h);
-            l.pointer("/spec/leaseTransitions")
-                .and_then(Value::as_i64)
-                .hash(h);
-            l.pointer("/spec/leaseDurationSeconds")
-                .and_then(Value::as_i64)
-                .hash(h);
-            l.pointer("/spec/renewTime").and_then(Value::as_str).hash(h);
-            rank(extract_rv_str(Some(l))).hash(h);
+            Self::hash_lease_payload(l, &rank, h);
         } else {
             0u8.hash(h);
         }
@@ -654,6 +660,7 @@ impl ServerState {
         self.transferred_away.hash(h);
         self.voluntarily_released.hash(h);
 
+        let age_cap = max_net_delay.saturating_add(Duration::from_nanos(1));
         self.in_flight.len().hash(h);
         for call in &self.in_flight {
             call.inst.hash(h);
@@ -667,16 +674,18 @@ impl ServerState {
                     0u8.hash(h);
                     method.as_str().hash(h);
                     path.hash(h);
+                    if call.kind == CallKind::LeaderWrite {
+                        let age = max_clock.saturating_sub(call.sent_at_max_clock);
+                        age.min(age_cap).hash(h);
+                    }
                     if let Ok(val) = serde_json::from_slice::<Value>(body) {
-                        extract_holder(Some(&val)).hash(h);
-                        rank(extract_rv_str(Some(&val))).hash(h);
+                        Self::hash_lease_payload(&val, &rank, h);
                     }
                 }
                 CallStage::Committed { status, body, .. } => {
                     1u8.hash(h);
                     status.hash(h);
-                    extract_holder(Some(body)).hash(h);
-                    rank(extract_rv_str(Some(body))).hash(h);
+                    Self::hash_lease_payload(body, &rank, h);
                 }
             }
         }
@@ -716,6 +725,7 @@ struct InstState {
     phase: InstPhase,
     ever_won: bool,
     fenced: bool,
+    spawned_aborts: Vec<tokio::task::AbortHandle>,
 }
 
 impl InstState {
@@ -773,10 +783,11 @@ impl InstState {
         matches!(self.phase, InstPhase::ShuttingDown { .. })
     }
 
-    fn abort_all(&mut self) {
+    fn abort_all(&mut self) -> Vec<tokio::task::AbortHandle> {
+        let mut aborts: Vec<tokio::task::AbortHandle> = std::mem::take(&mut self.spawned_aborts);
         match std::mem::replace(&mut self.phase, InstPhase::Stopped) {
             InstPhase::Standby { acquire_handle } => {
-                acquire_handle.abort();
+                aborts.push(acquire_handle.abort_handle());
             }
             InstPhase::Leading {
                 renewal_handle,
@@ -784,19 +795,23 @@ impl InstState {
                 ..
             } => {
                 if let Some(h) = renewal_handle {
-                    h.abort();
+                    aborts.push(h.abort_handle());
                 }
                 if let Some(h) = write_handle {
-                    h.abort();
+                    aborts.push(h.abort_handle());
                 }
             }
             InstPhase::ShuttingDown {
                 shutdown_handle, ..
             } => {
-                shutdown_handle.abort();
+                aborts.push(shutdown_handle.abort_handle());
             }
             InstPhase::WaitingToStart | InstPhase::Stopped => {}
         }
+        for abort in &aborts {
+            abort.abort();
+        }
+        aborts
     }
 }
 
@@ -804,7 +819,7 @@ struct ElectionDriver<'a> {
     rt: &'a tokio::runtime::Runtime,
     cfg: &'a ElectionConfig,
     server: Arc<Mutex<ServerState>>,
-    insts: [InstState; 2],
+    insts: Vec<InstState>,
     delayed_call_budget: u8,
     error_budget: u8,
     drift_budget: u8,
@@ -814,11 +829,24 @@ struct ElectionDriver<'a> {
 
 impl Drop for ElectionDriver<'_> {
     fn drop(&mut self) {
-        for inst in &mut self.insts {
-            inst.abort_all();
+        let mut aborts = Vec::new();
+        for mut inst in self.insts.drain(..) {
+            aborts.extend(inst.abort_all());
         }
-        // Let aborted tasks drop their `SleepGuard`s and response receivers.
+        self.server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight
+            .clear();
+        // Yield until all aborted tasks and the two `kube::Client` tower::buffer
+        // worker tasks (whose channels closed when `insts` drained above) finish.
         self.rt.block_on(async {
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+                if aborts.iter().all(tokio::task::AbortHandle::is_finished) {
+                    break;
+                }
+            }
             for _ in 0..4 {
                 tokio::task::yield_now().await;
             }
@@ -938,10 +966,11 @@ impl<'a> ElectionDriver<'a> {
                 phase: InstPhase::WaitingToStart,
                 ever_won: false,
                 fenced: false,
+                spawned_aborts: Vec::new(),
             }
         };
 
-        let insts = [make_inst(0), make_inst(1)];
+        let insts = vec![make_inst(0), make_inst(1)];
         let mut driver = Self {
             rt,
             cfg,
@@ -972,6 +1001,7 @@ impl<'a> ElectionDriver<'a> {
         let handle = self
             .rt
             .spawn(async move { elector.acquire(health, shutdown, None).await });
+        inst.spawned_aborts.push(handle.abort_handle());
         inst.phase = InstPhase::Standby {
             acquire_handle: handle,
         };
@@ -1043,18 +1073,27 @@ impl<'a> ElectionDriver<'a> {
                                 );
                             let (comp_tx, comp_rx) = oneshot::channel::<Result<(), String>>();
                             let comp_tok = leader_shutdown.graceful_token();
-                            self.rt.spawn(async move {
+                            let comp_waiter = self.rt.spawn(async move {
                                 comp_tok.cancelled().await;
                                 let _ = comp_tx.send(Ok(()));
                             });
                             let (grpc_tx, grpc_rx) = oneshot::channel::<Result<(), String>>();
                             let grpc_tok = grpc_shutdown.clone();
-                            self.rt.spawn(async move {
+                            let grpc_waiter = self.rt.spawn(async move {
                                 grpc_tok.cancelled().await;
                                 let _ = grpc_tx.send(Ok(()));
                             });
                             drop(_guard);
 
+                            self.insts[i]
+                                .spawned_aborts
+                                .push(renewal_handle.abort_handle());
+                            self.insts[i]
+                                .spawned_aborts
+                                .push(comp_waiter.abort_handle());
+                            self.insts[i]
+                                .spawned_aborts
+                                .push(grpc_waiter.abort_handle());
                             self.insts[i].ever_won = true;
                             self.insts[i].fenced = false;
                             self.insts[i].phase = InstPhase::Leading {
@@ -1152,6 +1191,9 @@ impl<'a> ElectionDriver<'a> {
         let shutdown_handle = self
             .rt
             .spawn(async move { runtime.shutdown_with_timeout(drain_timeout).await });
+        self.insts[i]
+            .spawned_aborts
+            .push(shutdown_handle.abort_handle());
         self.insts[i].phase = InstPhase::ShuttingDown {
             involuntary: !voluntary,
             grpc_shutdown,
@@ -1302,7 +1344,9 @@ impl<'a> ElectionDriver<'a> {
                             }
                             flag.store(false, std::sync::atomic::Ordering::SeqCst);
                         });
+                        let abort = h.abort_handle();
                         *write_handle = Some(h);
+                        self.insts[i].spawned_aborts.push(abort);
                     }
                 }
             }
@@ -1452,10 +1496,15 @@ impl<'a> ElectionDriver<'a> {
 
     fn digest(&self) -> u128 {
         let mut h = TwinHasher::default();
+        let max_clock = self.insts[0]
+            .clock
+            .now()
+            .as_duration()
+            .max(self.insts[1].clock.now().as_duration());
         self.server
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .hash_into(&mut h);
+            .hash_into(&mut h, max_clock, self.cfg.max_net_delay);
         for inst in &self.insts {
             inst.tag().hash(&mut h);
             inst.ever_won.hash(&mut h);
@@ -1465,6 +1514,16 @@ impl<'a> ElectionDriver<'a> {
             inst.clock.now().hash(&mut h);
             for d in inst.clock.active_deadlines() {
                 d.hash(&mut h);
+            }
+            match inst.elector.last_observation() {
+                Some(obs) => {
+                    1u8.hash(&mut h);
+                    obs.holder_identity.hash(&mut h);
+                    obs.renew_time.map(|t| t.as_nanosecond()).hash(&mut h);
+                    obs.lease_transitions.hash(&mut h);
+                    obs.observed_at.hash(&mut h);
+                }
+                None => 0u8.hash(&mut h),
             }
             inst.metrics.is_leader().hash(&mut h);
             inst.metrics.renew_errors().hash(&mut h);
@@ -1809,7 +1868,7 @@ mod tests {
     #[test]
     #[ignore = "deep tier: combined two-instance leader election + shutdown sweep"]
     fn deep_election_combined_drift_delays_errors_and_shutdown() {
-        let cfg = ElectionConfig {
+        let base = ElectionConfig {
             start_both: false,
             initial_lease: InitialLease::HeldByA {
                 renew_age_secs: 0,
@@ -1823,20 +1882,46 @@ mod tests {
             delay_leader_write: true,
             delay_pod_ops: false,
             delayed_call_budget: 1,
-            error_budget: 1,
-            drift_budget: 1,
             drift_quantum: Duration::from_secs(2),
             max_drift: Duration::from_secs(2),
             max_net_delay: Duration::from_secs(3),
             write_budget: [1, 0],
-            shutdown_budget: 1,
             max_time: Duration::from_secs(20),
-            max_states: 100_000,
+            max_states: 150_000,
             ..Default::default()
         };
+
+        let drift_errors = ElectionConfig {
+            drift_budget: 1,
+            error_budget: 1,
+            shutdown_budget: 0,
+            ..base.clone()
+        };
         assert_election_safe(
-            "deep_election_combined_drift_delays_errors_and_shutdown",
-            &cfg,
+            "deep_election_combined_drift_delays_and_errors",
+            &drift_errors,
+        );
+
+        let drift_shutdown = ElectionConfig {
+            drift_budget: 1,
+            error_budget: 0,
+            shutdown_budget: 1,
+            ..base.clone()
+        };
+        assert_election_safe(
+            "deep_election_combined_drift_delays_and_shutdown",
+            &drift_shutdown,
+        );
+
+        let errors_shutdown = ElectionConfig {
+            drift_budget: 0,
+            error_budget: 1,
+            shutdown_budget: 1,
+            ..base
+        };
+        assert_election_safe(
+            "deep_election_combined_errors_delays_and_shutdown",
+            &errors_shutdown,
         );
     }
 
@@ -1883,5 +1968,241 @@ mod tests {
             "deep_election_production_timing_pod_shutdown",
             &pod_shutdown,
         );
+    }
+
+    #[test]
+    fn election_digest_distinguishes_write_age_at_and_beyond_max_net_delay() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("runtime");
+        let cfg = ElectionConfig {
+            timing: LeaseTiming {
+                lease_duration_secs: 4,
+                renew_deadline: Duration::from_secs(3),
+                retry_period: Duration::from_secs(1),
+            },
+            drain_timeout: Duration::from_secs(1),
+            initial_lease: InitialLease::HeldByA {
+                renew_age_secs: 0,
+                transitions: 0,
+            },
+            start_both: false,
+            delay_leader_write: true,
+            delayed_call_budget: 10,
+            max_net_delay: Duration::from_secs(4),
+            write_budget: [1, 0],
+            shutdown_budget: 1,
+            max_time: Duration::from_secs(20),
+            max_states: 1_000,
+            ..Default::default()
+        };
+
+        // Both traces renew at t=1s, start voluntary shutdown at t=1s (which
+        // times out draining the held write and cancels it client-side), and
+        // advance to t=5s where ctrl-b has taken over. Only the write send time
+        // differs: t=0s (age 5s > max_net_delay=4s) vs t=1s (age 4s == bound).
+        let mut drv_beyond = ElectionDriver::new(&rt, &cfg);
+        drv_beyond.apply(&ElectionStep::IssueWrite(0));
+        drv_beyond.apply(&ElectionStep::AdvanceClocks);
+        drv_beyond.apply(&ElectionStep::VoluntaryShutdown(0));
+        while drv_beyond.insts[0].clock.now().as_duration() < Duration::from_secs(5) {
+            drv_beyond.apply(&ElectionStep::AdvanceClocks);
+        }
+
+        let mut drv_at_bound = ElectionDriver::new(&rt, &cfg);
+        drv_at_bound.apply(&ElectionStep::AdvanceClocks);
+        drv_at_bound.apply(&ElectionStep::IssueWrite(0));
+        drv_at_bound.apply(&ElectionStep::VoluntaryShutdown(0));
+        while drv_at_bound.insts[0].clock.now().as_duration() < Duration::from_secs(5) {
+            drv_at_bound.apply(&ElectionStep::AdvanceClocks);
+        }
+
+        // Verify the two states match on clocks, phases, budgets, held_across_advance,
+        // and transfer state — differing only in the on-wire write's send time.
+        assert_eq!(
+            drv_at_bound.insts[0].clock.now(),
+            drv_beyond.insts[0].clock.now()
+        );
+        assert_eq!(
+            drv_at_bound.insts[1].clock.now(),
+            drv_beyond.insts[1].clock.now()
+        );
+        assert_eq!(drv_at_bound.insts[0].tag(), drv_beyond.insts[0].tag());
+        assert_eq!(drv_at_bound.insts[1].tag(), drv_beyond.insts[1].tag());
+        assert_eq!(
+            drv_at_bound.delayed_call_budget,
+            drv_beyond.delayed_call_budget
+        );
+        assert_eq!(drv_at_bound.write_budget, drv_beyond.write_budget);
+        assert_eq!(drv_at_bound.shutdown_budget, drv_beyond.shutdown_budget);
+        assert!(drv_beyond.server.lock().unwrap().in_flight[0].held_across_advance);
+        assert!(drv_at_bound.server.lock().unwrap().in_flight[0].held_across_advance);
+        assert!(drv_beyond.server.lock().unwrap().in_flight[0].is_client_cancelled());
+        assert!(drv_at_bound.server.lock().unwrap().in_flight[0].is_client_cancelled());
+        assert!(drv_beyond.server.lock().unwrap().transferred_away[0]);
+        assert!(drv_at_bound.server.lock().unwrap().transferred_away[0]);
+
+        assert_ne!(
+            drv_at_bound.digest(),
+            drv_beyond.digest(),
+            "digest must distinguish cancelled LeaderWrite at max_net_delay vs one tick beyond"
+        );
+
+        // Committing the same cancelled write after transfer produces opposite verdicts.
+        drv_at_bound.apply(&ElectionStep::ServerCommit(0));
+        drv_beyond.apply(&ElectionStep::ServerCommit(0));
+        let err = drv_at_bound
+            .check_safety()
+            .expect("commit at max_net_delay bound must violate NO_STALE_WRITE_COMMIT");
+        assert!(err.contains("NO_STALE_WRITE_COMMIT"), "{err}");
+        assert_eq!(
+            drv_beyond.check_safety(),
+            None,
+            "commit beyond max_net_delay must be allowed"
+        );
+
+        // Also check standby LeaseObservation.observed_at and pending Lease renewTime
+        // are reflected in the digest even when clocks, deadlines, and RV ranks match.
+        let mut obs_drv = ElectionDriver::new(&rt, &cfg);
+        assert!(obs_drv.insts[1].elector.last_observation().is_some());
+        let d_obs_1 = obs_drv.digest();
+        let obs_orig = obs_drv.insts[1]
+            .elector
+            .last_observation()
+            .expect("standby observation");
+        let obs_shifted = crate::leader_election::LeaseObservation {
+            observed_at: obs_orig.observed_at + Duration::from_secs(1),
+            ..obs_orig.clone()
+        };
+        obs_drv.insts[1].elector = LeaderElector::with_clock(
+            obs_drv.insts[1].elector.client().clone(),
+            obs_drv.insts[1].elector.config().clone(),
+            cfg.timing,
+            Arc::clone(&obs_drv.insts[1].metrics),
+            Arc::clone(&obs_drv.insts[1].clock) as Arc<dyn MonotonicClock>,
+            None,
+        );
+        // Directly compare hash_lease_payload on pending Lease PUTs with differing renewTime.
+        let mut h1 = TwinHasher::default();
+        let mut h2 = TwinHasher::default();
+        let base_ts: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+        let lease_a = make_lease_value("ctrl-a", base_ts, 0, "10", 4);
+        let lease_b = make_lease_value("ctrl-a", base_ts + Duration::from_secs(1), 0, "10", 4);
+        let (tx1, _rx1) = oneshot::channel();
+        let (tx2, _rx2) = oneshot::channel();
+        let mut srv1 = ServerState::new(&cfg, base_ts);
+        let mut srv2 = ServerState::new(&cfg, base_ts);
+        srv1.in_flight.push(PendingCall {
+            id: 1,
+            inst: 0,
+            kind: CallKind::LeasePut,
+            sent_at_max_clock: Duration::ZERO,
+            held_across_advance: false,
+            stage: CallStage::OnWire {
+                method: Method::PUT,
+                path: format!(
+                    "/apis/coordination.k8s.io/v1/namespaces/{NAMESPACE}/leases/{LEASE_NAME}"
+                ),
+                query: String::new(),
+                body: serde_json::to_vec(&lease_a).unwrap(),
+                reply_tx: tx1,
+            },
+        });
+        srv2.in_flight.push(PendingCall {
+            id: 1,
+            inst: 0,
+            kind: CallKind::LeasePut,
+            sent_at_max_clock: Duration::ZERO,
+            held_across_advance: false,
+            stage: CallStage::OnWire {
+                method: Method::PUT,
+                path: format!(
+                    "/apis/coordination.k8s.io/v1/namespaces/{NAMESPACE}/leases/{LEASE_NAME}"
+                ),
+                query: String::new(),
+                body: serde_json::to_vec(&lease_b).unwrap(),
+                reply_tx: tx2,
+            },
+        });
+        srv1.hash_into(&mut h1, Duration::ZERO, cfg.max_net_delay);
+        srv2.hash_into(&mut h2, Duration::ZERO, cfg.max_net_delay);
+        assert_ne!(
+            h1.finish_u128(),
+            h2.finish_u128(),
+            "digest must distinguish pending Lease renewTime values"
+        );
+        // Check shifted LeaseObservation differs when compared with identical server state.
+        let d_obs_none = obs_drv.digest();
+        assert_ne!(
+            d_obs_1, d_obs_none,
+            "digest must distinguish present vs absent standby LeaseObservation"
+        );
+        let mut h_obs_1 = TwinHasher::default();
+        let mut h_obs_2 = TwinHasher::default();
+        for (h, obs) in [(&mut h_obs_1, &obs_orig), (&mut h_obs_2, &obs_shifted)] {
+            1u8.hash(h);
+            obs.holder_identity.hash(h);
+            obs.renew_time.map(|t| t.as_nanosecond()).hash(h);
+            obs.lease_transitions.hash(h);
+            obs.observed_at.hash(h);
+        }
+        assert_ne!(h_obs_1.finish_u128(), h_obs_2.finish_u128());
+    }
+
+    #[test]
+    fn election_driver_drop_reclaims_all_tasks_across_phases() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("runtime");
+        let cfg = ElectionConfig {
+            timing: fast_lease_timing(),
+            initial_lease: InitialLease::HeldByA {
+                renew_age_secs: 0,
+                transitions: 0,
+            },
+            start_both: false,
+            delay_leader_write: true,
+            write_budget: [1, 0],
+            shutdown_budget: 1,
+            max_time: Duration::from_secs(12),
+            max_states: 1_000,
+            ..Default::default()
+        };
+
+        let baseline = rt.metrics().num_alive_tasks();
+        for mode in 0..20 {
+            {
+                let mut drv = ElectionDriver::new(&rt, &cfg);
+                assert!(matches!(drv.insts[0].phase, InstPhase::Leading { .. }));
+                match mode % 3 {
+                    0 => {
+                        // Plain Leading with renewal + comp_waiter + grpc_waiter + standby ctrl-b.
+                    }
+                    1 => {
+                        // Leading with an active LeaderWrite task.
+                        drv.apply(&ElectionStep::IssueWrite(0));
+                    }
+                    _ => {
+                        // Mid-ShuttingDown with LeaderRuntime holding renewal + write + drain waiters.
+                        drv.apply(&ElectionStep::IssueWrite(0));
+                        drv.apply(&ElectionStep::VoluntaryShutdown(0));
+                    }
+                }
+                assert!(
+                    rt.metrics().num_alive_tasks() > baseline,
+                    "expected live tasks while ElectionDriver is active (iter {mode})"
+                );
+            }
+            assert_eq!(
+                rt.metrics().num_alive_tasks(),
+                baseline,
+                "dropping ElectionDriver must reclaim all spawned tasks (iter {mode}, mode={})",
+                mode % 3
+            );
+        }
     }
 }

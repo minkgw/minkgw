@@ -350,7 +350,30 @@ async fn replace_cas(
     }
 }
 
+struct AcquireCtx<'a> {
+    leases: &'a Api<Lease>,
+    lease_name: &'a str,
+    identity: &'a str,
+    timing: LeaseTiming,
+    clock: &'a dyn MonotonicClock,
+    wall_origin: Option<Timestamp>,
+    #[cfg(all(test, not(coverage)))]
+    observation_mirror: Option<&'a std::sync::Mutex<Option<LeaseObservation>>>,
+}
+
+impl AcquireCtx<'_> {
+    fn sync_observation(&self, observation: &Option<LeaseObservation>) {
+        #[cfg(all(test, not(coverage)))]
+        if let Some(mirror) = self.observation_mirror {
+            *mirror.lock().unwrap_or_else(|e| e.into_inner()) = observation.clone();
+        }
+        #[cfg(not(all(test, not(coverage))))]
+        let _ = observation;
+    }
+}
+
 /// Attempt to acquire (or reclaim) the Lease using optimistic `resourceVersion` CAS.
+#[cfg(test)]
 async fn try_acquire(
     leases: &Api<Lease>,
     lease_name: &str,
@@ -360,6 +383,35 @@ async fn try_acquire(
     clock: &dyn MonotonicClock,
     wall_origin: Option<Timestamp>,
 ) -> Result<bool, kube::Error> {
+    try_acquire_inner(
+        AcquireCtx {
+            leases,
+            lease_name,
+            identity,
+            timing,
+            clock,
+            wall_origin,
+            #[cfg(all(test, not(coverage)))]
+            observation_mirror: None,
+        },
+        observation,
+    )
+    .await
+}
+
+async fn try_acquire_inner(
+    ctx: AcquireCtx<'_>,
+    observation: &mut Option<LeaseObservation>,
+) -> Result<bool, kube::Error> {
+    let AcquireCtx {
+        leases,
+        lease_name,
+        identity,
+        timing,
+        clock,
+        wall_origin,
+        ..
+    } = ctx;
     let wall_now = |clock: &dyn MonotonicClock| match wall_origin {
         Some(origin) => MicroTime(origin + clock.now().as_duration()),
         None => now_micro_time(),
@@ -403,14 +455,18 @@ async fn try_acquire(
 
             let can_take = match wall_takeover {
                 Some(can) => can,
-                None => LeaseObservation::can_take_over(
-                    observation,
-                    holder,
-                    renew_time,
-                    transitions,
-                    duration_secs,
-                    clock.now(),
-                ),
+                None => {
+                    let can = LeaseObservation::can_take_over(
+                        observation,
+                        holder,
+                        renew_time,
+                        transitions,
+                        duration_secs,
+                        clock.now(),
+                    );
+                    ctx.sync_observation(observation);
+                    can
+                }
             };
             if !can_take {
                 return Ok(false);
@@ -431,6 +487,7 @@ async fn try_acquire(
             let won = replace_cas(leases, lease_name, &updated).await?;
             if won {
                 *observation = None;
+                ctx.sync_observation(observation);
             }
             Ok(won)
         }
@@ -453,6 +510,7 @@ async fn try_acquire(
             match leases.create(&lease_post_params(), &lease).await {
                 Ok(_) => {
                     *observation = None;
+                    ctx.sync_observation(observation);
                     Ok(true)
                 }
                 Err(e) if api_code(&e) == Some(409) => Ok(false),
@@ -857,6 +915,8 @@ pub struct LeaderElector {
     metrics: Arc<LeaderMetrics>,
     clock: Arc<dyn MonotonicClock>,
     wall_origin: Option<Timestamp>,
+    #[cfg(all(test, not(coverage)))]
+    last_observation: Arc<std::sync::Mutex<Option<LeaseObservation>>>,
 }
 
 impl LeaderElector {
@@ -900,7 +960,17 @@ impl LeaderElector {
             metrics,
             clock,
             wall_origin,
+            #[cfg(all(test, not(coverage)))]
+            last_observation: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    #[cfg(all(test, not(coverage)))]
+    pub(crate) fn last_observation(&self) -> Option<LeaseObservation> {
+        self.last_observation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn client(&self) -> &kube::Client {
@@ -942,6 +1012,13 @@ impl LeaderElector {
             label_target.map(|_| Api::namespaced(self.client.clone(), &self.config.namespace));
         let mut self_label_clean = label_target.is_none();
         let mut observation: Option<LeaseObservation> = None;
+        #[cfg(all(test, not(coverage)))]
+        {
+            *self
+                .last_observation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
 
         loop {
             if shutdown.is_cancelled() {
@@ -1000,14 +1077,18 @@ impl LeaderElector {
                 res = timeout(
                     self.clock.as_ref(),
                     self.timing.renew_deadline,
-                    try_acquire(
-                        &leases,
-                        &self.config.lease_name,
-                        &self.config.identity,
+                    try_acquire_inner(
+                        AcquireCtx {
+                            leases: &leases,
+                            lease_name: &self.config.lease_name,
+                            identity: &self.config.identity,
+                            timing: self.timing,
+                            clock: self.clock.as_ref(),
+                            wall_origin: self.wall_origin,
+                            #[cfg(all(test, not(coverage)))]
+                            observation_mirror: Some(&self.last_observation),
+                        },
                         &mut observation,
-                        self.timing,
-                        self.clock.as_ref(),
-                        self.wall_origin,
                     ),
                 ) => res,
             };
