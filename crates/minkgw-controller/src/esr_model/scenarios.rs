@@ -2315,16 +2315,22 @@ fn deep_converges_gateway_class_and_gateway_lifecycle() {
     settled_pf.allowed_actions = vec![UserAction::delete(gw_key())];
     assert_converges(&check(settled_pf, &h, MAX_STATES));
 
-    // 1c. Policy-free Gateway create or GatewayClass delete (no Gateway present)
-    //     under a settled GatewayClass.
-    let mut create_gw = settled_world_in(
+    // 1c. Policy-free Gateway create OR GatewayClass delete (kept independent so
+    //     MODEL_BUDGET>=2 cannot create a Gateway and then delete its policy-free
+    //     Default class, which is the intentional retention exception in 1b).
+    let settled_gc_only = settled_world_in(
         &h,
         World::gateway_with_class(),
         &[(gc_key(), gateway_class_object())],
         budget(1),
     );
-    create_gw.allowed_actions = vec![UserAction::create(gw_key()), UserAction::delete(gc_key())];
+    let mut create_gw = settled_gc_only.fork();
+    create_gw.allowed_actions = vec![UserAction::create(gw_key())];
     assert_converges(&check(create_gw, &h, MAX_STATES));
+
+    let mut delete_gc = settled_gc_only;
+    delete_gc.allowed_actions = vec![UserAction::delete(gc_key())];
+    assert_converges(&check(delete_gc, &h, MAX_STATES));
 
     // 2. Deleted policy-bearing GatewayClass (LKG Secret seeded) with Gateway,
     //    Service, EndpointSlice, and owned Deployment kept as recovery evidence.
