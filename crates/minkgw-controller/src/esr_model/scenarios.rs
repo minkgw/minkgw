@@ -497,7 +497,7 @@ fn observable_detects_mutations_to_every_component() {
     assert_mutated("store.superseded_slices", &|s| {
         s.store
             .superseded_slices
-            .insert(nn.clone(), vec![(77, Instant::now())]);
+            .insert(nn.clone(), vec![(77, crate::clock::MonotonicInstant::ZERO)]);
     });
     assert_mutated("store.data_plane_applied", &|s| {
         s.store.data_plane_applied.insert(

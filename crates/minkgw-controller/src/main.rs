@@ -1,15 +1,7 @@
 use std::sync::Arc;
 
-use k8s_openapi::api::core::v1::{ConfigMap, Secret, Service};
-use k8s_openapi::api::discovery::v1::EndpointSlice;
-use kube::api::Api;
-use kube::runtime::Controller;
-use kube::runtime::reflector::ObjectRef;
 use minkgw_controller::compiler;
-use minkgw_controller::gateway_types::{
-    BackendTLSPolicy, GRPCRoute, Gateway, GatewayClass, HTTPRoute, ListenerSet, ReferenceGrant,
-    TCPRoute, TLSRoute, UDPRoute,
-};
+use minkgw_controller::descriptors;
 use minkgw_controller::grpc_server;
 use minkgw_controller::health;
 use minkgw_controller::leader_election::{LeaderElectionConfig, LeaderElector};
@@ -17,40 +9,14 @@ use minkgw_controller::promotion::{
     PromotionSignals, PromotionSyncs, run_promotion_task, wait_for_promo_failure,
 };
 use minkgw_controller::prune::{PruneReaders, spawn_prune_task};
-use minkgw_controller::reconcilers::{
-    self, ReconcileContext,
-    backend_tls_policy::reconcile_backend_tls_policy,
-    configmap::{reconcile_configmap, reconcile_configmap_inner},
-    endpointslice::{reconcile_endpointslice, reconcile_endpointslice_inner},
-    gateway::reconcile_gateway,
-    gateway_class::reconcile_gateway_class,
-    grpc_route::reconcile_grpc_route,
-    http_route::reconcile_http_route,
-    l4_route::reconcile_l4_route,
-    listener_set::reconcile_listener_set,
-    namespace::reconcile_namespace,
-    reference_grant::reconcile_reference_grant,
-    secret::{reconcile_inner as reconcile_secret_inner, reconcile_secret},
-    service::reconcile_service,
-    tls_route::reconcile_tls_route,
-};
-use minkgw_controller::registry::{
-    self, ControllerSync, controller, evict_by_key, spawn_shutdown, spawn_with_sync_shutdown,
-    spec_controller, watch_cache_then,
-};
+use minkgw_controller::reconcilers::ReconcileContext;
 use minkgw_controller::shutdown::{
     LeaderRuntime, LeaderShutdown, ThreadDrain, wait_for_comp_exit, wait_for_grpc_exit,
     wait_for_leader_lost,
 };
-use minkgw_controller::store::{self, ConfigStore, NamespacedName, RouteKind};
+use minkgw_controller::store::ConfigStore;
 use minkgw_controller::tls::GrpcTlsPaths;
 use minkgw_controller::tls_policy;
-use minkgw_controller::triggers::{
-    RouteRefs, backend_tls_policies_for, backend_tls_policy_references_ca_config_map,
-    gateway_class_references_config_map, gateway_classes_for, gateway_references_ca_config_map,
-    gateway_references_client_cert_secret, gateway_references_listener_cert_secret, gateways_for,
-    gateways_for_endpointslice, listener_sets_for, on_events_tracked, routes_for,
-};
 use minkgw_types::proto::minkgw::config::v1::config_distribution_server::ConfigDistributionServer;
 use minkgw_types::*;
 use tokio::sync::watch;
@@ -194,445 +160,127 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut leader_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     // ── Controllers ─────────────────────────────────────────────────────────
-    // Every kind goes through `registry::spawn_shutdown` (or
-    // `registry::spawn_with_sync_shutdown`): shared error policy (404 → evict,
-    // else requeue), ObjectNotFound eviction, per-kind timing. A kind
-    // re-reconciles on its own watch and on the store's dependency events
-    // (`triggers`): the reconciler owning some state publishes an event right
-    // after writing it, and the controllers deriving status from that state
-    // map the event to their objects. Kubernetes `watches` remain only where
-    // the dependency is a Kubernetes object we do not otherwise reconcile in
-    // order (ConfigMap, Secret, the dataplane's EndpointSlice), wrapped in
-    // `watch_cache_then` so apply caches and delete evicts before the dependent runs.
+    // Every kind is declared once in `minkgw_controller::descriptors` (shared
+    // with `prune.rs` and `esr_model::kinds`) and spawned here via
+    // `descriptors::spawn_controller`.
     let lkg_ns = tls_policy::controller_namespace();
-    let (gc_ctrl, gc_ready) = spec_controller::<GatewayClass>(&client, &ctx.store);
-    let gc_reader_for_cm = gc_ctrl.store();
-    let gc_reader_for_secret = gc_ctrl.store();
-    let gc_reader_for_events = gc_ctrl.store();
-    let gc_sync = ControllerSync::new("GatewayClass", gc_reader_for_events.clone(), gc_ready, true);
-    let gc_lkg_ns_secret = lkg_ns.clone();
-    let gc_store_for_secret = Arc::clone(&ctx.store);
-    let gc_lkg_ns_events = lkg_ns.clone();
-    let gc_lkg_ns_gone = lkg_ns.clone();
-    let gc_ctrl = gc_ctrl
-        .reconcile_on(watch_cache_then(
-            Api::<ConfigMap>::all(client.clone()),
-            ctx.store.clone(),
-            reconcile_configmap_inner,
-            |cm, store| evict_by_key(cm, |k| store.evict_config_map(k)),
-            move |cm| {
-                let (Some(ns), Some(name)) = (
-                    cm.metadata.namespace.as_deref(),
-                    cm.metadata.name.as_deref(),
-                ) else {
-                    return Vec::new();
-                };
-                gc_reader_for_cm
-                    .state()
-                    .iter()
-                    .filter(|gc| gateway_class_references_config_map(gc, ns, name))
-                    .map(|gc| ObjectRef::from_obj(gc.as_ref()))
-                    .collect::<Vec<_>>()
-            },
-        ))
-        .reconcile_on(watch_cache_then(
-            Api::<Secret>::namespaced(client.clone(), &lkg_ns),
-            ctx.store.clone(),
-            reconcile_secret_inner,
-            |sec, store| evict_by_key(sec, |k| store.evict_secret(k)),
-            move |sec| {
-                if sec.metadata.namespace.as_deref() != Some(gc_lkg_ns_secret.as_str())
-                    || sec.metadata.name.as_deref() != Some(tls_policy::LKG_SECRET_NAME)
-                {
-                    return Vec::new();
-                }
-                reconcilers::gateway_class::refresh_deleted_classes_from_lkg(
-                    &gc_store_for_secret,
-                    &gc_lkg_ns_secret,
-                );
-                gc_reader_for_secret
-                    .state()
-                    .iter()
-                    .map(|gc| ObjectRef::from_obj(gc.as_ref()))
-                    .collect::<Vec<_>>()
-            },
-        ))
-        .reconcile_on(on_events_tracked(
-            &ctx.store,
-            gc_reader_for_events,
-            gc_sync.clone(),
-            move |event, reader| gateway_classes_for(event, &reader.state(), &gc_lkg_ns_events),
-        ));
-    let (gc_reader, gc_handle) = registry::spawn_with_sync_shutdown(
-        "GatewayClass",
-        gc_ctrl,
-        reconcile_gateway_class,
-        ctx.clone(),
-        Some(Arc::new(
-            move |store: &ConfigStore, _ns: Option<&str>, name: &str| {
-                reconcilers::gateway_class::on_deleted(store, name, &gc_lkg_ns_gone)
-            },
-        )),
-        gc_sync.clone(),
+    let (gc_reader, gc_sync, gc_handle) = descriptors::spawn_controller(
+        &descriptors::GATEWAY_CLASS,
+        &client,
+        &ctx,
+        &lkg_ns,
         leader_shutdown.clone(),
     );
     leader_tasks.push(gc_handle);
-
-    // Gateway: owns its provisioned Service/Deployment; re-run on the
-    // ConfigMaps/Secrets its spec.tls names and on the EndpointSlice of its
-    // dataplane Service (address publication); everything else (class, routes,
-    // ListenerSets, Programmed acks, ReferenceGrants, Namespace labels) arrives
-    // as store events.
-    let (gw_ctrl, gw_ready) = spec_controller::<Gateway>(&client, &ctx.store);
-    let gw_ctrl = gw_ctrl
-        .owns(Api::<Service>::all(client.clone()), Default::default())
-        .owns(
-            Api::<k8s_openapi::api::apps::v1::Deployment>::all(client.clone()),
-            Default::default(),
-        );
-    let gw_reader_for_cm = gw_ctrl.store();
-    let gw_reader_for_secret = gw_ctrl.store();
-    let gw_reader_for_eps = gw_ctrl.store();
-    let gw_reader_for_events = gw_ctrl.store();
-    let gw_sync = ControllerSync::new("Gateway", gw_reader_for_events.clone(), gw_ready, true);
-    let gw_event_store = ctx.store.clone();
-    let gw_ctrl = gw_ctrl
-        .reconcile_on(watch_cache_then(
-            Api::<k8s_openapi::api::core::v1::ConfigMap>::all(client.clone()),
-            ctx.store.clone(),
-            reconcile_configmap_inner,
-            |cm, store| evict_by_key(cm, |k| store.evict_config_map(k)),
-            move |cm| {
-                let (Some(ns), Some(name)) = (
-                    cm.metadata.namespace.as_deref(),
-                    cm.metadata.name.as_deref(),
-                ) else {
-                    return Vec::new();
-                };
-                gw_reader_for_cm
-                    .state()
-                    .iter()
-                    .filter(|gw| gateway_references_ca_config_map(gw, ns, name))
-                    .map(|gw| ObjectRef::from_obj(gw.as_ref()))
-                    .collect::<Vec<_>>()
-            },
-        ))
-        .reconcile_on(watch_cache_then(
-            Api::<Secret>::all(client.clone()),
-            ctx.store.clone(),
-            reconcile_secret_inner,
-            |sec, store| evict_by_key(sec, |k| store.evict_secret(k)),
-            move |secret| {
-                let (Some(ns), Some(name)) = (
-                    secret.metadata.namespace.as_deref(),
-                    secret.metadata.name.as_deref(),
-                ) else {
-                    return Vec::new();
-                };
-                // The gRPC TLS material is copied into every Gateway's namespace, so
-                // rotating it re-provisions them all.
-                let tls_source =
-                    reconcilers::gateway::dataplane_template().is_grpc_tls_source(ns, name);
-                gw_reader_for_secret
-                    .state()
-                    .iter()
-                    .filter(|gw| {
-                        tls_source
-                            || gateway_references_client_cert_secret(gw, ns, name)
-                            || gateway_references_listener_cert_secret(gw, ns, name)
-                    })
-                    .map(|gw| ObjectRef::from_obj(gw.as_ref()))
-                    .collect::<Vec<_>>()
-            },
-        ))
-        .reconcile_on(watch_cache_then(
-            Api::<EndpointSlice>::all(client.clone()),
-            ctx.store.clone(),
-            reconcile_endpointslice_inner,
-            |eps, store| {
-                eps.metadata.name.as_deref().is_some_and(|name| {
-                    store.evict_endpointslice(
-                        eps.metadata.namespace.as_deref().unwrap_or_default(),
-                        name,
-                    )
-                })
-            },
-            move |eps| gateways_for_endpointslice(eps, || gw_reader_for_eps.state()),
-        ))
-        .reconcile_on(on_events_tracked(
-            &ctx.store,
-            gw_reader_for_events,
-            gw_sync.clone(),
-            move |event, reader| gateways_for(event, &reader.state(), &gw_event_store),
-        ));
-    let (gw_reader, gw_handle) = spawn_with_sync_shutdown(
-        "Gateway",
-        gw_ctrl,
-        reconcile_gateway,
-        ctx.clone(),
-        Some(Arc::new(
-            |store: &ConfigStore, ns: Option<&str>, name: &str| {
-                let key = NamespacedName {
-                    namespace: ns.unwrap_or_default().to_string(),
-                    name: name.to_string(),
-                };
-                store.evict_gateway(&key)
-            },
-        )),
-        gw_sync.clone(),
+    let (gw_reader, gw_sync, gw_handle) = descriptors::spawn_controller(
+        &descriptors::GATEWAY,
+        &client,
+        &ctx,
+        &lkg_ns,
         leader_shutdown.clone(),
     );
     leader_tasks.push(gw_handle);
-
-    let (ls_ctrl, ls_ready) = spec_controller::<ListenerSet>(&client, &ctx.store);
-    let ls_event_reader = ls_ctrl.store();
-    let ls_sync = ControllerSync::new("ListenerSet", ls_event_reader.clone(), ls_ready, true);
-    let ls_ctrl = ls_ctrl.reconcile_on(on_events_tracked(
-        &ctx.store,
-        ls_event_reader,
-        ls_sync.clone(),
-        |event, reader| listener_sets_for(event, &reader.state()),
-    ));
-    let (ls_reader, ls_handle) = spawn_with_sync_shutdown(
-        "ListenerSet",
-        ls_ctrl,
-        reconcile_listener_set,
-        ctx.clone(),
-        Some(Arc::new(
-            |store: &ConfigStore, ns: Option<&str>, name: &str| {
-                let key = NamespacedName {
-                    namespace: ns.unwrap_or_default().to_string(),
-                    name: name.to_string(),
-                };
-                store.evict_listener_set(&key)
-            },
-        )),
-        ls_sync.clone(),
+    let (ls_reader, ls_sync, ls_handle) = descriptors::spawn_controller(
+        &descriptors::LISTENER_SET,
+        &client,
+        &ctx,
+        &lkg_ns,
         leader_shutdown.clone(),
     );
     leader_tasks.push(ls_handle);
-
-    let (hr_ctrl, hr_sync) = route_controller::<HTTPRoute>("HTTPRoute", &client, &ctx.store);
-    let (hr_reader, hr_handle) = spawn_with_sync_shutdown(
-        "HTTPRoute",
-        hr_ctrl,
-        reconcile_http_route,
-        ctx.clone(),
-        Some(gone_route(|s| &s.http_routes, RouteKind::Http)),
-        hr_sync.clone(),
+    let (hr_reader, hr_sync, hr_handle) = descriptors::spawn_controller(
+        &descriptors::HTTP_ROUTE,
+        &client,
+        &ctx,
+        &lkg_ns,
         leader_shutdown.clone(),
     );
     leader_tasks.push(hr_handle);
-    let (grpc_ctrl, grpc_sync) = route_controller::<GRPCRoute>("GRPCRoute", &client, &ctx.store);
-    let (grpc_reader, grpc_handle) = spawn_with_sync_shutdown(
-        "GRPCRoute",
-        grpc_ctrl,
-        reconcile_grpc_route,
-        ctx.clone(),
-        Some(gone_route(|s| &s.grpc_routes, RouteKind::Grpc)),
-        grpc_sync.clone(),
+    let (grpc_reader, grpc_sync, grpc_handle) = descriptors::spawn_controller(
+        &descriptors::GRPC_ROUTE,
+        &client,
+        &ctx,
+        &lkg_ns,
         leader_shutdown.clone(),
     );
     leader_tasks.push(grpc_handle);
-    let (tls_ctrl, tls_sync) = route_controller::<TLSRoute>("TLSRoute", &client, &ctx.store);
-    let (tls_reader, tls_handle) = spawn_with_sync_shutdown(
-        "TLSRoute",
-        tls_ctrl,
-        reconcile_tls_route,
-        ctx.clone(),
-        Some(gone_route(|s| &s.tls_routes, RouteKind::Tls)),
-        tls_sync.clone(),
+    let (tls_reader, tls_sync, tls_handle) = descriptors::spawn_controller(
+        &descriptors::TLS_ROUTE,
+        &client,
+        &ctx,
+        &lkg_ns,
         leader_shutdown.clone(),
     );
     leader_tasks.push(tls_handle);
-    let (tcp_ctrl, tcp_sync) = route_controller::<TCPRoute>("TCPRoute", &client, &ctx.store);
-    let (tcp_reader, tcp_handle) = spawn_with_sync_shutdown(
-        "TCPRoute",
-        tcp_ctrl,
-        reconcile_l4_route::<TCPRoute>,
-        ctx.clone(),
-        Some(gone_route(|s| &s.tcp_routes, RouteKind::Tcp)),
-        tcp_sync.clone(),
+    let (tcp_reader, tcp_sync, tcp_handle) = descriptors::spawn_controller(
+        &descriptors::TCP_ROUTE,
+        &client,
+        &ctx,
+        &lkg_ns,
         leader_shutdown.clone(),
     );
     leader_tasks.push(tcp_handle);
-    let (udp_ctrl, udp_sync) = route_controller::<UDPRoute>("UDPRoute", &client, &ctx.store);
-    let (udp_reader, udp_handle) = spawn_with_sync_shutdown(
-        "UDPRoute",
-        udp_ctrl,
-        reconcile_l4_route::<UDPRoute>,
-        ctx.clone(),
-        Some(gone_route(|s| &s.udp_routes, RouteKind::Udp)),
-        udp_sync.clone(),
+    let (udp_reader, udp_sync, udp_handle) = descriptors::spawn_controller(
+        &descriptors::UDP_ROUTE,
+        &client,
+        &ctx,
+        &lkg_ns,
         leader_shutdown.clone(),
     );
     leader_tasks.push(udp_handle);
-
-    // Caches the routes, Gateways and ListenerSets read from: each publishes
-    // its own event on change.
-    let (ns_ctrl, ns_ready) = controller::<k8s_openapi::api::core::v1::Namespace>(&client);
-    let (_ns_reader, ns_sync, ns_handle) = spawn_shutdown(
-        "Namespace",
-        ns_ctrl,
-        ns_ready,
-        reconcile_namespace,
-        ctx.clone(),
-        Some(Arc::new(
-            |store: &ConfigStore, _ns: Option<&str>, name: &str| {
-                reconcilers::namespace::forget(store, name)
-            },
-        )),
+    let (_ns_reader, ns_sync, ns_handle) = descriptors::spawn_controller(
+        &descriptors::NAMESPACE,
+        &client,
+        &ctx,
+        &lkg_ns,
         leader_shutdown.clone(),
     );
     leader_tasks.push(ns_handle);
-    let (rg_ctrl, rg_ready) = controller::<ReferenceGrant>(&client);
-    let (rg_reader, rg_sync, rg_handle) = spawn_shutdown(
-        "ReferenceGrant",
-        rg_ctrl,
-        rg_ready,
-        reconcile_reference_grant,
-        ctx.clone(),
-        Some(Arc::new(
-            |store: &ConfigStore, ns: Option<&str>, name: &str| {
-                store.evict_reference_grant(&NamespacedName {
-                    namespace: ns.unwrap_or_default().to_string(),
-                    name: name.to_string(),
-                })
-            },
-        )),
+    let (rg_reader, rg_sync, rg_handle) = descriptors::spawn_controller(
+        &descriptors::REFERENCE_GRANT,
+        &client,
+        &ctx,
+        &lkg_ns,
         leader_shutdown.clone(),
     );
     leader_tasks.push(rg_handle);
-    // EndpointSlices are tracked per slice via `endpointslice_service`, so
-    // deletion and periodic prune both evict the slice's ready pods and
-    // recompute its owning Service's `store.endpoints` (#64).
-    let (eps_ctrl, eps_ready) = controller::<EndpointSlice>(&client);
-    let (eps_reader, eps_sync, eps_handle) = spawn_shutdown(
-        "EndpointSlice",
-        eps_ctrl,
-        eps_ready,
-        reconcile_endpointslice,
-        ctx.clone(),
-        Some(Arc::new(
-            |store: &ConfigStore, ns: Option<&str>, name: &str| {
-                store.evict_endpointslice(ns.unwrap_or_default(), name)
-            },
-        )),
+    let (eps_reader, eps_sync, eps_handle) = descriptors::spawn_controller(
+        &descriptors::ENDPOINT_SLICE,
+        &client,
+        &ctx,
+        &lkg_ns,
         leader_shutdown.clone(),
     );
     leader_tasks.push(eps_handle);
-    let (svc_ctrl, svc_ready) = controller::<Service>(&client);
-    let (svc_reader, svc_sync, svc_handle) = spawn_shutdown(
-        "Service",
-        svc_ctrl,
-        svc_ready,
-        reconcile_service,
-        ctx.clone(),
-        Some(Arc::new(
-            |store: &ConfigStore, ns: Option<&str>, name: &str| {
-                reconcilers::service::forget(store, ns.unwrap_or_default(), name)
-            },
-        )),
+    let (svc_reader, svc_sync, svc_handle) = descriptors::spawn_controller(
+        &descriptors::SERVICE,
+        &client,
+        &ctx,
+        &lkg_ns,
         leader_shutdown.clone(),
     );
     leader_tasks.push(svc_handle);
-
-    // BackendTLSPolicy: re-run when the ConfigMap holding its CA changes, and
-    // (as store events) on acks, siblings, and routes using its target Service
-    // (ancestors).
-    let (btls_ctrl, btls_ready) = spec_controller::<BackendTLSPolicy>(&client, &ctx.store);
-    let btls_cm_reader = btls_ctrl.store();
-    let btls_event_reader = btls_ctrl.store();
-    let btls_sync = ControllerSync::new(
-        "BackendTLSPolicy",
-        btls_event_reader.clone(),
-        btls_ready,
-        true,
-    );
-    let btls_ctrl = btls_ctrl
-        .reconcile_on(watch_cache_then(
-            Api::<k8s_openapi::api::core::v1::ConfigMap>::all(client.clone()),
-            ctx.store.clone(),
-            reconcile_configmap_inner,
-            |cm, store| evict_by_key(cm, |k| store.evict_config_map(k)),
-            move |cm| {
-                let (Some(ns), Some(name)) = (
-                    cm.metadata.namespace.as_deref(),
-                    cm.metadata.name.as_deref(),
-                ) else {
-                    return Vec::new();
-                };
-                btls_cm_reader
-                    .state()
-                    .iter()
-                    .filter(|p| backend_tls_policy_references_ca_config_map(p, ns, name))
-                    .map(|p| ObjectRef::from_obj(p.as_ref()))
-                    .collect::<Vec<_>>()
-            },
-        ))
-        .reconcile_on(on_events_tracked(
-            &ctx.store,
-            btls_event_reader,
-            btls_sync.clone(),
-            |event, reader| backend_tls_policies_for(event, &reader.state()),
-        ));
-    let (btls_reader, btls_handle) = spawn_with_sync_shutdown(
-        "BackendTLSPolicy",
-        btls_ctrl,
-        reconcile_backend_tls_policy,
-        ctx.clone(),
-        Some(gone_policy("BackendTLSPolicy", |s| &s.backend_tls_policies)),
-        btls_sync.clone(),
+    let (btls_reader, btls_sync, btls_handle) = descriptors::spawn_controller(
+        &descriptors::BACKEND_TLS_POLICY,
+        &client,
+        &ctx,
+        &lkg_ns,
         leader_shutdown.clone(),
     );
     leader_tasks.push(btls_handle);
-
-    let (cm_ctrl, cm_ready) = controller::<k8s_openapi::api::core::v1::ConfigMap>(&client);
-    let (cm_reader, cm_sync, cm_handle) = spawn_shutdown(
-        "ConfigMap",
-        cm_ctrl,
-        cm_ready,
-        reconcile_configmap,
-        ctx.clone(),
-        Some(Arc::new(
-            |store: &ConfigStore, ns: Option<&str>, name: &str| {
-                let key = NamespacedName {
-                    namespace: ns.unwrap_or_default().to_string(),
-                    name: name.to_string(),
-                };
-                store.evict_config_map(&key)
-            },
-        )),
+    let (cm_reader, cm_sync, cm_handle) = descriptors::spawn_controller(
+        &descriptors::CONFIG_MAP,
+        &client,
+        &ctx,
+        &lkg_ns,
         leader_shutdown.clone(),
     );
     leader_tasks.push(cm_handle);
-    let (secret_ctrl, secret_ready) = controller::<Secret>(&client);
-    let secret_lkg_ns = lkg_ns.clone();
-    let (secret_reader, secret_sync, secret_handle) = spawn_shutdown(
-        "Secret",
-        secret_ctrl,
-        secret_ready,
-        reconcile_secret,
-        ctx.clone(),
-        Some(Arc::new(
-            move |store: &ConfigStore, ns: Option<&str>, name: &str| {
-                let key = NamespacedName {
-                    namespace: ns.unwrap_or_default().to_string(),
-                    name: name.to_string(),
-                };
-                let evicted = store.evict_secret(&key);
-                if evicted
-                    && key.namespace == secret_lkg_ns
-                    && key.name == tls_policy::LKG_SECRET_NAME
-                {
-                    reconcilers::gateway_class::refresh_deleted_classes_from_lkg(
-                        store,
-                        &secret_lkg_ns,
-                    );
-                }
-                evicted
-            },
-        )),
+    let (secret_reader, secret_sync, secret_handle) = descriptors::spawn_controller(
+        &descriptors::SECRET,
+        &client,
+        &ctx,
+        &lkg_ns,
         leader_shutdown.clone(),
     );
     leader_tasks.push(secret_handle);
@@ -858,60 +506,4 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(reason.into());
     }
     Ok(())
-}
-
-/// The controller shape shared by every route kind: its own watch plus the
-/// store events its status depends on (`triggers::routes_for`).
-fn route_controller<K>(
-    kind: &'static str,
-    client: &kube::Client,
-    store: &Arc<ConfigStore>,
-) -> (Controller<K>, ControllerSync)
-where
-    K: RouteRefs + std::fmt::Debug + serde::de::DeserializeOwned,
-{
-    let (ctrl, ready) = spec_controller::<K>(client, store);
-    let reader = ctrl.store();
-    let sync = ControllerSync::new(kind, reader.clone(), ready, true);
-    let ctrl = ctrl.reconcile_on(on_events_tracked(
-        store,
-        reader,
-        sync.clone(),
-        |event, reader| routes_for(event, &reader.state()),
-    ));
-    (ctrl, sync)
-}
-
-/// Eviction hook for a route kind: drop the state and tell its parents.
-fn gone_route<S>(
-    map: fn(&ConfigStore) -> &dashmap::DashMap<NamespacedName, S>,
-    kind: RouteKind,
-) -> registry::Gone
-where
-    S: store::RouteState + Send + Sync + 'static,
-{
-    Arc::new(move |store, ns, name| {
-        let key = NamespacedName {
-            namespace: ns.unwrap_or_default().to_string(),
-            name: name.to_string(),
-        };
-        reconcilers::remove_route(store, map(store), kind, &key)
-    })
-}
-
-/// Eviction hook for a policy kind: drop the state and tell its siblings.
-fn gone_policy<S>(
-    kind: &'static str,
-    map: fn(&ConfigStore) -> &dashmap::DashMap<NamespacedName, S>,
-) -> registry::Gone
-where
-    S: reconcilers::policy_common::PolicyState + Send + Sync + 'static,
-{
-    Arc::new(move |store, ns, name| {
-        let key = NamespacedName {
-            namespace: ns.unwrap_or_default().to_string(),
-            name: name.to_string(),
-        };
-        reconcilers::policy_common::remove_policy(store, kind, map(store), &key)
-    })
 }

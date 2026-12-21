@@ -1219,18 +1219,89 @@ pub(crate) fn static_address_conflict_backoff(attempt: u32) -> Duration {
     Duration::from_secs(secs)
 }
 
-pub async fn reconcile_gateway(
-    gw: Arc<Gateway>,
-    ctx: Arc<ReconcileContext>,
-) -> Result<Action, ReconcileError> {
-    reconcile_gateway_with_template(gw, ctx, dataplane_template()).await
+/// Outcome of the conditional `GET` of a Gateway's owned dataplane Deployment
+/// when evaluating a Gateway under a retained or unresolved `GatewayClass`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeploymentLookup {
+    NotNeeded,
+    Present,
+    Absent,
 }
 
-pub(crate) async fn reconcile_gateway_with_template(
-    gw: Arc<Gateway>,
-    ctx: Arc<ReconcileContext>,
-    template: &super::provisioner::DataplaneTemplate,
-) -> Result<Action, ReconcileError> {
+/// Returns `(deploy_name, gw_ref)` when [`reconcile_gateway_pre`] needs a live
+/// `GET` of the owned dataplane Deployment to decide whether a Gateway under a
+/// non-accepted retained/unresolved `GatewayClass` is an existing Gateway.
+pub(crate) fn needs_owned_deployment_lookup(
+    gw: &Gateway,
+    store: &ConfigStore,
+) -> Option<(String, super::provisioner::GatewayRef)> {
+    if gw.metadata.deletion_timestamp.is_some() {
+        return None;
+    }
+    let name = gw.metadata.name.as_deref()?;
+    let namespace = gw.metadata.namespace.as_deref()?;
+    let gc_state = store
+        .gateway_classes
+        .get(gw.spec.gateway_class_name.as_str())?;
+    if matches!(
+        gc_state.policy_state,
+        crate::store::GatewayClassPolicyState::Unresolved { pre_sync: true, .. }
+    ) || gc_state.accepted
+        || !gc_state.policy_state.is_retained_or_unresolved()
+    {
+        return None;
+    }
+    let key = NamespacedName {
+        namespace: namespace.to_string(),
+        name: name.to_string(),
+    };
+    let uid = gw.metadata.uid.as_deref().unwrap_or("");
+    let cached = !uid.is_empty()
+        && store
+            .provisioned_gateways
+            .get(&key)
+            .is_some_and(|cached_uid| cached_uid.as_str() == uid);
+    if cached {
+        return None;
+    }
+    let gw_ref = super::provisioner::gateway_ref(gw, Vec::new())?;
+    let deploy_name = super::provisioner::object_name(name, &gw_ref.uid);
+    Some((deploy_name, gw_ref))
+}
+
+/// Synchronous state produced by [`reconcile_gateway_pre`] and consumed by
+/// [`reconcile_gateway_post`].
+pub(crate) struct GatewayPrepared {
+    pub(crate) key: NamespacedName,
+    pub(crate) generation: i64,
+    pub(crate) gc_accepted: bool,
+    pub(crate) gw_accepted: bool,
+    pub(crate) gw_reason: &'static str,
+    pub(crate) gw_message: String,
+    pub(crate) gateway_tls: GatewayTlsState,
+    pub(crate) backend_resolved_refs: Option<(bool, &'static str, String)>,
+    pub(crate) per_listener_conditions: Vec<status::DesiredListenerStatus>,
+    pub(crate) audit: GatewayTlsPolicyAudit,
+}
+
+/// Outcome of the synchronous pre-provisioning phase of Gateway reconciliation.
+pub(crate) enum GatewayPreReconcile {
+    Skip(Action),
+    NeedsDeploymentLookup {
+        deploy_name: String,
+        gw_ref: Box<super::provisioner::GatewayRef>,
+    },
+    Continue(Box<GatewayPrepared>),
+}
+
+/// Synchronous pre-provisioning phase of Gateway reconciliation (zero API calls):
+/// deletion handling, class lookup, TLS resolution, listener evaluation, store
+/// writes, event publication, and Gateway `Accepted` condition computation.
+pub(crate) fn reconcile_gateway_pre(
+    gw: &Gateway,
+    store: &ConfigStore,
+    deployment_lookup: DeploymentLookup,
+) -> Result<GatewayPreReconcile, ReconcileError> {
     let name = gw
         .metadata
         .name
@@ -1255,13 +1326,13 @@ pub(crate) async fn reconcile_gateway_with_template(
         };
         #[cfg(all(test, not(coverage)))]
         if crate::esr_model::mutations::omit_gateway_deletion_event() {
-            ctx.store.evict_gateway_omit_event(&key);
-            ctx.store.mark_unresolved_gateways();
-            return Ok(Action::await_change());
+            store.evict_gateway_omit_event(&key);
+            store.mark_unresolved_gateways();
+            return Ok(GatewayPreReconcile::Skip(Action::await_change()));
         }
-        ctx.store.evict_gateway(&key);
-        ctx.store.mark_unresolved_gateways();
-        return Ok(Action::await_change());
+        store.evict_gateway(&key);
+        store.mark_unresolved_gateways();
+        return Ok(GatewayPreReconcile::Skip(Action::await_change()));
     }
 
     // Skip Gateways that don't use a GatewayClass we manage: writing status to
@@ -1269,8 +1340,7 @@ pub(crate) async fn reconcile_gateway_with_template(
     // class appear later (or be ours but not cached yet at startup), its
     // `Event::GatewayClass` re-runs this Gateway.
     let gateway_class_name = &gw.spec.gateway_class_name;
-    let Some(gc_state) = ctx
-        .store
+    let Some(gc_state) = store
         .gateway_classes
         .get(gateway_class_name.as_str())
         .map(|e| e.value().clone())
@@ -1281,7 +1351,7 @@ pub(crate) async fn reconcile_gateway_with_template(
             name,
             gateway_class_name
         );
-        return Ok(Action::await_change());
+        return Ok(GatewayPreReconcile::Skip(Action::await_change()));
     };
 
     if matches!(
@@ -1294,7 +1364,7 @@ pub(crate) async fn reconcile_gateway_with_template(
             name,
             gateway_class_name
         );
-        return Ok(Action::await_change());
+        return Ok(GatewayPreReconcile::Skip(Action::await_change()));
     }
 
     let key = NamespacedName {
@@ -1306,23 +1376,29 @@ pub(crate) async fn reconcile_gateway_with_template(
     } else if gc_state.policy_state.is_retained_or_unresolved() {
         let uid = gw.metadata.uid.as_deref().unwrap_or("");
         let mut is_existing = !uid.is_empty()
-            && ctx
-                .store
+            && store
                 .provisioned_gateways
                 .get(&key)
                 .is_some_and(|cached_uid| cached_uid.as_str() == uid);
-        if !is_existing && let Some(gw_ref) = super::provisioner::gateway_ref(&gw, Vec::new()) {
-            let deploy_name = super::provisioner::object_name(name, &gw_ref.uid);
-            let deploy_api: Api<k8s_openapi::api::apps::v1::Deployment> =
-                Api::namespaced(ctx.client.clone(), namespace);
-            if let Some(deploy) = deploy_api.get_opt(&deploy_name).await?
-                && deploy.metadata.deletion_timestamp.is_none()
-                && super::provisioner::is_controlled_by_gateway(&deploy.metadata, &gw_ref)
-            {
-                ctx.store
-                    .provisioned_gateways
-                    .insert(key.clone(), gw_ref.uid);
-                is_existing = true;
+        if !is_existing {
+            match deployment_lookup {
+                DeploymentLookup::Present if !uid.is_empty() => {
+                    store
+                        .provisioned_gateways
+                        .insert(key.clone(), uid.to_string());
+                    is_existing = true;
+                }
+                DeploymentLookup::NotNeeded => {
+                    if let Some(gw_ref) = super::provisioner::gateway_ref(gw, Vec::new()) {
+                        let deploy_name =
+                            super::provisioner::object_name(&gw_ref.name, &gw_ref.uid);
+                        return Ok(GatewayPreReconcile::NeedsDeploymentLookup {
+                            deploy_name,
+                            gw_ref: Box::new(gw_ref),
+                        });
+                    }
+                }
+                DeploymentLookup::Absent | DeploymentLookup::Present => {}
             }
         }
         if gc_state.deleted && !is_existing {
@@ -1332,9 +1408,9 @@ pub(crate) async fn reconcile_gateway_with_template(
                 name,
                 gateway_class_name
             );
-            ctx.store.evict_gateway(&key);
-            ctx.store.mark_unresolved_gateways();
-            return Ok(Action::await_change());
+            store.evict_gateway(&key);
+            store.mark_unresolved_gateways();
+            return Ok(GatewayPreReconcile::Skip(Action::await_change()));
         }
         is_existing
     } else {
@@ -1384,10 +1460,10 @@ pub(crate) async fn reconcile_gateway_with_template(
         namespace,
         gateway_class_name,
         policy,
-        &ctx.store,
+        store,
         &mut audit,
     );
-    let (state, per_listener_conditions, _gc_accepted) = evaluate_gateway_with_policy(
+    let (state, per_listener_conditions, gc_accepted) = evaluate_gateway_with_policy(
         name,
         namespace,
         generation,
@@ -1398,7 +1474,7 @@ pub(crate) async fn reconcile_gateway_with_template(
         &gateway_tls,
         allowed_listener_namespaces_from,
         allowed_listener_match_labels,
-        &ctx.store,
+        store,
         &mut audit,
     );
 
@@ -1426,32 +1502,26 @@ pub(crate) async fn reconcile_gateway_with_template(
     // Store the Gateway; wake the compiler and the dependents (routes bound to
     // it, its ListenerSets) only when something actually changed.
     let tls_changed = if gateway_tls == GatewayTlsState::default() {
-        ctx.store.gateway_tls.remove(&key).is_some()
+        store.gateway_tls.remove(&key).is_some()
     } else {
-        ctx.store
-            .gateway_tls
-            .insert(key.clone(), gateway_tls.clone())
-            != Some(gateway_tls.clone())
+        store.gateway_tls.insert(key.clone(), gateway_tls.clone()) != Some(gateway_tls.clone())
     };
     let new_auth = crate::store::auth_backend_names(&state.listeners);
-    let old_auth = ctx
-        .store
+    let old_auth = store
         .gateways
         .get(&key)
         .map(|e| crate::store::auth_backend_names(&e.value().listeners))
         .unwrap_or_default();
-    ctx.store
+    store
         .pending_lkg_cleanups
         .remove(gateway_class_name.as_str());
     if gc_state.policy_state.is_unresolved() {
-        ctx.store.withheld_gateways.insert(key.clone(), ());
+        store.withheld_gateways.insert(key.clone(), ());
     }
-    let state_changed = ctx
-        .store
-        .insert_and_notify(&ctx.store.gateways, key.clone(), state);
-    ctx.store.mark_unresolved_gateways();
+    let state_changed = store.insert_and_notify(&store.gateways, key.clone(), state);
+    store.mark_unresolved_gateways();
     if tls_changed && !state_changed {
-        ctx.store.notify_change();
+        store.notify_change();
     }
     if state_changed && old_auth != new_auth {
         let mut changed = old_auth;
@@ -1461,22 +1531,187 @@ pub(crate) async fn reconcile_gateway_with_template(
             }
         }
         if !changed.is_empty() {
-            ctx.store.publish(Event::AuthBackends(changed));
+            store.publish(Event::AuthBackends(changed));
         }
     }
     if state_changed || tls_changed {
-        ctx.store.publish(Event::Gateway(key));
+        store.publish(Event::Gateway(key.clone()));
     }
 
-    // Build status for each listener
-    let gateway_key = NamespacedName {
-        namespace: namespace.to_string(),
-        name: name.to_string(),
-    };
-    // Look up the gateway state we just inserted to get listener details
-    let gateway_state_for_counting = ctx.store.gateways.get(&gateway_key).map(|g| g.clone());
+    let accepted_listeners = per_listener_conditions
+        .iter()
+        .filter(|(_, conds, _)| {
+            conds
+                .iter()
+                .any(|c| c.type_ == "Accepted" && c.status == "True")
+        })
+        .count();
+    let gc_reject_msg = format!("GatewayClass '{}' is not accepted", gateway_class_name);
+    let (gw_accepted, gw_reason, gw_message) = gateway_accepted_condition(
+        gc_accepted,
+        &gc_reject_msg,
+        gw.spec
+            .infrastructure
+            .as_ref()
+            .and_then(|i| i.parameters_ref.as_ref()),
+        &gw.spec.addresses,
+        per_listener_conditions.len(),
+        accepted_listeners,
+    );
 
-    let listener_statuses: Vec<serde_json::Value> = per_listener_conditions
+    Ok(GatewayPreReconcile::Continue(Box::new(GatewayPrepared {
+        key,
+        generation,
+        gc_accepted,
+        gw_accepted,
+        gw_reason,
+        gw_message,
+        gateway_tls,
+        backend_resolved_refs,
+        per_listener_conditions,
+        audit,
+    })))
+}
+
+/// Non-fatal provisioning failures surfaced on `Gateway.status` (`Programmed=False`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProvisionFailure {
+    AddressNotUsable {
+        message: String,
+        retryable: bool,
+    },
+    ServiceNotOwned {
+        message: String,
+    },
+    ServiceTerminating {
+        namespace: String,
+        name: String,
+    },
+    ServiceReplacementDeferred {
+        reason: &'static str,
+        message: String,
+        requeue_after: Duration,
+        wake_on_service_event: bool,
+    },
+    ApiRejected {
+        message: String,
+    },
+}
+
+/// Result of the asynchronous provisioning middle passed into [`reconcile_gateway_post`].
+#[derive(Debug, Clone)]
+pub(crate) enum ProvisioningOutcome {
+    NotAccepted,
+    StaticAddressUnusable(String),
+    MissingGatewayRef,
+    Provisioned {
+        service: Box<k8s_openapi::api::core::v1::Service>,
+        static_addrs: Vec<super::provisioner::RequestedStaticAddress>,
+        uid: String,
+    },
+    Failed(ProvisionFailure),
+}
+
+/// Decision produced before the async TCP reachability probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TcpProbeCheck {
+    WaitingForEndpoints,
+    NoProbeRequired,
+    Probe(std::net::SocketAddr),
+}
+
+/// Outcome of the pre-post TCP reachability check passed into
+/// [`reconcile_gateway_post`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeOutcome {
+    WaitingForEndpoints,
+    NoProbeRequired,
+    Probed(bool),
+}
+
+/// Returns whether a provisioned dataplane Service is waiting on ready
+/// endpoints, needs no TCP probe, or must be probed at a ClusterIP target.
+pub(crate) fn needs_tcp_probe(
+    gw: &Gateway,
+    store: &ConfigStore,
+    svc: &k8s_openapi::api::core::v1::Service,
+    static_addrs: &[super::provisioner::RequestedStaticAddress],
+    template: &super::provisioner::DataplaneTemplate,
+) -> TcpProbeCheck {
+    let matched_static = if !static_addrs.is_empty() {
+        match super::provisioner::match_static_addresses_on_service(
+            svc,
+            static_addrs,
+            &template.service_type,
+        ) {
+            Ok(addrs) => Some(addrs),
+            Err(_) => return TcpProbeCheck::NoProbeRequired,
+        }
+    } else {
+        None
+    };
+    let already_published = if let Some(ref addrs) = matched_static {
+        let want: Vec<(String, String)> = addrs
+            .iter()
+            .map(|a| {
+                (
+                    a.type_.clone().unwrap_or_else(|| "IPAddress".into()),
+                    a.value.clone(),
+                )
+            })
+            .collect();
+        gw.status
+            .as_ref()
+            .is_some_and(|s| !super::provisioner::addresses_changed(&s.addresses, &want))
+    } else {
+        gw.status.as_ref().is_some_and(|s| !s.addresses.is_empty())
+    };
+    if !super::provisioner::service_has_ready_endpoints(store, svc) {
+        return TcpProbeCheck::WaitingForEndpoints;
+    }
+    if already_published {
+        return TcpProbeCheck::NoProbeRequired;
+    }
+    match super::provisioner::probe_target(svc) {
+        Some(target) => TcpProbeCheck::Probe(target),
+        None => TcpProbeCheck::NoProbeRequired,
+    }
+}
+
+/// Synchronous status computation and requeue decision produced by
+/// [`reconcile_gateway_post`].
+pub(crate) struct GatewayPostReconcile {
+    pub(crate) desired_status: serde_json::Value,
+    pub(crate) attached_routes_changed: bool,
+    pub(crate) addresses_changed: bool,
+    pub(crate) conditions_changed: bool,
+    pub(crate) all_current_conditions: Vec<Condition>,
+    pub(crate) all_desired_conditions: Vec<Condition>,
+    pub(crate) action: Action,
+}
+
+/// Synchronous post-provisioning phase of Gateway reconciliation (zero API calls):
+/// applies provisioning store side-effects, counts attached routes and
+/// ListenerSets, computes addresses/conditions/`desired_status`, diffs owned
+/// status, and determines the base requeue [`Action`].
+pub(crate) fn reconcile_gateway_post(
+    gw: &Gateway,
+    store: &ConfigStore,
+    prepared: &GatewayPrepared,
+    template: &super::provisioner::DataplaneTemplate,
+    outcome: ProvisioningOutcome,
+    probe_outcome: ProbeOutcome,
+) -> GatewayPostReconcile {
+    let gateway_key = &prepared.key;
+    let namespace = gateway_key.namespace.as_str();
+    let name = gateway_key.name.as_str();
+    let generation = prepared.generation;
+
+    // Look up the gateway state we just inserted to get listener details
+    let gateway_state_for_counting = store.gateways.get(gateway_key).map(|g| g.clone());
+
+    let listener_statuses: Vec<serde_json::Value> = prepared
+        .per_listener_conditions
         .iter()
         .map(|(listener_name, conditions, supported_kinds)| {
             // Find this listener's details (hostname, port, protocol, allowed_routes)
@@ -1487,8 +1722,7 @@ pub(crate) async fn reconcile_gateway_with_template(
             // Count attached routes from the store — only routes that actually
             // match this specific listener (hostname intersection, protocol,
             // namespace, port, sectionName).
-            let attached_routes = ctx
-                .store
+            let attached_routes = store
                 .http_routes
                 .iter()
                 .filter(|entry| {
@@ -1531,8 +1765,7 @@ pub(crate) async fn reconcile_gateway_with_template(
                             // case Selector rejects, which is fine: the Gateway
                             // will re-reconcile once labels land and the route is
                             // accepted upstream.
-                            let route_ns_labels =
-                                ctx.store.cached_namespace_labels(&route.namespace);
+                            let route_ns_labels = store.cached_namespace_labels(&route.namespace);
                             crate::reconcilers::http_route::namespace_allowed(
                                 &li.allowed_routes,
                                 &route.namespace,
@@ -1547,8 +1780,7 @@ pub(crate) async fn reconcile_gateway_with_template(
                 .count() as i64;
 
             // Also count GRPC routes attached to this listener
-            let attached_grpc = ctx
-                .store
+            let attached_grpc = store
                 .grpc_routes
                 .iter()
                 .filter(|entry| {
@@ -1574,7 +1806,7 @@ pub(crate) async fn reconcile_gateway_with_template(
 
             // Also count TLS routes attached to this listener
             let attached_tls = listener_info
-                .map(|li| count_attached_tls_routes(&ctx.store, &gateway_key, li))
+                .map(|li| count_attached_tls_routes(store, gateway_key, li))
                 .unwrap_or(0);
 
             // Also count TCP and UDP routes attached to this listener. Every
@@ -1611,7 +1843,7 @@ pub(crate) async fn reconcile_gateway_with_template(
                                     return false;
                                 }
                                 let route_ns_labels =
-                                    ctx.store.cached_namespace_labels(&route.namespace);
+                                    store.cached_namespace_labels(&route.namespace);
                                 crate::reconcilers::http_route::namespace_allowed(
                                     &li.allowed_routes,
                                     &route.namespace,
@@ -1622,8 +1854,8 @@ pub(crate) async fn reconcile_gateway_with_template(
                         })
                         .count() as i64
                 };
-            let attached_tcp = attached_l4(&ctx.store.tcp_routes, "TCP");
-            let attached_udp = attached_l4(&ctx.store.udp_routes, "UDP");
+            let attached_tcp = attached_l4(&store.tcp_routes, "TCP");
+            let attached_udp = attached_l4(&store.udp_routes, "UDP");
 
             let attached_routes =
                 attached_routes + attached_grpc + attached_tls + attached_tcp + attached_udp;
@@ -1649,54 +1881,496 @@ pub(crate) async fn reconcile_gateway_with_template(
         })
         .collect();
 
-    // Build overall gateway conditions and provision per-Gateway infrastructure.
-    let is_programmed = ctx.store.is_programmed_for(&gateway_key);
-    let accepted_listeners = per_listener_conditions
-        .iter()
-        .filter(|(_, conds, _)| {
-            conds
-                .iter()
-                .any(|c| c.type_ == "Accepted" && c.status == "True")
-        })
-        .count();
-    let gc_reject_msg = format!("GatewayClass '{}' is not accepted", gateway_class_name);
-    let (gw_accepted, gw_reason, gw_message): (bool, &str, String) = gateway_accepted_condition(
-        _gc_accepted,
-        &gc_reject_msg,
-        gw.spec
-            .infrastructure
-            .as_ref()
-            .and_then(|i| i.parameters_ref.as_ref()),
-        &gw.spec.addresses,
-        per_listener_conditions.len(),
-        accepted_listeners,
-    );
-
-    // Gateway addresses: the provisioner owns a Deployment, Service and PDB
-    // per Gateway and the Service's address is reported.
-    // Set when a Gateway's address is being held back until its dataplane is
-    // reachable; drives a fast requeue.
+    let is_programmed = store.is_programmed_for(gateway_key);
     let mut addresses_withheld = false;
     let mut programmed_failure: Option<(&'static str, String)> = None;
     let mut address_conflict_retryable = false;
     let mut deferred_requeue: Option<Duration> = None;
-    let addresses: Vec<serde_json::Value> = if gw_accepted {
-        let uid = gw.metadata.uid.as_deref().unwrap_or("");
-        match super::provisioner::resolve_static_addresses(&gw.spec.addresses, template) {
-            Err(msg) => {
-                ctx.store.service_replacements.remove(&gateway_key);
-                ctx.store.gateway_dataplane_service.remove(&gateway_key);
-                ctx.store.refresh_policy_pending_pods();
-                TLS_POLICY_METRICS.remove_pending_pods(namespace, name);
-                log::warn!(
-                    "Gateway {}/{}: static address request unusable: {}",
-                    namespace,
-                    name,
-                    msg
-                );
-                programmed_failure = Some(("AddressNotUsable", msg));
+
+    let addresses: Vec<serde_json::Value> = match outcome {
+        ProvisioningOutcome::NotAccepted => {
+            store.service_replacements.remove(gateway_key);
+            store.gateway_dataplane_service.remove(gateway_key);
+            let cur_uid = gw.metadata.uid.as_deref().unwrap_or("");
+            store
+                .provisioned_gateways
+                .remove_if(gateway_key, |_, cached_uid| {
+                    cur_uid.is_empty() || cached_uid != cur_uid
+                });
+            store.refresh_policy_pending_pods();
+            TLS_POLICY_METRICS.remove_pending_pods(namespace, name);
+            // A Gateway that is not accepted gets no dataplane and therefore no address.
+            Vec::new()
+        }
+        ProvisioningOutcome::StaticAddressUnusable(msg) => {
+            store.service_replacements.remove(gateway_key);
+            store.gateway_dataplane_service.remove(gateway_key);
+            store.refresh_policy_pending_pods();
+            TLS_POLICY_METRICS.remove_pending_pods(namespace, name);
+            log::warn!(
+                "Gateway {}/{}: static address request unusable: {}",
+                namespace,
+                name,
+                msg
+            );
+            programmed_failure = Some(("AddressNotUsable", msg));
+            Vec::new()
+        }
+        ProvisioningOutcome::MissingGatewayRef => Vec::new(),
+        ProvisioningOutcome::Provisioned {
+            service: svc,
+            static_addrs,
+            uid,
+        } => {
+            let svc_name = svc
+                .metadata
+                .name
+                .clone()
+                .unwrap_or_else(|| super::provisioner::service_object_name(name, &uid));
+            store.provisioned_gateways.insert(gateway_key.clone(), uid);
+            store
+                .gateway_dataplane_service
+                .insert(gateway_key.clone(), (namespace.to_string(), svc_name));
+            store.refresh_policy_pending_pods();
+            let matched_static = if !static_addrs.is_empty() {
+                match super::provisioner::match_static_addresses_on_service(
+                    &svc,
+                    &static_addrs,
+                    &template.service_type,
+                ) {
+                    Ok(addrs) => Some(addrs),
+                    Err(msg) => {
+                        log::info!(
+                            "Gateway {}/{}: static address not assigned yet: {}",
+                            namespace,
+                            name,
+                            msg
+                        );
+                        programmed_failure = Some(("AddressNotUsable", msg));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            if !static_addrs.is_empty() && matched_static.is_none() {
                 Vec::new()
+            } else {
+                let already_published = if let Some(ref addrs) = matched_static {
+                    let want: Vec<(String, String)> = addrs
+                        .iter()
+                        .map(|a| {
+                            (
+                                a.type_.clone().unwrap_or_else(|| "IPAddress".into()),
+                                a.value.clone(),
+                            )
+                        })
+                        .collect();
+                    gw.status.as_ref().is_some_and(|s| {
+                        !super::provisioner::addresses_changed(&s.addresses, &want)
+                    })
+                } else {
+                    gw.status.as_ref().is_some_and(|s| !s.addresses.is_empty())
+                };
+                let reachable = match probe_outcome {
+                    ProbeOutcome::WaitingForEndpoints => {
+                        log::info!(
+                            "Gateway {}/{}: dataplane Service has no ready endpoint yet; withholding status.addresses",
+                            namespace,
+                            name
+                        );
+                        false
+                    }
+                    ProbeOutcome::NoProbeRequired => {
+                        if !super::provisioner::service_has_ready_endpoints(store, &svc) {
+                            log::info!(
+                                "Gateway {}/{}: dataplane Service has no ready endpoint yet; withholding status.addresses",
+                                namespace,
+                                name
+                            );
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    ProbeOutcome::Probed(probe_reachable) => {
+                        if !super::provisioner::service_has_ready_endpoints(store, &svc) {
+                            log::info!(
+                                "Gateway {}/{}: dataplane Service has no ready endpoint yet; withholding status.addresses",
+                                namespace,
+                                name
+                            );
+                            false
+                        } else if already_published {
+                            true
+                        } else {
+                            if !probe_reachable
+                                && let Some(target) = super::provisioner::probe_target(&svc)
+                            {
+                                log::info!(
+                                    "Gateway {}/{}: dataplane Service {} not reachable yet; withholding status.addresses",
+                                    namespace,
+                                    name,
+                                    target
+                                );
+                            }
+                            probe_reachable
+                        }
+                    }
+                };
+                if !reachable {
+                    addresses_withheld = true;
+                    Vec::new()
+                } else if let Some(addrs) = matched_static {
+                    addrs
+                        .into_iter()
+                        .map(|a| json!({"type": a.type_.unwrap_or_else(|| "IPAddress".into()), "value": a.value}))
+                        .collect()
+                } else {
+                    if super::provisioner::load_balancer_pending(&svc) {
+                        log::info!(
+                            "Gateway {}/{}: LoadBalancer address pending; reporting ClusterIP meanwhile",
+                            namespace,
+                            name
+                        );
+                    }
+                    super::provisioner::addresses_from_service(&svc)
+                        .into_iter()
+                        .map(|a| json!({"type": a.type_.unwrap_or_else(|| "IPAddress".into()), "value": a.value}))
+                        .collect()
+                }
             }
+        }
+        ProvisioningOutcome::Failed(failure) => {
+            match failure {
+                ProvisionFailure::AddressNotUsable { message, retryable } => {
+                    log::warn!(
+                        "Gateway {}/{}: static address rejected by API server: {}",
+                        namespace,
+                        name,
+                        message
+                    );
+                    programmed_failure = Some(("AddressNotUsable", message));
+                    address_conflict_retryable = retryable;
+                }
+                ProvisionFailure::ServiceNotOwned { message } => {
+                    log::warn!(
+                        "Gateway {}/{}: dataplane Service name collision: {}",
+                        namespace,
+                        name,
+                        message
+                    );
+                    programmed_failure = Some(("NoResources", message));
+                    address_conflict_retryable = true;
+                }
+                ProvisionFailure::ServiceTerminating {
+                    namespace: svc_ns,
+                    name: svc_name,
+                } => {
+                    log::info!(
+                        "Gateway {}/{}: waiting for terminating Service {}/{} to finish deletion",
+                        namespace,
+                        name,
+                        svc_ns,
+                        svc_name
+                    );
+                    programmed_failure = Some((
+                        "Pending",
+                        format!(
+                            "Waiting for terminating Service {svc_ns}/{svc_name} to finish deletion"
+                        ),
+                    ));
+                    address_conflict_retryable = true;
+                }
+                ProvisionFailure::ServiceReplacementDeferred {
+                    reason,
+                    message,
+                    requeue_after,
+                    wake_on_service_event,
+                } => {
+                    log::warn!(
+                        "Gateway {}/{}: dataplane Service replacement failed ({}); retrying in {:?}",
+                        namespace,
+                        name,
+                        message,
+                        requeue_after
+                    );
+                    programmed_failure = Some((reason, message));
+                    address_conflict_retryable = wake_on_service_event;
+                    deferred_requeue = Some(requeue_after);
+                }
+                ProvisionFailure::ApiRejected { message } => {
+                    log::warn!(
+                        "Gateway {}/{}: Service provisioning rejected by API server: {}",
+                        namespace,
+                        name,
+                        message
+                    );
+                    programmed_failure = Some(("NoResources", message));
+                    deferred_requeue = Some(Duration::from_secs(30));
+                }
+            }
+            Vec::new()
+        }
+    };
+
+    let conflict_requeue = if address_conflict_retryable {
+        let mut entry = store
+            .static_address_conflicts
+            .entry(gateway_key.clone())
+            .or_insert((generation, 0));
+        if entry.0 != generation {
+            *entry = (generation, 1);
+        } else {
+            entry.1 = entry.1.saturating_add(1);
+        }
+        Some(static_address_conflict_backoff(entry.1))
+    } else {
+        store.static_address_conflicts.remove(gateway_key);
+        None
+    };
+
+    let (gw_programmed, gw_programmed_reason, gw_programmed_message) = gateway_programmed_condition(
+        is_programmed,
+        programmed_failure
+            .as_ref()
+            .map(|(reason, msg)| (*reason, msg.as_str())),
+    );
+    let mut gateway_conditions = vec![
+        status::build_condition(
+            "Accepted",
+            prepared.gw_accepted,
+            prepared.gw_reason,
+            &prepared.gw_message,
+            generation,
+        ),
+        status::build_condition(
+            "Programmed",
+            gw_programmed,
+            gw_programmed_reason,
+            &gw_programmed_message,
+            generation,
+        ),
+    ];
+    // spec.tls.backend.clientCertificateRef → Gateway ResolvedRefs.
+    if let Some((ok, reason, message)) = prepared.backend_resolved_refs.as_ref() {
+        gateway_conditions.push(status::build_condition(
+            "ResolvedRefs",
+            *ok,
+            reason,
+            message,
+            generation,
+        ));
+    }
+    // Any AllowInsecureFallback frontend validation is surfaced on the Gateway;
+    // the condition disappears (server-side apply) once every mode is strict.
+    if prepared.gateway_tls.has_insecure_fallback() {
+        gateway_conditions.push(status::build_condition(
+            "InsecureFrontendValidationMode",
+            true,
+            "ConfigurationChanged",
+            "Frontend client certificate validation allows insecure fallback: connections without a valid client certificate are accepted",
+            generation,
+        ));
+    }
+
+    // Count accepted ListenerSets whose parent Gateway is this one. The
+    // count is reported as `attachedListenerSets` in status per Gateway API
+    // ListenerSet spec (used by conformance GatewayMustHaveAttachedListeners).
+    let attached_listener_sets: i32 = store
+        .listener_sets
+        .iter()
+        .filter(|entry| {
+            let st = entry.value();
+            st.accepted
+                && st.parent_gateway.namespace == namespace
+                && st.parent_gateway.name == name
+        })
+        .count() as i32;
+
+    let desired_status = json!({
+        "apiVersion": "gateway.networking.k8s.io/v1",
+        "kind": "Gateway",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+        },
+        "status": {
+            "addresses": addresses,
+            "conditions": gateway_conditions.iter().map(|c| json!({
+                "type": c.type_,
+                "status": c.status,
+                "reason": c.reason,
+                "message": c.message,
+                "observedGeneration": c.observed_generation,
+                "lastTransitionTime": c.last_transition_time.0.to_string(),
+            })).collect::<Vec<_>>(),
+            "listeners": listener_statuses,
+            "attachedListenerSets": attached_listener_sets,
+        }
+    });
+
+    // Compare Gateway-level owned conditions and per-listener status (matching
+    // listeners by name and ignoring foreign-only obsolete listener remnants so
+    // SSA foreign conditions never trigger status patch loops).
+    let (all_current_conditions, all_desired_conditions) = owned_gateway_condition_diff_lists(
+        gw.status.as_ref(),
+        &gateway_conditions,
+        &prepared.per_listener_conditions,
+    );
+
+    let attached_routes_changed = gw.status.as_ref().is_none_or(|s| {
+        s.attached_listener_sets.unwrap_or(0) != attached_listener_sets
+            || status::listeners_need_patch(
+                &s.listeners,
+                &prepared.per_listener_conditions,
+                &listener_statuses,
+                OWNED_LISTENER_CONDITIONS,
+            )
+    });
+    #[cfg(all(test, not(coverage)))]
+    let attached_routes_changed = attached_routes_changed
+        && !crate::esr_model::mutations::ignore_gateway_attached_routes_change();
+
+    let conditions_changed =
+        !status::conditions_equal(&all_current_conditions, &all_desired_conditions);
+    // Addresses can change with no condition change (they appear once the
+    // dataplane Service has a ready endpoint), so they need their own check.
+    let desired_addresses: Vec<(String, String)> = addresses
+        .iter()
+        .map(|a| {
+            (
+                a.get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("IPAddress")
+                    .to_string(),
+                a.get("value")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        })
+        .collect();
+    let current_addresses: Vec<crate::gateway_types::GatewayAddress> = gw
+        .status
+        .as_ref()
+        .map(|s| s.addresses.clone())
+        .unwrap_or_default();
+    let addresses_changed =
+        super::provisioner::addresses_changed(&current_addresses, &desired_addresses);
+    log::info!(
+        "Gateway {}/{}: gen={}, gc_accepted={}, listeners={}, attached_routes_changed={}, conditions_changed={}, addresses_changed={}, current_status={}",
+        namespace,
+        name,
+        generation,
+        prepared.gc_accepted,
+        prepared.per_listener_conditions.len(),
+        attached_routes_changed,
+        conditions_changed,
+        addresses_changed,
+        if gw.status.is_some() {
+            "present"
+        } else {
+            "none"
+        }
+    );
+
+    #[cfg(all(test, not(coverage)))]
+    let addresses_changed =
+        addresses_changed || crate::esr_model::mutations::force_gateway_status_rewrite();
+
+    // Everything this status derives from re-runs the Gateway through the
+    // store's events (its class, routes and ListenerSets, data plane acks,
+    // Secrets/ConfigMaps/ReferenceGrants its TLS refs name, Namespace labels);
+    // see `triggers::gateways_for`. Two cases without an immediate Gateway event:
+    // kube-proxy programming the ClusterIP (polls while withheld) and external
+    // static IP contention (exponential backoff in addition to Service events).
+    let action = if addresses_withheld {
+        Action::requeue(ADDRESS_PROBE_INTERVAL)
+    } else if let Some(delay) = deferred_requeue {
+        Action::requeue(delay)
+    } else if let Some(backoff) = conflict_requeue {
+        Action::requeue(backoff)
+    } else {
+        Action::await_change()
+    };
+
+    GatewayPostReconcile {
+        desired_status,
+        attached_routes_changed,
+        addresses_changed,
+        conditions_changed,
+        all_current_conditions,
+        all_desired_conditions,
+        action,
+    }
+}
+
+pub async fn reconcile_gateway(
+    gw: Arc<Gateway>,
+    ctx: Arc<ReconcileContext>,
+) -> Result<Action, ReconcileError> {
+    reconcile_gateway_with_template(gw, ctx, dataplane_template()).await
+}
+
+async fn fetch_owned_deployment_lookup(
+    client: &kube::Client,
+    namespace: &str,
+    deploy_name: &str,
+    gw_ref: &super::provisioner::GatewayRef,
+) -> Result<DeploymentLookup, ReconcileError> {
+    let deploy_api: Api<k8s_openapi::api::apps::v1::Deployment> =
+        Api::namespaced(client.clone(), namespace);
+    if let Some(deploy) = deploy_api.get_opt(deploy_name).await?
+        && deploy.metadata.deletion_timestamp.is_none()
+        && super::provisioner::is_controlled_by_gateway(&deploy.metadata, gw_ref)
+    {
+        Ok(DeploymentLookup::Present)
+    } else {
+        Ok(DeploymentLookup::Absent)
+    }
+}
+
+pub(crate) async fn reconcile_gateway_with_template(
+    gw: Arc<Gateway>,
+    ctx: Arc<ReconcileContext>,
+    template: &super::provisioner::DataplaneTemplate,
+) -> Result<Action, ReconcileError> {
+    let initial_lookup = match needs_owned_deployment_lookup(&gw, &ctx.store) {
+        Some((deploy_name, gw_ref)) => {
+            let namespace = gw.metadata.namespace.as_deref().unwrap_or_default();
+            fetch_owned_deployment_lookup(&ctx.client, namespace, &deploy_name, &gw_ref).await?
+        }
+        None => DeploymentLookup::NotNeeded,
+    };
+
+    let prepared = match reconcile_gateway_pre(&gw, &ctx.store, initial_lookup)? {
+        GatewayPreReconcile::Skip(action) => return Ok(action),
+        GatewayPreReconcile::Continue(prepared) => prepared,
+        GatewayPreReconcile::NeedsDeploymentLookup {
+            deploy_name,
+            gw_ref,
+        } => {
+            let namespace = gw.metadata.namespace.as_deref().unwrap_or_default();
+            let resolved =
+                fetch_owned_deployment_lookup(&ctx.client, namespace, &deploy_name, &gw_ref)
+                    .await?;
+            match reconcile_gateway_pre(&gw, &ctx.store, resolved)? {
+                GatewayPreReconcile::Skip(action) => return Ok(action),
+                GatewayPreReconcile::Continue(prepared) => prepared,
+                GatewayPreReconcile::NeedsDeploymentLookup { .. } => {
+                    return Ok(Action::requeue(Duration::from_secs(1)));
+                }
+            }
+        }
+    };
+
+    let namespace = prepared.key.namespace.as_str();
+    let name = prepared.key.name.as_str();
+    let outcome = if prepared.gw_accepted {
+        match super::provisioner::resolve_static_addresses(&gw.spec.addresses, template) {
+            Err(msg) => ProvisioningOutcome::StaticAddressUnusable(msg),
             Ok(static_addrs) => {
                 use super::provisioner::{L4Protocol, ListenerPort};
                 let mut ports: Vec<ListenerPort> = gw
@@ -1740,173 +2414,31 @@ pub(crate) async fn reconcile_gateway_with_template(
                         ))
                         .await
                         {
-                            Ok(svc) => {
-                                let svc_name = svc.metadata.name.clone().unwrap_or_else(|| {
-                                    super::provisioner::service_object_name(name, uid)
-                                });
-                                ctx.store
-                                    .provisioned_gateways
-                                    .insert(gateway_key.clone(), gw_ref.uid.clone());
-                                ctx.store
-                                    .gateway_dataplane_service
-                                    .insert(gateway_key.clone(), (namespace.to_string(), svc_name));
-                                ctx.store.refresh_policy_pending_pods();
-                                let matched_static = if !static_addrs.is_empty() {
-                                    match super::provisioner::match_static_addresses_on_service(
-                                        &svc,
-                                        &static_addrs,
-                                        &template.service_type,
-                                    ) {
-                                        Ok(addrs) => Some(addrs),
-                                        Err(msg) => {
-                                            log::info!(
-                                                "Gateway {}/{}: static address not assigned yet: {}",
-                                                namespace,
-                                                name,
-                                                msg
-                                            );
-                                            programmed_failure = Some(("AddressNotUsable", msg));
-                                            None
-                                        }
-                                    }
-                                } else {
-                                    None
-                                };
-
-                                if !static_addrs.is_empty() && matched_static.is_none() {
-                                    Vec::new()
-                                } else {
-                                    // Publishing the ClusterIP before the node can route to it
-                                    // makes clients that dial at once hang on a never-DNAT'd
-                                    // conntrack entry. A ready endpoint is necessary (the
-                                    // EndpointSlice watch re-runs this reconcile) but not
-                                    // sufficient: kube-proxy programs the Service later still,
-                                    // so the controller also connects to the ClusterIP itself
-                                    // before it advertises it. Only done while unpublished.
-                                    let already_published = if let Some(ref addrs) = matched_static
-                                    {
-                                        let want: Vec<(String, String)> = addrs
-                                            .iter()
-                                            .map(|a| {
-                                                (
-                                                    a.type_
-                                                        .clone()
-                                                        .unwrap_or_else(|| "IPAddress".into()),
-                                                    a.value.clone(),
-                                                )
-                                            })
-                                            .collect();
-                                        gw.status.as_ref().is_some_and(|s| {
-                                            !super::provisioner::addresses_changed(
-                                                &s.addresses,
-                                                &want,
-                                            )
-                                        })
-                                    } else {
-                                        gw.status.as_ref().is_some_and(|s| !s.addresses.is_empty())
-                                    };
-                                    let reachable =
-                                        if !super::provisioner::service_has_ready_endpoints(
-                                            &ctx.store, &svc,
-                                        ) {
-                                            log::info!(
-                                                "Gateway {}/{}: dataplane Service has no ready endpoint yet; withholding status.addresses",
-                                                namespace,
-                                                name
-                                            );
-                                            false
-                                        } else if already_published {
-                                            true
-                                        } else {
-                                            match super::provisioner::probe_target(&svc) {
-                                                Some(target) => {
-                                                    let ok = super::provisioner::tcp_reachable(
-                                                        target,
-                                                        Duration::from_millis(1500),
-                                                    )
-                                                    .await;
-                                                    if !ok {
-                                                        log::info!(
-                                                            "Gateway {}/{}: dataplane Service {} not reachable yet; withholding status.addresses",
-                                                            namespace,
-                                                            name,
-                                                            target
-                                                        );
-                                                    }
-                                                    ok
-                                                }
-                                                None => true,
-                                            }
-                                        };
-                                    if !reachable {
-                                        addresses_withheld = true;
-                                        Vec::new()
-                                    } else if let Some(addrs) = matched_static {
-                                        addrs
-                                            .into_iter()
-                                            .map(|a| json!({"type": a.type_.unwrap_or_else(|| "IPAddress".into()), "value": a.value}))
-                                            .collect()
-                                    } else {
-                                        if super::provisioner::load_balancer_pending(&svc) {
-                                            log::info!(
-                                                "Gateway {}/{}: LoadBalancer address pending; reporting ClusterIP meanwhile",
-                                                namespace,
-                                                name
-                                            );
-                                        }
-                                        super::provisioner::addresses_from_service(&svc)
-                                            .into_iter()
-                                            .map(|a| json!({"type": a.type_.unwrap_or_else(|| "IPAddress".into()), "value": a.value}))
-                                            .collect()
-                                    }
-                                }
-                            }
+                            Ok(svc) => ProvisioningOutcome::Provisioned {
+                                service: Box::new(svc),
+                                static_addrs,
+                                uid: gw_ref.uid,
+                            },
                             Err(super::provisioner::ProvisionError::AddressNotUsable {
                                 message,
                                 retryable,
-                            }) => {
-                                log::warn!(
-                                    "Gateway {}/{}: static address rejected by API server: {}",
-                                    namespace,
-                                    name,
-                                    message
-                                );
-                                programmed_failure = Some(("AddressNotUsable", message));
-                                address_conflict_retryable = retryable;
-                                Vec::new()
-                            }
+                            }) => ProvisioningOutcome::Failed(ProvisionFailure::AddressNotUsable {
+                                message,
+                                retryable,
+                            }),
                             Err(super::provisioner::ProvisionError::ServiceNotOwned {
                                 message,
-                            }) => {
-                                log::warn!(
-                                    "Gateway {}/{}: dataplane Service name collision: {}",
-                                    namespace,
-                                    name,
-                                    message
-                                );
-                                programmed_failure = Some(("NoResources", message));
-                                address_conflict_retryable = true;
-                                Vec::new()
-                            }
+                            }) => ProvisioningOutcome::Failed(ProvisionFailure::ServiceNotOwned {
+                                message,
+                            }),
                             Err(super::provisioner::ProvisionError::ServiceTerminating {
                                 namespace: svc_ns,
                                 name: svc_name,
                             }) => {
-                                log::info!(
-                                    "Gateway {}/{}: waiting for terminating Service {}/{} to finish deletion",
-                                    namespace,
-                                    name,
-                                    svc_ns,
-                                    svc_name
-                                );
-                                programmed_failure = Some((
-                                    "Pending",
-                                    format!(
-                                        "Waiting for terminating Service {svc_ns}/{svc_name} to finish deletion"
-                                    ),
-                                ));
-                                address_conflict_retryable = true;
-                                Vec::new()
+                                ProvisioningOutcome::Failed(ProvisionFailure::ServiceTerminating {
+                                    namespace: svc_ns,
+                                    name: svc_name,
+                                })
                             }
                             Err(
                                 super::provisioner::ProvisionError::ServiceReplacementDeferred {
@@ -1915,32 +2447,20 @@ pub(crate) async fn reconcile_gateway_with_template(
                                     requeue_after,
                                     wake_on_service_event,
                                 },
-                            ) => {
-                                log::warn!(
-                                    "Gateway {}/{}: dataplane Service replacement failed ({}); retrying in {:?}",
-                                    namespace,
-                                    name,
+                            ) => ProvisioningOutcome::Failed(
+                                ProvisionFailure::ServiceReplacementDeferred {
+                                    reason,
                                     message,
-                                    requeue_after
-                                );
-                                programmed_failure = Some((reason, message));
-                                address_conflict_retryable = wake_on_service_event;
-                                deferred_requeue = Some(requeue_after);
-                                Vec::new()
-                            }
+                                    requeue_after,
+                                    wake_on_service_event,
+                                },
+                            ),
                             Err(super::provisioner::ProvisionError::Kube(ref ke))
                                 if matches!(crate::status::api_code(ke), Some(403 | 422)) =>
                             {
-                                let message = ke.to_string();
-                                log::warn!(
-                                    "Gateway {}/{}: Service provisioning rejected by API server: {}",
-                                    namespace,
-                                    name,
-                                    message
-                                );
-                                programmed_failure = Some(("NoResources", message));
-                                deferred_requeue = Some(Duration::from_secs(30));
-                                Vec::new()
+                                ProvisioningOutcome::Failed(ProvisionFailure::ApiRejected {
+                                    message: ke.to_string(),
+                                })
                             }
                             Err(e) => {
                                 log::error!(
@@ -1953,200 +2473,45 @@ pub(crate) async fn reconcile_gateway_with_template(
                             }
                         }
                     }
-                    None => Vec::new(),
+                    None => ProvisioningOutcome::MissingGatewayRef,
                 }
             }
         }
     } else {
-        ctx.store.service_replacements.remove(&gateway_key);
-        ctx.store.gateway_dataplane_service.remove(&gateway_key);
-        let cur_uid = gw.metadata.uid.as_deref().unwrap_or("");
-        ctx.store
-            .provisioned_gateways
-            .remove_if(&gateway_key, |_, cached_uid| {
-                cur_uid.is_empty() || cached_uid != cur_uid
-            });
-        ctx.store.refresh_policy_pending_pods();
-        TLS_POLICY_METRICS.remove_pending_pods(namespace, name);
-        // A Gateway that is not accepted gets no dataplane and therefore no address.
-        Vec::new()
+        ProvisioningOutcome::NotAccepted
     };
 
-    let conflict_requeue = if address_conflict_retryable {
-        let mut entry = ctx
-            .store
-            .static_address_conflicts
-            .entry(gateway_key.clone())
-            .or_insert((generation, 0));
-        if entry.0 != generation {
-            *entry = (generation, 1);
-        } else {
-            entry.1 = entry.1.saturating_add(1);
-        }
-        Some(static_address_conflict_backoff(entry.1))
-    } else {
-        ctx.store.static_address_conflicts.remove(&gateway_key);
-        None
-    };
-
-    let (gw_programmed, gw_programmed_reason, gw_programmed_message) = gateway_programmed_condition(
-        is_programmed,
-        programmed_failure
-            .as_ref()
-            .map(|(reason, msg)| (*reason, msg.as_str())),
-    );
-    let mut gateway_conditions = vec![
-        status::build_condition("Accepted", gw_accepted, gw_reason, &gw_message, generation),
-        status::build_condition(
-            "Programmed",
-            gw_programmed,
-            gw_programmed_reason,
-            &gw_programmed_message,
-            generation,
-        ),
-    ];
-    // spec.tls.backend.clientCertificateRef → Gateway ResolvedRefs.
-    if let Some((ok, reason, message)) = backend_resolved_refs.as_ref() {
-        gateway_conditions.push(status::build_condition(
-            "ResolvedRefs",
-            *ok,
-            reason,
-            message,
-            generation,
-        ));
-    }
-    // Any AllowInsecureFallback frontend validation is surfaced on the Gateway;
-    // the condition disappears (server-side apply) once every mode is strict.
-    if gateway_tls.has_insecure_fallback() {
-        gateway_conditions.push(status::build_condition(
-            "InsecureFrontendValidationMode",
-            true,
-            "ConfigurationChanged",
-            "Frontend client certificate validation allows insecure fallback: connections without a valid client certificate are accepted",
-            generation,
-        ));
-    }
-
-    // Count accepted ListenerSets whose parent Gateway is this one. The
-    // count is reported as `attachedListenerSets` in status per Gateway API
-    // ListenerSet spec (used by conformance GatewayMustHaveAttachedListeners).
-    let attached_listener_sets: i32 = ctx
-        .store
-        .listener_sets
-        .iter()
-        .filter(|entry| {
-            let st = entry.value();
-            st.accepted
-                && st.parent_gateway.namespace == namespace
-                && st.parent_gateway.name == name
-        })
-        .count() as i32;
-
-    let desired_status = json!({
-        "apiVersion": "gateway.networking.k8s.io/v1",
-        "kind": "Gateway",
-        "metadata": {
-            "name": name,
-            "namespace": namespace,
+    let probe_outcome = match &outcome {
+        ProvisioningOutcome::Provisioned {
+            service,
+            static_addrs,
+            ..
+        } => match needs_tcp_probe(&gw, &ctx.store, service, static_addrs, template) {
+            TcpProbeCheck::WaitingForEndpoints => ProbeOutcome::WaitingForEndpoints,
+            TcpProbeCheck::NoProbeRequired => ProbeOutcome::NoProbeRequired,
+            TcpProbeCheck::Probe(target) => ProbeOutcome::Probed(
+                super::provisioner::tcp_reachable(target, Duration::from_millis(1500)).await,
+            ),
         },
-        "status": {
-            "addresses": addresses,
-            "conditions": gateway_conditions.iter().map(|c| json!({
-                "type": c.type_,
-                "status": c.status,
-                "reason": c.reason,
-                "message": c.message,
-                "observedGeneration": c.observed_generation,
-                "lastTransitionTime": c.last_transition_time.0.to_string(),
-            })).collect::<Vec<_>>(),
-            "listeners": listener_statuses,
-            "attachedListenerSets": attached_listener_sets,
-        }
-    });
+        _ => ProbeOutcome::NoProbeRequired,
+    };
 
-    // Compare Gateway-level owned conditions and per-listener status (matching
-    // listeners by name and ignoring foreign-only obsolete listener remnants so
-    // SSA foreign conditions never trigger status patch loops).
-    let (all_current_conditions, all_desired_conditions) = owned_gateway_condition_diff_lists(
-        gw.status.as_ref(),
-        &gateway_conditions,
-        &per_listener_conditions,
-    );
-
-    let attached_routes_changed = gw.status.as_ref().is_none_or(|s| {
-        s.attached_listener_sets.unwrap_or(0) != attached_listener_sets
-            || status::listeners_need_patch(
-                &s.listeners,
-                &per_listener_conditions,
-                &listener_statuses,
-                OWNED_LISTENER_CONDITIONS,
-            )
-    });
-    #[cfg(all(test, not(coverage)))]
-    let attached_routes_changed = attached_routes_changed
-        && !crate::esr_model::mutations::ignore_gateway_attached_routes_change();
-
-    let conditions_changed =
-        !status::conditions_equal(&all_current_conditions, &all_desired_conditions);
-    // Addresses can change with no condition change (they appear once the
-    // dataplane Service has a ready endpoint), so they need their own check.
-    let desired_addresses: Vec<(String, String)> = addresses
-        .iter()
-        .map(|a| {
-            (
-                a.get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("IPAddress")
-                    .to_string(),
-                a.get("value")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-            )
-        })
-        .collect();
-    let current_addresses: Vec<crate::gateway_types::GatewayAddress> = gw
-        .status
-        .as_ref()
-        .map(|s| s.addresses.clone())
-        .unwrap_or_default();
-    let addresses_changed =
-        super::provisioner::addresses_changed(&current_addresses, &desired_addresses);
-    log::info!(
-        "Gateway {}/{}: gen={}, gc_accepted={}, listeners={}, attached_routes_changed={}, conditions_changed={}, addresses_changed={}, current_status={}",
-        namespace,
-        name,
-        generation,
-        _gc_accepted,
-        per_listener_conditions.len(),
-        attached_routes_changed,
-        conditions_changed,
-        addresses_changed,
-        if gw.status.is_some() {
-            "present"
-        } else {
-            "none"
-        }
-    );
-
-    #[cfg(all(test, not(coverage)))]
-    let addresses_changed =
-        addresses_changed || crate::esr_model::mutations::force_gateway_status_rewrite();
+    let post = reconcile_gateway_post(&gw, &ctx.store, &prepared, template, outcome, probe_outcome);
 
     let api: Api<Gateway> = Api::namespaced(ctx.client.clone(), namespace);
     let mut status_stale = false;
-    if attached_routes_changed || addresses_changed {
+    if post.attached_routes_changed || post.addresses_changed {
         log::info!(
             "Gateway {}/{}: patching status (attached_routes_changed={}, addresses_changed={})",
             namespace,
             name,
-            attached_routes_changed,
-            addresses_changed
+            post.attached_routes_changed,
+            post.addresses_changed
         );
         let pp = kube::api::PatchParams::apply("minkgw").force();
         match status::with_write_timeout(
             "Gateway status patch",
-            api.patch_status(name, &pp, &kube::api::Patch::Apply(desired_status)),
+            api.patch_status(name, &pp, &kube::api::Patch::Apply(post.desired_status)),
         )
         .await
         {
@@ -2163,7 +2528,7 @@ pub(crate) async fn reconcile_gateway_with_template(
                 return Err(e.into());
             }
         }
-    } else if conditions_changed {
+    } else if post.conditions_changed {
         log::info!(
             "Gateway {}/{}: patching status (conditions_changed)",
             namespace,
@@ -2172,9 +2537,9 @@ pub(crate) async fn reconcile_gateway_with_template(
         match status::patch_status_if_changed(
             &api,
             name,
-            desired_status,
-            &all_current_conditions,
-            &all_desired_conditions,
+            post.desired_status,
+            &post.all_current_conditions,
+            &post.all_desired_conditions,
         )
         .await
         {
@@ -2203,24 +2568,12 @@ pub(crate) async fn reconcile_gateway_with_template(
         status_stale = ctx.store.note_status_unchanged(gw.as_ref());
     }
 
-    emit_policy_warning_events(&ctx.client, &audit.warning_events).await;
+    emit_policy_warning_events(&ctx.client, &prepared.audit.warning_events).await;
 
-    // Everything this status derives from re-runs the Gateway through the
-    // store's events (its class, routes and ListenerSets, data plane acks,
-    // Secrets/ConfigMaps/ReferenceGrants its TLS refs name, Namespace labels);
-    // see `triggers::gateways_for`. Two cases without an immediate Gateway event:
-    // kube-proxy programming the ClusterIP (polls while withheld) and external
-    // static IP contention (exponential backoff in addition to Service events).
     if status_stale {
         Ok(Action::requeue(std::time::Duration::ZERO))
-    } else if addresses_withheld {
-        Ok(Action::requeue(ADDRESS_PROBE_INTERVAL))
-    } else if let Some(delay) = deferred_requeue {
-        Ok(Action::requeue(delay))
-    } else if let Some(backoff) = conflict_requeue {
-        Ok(Action::requeue(backoff))
     } else {
-        Ok(Action::await_change())
+        Ok(post.action)
     }
 }
 
@@ -7846,6 +8199,612 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 .warning_events
                 .iter()
                 .any(|e| e.reason == "TlsPolicyAuditViolation")
+        );
+    }
+
+    fn make_pure_gw(
+        ns: &str,
+        name: &str,
+        class: &str,
+        uid: &str,
+        generation: i64,
+        deleting: bool,
+    ) -> Gateway {
+        let mut val = json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {
+                "name": name,
+                "namespace": ns,
+                "uid": uid,
+                "generation": generation,
+            },
+            "spec": {
+                "gatewayClassName": class,
+                "listeners": [{
+                    "name": "http",
+                    "protocol": "HTTP",
+                    "port": 80,
+                }],
+            },
+        });
+        if deleting {
+            val["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        }
+        serde_json::from_value(val).expect("Gateway deserializes")
+    }
+
+    fn make_dp_service(
+        ns: &str,
+        name: &str,
+        uid: &str,
+        cluster_ip: &str,
+    ) -> k8s_openapi::api::core::v1::Service {
+        serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": name,
+                "namespace": ns,
+                "uid": uid,
+            },
+            "spec": {
+                "type": "ClusterIP",
+                "clusterIP": cluster_ip,
+                "ports": [{"name": "http", "port": 80, "targetPort": 8080, "protocol": "TCP"}],
+            },
+        }))
+        .expect("Service deserializes")
+    }
+
+    fn seed_ready_dp_endpoints(store: &ConfigStore, ns: &str, svc_name: &str, uid: &str) {
+        let key = (ns.to_string(), svc_name.to_string());
+        store.service_endpoint_state.insert(
+            key.clone(),
+            crate::store::ServiceEndpointState::Live(Some(uid.to_string())),
+        );
+        store
+            .service_published_ports
+            .insert(key.clone(), std::collections::BTreeSet::from([8080u16]));
+        store.service_ready_pods.insert(
+            key,
+            std::collections::HashMap::from([(
+                format!("{svc_name}-eps"),
+                vec!["pod-0".to_string()],
+            )]),
+        );
+    }
+
+    #[test]
+    fn needs_owned_deployment_lookup_matrix() {
+        let store = ConfigStore::new();
+        let gw = make_pure_gw("infra", "gw", "minkgw", "uid-1", 1, false);
+        // Unknown class -> None
+        assert!(needs_owned_deployment_lookup(&gw, &store).is_none());
+
+        // Accepted class -> None
+        store.gateway_classes.insert(
+            "minkgw".to_string(),
+            crate::store::GatewayClassState {
+                accepted: true,
+                generation: 1,
+                deleted: false,
+                policy_state: crate::store::GatewayClassPolicyState::Default,
+            },
+        );
+        assert!(needs_owned_deployment_lookup(&gw, &store).is_none());
+
+        // Unresolved pre_sync -> None
+        store.gateway_classes.insert(
+            "minkgw".to_string(),
+            crate::store::GatewayClassState {
+                accepted: false,
+                generation: 1,
+                deleted: true,
+                policy_state: crate::store::GatewayClassPolicyState::Unresolved {
+                    reason: "Pending".to_string(),
+                    message: "waiting".into(),
+                    pre_sync: true,
+                },
+            },
+        );
+        assert!(needs_owned_deployment_lookup(&gw, &store).is_none());
+
+        // Retained non-accepted class, not cached -> Some
+        store.gateway_classes.insert(
+            "minkgw".to_string(),
+            crate::store::GatewayClassState {
+                accepted: false,
+                generation: 1,
+                deleted: true,
+                policy_state: crate::store::GatewayClassPolicyState::Retained {
+                    policy: None,
+                    cm_rv: None,
+                    enforce_digest: minkgw_types::DIGEST_DEFAULT.to_string(),
+                    audit_digest: minkgw_types::DIGEST_NONE.to_string(),
+                    reason: "Deleted".to_string(),
+                    message: "retained".into(),
+                },
+            },
+        );
+        let lookup = needs_owned_deployment_lookup(&gw, &store);
+        assert!(lookup.is_some());
+        let (deploy_name, gw_ref) = lookup.unwrap();
+        assert_eq!(
+            deploy_name,
+            super::super::provisioner::object_name("gw", &gw_ref.uid)
+        );
+
+        // Deleting Gateway -> None
+        let deleting = make_pure_gw("infra", "gw", "minkgw", "uid-1", 1, true);
+        assert!(needs_owned_deployment_lookup(&deleting, &store).is_none());
+
+        // Already cached with matching UID -> None
+        store.provisioned_gateways.insert(
+            NamespacedName {
+                namespace: "infra".into(),
+                name: "gw".into(),
+            },
+            "uid-1".into(),
+        );
+        assert!(needs_owned_deployment_lookup(&gw, &store).is_none());
+    }
+
+    #[test]
+    fn reconcile_gateway_pre_covers_validation_deletion_class_gates_and_writes() {
+        let store = ConfigStore::new();
+        let key = NamespacedName {
+            namespace: "infra".into(),
+            name: "gw".into(),
+        };
+
+        // Missing metadata.name -> Err(MissingField)
+        let nameless: Gateway = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": {"namespace": "infra"},
+            "spec": {"gatewayClassName": "minkgw", "listeners": []},
+        }))
+        .unwrap();
+        assert!(matches!(
+            reconcile_gateway_pre(&nameless, &store, DeploymentLookup::NotNeeded),
+            Err(ReconcileError::MissingField(f)) if f == "metadata.name"
+        ));
+
+        // Unknown class -> Skip without writing store
+        let gw = make_pure_gw("infra", "gw", "minkgw", "uid-1", 2, false);
+        assert!(matches!(
+            reconcile_gateway_pre(&gw, &store, DeploymentLookup::NotNeeded).unwrap(),
+            GatewayPreReconcile::Skip(a) if a == Action::await_change()
+        ));
+        assert!(!store.gateways.contains_key(&key));
+
+        // pre_sync Unresolved class -> Skip
+        store.gateway_classes.insert(
+            "minkgw".into(),
+            crate::store::GatewayClassState {
+                accepted: false,
+                generation: 1,
+                deleted: false,
+                policy_state: crate::store::GatewayClassPolicyState::Unresolved {
+                    reason: "Pending".to_string(),
+                    message: "waiting".into(),
+                    pre_sync: true,
+                },
+            },
+        );
+        assert!(matches!(
+            reconcile_gateway_pre(&gw, &store, DeploymentLookup::NotNeeded).unwrap(),
+            GatewayPreReconcile::Skip(a) if a == Action::await_change()
+        ));
+
+        // Deleted retained class: Absent evicts & skips, Present caches UID & continues.
+        store.gateway_classes.insert(
+            "minkgw".into(),
+            crate::store::GatewayClassState {
+                accepted: false,
+                generation: 1,
+                deleted: true,
+                policy_state: crate::store::GatewayClassPolicyState::Retained {
+                    policy: None,
+                    cm_rv: None,
+                    enforce_digest: minkgw_types::DIGEST_DEFAULT.to_string(),
+                    audit_digest: minkgw_types::DIGEST_NONE.to_string(),
+                    reason: "Deleted".to_string(),
+                    message: "retained".into(),
+                },
+            },
+        );
+        assert!(matches!(
+            reconcile_gateway_pre(&gw, &store, DeploymentLookup::Absent).unwrap(),
+            GatewayPreReconcile::Skip(a) if a == Action::await_change()
+        ));
+        assert!(!store.provisioned_gateways.contains_key(&key));
+
+        let prepared = match reconcile_gateway_pre(&gw, &store, DeploymentLookup::Present).unwrap()
+        {
+            GatewayPreReconcile::Continue(p) => p,
+            _ => panic!("expected Continue for existing Deployment"),
+        };
+        assert!(prepared.gw_accepted);
+        assert_eq!(
+            store.provisioned_gateways.get(&key).as_deref(),
+            Some(&"uid-1".to_string())
+        );
+
+        // Normal accepted class writes store and publishes Event::Gateway.
+        store.gateway_classes.insert(
+            "minkgw".into(),
+            crate::store::GatewayClassState {
+                accepted: true,
+                generation: 1,
+                deleted: false,
+                policy_state: crate::store::GatewayClassPolicyState::Default,
+            },
+        );
+        let mut rx = store.events.subscribe();
+        let gw_gen3 = make_pure_gw("infra", "gw", "minkgw", "uid-1", 3, false);
+        let prepared =
+            match reconcile_gateway_pre(&gw_gen3, &store, DeploymentLookup::NotNeeded).unwrap() {
+                GatewayPreReconcile::Continue(p) => p,
+                _ => panic!("expected Continue"),
+            };
+        assert!(prepared.gc_accepted);
+        assert!(prepared.gw_accepted);
+        assert_eq!(prepared.gw_reason, "Accepted");
+        assert_eq!(prepared.generation, 3);
+        assert!(store.gateways.contains_key(&key));
+        assert_eq!(rx.try_recv().unwrap().1, Event::Gateway(key.clone()));
+
+        // Class transitions from accepted -> deleted+Retained between lookup helper
+        // (returning NotNeeded) and reconcile_gateway_pre: Gateway must survive
+        // until ownership is actually checked.
+        store.provisioned_gateways.remove(&key);
+        assert!(needs_owned_deployment_lookup(&gw_gen3, &store).is_none());
+        store.gateway_classes.insert(
+            "minkgw".into(),
+            crate::store::GatewayClassState {
+                accepted: false,
+                generation: 1,
+                deleted: true,
+                policy_state: crate::store::GatewayClassPolicyState::Retained {
+                    policy: None,
+                    cm_rv: None,
+                    enforce_digest: minkgw_types::DIGEST_DEFAULT.to_string(),
+                    audit_digest: minkgw_types::DIGEST_NONE.to_string(),
+                    reason: "Deleted".to_string(),
+                    message: "retained".into(),
+                },
+            },
+        );
+        assert!(matches!(
+            reconcile_gateway_pre(&gw_gen3, &store, DeploymentLookup::NotNeeded).unwrap(),
+            GatewayPreReconcile::NeedsDeploymentLookup { .. }
+        ));
+        assert!(store.gateways.contains_key(&key));
+        assert!(!store.provisioned_gateways.contains_key(&key));
+
+        // Confirmed Present retains Gateway and caches UID.
+        assert!(matches!(
+            reconcile_gateway_pre(&gw_gen3, &store, DeploymentLookup::Present).unwrap(),
+            GatewayPreReconcile::Continue(_)
+        ));
+        assert_eq!(
+            store.provisioned_gateways.get(&key).as_deref(),
+            Some(&"uid-1".to_string())
+        );
+
+        // Confirmed Absent (with empty UID cache) evicts Gateway.
+        store.provisioned_gateways.remove(&key);
+        assert!(matches!(
+            reconcile_gateway_pre(&gw_gen3, &store, DeploymentLookup::Absent).unwrap(),
+            GatewayPreReconcile::Skip(a) if a == Action::await_change()
+        ));
+        assert!(!store.gateways.contains_key(&key));
+        assert_eq!(rx.try_recv().unwrap().1, Event::Gateway(key.clone()));
+
+        // Restore accepted class for deletion check.
+        store.gateway_classes.insert(
+            "minkgw".into(),
+            crate::store::GatewayClassState {
+                accepted: true,
+                generation: 1,
+                deleted: false,
+                policy_state: crate::store::GatewayClassPolicyState::Default,
+            },
+        );
+        let _ = reconcile_gateway_pre(&gw_gen3, &store, DeploymentLookup::NotNeeded).unwrap();
+        assert_eq!(rx.try_recv().unwrap().1, Event::Gateway(key.clone()));
+
+        // Deletion evicts and emits Event::Gateway.
+        let deleting = make_pure_gw("infra", "gw", "minkgw", "uid-1", 3, true);
+        assert!(matches!(
+            reconcile_gateway_pre(&deleting, &store, DeploymentLookup::NotNeeded).unwrap(),
+            GatewayPreReconcile::Skip(a) if a == Action::await_change()
+        ));
+        assert!(!store.gateways.contains_key(&key));
+        assert_eq!(rx.try_recv().unwrap().1, Event::Gateway(key));
+    }
+
+    #[test]
+    fn reconcile_gateway_post_covers_outcomes_probes_conflicts_and_unchanged_diff() {
+        let store = ConfigStore::new();
+        let tpl = crate::reconcilers::provisioner::DataplaneTemplate::from_env();
+        let key = NamespacedName {
+            namespace: "infra".into(),
+            name: "gw".into(),
+        };
+        store.gateway_classes.insert(
+            "minkgw".into(),
+            crate::store::GatewayClassState {
+                accepted: true,
+                generation: 1,
+                deleted: false,
+                policy_state: crate::store::GatewayClassPolicyState::Default,
+            },
+        );
+        let gw = make_pure_gw("infra", "gw", "minkgw", "uid-1", 1, false);
+        let prepared =
+            match reconcile_gateway_pre(&gw, &store, DeploymentLookup::NotNeeded).unwrap() {
+                GatewayPreReconcile::Continue(p) => p,
+                _ => panic!("expected Continue"),
+            };
+        let svc = make_dp_service("infra", "minkgw-gw", "svc-uid", "10.96.0.10");
+
+        // Unready endpoints -> WaitingForEndpoints; even if endpoints become ready
+        // before reconcile_gateway_post runs, addresses stay withheld until probed.
+        assert_eq!(
+            needs_tcp_probe(&gw, &store, &svc, &[], &tpl),
+            TcpProbeCheck::WaitingForEndpoints
+        );
+        seed_ready_dp_endpoints(&store, "infra", "minkgw-gw", "svc-uid");
+        let post_unready = reconcile_gateway_post(
+            &gw,
+            &store,
+            &prepared,
+            &tpl,
+            ProvisioningOutcome::Provisioned {
+                service: Box::new(svc.clone()),
+                static_addrs: Vec::new(),
+                uid: "uid-1".into(),
+            },
+            ProbeOutcome::WaitingForEndpoints,
+        );
+        assert_eq!(
+            post_unready.desired_status["status"]["addresses"],
+            json!([])
+        );
+        assert_eq!(post_unready.action, Action::requeue(ADDRESS_PROBE_INTERVAL));
+
+        // Ready endpoints + Probed(false) -> probe requested, addresses withheld.
+        assert!(matches!(
+            needs_tcp_probe(&gw, &store, &svc, &[], &tpl),
+            TcpProbeCheck::Probe(_)
+        ));
+        let post_unreachable = reconcile_gateway_post(
+            &gw,
+            &store,
+            &prepared,
+            &tpl,
+            ProvisioningOutcome::Provisioned {
+                service: Box::new(svc.clone()),
+                static_addrs: Vec::new(),
+                uid: "uid-1".into(),
+            },
+            ProbeOutcome::Probed(false),
+        );
+        assert_eq!(
+            post_unreachable.desired_status["status"]["addresses"],
+            json!([])
+        );
+        assert_eq!(
+            post_unreachable.action,
+            Action::requeue(ADDRESS_PROBE_INTERVAL)
+        );
+
+        // Ready endpoints + Probed(true) -> publishes address & await_change.
+        let post_ok = reconcile_gateway_post(
+            &gw,
+            &store,
+            &prepared,
+            &tpl,
+            ProvisioningOutcome::Provisioned {
+                service: Box::new(svc.clone()),
+                static_addrs: Vec::new(),
+                uid: "uid-1".into(),
+            },
+            ProbeOutcome::Probed(true),
+        );
+        assert_eq!(
+            post_ok.desired_status["status"]["addresses"],
+            json!([{"type": "IPAddress", "value": "10.96.0.10"}])
+        );
+        assert_eq!(post_ok.action, Action::await_change());
+        assert!(store.provisioned_gateways.contains_key(&key));
+        assert!(store.gateway_dataplane_service.contains_key(&key));
+
+        // Unchanged status diff (including attached route & ListenerSet counts).
+        store.listener_sets.insert(
+            NamespacedName {
+                namespace: "infra".into(),
+                name: "ls-1".into(),
+            },
+            crate::store::ListenerSetState {
+                name: "ls-1".into(),
+                namespace: "infra".into(),
+                parent_gateway: key.clone(),
+                generation: 1,
+                accepted: true,
+                not_accepted_reason: None,
+                creation_timestamp: 0,
+                listeners: Vec::new(),
+            },
+        );
+        let post_with_ls = reconcile_gateway_post(
+            &gw,
+            &store,
+            &prepared,
+            &tpl,
+            ProvisioningOutcome::Provisioned {
+                service: Box::new(svc.clone()),
+                static_addrs: Vec::new(),
+                uid: "uid-1".into(),
+            },
+            ProbeOutcome::Probed(true),
+        );
+        assert_eq!(
+            post_with_ls.desired_status["status"]["attachedListenerSets"],
+            json!(1)
+        );
+        let mut gw_with_status = gw.clone();
+        gw_with_status.status =
+            serde_json::from_value(post_with_ls.desired_status["status"].clone()).ok();
+        assert_eq!(
+            needs_tcp_probe(&gw_with_status, &store, &svc, &[], &tpl),
+            TcpProbeCheck::NoProbeRequired
+        );
+        let post_unchanged = reconcile_gateway_post(
+            &gw_with_status,
+            &store,
+            &prepared,
+            &tpl,
+            ProvisioningOutcome::Provisioned {
+                service: Box::new(svc),
+                static_addrs: Vec::new(),
+                uid: "uid-1".into(),
+            },
+            ProbeOutcome::NoProbeRequired,
+        );
+        assert!(!post_unchanged.attached_routes_changed);
+        assert!(!post_unchanged.addresses_changed);
+        assert!(!post_unchanged.conditions_changed);
+
+        // StaticAddressUnusable clears dataplane mapping and sets Programmed=False/AddressNotUsable.
+        let post_static_err = reconcile_gateway_post(
+            &gw,
+            &store,
+            &prepared,
+            &tpl,
+            ProvisioningOutcome::StaticAddressUnusable("bad ip".into()),
+            ProbeOutcome::NoProbeRequired,
+        );
+        assert!(!store.gateway_dataplane_service.contains_key(&key));
+        assert!(
+            post_static_err.desired_status["status"]["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["type"] == "Programmed"
+                    && c["status"] == "False"
+                    && c["reason"] == "AddressNotUsable")
+        );
+
+        // NotAccepted clears mismatched provisioned_gateways UID.
+        store
+            .provisioned_gateways
+            .insert(key.clone(), "old-uid".into());
+        let _ = reconcile_gateway_post(
+            &gw,
+            &store,
+            &prepared,
+            &tpl,
+            ProvisioningOutcome::NotAccepted,
+            ProbeOutcome::NoProbeRequired,
+        );
+        assert!(!store.provisioned_gateways.contains_key(&key));
+
+        // All 5 ProvisionFailure variants + backoff escalation + generation reset.
+        let failures = [
+            (
+                ProvisionFailure::AddressNotUsable {
+                    message: "in use".into(),
+                    retryable: true,
+                },
+                "AddressNotUsable",
+                true,
+            ),
+            (
+                ProvisionFailure::ServiceNotOwned {
+                    message: "foreign".into(),
+                },
+                "NoResources",
+                true,
+            ),
+            (
+                ProvisionFailure::ServiceTerminating {
+                    namespace: "infra".into(),
+                    name: "old-svc".into(),
+                },
+                "Pending",
+                true,
+            ),
+            (
+                ProvisionFailure::ServiceReplacementDeferred {
+                    reason: "Pending",
+                    message: "deferred".into(),
+                    requeue_after: Duration::from_secs(7),
+                    wake_on_service_event: false,
+                },
+                "Pending",
+                false,
+            ),
+            (
+                ProvisionFailure::ApiRejected {
+                    message: "forbidden".into(),
+                },
+                "NoResources",
+                false,
+            ),
+        ];
+        for (failure, expected_reason, expect_conflict) in failures {
+            let post = reconcile_gateway_post(
+                &gw,
+                &store,
+                &prepared,
+                &tpl,
+                ProvisioningOutcome::Failed(failure),
+                ProbeOutcome::NoProbeRequired,
+            );
+            assert!(
+                post.desired_status["status"]["conditions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["type"] == "Programmed"
+                        && c["status"] == "False"
+                        && c["reason"] == expected_reason),
+                "expected Programmed=False/{expected_reason}"
+            );
+            if expect_conflict {
+                assert!(store.static_address_conflicts.contains_key(&key));
+            }
+        }
+
+        // Generation bump resets conflict attempt counter back to 1.
+        let mut prepared_gen2 = match reconcile_gateway_pre(
+            &make_pure_gw("infra", "gw", "minkgw", "uid-1", 2, false),
+            &store,
+            DeploymentLookup::NotNeeded,
+        )
+        .unwrap()
+        {
+            GatewayPreReconcile::Continue(p) => p,
+            _ => panic!("expected Continue"),
+        };
+        prepared_gen2.generation = 2;
+        let _ = reconcile_gateway_post(
+            &gw,
+            &store,
+            &prepared_gen2,
+            &tpl,
+            ProvisioningOutcome::Failed(ProvisionFailure::ServiceNotOwned {
+                message: "foreign".into(),
+            }),
+            ProbeOutcome::NoProbeRequired,
+        );
+        assert_eq!(
+            store.static_address_conflicts.get(&key).map(|e| *e),
+            Some((2, 1))
         );
     }
 }
