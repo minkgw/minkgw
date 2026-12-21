@@ -1854,45 +1854,108 @@ mod tests {
         }
     }
 
-    fn mock_k8s_get_response(
-        store: &BTreeMap<String, Value>,
-        path: &str,
-    ) -> http::Response<kube::client::Body> {
-        if let Some(obj) = store.get(path) {
-            return mock_http_response(200, obj);
-        }
-        const COLLECTION_SUFFIXES: &[&str] = &[
-            "/listenersets",
-            "/httproutes",
-            "/grpcroutes",
-            "/tlsroutes",
-            "/tcproutes",
-            "/udproutes",
-            "/backendtlspolicies",
-            "/referencegrants",
-            "/gateways",
-            "/deployments",
-            "/poddisruptionbudgets",
-            "/endpointslices",
-            "/services",
-            "/configmaps",
-            "/secrets",
-            "/gatewayclasses",
-            "/namespaces",
+    fn is_k8s_collection_path(path: &str) -> bool {
+        let Some(trimmed) = path.strip_prefix('/') else {
+            return false;
+        };
+        let segments: Vec<&str> = trimmed.split('/').collect();
+        let tail = match segments.as_slice() {
+            ["api", version, tail @ ..] if !version.is_empty() => tail,
+            ["apis", group, version, tail @ ..] if !group.is_empty() && !version.is_empty() => tail,
+            _ => return false,
+        };
+        const NAMESPACED_COLLECTIONS: &[&str] = &[
+            "listenersets",
+            "httproutes",
+            "grpcroutes",
+            "tlsroutes",
+            "tcproutes",
+            "udproutes",
+            "backendtlspolicies",
+            "referencegrants",
+            "gateways",
+            "deployments",
+            "poddisruptionbudgets",
+            "endpointslices",
+            "services",
+            "configmaps",
+            "secrets",
         ];
-        if COLLECTION_SUFFIXES.iter().any(|s| path.ends_with(s)) {
+        const CLUSTER_COLLECTIONS: &[&str] = &["gatewayclasses", "namespaces"];
+        match tail {
+            ["namespaces", ns, resource] if !ns.is_empty() => {
+                NAMESPACED_COLLECTIONS.contains(resource)
+            }
+            [resource] => {
+                NAMESPACED_COLLECTIONS.contains(resource) || CLUSTER_COLLECTIONS.contains(resource)
+            }
+            _ => false,
+        }
+    }
+
+    fn mock_k8s_get_status_and_body(store: &BTreeMap<String, Value>, path: &str) -> (u16, Value) {
+        if let Some(obj) = store.get(path) {
+            return (200, obj.clone());
+        }
+        if is_k8s_collection_path(path) {
             let prefix = format!("{path}/");
             let items: Vec<Value> = store
                 .iter()
                 .filter(|(k, _)| k.starts_with(&prefix) && !k[prefix.len()..].contains('/'))
                 .map(|(_, v)| v.clone())
                 .collect();
-            return mock_http_response(
+            return (
                 200,
-                &json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": items}),
+                json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": items}),
             );
         }
-        mock_http_response(404, &k8s_not_found("resource", path))
+        (404, k8s_not_found("resource", path))
+    }
+
+    fn mock_k8s_get_response(
+        store: &BTreeMap<String, Value>,
+        path: &str,
+    ) -> http::Response<kube::client::Body> {
+        let (status, body) = mock_k8s_get_status_and_body(store, path);
+        mock_http_response(status, &body)
+    }
+
+    #[test]
+    fn mock_k8s_get_distinguishes_collection_paths_from_items_named_like_collections() {
+        let store = BTreeMap::new();
+        for path in [
+            "/apis/gateway.networking.k8s.io/v1/namespaces/test/gateways",
+            "/api/v1/namespaces/test/secrets",
+            "/apis/gateway.networking.k8s.io/v1/gatewayclasses",
+            "/api/v1/namespaces",
+        ] {
+            let (status, body) = mock_k8s_get_status_and_body(&store, path);
+            assert_eq!(status, 200, "collection path {path}");
+            assert_eq!(body["kind"], "List", "collection path {path}");
+            assert_eq!(body["items"], json!([]), "collection path {path}");
+            assert_eq!(
+                mock_k8s_get_response(&store, path).status(),
+                http::StatusCode::OK,
+                "collection path {path}"
+            );
+        }
+        for path in [
+            "/apis/gateway.networking.k8s.io/v1/namespaces/test/gateways/services",
+            "/api/v1/namespaces/test/secrets/services",
+            "/apis/gateway.networking.k8s.io/v1/gatewayclasses/services",
+            "/api/v1/namespaces/services",
+            "/api/v1/namespaces/test/namespaces",
+            "/unknown/gateways",
+        ] {
+            let (status, body) = mock_k8s_get_status_and_body(&store, path);
+            assert_eq!(status, 404, "non-collection path {path}");
+            assert_eq!(body["reason"], "NotFound", "non-collection path {path}");
+            assert_eq!(
+                mock_k8s_get_response(&store, path).status(),
+                http::StatusCode::NOT_FOUND,
+                "non-collection path {path}"
+            );
+        }
     }
 
     #[tokio::test]
