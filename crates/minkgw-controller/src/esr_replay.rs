@@ -1854,6 +1854,47 @@ mod tests {
         }
     }
 
+    fn mock_k8s_get_response(
+        store: &BTreeMap<String, Value>,
+        path: &str,
+    ) -> http::Response<kube::client::Body> {
+        if let Some(obj) = store.get(path) {
+            return mock_http_response(200, obj);
+        }
+        const COLLECTION_SUFFIXES: &[&str] = &[
+            "/listenersets",
+            "/httproutes",
+            "/grpcroutes",
+            "/tlsroutes",
+            "/tcproutes",
+            "/udproutes",
+            "/backendtlspolicies",
+            "/referencegrants",
+            "/gateways",
+            "/deployments",
+            "/poddisruptionbudgets",
+            "/endpointslices",
+            "/services",
+            "/configmaps",
+            "/secrets",
+            "/gatewayclasses",
+            "/namespaces",
+        ];
+        if COLLECTION_SUFFIXES.iter().any(|s| path.ends_with(s)) {
+            let prefix = format!("{path}/");
+            let items: Vec<Value> = store
+                .iter()
+                .filter(|(k, _)| k.starts_with(&prefix) && !k[prefix.len()..].contains('/'))
+                .map(|(_, v)| v.clone())
+                .collect();
+            return mock_http_response(
+                200,
+                &json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": items}),
+            );
+        }
+        mock_http_response(404, &k8s_not_found("resource", path))
+    }
+
     #[tokio::test]
     async fn cleanup_run_preserves_unrelated_objects_and_deletes_only_owned_fixtures() {
         let scope = live::ReplayRunScope::with_run_id("minkgw", "cleanrun1");
@@ -1863,6 +1904,10 @@ mod tests {
         let run_backend = scope.live_ns("backend-ns").to_string();
         let run_gc = scope.class_name.clone();
         let gw_uid = "11111111-2222-3333-4444-555555555555".to_string();
+        let lkg_path = format!(
+            "/api/v1/namespaces/{run_lkg}/secrets/{}",
+            crate::tls_policy::LKG_SECRET_NAME
+        );
 
         // Store mock cluster objects keyed by HTTP item path.
         let objects: Arc<Mutex<BTreeMap<String, Value>>> = Arc::new(Mutex::new(BTreeMap::from([
@@ -1892,7 +1937,7 @@ mod tests {
                 format!("/api/v1/namespaces/{run_lkg}"),
                 json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": run_lkg, "labels": {live::REPLAY_OWNER_LABEL_KEY: "cleanrun1"}}}),
             ),
-            // Owned Gateway, Gateway-owned Deployment, run-owned LKG Secret, run-owned GatewayClass.
+            // Owned Gateway, Gateway-owned Deployment, and run-owned GatewayClass.
             (
                 format!("/apis/gateway.networking.k8s.io/v1/namespaces/{run_infra}/gateways/gw"),
                 json!({"apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway", "metadata": {"name": "gw", "namespace": run_infra, "uid": gw_uid, "labels": {live::REPLAY_OWNER_LABEL_KEY: "cleanrun1"}}}),
@@ -1901,12 +1946,15 @@ mod tests {
                 format!("/apis/apps/v1/namespaces/{run_infra}/deployments/minkgw-gw-11111111"),
                 json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "minkgw-gw-11111111", "namespace": run_infra, "ownerReferences": [{"apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway", "name": "gw", "uid": gw_uid}]}}),
             ),
+            // Unlabelled LKG Secret carrying a sibling class key -> must survive cleanup_run.
             (
-                format!(
-                    "/api/v1/namespaces/{run_lkg}/secrets/{}",
-                    crate::tls_policy::LKG_SECRET_NAME
-                ),
-                json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": crate::tls_policy::LKG_SECRET_NAME, "namespace": run_lkg}}),
+                lkg_path.clone(),
+                json!({
+                    "apiVersion": "v1",
+                    "kind": "Secret",
+                    "metadata": {"name": crate::tls_policy::LKG_SECRET_NAME, "namespace": run_lkg},
+                    "data": {"other-class": "c2libGluZy1wb2xpY3k="}
+                }),
             ),
             (
                 format!("/apis/gateway.networking.k8s.io/v1/gatewayclasses/{run_gc}"),
@@ -1941,40 +1989,7 @@ mod tests {
                 let mut store = objects_c.lock().unwrap();
                 match method {
                     http::Method::GET => {
-                        if let Some(obj) = store.get(&path) {
-                            return Ok::<_, std::convert::Infallible>(mock_http_response(200, obj));
-                        }
-                        let prefix = format!("{path}/");
-                        let items: Vec<Value> = store
-                            .iter()
-                            .filter(|(k, _)| {
-                                k.starts_with(&prefix) && !k[prefix.len()..].contains('/')
-                            })
-                            .map(|(_, v)| v.clone())
-                            .collect();
-                        if store.keys().any(|k| k.starts_with(&prefix))
-                            || path.ends_with("/listenersets")
-                            || path.ends_with("/httproutes")
-                            || path.ends_with("/grpcroutes")
-                            || path.ends_with("/tlsroutes")
-                            || path.ends_with("/tcproutes")
-                            || path.ends_with("/udproutes")
-                            || path.ends_with("/backendtlspolicies")
-                            || path.ends_with("/referencegrants")
-                            || path.ends_with("/gateways")
-                            || path.ends_with("/deployments")
-                            || path.ends_with("/poddisruptionbudgets")
-                            || path.ends_with("/endpointslices")
-                            || path.ends_with("/services")
-                            || path.ends_with("/configmaps")
-                            || path.ends_with("/secrets")
-                        {
-                            return Ok(mock_http_response(
-                                200,
-                                &json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": items}),
-                            ));
-                        }
-                        Ok(mock_http_response(404, &k8s_not_found("resource", &path)))
+                        Ok::<_, std::convert::Infallible>(mock_k8s_get_response(&store, &path))
                     }
                     http::Method::DELETE => {
                         deleted_paths_c.lock().unwrap().push(path.clone());
@@ -2009,14 +2024,17 @@ mod tests {
             "/apis/apps/v1/namespaces/{run_infra}/deployments/minkgw-gw-11111111"
         )));
         assert!(!remaining.contains_key(&format!(
-            "/api/v1/namespaces/{run_lkg}/secrets/{}",
-            crate::tls_policy::LKG_SECRET_NAME
-        )));
-        assert!(!remaining.contains_key(&format!(
             "/apis/gateway.networking.k8s.io/v1/gatewayclasses/{run_gc}"
         )));
 
-        // Unrelated objects and all run namespaces survive.
+        // Unrelated objects, unlabelled LKG Secret with sibling key, and all run namespaces survive.
+        let lkg_obj = remaining
+            .get(&lkg_path)
+            .expect("unlabelled LKG Secret must survive cleanup_run");
+        assert_eq!(
+            lkg_obj.pointer("/data/other-class").and_then(Value::as_str),
+            Some("c2libGluZy1wb2xpY3k=")
+        );
         assert!(remaining.contains_key("/api/v1/namespaces/apps/secrets/prod-db"));
         assert!(remaining.contains_key("/apis/gateway.networking.k8s.io/v1/gatewayclasses/minkgw"));
         assert!(remaining.contains_key(&format!(
@@ -2043,7 +2061,7 @@ mod tests {
             format!("/apis/gateway.networking.k8s.io/v1/namespaces/{run_infra}/gateways/gw");
         let gc_path = format!("/apis/gateway.networking.k8s.io/v1/gatewayclasses/{run_gc}");
 
-        // Case 1: 403 on GatewayClass DELETE still deletes Gateway and returns error mentioning DELETE + class.
+        // Case 1: 403 on GatewayClass DELETE still deletes Gateway and returns only the 403 error.
         let objects_1: Arc<Mutex<BTreeMap<String, Value>>> = Arc::new(Mutex::new(BTreeMap::from(
             [
                 (
@@ -2071,24 +2089,7 @@ mod tests {
                 let mut store = obj1_c.lock().unwrap();
                 match method {
                     http::Method::GET => {
-                        if let Some(obj) = store.get(&path) {
-                            return Ok::<_, std::convert::Infallible>(mock_http_response(200, obj));
-                        }
-                        let prefix = format!("{path}/");
-                        let items: Vec<Value> = store
-                            .iter()
-                            .filter(|(k, _)| {
-                                k.starts_with(&prefix) && !k[prefix.len()..].contains('/')
-                            })
-                            .map(|(_, v)| v.clone())
-                            .collect();
-                        if path.contains("/namespaces/") {
-                            return Ok(mock_http_response(
-                                200,
-                                &json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": items}),
-                            ));
-                        }
-                        Ok(mock_http_response(404, &k8s_not_found("resource", &path)))
+                        Ok::<_, std::convert::Infallible>(mock_k8s_get_response(&store, &path))
                     }
                     http::Method::DELETE => {
                         if path == gc_path_c {
@@ -2108,8 +2109,10 @@ mod tests {
         assert!(
             err1.contains("DELETE")
                 && err1.contains(&run_gc)
-                && (err1.contains("403") || err1.contains("Forbidden")),
-            "unexpected 403 error: {err1}"
+                && (err1.contains("403") || err1.contains("Forbidden"))
+                && !err1.contains("timed out")
+                && !err1.contains("; "),
+            "expected only the 403 GatewayClass DELETE error, got: {err1}"
         );
         {
             let rem1 = objects_1.lock().unwrap();
@@ -2150,24 +2153,7 @@ mod tests {
                                 &k8s_server_error(),
                             ));
                         }
-                        if let Some(obj) = store.get(&path) {
-                            return Ok(mock_http_response(200, obj));
-                        }
-                        let prefix = format!("{path}/");
-                        let items: Vec<Value> = store
-                            .iter()
-                            .filter(|(k, _)| {
-                                k.starts_with(&prefix) && !k[prefix.len()..].contains('/')
-                            })
-                            .map(|(_, v)| v.clone())
-                            .collect();
-                        if path.contains("/namespaces/") {
-                            return Ok(mock_http_response(
-                                200,
-                                &json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": items}),
-                            ));
-                        }
-                        Ok(mock_http_response(404, &k8s_not_found("resource", &path)))
+                        Ok(mock_k8s_get_response(&store, &path))
                     }
                     http::Method::DELETE => {
                         if path == gw_path_c {
@@ -2186,8 +2172,10 @@ mod tests {
             .expect_err("500 on confirmation GET must fail cleanup");
         assert!(
             err2.contains("confirm GET")
-                && (err2.contains("500") || err2.contains("InternalError")),
-            "unexpected confirm GET error: {err2}"
+                && (err2.contains("500") || err2.contains("InternalError"))
+                && !err2.contains("timed out")
+                && !err2.contains("; "),
+            "expected only the 500 confirm GET error, got: {err2}"
         );
 
         // Case 3: exhausting deletion wait poll budget must return timeout error.
@@ -2937,9 +2925,10 @@ pub(crate) mod live {
                 continue;
             }
 
-            // Delete only verified run-owned fixtures; leave namespace teardown
-            // to disposal of the disposable cluster so unlisted kinds (e.g. PVC,
-            // Job) or unrelated objects can never be cascade-deleted.
+            // Delete only verified run-owned fixtures (owner label or owned
+            // Gateway ownerReferences); leave namespaces and unlabelled objects
+            // (including PVCs, Jobs, and unlabelled LKG Secrets) to disposal of
+            // the disposable cluster.
             for plural in [
                 "listenersets",
                 "httproutes",
@@ -2969,12 +2958,8 @@ pub(crate) mod live {
                     let Some(name) = obj.metadata.name.clone() else {
                         continue;
                     };
-                    let is_run_lkg = plural == "secrets"
-                        && live_ns == scope.live_lkg_ns()
-                        && name == crate::tls_policy::LKG_SECRET_NAME;
                     if (has_owner_label(&obj, &scope.run_id)
-                        || is_owned_by_gateway_uids(&obj, owned_gateway_uids)
-                        || is_run_lkg)
+                        || is_owned_by_gateway_uids(&obj, owned_gateway_uids))
                         && let Err(err) = delete_if_exists_and_wait(
                             client,
                             &(plural.into(), live_ns.clone(), name),
