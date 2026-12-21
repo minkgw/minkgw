@@ -54,7 +54,12 @@ pub(crate) trait ModelKind {
     fn owners(&self, key: &Key, obj: Option<&Arc<Value>>) -> Vec<(Kind, Key)>;
     /// Map the oldest pending store event through the trigger function,
     /// returning the keys it enqueued.
-    fn bus(&mut self, store: &ConfigStore) -> Vec<Key>;
+    fn bus(&mut self, store: &ConfigStore) -> Vec<Key> {
+        let lkg_ns = crate::tls_policy::controller_namespace();
+        self.bus_with_lkg_ns(store, &lkg_ns)
+    }
+    /// Same as [`Self::bus`], parameterized by controller namespace.
+    fn bus_with_lkg_ns(&mut self, store: &ConfigStore, lkg_ns: &str) -> Vec<Key>;
     /// Run the real reconcile for a cached `key` (`None`: not in the
     /// reflector, the runtime's `ObjectNotFound`).
     fn reconcile(
@@ -73,7 +78,12 @@ pub(crate) trait ModelKind {
         ctx: Arc<ReconcileContext>,
         template: &'a DataplaneTemplate,
     ) -> crate::descriptors::ReconcileFuture<'a>;
-    fn gone(&self, store: &ConfigStore, key: &Key);
+    fn gone(&self, store: &ConfigStore, key: &Key) {
+        let lkg_ns = crate::tls_policy::controller_namespace();
+        self.gone_with_lkg_ns(store, key, &lkg_ns);
+    }
+    /// Same as [`Self::gone`], parameterized by controller namespace.
+    fn gone_with_lkg_ns(&self, store: &ConfigStore, key: &Key, lkg_ns: &str);
     /// Whether prune would remove a store entry of this kind: one whose
     /// object is not in the reflector cache.
     fn has_stale(&self, store: &ConfigStore) -> bool;
@@ -191,14 +201,13 @@ where
             .collect()
     }
 
-    fn bus(&mut self, store: &ConfigStore) -> Vec<Key> {
+    fn bus_with_lkg_ns(&mut self, store: &ConfigStore, lkg_ns: &str) -> Vec<Key> {
         let event = self.sched.pending.pop_front().expect("enabled");
         let Some(triggers) = self.desc.triggers else {
             return Vec::new();
         };
         let cache: Vec<Arc<K>> = self.cache.values().map(|(o, _)| Arc::clone(o)).collect();
-        let lkg_ns = crate::tls_policy::controller_namespace();
-        let keys: Vec<Key> = triggers(&event, &cache, store, &lkg_ns)
+        let keys: Vec<Key> = triggers(&event, &cache, store, lkg_ns)
             .into_iter()
             .map(key_of)
             .collect();
@@ -231,14 +240,13 @@ where
         (self.desc.reconcile)(Arc::new(typed), ctx, template)
     }
 
-    fn gone(&self, store: &ConfigStore, key: &Key) {
-        let lkg_ns = crate::tls_policy::controller_namespace();
+    fn gone_with_lkg_ns(&self, store: &ConfigStore, key: &Key, lkg_ns: &str) {
         let ns = if key.0.is_empty() {
             None
         } else {
             Some(key.0.as_str())
         };
-        (self.desc.gone)(store, ns, &key.1, &lkg_ns);
+        (self.desc.gone)(store, ns, &key.1, lkg_ns);
     }
 
     fn has_stale(&self, store: &ConfigStore) -> bool {
@@ -266,6 +274,7 @@ where
         let Some(cache_apply) = self.desc.cache_apply else {
             return Vec::new();
         };
+        let lkg_ns = caches.template.controller_namespace.as_str();
         let typed: Option<Arc<K>> = match obj {
             Some(obj) => {
                 let typed =
@@ -277,20 +286,19 @@ where
             None => {
                 // Production `watch_cache_then` evicts on `Event::Delete` rather than
                 // re-caching the deleted object (#66).
-                self.gone(store, key);
+                self.gone_with_lkg_ns(store, key, lkg_ns);
                 self.cache.get(key).map(|(o, _)| Arc::clone(o))
             }
         };
         let (Some(typed), Some(dependents)) = (typed, self.dependents) else {
             return Vec::new();
         };
-        let lkg_ns = crate::tls_policy::controller_namespace();
         let dep_caches = WatchDependentCaches {
             gateway_classes: caches.gateway_classes,
             gateways: caches.gateways,
             backend_tls_policies: caches.backend_tls_policies,
             template: caches.template,
-            lkg_ns: &lkg_ns,
+            lkg_ns,
         };
         dependents(&typed, store, &dep_caches)
     }

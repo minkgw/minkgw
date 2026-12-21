@@ -502,6 +502,10 @@ fn uid_suffix((resource, ns, name): &ObjKey) -> String {
     format!("{resource}/{ns}/{name}")
 }
 
+pub(crate) fn status_failure_json(code: u16, reason: &str) -> (u16, Value) {
+    status_failure(code, reason)
+}
+
 fn status_failure(code: u16, reason: &str) -> (u16, Value) {
     (
         code,

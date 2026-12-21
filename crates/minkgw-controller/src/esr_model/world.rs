@@ -620,6 +620,37 @@ impl World {
             ],
         }
     }
+
+    /// Selectorless Service + TCPRoute + manual EndpointSlice world for live
+    /// replay (avoids k3s's built-in endpointslice-controller creating slices
+    /// for selector-backed Services with no pods).
+    pub(crate) fn backend_endpoint_slice() -> Self {
+        Self {
+            kinds: vec![Kind::TcpRoute, Kind::Service, Kind::EndpointSlice],
+            templates: BTreeMap::from([
+                (svc_key(), service_object()),
+                (route_key(), route_object()),
+                (
+                    backend_eps_key(),
+                    backend_endpoint_slice_object("10.244.0.10"),
+                ),
+            ]),
+            edits: BTreeMap::from([(
+                (backend_eps_key(), Arc::from(EDIT_EPS_ADDRESS)),
+                json!({
+                    "endpoints": [{
+                        "addresses": ["10.244.0.20"],
+                        "conditions": {"ready": true}
+                    }]
+                }),
+            )]),
+            actions: vec![
+                UserAction::create(backend_eps_key()),
+                UserAction::edit(backend_eps_key(), EDIT_EPS_ADDRESS),
+                UserAction::delete(backend_eps_key()),
+            ],
+        }
+    }
 }
 
 pub(crate) const EDIT_SECRET_MALFORMED_KEY: &str = "secret-malformed-key";
@@ -632,6 +663,7 @@ pub(crate) const EDIT_NS_LABEL_BETA: &str = "ns-label-beta";
 pub(crate) const EDIT_NS_LABEL_ALPHA: &str = "ns-label-alpha";
 pub(crate) const EDIT_POLICY_CM_INVALID: &str = "policy-cm-invalid";
 pub(crate) const EDIT_POLICY_CM_VALID: &str = "policy-cm-valid";
+pub(crate) const EDIT_EPS_ADDRESS: &str = "eps-address";
 
 const VALID_TLS_POLICY_YAML: &str = "audit:\n  blockedKeyAlgorithms: [P-256]\n";
 
@@ -650,6 +682,30 @@ pub(crate) fn btls_key() -> ObjKey {
 
 pub(crate) fn ca_cm_key() -> ObjKey {
     ("configmaps".into(), "apps".into(), "backend-ca".into())
+}
+
+pub(crate) fn backend_eps_key() -> ObjKey {
+    ("endpointslices".into(), "apps".into(), "backend-eps".into())
+}
+
+pub(crate) fn backend_endpoint_slice_object(addr: &str) -> Value {
+    json!({
+        "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+        "metadata": {
+            "name": "backend-eps",
+            "namespace": "apps",
+            "labels": {
+                "kubernetes.io/service-name": "backend",
+                "endpointslice.kubernetes.io/managed-by": "minkgw-esr-replay"
+            }
+        },
+        "addressType": "IPv4",
+        "endpoints": [{
+            "addresses": [addr],
+            "conditions": {"ready": true}
+        }],
+        "ports": [{"port": 8080, "protocol": "TCP"}]
+    })
 }
 
 pub(crate) fn apps_ns_key() -> ObjKey {

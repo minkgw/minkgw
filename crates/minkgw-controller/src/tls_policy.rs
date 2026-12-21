@@ -30,13 +30,16 @@ pub const LKG_SECRET_NAME: &str = "minkgw-tls-policy-lkg";
 /// no class adopts an enforce rule set that running dataplanes cannot apply.
 pub const CONTROLLER_SUPPORTS_ENFORCE: bool = false;
 
+pub(crate) fn parse_controller_namespace(raw: Option<&str>) -> String {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("minkgw")
+        .to_string()
+}
+
 /// Resolve the controller's own namespace (`MINKGW_NAMESPACE`, defaulting to `"minkgw"`).
 pub fn controller_namespace() -> String {
-    std::env::var("MINKGW_NAMESPACE")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "minkgw".to_string())
+    parse_controller_namespace(std::env::var("MINKGW_NAMESPACE").ok().as_deref())
 }
 
 // ---------------------------------------------------------------------------
@@ -1602,5 +1605,17 @@ audit:
         assert_eq!(m.noncompliant_count("minkgw", "listener"), 1);
         m.clear_owner_noncompliant("Gateway", "ns", "gw2");
         assert_eq!(m.noncompliant_count("minkgw", "listener"), 0);
+    }
+
+    #[test]
+    fn parse_controller_namespace_trims_and_defaults() {
+        assert_eq!(parse_controller_namespace(Some(" minkgw \n")), "minkgw");
+        assert_eq!(
+            parse_controller_namespace(Some(" custom-ns\n ")),
+            "custom-ns"
+        );
+        assert_eq!(parse_controller_namespace(None), "minkgw");
+        assert_eq!(parse_controller_namespace(Some("")), "minkgw");
+        assert_eq!(parse_controller_namespace(Some(" \n\t ")), "minkgw");
     }
 }
