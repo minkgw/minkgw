@@ -1,0 +1,57 @@
+# Nightly deep-tier ESR model checking (MIP-0003 §6.1).
+# Runs the `#[ignore]` scenarios under `esr_model::` with release optimizations
+# (scoped to `esr_model::` so live-apiserver ignored tests are never invoked).
+name: esr-deep
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: esr-deep-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: 1.100.1
+  CARGO_PROFILE_RELEASE_LTO: thin
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+
+jobs:
+  esr-deep:
+    name: ESR deep tier (release)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      - name: Run ignored esr_model deep-tier scenarios
+        run: >-
+          cargo test --locked --release -p minkgw-controller --lib --
+          esr_model:: --ignored --nocapture --test-threads=1
+
+      - name: Run budget-2 selected scenario sweeps
+        env:
+          MODEL_BUDGET: "2"
+        run: >-
+          cargo test --locked --release -p minkgw-controller --lib --
+          esr_model::scenarios::converges_http_route_hostname_intersection
+          esr_model::scenarios::converges_two_parent_http_route
+          esr_model::scenarios::converges_reference_grant_cross_namespace
+          esr_model::scenarios::converges_listener_set
+          esr_model::scenarios::converges_tls_listener_secret_lifecycle
+          esr_model::scenarios::converges_namespace_label_selector
+          esr_model::scenarios::converges_policy_gateway_class_configmap_and_lkg
+          --exact --nocapture --test-threads=1

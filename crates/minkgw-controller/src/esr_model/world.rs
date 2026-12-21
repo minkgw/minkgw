@@ -455,4 +455,338 @@ impl World {
             ],
         }
     }
+
+    /// HTTPS listener TLS Secret world: Gateway referencing `infra/tls-cert`
+    /// with edits covering malformed key (`InvalidCertificateRef`), mismatched
+    /// key (valid PKCS#8 data rotation), and valid key recovery.
+    pub(crate) fn tls_secret() -> Self {
+        Self {
+            kinds: vec![Kind::Gateway, Kind::Secret],
+            templates: BTreeMap::from([
+                (gw_key(), https_gateway_object()),
+                (tls_secret_key(), tls_secret_object(true)),
+            ]),
+            edits: BTreeMap::from([
+                (
+                    (tls_secret_key(), Arc::from(EDIT_SECRET_MALFORMED_KEY)),
+                    json!({"data": {"tls.key": b64("not-a-valid-pem-key")}}),
+                ),
+                (
+                    (tls_secret_key(), Arc::from(EDIT_SECRET_MISMATCHED_KEY)),
+                    json!({"data": {"tls.key": b64(crate::test_support::MISMATCHED_KEY_PEM)}}),
+                ),
+                (
+                    (tls_secret_key(), Arc::from(EDIT_SECRET_VALID_KEY)),
+                    json!({"data": {"tls.key": b64(crate::reconcilers::gateway::tests::TEST_KEY_PEM)}}),
+                ),
+            ]),
+            actions: vec![
+                UserAction::create(tls_secret_key()),
+                UserAction::delete(tls_secret_key()),
+                UserAction::edit(tls_secret_key(), EDIT_SECRET_MALFORMED_KEY),
+                UserAction::edit(tls_secret_key(), EDIT_SECRET_MISMATCHED_KEY),
+                UserAction::edit(tls_secret_key(), EDIT_SECRET_VALID_KEY),
+            ],
+        }
+    }
+
+    /// BackendTLSPolicy + CA ConfigMap world: Gateway, HTTPRoute, backend
+    /// Service, BackendTLSPolicy, and same-namespace CA ConfigMap.
+    pub(crate) fn backend_tls_policy() -> Self {
+        Self {
+            kinds: vec![
+                Kind::Gateway,
+                Kind::HttpRoute,
+                Kind::Service,
+                Kind::BackendTLSPolicy,
+                Kind::ConfigMap,
+            ],
+            templates: BTreeMap::from([
+                (gw_key(), http_gateway_object("gw", "*.example.com", false)),
+                (
+                    http_route_key(),
+                    http_route_object(
+                        json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+                        json!(["app.example.com"]),
+                        None,
+                    ),
+                ),
+                (svc_key(), service_object()),
+                (btls_key(), backend_tls_policy_object()),
+                (ca_cm_key(), ca_config_map_object(true)),
+            ]),
+            edits: BTreeMap::from([
+                (
+                    (ca_cm_key(), Arc::from(EDIT_CA_CM_EMPTY)),
+                    json!({"data": {"ca.crt": ""}}),
+                ),
+                (
+                    (ca_cm_key(), Arc::from(EDIT_CA_CM_VALID)),
+                    json!({"data": {"ca.crt": crate::reconcilers::gateway::tests::TEST_CERT_PEM}}),
+                ),
+                (
+                    (btls_key(), Arc::from(EDIT_BTLS_HOSTNAME)),
+                    json!({"spec": {"validation": {"hostname": "alt.example.com"}}}),
+                ),
+            ]),
+            actions: vec![
+                UserAction::create(ca_cm_key()),
+                UserAction::delete(ca_cm_key()),
+                UserAction::edit(ca_cm_key(), EDIT_CA_CM_EMPTY),
+                UserAction::edit(ca_cm_key(), EDIT_CA_CM_VALID),
+                UserAction::create(btls_key()),
+                UserAction::delete(btls_key()),
+                UserAction::edit(btls_key(), EDIT_BTLS_HOSTNAME),
+            ],
+        }
+    }
+
+    /// Namespace label selector world: Gateway listener selecting routes in
+    /// namespaces labeled `team: alpha`, HTTPRoute in `apps`, Service in `apps`,
+    /// and Namespace `apps` whose labels toggle between `alpha` and `beta`.
+    pub(crate) fn namespace_selector() -> Self {
+        Self {
+            kinds: vec![
+                Kind::Gateway,
+                Kind::HttpRoute,
+                Kind::Service,
+                Kind::Namespace,
+            ],
+            templates: BTreeMap::from([
+                (gw_key(), selector_gateway_object()),
+                (
+                    http_route_key(),
+                    http_route_object(
+                        json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+                        json!(["app.example.com"]),
+                        None,
+                    ),
+                ),
+                (svc_key(), service_object()),
+                (apps_ns_key(), namespace_object("alpha")),
+            ]),
+            edits: BTreeMap::from([
+                (
+                    (apps_ns_key(), Arc::from(EDIT_NS_LABEL_BETA)),
+                    json!({"metadata": {"labels": {"team": "beta"}}}),
+                ),
+                (
+                    (apps_ns_key(), Arc::from(EDIT_NS_LABEL_ALPHA)),
+                    json!({"metadata": {"labels": {"team": "alpha"}}}),
+                ),
+            ]),
+            actions: vec![
+                UserAction::edit(apps_ns_key(), EDIT_NS_LABEL_BETA),
+                UserAction::edit(apps_ns_key(), EDIT_NS_LABEL_ALPHA),
+                UserAction::delete(apps_ns_key()),
+                UserAction::create(apps_ns_key()),
+            ],
+        }
+    }
+
+    /// Policy-bearing GatewayClass + policy ConfigMap + LKG Secret world.
+    pub(crate) fn policy_gateway_class() -> Self {
+        let lkg_ns = crate::tls_policy::controller_namespace();
+        Self {
+            kinds: vec![
+                Kind::GatewayClass,
+                Kind::Gateway,
+                Kind::ConfigMap,
+                Kind::Secret,
+            ],
+            templates: BTreeMap::from([
+                (gc_key(), policy_gateway_class_object(&lkg_ns)),
+                (gw_key(), gateway_object()),
+                (
+                    policy_cm_key(&lkg_ns),
+                    policy_config_map_object(&lkg_ns, true),
+                ),
+            ]),
+            edits: BTreeMap::from([
+                (
+                    (policy_cm_key(&lkg_ns), Arc::from(EDIT_POLICY_CM_INVALID)),
+                    json!({"data": {crate::tls_policy::TLS_POLICY_DATA_KEY: "not: [valid: yaml"}}),
+                ),
+                (
+                    (policy_cm_key(&lkg_ns), Arc::from(EDIT_POLICY_CM_VALID)),
+                    json!({"data": {crate::tls_policy::TLS_POLICY_DATA_KEY: VALID_TLS_POLICY_YAML}}),
+                ),
+            ]),
+            actions: vec![
+                UserAction::edit(policy_cm_key(&lkg_ns), EDIT_POLICY_CM_INVALID),
+                UserAction::edit(policy_cm_key(&lkg_ns), EDIT_POLICY_CM_VALID),
+                UserAction::delete(policy_cm_key(&lkg_ns)),
+                UserAction::delete(gc_key()),
+            ],
+        }
+    }
+}
+
+pub(crate) const EDIT_SECRET_MALFORMED_KEY: &str = "secret-malformed-key";
+pub(crate) const EDIT_SECRET_MISMATCHED_KEY: &str = "secret-mismatched-key";
+pub(crate) const EDIT_SECRET_VALID_KEY: &str = "secret-valid-key";
+pub(crate) const EDIT_CA_CM_EMPTY: &str = "ca-cm-empty";
+pub(crate) const EDIT_CA_CM_VALID: &str = "ca-cm-valid";
+pub(crate) const EDIT_BTLS_HOSTNAME: &str = "btls-hostname";
+pub(crate) const EDIT_NS_LABEL_BETA: &str = "ns-label-beta";
+pub(crate) const EDIT_NS_LABEL_ALPHA: &str = "ns-label-alpha";
+pub(crate) const EDIT_POLICY_CM_INVALID: &str = "policy-cm-invalid";
+pub(crate) const EDIT_POLICY_CM_VALID: &str = "policy-cm-valid";
+
+const VALID_TLS_POLICY_YAML: &str = "audit:\n  blockedKeyAlgorithms: [P-256]\n";
+
+fn b64(s: &str) -> Value {
+    serde_json::to_value(k8s_openapi::ByteString(s.as_bytes().to_vec()))
+        .expect("ByteString serializes to base64")
+}
+
+pub(crate) fn tls_secret_key() -> ObjKey {
+    ("secrets".into(), "infra".into(), "tls-cert".into())
+}
+
+pub(crate) fn btls_key() -> ObjKey {
+    ("backendtlspolicies".into(), "apps".into(), "btls".into())
+}
+
+pub(crate) fn ca_cm_key() -> ObjKey {
+    ("configmaps".into(), "apps".into(), "backend-ca".into())
+}
+
+pub(crate) fn apps_ns_key() -> ObjKey {
+    ("namespaces".into(), String::new(), "apps".into())
+}
+
+pub(crate) fn policy_cm_key(lkg_ns: &str) -> ObjKey {
+    ("configmaps".into(), lkg_ns.to_string(), "tls-policy".into())
+}
+
+pub(crate) fn lkg_secret_key(lkg_ns: &str) -> ObjKey {
+    (
+        "secrets".into(),
+        lkg_ns.to_string(),
+        crate::tls_policy::LKG_SECRET_NAME.to_string(),
+    )
+}
+
+pub(crate) fn https_gateway_object() -> Value {
+    json!({
+        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+        "metadata": {"name": "gw", "namespace": "infra", "generation": 1},
+        "spec": {
+            "gatewayClassName": "minkgw",
+            "listeners": [{
+                "name": "https",
+                "port": 443,
+                "protocol": "HTTPS",
+                "hostname": "app.example.com",
+                "tls": {
+                    "mode": "Terminate",
+                    "certificateRefs": [{"name": "tls-cert", "namespace": "infra"}]
+                },
+                "allowedRoutes": {"namespaces": {"from": "Same"}}
+            }]
+        }
+    })
+}
+
+pub(crate) fn tls_secret_object(valid_key: bool) -> Value {
+    let key_pem = if valid_key {
+        crate::reconcilers::gateway::tests::TEST_KEY_PEM
+    } else {
+        "not-a-valid-pem-key"
+    };
+    json!({
+        "apiVersion": "v1", "kind": "Secret",
+        "metadata": {"name": "tls-cert", "namespace": "infra"},
+        "type": "kubernetes.io/tls",
+        "data": {
+            "tls.crt": b64(crate::reconcilers::gateway::tests::TEST_CERT_PEM),
+            "tls.key": b64(key_pem),
+        }
+    })
+}
+
+pub(crate) fn ca_config_map_object(valid: bool) -> Value {
+    let data = if valid {
+        json!({"ca.crt": crate::reconcilers::gateway::tests::TEST_CERT_PEM})
+    } else {
+        json!({"ca.crt": ""})
+    };
+    json!({
+        "apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": "backend-ca", "namespace": "apps"},
+        "data": data
+    })
+}
+
+pub(crate) fn backend_tls_policy_object() -> Value {
+    json!({
+        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "BackendTLSPolicy",
+        "metadata": {"name": "btls", "namespace": "apps", "generation": 1},
+        "spec": {
+            "targetRefs": [{"group": "", "kind": "Service", "name": "backend"}],
+            "validation": {
+                "hostname": "backend.example.com",
+                "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "backend-ca"}]
+            }
+        }
+    })
+}
+
+pub(crate) fn selector_gateway_object() -> Value {
+    json!({
+        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+        "metadata": {"name": "gw", "namespace": "infra", "generation": 1},
+        "spec": {
+            "gatewayClassName": "minkgw",
+            "listeners": [{
+                "name": "http",
+                "port": 80,
+                "protocol": "HTTP",
+                "hostname": "*.example.com",
+                "allowedRoutes": {
+                    "namespaces": {
+                        "from": "Selector",
+                        "selector": {"matchLabels": {"team": "alpha"}}
+                    }
+                }
+            }]
+        }
+    })
+}
+
+pub(crate) fn namespace_object(team: &str) -> Value {
+    json!({
+        "apiVersion": "v1", "kind": "Namespace",
+        "metadata": {"name": "apps", "labels": {"team": team}}
+    })
+}
+
+pub(crate) fn policy_gateway_class_object(lkg_ns: &str) -> Value {
+    json!({
+        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass",
+        "metadata": {"name": "minkgw", "generation": 1},
+        "spec": {
+            "controllerName": crate::reconcilers::CONTROLLER_NAME,
+            "parametersRef": {
+                "group": "",
+                "kind": "ConfigMap",
+                "name": "tls-policy",
+                "namespace": lkg_ns
+            }
+        }
+    })
+}
+
+pub(crate) fn policy_config_map_object(lkg_ns: &str, valid: bool) -> Value {
+    let yaml = if valid {
+        VALID_TLS_POLICY_YAML
+    } else {
+        "not: [valid: yaml"
+    };
+    json!({
+        "apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": "tls-policy", "namespace": lkg_ns},
+        "data": {crate::tls_policy::TLS_POLICY_DATA_KEY: yaml}
+    })
 }

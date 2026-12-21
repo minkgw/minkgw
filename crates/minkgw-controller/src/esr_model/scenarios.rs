@@ -2415,3 +2415,689 @@ fn deep_converges_two_parent_http_route_from_empty() {
     );
     assert_converges(&check(sim, &h, MAX_STATES));
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2d scenarios: Secret, ConfigMap, BackendTLSPolicy, Namespace
+// ---------------------------------------------------------------------------
+
+#[test]
+fn observable_detects_mutations_to_phase_2d_kinds() {
+    use super::world::{
+        apps_ns_key, backend_tls_policy_object, btls_key, ca_cm_key, ca_config_map_object,
+        http_gateway_object, http_route_key, http_route_object, https_gateway_object,
+        namespace_object, selector_gateway_object, tls_secret_key, tls_secret_object,
+    };
+    let h = Harness::new();
+
+    // Secret store data
+    let sec_sim = settled_world_in(
+        &h,
+        World::tls_secret(),
+        &[
+            (gw_key(), https_gateway_object()),
+            (tls_secret_key(), tls_secret_object(true)),
+        ],
+        0,
+    );
+    let sec_base = sec_sim.observable();
+    let sec_mut = sec_sim.fork();
+    sec_mut.store.secrets.remove(&NamespacedName {
+        namespace: "infra".into(),
+        name: "tls-cert".into(),
+    });
+    assert_ne!(sec_mut.observable(), sec_base, "store.secrets mutation");
+
+    // ConfigMap + BackendTLSPolicy status & store
+    let btls_sim = settled_world_in(
+        &h,
+        World::backend_tls_policy(),
+        &[
+            (gw_key(), http_gateway_object("gw", "*.example.com", false)),
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+                    json!(["app.example.com"]),
+                    None,
+                ),
+            ),
+            (svc_key(), service_object()),
+            (btls_key(), backend_tls_policy_object()),
+            (ca_cm_key(), ca_config_map_object(true)),
+        ],
+        0,
+    );
+    let btls_base = btls_sim.observable();
+    let mut btls_status_mut = btls_sim.fork();
+    Arc::make_mut(
+        btls_status_mut
+            .cluster
+            .objects
+            .get_mut(&btls_key())
+            .unwrap(),
+    )["status"]["ancestors"][0]["conditions"][0]["status"] = json!("False");
+    assert_ne!(
+        btls_status_mut.observable(),
+        btls_base,
+        "BackendTLSPolicy.status mutation"
+    );
+    let cm_mut = btls_sim.fork();
+    cm_mut.store.config_maps.remove(&NamespacedName {
+        namespace: "apps".into(),
+        name: "backend-ca".into(),
+    });
+    assert_ne!(cm_mut.observable(), btls_base, "store.config_maps mutation");
+
+    // Namespace labels
+    let ns_sim = settled_world_in(
+        &h,
+        World::namespace_selector(),
+        &[
+            (gw_key(), selector_gateway_object()),
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+                    json!(["app.example.com"]),
+                    None,
+                ),
+            ),
+            (svc_key(), service_object()),
+            (apps_ns_key(), namespace_object("alpha")),
+        ],
+        0,
+    );
+    let ns_base = ns_sim.observable();
+    let ns_mut = ns_sim.fork();
+    ns_mut.store.namespace_labels.remove("apps");
+    assert_ne!(
+        ns_mut.observable(),
+        ns_base,
+        "store.namespace_labels mutation"
+    );
+}
+
+#[test]
+fn converges_tls_listener_secret_lifecycle() {
+    use super::world::{
+        EDIT_SECRET_MALFORMED_KEY, EDIT_SECRET_MISMATCHED_KEY, EDIT_SECRET_VALID_KEY,
+        https_gateway_object, tls_secret_key, tls_secret_object,
+    };
+    let h = Harness::new();
+
+    // Settled valid Secret -> rotate to malformed key (InvalidCertificateRef) or delete.
+    let mut sim = settled_world_in(
+        &h,
+        World::tls_secret(),
+        &[
+            (gw_key(), https_gateway_object()),
+            (tls_secret_key(), tls_secret_object(true)),
+        ],
+        budget(1),
+    );
+    sim.allowed_actions = vec![
+        UserAction::edit(tls_secret_key(), EDIT_SECRET_MALFORMED_KEY),
+        UserAction::delete(tls_secret_key()),
+    ];
+    assert_converges(&check(sim, &h, MAX_STATES));
+
+    // Separate valid -> mismatched (parseable PKCS#8) data rotation check.
+    let mut mismatch_sim = settled_world_in(
+        &h,
+        World::tls_secret(),
+        &[
+            (gw_key(), https_gateway_object()),
+            (tls_secret_key(), tls_secret_object(true)),
+        ],
+        budget(1),
+    );
+    mismatch_sim.allowed_actions = vec![UserAction::edit(
+        tls_secret_key(),
+        EDIT_SECRET_MISMATCHED_KEY,
+    )];
+    assert_converges(&check(mismatch_sim, &h, MAX_STATES));
+
+    // Missing Secret -> create valid Secret; malformed Secret -> rotate to valid key.
+    let mut missing_sim = settled_world_in(
+        &h,
+        World::tls_secret(),
+        &[(gw_key(), https_gateway_object())],
+        budget(1),
+    );
+    missing_sim.allowed_actions = vec![UserAction::create(tls_secret_key())];
+    assert_converges(&check(missing_sim, &h, MAX_STATES));
+
+    let mut malformed_sim = settled_world_in(
+        &h,
+        World::tls_secret(),
+        &[
+            (gw_key(), https_gateway_object()),
+            (tls_secret_key(), tls_secret_object(false)),
+        ],
+        budget(1),
+    );
+    malformed_sim.allowed_actions = vec![UserAction::edit(tls_secret_key(), EDIT_SECRET_VALID_KEY)];
+    assert_converges(&check(malformed_sim, &h, MAX_STATES));
+}
+
+/// Deterministic, timer-free trace proving a Secret edit to a malformed PEM key
+/// wakes the referencing HTTPS Gateway and drives `ResolvedRefs`:
+/// `True` -> `False (InvalidCertificateRef)` -> `True (ResolvedRefs)`.
+#[test]
+fn deterministic_tls_secret_malformed_rotation_updates_resolved_refs() {
+    use super::world::{
+        EDIT_SECRET_MALFORMED_KEY, EDIT_SECRET_VALID_KEY, https_gateway_object, tls_secret_key,
+        tls_secret_object,
+    };
+    let h = Harness::new();
+    let mut sim = settled_world_in(
+        &h,
+        World::tls_secret(),
+        &[
+            (gw_key(), https_gateway_object()),
+            (tls_secret_key(), tls_secret_object(true)),
+        ],
+        2,
+    );
+    let gw_short = (gw_key().1, gw_key().2);
+    let resolved_refs = |sim: &Sim| -> (String, String) {
+        let gw = &sim.cluster.objects[&gw_key()];
+        let listener = gw["status"]["listeners"]
+            .as_array()
+            .expect("Gateway status.listeners")
+            .iter()
+            .find(|l| l["name"] == "https")
+            .expect("https listener status");
+        let cond = listener["conditions"]
+            .as_array()
+            .expect("https listener conditions")
+            .iter()
+            .find(|c| c["type"] == "ResolvedRefs")
+            .expect("ResolvedRefs condition");
+        (
+            cond["status"].as_str().unwrap_or_default().to_string(),
+            cond["reason"].as_str().unwrap_or_default().to_string(),
+        )
+    };
+    let drain_secret_and_bus = |sim: &mut Sim| {
+        for _ in 0..100 {
+            let next = sim.enabled().into_iter().find(|s| {
+                matches!(
+                    s,
+                    Step::Watch(Kind::Secret) | Step::Reconcile(Kind::Secret, _) | Step::Bus(_)
+                )
+            });
+            let Some(step) = next else {
+                break;
+            };
+            sim.apply(&step, &h);
+        }
+    };
+
+    assert_eq!(resolved_refs(&sim).0, "True");
+
+    // Rotate to malformed key without firing any timer.
+    sim.apply(
+        &Step::User(UserAction::edit(
+            tls_secret_key(),
+            EDIT_SECRET_MALFORMED_KEY,
+        )),
+        &h,
+    );
+    drain_secret_and_bus(&mut sim);
+    assert!(
+        sim.sched(Kind::Gateway).queue.contains(&gw_short),
+        "malformed Secret edit must enqueue referencing Gateway without timers"
+    );
+    sim.apply(&Step::Reconcile(Kind::Gateway, gw_short.clone()), &h);
+    assert_eq!(
+        resolved_refs(&sim),
+        ("False".to_string(), "InvalidCertificateRef".to_string())
+    );
+    // Deliver the Gateway's own status-patch watch echo (no timers) so the
+    // reflector reflects `ResolvedRefs=False` before the recovery edit.
+    while sim.enabled().contains(&Step::Watch(Kind::Gateway)) {
+        sim.apply(&Step::Watch(Kind::Gateway), &h);
+    }
+
+    // Rotate back to valid key without firing any timer.
+    sim.apply(
+        &Step::User(UserAction::edit(tls_secret_key(), EDIT_SECRET_VALID_KEY)),
+        &h,
+    );
+    drain_secret_and_bus(&mut sim);
+    assert!(
+        sim.sched(Kind::Gateway).queue.contains(&gw_short),
+        "valid Secret recovery edit must enqueue referencing Gateway without timers"
+    );
+    sim.apply(&Step::Reconcile(Kind::Gateway, gw_short), &h);
+    assert_eq!(
+        resolved_refs(&sim),
+        ("True".to_string(), "ResolvedRefs".to_string())
+    );
+}
+
+/// Cold-start trace for Stage 0 -> 0.5 -> 1 ordering: no GatewayClass status or
+/// LKG Secret write before policy ConfigMap settles, and `Step::SyncParents`
+/// remains blocked through a pre-sync Gateway early return until the post-sync
+/// `GatewayClass` event reaches the Gateway and it reconciles again.
+#[test]
+fn policy_gate_cold_start_blocks_status_lkg_and_sync_parents_until_settled() {
+    use super::world::{
+        gc_key, lkg_secret_key, policy_cm_key, policy_config_map_object,
+        policy_gateway_class_object,
+    };
+    let h = Harness::new();
+    let lkg_ns = crate::tls_policy::controller_namespace();
+    let gc_short = (String::new(), "minkgw".to_string());
+    let gw_short = ("infra".to_string(), "gw".to_string());
+    let cm_key = policy_cm_key(&lkg_ns);
+    let cm_short = (cm_key.1.clone(), cm_key.2.clone());
+    let lkg_key = lkg_secret_key(&lkg_ns);
+    let gw_store_key = NamespacedName {
+        namespace: "infra".to_string(),
+        name: "gw".to_string(),
+    };
+
+    let mut cluster = Cluster::default();
+    cluster.put(gc_key(), policy_gateway_class_object(&lkg_ns));
+    cluster.put(gw_key(), gateway_object());
+    cluster.put(cm_key.clone(), policy_config_map_object(&lkg_ns, true));
+    let mut sim = Sim::starting_in(
+        Arc::new(World::policy_gateway_class()),
+        &cluster.objects,
+        0,
+        true,
+    );
+
+    // 1. Watch and reconcile GatewayClass before policy ConfigMap arrives.
+    sim.apply(&Step::Watch(Kind::GatewayClass), &h);
+    sim.apply(&Step::Reconcile(Kind::GatewayClass, gc_short.clone()), &h);
+    assert!(
+        sim.cluster.objects[&gc_key()].get("status").is_none(),
+        "GatewayClass must not write status before Stage 0 policy inputs sync"
+    );
+    assert!(
+        !sim.cluster.objects.contains_key(&lkg_key),
+        "LKG Secret must not be written before Stage 0 policy inputs sync"
+    );
+    assert!(!sim.store.policy_inputs_synced());
+    assert!(!sim.enabled().contains(&Step::SyncParents));
+
+    // 2. Watch and reconcile Gateway before sync (early return must NOT settle).
+    sim.apply(&Step::Watch(Kind::Gateway), &h);
+    sim.apply(&Step::Reconcile(Kind::Gateway, gw_short.clone()), &h);
+    assert!(sim.cluster.objects[&gw_key()].get("status").is_none());
+    assert!(!sim.store.gateways.contains_key(&gw_store_key));
+    assert!(!sim.enabled().contains(&Step::SyncParents));
+
+    // 3. Watch ConfigMap without reconciling it yet.
+    sim.apply(&Step::Watch(Kind::ConfigMap), &h);
+    assert!(!sim.store.policy_inputs_synced());
+    assert!(sim.cluster.objects[&gc_key()].get("status").is_none());
+    assert!(!sim.cluster.objects.contains_key(&lkg_key));
+    assert!(!sim.enabled().contains(&Step::SyncParents));
+
+    // 4. Reconcile ConfigMap -> Stage 0 completes, but Stage 0.5/1 remain open.
+    sim.apply(&Step::Reconcile(Kind::ConfigMap, cm_short), &h);
+    assert!(sim.store.policy_inputs_synced());
+    assert!(!sim.enabled().contains(&Step::SyncParents));
+
+    // 5. Drain GatewayClass bus events and reconcile GatewayClass -> status & LKG
+    //    are written, yet SyncParents must stay blocked until Gateway processes
+    //    the post-sync GatewayClass event.
+    while sim.enabled().contains(&Step::Bus(Kind::GatewayClass)) {
+        sim.apply(&Step::Bus(Kind::GatewayClass), &h);
+    }
+    sim.apply(&Step::Reconcile(Kind::GatewayClass, gc_short), &h);
+    let gc_status = sim.cluster.objects[&gc_key()]["status"]["conditions"]
+        .as_array()
+        .expect("GatewayClass status conditions after sync");
+    assert!(
+        gc_status
+            .iter()
+            .any(|c| c["type"] == "Accepted" && c["status"] == "True"),
+        "GatewayClass must become Accepted=True after policy inputs sync"
+    );
+    assert!(
+        sim.cluster.objects.contains_key(&lkg_key),
+        "LKG Secret must be persisted after policy GatewayClass reconciles post-sync"
+    );
+    assert!(!sim.enabled().contains(&Step::SyncParents));
+
+    // 6. Drain Gateway bus events -> Gateway is queued, SyncParents still blocked.
+    while sim.enabled().contains(&Step::Bus(Kind::Gateway)) {
+        sim.apply(&Step::Bus(Kind::Gateway), &h);
+    }
+    assert!(sim.sched(Kind::Gateway).queue.contains(&gw_short));
+    assert!(!sim.enabled().contains(&Step::SyncParents));
+
+    // 7. Reconcile Gateway -> now Gateway is stored, status written, and SyncParents enables.
+    sim.apply(&Step::Reconcile(Kind::Gateway, gw_short), &h);
+    assert!(sim.store.gateways.contains_key(&gw_store_key));
+    assert!(sim.cluster.objects[&gw_key()].get("status").is_some());
+    assert!(sim.enabled().contains(&Step::SyncParents));
+}
+
+#[test]
+fn missing_class_gateway_settlement_survives_unrelated_bus_events() {
+    use super::world::{policy_cm_key, policy_config_map_object};
+    let h = Harness::new();
+    let lkg_ns = crate::tls_policy::controller_namespace();
+    let cm_key = policy_cm_key(&lkg_ns);
+    let cm_short = (cm_key.1.clone(), cm_key.2.clone());
+    let gw_short = ("infra".to_string(), "gw".to_string());
+
+    let mut cluster = Cluster::default();
+    cluster.put(gw_key(), gateway_object());
+    cluster.put(cm_key, policy_config_map_object(&lkg_ns, true));
+    let mut sim = Sim::starting_in(
+        Arc::new(World::policy_gateway_class()),
+        &cluster.objects,
+        0,
+        true,
+    );
+
+    // 1. Complete Stage 0 (ConfigMap watch + reconcile).
+    sim.apply(&Step::Watch(Kind::ConfigMap), &h);
+    sim.apply(&Step::Reconcile(Kind::ConfigMap, cm_short), &h);
+    assert!(sim.store.policy_inputs_synced());
+
+    // 2. Drain GatewayClass bus events so Stage 0.5 finishes (no live class or LKG).
+    while sim.enabled().contains(&Step::Bus(Kind::GatewayClass)) {
+        sim.apply(&Step::Bus(Kind::GatewayClass), &h);
+    }
+    assert!(sim.stage05_done);
+    assert!(
+        sim.enabled().contains(&Step::Bus(Kind::Gateway)),
+        "Gateway bus still holds unrelated Stage 0 events"
+    );
+
+    // 3. Reconcile the missing-class Gateway before draining its bus; it returns
+    //    await_change() and settles, while SyncParents still waits on the barrier.
+    sim.apply(&Step::Watch(Kind::Gateway), &h);
+    sim.apply(&Step::Reconcile(Kind::Gateway, gw_short), &h);
+    assert!(!sim.enabled().contains(&Step::SyncParents));
+
+    // 4. Draining unrelated Gateway bus events must not discard the settlement.
+    while sim.enabled().contains(&Step::Bus(Kind::Gateway)) {
+        sim.apply(&Step::Bus(Kind::Gateway), &h);
+    }
+    assert!(
+        sim.enabled().contains(&Step::SyncParents),
+        "SyncParents must become enabled without a timer after unrelated Gateway bus events drain"
+    );
+}
+
+#[test]
+fn listener_set_cold_start_reversed_order_waits_for_stage1_gateway_event() {
+    use super::world::{http_gateway_object, listener_set_object, ls_key};
+    let h = Harness::new();
+    let mut ls_world = World::listener_set();
+    ls_world.kinds.retain(|k| *k != Kind::Service);
+    let mut cluster = Cluster::default();
+    cluster.put(gw_key(), http_gateway_object("gw", "*.example.com", true));
+    cluster.put(ls_key(), listener_set_object());
+    let mut sim = Sim::starting_in(Arc::new(ls_world), &cluster.objects, budget(0), true);
+
+    let ls_short = (ls_key().1, ls_key().2);
+    let gw_short = (gw_key().1, gw_key().2);
+    let ls_store_key = NamespacedName {
+        namespace: ls_short.0.clone(),
+        name: ls_short.1.clone(),
+    };
+
+    // 1. Watch and reconcile ListenerSet FIRST while its parent Gateway is absent.
+    sim.apply(&Step::Watch(Kind::ListenerSet), &h);
+    sim.apply(&Step::Reconcile(Kind::ListenerSet, ls_short.clone()), &h);
+    assert!(!sim.enabled().contains(&Step::SyncParents));
+
+    // 2. Watch and reconcile Gateway; Stage 1 completes and snapshots the
+    //    ListenerSet bus boundary containing Event::Gateway.
+    sim.apply(&Step::Watch(Kind::Gateway), &h);
+    sim.apply(&Step::Reconcile(Kind::Gateway, gw_short), &h);
+    assert!(sim.enabled().contains(&Step::Bus(Kind::ListenerSet)));
+    assert!(
+        !sim.enabled().contains(&Step::SyncParents),
+        "SyncParents must wait for ListenerSet to consume Stage 1 Event::Gateway"
+    );
+
+    // 3. Drain ListenerSet bus events (Event::ListenerSet from step 1 followed by
+    //    Event::Gateway from step 2); Event::Gateway invalidates ListenerSet so
+    //    SyncParents stays disabled until ListenerSet reconciles again.
+    while sim.enabled().contains(&Step::Bus(Kind::ListenerSet)) {
+        sim.apply(&Step::Bus(Kind::ListenerSet), &h);
+    }
+    assert!(sim.sched(Kind::ListenerSet).queue.contains(&ls_short));
+    assert!(!sim.enabled().contains(&Step::SyncParents));
+
+    // 4. Reconcile ListenerSet again -> accepted and SyncParents becomes enabled.
+    sim.apply(&Step::Reconcile(Kind::ListenerSet, ls_short), &h);
+    assert!(
+        sim.store
+            .listener_sets
+            .get(&ls_store_key)
+            .is_some_and(|s| s.accepted)
+    );
+    assert!(sim.enabled().contains(&Step::SyncParents));
+}
+
+#[test]
+fn converges_backend_tls_policy_and_ca_configmap() {
+    use super::world::{
+        EDIT_CA_CM_EMPTY, EDIT_CA_CM_VALID, backend_tls_policy_object, btls_key, ca_cm_key,
+        ca_config_map_object, http_gateway_object, http_route_key, http_route_object,
+    };
+    let h = Harness::new();
+
+    let base_objects = [
+        (gw_key(), http_gateway_object("gw", "*.example.com", false)),
+        (
+            http_route_key(),
+            http_route_object(
+                json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+                json!(["app.example.com"]),
+                None,
+            ),
+        ),
+        (svc_key(), service_object()),
+        (btls_key(), backend_tls_policy_object()),
+        (ca_cm_key(), ca_config_map_object(true)),
+    ];
+    let mut sim = settled_world_in(&h, World::backend_tls_policy(), &base_objects, budget(1));
+    sim.allowed_actions = vec![
+        UserAction::edit(ca_cm_key(), EDIT_CA_CM_EMPTY),
+        UserAction::delete(ca_cm_key()),
+        UserAction::delete(btls_key()),
+    ];
+    assert_converges(&check(sim, &h, MAX_STATES));
+
+    // Recover from empty CA ConfigMap by restoring valid ca.crt.
+    let mut recover_sim = settled_world_in(
+        &h,
+        World::backend_tls_policy(),
+        &[
+            (gw_key(), http_gateway_object("gw", "*.example.com", false)),
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+                    json!(["app.example.com"]),
+                    None,
+                ),
+            ),
+            (svc_key(), service_object()),
+            (btls_key(), backend_tls_policy_object()),
+            (ca_cm_key(), ca_config_map_object(false)),
+        ],
+        budget(1),
+    );
+    recover_sim.allowed_actions = vec![UserAction::edit(ca_cm_key(), EDIT_CA_CM_VALID)];
+    assert_converges(&check(recover_sim, &h, MAX_STATES));
+}
+
+#[test]
+fn converges_namespace_label_selector() {
+    use super::world::{
+        EDIT_NS_LABEL_ALPHA, EDIT_NS_LABEL_BETA, apps_ns_key, http_route_key, http_route_object,
+        namespace_object, selector_gateway_object,
+    };
+    let h = Harness::new();
+
+    let mut sim = settled_world_in(
+        &h,
+        World::namespace_selector(),
+        &[
+            (gw_key(), selector_gateway_object()),
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+                    json!(["app.example.com"]),
+                    None,
+                ),
+            ),
+            (svc_key(), service_object()),
+            (apps_ns_key(), namespace_object("alpha")),
+        ],
+        budget(1),
+    );
+    sim.allowed_actions = vec![
+        UserAction::edit(apps_ns_key(), EDIT_NS_LABEL_BETA),
+        UserAction::delete(apps_ns_key()),
+    ];
+    assert_converges(&check(sim, &h, MAX_STATES));
+
+    let mut flip_back = settled_world_in(
+        &h,
+        World::namespace_selector(),
+        &[
+            (gw_key(), selector_gateway_object()),
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+                    json!(["app.example.com"]),
+                    None,
+                ),
+            ),
+            (svc_key(), service_object()),
+            (apps_ns_key(), namespace_object("beta")),
+        ],
+        budget(1),
+    );
+    flip_back.allowed_actions = vec![UserAction::edit(apps_ns_key(), EDIT_NS_LABEL_ALPHA)];
+    assert_converges(&check(flip_back, &h, MAX_STATES));
+}
+
+#[test]
+fn converges_policy_gateway_class_configmap_and_lkg() {
+    use super::world::{
+        EDIT_POLICY_CM_INVALID, gc_key, lkg_secret_key, policy_cm_key, policy_config_map_object,
+        policy_gateway_class_object,
+    };
+    let h = Harness::new();
+    let lkg_ns = crate::tls_policy::controller_namespace();
+
+    let mut sim = settled_world_in(
+        &h,
+        World::policy_gateway_class(),
+        &[
+            (gc_key(), policy_gateway_class_object(&lkg_ns)),
+            (gw_key(), gateway_object()),
+            (
+                policy_cm_key(&lkg_ns),
+                policy_config_map_object(&lkg_ns, true),
+            ),
+        ],
+        budget(1),
+    );
+    assert!(
+        sim.cluster.objects.contains_key(&lkg_secret_key(&lkg_ns)),
+        "policy-bearing GatewayClass must persist minkgw-tls-policy-lkg"
+    );
+    let deploy_key = sim
+        .cluster
+        .objects
+        .keys()
+        .find(|k| k.0 == "deployments" && k.1 == "infra")
+        .expect("provisioned Deployment must exist")
+        .clone();
+    sim.recovery_evidence.insert(deploy_key);
+    sim.allowed_actions = vec![
+        UserAction::edit(policy_cm_key(&lkg_ns), EDIT_POLICY_CM_INVALID),
+        UserAction::delete(policy_cm_key(&lkg_ns)),
+    ];
+    assert_converges(&check(sim, &h, MAX_STATES));
+}
+
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_converges_phase_2d_settled_worlds() {
+    use super::world::{
+        EDIT_BTLS_HOSTNAME, EDIT_CA_CM_EMPTY, backend_tls_policy_object, btls_key, ca_cm_key,
+        ca_config_map_object, gc_key, http_gateway_object, http_route_key, http_route_object,
+        lkg_secret_key, policy_cm_key, policy_config_map_object, policy_gateway_class_object,
+    };
+    let h = Harness::new();
+    let lkg_ns = crate::tls_policy::controller_namespace();
+
+    // 1. Policy-bearing GatewayClass live deletion with LKG Secret retained.
+    let mut gc_sim = settled_world_in(
+        &h,
+        World::policy_gateway_class(),
+        &[
+            (gc_key(), policy_gateway_class_object(&lkg_ns)),
+            (gw_key(), gateway_object()),
+            (
+                policy_cm_key(&lkg_ns),
+                policy_config_map_object(&lkg_ns, true),
+            ),
+        ],
+        budget(1),
+    );
+    assert!(
+        gc_sim
+            .cluster
+            .objects
+            .contains_key(&lkg_secret_key(&lkg_ns))
+    );
+    let deploy_key = gc_sim
+        .cluster
+        .objects
+        .keys()
+        .find(|k| k.0 == "deployments" && k.1 == "infra")
+        .expect("provisioned Deployment must exist")
+        .clone();
+    gc_sim.recovery_evidence.insert(deploy_key);
+    gc_sim.allowed_actions = vec![UserAction::delete(gc_key())];
+    assert_converges(&check(gc_sim, &h, MAX_STATES));
+
+    // 2. Full BackendTLSPolicy + CA ConfigMap action sweep (including spec edit).
+    let mut btls_sim = settled_world_in(
+        &h,
+        World::backend_tls_policy(),
+        &[
+            (gw_key(), http_gateway_object("gw", "*.example.com", false)),
+            (
+                http_route_key(),
+                http_route_object(
+                    json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+                    json!(["app.example.com"]),
+                    None,
+                ),
+            ),
+            (svc_key(), service_object()),
+            (btls_key(), backend_tls_policy_object()),
+            (ca_cm_key(), ca_config_map_object(true)),
+        ],
+        budget(1),
+    );
+    btls_sim.allowed_actions = vec![
+        UserAction::edit(ca_cm_key(), EDIT_CA_CM_EMPTY),
+        UserAction::edit(btls_key(), EDIT_BTLS_HOSTNAME),
+        UserAction::delete(ca_cm_key()),
+        UserAction::delete(btls_key()),
+    ];
+    assert_converges(&check(btls_sim, &h, MAX_STATES));
+}

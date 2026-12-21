@@ -11,9 +11,9 @@ use super::api_server::{
     canonical_observable_status, client_for, extract_rv, finalize_rv_ranks, hash_for_digest,
     incarnation_of, is_provisioned, is_reconciled_gateway_api_resource, record_rv,
 };
-use super::kinds::{ModelKind, Sched, new_model};
+use super::kinds::{ModelKind, Sched, WatchCaches, new_model};
 use super::world::{Op, UserAction, World};
-use crate::gateway_types::{Gateway, GatewayClass};
+use crate::gateway_types::{BackendTLSPolicy, Gateway, GatewayClass};
 use crate::reconcilers::provisioner::DataplaneTemplate;
 use crate::reconcilers::{ReconcileContext, ReconcileError};
 use crate::store::{ConfigStore, Event, GatewayClassState};
@@ -112,6 +112,10 @@ pub(crate) struct Sim {
     pub(crate) allowed_faults: Vec<Step>,
     pub(crate) managed_classes: BTreeSet<String>,
     pub(crate) recovery_evidence: BTreeSet<ObjKey>,
+    pub(crate) initial_policy_inputs: BTreeSet<(Kind, Key)>,
+    pub(crate) settled_policy_inputs: BTreeSet<(Kind, Key)>,
+    pub(crate) initial_gateway_classes: BTreeSet<Key>,
+    pub(crate) settled_initial_gateway_classes: BTreeSet<Key>,
     pub(crate) initial_gateways: BTreeSet<Key>,
     pub(crate) initial_listener_sets: BTreeSet<Key>,
     /// Per kind, the events of the initial LIST not yet delivered (no entry
@@ -122,6 +126,19 @@ pub(crate) struct Sim {
     /// Optional fixed Secrets seeded into the store at startup (used before
     /// `Kind::Secret` is modeled, e.g. for deleted-class LKG recovery #47).
     pub(crate) seed_secrets: Vec<k8s_openapi::api::core::v1::Secret>,
+    /// Stage 0.5 deleted-class LKG synthesis already ran (or is not needed).
+    pub(crate) synthesized_lkg_classes: bool,
+    /// Stage 0.5 completed (initial GatewayClasses settled after Stage 0 and
+    /// deleted-class LKG synthesis ran).
+    pub(crate) stage05_done: bool,
+    /// Pending `GatewayClass` bus events snapshot right after Stage 0 completed.
+    pub(crate) gc_pending_before_stage05: usize,
+    /// Pending `Gateway` bus events snapshot right after Stage 0.5 completed.
+    pub(crate) gw_pending_before_stage1: usize,
+    /// Stage 1 completed (initial Gateways settled after Stage 0/0.5).
+    pub(crate) stage1_done: bool,
+    /// Pending `ListenerSet` bus events snapshot right after Stage 1 completed.
+    pub(crate) ls_pending_before_stage2: usize,
 }
 
 fn fresh_store(has_gateway_class_kind: bool) -> ConfigStore {
@@ -184,6 +201,7 @@ impl Sim {
                 *seen = (*seen).max(n);
             }
         }
+        let mut initial_gateway_classes = BTreeSet::new();
         let mut initial_gateways = BTreeSet::new();
         let mut initial_listener_sets = BTreeSet::new();
         let mut listing = BTreeMap::new();
@@ -191,7 +209,9 @@ impl Sim {
             if let Some(kind) = Kind::of_resource(&key.0)
                 && world.kinds.contains(&kind)
             {
-                if kind == Kind::Gateway {
+                if kind == Kind::GatewayClass {
+                    initial_gateway_classes.insert((key.1.clone(), key.2.clone()));
+                } else if kind == Kind::Gateway {
                     initial_gateways.insert((key.1.clone(), key.2.clone()));
                 } else if kind == Kind::ListenerSet {
                     initial_listener_sets.insert((key.1.clone(), key.2.clone()));
@@ -208,6 +228,28 @@ impl Sim {
         if gate_parents && !objects.is_empty() {
             store.enable_parent_sync_gate();
         }
+        let mut initial_policy_inputs = BTreeSet::new();
+        if world.kinds.contains(&Kind::GatewayClass)
+            && (listing.contains_key(&Kind::ConfigMap) || listing.contains_key(&Kind::Secret))
+        {
+            store.enable_policy_sync_gate();
+            for key in objects.keys() {
+                if let Some(kind @ (Kind::ConfigMap | Kind::Secret)) = Kind::of_resource(&key.0)
+                    && world.kinds.contains(&kind)
+                {
+                    initial_policy_inputs.insert((kind, (key.1.clone(), key.2.clone())));
+                }
+            }
+        }
+        let synthesized_lkg_classes = !(world.kinds.contains(&Kind::GatewayClass)
+            && world.kinds.contains(&Kind::Secret)
+            && listing.contains_key(&Kind::Secret));
+        let stage05_done = !(world.kinds.contains(&Kind::GatewayClass)
+            && (!store.policy_inputs_synced()
+                || !initial_gateway_classes.is_empty()
+                || !synthesized_lkg_classes));
+        let stage1_done =
+            stage05_done && !listing.contains_key(&Kind::Gateway) && initial_gateways.is_empty();
         let tap = store.events.subscribe();
         Self {
             kinds: world.kinds.iter().map(|&k| (k, new_model(k))).collect(),
@@ -221,12 +263,22 @@ impl Sim {
             allowed_faults: Vec::new(),
             managed_classes: BTreeSet::from(["minkgw".to_string()]),
             recovery_evidence: BTreeSet::new(),
+            initial_policy_inputs,
+            settled_policy_inputs: BTreeSet::new(),
+            initial_gateway_classes,
+            settled_initial_gateway_classes: BTreeSet::new(),
             initial_gateways,
             initial_listener_sets,
             listing,
             settled_initial_gateways: BTreeSet::new(),
             settled_initial_listener_sets: BTreeSet::new(),
             seed_secrets: Vec::new(),
+            synthesized_lkg_classes,
+            stage05_done,
+            gc_pending_before_stage05: 0,
+            gw_pending_before_stage1: 0,
+            stage1_done,
+            ls_pending_before_stage2: 0,
         }
     }
 
@@ -301,12 +353,22 @@ impl Sim {
             allowed_faults: self.allowed_faults.clone(),
             managed_classes: self.managed_classes.clone(),
             recovery_evidence: self.recovery_evidence.clone(),
+            initial_policy_inputs: self.initial_policy_inputs.clone(),
+            settled_policy_inputs: self.settled_policy_inputs.clone(),
+            initial_gateway_classes: self.initial_gateway_classes.clone(),
+            settled_initial_gateway_classes: self.settled_initial_gateway_classes.clone(),
             initial_gateways: self.initial_gateways.clone(),
             initial_listener_sets: self.initial_listener_sets.clone(),
             listing: self.listing.clone(),
             settled_initial_gateways: self.settled_initial_gateways.clone(),
             settled_initial_listener_sets: self.settled_initial_listener_sets.clone(),
             seed_secrets: self.seed_secrets.clone(),
+            synthesized_lkg_classes: self.synthesized_lkg_classes,
+            stage05_done: self.stage05_done,
+            gc_pending_before_stage05: self.gc_pending_before_stage05,
+            gw_pending_before_stage1: self.gw_pending_before_stage1,
+            stage1_done: self.stage1_done,
+            ls_pending_before_stage2: self.ls_pending_before_stage2,
         }
     }
 
@@ -347,7 +409,7 @@ impl Sim {
             .expect("GatewayClass deserializes");
             mark_writer_ready(&mut writers.gateway_class, &[class]);
         }
-        if !self.seed_secrets.is_empty() {
+        if !self.seed_secrets.is_empty() && !self.kinds.contains_key(&Kind::Secret) {
             mark_writer_ready(&mut writers.secret, &self.seed_secrets);
         }
         for model in self.kinds.values() {
@@ -383,12 +445,17 @@ impl Sim {
         let mut out = self.store.canonical_dump_for_model();
         for (key, obj) in &self.cluster.objects {
             if is_reconciled_gateway_api_resource(&key.0) {
+                let mut status_str = canonical_observable_status(&obj["status"]).to_string();
+                if key.0 == "gatewayclasses" {
+                    let lkg_prefix = format!(
+                        "retaining LKG policy from {} (",
+                        crate::tls_policy::LKG_SECRET_NAME
+                    );
+                    status_str = status_str.replace(&lkg_prefix, "retaining prior policy (");
+                }
                 out.push_str(&format!(
-                    "status {} {}/{}: {}\n",
-                    key.0,
-                    key.1,
-                    key.2,
-                    canonical_observable_status(&obj["status"])
+                    "status {} {}/{}: {status_str}\n",
+                    key.0, key.1, key.2,
                 ));
             }
             if is_provisioned(obj) {
@@ -493,10 +560,24 @@ impl Sim {
         self.cluster.fault.hash(&mut h);
         self.initial_gw_watch_remaining().hash(&mut h);
         self.initial_ls_watch_remaining().hash(&mut h);
-        // The other kinds' initial LISTs matter only to `Prune`.
-        if self.fault_budget > 0 {
+        // Initial LISTs matter to `Prune`, Stage 0 policy sync, Stage 0.5 LKG synthesis, and Stage 1.
+        if self.fault_budget > 0
+            || !self.store.policy_inputs_synced()
+            || !self.stage05_done
+            || !self.stage1_done
+        {
             self.listing.hash(&mut h);
         }
+        self.synthesized_lkg_classes.hash(&mut h);
+        self.stage05_done.hash(&mut h);
+        self.gc_pending_before_stage05.hash(&mut h);
+        self.gw_pending_before_stage1.hash(&mut h);
+        self.stage1_done.hash(&mut h);
+        self.ls_pending_before_stage2.hash(&mut h);
+        self.initial_policy_inputs.hash(&mut h);
+        self.settled_policy_inputs.hash(&mut h);
+        self.initial_gateway_classes.hash(&mut h);
+        self.settled_initial_gateway_classes.hash(&mut h);
         self.initial_gateways.hash(&mut h);
         self.settled_initial_gateways.hash(&mut h);
         self.initial_listener_sets.hash(&mut h);
@@ -526,11 +607,9 @@ impl Sim {
 
     fn can_sync_parents(&self) -> bool {
         !self.store.parents_synced()
-            && self.initial_gw_watch_remaining() == 0
+            && self.stage1_done
+            && self.ls_pending_before_stage2 == 0
             && self.initial_ls_watch_remaining() == 0
-            && self.initial_gateways.iter().all(|k| {
-                self.settled_initial_gateways.contains(k) || !self.kind(Kind::Gateway).is_cached(k)
-            })
             && self.initial_listener_sets.iter().all(|k| {
                 self.settled_initial_listener_sets.contains(k)
                     || !self.kind(Kind::ListenerSet).is_cached(k)
@@ -542,16 +621,20 @@ impl Sim {
     }
 
     /// The Gateway controller's reflector contents.
-    fn cached_gateways(&self) -> Vec<Arc<Gateway>> {
+    fn cached_of<K: serde::de::DeserializeOwned>(&self, kind: Kind) -> Vec<Arc<K>> {
         self.kinds
-            .get(&Kind::Gateway)
+            .get(&kind)
             .map(|m| {
                 m.cached()
                     .iter()
-                    .map(|v| Arc::new(serde_json::from_value((**v).clone()).expect("Gateway")))
+                    .map(|v| Arc::new(serde_json::from_value((**v).clone()).expect("cached kind")))
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn cached_gateways(&self) -> Vec<Arc<Gateway>> {
+        self.cached_of(Kind::Gateway)
     }
 
     /// Services with no EndpointSlice yet whose selector matches the pod
@@ -802,6 +885,7 @@ impl Sim {
                 self.settled_initial_gateways.clear();
                 self.initial_listener_sets.clear();
                 self.settled_initial_listener_sets.clear();
+                self.ls_pending_before_stage2 = 0;
             }
             Step::Watch(kind) => {
                 let (key, obj) = self
@@ -822,20 +906,54 @@ impl Sim {
                         model.sched_mut().queue.insert(owner);
                     }
                 }
-                let woken = self
-                    .kind(*kind)
-                    .cache_then(&short, obj.as_ref(), &self.store, &|| {
-                        self.cached_gateways()
-                    });
-                if let Some(model) = self.kinds.get_mut(&Kind::Gateway) {
-                    model.sched_mut().queue.extend(woken);
+                let woken = {
+                    let gcs = || self.cached_of::<GatewayClass>(Kind::GatewayClass);
+                    let gws = || self.cached_gateways();
+                    let btls = || self.cached_of::<BackendTLSPolicy>(Kind::BackendTLSPolicy);
+                    let caches = WatchCaches {
+                        gateway_classes: &gcs,
+                        gateways: &gws,
+                        backend_tls_policies: &btls,
+                        template: &h.template,
+                    };
+                    self.kind(*kind)
+                        .cache_then(&short, obj.as_ref(), &self.store, &caches)
+                };
+                for (dep_kind, dep_key) in woken {
+                    if let Some(model) = self.kinds.get_mut(&dep_kind) {
+                        model.sched_mut().queue.insert(dep_key);
+                    }
                 }
                 let store = Arc::clone(&self.store);
                 self.kind_mut(*kind).deliver(short, obj, &store);
             }
             Step::Bus(kind) => {
                 let store = Arc::clone(&self.store);
-                self.kind_mut(*kind).bus(&store);
+                let woken = self.kind_mut(*kind).bus(&store);
+                match kind {
+                    Kind::GatewayClass if !self.stage05_done => {
+                        for k in woken {
+                            self.settled_initial_gateway_classes.remove(&k);
+                        }
+                        self.gc_pending_before_stage05 =
+                            self.gc_pending_before_stage05.saturating_sub(1);
+                    }
+                    Kind::Gateway if !self.stage1_done => {
+                        for k in woken {
+                            self.settled_initial_gateways.remove(&k);
+                        }
+                        self.gw_pending_before_stage1 =
+                            self.gw_pending_before_stage1.saturating_sub(1);
+                    }
+                    Kind::ListenerSet if !self.store.parents_synced() => {
+                        for k in woken {
+                            self.settled_initial_listener_sets.remove(&k);
+                        }
+                        self.ls_pending_before_stage2 =
+                            self.ls_pending_before_stage2.saturating_sub(1);
+                    }
+                    _ => {}
+                }
             }
             Step::Timer(kind, key) => {
                 let sched = self.sched_mut(*kind);
@@ -864,19 +982,118 @@ impl Sim {
                     }
                     Some(result) => self.settle(*kind, key.clone(), result),
                 };
-                if *kind == Kind::Gateway && settled && self.initial_gateways.contains(key) {
-                    self.settled_initial_gateways.insert(key.clone());
-                } else if *kind == Kind::ListenerSet
-                    && settled
-                    && self.initial_listener_sets.contains(key)
-                {
-                    self.settled_initial_listener_sets.insert(key.clone());
+                if settled {
+                    match kind {
+                        Kind::ConfigMap | Kind::Secret
+                            if !self.store.policy_inputs_synced()
+                                && self.initial_policy_inputs.contains(&(*kind, key.clone())) =>
+                        {
+                            self.settled_policy_inputs.insert((*kind, key.clone()));
+                        }
+                        Kind::GatewayClass
+                            if !self.stage05_done && self.initial_gateway_classes.contains(key) =>
+                        {
+                            self.settled_initial_gateway_classes.insert(key.clone());
+                        }
+                        Kind::Gateway
+                            if !self.stage1_done && self.initial_gateways.contains(key) =>
+                        {
+                            self.settled_initial_gateways.insert(key.clone());
+                        }
+                        Kind::ListenerSet
+                            if !self.store.parents_synced()
+                                && self.initial_listener_sets.contains(key) =>
+                        {
+                            self.settled_initial_listener_sets.insert(key.clone());
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
+        self.drain_tap();
+        self.advance_startup_stages();
+    }
+
+    fn drain_tap(&mut self) {
         while let Ok((_, event)) = self.tap.try_recv() {
             for model in self.kinds.values_mut().filter(|m| m.subscribed()) {
                 model.sched_mut().pending.push_back(event.clone());
+            }
+        }
+    }
+
+    fn advance_startup_stages(&mut self) {
+        // Stage 0 -> 0.5: wait for initial ConfigMap/Secret LISTs AND reconciles.
+        if !self.store.policy_inputs_synced()
+            && !self.listing.contains_key(&Kind::ConfigMap)
+            && !self.listing.contains_key(&Kind::Secret)
+            && self.initial_policy_inputs.iter().all(|(k, key)| {
+                self.settled_policy_inputs.contains(&(*k, key.clone()))
+                    || !self.kind(*k).is_cached(key)
+            })
+        {
+            self.store.mark_policy_inputs_synced();
+            self.drain_tap();
+            self.initial_policy_inputs.clear();
+            self.settled_policy_inputs.clear();
+            if self.kinds.contains_key(&Kind::GatewayClass) {
+                self.gc_pending_before_stage05 = self.sched(Kind::GatewayClass).pending.len();
+            }
+        }
+
+        // Stage 0.5 -> 1: wait for Stage 0 events to reach GatewayClass and
+        // initial GatewayClasses to settle, then synthesize deleted-class LKG
+        // states before allowing Stage 1 Gateways to settle.
+        if !self.stage05_done
+            && self.store.policy_inputs_synced()
+            && !self.listing.contains_key(&Kind::GatewayClass)
+            && self.gc_pending_before_stage05 == 0
+            && self.initial_gateway_classes.iter().all(|key| {
+                self.settled_initial_gateway_classes.contains(key)
+                    || !self.kind(Kind::GatewayClass).is_cached(key)
+            })
+        {
+            if !self.synthesized_lkg_classes {
+                self.synthesized_lkg_classes = true;
+                let live_gc_names: std::collections::HashSet<String> = self
+                    .cached_of::<GatewayClass>(Kind::GatewayClass)
+                    .into_iter()
+                    .filter_map(|gc| gc.metadata.name.clone())
+                    .collect();
+                let lkg_ns = crate::tls_policy::controller_namespace();
+                crate::reconcilers::gateway_class::synthesize_deleted_class_lkg_states(
+                    &self.store,
+                    &live_gc_names,
+                    &lkg_ns,
+                );
+                self.drain_tap();
+            }
+            self.stage05_done = true;
+            self.initial_gateway_classes.clear();
+            self.settled_initial_gateway_classes.clear();
+            if self.kinds.contains_key(&Kind::Gateway) {
+                self.gw_pending_before_stage1 = self.sched(Kind::Gateway).pending.len();
+            }
+        }
+
+        // Stage 1 -> 2: wait for Stage 0/0.5 events to reach Gateway and initial
+        // Gateways to settle, then snapshot the ListenerSet event boundary before
+        // allowing SyncParents.
+        if !self.stage1_done
+            && self.stage05_done
+            && !self.listing.contains_key(&Kind::Gateway)
+            && self.gw_pending_before_stage1 == 0
+            && self.initial_gateways.iter().all(|key| {
+                self.settled_initial_gateways.contains(key)
+                    || !self.kind(Kind::Gateway).is_cached(key)
+            })
+        {
+            self.stage1_done = true;
+            self.initial_gateways.clear();
+            self.settled_initial_gateways.clear();
+            if self.kinds.contains_key(&Kind::ListenerSet) {
+                self.ls_pending_before_stage2 = self.sched(Kind::ListenerSet).pending.len();
             }
         }
     }
