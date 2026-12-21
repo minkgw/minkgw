@@ -2,4 +2,9 @@
 # Line coverage gate: `cargo coverage` fails if line coverage is below the
 # threshold. CI runs the same alias. Requires `cargo-llvm-cov` and the
 # `llvm-tools-preview` rustup component.
-coverage = "llvm-cov --workspace --all-features --fail-under-lines 85"
+# Excludes modules whose core behavior is exhaustively verified by MIP-0003
+# (`esr_model` / `esr_replay`, compiled out under `cfg(coverage)`) plus
+# test-only helper code (`test_support.rs`), so coverage measures unverified
+# production code.
+coverage = 'llvm-cov --workspace --all-features --fail-under-lines 85 --ignore-filename-regex crates/minkgw-controller/src/(reconcilers/(namespace|configmap|secret|reference_grant)|leader_election/lease_protocol|test_support)\.rs$'
+coverage-report = 'llvm-cov report --ignore-filename-regex crates/minkgw-controller/src/(reconcilers/(namespace|configmap|secret|reference_grant)|leader_election/lease_protocol|test_support)\.rs$'

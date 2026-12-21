@@ -2,17 +2,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
+use k8s_openapi::api::coordination::v1::Lease;
 use k8s_openapi::api::core::v1::Pod;
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, ObjectMeta};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime;
 use k8s_openapi::jiff::Timestamp;
-use kube::api::{Api, ListParams, Patch, PatchParams, PostParams};
+use kube::api::{Api, ListParams, Patch, PatchParams};
 use tokio_util::sync::CancellationToken;
 
-use crate::clock::{MonotonicClock, MonotonicInstant, TokioClock, timeout, timeout_at};
+use crate::clock::{MonotonicClock, MonotonicInstant, TokioClock, timeout};
 use crate::health::ControllerHealth;
 use crate::status::{API_WRITE_TIMEOUT, api_code, api_write_timeout_error};
 use crate::tls::{GrpcTlsPaths, ValidatedGrpcTls, preflight_grpc_tls};
+
+mod lease_protocol;
+pub use lease_protocol::{LeaseObservation, LeaseTiming};
 
 async fn with_clock_write_timeout<T, F>(
     clock: &dyn MonotonicClock,
@@ -45,24 +48,6 @@ struct SelectorMismatchError {
     namespace: String,
     pod: String,
     selector: String,
-}
-
-/// Timing parameters for Lease acquisition, renewal deadline fencing, and retries.
-#[derive(Debug, Clone, Copy)]
-pub struct LeaseTiming {
-    pub lease_duration_secs: i32,
-    pub renew_deadline: Duration,
-    pub retry_period: Duration,
-}
-
-impl Default for LeaseTiming {
-    fn default() -> Self {
-        Self {
-            lease_duration_secs: LEASE_DURATION_SECONDS,
-            renew_deadline: Duration::from_secs(RENEW_DEADLINE_SECS),
-            retry_period: Duration::from_secs(RETRY_PERIOD_SECS),
-        }
-    }
 }
 
 /// Controller leader-election Prometheus metrics exposed on `:8082/metrics`.
@@ -235,324 +220,6 @@ fn pod_matches_equality_selector(pod: &Pod, selector: &str) -> bool {
         terms += 1;
     }
     terms > 0
-}
-
-fn now_micro_time() -> MicroTime {
-    MicroTime(Timestamp::now())
-}
-
-/// Local monotonic observation of another holder's Lease record (`client-go` style).
-/// Never compares remote `renewTime` against local wall-clock `Timestamp::now()`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LeaseObservation {
-    pub holder_identity: String,
-    pub renew_time: Option<Timestamp>,
-    pub lease_transitions: i32,
-    pub observed_at: MonotonicInstant,
-}
-
-impl LeaseObservation {
-    pub fn can_take_over(
-        observation: &mut Option<Self>,
-        holder: &str,
-        renew_time: Option<Timestamp>,
-        transitions: i32,
-        lease_duration_secs: i32,
-        now: MonotonicInstant,
-    ) -> bool {
-        if holder.is_empty() {
-            *observation = None;
-            return true;
-        }
-
-        if let Some(prev) = observation.as_ref()
-            && prev.holder_identity == holder
-            && prev.renew_time == renew_time
-            && prev.lease_transitions == transitions
-        {
-            let duration = Duration::from_secs(lease_duration_secs.max(0) as u64);
-            return now.saturating_duration_since(prev.observed_at) >= duration;
-        }
-
-        *observation = Some(Self {
-            holder_identity: holder.to_string(),
-            renew_time,
-            lease_transitions: transitions,
-            observed_at: now,
-        });
-        false
-    }
-}
-
-fn lease_post_params() -> PostParams {
-    PostParams {
-        field_manager: Some(FIELD_MANAGER.to_string()),
-        ..Default::default()
-    }
-}
-
-fn lease_holder(lease: &Lease) -> &str {
-    lease
-        .spec
-        .as_ref()
-        .and_then(|s| s.holder_identity.as_deref())
-        .unwrap_or("")
-}
-
-fn stamp_lease<'a>(
-    lease: &'a mut Lease,
-    lease_name: &str,
-    identity: &str,
-    duration_secs: i32,
-    now_ts: MicroTime,
-) -> &'a mut LeaseSpec {
-    lease.metadata.name = Some(lease_name.to_string());
-    let spec = lease.spec.get_or_insert_with(LeaseSpec::default);
-    spec.holder_identity = Some(identity.to_string());
-    spec.renew_time = Some(now_ts);
-    spec.lease_duration_seconds = Some(duration_secs);
-    spec
-}
-
-async fn get_lease_opt(
-    leases: &Api<Lease>,
-    lease_name: &str,
-) -> Result<Option<Lease>, kube::Error> {
-    match leases.get(lease_name).await {
-        Ok(lease) => Ok(Some(lease)),
-        Err(e) if api_code(&e) == Some(404) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-async fn get_if_held(
-    leases: &Api<Lease>,
-    lease_name: &str,
-    identity: &str,
-) -> Result<Option<Lease>, kube::Error> {
-    Ok(get_lease_opt(leases, lease_name)
-        .await?
-        .filter(|lease| lease_holder(lease) == identity))
-}
-
-async fn replace_cas(
-    leases: &Api<Lease>,
-    lease_name: &str,
-    updated: &Lease,
-) -> Result<bool, kube::Error> {
-    match leases
-        .replace(lease_name, &lease_post_params(), updated)
-        .await
-    {
-        Ok(_) => Ok(true),
-        Err(e) if matches!(api_code(&e), Some(404 | 409)) => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
-struct AcquireCtx<'a> {
-    leases: &'a Api<Lease>,
-    lease_name: &'a str,
-    identity: &'a str,
-    timing: LeaseTiming,
-    clock: &'a dyn MonotonicClock,
-    wall_origin: Option<Timestamp>,
-    #[cfg(all(test, not(coverage)))]
-    observation_mirror: Option<&'a std::sync::Mutex<Option<LeaseObservation>>>,
-}
-
-impl AcquireCtx<'_> {
-    fn sync_observation(&self, observation: &Option<LeaseObservation>) {
-        #[cfg(all(test, not(coverage)))]
-        if let Some(mirror) = self.observation_mirror {
-            *mirror.lock().unwrap_or_else(|e| e.into_inner()) = observation.clone();
-        }
-        #[cfg(not(all(test, not(coverage))))]
-        let _ = observation;
-    }
-}
-
-/// Attempt to acquire (or reclaim) the Lease using optimistic `resourceVersion` CAS.
-#[cfg(test)]
-async fn try_acquire(
-    leases: &Api<Lease>,
-    lease_name: &str,
-    identity: &str,
-    observation: &mut Option<LeaseObservation>,
-    timing: LeaseTiming,
-    clock: &dyn MonotonicClock,
-    wall_origin: Option<Timestamp>,
-) -> Result<bool, kube::Error> {
-    try_acquire_inner(
-        AcquireCtx {
-            leases,
-            lease_name,
-            identity,
-            timing,
-            clock,
-            wall_origin,
-            #[cfg(all(test, not(coverage)))]
-            observation_mirror: None,
-        },
-        observation,
-    )
-    .await
-}
-
-async fn try_acquire_inner(
-    ctx: AcquireCtx<'_>,
-    observation: &mut Option<LeaseObservation>,
-) -> Result<bool, kube::Error> {
-    let AcquireCtx {
-        leases,
-        lease_name,
-        identity,
-        timing,
-        clock,
-        wall_origin,
-        ..
-    } = ctx;
-    let wall_now = |clock: &dyn MonotonicClock| match wall_origin {
-        Some(origin) => MicroTime(origin + clock.now().as_duration()),
-        None => now_micro_time(),
-    };
-    match get_lease_opt(leases, lease_name).await? {
-        Some(existing) => {
-            let holder = lease_holder(&existing);
-            let spec = existing.spec.as_ref();
-            let renew_time = spec.and_then(|s| s.renew_time.as_ref()).map(|t| t.0);
-            let transitions = spec.and_then(|s| s.lease_transitions).unwrap_or(0);
-            let duration_secs = spec
-                .and_then(|s| s.lease_duration_seconds)
-                .unwrap_or(timing.lease_duration_secs);
-
-            if holder == identity {
-                let mut updated = existing;
-                let now_ts = wall_now(clock);
-                let spec = stamp_lease(
-                    &mut updated,
-                    lease_name,
-                    identity,
-                    timing.lease_duration_secs,
-                    now_ts.clone(),
-                );
-                spec.acquire_time.get_or_insert(now_ts);
-                spec.lease_transitions.get_or_insert(0);
-                return replace_cas(leases, lease_name, &updated).await;
-            }
-
-            #[cfg(all(test, not(coverage)))]
-            let wall_takeover = if crate::esr_model::mutations::compare_wall_clock_for_takeover() {
-                let duration = Duration::from_secs(duration_secs.max(0) as u64);
-                let can = holder.is_empty()
-                    || renew_time.is_some_and(|rt| wall_now(clock).0 >= rt + duration);
-                Some(can)
-            } else {
-                None
-            };
-            #[cfg(not(all(test, not(coverage))))]
-            let wall_takeover: Option<bool> = None;
-
-            let can_take = match wall_takeover {
-                Some(can) => can,
-                None => {
-                    let can = LeaseObservation::can_take_over(
-                        observation,
-                        holder,
-                        renew_time,
-                        transitions,
-                        duration_secs,
-                        clock.now(),
-                    );
-                    ctx.sync_observation(observation);
-                    can
-                }
-            };
-            if !can_take {
-                return Ok(false);
-            }
-
-            let mut updated = existing;
-            let now_ts = wall_now(clock);
-            let spec = stamp_lease(
-                &mut updated,
-                lease_name,
-                identity,
-                timing.lease_duration_secs,
-                now_ts.clone(),
-            );
-            spec.acquire_time = Some(now_ts);
-            spec.lease_transitions = Some(transitions + 1);
-
-            let won = replace_cas(leases, lease_name, &updated).await?;
-            if won {
-                *observation = None;
-                ctx.sync_observation(observation);
-            }
-            Ok(won)
-        }
-        None => {
-            let now = wall_now(clock);
-            let lease = Lease {
-                metadata: ObjectMeta {
-                    name: Some(lease_name.to_string()),
-                    ..Default::default()
-                },
-                spec: Some(LeaseSpec {
-                    holder_identity: Some(identity.to_string()),
-                    acquire_time: Some(now.clone()),
-                    renew_time: Some(now),
-                    lease_duration_seconds: Some(timing.lease_duration_secs),
-                    lease_transitions: Some(0),
-                    ..Default::default()
-                }),
-            };
-            match leases.create(&lease_post_params(), &lease).await {
-                Ok(_) => {
-                    *observation = None;
-                    ctx.sync_observation(observation);
-                    Ok(true)
-                }
-                Err(e) if api_code(&e) == Some(409) => Ok(false),
-                Err(e) => Err(e),
-            }
-        }
-    }
-}
-
-/// Renew an actively held Lease using optimistic `resourceVersion` CAS.
-/// Returns `Ok(false)` immediately if the Lease vanished, another holder owns it,
-/// or `replace()` hits `409 Conflict`. Caller must bound the entire call with
-/// `crate::clock::timeout_at(clock, deadline, ...)`.
-async fn try_renew(
-    leases: &Api<Lease>,
-    lease_name: &str,
-    identity: &str,
-    timing: LeaseTiming,
-    now_ts: MicroTime,
-) -> Result<bool, kube::Error> {
-    let Some(mut updated) = get_if_held(leases, lease_name, identity).await? else {
-        return Ok(false);
-    };
-    stamp_lease(
-        &mut updated,
-        lease_name,
-        identity,
-        timing.lease_duration_secs,
-        now_ts,
-    );
-    replace_cas(leases, lease_name, &updated).await
-}
-
-/// Read-only ownership check used during voluntary shutdown so the outgoing
-/// leader never extends the Lease via `PUT` while draining, yet fences
-/// immediately if the Lease is deleted or acquired by another holder.
-async fn check_lease_ownership(
-    leases: &Api<Lease>,
-    lease_name: &str,
-    identity: &str,
-) -> Result<bool, kube::Error> {
-    Ok(get_if_held(leases, lease_name, identity).await?.is_some())
 }
 
 async fn sync_leader_pod_label_inner(
@@ -772,151 +439,18 @@ pub struct LeaseAcquisition {
     pub grpc_tls: Option<ValidatedGrpcTls>,
 }
 
-enum FenceReason {
-    DeadlineExceeded,
-    DeadlineReachedBeforeAttempt,
-    Lost,
-    AttemptTimedOut { read_only: bool },
-}
-
-async fn renew_until_lost(
-    elector: &LeaderElector,
-    leases: &Api<Lease>,
-    acquired_at: MonotonicInstant,
-    stop_renewing: &CancellationToken,
-    shutdown: &CancellationToken,
-) -> Option<FenceReason> {
-    let mut last_renewed_ok = acquired_at;
-    let mut last_ok_probe = acquired_at;
-    let mut last_was_error = false;
-    let timing = elector.timing;
-    let clock = elector.clock.as_ref();
-
-    loop {
-        if shutdown.is_cancelled() {
-            return None;
-        }
-        let deadline = last_renewed_ok + timing.renew_deadline;
-        let now = clock.now();
-        if now >= deadline {
-            return Some(FenceReason::DeadlineExceeded);
-        }
-
-        let next_attempt = if last_was_error {
-            (now + timing.retry_period).min(deadline)
-        } else {
-            (last_ok_probe + timing.retry_period).min(deadline)
-        };
-
-        if next_attempt > now {
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => return None,
-                _ = clock.sleep_until(next_attempt) => {}
-            }
-        }
-        if shutdown.is_cancelled() {
-            return None;
-        }
-
-        let attempt_started = clock.now();
-        if attempt_started >= deadline {
-            return Some(FenceReason::DeadlineReachedBeforeAttempt);
-        }
-
-        let read_only = stop_renewing.is_cancelled();
-        let kind = if read_only {
-            "ownership probe"
-        } else {
-            "renewal"
-        };
-        let res = tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => return None,
-            res = timeout_at(
-                clock,
-                deadline,
-                async {
-                    if read_only {
-                        check_lease_ownership(
-                            leases,
-                            &elector.config.lease_name,
-                            &elector.config.identity,
-                        )
-                        .await
-                    } else {
-                        try_renew(
-                            leases,
-                            &elector.config.lease_name,
-                            &elector.config.identity,
-                            timing,
-                            elector.now_micro_time(),
-                        )
-                        .await
-                    }
-                },
-            ) => res,
-        };
-
-        match res {
-            Ok(Ok(true)) => {
-                #[cfg(all(test, not(coverage)))]
-                let anchor = if crate::esr_model::mutations::anchor_lease_at_response_time() {
-                    clock.now()
-                } else {
-                    attempt_started
-                };
-                #[cfg(not(all(test, not(coverage))))]
-                let anchor = attempt_started;
-
-                last_ok_probe = anchor;
-                if !read_only {
-                    last_renewed_ok = anchor;
-                }
-                last_was_error = false;
-                log::debug!(
-                    "leader election: {} lease {}/{}",
-                    if read_only {
-                        "verified ownership of"
-                    } else {
-                        "renewed"
-                    },
-                    elector.config.namespace,
-                    elector.config.lease_name
-                );
-            }
-            Ok(Ok(false)) => return Some(FenceReason::Lost),
-            Ok(Err(e)) => {
-                last_was_error = true;
-                elector.metrics.inc_renew_errors();
-                log::warn!(
-                    "leader election: transient {} error for {}/{}: {}; retrying before deadline",
-                    kind,
-                    elector.config.namespace,
-                    elector.config.lease_name,
-                    e
-                );
-            }
-            Err(_elapsed) => {
-                elector.metrics.inc_renew_errors();
-                return Some(FenceReason::AttemptTimedOut { read_only });
-            }
-        }
-    }
-}
-
 /// Stateful Kubernetes Lease election client consolidating acquisition,
 /// renewal/fencing, voluntary release, and leader pod label management.
 #[derive(Clone)]
 pub struct LeaderElector {
-    client: kube::Client,
-    config: LeaderElectionConfig,
-    timing: LeaseTiming,
-    metrics: Arc<LeaderMetrics>,
-    clock: Arc<dyn MonotonicClock>,
-    wall_origin: Option<Timestamp>,
+    pub(super) client: kube::Client,
+    pub(super) config: LeaderElectionConfig,
+    pub(super) timing: LeaseTiming,
+    pub(super) metrics: Arc<LeaderMetrics>,
+    pub(super) clock: Arc<dyn MonotonicClock>,
+    pub(super) wall_origin: Option<Timestamp>,
     #[cfg(all(test, not(coverage)))]
-    last_observation: Arc<std::sync::Mutex<Option<LeaseObservation>>>,
+    pub(super) last_observation: Arc<std::sync::Mutex<Option<LeaseObservation>>>,
 }
 
 impl LeaderElector {
@@ -997,10 +531,10 @@ impl LeaderElector {
         &self.clock
     }
 
-    fn now_micro_time(&self) -> MicroTime {
+    pub(super) fn now_micro_time(&self) -> MicroTime {
         match self.wall_origin {
             Some(origin) => MicroTime(origin + self.clock.now().as_duration()),
-            None => now_micro_time(),
+            None => lease_protocol::now_micro_time(),
         }
     }
 
@@ -1078,41 +612,11 @@ impl LeaderElector {
                 }
             };
 
-            let attempt_started = self.clock.now();
-            let res = tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => return None,
-                res = timeout(
-                    self.clock.as_ref(),
-                    self.timing.renew_deadline,
-                    try_acquire_inner(
-                        AcquireCtx {
-                            leases: &leases,
-                            lease_name: &self.config.lease_name,
-                            identity: &self.config.identity,
-                            timing: self.timing,
-                            clock: self.clock.as_ref(),
-                            wall_origin: self.wall_origin,
-                            #[cfg(all(test, not(coverage)))]
-                            observation_mirror: Some(&self.last_observation),
-                        },
-                        &mut observation,
-                    ),
-                ) => res,
-            };
-
-            match res {
-                Ok(Ok(true)) => {
-                    #[cfg(all(test, not(coverage)))]
-                    let acquired_at =
-                        if crate::esr_model::mutations::anchor_lease_at_response_time() {
-                            self.clock.now()
-                        } else {
-                            attempt_started
-                        };
-                    #[cfg(not(all(test, not(coverage))))]
-                    let acquired_at = attempt_started;
-
+            match lease_protocol::try_acquire_attempt(self, &leases, &mut observation, &shutdown)
+                .await
+            {
+                lease_protocol::AcquireOutcome::Cancelled => return None,
+                lease_protocol::AcquireOutcome::Acquired(acquired_at) => {
                     health.mark_lease_acquired();
                     self.metrics.set_is_leader(true);
                     log::info!(
@@ -1126,7 +630,7 @@ impl LeaderElector {
                         grpc_tls: validated_tls,
                     });
                 }
-                Ok(Ok(false)) => {
+                lease_protocol::AcquireOutcome::HeldByOther => {
                     health.set_standby_ready(self_label_clean);
                     log::info!(
                         "leader election: another instance holds lease {}/{}, waiting...",
@@ -1134,11 +638,11 @@ impl LeaderElector {
                         self.config.lease_name
                     );
                 }
-                Ok(Err(e)) => {
+                lease_protocol::AcquireOutcome::Error(e) => {
                     health.set_standby_ready(false);
                     log::warn!("leader election: lease acquisition error: {e}, retrying...");
                 }
-                Err(_elapsed) => {
+                lease_protocol::AcquireOutcome::TimedOut => {
                     health.set_standby_ready(false);
                     log::warn!(
                         "leader election: lease acquisition attempt timed out after {:?}, retrying...",
@@ -1170,99 +674,13 @@ impl LeaderElector {
         tokio::sync::watch::Receiver<bool>,
         tokio::task::JoinHandle<()>,
     ) {
-        let (leader_tx, leader_rx) = tokio::sync::watch::channel(true);
-        let elector = self.clone();
-
-        let handle = tokio::spawn(async move {
-            let leases: Api<Lease> =
-                Api::namespaced(elector.client.clone(), &elector.config.namespace);
-            if let Some(reason) =
-                renew_until_lost(&elector, &leases, acquired_at, &stop_renewing, &shutdown).await
-            {
-                match reason {
-                    FenceReason::DeadlineExceeded => log::error!(
-                        "leader election: renewal deadline ({:?}) exceeded for {}/{}, fencing",
-                        elector.timing.renew_deadline,
-                        elector.config.namespace,
-                        elector.config.lease_name
-                    ),
-                    FenceReason::DeadlineReachedBeforeAttempt => log::error!(
-                        "leader election: renewal deadline ({:?}) reached before attempt for {}/{}, fencing",
-                        elector.timing.renew_deadline,
-                        elector.config.namespace,
-                        elector.config.lease_name
-                    ),
-                    FenceReason::Lost => log::error!(
-                        "leader election: lost lease {}/{} (held by another instance or CAS conflict), fencing",
-                        elector.config.namespace,
-                        elector.config.lease_name
-                    ),
-                    FenceReason::AttemptTimedOut { read_only } => log::error!(
-                        "leader election: {} attempt timed out at {:?} deadline for {}/{}, fencing",
-                        if read_only {
-                            "ownership probe"
-                        } else {
-                            "renewal"
-                        },
-                        elector.timing.renew_deadline,
-                        elector.config.namespace,
-                        elector.config.lease_name
-                    ),
-                }
-                elector.metrics.set_is_leader(false);
-                let _ = leader_tx.send(false);
-            }
-        });
-
-        (leader_rx, handle)
+        lease_protocol::spawn_renewal(self, acquired_at, stop_renewing, shutdown)
     }
 
     /// Release the Lease on graceful shutdown using CAS `replace()` so the successor
     /// can acquire it promptly without clobbering another leader's Lease.
     pub async fn release(&self) {
-        let leases: Api<Lease> = Api::namespaced(self.client.clone(), &self.config.namespace);
-        let release_fut = async {
-            let mut released =
-                match get_if_held(&leases, &self.config.lease_name, &self.config.identity).await {
-                    Ok(Some(existing)) => existing,
-                    Ok(None) => return,
-                    Err(e) => {
-                        log::warn!("leader election: could not read lease before release: {e}");
-                        return;
-                    }
-                };
-            stamp_lease(
-                &mut released,
-                &self.config.lease_name,
-                "",
-                1,
-                self.now_micro_time(),
-            );
-            match replace_cas(&leases, &self.config.lease_name, &released).await {
-                Ok(true) => log::info!(
-                    "leader election: released lease {}/{}",
-                    self.config.namespace,
-                    self.config.lease_name
-                ),
-                Ok(false) => log::debug!(
-                    "leader election: lease {}/{} changed before release completed",
-                    self.config.namespace,
-                    self.config.lease_name
-                ),
-                Err(e) => log::warn!("leader election: failed to release lease: {e}"),
-            }
-        };
-
-        if timeout(self.clock.as_ref(), RELEASE_LEASE_TIMEOUT, release_fut)
-            .await
-            .is_err()
-        {
-            log::warn!(
-                "leader election: timed out releasing lease {}/{}",
-                self.config.namespace,
-                self.config.lease_name
-            );
-        }
+        lease_protocol::release(self).await;
     }
 
     /// Remove any stale `minkgw.dev/leader` labels on sibling controller Pods and
@@ -1408,13 +826,14 @@ impl LeaderElector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
     use kube::client::Body;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
     use crate::test_support::{
-        MISMATCHED_KEY_PEM, MockLeaseState, StallMode, http_get, json_response, make_lease,
-        mock_lease_client, pod_json, status_error, test_leader_config,
+        MISMATCHED_KEY_PEM, MockLeaseState, http_get, json_response, make_lease, mock_lease_client,
+        pod_json, status_error, test_leader_config,
     };
 
     #[test]
@@ -1667,333 +1086,6 @@ mod tests {
         ));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn test_a_stalled_renewal_get_and_put_fence_at_10s_deadline() {
-        for mode in [
-            StallMode::StallAllGets,
-            StallMode::StallPutsAfter {
-                commit_delay: Duration::ZERO,
-                response_delay: Duration::ZERO,
-                stall_after_commits: 0,
-            },
-        ] {
-            let state =
-                MockLeaseState::new(Some(make_lease("leader-a", Timestamp::now(), 0, "10")));
-            state.lock().unwrap().stall = mode;
-            let client = mock_lease_client(Arc::clone(&state));
-            let metrics = Arc::new(LeaderMetrics::default());
-            metrics.set_is_leader(true);
-            let elector = LeaderElector::with_options(
-                client,
-                test_leader_config("leader-a", false),
-                LeaseTiming::default(),
-                Arc::clone(&metrics),
-            );
-            let shutdown = CancellationToken::new();
-            let acquired_at = elector.clock().now();
-
-            let (mut leader_lost_rx, renewal_handle) =
-                elector.spawn_renewal(acquired_at, CancellationToken::new(), shutdown.clone());
-
-            // At t = 9.9s (just before RENEW_DEADLINE_SECS = 10s), still leader.
-            tokio::time::advance(Duration::from_millis(9_900)).await;
-            tokio::task::yield_now().await;
-            assert!(
-                *leader_lost_rx.borrow(),
-                "must remain leader up to 9.9s before 10s deadline"
-            );
-
-            // Advance past 10.0s deadline -> aborts mid-attempt and fences immediately.
-            tokio::time::advance(Duration::from_millis(200)).await;
-            leader_lost_rx.changed().await.unwrap();
-            assert!(!*leader_lost_rx.borrow(), "must fence at 10s deadline");
-            assert!(!metrics.is_leader());
-            assert_eq!(metrics.renew_errors(), 1);
-            renewal_handle.await.unwrap();
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_b_delayed_success_renewal_anchors_at_attempt_started_with_zero_overlap() {
-        let initial_ts = Timestamp::now() - Duration::from_secs(5);
-        let state = MockLeaseState::new(Some(make_lease("leader-a", initial_ts, 1, "10")));
-        state.lock().unwrap().stall = StallMode::DelayFirstPutThenStallAll {
-            commit_delay: Duration::from_secs(2),
-            response_delay: Duration::from_secs(9),
-        };
-        let state_b = Arc::clone(&state);
-
-        // Leader A starts initial renewal/acquire attempt at t = 0s: commits at t = 2s,
-        // receives 200 OK at t = 9s, then all subsequent PUTs stall.
-        let client_a = mock_lease_client(Arc::clone(&state));
-        let client_b = mock_lease_client(state_b);
-
-        let metrics_a = Arc::new(LeaderMetrics::default());
-        let health_a = Arc::new(ControllerHealth::new());
-        let shutdown_a = CancellationToken::new();
-        let elector_a = LeaderElector::with_options(
-            client_a,
-            test_leader_config("leader-a", false),
-            LeaseTiming::default(),
-            Arc::clone(&metrics_a),
-        );
-
-        // Part 1: Delayed-success initial acquire (t=0s start -> t=2s commit -> t=9s 200 OK -> t=10s fence).
-        let health_b = Arc::new(ControllerHealth::new());
-        let shutdown_b = CancellationToken::new();
-        let metrics_b = Arc::new(LeaderMetrics::default());
-        let elector_b = LeaderElector::with_options(
-            client_b,
-            test_leader_config("standby-b", false),
-            LeaseTiming::default(),
-            Arc::clone(&metrics_b),
-        );
-
-        let t0 = tokio::time::Instant::now();
-        let a_t0 = elector_a.clock().now();
-        let acquired_a = elector_a.acquire(Arc::clone(&health_a), shutdown_a.clone(), None);
-
-        let standby_task = tokio::spawn(async move {
-            let acquired_b = elector_b.acquire(health_b, shutdown_b, None).await.unwrap();
-            (acquired_b, tokio::time::Instant::now())
-        });
-
-        let acquired_a_at = acquired_a.await.unwrap().acquired_at;
-        assert_eq!(
-            acquired_a_at, a_t0,
-            "acquire must anchor at attempt_started (t=0s)"
-        );
-        assert!(metrics_a.is_leader());
-        assert_eq!(metrics_a.lease_transitions(), 1);
-        assert_eq!(
-            tokio::time::Instant::now().duration_since(t0),
-            Duration::from_secs(9),
-            "200 OK arrived at t=9s"
-        );
-
-        // Spawn Leader A's renewal task using anchored acquired_a_at = t0.
-        // Next deadline is t0 + 10s = t10! Subsequent PUTs stall.
-        let (mut leader_lost_rx, renewal_handle) =
-            elector_a.spawn_renewal(acquired_a_at, CancellationToken::new(), shutdown_a);
-
-        // At t = 9.9s Leader A has not fenced yet.
-        tokio::time::advance(Duration::from_millis(900)).await;
-        tokio::task::yield_now().await;
-        assert!(*leader_lost_rx.borrow());
-        assert!(
-            !standby_task.is_finished(),
-            "standby must not take over at t=9.9s"
-        );
-
-        // At t = 10.1s Leader A must fence because attempt_started was t = 0s!
-        tokio::time::advance(Duration::from_millis(200)).await;
-        leader_lost_rx.changed().await.unwrap();
-        assert!(!*leader_lost_rx.borrow());
-        assert!(!metrics_a.is_leader());
-        assert_eq!(metrics_a.lease_transitions(), 2);
-        let leader_fenced_at = tokio::time::Instant::now();
-        renewal_handle.await.unwrap();
-        assert!(
-            leader_fenced_at - t0 <= Duration::from_millis(10_200),
-            "leader must fence <= 10.2s from attempt_started, fenced at {:?}",
-            leader_fenced_at - t0
-        );
-
-        // Standby B must wait full 15s from when it observed the t=2s commit (so >= 17s total).
-        tokio::time::advance(Duration::from_secs(6)).await; // now ~16.1s
-        tokio::task::yield_now().await;
-        assert!(
-            !standby_task.is_finished(),
-            "standby must still wait at t=16.1s (commit was at t=2s, +15s = t=17s)"
-        );
-
-        // Reset stall so Standby B's takeover PUT succeeds once its 15s local observation completes.
-        state.lock().unwrap().stall = StallMode::None;
-        // Advance past t=17s..t=20s polling boundary.
-        for _ in 0..7 {
-            tokio::time::advance(Duration::from_secs(1)).await;
-            tokio::task::yield_now().await;
-            if standby_task.is_finished() {
-                break;
-            }
-        }
-        let (_acq_b, standby_won_at) = standby_task.await.unwrap();
-        assert!(
-            standby_won_at.duration_since(t0) >= Duration::from_secs(17),
-            "standby B must not take over before t=17s (won at {:?})",
-            standby_won_at.duration_since(t0)
-        );
-        assert!(
-            leader_fenced_at < standby_won_at,
-            "strictly zero dual-leader overlap required: fenced={:?} < won={:?}",
-            leader_fenced_at - t0,
-            standby_won_at - t0
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_b_part2_delayed_success_inside_renewal_loop_also_anchors_at_attempt_started() {
-        let initial_ts = Timestamp::now() - Duration::from_secs(20);
-        let state = MockLeaseState::new(Some(make_lease("leader-a", initial_ts, 0, "10")));
-        state.lock().unwrap().stall = StallMode::DelayFirstPutThenStallAll {
-            commit_delay: Duration::from_secs(2),
-            response_delay: Duration::from_secs(7),
-        };
-        let client_a = mock_lease_client(Arc::clone(&state));
-        let metrics_a = Arc::new(LeaderMetrics::default());
-        metrics_a.set_is_leader(true);
-        let shutdown_a = CancellationToken::new();
-        let elector_a = LeaderElector::with_options(
-            client_a,
-            test_leader_config("leader-a", false),
-            LeaseTiming::default(),
-            metrics_a,
-        );
-
-        // Start Leader A renewal loop with retry=2s and deadline=10s.
-        let t0 = tokio::time::Instant::now();
-        let (mut leader_lost_rx, renewal_handle) = elector_a.spawn_renewal(
-            elector_a.clock().now(),
-            CancellationToken::new(),
-            shutdown_a,
-        );
-
-        // First renew starts at t = 2s, commits at t = 4s, returns 200 OK at t = 9s (< t0 + 10s deadline).
-        // Advance in 1s steps so the t=2s wake, t=4s commit, and t=9s reply run at exact virtual instants.
-        // `last_renewed_ok` anchors at attempt_started (t = 2s), setting next deadline = 12s
-        // (NOT reply arrival 9s + 10s = 19s).
-        for _ in 0..9 {
-            tokio::time::advance(Duration::from_secs(1)).await;
-            tokio::task::yield_now().await;
-        }
-        tokio::time::advance(Duration::from_millis(500)).await;
-        tokio::task::yield_now().await;
-        assert!(*leader_lost_rx.borrow(), "must remain leader at t=9.5s");
-
-        tokio::time::advance(Duration::from_secs(2)).await;
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(400)).await;
-        tokio::task::yield_now().await;
-        assert!(*leader_lost_rx.borrow(), "must remain leader at t=11.9s");
-
-        // Advance past t = 12.0s -> must fence at t <= 12.2s!
-        tokio::time::advance(Duration::from_millis(200)).await;
-        leader_lost_rx.changed().await.unwrap();
-        assert!(!*leader_lost_rx.borrow(), "must fence at t=12s, not t=19s");
-        assert!(
-            tokio::time::Instant::now().duration_since(t0) <= Duration::from_millis(12_200),
-            "expected fence <= 12.2s, got {:?}",
-            tokio::time::Instant::now().duration_since(t0)
-        );
-        renewal_handle.await.unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_c_clock_skew_never_hijacks_active_lease_and_dual_standby_cas_race_has_one_winner()
-    {
-        // Active leader stamps renewTime 10s behind local wall clock (simulating +10s skew on standbys).
-        let skewed_past = Timestamp::now() - Duration::from_secs(10);
-        let state = MockLeaseState::new(Some(make_lease("leader-a", skewed_past, 0, "10")));
-        let client_b = mock_lease_client(Arc::clone(&state));
-        let client_c = mock_lease_client(Arc::clone(&state));
-
-        let health_b = Arc::new(ControllerHealth::new());
-        let health_c = Arc::new(ControllerHealth::new());
-        let shutdown_b = CancellationToken::new();
-        let shutdown_c = CancellationToken::new();
-        let metrics_b = Arc::new(LeaderMetrics::default());
-        let metrics_c = Arc::new(LeaderMetrics::default());
-        let elector_b = LeaderElector::with_options(
-            client_b,
-            test_leader_config("standby-b", false),
-            LeaseTiming::default(),
-            metrics_b,
-        );
-        let elector_c = LeaderElector::with_options(
-            client_c,
-            test_leader_config("standby-c", false),
-            LeaseTiming::default(),
-            metrics_c,
-        );
-
-        // Advance leader renewTime every 4s while keeping its timestamp 30s behind local wall clock!
-        let state_renew = Arc::clone(&state);
-        let renewer = tokio::spawn(async move {
-            for seq in 1..=3u64 {
-                tokio::time::sleep(Duration::from_secs(4)).await;
-                let mut guard = state_renew.lock().unwrap();
-                guard.next_rv += 1;
-                let rv = guard.next_rv.to_string();
-                let fake_past =
-                    Timestamp::now() - Duration::from_secs(30) + Duration::from_secs(seq);
-                guard.live = Some(make_lease("leader-a", fake_past, 0, &rv));
-            }
-        });
-
-        let h_b = Arc::clone(&health_b);
-        let task_b = tokio::spawn(async move { elector_b.acquire(h_b, shutdown_b, None).await });
-        let h_c = Arc::clone(&health_c);
-        let task_c = tokio::spawn(async move { elector_c.acquire(h_c, shutdown_c, None).await });
-
-        // Drive through 12s while leader-a renews every 4s with skewed timestamps.
-        for _ in 0..12 {
-            tokio::time::advance(Duration::from_secs(1)).await;
-            tokio::task::yield_now().await;
-        }
-        renewer.await.unwrap();
-        assert_eq!(
-            state.lock().unwrap().put_count,
-            0,
-            "standbys with +10s/+30s wall clock skew must NEVER hijack an actively renewing Lease"
-        );
-        assert!(health_b.is_ready(), "standby B must report /readyz=200");
-        assert!(health_c.is_ready(), "standby C must report /readyz=200");
-
-        // Now leader-a stops renewing (final renew occurred at t = 12s).
-        // Neither B nor C may win before t = 27s (12s + 15s local monotonic duration).
-        for _ in 0..14 {
-            tokio::time::advance(Duration::from_secs(1)).await;
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            !task_b.is_finished() && !task_c.is_finished(),
-            "neither standby may take over before full 15s monotonic inactivity"
-        );
-
-        // Advance until one wins and the other loses CAS or stays standby.
-        for _ in 0..4 {
-            tokio::time::advance(Duration::from_secs(1)).await;
-            tokio::task::yield_now().await;
-            if task_b.is_finished() || task_c.is_finished() {
-                break;
-            }
-        }
-
-        let b_done = task_b.is_finished();
-        let c_done = task_c.is_finished();
-        assert_ne!(
-            b_done, c_done,
-            "exactly ONE standby must win takeover CAS race (b_done={b_done}, c_done={c_done})"
-        );
-        if b_done {
-            task_b.await.unwrap().unwrap();
-            task_c.abort();
-        } else {
-            task_c.await.unwrap().unwrap();
-            task_b.abort();
-        }
-        let guard = state.lock().unwrap();
-        let winner = guard
-            .live
-            .as_ref()
-            .unwrap()
-            .pointer("/spec/holderIdentity")
-            .unwrap()
-            .as_str()
-            .unwrap();
-        assert!(winner == "standby-b" || winner == "standby-c");
-    }
-
     #[tokio::test]
     async fn test_d_interruptible_acquire_tls_preflight_and_409_cas_conflicts() {
         // 1. Interruptible standby acquire exits cleanly on CancellationToken
@@ -2069,7 +1161,7 @@ mod tests {
         let mut obs = None;
         let test_clock = TokioClock::new();
         assert!(
-            !try_acquire(
+            !lease_protocol::try_acquire(
                 &leases_create,
                 DEFAULT_LEASE_NAME,
                 "self",
@@ -2090,7 +1182,7 @@ mod tests {
             "minkgw-system",
         );
         assert!(
-            !try_acquire(
+            !lease_protocol::try_acquire(
                 &leases_takeover,
                 DEFAULT_LEASE_NAME,
                 "self",
@@ -2110,12 +1202,12 @@ mod tests {
         let leases_renew: Api<Lease> =
             Api::namespaced(mock_lease_client(Arc::clone(&renew_state)), "minkgw-system");
         assert!(
-            !try_renew(
+            !lease_protocol::try_renew(
                 &leases_renew,
                 DEFAULT_LEASE_NAME,
                 "self",
                 LeaseTiming::default(),
-                now_micro_time(),
+                lease_protocol::now_micro_time(),
             )
             .await
             .unwrap()

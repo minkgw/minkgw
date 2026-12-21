@@ -205,7 +205,7 @@ jobs:
 
       - name: Coverage summary
         if: always()
-        run: cargo llvm-cov report --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
+        run: cargo coverage-report --summary-only | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload coverage reports
         if: always()
