@@ -2003,6 +2003,61 @@ impl ConfigStore {
         }
     }
 
+    /// Merge `status_watch_gate.expected_rvs` updates recorded on a replayed
+    /// scratch store (`after` vs `before`) into `self` without clobbering
+    /// `self`'s live `latest_rv`. Returns `true` when `after` performed a
+    /// `note_status_unchanged` reset whose cached RV is behind `self`'s live
+    /// `latest_rv`.
+    pub(crate) fn merge_status_watch_gate_from_replay(
+        &self,
+        key: &StatusGateKey,
+        before: &ConfigStore,
+        after: &ConfigStore,
+        cached_rv: Option<&str>,
+    ) -> bool {
+        const MAX_EXPECTED_STATUS_RVS: usize = 16;
+
+        let before_expected = before
+            .status_watch_gate
+            .get(key)
+            .map(|e| e.expected_rvs.clone())
+            .unwrap_or_default();
+        let Some(after_entry) = after.status_watch_gate.get(key) else {
+            return false;
+        };
+        let after_expected = after_entry.expected_rvs.clone();
+        drop(after_entry);
+
+        if after_expected == before_expected {
+            return false;
+        }
+
+        let is_unchanged =
+            after_expected.len() <= 1 && after_expected.first().map(String::as_str) == cached_rv;
+
+        let mut entry = self.status_watch_gate.entry(key.clone()).or_default();
+        if !is_unchanged {
+            if let Some(rv) = after_expected.last().cloned() {
+                if let Some(latest) = entry.latest_rv.as_deref()
+                    && let Some(pos) = entry.expected_rvs.iter().position(|e| e == latest)
+                {
+                    entry.expected_rvs.drain(..=pos);
+                }
+                if entry.expected_rvs.last() != Some(&rv) {
+                    entry.expected_rvs.retain(|existing| existing != &rv);
+                    if entry.expected_rvs.len() >= MAX_EXPECTED_STATUS_RVS {
+                        entry.expected_rvs.remove(0);
+                    }
+                    entry.expected_rvs.push(rv);
+                }
+            }
+            false
+        } else {
+            entry.expected_rvs = after_expected;
+            entry.latest_rv.is_some() && entry.latest_rv.as_deref() != cached_rv
+        }
+    }
+
     pub(crate) fn canonical_dump_for_model(&self) -> String {
         use std::collections::BTreeMap;
 

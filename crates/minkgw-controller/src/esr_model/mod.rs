@@ -10,6 +10,7 @@ pub(crate) mod api_server;
 pub(crate) mod checker;
 pub(crate) mod explorer;
 pub(crate) mod kinds;
+pub(crate) mod properties;
 pub(crate) mod scenarios;
 pub(crate) mod scheduler;
 pub(crate) mod world;
@@ -24,6 +25,10 @@ pub(crate) mod mutations {
         static FORCE_GATEWAY_STATUS_REWRITE: Cell<bool> = const { Cell::new(false) };
         static RAW_PRUNE_REMOVAL: Cell<bool> = const { Cell::new(false) };
         static BLIND_SPEC_CHANGES: Cell<bool> = const { Cell::new(false) };
+        static DROP_FOREIGN_STATUS_ENTRIES: Cell<bool> = const { Cell::new(false) };
+        static RETAIN_DANGLING_ROUTE_PARENT: Cell<bool> = const { Cell::new(false) };
+        static CORRUPT_COMPILED_CONFIG_ON_NON_FRESH: Cell<bool> = const { Cell::new(false) };
+        static COMPILING_FRESH_ORACLE: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(crate) struct MutationGuard {
@@ -88,5 +93,37 @@ pub(crate) mod mutations {
 
     pub(crate) fn with_blind_spec_changes() -> MutationGuard {
         set(&BLIND_SPEC_CHANGES)
+    }
+
+    pub(crate) fn drop_foreign_status_entries() -> bool {
+        DROP_FOREIGN_STATUS_ENTRIES.with(Cell::get)
+    }
+
+    pub(crate) fn with_drop_foreign_status_entries() -> MutationGuard {
+        set(&DROP_FOREIGN_STATUS_ENTRIES)
+    }
+
+    pub(crate) fn retain_dangling_route_parent() -> bool {
+        RETAIN_DANGLING_ROUTE_PARENT.with(Cell::get)
+    }
+
+    pub(crate) fn with_retain_dangling_route_parent() -> MutationGuard {
+        set(&RETAIN_DANGLING_ROUTE_PARENT)
+    }
+
+    pub(crate) fn corrupt_compiled_config_on_non_fresh() -> bool {
+        CORRUPT_COMPILED_CONFIG_ON_NON_FRESH.with(Cell::get)
+    }
+
+    pub(crate) fn with_corrupt_compiled_config_on_non_fresh() -> MutationGuard {
+        set(&CORRUPT_COMPILED_CONFIG_ON_NON_FRESH)
+    }
+
+    pub(crate) fn compiling_fresh_oracle() -> bool {
+        COMPILING_FRESH_ORACLE.with(Cell::get)
+    }
+
+    pub(crate) fn with_compiling_fresh_oracle() -> MutationGuard {
+        set(&COMPILING_FRESH_ORACLE)
     }
 }

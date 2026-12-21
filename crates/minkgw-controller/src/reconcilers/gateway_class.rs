@@ -91,13 +91,13 @@ fn gateway_class_status_needs_patch(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum LkgLookup {
+pub(crate) enum LkgLookup {
     Missing,
     Present(String),
     CorruptBinary,
 }
 
-fn lkg_lookup(store: &ConfigStore, lkg_ns: &str, class_name: &str) -> LkgLookup {
+pub(crate) fn lkg_lookup(store: &ConfigStore, lkg_ns: &str, class_name: &str) -> LkgLookup {
     let lkg_key = NamespacedName {
         namespace: lkg_ns.to_string(),
         name: LKG_SECRET_NAME.to_string(),
@@ -120,7 +120,12 @@ fn lkg_lookup(store: &ConfigStore, lkg_ns: &str, class_name: &str) -> LkgLookup 
     }
 }
 
-fn mirror_lkg_cache_insert(store: &ConfigStore, lkg_ns: &str, class_name: &str, json_bytes: &[u8]) {
+pub(crate) fn mirror_lkg_cache_insert(
+    store: &ConfigStore,
+    lkg_ns: &str,
+    class_name: &str,
+    json_bytes: &[u8],
+) {
     let Ok(val) = String::from_utf8(json_bytes.to_vec()) else {
         return;
     };
@@ -1138,6 +1143,97 @@ pub async fn drain_pending_lkg_cleanups(client: &kube::Client, store: &ConfigSto
     deleted
 }
 
+/// Apply post-LKG-persistence store side effects for a matching `GatewayClass`
+/// evaluation (mirroring the LKG Secret entry, updating metrics, inserting into
+/// `gateway_classes`, publishing `Event::GatewayClass`, and marking unresolved
+/// Gateways) once to the live store before patching `/status`.
+pub(crate) fn apply_gateway_class_eval_to_store(
+    store: &ConfigStore,
+    name: &str,
+    lkg_ns: &str,
+    eval: GatewayClassEvaluation,
+) -> Vec<Condition> {
+    match &eval.lkg_action {
+        LkgAction::None => {}
+        LkgAction::PersistActive(bytes) => mirror_lkg_cache_insert(store, lkg_ns, name, bytes),
+        LkgAction::DeleteIfPresent => mirror_lkg_cache_remove(store, lkg_ns, name),
+    }
+
+    if let Some(reason) = eval.error_reason {
+        TLS_POLICY_METRICS.inc_error(name, reason);
+    }
+    TLS_POLICY_METRICS.set_invalid(name, eval.metric_invalid);
+
+    if store.insert_and_notify(&store.gateway_classes, name.to_string(), eval.state) {
+        store.publish(Event::GatewayClass(name.to_string()));
+    }
+    store.mark_unresolved_gateways();
+    eval.conditions
+}
+
+/// Build the desired `GatewayClass /status` apply payload, preserving
+/// `lastTransitionTime` for unchanged conditions, or `None` when no patch is
+/// needed.
+pub(crate) fn plan_gateway_class_status_patch(
+    gc: &GatewayClass,
+    mut desired_conditions: Vec<Condition>,
+) -> Option<serde_json::Value> {
+    let name = gc.metadata.name.as_deref()?;
+    if !gateway_class_status_needs_patch(
+        gc.status.as_ref(),
+        &desired_conditions,
+        SUPPORTED_FEATURES,
+    ) {
+        return None;
+    }
+
+    // Preserve lastTransitionTime for conditions whose status hasn't changed.
+    if let Some(current_status) = gc.status.as_ref() {
+        for desired in &mut desired_conditions {
+            if let Some(existing) = current_status
+                .conditions
+                .iter()
+                .find(|c| c.type_ == desired.type_ && c.status == desired.status)
+            {
+                desired.last_transition_time = existing.last_transition_time.clone();
+            }
+        }
+    }
+
+    Some(json!({
+        "apiVersion": "gateway.networking.k8s.io/v1",
+        "kind": "GatewayClass",
+        "metadata": {
+            "name": name,
+        },
+        "status": {
+            "conditions": desired_conditions.iter().map(|c| json!({
+                "type": c.type_,
+                "status": c.status,
+                "reason": c.reason,
+                "message": c.message,
+                "observedGeneration": c.observed_generation,
+                "lastTransitionTime": c.last_transition_time.0.to_string(),
+            })).collect::<Vec<_>>(),
+            "supportedFeatures": SUPPORTED_FEATURES.iter().map(|f| json!({"name": f})).collect::<Vec<_>>(),
+        }
+    }))
+}
+
+/// Apply a planned `GatewayClass /status` patch and record the written RV in
+/// `store.status_watch_gate`.
+pub(crate) async fn apply_gateway_class_status_patch(
+    gc_name: &str,
+    desired_status: serde_json::Value,
+    client: &kube::Client,
+    store: &ConfigStore,
+) -> Result<Action, ReconcileError> {
+    let api: Api<GatewayClass> = Api::all(client.clone());
+    let updated = status::apply_status(&api, gc_name, desired_status).await?;
+    store.note_status_written(&updated);
+    Ok(Action::await_change())
+}
+
 pub async fn reconcile_gateway_class_with_support(
     gc: Arc<GatewayClass>,
     ctx: Arc<ReconcileContext>,
@@ -1184,7 +1280,7 @@ pub async fn reconcile_gateway_class_with_support(
     }
 
     // Persist/delete LKG entry BEFORE mutating store or calling notify_change().
-    match eval.lkg_action {
+    match &eval.lkg_action {
         LkgAction::None => {}
         LkgAction::PersistActive(bytes) => {
             if let Err(e) =
@@ -1193,79 +1289,25 @@ pub async fn reconcile_gateway_class_with_support(
                 TLS_POLICY_METRICS.inc_error(name, "lkg_write_failed");
                 return Err(ReconcileError::Kube(e));
             }
-            mirror_lkg_cache_insert(&ctx.store, lkg_ns, name, &bytes);
         }
         LkgAction::DeleteIfPresent => {
             if let Err(e) = tls_policy::delete_lkg_entry(&ctx.client, lkg_ns, name).await {
                 TLS_POLICY_METRICS.inc_error(name, "lkg_write_failed");
                 return Err(ReconcileError::Kube(e));
             }
-            mirror_lkg_cache_remove(&ctx.store, lkg_ns, name);
         }
     }
 
-    if let Some(reason) = eval.error_reason {
-        TLS_POLICY_METRICS.inc_error(name, reason);
-    }
-    TLS_POLICY_METRICS.set_invalid(name, eval.metric_invalid);
-
-    if ctx
-        .store
-        .insert_and_notify(&ctx.store.gateway_classes, name.to_string(), eval.state)
-    {
-        ctx.store.publish(Event::GatewayClass(name.to_string()));
-    }
-    ctx.store.mark_unresolved_gateways();
-
-    let mut desired_conditions = eval.conditions;
-    if !gateway_class_status_needs_patch(
-        gc.status.as_ref(),
-        &desired_conditions,
-        SUPPORTED_FEATURES,
-    ) {
+    let desired_conditions = apply_gateway_class_eval_to_store(&ctx.store, name, lkg_ns, eval);
+    let Some(desired_status) = plan_gateway_class_status_patch(gc.as_ref(), desired_conditions)
+    else {
         if ctx.store.note_status_unchanged(gc.as_ref()) {
             return Ok(Action::requeue(std::time::Duration::ZERO));
         }
         return Ok(Action::await_change());
-    }
+    };
 
-    // Preserve lastTransitionTime for conditions whose status hasn't changed.
-    if let Some(current_status) = gc.status.as_ref() {
-        for desired in &mut desired_conditions {
-            if let Some(existing) = current_status
-                .conditions
-                .iter()
-                .find(|c| c.type_ == desired.type_ && c.status == desired.status)
-            {
-                desired.last_transition_time = existing.last_transition_time.clone();
-            }
-        }
-    }
-
-    let desired_status = json!({
-        "apiVersion": "gateway.networking.k8s.io/v1",
-        "kind": "GatewayClass",
-        "metadata": {
-            "name": name,
-        },
-        "status": {
-            "conditions": desired_conditions.iter().map(|c| json!({
-                "type": c.type_,
-                "status": c.status,
-                "reason": c.reason,
-                "message": c.message,
-                "observedGeneration": c.observed_generation,
-                "lastTransitionTime": c.last_transition_time.0.to_string(),
-            })).collect::<Vec<_>>(),
-            "supportedFeatures": SUPPORTED_FEATURES.iter().map(|f| json!({"name": f})).collect::<Vec<_>>(),
-        }
-    });
-
-    let api: Api<GatewayClass> = Api::all(ctx.client.clone());
-    let updated = status::apply_status(&api, name, desired_status).await?;
-    ctx.store.note_status_written(&updated);
-
-    Ok(Action::await_change())
+    apply_gateway_class_status_patch(name, desired_status, &ctx.client, &ctx.store).await
 }
 
 pub async fn reconcile_gateway_class(

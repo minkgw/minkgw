@@ -1435,6 +1435,14 @@ pub fn compile_config_with_withheld(
         gateway_tls_crypto_policies,
         ..Default::default()
     };
+    #[cfg(all(test, not(coverage)))]
+    let mut config = config;
+    #[cfg(all(test, not(coverage)))]
+    if crate::esr_model::mutations::corrupt_compiled_config_on_non_fresh()
+        && !crate::esr_model::mutations::compiling_fresh_oracle()
+    {
+        config.tcp_proxy_routes.clear();
+    }
     (config, snapshot_withheld)
 }
 

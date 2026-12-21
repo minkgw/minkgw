@@ -747,11 +747,38 @@ impl Cluster {
     }
 }
 
+/// Recorded HTTP response replayed deterministically when stepping a reconcile
+/// one API call at a time (MIP-0003 Phase 4, §8 Decision 3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecordedResponse {
+    pub(crate) status: u16,
+    pub(crate) body: Value,
+}
+
+#[derive(Default)]
+pub(crate) enum TransportMode {
+    #[default]
+    Atomic,
+    Step {
+        replay: Vec<RecordedResponse>,
+        next_idx: usize,
+        execute_next: bool,
+        live_response: Option<RecordedResponse>,
+        paused: bool,
+        pause_notify: Arc<tokio::sync::Notify>,
+    },
+}
+
 /// One kube client for the whole exploration; the cluster it talks to is
-/// whichever one the running step lent it.
-pub(crate) fn client_for(slot: Arc<Mutex<Cluster>>) -> kube::Client {
+/// whichever one the running step lent it, with an optional replay-stepping
+/// transport mode for per-API-call interleaving steps.
+pub(crate) fn client_for_with_mode(
+    slot: Arc<Mutex<Cluster>>,
+    mode: Arc<Mutex<TransportMode>>,
+) -> kube::Client {
     let svc = tower::service_fn(move |req: http::Request<Body>| {
         let slot = Arc::clone(&slot);
+        let mode = Arc::clone(&mode);
         async move {
             let method = req.method().clone();
             let path = req.uri().path().to_string();
@@ -761,10 +788,67 @@ pub(crate) fn client_for(slot: Arc<Mutex<Cluster>>) -> kube::Client {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
             let body = req.into_body().collect_bytes().await?;
-            let (code, val) = slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .handle_with_content_type(&method, &path, &body, content_type.as_deref());
+
+            enum Action {
+                Execute,
+                Replay(RecordedResponse),
+                ExecuteAndRecord,
+                Pause(Arc<tokio::sync::Notify>),
+            }
+
+            let action = {
+                let mut m = mode.lock().unwrap_or_else(|e| e.into_inner());
+                match &mut *m {
+                    TransportMode::Atomic => Action::Execute,
+                    TransportMode::Step {
+                        replay,
+                        next_idx,
+                        execute_next,
+                        paused,
+                        pause_notify,
+                        ..
+                    } => {
+                        let idx = *next_idx;
+                        *next_idx += 1;
+                        if idx < replay.len() {
+                            Action::Replay(replay[idx].clone())
+                        } else if idx == replay.len() && *execute_next {
+                            Action::ExecuteAndRecord
+                        } else {
+                            *paused = true;
+                            Action::Pause(Arc::clone(pause_notify))
+                        }
+                    }
+                }
+            };
+
+            let (code, val) = match action {
+                Action::Replay(resp) => (resp.status, resp.body),
+                Action::Pause(notify) => {
+                    notify.notify_one();
+                    std::future::pending::<()>().await;
+                    unreachable!("pending never resolves");
+                }
+                Action::Execute => slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .handle_with_content_type(&method, &path, &body, content_type.as_deref()),
+                Action::ExecuteAndRecord => {
+                    let (code, val) = slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .handle_with_content_type(&method, &path, &body, content_type.as_deref());
+                    let mut m = mode.lock().unwrap_or_else(|e| e.into_inner());
+                    if let TransportMode::Step { live_response, .. } = &mut *m {
+                        *live_response = Some(RecordedResponse {
+                            status: code,
+                            body: val.clone(),
+                        });
+                    }
+                    (code, val)
+                }
+            };
+
             let mut response = http::Response::builder()
                 .status(code)
                 .header("content-type", "application/json");
