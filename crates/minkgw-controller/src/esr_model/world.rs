@@ -176,3 +176,283 @@ pub(crate) fn service_object() -> Value {
         "spec": {"ports": [{"port": 80, "targetPort": 8080, "protocol": "TCP"}]}
     })
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2c worlds & templates
+// ---------------------------------------------------------------------------
+
+pub(crate) const EDIT_HOSTNAME_MISMATCH: &str = "mismatch-hostname";
+pub(crate) const EDIT_HOSTNAME_MATCH: &str = "match-hostname";
+
+pub(crate) fn gc_key() -> ObjKey {
+    ("gatewayclasses".into(), String::new(), "minkgw".into())
+}
+pub(crate) fn gw_a_key() -> ObjKey {
+    ("gateways".into(), "infra".into(), "gw-a".into())
+}
+pub(crate) fn gw_b_key() -> ObjKey {
+    ("gateways".into(), "infra".into(), "gw-b".into())
+}
+pub(crate) fn ls_key() -> ObjKey {
+    ("listenersets".into(), "infra".into(), "ls".into())
+}
+pub(crate) fn http_route_key() -> ObjKey {
+    ("httproutes".into(), "apps".into(), "hr".into())
+}
+pub(crate) fn backend_svc_key() -> ObjKey {
+    ("services".into(), "backend-ns".into(), "backend".into())
+}
+pub(crate) fn ref_grant_key() -> ObjKey {
+    (
+        "referencegrants".into(),
+        "backend-ns".into(),
+        "allow".into(),
+    )
+}
+
+pub(crate) fn gateway_class_object() -> Value {
+    json!({
+        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass",
+        "metadata": {"name": "minkgw", "generation": 1},
+        "spec": {"controllerName": crate::reconcilers::CONTROLLER_NAME}
+    })
+}
+
+pub(crate) fn http_gateway_object(name: &str, hostname: &str, allow_listeners: bool) -> Value {
+    let mut spec = json!({
+        "gatewayClassName": "minkgw",
+        "listeners": [{
+            "name": "http",
+            "port": 80,
+            "protocol": "HTTP",
+            "hostname": hostname,
+            "allowedRoutes": {"namespaces": {"from": "All"}}
+        }]
+    });
+    if allow_listeners {
+        spec["allowedListeners"] = json!({"namespaces": {"from": "All"}});
+    }
+    json!({
+        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+        "metadata": {"name": name, "namespace": "infra", "generation": 1},
+        "spec": spec
+    })
+}
+
+pub(crate) fn http_route_object(
+    parent_refs: Value,
+    hostnames: Value,
+    backend_ns: Option<&str>,
+) -> Value {
+    let mut backend_ref = json!({"name": "backend", "port": 80});
+    if let Some(ns) = backend_ns {
+        backend_ref["namespace"] = json!(ns);
+    }
+    json!({
+        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
+        "metadata": {"name": "hr", "namespace": "apps", "generation": 1},
+        "spec": {
+            "parentRefs": parent_refs,
+            "hostnames": hostnames,
+            "rules": [{"backendRefs": [backend_ref]}]
+        }
+    })
+}
+
+pub(crate) fn listener_set_object() -> Value {
+    json!({
+        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "ListenerSet",
+        "metadata": {"name": "ls", "namespace": "infra", "generation": 1},
+        "spec": {
+            "parentRef": {"name": "gw", "namespace": "infra", "group": "gateway.networking.k8s.io", "kind": "Gateway"},
+            "listeners": [{
+                "name": "extra-http",
+                "port": 8080,
+                "protocol": "HTTP",
+                "hostname": "ls.example.com",
+                "allowedRoutes": {"namespaces": {"from": "All"}}
+            }]
+        }
+    })
+}
+
+pub(crate) fn backend_service_object() -> Value {
+    json!({
+        "apiVersion": "v1", "kind": "Service",
+        "metadata": {"name": "backend", "namespace": "backend-ns"},
+        "spec": {"ports": [{"port": 80, "targetPort": 8080, "protocol": "TCP"}]}
+    })
+}
+
+pub(crate) fn reference_grant_object() -> Value {
+    json!({
+        "apiVersion": "gateway.networking.k8s.io/v1beta1", "kind": "ReferenceGrant",
+        "metadata": {"name": "allow", "namespace": "backend-ns", "generation": 1},
+        "spec": {
+            "from": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "namespace": "apps"}],
+            "to": [{"group": "", "kind": "Service", "name": "backend"}]
+        }
+    })
+}
+
+impl World {
+    /// HTTPRoute hostname intersection world: Gateway (`*.example.com`),
+    /// HTTPRoute (`app.example.com`) with edits toggling hostname mismatch,
+    /// and a backend Service.
+    pub(crate) fn http_hostname() -> Self {
+        Self {
+            kinds: vec![Kind::Gateway, Kind::HttpRoute, Kind::Service],
+            templates: BTreeMap::from([
+                (gw_key(), http_gateway_object("gw", "*.example.com", false)),
+                (
+                    http_route_key(),
+                    http_route_object(
+                        json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+                        json!(["app.example.com"]),
+                        None,
+                    ),
+                ),
+                (svc_key(), service_object()),
+            ]),
+            edits: BTreeMap::from([
+                (
+                    (http_route_key(), Arc::from(EDIT_HOSTNAME_MISMATCH)),
+                    json!({"spec": {"hostnames": ["other.test"]}}),
+                ),
+                (
+                    (http_route_key(), Arc::from(EDIT_HOSTNAME_MATCH)),
+                    json!({"spec": {"hostnames": ["app.example.com"]}}),
+                ),
+            ]),
+            actions: vec![
+                UserAction::edit(http_route_key(), EDIT_HOSTNAME_MISMATCH),
+                UserAction::edit(http_route_key(), EDIT_HOSTNAME_MATCH),
+                UserAction::delete(http_route_key()),
+                UserAction::create(http_route_key()),
+            ],
+        }
+    }
+
+    /// Two-parent HTTPRoute world (#52): route names `[gw-a, gw-b]`, letting
+    /// the explorer create and delete each parent independently.
+    pub(crate) fn http_two_parents() -> Self {
+        Self {
+            kinds: vec![Kind::Gateway, Kind::HttpRoute, Kind::Service],
+            templates: BTreeMap::from([
+                (
+                    gw_a_key(),
+                    http_gateway_object("gw-a", "*.example.com", false),
+                ),
+                (
+                    gw_b_key(),
+                    http_gateway_object("gw-b", "*.example.com", false),
+                ),
+                (
+                    http_route_key(),
+                    http_route_object(
+                        json!([
+                            {"name": "gw-a", "namespace": "infra"},
+                            {"name": "gw-b", "namespace": "infra"}
+                        ]),
+                        json!(["app.example.com"]),
+                        None,
+                    ),
+                ),
+                (svc_key(), service_object()),
+            ]),
+            edits: BTreeMap::new(),
+            actions: vec![
+                UserAction::create(gw_a_key()),
+                UserAction::delete(gw_a_key()),
+                UserAction::create(gw_b_key()),
+                UserAction::delete(gw_b_key()),
+            ],
+        }
+    }
+
+    /// ListenerSet world: Gateway (`allowedListeners: All`), ListenerSet, and
+    /// HTTPRoute targeting the ListenerSet.
+    pub(crate) fn listener_set() -> Self {
+        Self {
+            kinds: vec![
+                Kind::Gateway,
+                Kind::ListenerSet,
+                Kind::HttpRoute,
+                Kind::Service,
+            ],
+            templates: BTreeMap::from([
+                (gw_key(), http_gateway_object("gw", "*.example.com", true)),
+                (ls_key(), listener_set_object()),
+                (
+                    http_route_key(),
+                    http_route_object(
+                        json!([{"group": "gateway.networking.k8s.io", "kind": "ListenerSet", "name": "ls", "namespace": "infra"}]),
+                        json!(["ls.example.com"]),
+                        None,
+                    ),
+                ),
+                (svc_key(), service_object()),
+            ]),
+            edits: BTreeMap::new(),
+            actions: vec![
+                UserAction::create(ls_key()),
+                UserAction::delete(ls_key()),
+                UserAction::delete_foreground(ls_key()),
+                UserAction::delete(gw_key()),
+                UserAction::delete(http_route_key()),
+                UserAction::create(http_route_key()),
+            ],
+        }
+    }
+
+    /// Cross-namespace ReferenceGrant world: Gateway + HTTPRoute in `apps`
+    /// targeting a Service in `backend-ns` authorized by a ReferenceGrant in
+    /// `backend-ns`.
+    pub(crate) fn reference_grant() -> Self {
+        Self {
+            kinds: vec![
+                Kind::Gateway,
+                Kind::HttpRoute,
+                Kind::ReferenceGrant,
+                Kind::Service,
+            ],
+            templates: BTreeMap::from([
+                (gw_key(), http_gateway_object("gw", "*.example.com", false)),
+                (
+                    http_route_key(),
+                    http_route_object(
+                        json!([{"name": "gw", "namespace": "infra"}]),
+                        json!(["app.example.com"]),
+                        Some("backend-ns"),
+                    ),
+                ),
+                (backend_svc_key(), backend_service_object()),
+                (ref_grant_key(), reference_grant_object()),
+            ]),
+            edits: BTreeMap::new(),
+            actions: vec![
+                UserAction::create(ref_grant_key()),
+                UserAction::delete(ref_grant_key()),
+                UserAction::create(backend_svc_key()),
+                UserAction::delete(backend_svc_key()),
+            ],
+        }
+    }
+
+    /// Gateway + GatewayClass world (no fixed class in `fresh_store`).
+    pub(crate) fn gateway_with_class() -> Self {
+        Self {
+            kinds: vec![Kind::GatewayClass, Kind::Gateway],
+            templates: BTreeMap::from([
+                (gc_key(), gateway_class_object()),
+                (gw_key(), gateway_object()),
+            ]),
+            edits: BTreeMap::new(),
+            actions: vec![
+                UserAction::create(gc_key()),
+                UserAction::delete(gc_key()),
+                UserAction::delete(gw_key()),
+            ],
+        }
+    }
+}

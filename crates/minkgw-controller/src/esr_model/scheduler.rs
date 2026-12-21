@@ -113,24 +113,31 @@ pub(crate) struct Sim {
     pub(crate) managed_classes: BTreeSet<String>,
     pub(crate) recovery_evidence: BTreeSet<ObjKey>,
     pub(crate) initial_gateways: BTreeSet<Key>,
+    pub(crate) initial_listener_sets: BTreeSet<Key>,
     /// Per kind, the events of the initial LIST not yet delivered (no entry
     /// once the reflector is ready).
     pub(crate) listing: BTreeMap<Kind, usize>,
     pub(crate) settled_initial_gateways: BTreeSet<Key>,
+    pub(crate) settled_initial_listener_sets: BTreeSet<Key>,
+    /// Optional fixed Secrets seeded into the store at startup (used before
+    /// `Kind::Secret` is modeled, e.g. for deleted-class LKG recovery #47).
+    pub(crate) seed_secrets: Vec<k8s_openapi::api::core::v1::Secret>,
 }
 
-fn fresh_store() -> ConfigStore {
+fn fresh_store(has_gateway_class_kind: bool) -> ConfigStore {
     let store = ConfigStore::new_for_model();
-    // The GatewayClass is fixed and already accepted.
-    store.gateway_classes.insert(
-        "minkgw".into(),
-        GatewayClassState {
-            accepted: true,
-            generation: 1,
-            deleted: false,
-            policy_state: Default::default(),
-        },
-    );
+    if !has_gateway_class_kind {
+        // The GatewayClass is fixed and already accepted.
+        store.gateway_classes.insert(
+            "minkgw".into(),
+            GatewayClassState {
+                accepted: true,
+                generation: 1,
+                deleted: false,
+                policy_state: Default::default(),
+            },
+        );
+    }
     store
 }
 
@@ -178,6 +185,7 @@ impl Sim {
             }
         }
         let mut initial_gateways = BTreeSet::new();
+        let mut initial_listener_sets = BTreeSet::new();
         let mut listing = BTreeMap::new();
         for (key, obj) in objects {
             if let Some(kind) = Kind::of_resource(&key.0)
@@ -185,6 +193,8 @@ impl Sim {
             {
                 if kind == Kind::Gateway {
                     initial_gateways.insert((key.1.clone(), key.2.clone()));
+                } else if kind == Kind::ListenerSet {
+                    initial_listener_sets.insert((key.1.clone(), key.2.clone()));
                 }
                 *listing.entry(kind).or_insert(0) += 1;
                 cluster
@@ -194,7 +204,7 @@ impl Sim {
                     .push_back((key.clone(), Some(Arc::clone(obj))));
             }
         }
-        let store = Arc::new(fresh_store());
+        let store = Arc::new(fresh_store(world.kinds.contains(&Kind::GatewayClass)));
         if gate_parents && !objects.is_empty() {
             store.enable_parent_sync_gate();
         }
@@ -212,9 +222,57 @@ impl Sim {
             managed_classes: BTreeSet::from(["minkgw".to_string()]),
             recovery_evidence: BTreeSet::new(),
             initial_gateways,
+            initial_listener_sets,
             listing,
             settled_initial_gateways: BTreeSet::new(),
+            settled_initial_listener_sets: BTreeSet::new(),
+            seed_secrets: Vec::new(),
         }
+    }
+
+    /// Seed fixed Secrets into the store (and refresh deleted-class LKG
+    /// projections), used by Phase 2c deleted-class recovery scenarios before
+    /// `Kind::Secret` is modeled.
+    pub(crate) fn with_seed_secrets(
+        mut self,
+        secrets: Vec<k8s_openapi::api::core::v1::Secret>,
+    ) -> Self {
+        self.apply_seed_secrets(&secrets);
+        self.seed_secrets = secrets;
+        self
+    }
+
+    fn apply_seed_secrets(&self, secrets: &[k8s_openapi::api::core::v1::Secret]) {
+        if secrets.is_empty() {
+            return;
+        }
+        let lkg_ns = crate::tls_policy::controller_namespace();
+        let lkg_name = crate::tls_policy::LKG_SECRET_NAME;
+        for secret in secrets {
+            let _ = crate::reconcilers::secret::reconcile_inner(secret, &self.store);
+            if !self.world.kinds.contains(&Kind::GatewayClass)
+                && secret.metadata.namespace.as_deref() == Some(lkg_ns.as_str())
+                && secret.metadata.name.as_deref() == Some(lkg_name)
+                && let Some(data) = &secret.data
+            {
+                for class_name in data.keys() {
+                    self.store.gateway_classes.remove(class_name);
+                }
+            }
+        }
+        let live_gc_names: std::collections::HashSet<String> = self
+            .cluster
+            .objects
+            .keys()
+            .filter(|k| k.0 == "gatewayclasses")
+            .map(|k| k.2.clone())
+            .collect();
+        crate::reconcilers::gateway_class::synthesize_deleted_class_lkg_states(
+            &self.store,
+            &live_gc_names,
+            &lkg_ns,
+        );
+        crate::reconcilers::gateway_class::refresh_deleted_classes_from_lkg(&self.store, &lkg_ns);
     }
 
     /// A fresh controller of the same world, with the same notion of which
@@ -224,6 +282,7 @@ impl Sim {
         let mut fresh = Self::starting_in(Arc::clone(&self.world), objects, 0, true);
         fresh.managed_classes = self.managed_classes.clone();
         fresh.recovery_evidence = self.recovery_evidence.clone();
+        fresh = fresh.with_seed_secrets(self.seed_secrets.clone());
         fresh
     }
 
@@ -243,8 +302,11 @@ impl Sim {
             managed_classes: self.managed_classes.clone(),
             recovery_evidence: self.recovery_evidence.clone(),
             initial_gateways: self.initial_gateways.clone(),
+            initial_listener_sets: self.initial_listener_sets.clone(),
             listing: self.listing.clone(),
             settled_initial_gateways: self.settled_initial_gateways.clone(),
+            settled_initial_listener_sets: self.settled_initial_listener_sets.clone(),
+            seed_secrets: self.seed_secrets.clone(),
         }
     }
 
@@ -266,27 +328,36 @@ impl Sim {
         fresh.allowed_actions = std::mem::take(&mut self.allowed_actions);
         fresh.managed_classes = std::mem::take(&mut self.managed_classes);
         fresh.recovery_evidence = std::mem::take(&mut self.recovery_evidence);
+        fresh = fresh.with_seed_secrets(std::mem::take(&mut self.seed_secrets));
         *self = fresh;
     }
 
     /// `Step::Prune`: the real prune, against reflectors holding what the
-    /// model's caches hold. The GatewayClass is fixed, so its reflector holds
-    /// it.
+    /// model's caches hold. When `Kind::GatewayClass` is not modeled, the
+    /// `"minkgw"` GatewayClass is fixed so its reflector holds it.
     fn prune(&self) {
         let (mut writers, syncs) = TestWriters::new();
         writers.mark_all_ready();
-        let class: GatewayClass = serde_json::from_value(json!({
-            "apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass",
-            "metadata": {"name": "minkgw"},
-            "spec": {"controllerName": crate::reconcilers::CONTROLLER_NAME}
-        }))
-        .expect("GatewayClass deserializes");
-        mark_writer_ready(&mut writers.gateway_class, &[class]);
+        if !self.kinds.contains_key(&Kind::GatewayClass) {
+            let class: GatewayClass = serde_json::from_value(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass",
+                "metadata": {"name": "minkgw"},
+                "spec": {"controllerName": crate::reconcilers::CONTROLLER_NAME}
+            }))
+            .expect("GatewayClass deserializes");
+            mark_writer_ready(&mut writers.gateway_class, &[class]);
+        }
+        if !self.seed_secrets.is_empty() {
+            mark_writer_ready(&mut writers.secret, &self.seed_secrets);
+        }
         for model in self.kinds.values() {
             model.fill_prune_reader(&mut writers);
         }
-        let pruned = writers.prune_readers(&syncs).prune(&self.store);
-        assert!(pruned > 0, "Prune is enabled only with a stale store entry");
+        let _pruned = writers.prune_readers(&syncs).prune(&self.store);
+        // A retained deleted GatewayClass referenced by a live Gateway is in
+        // `store.gateway_classes` and absent from the reflector (so `has_stale`
+        // is true), yet `reconcile_deleted_class` returns `Kept` and counts 0
+        // removals (and may still refresh state without evicting it).
     }
 
     pub(crate) fn kind(&self, kind: Kind) -> &dyn ModelKind {
@@ -421,12 +492,15 @@ impl Sim {
         self.fault_budget.hash(&mut h);
         self.cluster.fault.hash(&mut h);
         self.initial_gw_watch_remaining().hash(&mut h);
+        self.initial_ls_watch_remaining().hash(&mut h);
         // The other kinds' initial LISTs matter only to `Prune`.
         if self.fault_budget > 0 {
             self.listing.hash(&mut h);
         }
         self.initial_gateways.hash(&mut h);
         self.settled_initial_gateways.hash(&mut h);
+        self.initial_listener_sets.hash(&mut h);
+        self.settled_initial_listener_sets.hash(&mut h);
         if self.user_budget > 0 {
             for action in &self.allowed_actions {
                 if action.op != Op::Create {
@@ -446,11 +520,20 @@ impl Sim {
         self.listing.get(&Kind::Gateway).copied().unwrap_or(0)
     }
 
+    fn initial_ls_watch_remaining(&self) -> usize {
+        self.listing.get(&Kind::ListenerSet).copied().unwrap_or(0)
+    }
+
     fn can_sync_parents(&self) -> bool {
         !self.store.parents_synced()
             && self.initial_gw_watch_remaining() == 0
+            && self.initial_ls_watch_remaining() == 0
             && self.initial_gateways.iter().all(|k| {
                 self.settled_initial_gateways.contains(k) || !self.kind(Kind::Gateway).is_cached(k)
+            })
+            && self.initial_listener_sets.iter().all(|k| {
+                self.settled_initial_listener_sets.contains(k)
+                    || !self.kind(Kind::ListenerSet).is_cached(k)
             })
     }
 
@@ -717,6 +800,8 @@ impl Sim {
                 self.store.mark_parents_synced();
                 self.initial_gateways.clear();
                 self.settled_initial_gateways.clear();
+                self.initial_listener_sets.clear();
+                self.settled_initial_listener_sets.clear();
             }
             Step::Watch(kind) => {
                 let (key, obj) = self
@@ -781,6 +866,11 @@ impl Sim {
                 };
                 if *kind == Kind::Gateway && settled && self.initial_gateways.contains(key) {
                     self.settled_initial_gateways.insert(key.clone());
+                } else if *kind == Kind::ListenerSet
+                    && settled
+                    && self.initial_listener_sets.contains(key)
+                {
+                    self.settled_initial_listener_sets.insert(key.clone());
                 }
             }
         }

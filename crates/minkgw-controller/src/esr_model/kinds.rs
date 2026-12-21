@@ -18,12 +18,16 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::api_server::{Key, Kind, ObjKey, TwinHasher, extract_rv, hash_for_digest, record_rv};
-use crate::gateway_types::{Gateway, TCPRoute};
+use crate::gateway_types::{
+    Gateway, GatewayClass, HTTPRoute, ListenerSet, ReferenceGrant, TCPRoute,
+};
 use crate::reconcilers::provisioner::DataplaneTemplate;
 use crate::reconcilers::{self, ReconcileContext, ReconcileError};
 use crate::store::{ConfigStore, Event, NamespacedName, RouteKind};
 use crate::test_support::{TestWriters, mark_writer_ready};
-use crate::triggers::{gateways_for, gateways_for_endpointslice, routes_for};
+use crate::triggers::{
+    gateway_classes_for, gateways_for, gateways_for_endpointslice, listener_sets_for, routes_for,
+};
 
 pub(crate) type ReconcileFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Action, ReconcileError>> + 'a>>;
@@ -368,6 +372,122 @@ fn reconcile_service<'a>(
     Box::pin(reconcilers::service::reconcile_service(svc, ctx))
 }
 
+fn reconcile_gateway_class<'a>(
+    gc: Arc<GatewayClass>,
+    ctx: Arc<ReconcileContext>,
+    _: &'a DataplaneTemplate,
+) -> ReconcileFuture<'a> {
+    Box::pin(reconcilers::gateway_class::reconcile_gateway_class(gc, ctx))
+}
+
+fn reconcile_listener_set<'a>(
+    ls: Arc<ListenerSet>,
+    ctx: Arc<ReconcileContext>,
+    _: &'a DataplaneTemplate,
+) -> ReconcileFuture<'a> {
+    Box::pin(reconcilers::listener_set::reconcile_listener_set(ls, ctx))
+}
+
+fn reconcile_http_route<'a>(
+    route: Arc<HTTPRoute>,
+    ctx: Arc<ReconcileContext>,
+    _: &'a DataplaneTemplate,
+) -> ReconcileFuture<'a> {
+    Box::pin(reconcilers::http_route::reconcile_http_route(route, ctx))
+}
+
+fn reconcile_reference_grant<'a>(
+    grant: Arc<ReferenceGrant>,
+    ctx: Arc<ReconcileContext>,
+    _: &'a DataplaneTemplate,
+) -> ReconcileFuture<'a> {
+    Box::pin(reconcilers::reference_grant::reconcile_reference_grant(
+        grant, ctx,
+    ))
+}
+
+static GATEWAY_CLASS: Descriptor<GatewayClass> = Descriptor {
+    resource: "gatewayclasses",
+    spec_filter: true,
+    wakes_owners: &[],
+    triggers: Some(|event, cache, _| {
+        let lkg_ns = crate::tls_policy::controller_namespace();
+        gateway_classes_for(event, cache, &lkg_ns)
+            .into_iter()
+            .map(key_of)
+            .collect()
+    }),
+    reconcile: reconcile_gateway_class,
+    gone: |store, key| {
+        let lkg_ns = crate::tls_policy::controller_namespace();
+        reconcilers::gateway_class::on_deleted(store, &key.1, &lkg_ns);
+    },
+    pruned: Some(Pruned {
+        stored: |store| {
+            store
+                .gateway_classes
+                .iter()
+                .map(|e| (String::new(), e.key().clone()))
+                .collect()
+        },
+        fill: |writers, objects| mark_writer_ready(&mut writers.gateway_class, objects),
+    }),
+    cache_then: None,
+};
+
+static LISTENER_SET: Descriptor<ListenerSet> = Descriptor {
+    resource: "listenersets",
+    spec_filter: true,
+    wakes_owners: &[],
+    triggers: Some(|event, cache, _| {
+        listener_sets_for(event, cache)
+            .into_iter()
+            .map(key_of)
+            .collect()
+    }),
+    reconcile: reconcile_listener_set,
+    gone: |store, key| {
+        store.evict_listener_set(&nn(key));
+    },
+    pruned: Some(Pruned {
+        stored: |store| keys(&store.listener_sets),
+        fill: |writers, objects| mark_writer_ready(&mut writers.listener_set, objects),
+    }),
+    cache_then: None,
+};
+
+static HTTP_ROUTE: Descriptor<HTTPRoute> = Descriptor {
+    resource: "httproutes",
+    spec_filter: true,
+    wakes_owners: &[],
+    triggers: Some(|event, cache, _| routes_for(event, cache).into_iter().map(key_of).collect()),
+    reconcile: reconcile_http_route,
+    gone: |store, key| {
+        reconcilers::remove_route(store, &store.http_routes, RouteKind::Http, &nn(key));
+    },
+    pruned: Some(Pruned {
+        stored: |store| keys(&store.http_routes),
+        fill: |writers, objects| mark_writer_ready(&mut writers.http_route, objects),
+    }),
+    cache_then: None,
+};
+
+static REFERENCE_GRANT: Descriptor<ReferenceGrant> = Descriptor {
+    resource: "referencegrants",
+    spec_filter: false,
+    wakes_owners: &[],
+    triggers: None,
+    reconcile: reconcile_reference_grant,
+    gone: |store, key| {
+        store.evict_reference_grant(&nn(key));
+    },
+    pruned: Some(Pruned {
+        stored: |store| keys(&store.reference_grants),
+        fill: |writers, objects| mark_writer_ready(&mut writers.reference_grant, objects),
+    }),
+    cache_then: None,
+};
+
 static GATEWAY: Descriptor<Gateway> = Descriptor {
     resource: "gateways",
     spec_filter: true,
@@ -515,8 +635,12 @@ where
 /// A controller for `kind` with empty caches and queues.
 pub(crate) fn new_model(kind: Kind) -> Box<dyn ModelKind> {
     match kind {
+        Kind::GatewayClass => model(&GATEWAY_CLASS),
         Kind::Gateway => model(&GATEWAY),
+        Kind::ListenerSet => model(&LISTENER_SET),
+        Kind::HttpRoute => model(&HTTP_ROUTE),
         Kind::TcpRoute => model(&TCP_ROUTE),
+        Kind::ReferenceGrant => model(&REFERENCE_GRANT),
         Kind::EndpointSlice => model(&ENDPOINT_SLICE),
         Kind::Service => model(&SERVICE),
     }

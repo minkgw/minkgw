@@ -9,8 +9,12 @@ use crate::reconcilers::CONTROLLER_NAME;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Kind {
+    GatewayClass,
     Gateway,
+    ListenerSet,
+    HttpRoute,
     TcpRoute,
+    ReferenceGrant,
     Service,
     EndpointSlice,
 }
@@ -18,8 +22,12 @@ pub(crate) enum Kind {
 impl Kind {
     pub(crate) fn of_resource(resource: &str) -> Option<Kind> {
         match resource {
+            "gatewayclasses" => Some(Kind::GatewayClass),
             "gateways" => Some(Kind::Gateway),
+            "listenersets" => Some(Kind::ListenerSet),
+            "httproutes" => Some(Kind::HttpRoute),
             "tcproutes" => Some(Kind::TcpRoute),
+            "referencegrants" => Some(Kind::ReferenceGrant),
             "services" => Some(Kind::Service),
             "endpointslices" => Some(Kind::EndpointSlice),
             _ => None,
@@ -676,6 +684,7 @@ impl Cluster {
             ["namespaces", ns, res, name, sub] => (*ns, *res, Some(*name), Some(*sub)),
             [res] => ("", *res, None, None),
             [res, name] => ("", *res, Some(*name), None),
+            [res, name, sub] => ("", *res, Some(*name), Some(*sub)),
             _ => return status_failure(404, "NotFound"),
         };
         let body: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -1020,5 +1029,55 @@ mod tests {
             json!({"metadata": {"labels": {"x": "y"}}}),
         );
         assert_eq!(deploy["metadata"]["generation"], 2, "labels do not");
+    }
+
+    #[test]
+    fn cluster_scoped_gatewayclass_status_patch_and_referencegrant_404() {
+        let mut cluster = Cluster::default();
+        let created = send(
+            &mut cluster,
+            http::Method::POST,
+            "/apis/gateway.networking.k8s.io/v1/gatewayclasses",
+            json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "GatewayClass",
+                "metadata": {"name": "minkgw"},
+                "spec": {"controllerName": CONTROLLER_NAME},
+                "status": {"conditions": [{"type": "Accepted", "status": "True"}]}
+            }),
+        );
+        assert!(created.get("status").is_none(), "create drops status");
+        assert_eq!(created["metadata"]["generation"], 1);
+
+        let (code, patched) = cluster.handle(
+            &http::Method::PATCH,
+            "/apis/gateway.networking.k8s.io/v1/gatewayclasses/minkgw/status",
+            &serde_json::to_vec(&json!({
+                "status": {"conditions": [{"type": "Accepted", "status": "True"}]}
+            }))
+            .unwrap(),
+        );
+        assert_eq!(code, 200, "cluster-scoped status PATCH must succeed");
+        assert_eq!(patched["status"]["conditions"][0]["status"], "True");
+        assert_eq!(patched["metadata"]["generation"], 1);
+
+        let (code, _) = cluster.handle(
+            &http::Method::POST,
+            "/apis/gateway.networking.k8s.io/v1beta1/namespaces/backend/referencegrants",
+            &serde_json::to_vec(&json!({
+                "apiVersion": "gateway.networking.k8s.io/v1beta1",
+                "kind": "ReferenceGrant",
+                "metadata": {"name": "allow", "namespace": "backend"},
+                "spec": {"from": [], "to": []}
+            }))
+            .unwrap(),
+        );
+        assert_eq!(code, 201);
+        let (code, _) = cluster.handle(
+            &http::Method::PATCH,
+            "/apis/gateway.networking.k8s.io/v1beta1/namespaces/backend/referencegrants/allow/status",
+            &serde_json::to_vec(&json!({"status": {}})).unwrap(),
+        );
+        assert_eq!(code, 404, "ReferenceGrant has no status subresource");
     }
 }
