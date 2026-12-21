@@ -1223,6 +1223,9 @@ pub async fn reconcile_gateway_class_with_support(
         &desired_conditions,
         SUPPORTED_FEATURES,
     ) {
+        if ctx.store.note_status_unchanged(gc.as_ref()) {
+            return Ok(Action::requeue(std::time::Duration::ZERO));
+        }
         return Ok(Action::await_change());
     }
 
@@ -1259,7 +1262,8 @@ pub async fn reconcile_gateway_class_with_support(
     });
 
     let api: Api<GatewayClass> = Api::all(ctx.client.clone());
-    status::apply_status(&api, name, desired_status).await?;
+    let updated = status::apply_status(&api, name, desired_status).await?;
+    ctx.store.note_status_written(&updated);
 
     Ok(Action::await_change())
 }

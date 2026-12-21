@@ -5,8 +5,8 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use super::api_server::{
-    Cluster, Kind, canonical_observable_status, clean_for_oracle, eq_without_rv_and_managed,
-    model_uid,
+    ApiFault, Cluster, Kind, canonical_observable_status, clean_for_oracle,
+    eq_without_rv_and_managed, model_uid,
 };
 use super::checker::{Outcome, assert_converges, check, check_sim};
 use super::explorer::{MAX_STATES, budget, replay};
@@ -19,17 +19,17 @@ use super::world::{
 use crate::reconcilers::provisioner::ServiceReplacementState;
 use crate::store::{AppliedState, NamespacedName, PendingLkgCleanup};
 
-fn settled_world_with_gate(
+fn settled_world_in(
     h: &Harness,
+    world: World,
     objects: &[(super::api_server::ObjKey, Value)],
     user_budget: u8,
-    gate_parents: bool,
 ) -> Sim {
     let mut cluster = Cluster::default();
     for (key, obj) in objects {
         cluster.put(key.clone(), obj.clone());
     }
-    let mut sim = Sim::starting_on_with_gate(&cluster.objects, 0, gate_parents);
+    let mut sim = Sim::starting_in(Arc::new(world), &cluster.objects, 0, true);
     sim.cluster.incarnations = cluster.incarnations;
     sim.run_to_rest(h);
     sim.user_budget = user_budget;
@@ -41,7 +41,15 @@ fn settled_world(
     objects: &[(super::api_server::ObjKey, Value)],
     user_budget: u8,
 ) -> Sim {
-    settled_world_with_gate(h, objects, user_budget, true)
+    settled_world_in(h, World::tcp(), objects, user_budget)
+}
+
+fn settled_world_without_endpoint_slice(
+    h: &Harness,
+    objects: &[(super::api_server::ObjKey, Value)],
+    user_budget: u8,
+) -> Sim {
+    settled_world_in(h, World::tcp_without_endpoint_slice(), objects, user_budget)
 }
 
 #[test]
@@ -55,10 +63,15 @@ fn digest_merges_equivalent_rv_order_and_distinguishes_stale_cache() {
 
     let mut s1 = Sim::starting_on(&BTreeMap::from([(gw_key(), Arc::clone(&obj_a))]), 0);
     let mut s2 = Sim::starting_on(&BTreeMap::from([(gw_key(), Arc::clone(&obj_b))]), 0);
-    s1.kind_mut(Kind::Gateway)
-        .deliver(("infra".into(), "gw".into()), Some(Arc::clone(&obj_a)));
+    let s1_store = Arc::clone(&s1.store);
+    s1.kind_mut(Kind::Gateway).deliver(
+        ("infra".into(), "gw".into()),
+        Some(Arc::clone(&obj_a)),
+        &s1_store,
+    );
+    let s2_store = Arc::clone(&s2.store);
     s2.kind_mut(Kind::Gateway)
-        .deliver(("infra".into(), "gw".into()), Some(obj_b));
+        .deliver(("infra".into(), "gw".into()), Some(obj_b), &s2_store);
     assert_eq!(
         s1.digest(),
         s2.digest(),
@@ -69,8 +82,9 @@ fn digest_merges_equivalent_rv_order_and_distinguishes_stale_cache() {
     let mut s3 = Sim::starting_on(&BTreeMap::from([(gw_key(), Arc::new(gateway_object()))]), 0);
     Arc::make_mut(s3.cluster.objects.get_mut(&gw_key()).unwrap())["metadata"]["resourceVersion"] =
         json!("99");
+    let s3_store = Arc::clone(&s3.store);
     s3.kind_mut(Kind::Gateway)
-        .deliver(("infra".into(), "gw".into()), Some(obj_a));
+        .deliver(("infra".into(), "gw".into()), Some(obj_a), &s3_store);
     assert_ne!(
         s2.digest(),
         s3.digest(),
@@ -314,12 +328,37 @@ fn clean_for_oracle_removes_our_outputs_and_preserves_foreign_and_recovery_evide
         "spec": {"replicas": 2}
     });
 
+    let derived_eps_key = (
+        "endpointslices".into(),
+        "infra".into(),
+        "minkgw-gw-eps".into(),
+    );
+    let derived_eps = json!({
+        "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+        "metadata": {
+            "name": "minkgw-gw-eps", "namespace": "infra", "uid": "eps-uid-1",
+            "labels": {"kubernetes.io/service-name": "minkgw-gw"},
+            "ownerReferences": [{"kind": "Service", "name": "minkgw-gw", "uid": "svc-uid-1", "controller": true}]
+        }
+    });
+    let user_eps_key = ("endpointslices".into(), "apps".into(), "backend-eps".into());
+    let user_eps = json!({
+        "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+        "metadata": {
+            "name": "backend-eps", "namespace": "apps", "uid": "eps-uid-2",
+            "labels": {"kubernetes.io/service-name": "backend"},
+            "ownerReferences": [{"kind": "Service", "name": "backend", "uid": "backend-svc-uid", "controller": true}]
+        }
+    });
+
     let objects = BTreeMap::from([
         (gw_key(), Arc::new(gw)),
         (route_key(), Arc::new(shared_route)),
         (ours_only_key.clone(), Arc::new(ours_only_route)),
         (prov_svc_key.clone(), Arc::new(prov_svc)),
         (dep_key.clone(), Arc::new(dep)),
+        (derived_eps_key.clone(), Arc::new(derived_eps)),
+        (user_eps_key.clone(), Arc::new(user_eps)),
     ]);
     let cleaned = clean_for_oracle(
         &objects,
@@ -336,6 +375,14 @@ fn clean_for_oracle_removes_our_outputs_and_preserves_foreign_and_recovery_evide
     assert_eq!(shared_parents[0]["controllerName"], "foreign.example/ctrl");
     assert!(cleaned[&ours_only_key].get("status").is_none());
     assert!(!cleaned.contains_key(&prov_svc_key));
+    assert!(
+        !cleaned.contains_key(&derived_eps_key),
+        "EndpointSlice derived from a dropped provisioned Service must be dropped"
+    );
+    assert!(
+        cleaned.contains_key(&user_eps_key),
+        "EndpointSlice owned by a non-provisioned Service must be preserved"
+    );
     let cleaned_dep = &cleaned[&dep_key];
     assert_eq!(cleaned_dep["metadata"]["uid"], "dep-uid-1");
     assert!(cleaned_dep.get("spec").is_none());
@@ -469,6 +516,35 @@ fn observable_detects_mutations_to_every_component() {
             HashMap::from([("eps-1".into(), vec!["pod-1".into()])]),
         );
     });
+    assert_mutated("store.service_slice_endpoints", &|s| {
+        s.store.service_slice_endpoints.insert(
+            ("apps".into(), "backend".into()),
+            HashMap::from([(
+                "eps-1".into(),
+                crate::store::SliceEndpoints {
+                    owner_service_uid: Some("uid-1".into()),
+                    ports: BTreeMap::from([(
+                        8080,
+                        vec![minkgw_types::BackendEndpoint {
+                            address: "10.0.0.1".into(),
+                            port: 8080,
+                        }],
+                    )]),
+                },
+            )]),
+        );
+    });
+    assert_mutated("store.service_endpoint_state", &|s| {
+        s.store.service_endpoint_state.insert(
+            ("apps".into(), "backend".into()),
+            crate::store::ServiceEndpointState::Deleted,
+        );
+    });
+    assert_mutated("store.service_published_ports", &|s| {
+        s.store
+            .service_published_ports
+            .insert(("apps".into(), "backend".into()), BTreeSet::from([8080]));
+    });
     assert_mutated("store.endpointslice_service", &|s| {
         s.store.endpointslice_service.insert(
             ("apps".into(), "eps-1".into()),
@@ -545,22 +621,28 @@ fn converges_from_an_empty_cluster() {
     assert_converges(&report);
 }
 
-/// A settled Gateway, route and backend, then any one user action (which
-/// includes deleting the Gateway under a finalizer).
+/// A settled Gateway, route and backend (Phase 1's 3-kind world), then any
+/// one user action (including deleting the Gateway under a finalizer).
+/// The full 4-kind (`+EndpointSlice`) equivalent runs in the deep tier.
 #[test]
 fn converges_from_a_settled_world() {
     let h = Harness::new();
-    let initial = settled_world(
-        &h,
-        &[
-            (gw_key(), gateway_object()),
-            (route_key(), route_object()),
-            (svc_key(), service_object()),
-        ],
-        budget(1),
-    );
+    let initial = settled_world_without_endpoint_slice(&h, &tcp_world_objects(), budget(1));
     let report = check(initial, &h, MAX_STATES);
     assert_converges(&report);
+}
+
+/// Deleting a settled Gateway with a live dataplane `EndpointSlice` must evict
+/// `store.endpoints` cleanly and never resurrect the deleted slice (#64, #66).
+/// Foreground deletion with `EndpointSlice` runs in the deep tier.
+#[test]
+fn converges_when_gateway_and_endpoint_slice_are_deleted() {
+    let h = Harness::new();
+    let mut world = World::tcp();
+    world.kinds.retain(|k| *k != Kind::TcpRoute);
+    let mut initial = settled_world_in(&h, world, &[(gw_key(), gateway_object())], 1);
+    initial.allowed_actions = vec![UserAction::delete(gw_key())];
+    assert_converges(&check(initial, &h, MAX_STATES));
 }
 
 fn tcp_world_objects() -> [(super::api_server::ObjKey, Value); 3] {
@@ -662,7 +744,7 @@ fn route_cleanup_plain_and_finalizer_delete_never_reported_makes_no_writes() {
     let h = Harness::new();
 
     // 1. Route targeting foreign Gateway + Service, user creates our Gateway.
-    let mut s_create = settled_world(
+    let mut s_create = settled_world_without_endpoint_slice(
         &h,
         &[
             (route_key(), route_for_foreign_gw(None)),
@@ -676,7 +758,7 @@ fn route_cleanup_plain_and_finalizer_delete_never_reported_makes_no_writes() {
     assert_zero_route_writes(g1.as_ref().unwrap());
 
     // 2. Settled with our Gateway present too, user deletes our Gateway (plain & foreground).
-    let mut s_del = settled_world(
+    let mut s_del = settled_world_without_endpoint_slice(
         &h,
         &[
             (gw_key(), gateway_object()),
@@ -694,34 +776,28 @@ fn route_cleanup_plain_and_finalizer_delete_never_reported_makes_no_writes() {
     assert_zero_route_writes(g2.as_ref().unwrap());
 }
 
+/// Stage 0 (`promotion.rs`) settles leaf cache kinds (`Service`, `EndpointSlice`)
+/// before Stages 1–3 (`Gateway`, routes) run.
+fn settle_stage_0_caches(sim: &mut Sim, h: &Harness) {
+    for kind in [Kind::Service, Kind::EndpointSlice] {
+        while sim.cluster.watch.get(&kind).is_some_and(|q| !q.is_empty()) {
+            sim.apply(&Step::Watch(kind), h);
+        }
+        while let Some(key) = sim.sched(kind).queue.first().cloned() {
+            sim.apply(&Step::Reconcile(kind, key), h);
+        }
+    }
+    sim.sched_mut(Kind::Gateway).queue.clear();
+    sim.sched_mut(Kind::Gateway).pending.clear();
+    sim.sched_mut(Kind::TcpRoute).pending.clear();
+}
+
 #[test]
 fn route_cleanup_cold_restart_live_gateway_makes_no_writes() {
     let h = Harness::new();
-    let settled = settled_world(
-        &h,
-        &[
-            (gw_key(), gateway_object()),
-            (route_key(), route_object()),
-            (svc_key(), service_object()),
-        ],
-        0,
-    );
+    let settled = settled_world(&h, &tcp_world_objects(), 0);
     let mut cold = Sim::starting_on_with_gate(&settled.cluster.objects, 0, true);
-    // Stage 0 completes before Stages 2-3 (promotion.rs).
-    while cold
-        .cluster
-        .watch
-        .get(&Kind::Service)
-        .is_some_and(|q| !q.is_empty())
-    {
-        cold.apply(&Step::Watch(Kind::Service), &h);
-    }
-    while let Some(key) = cold.sched(Kind::Service).queue.first().cloned() {
-        cold.apply(&Step::Reconcile(Kind::Service, key), &h);
-    }
-    cold.sched_mut(Kind::Gateway).queue.clear();
-    cold.sched_mut(Kind::Gateway).pending.clear();
-    cold.sched_mut(Kind::TcpRoute).pending.clear();
+    settle_stage_0_caches(&mut cold, &h);
     let (report, graph) = check_sim(cold, &h, MAX_STATES, None);
     assert_converges(&report);
     assert_zero_route_writes(graph.as_ref().unwrap());
@@ -730,15 +806,7 @@ fn route_cleanup_cold_restart_live_gateway_makes_no_writes() {
 #[test]
 fn route_cleanup_cold_restart_deleted_gateway_cleans_stale_entry() {
     let h = Harness::new();
-    let settled = settled_world(
-        &h,
-        &[
-            (gw_key(), gateway_object()),
-            (route_key(), route_object()),
-            (svc_key(), service_object()),
-        ],
-        0,
-    );
+    let settled = settled_world(&h, &tcp_world_objects(), 0);
     let stale_route = settled.cluster.objects[&route_key()].clone();
     let settled_svc = settled.cluster.objects[&svc_key()].clone();
     assert!(
@@ -795,9 +863,7 @@ fn route_cleanup_cold_restart_never_reported_makes_no_writes() {
     assert_zero_route_writes(graph.as_ref().unwrap());
 }
 
-#[test]
-fn route_cleanup_shared_route_preserves_foreign_entry_after_parent_delete() {
-    let h = Harness::new();
+fn check_shared_route_preserves_foreign_entry(h: &Harness, world: World) {
     let foreign_entry = json!({
         "parentRef": {"name": "foreign-gw", "namespace": "other"},
         "controllerName": "foreign.example/ctrl",
@@ -814,8 +880,9 @@ fn route_cleanup_shared_route_preserves_foreign_entry_after_parent_delete() {
     ]);
     shared["status"] = json!({"parents": [foreign_entry.clone()]});
 
-    let mut initial = settled_world(
-        &h,
+    let mut initial = settled_world_in(
+        h,
+        world,
         &[
             (gw_key(), gateway_object()),
             (route_key(), shared),
@@ -843,8 +910,16 @@ fn route_cleanup_shared_route_preserves_foreign_entry_after_parent_delete() {
         }
     };
 
-    let (report, _) = check_sim(initial, &h, MAX_STATES, Some(&check_foreign));
+    let (report, _) = check_sim(initial, h, MAX_STATES, Some(&check_foreign));
     assert_converges(&report);
+}
+
+#[test]
+fn route_cleanup_shared_route_preserves_foreign_entry_after_parent_delete() {
+    check_shared_route_preserves_foreign_entry(
+        &Harness::new(),
+        World::tcp_without_endpoint_slice(),
+    );
 }
 
 #[test]
@@ -859,7 +934,7 @@ fn route_cleanup_shared_route_never_reported_makes_no_writes() {
             "lastTransitionTime": "2025-01-01T00:00:00Z"
         }]
     });
-    let mut initial = settled_world(
+    let mut initial = settled_world_without_endpoint_slice(
         &h,
         &[
             (
@@ -896,15 +971,8 @@ fn route_cleanup_shared_route_never_reported_makes_no_writes() {
 fn mutation_issue_49_gateway_deletion_omits_event_fails_with_known_trace() {
     let _guard = mutations::with_omit_gateway_deletion_event();
     let h = Harness::new();
-    let initial = settled_world(
-        &h,
-        &[
-            (gw_key(), gateway_object()),
-            (route_key(), route_object()),
-            (svc_key(), service_object()),
-        ],
-        1,
-    );
+    let mut initial = settled_world_without_endpoint_slice(&h, &tcp_world_objects(), 1);
+    initial.allowed_actions = vec![UserAction::delete_foreground(gw_key())];
     let report = check(initial, &h, MAX_STATES);
     let Outcome::Violations(violations) = report.outcome else {
         panic!(
@@ -933,6 +1001,70 @@ fn mutation_issue_49_gateway_deletion_omits_event_fails_with_known_trace() {
     assert_eq!(
         step_lines, 10,
         "expected 10-step #49 trace, got:\n{shortest}"
+    );
+}
+
+/// #51: prune removed a stale route from the store without the route's
+/// eviction event, so its Gateway kept counting it in `attachedRoutes`.
+#[test]
+fn mutation_issue_51_raw_prune_fails_with_known_trace() {
+    let _guard = mutations::with_raw_prune_removal();
+    let h = Harness::new();
+    let mut initial = with_faults(
+        settled_world(&h, &tcp_world_objects(), 1),
+        vec![Step::Prune],
+    );
+    initial.allowed_actions = vec![UserAction::delete(route_key())];
+    let report = check(initial, &h, MAX_STATES);
+    let Outcome::Violations(violations) = report.outcome else {
+        panic!(
+            "expected #51 mutation to fail convergence, got {:?}",
+            report.outcome
+        );
+    };
+    let shortest = &violations[0];
+    assert!(shortest.contains("NOT CONVERGED"), "{shortest}");
+    // Exact counterexample trace documented in MIP-0003 §4.4.
+    let trace: Vec<&str> = shortest
+        .lines()
+        .take_while(|l| !l.starts_with("---"))
+        .filter_map(|l| l.trim_start().split_once(". ").map(|(_, step)| step))
+        .collect();
+    assert_eq!(
+        trace,
+        [
+            "User(Delete tcproutes apps/r)",
+            "Watch(TcpRoute)",
+            "Prune",
+            r#"Reconcile(TcpRoute, ("apps", "r"))"#,
+        ],
+        "{shortest}"
+    );
+}
+
+/// #65: a blind `spec_changes` filter drops our own earlier status write
+/// after a stale-cache reconcile skips patching back, leaving `attachedRoutes`
+/// permanently stuck at 0 on a cold restart.
+#[test]
+fn mutation_issue_65_blind_spec_changes_fails() {
+    let _guard = mutations::with_blind_spec_changes();
+    let h = Harness::new();
+    let settled = settled_world(&h, &tcp_world_objects(), 0);
+    let mut cold = Sim::starting_on_with_gate(&settled.cluster.objects, 0, true);
+    settle_stage_0_caches(&mut cold, &h);
+
+    let report = check(cold, &h, MAX_STATES);
+    let Outcome::Violations(violations) = report.outcome else {
+        panic!(
+            "expected #65 blind spec_changes mutation to fail convergence, got {:?}",
+            report.outcome
+        );
+    };
+    let shortest = &violations[0];
+    assert!(shortest.contains("NOT CONVERGED"), "{shortest}");
+    assert!(
+        shortest.contains(r#""attachedRoutes":0"#) && shortest.contains(r#""attachedRoutes":1"#),
+        "{shortest}"
     );
 }
 
@@ -966,15 +1098,9 @@ fn canonical_observable_status_collapses_only_top_level_parents_and_ancestors() 
 #[test]
 fn mutation_redundant_gateway_status_rewrite_fails() {
     let h = Harness::new();
-    let initial = settled_world(
-        &h,
-        &[
-            (gw_key(), gateway_object()),
-            (route_key(), route_object()),
-            (svc_key(), service_object()),
-        ],
-        0,
-    );
+    // Omit EndpointSlice so the Gateway rests with its address-probe timer
+    // active: a redundant status rewrite on each tick must fail with WRITE LOOP.
+    let initial = settled_world_without_endpoint_slice(&h, &tcp_world_objects(), 0);
     let _guard = mutations::with_force_gateway_status_rewrite();
     let report = check(initial, &h, MAX_STATES);
     let Outcome::Violations(violations) = report.outcome else {
@@ -993,15 +1119,7 @@ fn mutation_redundant_gateway_status_rewrite_fails() {
 #[test]
 fn mutation_gateway_status_attached_routes_stale_fails() {
     let h = Harness::new();
-    let mut initial = settled_world(
-        &h,
-        &[
-            (gw_key(), gateway_object()),
-            (route_key(), route_object()),
-            (svc_key(), service_object()),
-        ],
-        1,
-    );
+    let mut initial = settled_world(&h, &tcp_world_objects(), 1);
     initial.allowed_actions = vec![UserAction::delete(route_key())];
     let _guard = mutations::with_ignore_gateway_attached_routes_change();
     let report = check(initial, &h, MAX_STATES);
@@ -1023,15 +1141,7 @@ fn mutation_gateway_status_attached_routes_stale_fails() {
 fn mutation_skip_route_status_cleanup_fails_clean_oracle() {
     let _guard = mutations::with_skip_route_status_cleanup();
     let h = Harness::new();
-    let mut initial = settled_world(
-        &h,
-        &[
-            (gw_key(), gateway_object()),
-            (route_key(), route_object()),
-            (svc_key(), service_object()),
-        ],
-        1,
-    );
+    let mut initial = settled_world_without_endpoint_slice(&h, &tcp_world_objects(), 1);
     initial.allowed_actions = vec![UserAction::delete(gw_key())];
     let report = check(initial, &h, MAX_STATES);
     let Outcome::Violations(violations) = report.outcome else {
@@ -1046,4 +1156,487 @@ fn mutation_skip_route_status_cleanup_fails_clean_oracle() {
         shortest.contains("status tcproutes apps/r:") && shortest.contains("Accepted"),
         "{shortest}"
     );
+}
+
+/// `sim` with one fault step in play, chosen from `faults`.
+fn with_faults(mut sim: Sim, faults: Vec<Step>) -> Sim {
+    sim.fault_budget = 1;
+    sim.allowed_faults = faults;
+    sim
+}
+
+/// Both starts of MIP-0003 §7 (an empty cluster, and the settled 4-kind TCP
+/// world) at user budget 1, with one of `faults` anywhere in the run.
+fn assert_converges_through(h: &Harness, faults: &[Step]) {
+    for initial in [
+        Sim::starting_on(&BTreeMap::new(), budget(1)),
+        settled_world(h, &tcp_world_objects(), budget(1)),
+    ] {
+        let report = check(with_faults(initial, faults.to_vec()), h, MAX_STATES);
+        assert_converges(&report);
+    }
+}
+
+#[test]
+fn restart_forgets_controller_state_and_relists() {
+    let h = Harness::new();
+    let mut sim = with_faults(
+        settled_world(&h, &tcp_world_objects(), 0),
+        vec![Step::Restart],
+    );
+    let settled = sim.observable();
+    let incarnations = sim.cluster.incarnations.clone();
+    let rv = sim.cluster.rv;
+    assert!(sim.enabled().contains(&Step::Restart));
+
+    sim.apply(&Step::Restart, &h);
+    assert_eq!(sim.fault_budget, 0);
+    assert!(sim.store.gateways.is_empty() && sim.store.tcp_routes.is_empty());
+    assert!(
+        !sim.kind(Kind::Gateway)
+            .is_cached(&("infra".into(), "gw".into()))
+    );
+    assert_eq!(
+        sim.listing.values().sum::<usize>(),
+        sim.cluster
+            .objects
+            .keys()
+            .filter(|(resource, _, _)| Kind::of_resource(resource).is_some())
+            .count(),
+        "a relist of every object of a modelled kind"
+    );
+    assert_eq!(sim.cluster.incarnations, incarnations);
+    assert_eq!(sim.cluster.rv, rv);
+    assert!(!sim.enabled().contains(&Step::Restart), "budget spent");
+
+    sim.run_to_rest(&h);
+    assert_eq!(sim.observable(), settled);
+}
+
+#[test]
+fn api_fault_fails_the_next_request_once() {
+    use k8s_openapi::api::core::v1::Service;
+
+    let h = Harness::new();
+    let api = kube::Api::<Service>::namespaced(h.client.clone(), "apps");
+    for (fault, code) in [(ApiFault::ServerError, 500), (ApiFault::Throttled, 429)] {
+        let mut cluster = Cluster::default();
+        cluster.put(svc_key(), service_object());
+        cluster.fault = Some(fault);
+        *h.slot.lock().unwrap() = cluster;
+        let first = h.rt.block_on(api.get("backend"));
+        assert!(
+            matches!(first, Err(kube::Error::Api(ref e)) if e.code == code),
+            "{first:?}"
+        );
+        assert!(h.slot.lock().unwrap().fault.is_none());
+        assert!(h.rt.block_on(api.get("backend")).is_ok());
+    }
+}
+
+#[test]
+fn prune_is_enabled_only_when_it_would_remove_something() {
+    let h = Harness::new();
+    let mut sim = with_faults(
+        settled_world(&h, &tcp_world_objects(), 1),
+        vec![Step::Prune],
+    );
+    assert!(!sim.enabled().contains(&Step::Prune));
+
+    sim.apply(&Step::User(UserAction::delete(route_key())), &h);
+    sim.apply(&Step::Watch(Kind::TcpRoute), &h);
+    assert!(sim.store.tcp_routes.contains_key(&NamespacedName {
+        namespace: "apps".into(),
+        name: "r".into(),
+    }));
+    assert!(sim.enabled().contains(&Step::Prune));
+    sim.apply(&Step::Prune, &h);
+    assert!(sim.store.tcp_routes.is_empty());
+}
+
+#[test]
+fn endpoint_slice_model_step_and_cache_then_wake_gateway() {
+    let h = Harness::new();
+    let mut sim = Sim::starting_on(&BTreeMap::new(), 3);
+    sim.apply(&Step::User(UserAction::create(svc_key())), &h);
+    // Backend Service selects no modelled Deployment, so Step::Endpoints stays disabled.
+    assert!(
+        !sim.enabled()
+            .iter()
+            .any(|s| matches!(s, Step::Endpoints(_))),
+        "unbacked Service must not enable Step::Endpoints"
+    );
+
+    sim.apply(&Step::User(UserAction::create(gw_key())), &h);
+    sim.apply(&Step::Watch(Kind::Gateway), &h);
+    sim.apply(
+        &Step::Reconcile(Kind::Gateway, ("infra".into(), "gw".into())),
+        &h,
+    );
+    // Without ready endpoints yet, Gateway requeues on ADDRESS_PROBE_INTERVAL.
+    assert!(
+        sim.sched(Kind::Gateway)
+            .timers
+            .contains(&("infra".into(), "gw".into()))
+    );
+    let dp_svc = sim
+        .cluster
+        .objects
+        .keys()
+        .find(|k| k.0 == "services" && k.1 == "infra")
+        .expect("provisioned dataplane Service")
+        .clone();
+    assert!(
+        sim.enabled().contains(&Step::Endpoints(dp_svc.clone())),
+        "dataplane Service with matching Deployment must enable Step::Endpoints"
+    );
+
+    // Step::Endpoints creates the Service-owned slice and disables itself.
+    sim.apply(&Step::Endpoints(dp_svc.clone()), &h);
+    assert!(
+        !sim.enabled().contains(&Step::Endpoints(dp_svc.clone())),
+        "Step::Endpoints must not repeat once sliced"
+    );
+    let eps_key = (
+        "endpointslices".into(),
+        dp_svc.1.clone(),
+        format!("{}-eps", dp_svc.2),
+    );
+    assert!(sim.cluster.objects.contains_key(&eps_key));
+
+    // Watch(EndpointSlice) runs cache_then before deliver: populates store.endpoints
+    // and wakes Gateway even before Reconcile(EndpointSlice) runs.
+    sim.sched_mut(Kind::Gateway).queue.clear();
+    sim.apply(&Step::Watch(Kind::EndpointSlice), &h);
+    assert!(
+        sim.store
+            .endpoints
+            .iter()
+            .any(|e| e.key().namespace == dp_svc.1 && e.key().name == dp_svc.2),
+        "cache_then must populate store.endpoints on Apply"
+    );
+    assert!(
+        sim.sched(Kind::Gateway)
+            .queue
+            .contains(&("infra".into(), "gw".into())),
+        "cache_then must enqueue the owning Gateway"
+    );
+
+    // Reconcile(Gateway) before Service watch/reconcile observes dp_svc's UID
+    // still withholds readiness (probe timer remains armed).
+    sim.apply(
+        &Step::Reconcile(Kind::Gateway, ("infra".into(), "gw".into())),
+        &h,
+    );
+    assert!(
+        sim.sched(Kind::Gateway)
+            .timers
+            .contains(&("infra".into(), "gw".into())),
+        "Gateway must withhold readiness until Service UID is observed"
+    );
+
+    // Deliver and reconcile the dataplane Service so Live(uid) is recorded and
+    // Event::Programmed wakes the Gateway.
+    while sim
+        .cluster
+        .watch
+        .get(&Kind::Service)
+        .is_some_and(|q| !q.is_empty())
+    {
+        sim.apply(&Step::Watch(Kind::Service), &h);
+    }
+    sim.apply(
+        &Step::Reconcile(Kind::Service, (dp_svc.1.clone(), dp_svc.2.clone())),
+        &h,
+    );
+    if !sim.sched(Kind::Gateway).pending.is_empty() {
+        sim.apply(&Step::Bus(Kind::Gateway), &h);
+    }
+    assert!(
+        sim.sched(Kind::Gateway)
+            .queue
+            .contains(&("infra".into(), "gw".into())),
+        "recording Live(uid) with published endpoints must wake Gateway"
+    );
+    sim.apply(
+        &Step::Reconcile(Kind::Gateway, ("infra".into(), "gw".into())),
+        &h,
+    );
+    assert!(
+        sim.sched(Kind::Gateway).timers.is_empty(),
+        "Gateway with ready dataplane endpoints for observed Service UID must stop polling"
+    );
+
+    // Deleting the Gateway cascades through the Service to the EndpointSlice,
+    // and Watch(EndpointSlice) delete evicts store.endpoints instead of resurrecting (#64, #66).
+    sim.apply(&Step::User(UserAction::delete(gw_key())), &h);
+    assert!(!sim.cluster.objects.contains_key(&dp_svc));
+    assert!(!sim.cluster.objects.contains_key(&eps_key));
+    sim.apply(&Step::Watch(Kind::EndpointSlice), &h);
+    assert!(sim.store.endpoints.is_empty());
+    assert!(sim.store.service_ready_pods.is_empty());
+    assert!(sim.store.service_slice_endpoints.is_empty());
+    assert!(sim.store.endpointslice_service.is_empty());
+}
+
+/// Fast-tier controller restart check: 3-kind empty cluster with a restart
+/// anywhere during startup/creation. Full 4-kind empty and settled starts run
+/// in the deep tier.
+#[test]
+fn converges_through_a_restart() {
+    let h = Harness::new();
+    let empty = Sim::starting_in(
+        Arc::new(World::tcp_without_endpoint_slice()),
+        &BTreeMap::new(),
+        budget(1),
+        true,
+    );
+    assert_converges(&check(
+        with_faults(empty, vec![Step::Restart]),
+        &h,
+        MAX_STATES,
+    ));
+}
+
+/// Fast-tier API fault check (`500`, or `429` with `Retry-After`): 3-kind
+/// empty cluster plus 4-kind settled route/service delete. Full 4-kind starts
+/// run in the deep tier.
+#[test]
+fn converges_through_an_api_fault() {
+    let h = Harness::new();
+    let faults = vec![
+        Step::Fault(ApiFault::ServerError),
+        Step::Fault(ApiFault::Throttled),
+    ];
+    let empty = Sim::starting_in(
+        Arc::new(World::tcp_without_endpoint_slice()),
+        &BTreeMap::new(),
+        budget(1),
+        true,
+    );
+    assert_converges(&check(with_faults(empty, faults.clone()), &h, MAX_STATES));
+
+    let mut settled = settled_world(&h, &tcp_world_objects(), budget(1));
+    settled.allowed_actions = vec![
+        UserAction::delete(route_key()),
+        UserAction::delete(svc_key()),
+    ];
+    assert_converges(&check(with_faults(settled, faults), &h, MAX_STATES));
+}
+
+/// Fast-tier periodic prune check: 4-kind settled route/service delete plus
+/// Gateway+Service delete (exercises `Prune` on `Gateway`, `TCPRoute`, and
+/// `Service`, covering #51). Because `Step::Watch(Kind::EndpointSlice)` runs
+/// `cache_then` and `deliver` atomically (§3.3), `EndpointSlice` stale
+/// eviction is tested directly in `step_prune_evicts_stale_endpoint_slice_from_store`.
+/// Full settled 4-kind start runs in the deep tier.
+#[test]
+fn converges_through_a_prune() {
+    let h = Harness::new();
+    let mut settled_4 = settled_world(&h, &tcp_world_objects(), budget(1));
+    settled_4.allowed_actions = vec![
+        UserAction::delete(route_key()),
+        UserAction::delete(svc_key()),
+    ];
+    assert_converges(&check(
+        with_faults(settled_4, vec![Step::Prune]),
+        &h,
+        MAX_STATES,
+    ));
+
+    let mut gw_world = World::tcp_without_endpoint_slice();
+    gw_world.kinds.retain(|k| *k != Kind::TcpRoute);
+    let mut settled_gw = settled_world_in(&h, gw_world, &[(gw_key(), gateway_object())], budget(1));
+    settled_gw.allowed_actions = vec![UserAction::delete(gw_key())];
+    assert_converges(&check(
+        with_faults(settled_gw, vec![Step::Prune]),
+        &h,
+        MAX_STATES,
+    ));
+}
+
+/// Directly exercise `Step::Prune` against a stale `EndpointSlice` in
+/// `ConfigStore` (unreachable from atomic `Watch(EndpointSlice)` steps): the
+/// orphan slice must be evicted while the live dataplane slice is preserved.
+#[test]
+fn step_prune_evicts_stale_endpoint_slice_from_store() {
+    use crate::store::ServiceKey;
+    use minkgw_types::BackendEndpoint;
+
+    let h = Harness::new();
+    let mut sim = with_faults(
+        settled_world(&h, &tcp_world_objects(), 0),
+        vec![Step::Prune],
+    );
+    let live_slice_key = sim
+        .store
+        .endpointslice_service
+        .iter()
+        .find(|e| e.value().0 == "infra")
+        .map(|e| e.key().clone())
+        .expect("settled dataplane EndpointSlice must be tracked");
+    let live_svc_key = sim
+        .store
+        .endpointslice_service
+        .get(&live_slice_key)
+        .unwrap()
+        .value()
+        .clone();
+
+    let orphan_slice = ("apps".to_string(), "orphan-eps".to_string());
+    let orphan_svc = ("apps".to_string(), "backend".to_string());
+    let orphan_ep_key = ServiceKey {
+        namespace: "apps".into(),
+        name: "backend".into(),
+        port: 8080,
+    };
+    sim.store.update_endpointslice(
+        "apps",
+        "orphan-eps",
+        "backend",
+        None,
+        vec![],
+        BTreeMap::from([(
+            8080u16,
+            vec![BackendEndpoint {
+                address: "10.0.0.99".into(),
+                port: 8080,
+            }],
+        )]),
+    );
+    assert!(sim.store.endpointslice_service.contains_key(&orphan_slice));
+    assert!(sim.store.service_slice_endpoints.contains_key(&orphan_svc));
+    assert!(sim.store.endpoints.contains_key(&orphan_ep_key));
+    assert!(
+        sim.enabled().contains(&Step::Prune),
+        "stale EndpointSlice in store must enable Step::Prune"
+    );
+
+    sim.apply(&Step::Prune, &h);
+    assert!(
+        !sim.store.endpointslice_service.contains_key(&orphan_slice),
+        "Step::Prune must evict stale orphan EndpointSlice"
+    );
+    assert!(
+        !sim.store.service_slice_endpoints.contains_key(&orphan_svc),
+        "Step::Prune must drop stale orphan slice endpoints"
+    );
+    assert!(
+        !sim.store.endpoints.contains_key(&orphan_ep_key),
+        "Step::Prune must drop published endpoints of stale orphan slice"
+    );
+    assert!(
+        sim.store
+            .endpointslice_service
+            .contains_key(&live_slice_key),
+        "Step::Prune must keep live dataplane EndpointSlice"
+    );
+    assert!(
+        sim.store
+            .endpoints
+            .iter()
+            .any(|e| e.key().namespace == live_svc_key.0 && e.key().name == live_svc_key.1),
+        "Step::Prune must keep published endpoints of live dataplane slice"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Deep tier (MIP-0003 §6.1): full 4-kind (+EndpointSlice) settled-world and
+// full fault-budget sweeps. Run locally or in nightly CI with:
+//   cargo test --release -p minkgw-controller --lib esr_model::scenarios::deep_ -- --ignored --test-threads=1
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_converges_from_a_settled_world_with_endpoint_slice() {
+    let h = Harness::new();
+    let initial = settled_world(&h, &tcp_world_objects(), budget(1));
+    assert_converges(&check(initial, &h, MAX_STATES));
+}
+
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_route_cleanup_shared_route_with_endpoint_slice() {
+    check_shared_route_preserves_foreign_entry(&Harness::new(), World::tcp());
+}
+
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_converges_through_a_restart() {
+    let h = Harness::new();
+    // 1. 4-kind (+EndpointSlice) empty start, all user actions.
+    let empty_4 = Sim::starting_on(&BTreeMap::new(), budget(1));
+    assert_converges(&check(
+        with_faults(empty_4, vec![Step::Restart]),
+        &h,
+        MAX_STATES,
+    ));
+
+    // 2. Settled Gateway + dataplane Service + EndpointSlice, plain delete
+    //    under restart (exercises #64/#66 + EndpointSlice relist under Restart).
+    let mut gw_eps_world = World::tcp();
+    gw_eps_world.kinds.retain(|k| *k != Kind::TcpRoute);
+    let mut settled_gw_eps =
+        settled_world_in(&h, gw_eps_world, &[(gw_key(), gateway_object())], budget(1));
+    settled_gw_eps.allowed_actions = vec![UserAction::delete(gw_key())];
+    assert_converges(&check(
+        with_faults(settled_gw_eps, vec![Step::Restart]),
+        &h,
+        MAX_STATES,
+    ));
+
+    // 3. Gateway + TcpRoute settled start, route delete under restart
+    //    (exercises SyncParents and #65 status-watch gate under Restart).
+    let mut gr_world = World::tcp_without_endpoint_slice();
+    gr_world.kinds.retain(|k| *k != Kind::Service);
+    let mut settled_gr = settled_world_in(
+        &h,
+        gr_world,
+        &[(gw_key(), gateway_object()), (route_key(), route_object())],
+        budget(1),
+    );
+    settled_gr.allowed_actions = vec![UserAction::delete(route_key())];
+    assert_converges(&check(
+        with_faults(settled_gr, vec![Step::Restart]),
+        &h,
+        MAX_STATES,
+    ));
+
+    // 4. Gateway + Service settled start, foreground Gateway delete under
+    //    restart. Full 4-kind settled + all actions + Restart awaits Phase 4
+    //    state-space reduction (MIP-0003 §8 decision 6).
+    let mut gw_world = World::tcp_without_endpoint_slice();
+    gw_world.kinds.retain(|k| *k != Kind::TcpRoute);
+    let mut settled_gw_fg =
+        settled_world_in(&h, gw_world, &[(gw_key(), gateway_object())], budget(1));
+    settled_gw_fg.allowed_actions = vec![UserAction::delete_foreground(gw_key())];
+    assert_converges(&check(
+        with_faults(settled_gw_fg, vec![Step::Restart]),
+        &h,
+        MAX_STATES,
+    ));
+}
+
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_converges_through_an_api_fault() {
+    assert_converges_through(
+        &Harness::new(),
+        &[
+            Step::Fault(ApiFault::ServerError),
+            Step::Fault(ApiFault::Throttled),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_converges_through_a_prune() {
+    let h = Harness::new();
+    let settled = settled_world(&h, &tcp_world_objects(), budget(1));
+    assert_converges(&check(
+        with_faults(settled, vec![Step::Prune]),
+        &h,
+        MAX_STATES,
+    ));
 }

@@ -2134,6 +2134,7 @@ pub(crate) async fn reconcile_gateway_with_template(
         addresses_changed || crate::esr_model::mutations::force_gateway_status_rewrite();
 
     let api: Api<Gateway> = Api::namespaced(ctx.client.clone(), namespace);
+    let mut status_stale = false;
     if attached_routes_changed || addresses_changed {
         log::info!(
             "Gateway {}/{}: patching status (attached_routes_changed={}, addresses_changed={})",
@@ -2149,11 +2150,14 @@ pub(crate) async fn reconcile_gateway_with_template(
         )
         .await
         {
-            Ok(_) => log::info!(
-                "Gateway {}/{}: status patched successfully",
-                namespace,
-                name
-            ),
+            Ok(updated) => {
+                ctx.store.note_status_written(&updated);
+                log::info!(
+                    "Gateway {}/{}: status patched successfully",
+                    namespace,
+                    name
+                );
+            }
             Err(e) => {
                 log::error!("Gateway {}/{}: status patch FAILED: {}", namespace, name, e);
                 return Err(e.into());
@@ -2174,11 +2178,17 @@ pub(crate) async fn reconcile_gateway_with_template(
         )
         .await
         {
-            Ok(_) => log::info!(
-                "Gateway {}/{}: status patched successfully",
-                namespace,
-                name
-            ),
+            Ok(Some(updated)) => {
+                ctx.store.note_status_written(&updated);
+                log::info!(
+                    "Gateway {}/{}: status patched successfully",
+                    namespace,
+                    name
+                );
+            }
+            Ok(None) => {
+                status_stale = ctx.store.note_status_unchanged(gw.as_ref());
+            }
             Err(e) => {
                 log::error!("Gateway {}/{}: status patch FAILED: {}", namespace, name, e);
                 return Err(e.into());
@@ -2190,6 +2200,7 @@ pub(crate) async fn reconcile_gateway_with_template(
             namespace,
             name
         );
+        status_stale = ctx.store.note_status_unchanged(gw.as_ref());
     }
 
     emit_policy_warning_events(&ctx.client, &audit.warning_events).await;
@@ -2200,7 +2211,9 @@ pub(crate) async fn reconcile_gateway_with_template(
     // see `triggers::gateways_for`. Two cases without an immediate Gateway event:
     // kube-proxy programming the ClusterIP (polls while withheld) and external
     // static IP contention (exponential backoff in addition to Service events).
-    if addresses_withheld {
+    if status_stale {
+        Ok(Action::requeue(std::time::Duration::ZERO))
+    } else if addresses_withheld {
         Ok(Action::requeue(ADDRESS_PROBE_INTERVAL))
     } else if let Some(delay) = deferred_requeue {
         Ok(Action::requeue(delay))
@@ -4701,7 +4714,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
     #[tokio::test]
     async fn reconcile_gateway_static_cluster_ip_retains_working_service_and_recovers() {
         use crate::gateway_types::{GatewayAddress, GatewaySpec, Listener};
-        use crate::store::{GatewayClassState, ServiceKey};
+        use crate::store::GatewayClassState;
         use kube::client::Body;
         use minkgw_types::BackendEndpoint;
         use std::sync::{Arc, Mutex};
@@ -4935,16 +4948,20 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 ..Default::default()
             },
         );
-        store.endpoints.insert(
-            ServiceKey {
-                namespace: "default".into(),
-                name: expected_svc_name.clone(),
-                port: 5353,
-            },
-            vec![BackendEndpoint {
-                address: "10.0.0.5".into(),
-                port: 5353,
-            }],
+        store.republish_service_endpoints("default", &expected_svc_name, Some("svc-uid-1"));
+        store.update_endpointslice(
+            "default",
+            "gw-eps-1",
+            &expected_svc_name,
+            Some("svc-uid-1".into()),
+            vec![],
+            std::collections::BTreeMap::from([(
+                5353,
+                vec![BackendEndpoint {
+                    address: "10.0.0.5".into(),
+                    port: 5353,
+                }],
+            )]),
         );
         let ctx = Arc::new(ReconcileContext {
             store: Arc::clone(&store),
@@ -5084,7 +5101,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
     async fn reconcile_gateway_restored_service_watch_events_preserve_uid_and_recover() {
         use crate::gateway_types::{GatewayAddress, GatewaySpec, GatewayStatus, Listener};
         use crate::reconcilers::provisioner::ServiceReplacementState;
-        use crate::store::{GatewayClassState, ServiceKey};
+        use crate::store::GatewayClassState;
         use kube::client::Body;
         use minkgw_types::BackendEndpoint;
         use std::sync::{Arc, Mutex};
@@ -5363,16 +5380,20 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             .store(1, std::sync::atomic::Ordering::Release);
         store.set_compiled_slice(&gw_key, 1);
         assert!(store.record_applied("dp-1", gw_key.clone(), 1));
-        store.endpoints.insert(
-            ServiceKey {
-                namespace: "infra".into(),
-                name: expected_svc_name.clone(),
-                port: 80,
-            },
-            vec![BackendEndpoint {
-                address: "10.0.0.5".into(),
-                port: 80,
-            }],
+        store.republish_service_endpoints("infra", &expected_svc_name, Some("svc-uid-1"));
+        store.update_endpointslice(
+            "infra",
+            "gw-eps-1",
+            &expected_svc_name,
+            Some("svc-uid-1".into()),
+            vec![],
+            std::collections::BTreeMap::from([(
+                80,
+                vec![BackendEndpoint {
+                    address: "10.0.0.5".into(),
+                    port: 80,
+                }],
+            )]),
         );
         let ctx = Arc::new(ReconcileContext {
             store: Arc::clone(&store),
@@ -5568,7 +5589,25 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             );
         }
 
-        // 4. Gen 3 drops denied port 82 while keeping 10.96.0.44 -> recovers immediately during backoff!
+        // 4. EndpointSlice for svc-uid-2 becomes ready, and Gen 3 drops denied
+        //    port 82 while keeping 10.96.0.44 -> replaces svc-uid-2 with svc-uid-3
+        //    immediately during backoff, while withholding status.addresses until
+        //    svc-uid-3's own watch & EndpointSlice are observed!
+        store.republish_service_endpoints("infra", &expected_svc_name, Some("svc-uid-2"));
+        store.update_endpointslice(
+            "infra",
+            "gw-eps-2",
+            &expected_svc_name,
+            Some("svc-uid-2".into()),
+            vec![],
+            std::collections::BTreeMap::from([(
+                80,
+                vec![BackendEndpoint {
+                    address: "10.0.0.5".into(),
+                    port: 80,
+                }],
+            )]),
+        );
         let act3 = reconcile_gateway_with_template(
             mk_gw(3, "10.96.0.44", &[80, 81], Some(gen2_status)),
             Arc::clone(&ctx),
@@ -5576,10 +5615,22 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         )
         .await
         .unwrap();
-        assert_eq!(act3, Action::await_change());
+        assert_eq!(
+            act3,
+            Action::requeue(Duration::from_secs(1)),
+            "svc-uid-3 must withhold status.addresses until its own Service UID and EndpointSlice are observed"
+        );
         assert!(store.service_replacements.is_empty());
         {
             let st = api_state.lock().unwrap();
+            assert_eq!(
+                st.live_svc
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/metadata/uid")
+                    .and_then(|v| v.as_str()),
+                Some("svc-uid-3")
+            );
             assert_eq!(
                 st.live_svc
                     .as_ref()
@@ -5588,6 +5639,44 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                     .and_then(|v| v.as_str()),
                 Some("10.96.0.44")
             );
+            assert!(
+                st.gw_status
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/addresses")
+                    .and_then(|a| a.as_array())
+                    .is_some_and(Vec::is_empty),
+                "svc-uid-2's slice must not advertise 10.96.0.44 for svc-uid-3"
+            );
+        }
+
+        // Once svc-uid-3 and its own EndpointSlice arrive, Gen 3 publishes 10.96.0.44.
+        let gen3_status = api_state.lock().unwrap().gw_status.clone();
+        store.republish_service_endpoints("infra", &expected_svc_name, Some("svc-uid-3"));
+        store.update_endpointslice(
+            "infra",
+            "gw-eps-3",
+            &expected_svc_name,
+            Some("svc-uid-3".into()),
+            vec![],
+            std::collections::BTreeMap::from([(
+                80,
+                vec![BackendEndpoint {
+                    address: "10.0.0.6".into(),
+                    port: 80,
+                }],
+            )]),
+        );
+        let act3_ready = reconcile_gateway_with_template(
+            mk_gw(3, "10.96.0.44", &[80, 81], gen3_status),
+            Arc::clone(&ctx),
+            &tpl,
+        )
+        .await
+        .unwrap();
+        assert_eq!(act3_ready, Action::await_change());
+        {
+            let st = api_state.lock().unwrap();
             assert_eq!(
                 st.gw_status
                     .as_ref()
@@ -5619,7 +5708,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
     async fn real_apiserver_static_cluster_ip_review_scenarios() {
         use crate::gateway_types::{GatewayInfrastructure, Listener};
         use crate::reconcilers::provisioner::{self, FIELD_MANAGER, SERVICE_CREATE_FIELD_MANAGER};
-        use crate::store::{GatewayClassState, ServiceKey};
+        use crate::store::GatewayClassState;
         use k8s_openapi::api::apps::v1::Deployment;
         use k8s_openapi::api::core::v1::Service;
         use kube::api::{DeleteParams, Patch, PatchParams, PostParams};
@@ -6092,33 +6181,41 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 .unwrap();
             let gw3_uid = gw3.metadata.uid.as_deref().unwrap().to_string();
             let svc3_name = provisioner::service_object_name("gw-swap", &gw3_uid);
-            store.endpoints.insert(
-                ServiceKey {
-                    namespace: ns.into(),
-                    name: svc3_name.clone(),
-                    port: 5353,
-                },
-                vec![BackendEndpoint {
-                    address: "10.0.0.5".into(),
-                    port: 5353,
-                }],
-            );
 
             let act_init = reconcile_gateway_with_template(Arc::new(gw3), Arc::clone(&ctx), &tpl)
                 .await
                 .unwrap();
-            assert_eq!(act_init, Action::await_change());
             assert_eq!(
-                svcs_api
-                    .get(&svc3_name)
-                    .await
-                    .unwrap()
-                    .spec
-                    .unwrap()
-                    .cluster_ip
-                    .as_deref(),
+                act_init,
+                Action::requeue(Duration::from_secs(1)),
+                "initial reconcile must withhold readiness until Service UID and EndpointSlice are observed"
+            );
+            let init_svc3 = svcs_api.get(&svc3_name).await.unwrap();
+            assert_eq!(
+                init_svc3.spec.as_ref().unwrap().cluster_ip.as_deref(),
                 Some("10.96.0.47")
             );
+            crate::reconcilers::service::reconcile_service_inner(&init_svc3, &store).unwrap();
+            store.update_endpointslice(
+                ns,
+                "gw-swap-eps",
+                &svc3_name,
+                init_svc3.metadata.uid.clone(),
+                vec![],
+                std::collections::BTreeMap::from([(
+                    5353,
+                    vec![BackendEndpoint {
+                        address: "10.0.0.5".into(),
+                        port: 5353,
+                    }],
+                )]),
+            );
+            let gw3_ready = gws_api.get("gw-swap").await.unwrap();
+            let act_init_ready =
+                reconcile_gateway_with_template(Arc::new(gw3_ready), Arc::clone(&ctx), &tpl)
+                    .await
+                    .unwrap();
+            assert_eq!(act_init_ready, Action::await_change());
 
             // Update Gateway to already-allocated 10.96.0.46.
             let gw3_gen2 = gws_api
@@ -6181,7 +6278,11 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 reconcile_gateway_with_template(Arc::new(live_gw3), Arc::clone(&ctx), &tpl)
                     .await
                     .unwrap();
-            assert_eq!(act_recovered, Action::await_change());
+            assert_eq!(
+                act_recovered,
+                Action::requeue(Duration::from_secs(1)),
+                "replacement Service must withhold readiness until its UID and EndpointSlice are observed"
+            );
             assert!(store.static_address_conflicts.is_empty());
 
             let recovered_svc3 = svcs_api.get(&svc3_name).await.unwrap();
@@ -6189,6 +6290,28 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 recovered_svc3.spec.as_ref().unwrap().cluster_ip.as_deref(),
                 Some("10.96.0.46")
             );
+            assert_ne!(recovered_svc3.metadata.uid, init_svc3.metadata.uid);
+            crate::reconcilers::service::reconcile_service_inner(&recovered_svc3, &store).unwrap();
+            store.update_endpointslice(
+                ns,
+                "gw-swap-eps-2",
+                &svc3_name,
+                recovered_svc3.metadata.uid.clone(),
+                vec![],
+                std::collections::BTreeMap::from([(
+                    5353,
+                    vec![BackendEndpoint {
+                        address: "10.0.0.6".into(),
+                        port: 5353,
+                    }],
+                )]),
+            );
+            let gw3_recovered = gws_api.get("gw-swap").await.unwrap();
+            let act_recovered_ready =
+                reconcile_gateway_with_template(Arc::new(gw3_recovered), Arc::clone(&ctx), &tpl)
+                    .await
+                    .unwrap();
+            assert_eq!(act_recovered_ready, Action::await_change());
 
             let dep3_name = provisioner::object_name("gw-swap", &gw3_uid);
             let _ = deps_api.delete(&dep3_name, &DeleteParams::default()).await;
