@@ -184,28 +184,11 @@ pub(crate) fn test_leader_config(identity: &str, with_pod_label: bool) -> Leader
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum StallMode {
-    None,
-    StallAllGets,
-    StallPutsAfter {
-        commit_delay: Duration,
-        response_delay: Duration,
-        stall_after_commits: usize,
-    },
-    DelayFirstPutThenStallAll {
-        commit_delay: Duration,
-        response_delay: Duration,
-    },
-}
-
 pub(crate) struct MockLeaseState {
     pub(crate) live: Option<serde_json::Value>,
     pub(crate) next_rv: u64,
     pub(crate) put_count: usize,
-    pub(crate) commit_count: usize,
     pub(crate) conflict_count: usize,
-    pub(crate) stall: StallMode,
     pub(crate) conflict_next_put: bool,
     pub(crate) put_status_override: Option<u16>,
     pub(crate) get_mode: Arc<AtomicU8>,
@@ -217,9 +200,7 @@ impl MockLeaseState {
             live: initial,
             next_rv: 10,
             put_count: 0,
-            commit_count: 0,
             conflict_count: 0,
-            stall: StallMode::None,
             conflict_next_put: false,
             put_status_override: None,
             get_mode: Arc::new(AtomicU8::new(0)),
@@ -259,13 +240,7 @@ pub(crate) fn mock_lease_client(state: Arc<Mutex<MockLeaseState>>) -> kube::Clie
                 == "/apis/coordination.k8s.io/v1/namespaces/minkgw-system/leases/minkgw-controller"
             {
                 if method == http::Method::GET {
-                    let (stall, get_mode) = {
-                        let guard = state.lock().unwrap();
-                        (guard.stall, guard.get_mode.load(Ordering::SeqCst))
-                    };
-                    if matches!(stall, StallMode::StallAllGets) {
-                        std::future::pending::<()>().await;
-                    }
+                    let get_mode = state.lock().unwrap().get_mode.load(Ordering::SeqCst);
                     match get_mode {
                         1 => {
                             return json_response(
@@ -288,10 +263,10 @@ pub(crate) fn mock_lease_client(state: Arc<Mutex<MockLeaseState>>) -> kube::Clie
                 if method == http::Method::PUT {
                     let bytes = req.into_body().collect_bytes().await.unwrap();
                     let mut obj: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                    let (stall, prior_commits, put_override) = {
+                    let put_override = {
                         let mut guard = state.lock().unwrap();
                         guard.put_count += 1;
-                        (guard.stall, guard.commit_count, guard.put_status_override)
+                        guard.put_status_override
                     };
 
                     if let Some(code) = put_override {
@@ -300,35 +275,6 @@ pub(crate) fn mock_lease_client(state: Arc<Mutex<MockLeaseState>>) -> kube::Clie
                             code,
                             &status_error(code, reason, "injected PUT error"),
                         );
-                    }
-
-                    let (commit_delay, response_delay) = match stall {
-                        StallMode::StallPutsAfter {
-                            commit_delay,
-                            response_delay,
-                            stall_after_commits,
-                        } => {
-                            if prior_commits >= stall_after_commits {
-                                std::future::pending::<()>().await;
-                                unreachable!()
-                            }
-                            (commit_delay, response_delay)
-                        }
-                        StallMode::DelayFirstPutThenStallAll {
-                            commit_delay,
-                            response_delay,
-                        } => {
-                            if prior_commits >= 1 {
-                                std::future::pending::<()>().await;
-                                unreachable!()
-                            }
-                            (commit_delay, response_delay)
-                        }
-                        _ => (Duration::ZERO, Duration::ZERO),
-                    };
-
-                    if !commit_delay.is_zero() {
-                        tokio::time::sleep(commit_delay).await;
                     }
 
                     let resp_obj = {
@@ -367,14 +313,10 @@ pub(crate) fn mock_lease_client(state: Arc<Mutex<MockLeaseState>>) -> kube::Clie
                         guard.next_rv += 1;
                         let next_rv = guard.next_rv.to_string();
                         obj["metadata"]["resourceVersion"] = serde_json::json!(next_rv);
-                        guard.commit_count += 1;
                         guard.live = Some(obj.clone());
                         obj
                     };
 
-                    if response_delay > commit_delay {
-                        tokio::time::sleep(response_delay - commit_delay).await;
-                    }
                     return json_response(200, &resp_obj);
                 }
             }
@@ -493,59 +435,25 @@ pub(crate) fn make_gw(ns: &str, name: &str) -> Arc<Gateway> {
     })
 }
 
-pub(crate) fn test_gateway_json() -> serde_json::Value {
-    serde_json::json!({
-        "apiVersion": "gateway.networking.k8s.io/v1",
-        "kind": "Gateway",
-        "metadata": {
-            "name": "gw",
-            "namespace": "default"
-        },
-        "spec": {
-            "gatewayClassName": "minkgw",
-            "listeners": []
-        }
-    })
-}
-
 pub(crate) struct ControllerPatchHarness {
     pub(crate) client: kube::Client,
     pub(crate) lease_requests: Arc<AtomicUsize>,
     pub(crate) events: Arc<Mutex<Vec<&'static str>>>,
-    pub(crate) patch_started_rx: oneshot::Receiver<()>,
-    pub(crate) patch_release_tx: watch::Sender<bool>,
 }
 
 pub(crate) fn build_controller_patch_harness() -> ControllerPatchHarness {
     let lease_requests = Arc::new(AtomicUsize::new(0));
     let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
-    let (patch_started_tx, patch_started_rx) = oneshot::channel::<()>();
-    let patch_started_slot = Arc::new(Mutex::new(Some(patch_started_tx)));
-    let (patch_release_tx, patch_release_rx) = watch::channel(false);
 
     let lease_req_srv = Arc::clone(&lease_requests);
     let events_srv = Arc::clone(&events);
-    let started_srv = Arc::clone(&patch_started_slot);
-    let release_srv = patch_release_rx;
 
     let svc = tower::service_fn(move |req: http::Request<Body>| {
         let lease_requests = Arc::clone(&lease_req_srv);
         let events = Arc::clone(&events_srv);
-        let patch_started = Arc::clone(&started_srv);
-        let mut patch_release = release_srv.clone();
         async move {
             let method = req.method().clone();
             let path = req.uri().path().to_string();
-
-            if path.contains("/gateways/") && path.ends_with("/status") {
-                events.lock().unwrap().push("patch_started");
-                if let Some(tx) = patch_started.lock().unwrap().take() {
-                    let _ = tx.send(());
-                }
-                let _ = patch_release.wait_for(|&released| released).await;
-                events.lock().unwrap().push("patch_completed");
-                return json_response(200, &test_gateway_json());
-            }
 
             if path.contains("/leases/") {
                 lease_requests.fetch_add(1, Ordering::SeqCst);
@@ -579,8 +487,6 @@ pub(crate) fn build_controller_patch_harness() -> ControllerPatchHarness {
         client: kube::Client::new(svc, "minkgw-system"),
         lease_requests,
         events,
-        patch_started_rx,
-        patch_release_tx,
     }
 }
 

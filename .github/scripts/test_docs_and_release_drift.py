@@ -500,12 +500,41 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
 
         cargo_config = tomllib.loads(self._read(".cargo", "config.toml"))
         coverage_alias = cargo_config.get("alias", {}).get("coverage", "")
+        coverage_report_alias = cargo_config.get("alias", {}).get("coverage-report", "")
         self.assertIn("llvm-cov --workspace", coverage_alias)
         self.assertIn("--fail-under-lines", coverage_alias)
+        cov_match = re.search(r"--ignore-filename-regex\s+(\S+)", coverage_alias)
+        rep_match = re.search(r"--ignore-filename-regex\s+(\S+)", coverage_report_alias)
+        self.assertIsNotNone(cov_match, "coverage alias must define --ignore-filename-regex")
+        self.assertIsNotNone(rep_match, "coverage-report alias must define --ignore-filename-regex")
+        cov_regex = cov_match.group(1)
+        self.assertEqual(
+            cov_regex,
+            rep_match.group(1),
+            "coverage and coverage-report aliases must share the same --ignore-filename-regex",
+        )
+        excluded_files = [
+            "crates/minkgw-controller/src/reconcilers/namespace.rs",
+            "crates/minkgw-controller/src/reconcilers/configmap.rs",
+            "crates/minkgw-controller/src/reconcilers/secret.rs",
+            "crates/minkgw-controller/src/reconcilers/reference_grant.rs",
+            "crates/minkgw-controller/src/leader_election/lease_protocol.rs",
+            "crates/minkgw-controller/src/test_support.rs",
+        ]
+        for rel in excluded_files:
+            self.assertTrue(pathlib.Path(REPO_ROOT, rel).is_file(), f"excluded file missing: {rel}")
+            self.assertRegex(rel, cov_regex, f"regex must exclude {rel}")
+        for rel in [
+            "crates/minkgw-controller/src/leader_election/mod.rs",
+            "crates/minkgw-controller/src/shutdown.rs",
+        ]:
+            self.assertTrue(pathlib.Path(REPO_ROOT, rel).is_file(), f"included file missing: {rel}")
+            self.assertNotRegex(rel, cov_regex, f"regex must NOT exclude {rel}")
 
         ci_checks = self._read(".github", "workflows", "ci-checks.yml")
         self._assert_contains(ci_checks, "tool: cargo-llvm-cov@0.9.2", "ci-checks.yml cargo-llvm-cov pin")
         self._assert_contains(ci_checks, "cargo coverage --locked ", "ci-checks.yml coverage command")
+        self._assert_contains(ci_checks, "cargo coverage-report --summary-only", "ci-checks.yml coverage report alias")
         self._assert_contains(ci_checks, "persist-credentials: false", "ci-checks.yml coverage credential isolation")
         self._assert_contains(ci_checks, "scripts/ci/check-coverage-report.sh", "ci-checks.yml report check script")
         self._assert_contains(ci_checks, "scripts/ci/publish-badges.sh", "ci-checks.yml publish-badges script")
