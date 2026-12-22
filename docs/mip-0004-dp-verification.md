@@ -68,7 +68,7 @@ For the third row add one Boolean `retry` to the key, initially false. Run a pas
 
 Extract one iteration of `run_l4_proxy`. Keep the decision to skip a pass, removal of obsolete handles, bind results and update of `last_cfg` in production code. Supply a real or scripted implementation of bind, task completion and abort. Drive the **same iteration** from the loop and from the test. A test that calls only `desired_l4_ports` cannot exercise the failing branch.
 
-Check the live set against a table of expected sockets supplied by the scenario. Include equal TCP and UDP port numbers, port zero, and TCP ports 8081 and 9090 reserved for health and metrics. Exercise a publication that removes a port while a retry is outstanding. Model delayed socket release separately and replay the original trace with a loopback socket held by the test, then released without another publication.
+Check the live set against a table of expected sockets supplied by the scenario. Exercise equal TCP and UDP port numbers and port zero. Test the raw port filters separately from the controller's admission decision in Section 4.1. Remove a port while a retry is outstanding. Replay the original trace with a loopback socket held by the test, then released without another publication.
 
 If reproduced, add the regression test and implement the third row of Section 2.1. Accumulate failures across both TCP and UDP in a local flag, then replace `retry` once at the end of the pass. On retry, read the latest desired sets. A removed port must never be rebound from a saved failure list. This keeps the one-second interval and avoids rebuilding both port sets on healthy, unchanged ticks.
 
@@ -84,9 +84,13 @@ As a separate model check, start the manager empty as in Section 2.1. Allow up t
 
 ## 3. How the checks work
 
-Add `crates/minkgw-model-check` as a fifth [workspace](../Cargo.toml) member with `publish = false` and `version.workspace = true`. The controller and both dataplane crates take it only as a path dev-dependency. Neither binary links it in production. The controller's [`esr_model`](../crates/minkgw-controller/src/lib.rs) is private to its test build, so extract the reusable routines from its [checker](../crates/minkgw-controller/src/esr_model/checker.rs) into the library. Leave the Kubernetes scheduler, API server and fresh-cluster oracle in the controller.
+Add `crates/minkgw-model-check` as a fifth [workspace](../Cargo.toml) member with `publish = false` and `version.workspace = true`. The controller and both dataplane crates take it only as a path dev-dependency. Neither binary links it in production. Use the [controller checker at `6f2ac56`](https://github.com/minkgw/minkgw/blob/6f2ac56bb7d5afa2074065e158c806c90cdff866/crates/minkgw-controller/src/esr_model/checker.rs#L284-L489) as the baseline for the extraction.
 
-Share the graph representation, strongly connected components (SCCs), shortest paths and cycle witnesses. Parameterize edge effects by `E` and accept `forbidden_at_rest: Fn(&E) -> bool`. The controller adapter keeps its string observables and oracle, uses the existing `mutated_server` bit as its predicate result and retains its verdicts and diagnostics. The listener adapter flags a bind or abort at rest. Section 3.2 defines its progress check separately.
+- **Shared library.** Move the graph types (`CheckGraph<E>`, `CheckNode<E>` and `CheckEdge<E>`), strongly connected component (SCC) and shortest path routines, and helpers that return indexed paths and cycles. Preserve node IDs, outgoing edge order, labels, system and timer flags, and `sleep_blocked`. Parameterize effects by `E` and take `forbidden_at_rest: Fn(&E) -> bool`. Return `(source node, outgoing edge index)` pairs for each path or cycle. Two edges with the same label can replay different steps.
+- **Controller.** Keep `check_abstract_graph_with_properties`, its observable, oracle and resting-property callbacks, and its `(resting, outcome, witnesses)` result in the controller. Preserve `BadWitness` variants for cycles, writes, observable drift and resting violations. Use `mutated_server` as the Boolean effect with `forbidden_at_rest = |changed| *changed`. Keep the [explorer](../crates/minkgw-controller/src/esr_model/explorer.rs), sleep-set reduction, Kubernetes simulation, fresh-cluster comparisons, graph conversion and [full-model replay](https://github.com/minkgw/minkgw/blob/6f2ac56bb7d5afa2074065e158c806c90cdff866/crates/minkgw-controller/src/esr_model/checker.rs#L565-L634) there. Preserve the rule that a closed component containing any `sleep_blocked` node is skipped in the resting check. A pruned branch gives no evidence of rest.
+- **Dataplane.** Start with unreduced searches and `sleep_blocked = false` throughout. Flag binds and aborts at rest and use the progress rule in Section 3.2. Never count a pruned state as a terminal state in a complete search.
+
+Before moving code, save controller outcomes, resting counts and witnesses. After extraction, compare them against the corresponding baseline for each reduction mode and replay every reported violation against the full model. Include a blocked component, a failing resting property and two equally labelled edges where only the second causes a violation.
 
 Gate each `dp_model` module and its private hooks with `#[cfg(all(test, not(coverage)))]`, matching the controller. Use `#![cfg(not(coverage))]` at the helper library root to exclude its graph checks from coverage too. Add `unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }` under `[lints.rust]` in both dataplane manifests and the helper, following the [controller manifest](../crates/minkgw-controller/Cargo.toml). The normal serial test job runs these checks. Ordinary regression tests stay in [coverage](../.cargo/config.toml) with the existing 85% line gate.
 
@@ -125,13 +129,13 @@ For the running manager, let `good` mean that the live sockets equal the expecte
 
 Use a dataplane-specific verdict over the shared graph routines. Check every cyclic system SCC, including singletons with a self-loop. A bad member gives a counterexample. Print a path to that member and a cycle through it. Also fail a bad terminal state or a resting cycle with forbidden socket effects. A timer self-loop with the correct live set and no socket changes is legal.
 
-The controller already [rejects cycles with an exit in check 1A](https://github.com/minkgw/minkgw/blob/e260cc0c5a2659cf716e422456f310d29c5c2384/crates/minkgw-controller/src/esr_model/checker.rs#L239-L266). Its later check of closed components serves a different purpose. The listener graph in Section 2.1 has one system successor per state, so every cycle is closed. Test branching graphs separately. A repeatable bad retry loop with an exit fails. A loop of good states with a harmless exit and no forbidden effects satisfies the listener property, even though the controller's termination rule would reject it.
+The controller already [rejects cycles with an exit in check 1A](https://github.com/minkgw/minkgw/blob/6f2ac56bb7d5afa2074065e158c806c90cdff866/crates/minkgw-controller/src/esr_model/checker.rs#L328-L357). Its later check of closed components serves a different purpose. The listener graph in Section 2.1 has one system successor per state, so every cycle is closed. Test branching graphs separately. A repeatable bad retry loop with an exit fails. A loop of good states with a harmless exit and no forbidden effects satisfies the listener property, even though the controller's termination rule would reject it.
 
 For requests, check completion only when every outstanding wait has a scripted completion, cancellation or finite deadline and each ready worker is scheduled. Encode those assumptions as a bounded schedule, for example one turn per ready worker per round in every possible order. An unbounded peer stall with no deadline carries no completion claim.
 
 ### 3.3 Independent expectations
 
-Compare a settled routing table with a fresh install of the last accepted slice to catch leftover entries. Compare **only** history-independent fields. Round-robin positions, active ejections, existing UDP sessions, held snapshots and the disconnect timestamp have their own history-dependent rules. A clean install also runs the same compiler-facing code, so hand-written expectations for listener selection, namespace, policy and effects are still required.
+Compare the settled routing table and the active frontend certificate set with a fresh install of the last applied slice. An empty certificate set is a valid result. Compare synthetic certificate identities, host mappings and default selection, treating a generated bootstrap certificate as a distinct role. Keep history-dependent checks for round-robin positions (Section 4.5), active ejections and UDP sessions (Section 5), held snapshots and disconnect times. Both installs use the same builder, so fixtures must also specify expected listeners, namespaces, policy and effects independently.
 
 ## 4. Receiver and request properties
 
@@ -156,11 +160,17 @@ Use [`Readiness::is_ready_at`](../crates/minkgw-dataplane-core/src/readiness.rs)
 
 #### Phase 2 property — acknowledged listeners eventually bind
 
-An ACK reports installation and the supported policy digests. The receiver can send `ReportApplied` before the first bind. At [startup](../crates/minkgw-dataplane-core/src/bootstrap.rs), the listener manager starts only after `mark_configured`. The pod can therefore be ready and the controller's [fingerprint check](../crates/minkgw-controller/src/store.rs) for `Programmed` can pass while a port is missing. This proposal permits that transient gap and keeps the existing ACK timing.
+An ACK reports installation and the supported policy digests. The receiver can send `ReportApplied` before the first bind. At [startup](../crates/minkgw-dataplane-core/src/bootstrap.rs), the listener manager starts only after `mark_configured`. The pod can therefore be ready and the controller's [fingerprint check](../crates/minkgw-controller/src/store.rs) for `Programmed` can pass while a port is missing. This proposal permits that transient gap for socket binding. Section 4.2 specifies a separate condition for certificate removal.
 
 For each nonzero fingerprint F in a report or reconnect request, take the expected `(transport, port)` pairs from the fixture for F. Schedule each enabled startup poll or listener tick independently of any pending report RPC. While F remains installed and the listener manager is running, **the live listener set must eventually equal F's expected set and stay equal** under Section 3.2. A newer installation supersedes the old obligation. In the running phase, Phase 1 applies to every installed snapshot, including one whose ACK is withheld.
 
 Require a trace that acknowledges F, becomes ready, fails the first bind on TCP 8000 and then frees the port without a new config. The next fault-free pass must bind it. A permanently missing listener fails even if readiness and the ACK stay unchanged. Repeat with a lost report and F advertised on reconnect.
+
+#### Reserved listener ports
+
+Check [listener conditions](../crates/minkgw-controller/src/reconcilers/gateway.rs), compiled listeners, [Service ports](../crates/minkgw-controller/src/reconcilers/provisioner.rs) and bound sockets against the same Gateway fixture. Today the Service omits 8081 and 9090 for both transports. The raw TCP filter also excludes them, but the UDP filter admits them. Deriving expectations from either filter can hide a listener that shows `Programmed=True` yet cannot receive Service traffic.
+
+Reserve both numbers for the pod across TCP and UDP. Pair each reserved listener with a valid sibling on 8000. Include HTTP, HTTPS, TLS, TCP and UDP in separate fixtures. For each reserved port, require the controller to set `Accepted=False` with reason [`PortUnavailable`](https://github.com/kubernetes-sigs/gateway-api/blob/v1.7.1/apis/v1/gateway_types.go#L1718-L1724) and `Programmed=False` on that listener. Omit it from the compiled slice and Service, including when a fail-closed auth rule would otherwise keep an unaccepted listener in the slice. An ACK for the valid sibling must never promote the rejected one. Only the sibling should acquire a Gateway socket. Check the health and metrics endpoints separately.
 
 #### Startup gate
 
@@ -180,25 +190,44 @@ Pause request R after [`ProxyService::handle`](../crates/minkgw-dataplane/src/ra
 
 `apply_config` publishes certificate material conditionally, then the separate LB map, HTTP `ProxySnapshot` and `L4Config` through distinct stores. Allow a reader between stores in the publication scenario. Record which generation each reader actually loaded. The single-snapshot assertion covers HTTP request maps. A prior TLS handshake, a raw TCP lookup and the listener manager each have their own observation point. Check their settled results independently and make no global atomic cutover claim.
 
+#### Removing the last frontend certificate
+
+Start with HTTPS and one configured certificate C. Verify that a new handshake serves C. Apply a supported update that removes the last certificate after Secret deletion or ReferenceGrant withdrawal. Keep the port and hostname fixed. Compare the active certificate set with a cold install of that same update. The configured set is empty, and the retained listener uses the same bootstrap fallback policy.
+
+[MIP-0002](mip-0002-ca.md) describes two places that skip empty sets. Propagate intentional removal through both `apply_config` and [`start_tls_cert_hot_reload`](../crates/minkgw-dataplane-core/src/tls.rs). Distinguish it from a failed parse. Handle the empty set at [bootstrap](../crates/minkgw-dataplane-core/src/bootstrap.rs) too. Replace the exact, wildcard and default mappings, including any fallback to C.
+
+Require retirement of C before reporting or advertising the new fingerprint. Delay the reload and check this order explicitly. Bound the wait so withholding the ACK forever cannot pass. At ACK and again after all reload work settles, perform fresh, non-resumed handshakes for the old hostname and with no SNI. Neither may serve C. Existing connections are outside this assertion.
+
 ### 4.3 From a plan to observable effects
 
-Exercise [`resolve_listener` and `plan_request_with_listener`](../crates/minkgw-dataplane-core/src/plan.rs) using `RequestFacts`. Run the same fixtures against the core's `http::HeaderMap` and the Rama `RequestHeaders` and `HeaderSink` implementations. Capture ordered calls at the auth client, mirror dispatcher and upstream send boundary. Include status, target, relevant header values, body chunks and trailers in the expected trace.
+Exercise [`resolve_listener` and `plan_request_with_listener`](../crates/minkgw-dataplane-core/src/plan.rs) using `RequestFacts`. Run the same fixtures against the core's `http::HeaderMap` and the Rama `RequestHeaders` and `HeaderSink` implementations. Capture ordered calls at the auth client, mirror dispatcher and upstream send boundary. Include status, target, relevant header values, body chunks and trailers in the expected trace. Track proxy attempts and complete requests observed by each backend separately. A send can fail before a peer receives it.
 
 | Scenario | Required observation |
 |---|---|
 | Exact and wildcard listeners on one port | The most specific claiming listener wins. A route miss cannot fall through to a different listener. A misdirected TLS request returns 421 before auth. |
 | Pre-routing auth mutates a routing header | The route match sees the updated header within the original listener. A denial ends the chain. |
 | Route auth with a mirror or redirect | No primary send or deferred mirror occurs before an allow. A denial suppresses both and cannot emit a successful redirect. Cover CORS preflight separately. |
-| Two namespaces contain the same Service name and port | A qualified backend selects only its own pool and TLS entry. An invalid backend TLS entry yields the configured error path without a plaintext attempt. |
-| Retry after connect failure, reset or selected response status | At most `1 + max_retries` sends. Streaming bodies get one attempt. Retrying a reset requires an idempotent method. Replay buffered bytes and trailers exactly. |
+| Two namespaces contain the same Service name and port | For HTTP, select only the qualified pool and TLS entry. An invalid backend TLS entry yields the configured error path without a plaintext attempt. Check TCPRoute and UDPRoute against both group orders in Section 4.5. |
+| Retry after connect failure, reset or selected response status | At most `1 + max_retries` attempts. Require the scripted retry to reach the healthy backend. Streaming bodies get one attempt. Retrying a reset requires an idempotent method. Replay buffered bytes and trailers exactly. |
 | Slow authorization, retry and slow response body | The post-routing request deadline is shared. `attempt_timeout` takes the tighter remaining limit and expires at equality. Receiving headers does not grant a fresh body budget. |
+
+#### Retry while a response body is in flight
+
+Use one HTTP/1 endpoint, `max_retries = 1`, `retry_codes = [503]` and a deadline long enough for both attempts. Run once with GET and once with a small buffered POST. Let the backend read the whole request and send 503 with `Content-Length: 65536` and only the first part of the body. Hold the rest while accepting a new connection. Require exactly two requests at the backend with identical method, target and payload. Reply to the second with 200 and a distinctive body. Require that status and the complete body at the client. A local second attempt ending in 502 fails. Section 5.2 checks the discarded response's lease.
+
+#### Mirror payloads
+
+Require a sampled mirror to carry the same body bytes as the primary. Today `fire_mirrors` passes headers alone and the [mirror writer](../crates/minkgw-dataplane-core/src/router.rs) can forward `Content-Length` without the payload. Keep the selection and auth checkpoints. Hand off one mirror per selected target before the first primary attempt, then let the adapter feed the body once, even on a primary retry. Share buffered bytes or copy streaming chunks through a bounded queue. A stalled mirror must never stall the primary. Cancel the mirror on overflow and record the failure.
+
+Use a healthy mirror and 100% sampling. Send a five-byte POST, then repeat with a chunked body. Test immediate selection and selection after route auth. At both peers, parse the wire framing and compare the complete decoded payload with the fixture. Check the length when present, the terminating chunk for chunked encoding and any promised trailers. Fail on a missing request or premature EOF even when dispatch was recorded. Keep the denied case at zero sends.
 
 ### 4.4 One clock for deadlines
 
 Use Tokio's monotonic clock for decisions driven by Tokio timers. Preserve existing `std::time::Instant` arguments by reading `tokio::time::Instant::now().into_std()` at the decision sites. Keep the existing `from_std` conversions at `timeout_at`. This needs no clock trait on the hot path.
 
 - Use that read for request and attempt deadlines in `proxy.rs`, [auth deadlines and channel age](../crates/minkgw-dataplane-core/src/ext_authz.rs), ejection records, idle connection age and UDP activity. Replace `std::time::Instant::elapsed()` in those decisions with the difference from the same Tokio clock. Pass the resulting instant into `attempt_timeout`, which already takes `now`.
-- For raw TCP, initialize `start` in [`copy_bidirectional_idle`](../crates/minkgw-dataplane-core/src/l4_proxy.rs) from the same clock. In both `pump` directions use `now.saturating_duration_since(start)` to record shared activity in milliseconds and to compute time since that activity when a read times out. With time paused, complete a write in one direction just before the other direction's timeout. The quiet direction's first wake must leave the session open. With both directions then quiet, require `TimedOut` on the first timeout wake where `since_last >= idle`.
+- For raw TCP, initialize `start` in [`copy_bidirectional_idle`](../crates/minkgw-dataplane-core/src/l4_proxy.rs) from the same clock. In both `pump` directions use `now.saturating_duration_since(start)` to record shared activity in milliseconds and to compute time since that activity when a read or write times out. With time paused, complete a write in one direction just before the other direction's timeout. The quiet direction's first wake must leave the session open. With both directions then quiet, require `TimedOut` on the first timeout wake where `since_last >= idle`.
+- Add a half-closed TCP case with one pump finished and the other blocked writing to a scripted sink. Apply the same idle deadline to pending writes. On each successful partial write, advance the offset and refresh shared activity. A wake must never resend a written prefix. With no further progress, require `TimedOut` from `copy_bidirectional_idle`, session teardown and release of the connection permit. In a control run resume writes before expiry and compare the full byte stream.
 - Outside the runtime, pass explicit timestamps to synchronous decisions such as the startup gate, `mark_disconnected_at` and `is_ready_at`. Keep wall time separate. Supply `SystemTime` to the receiver's timestamp writes (including a `mark_configured_at` helper) and to `build_check_request` in `ext_authz.rs`. Production reads the wall clock. Tests use a fixed epoch plus logical elapsed time, checking both `last_config_time` in Unix seconds and `CheckRequest.attributes.request.time` in the captured auth trace. Exclude logging and latency measurements from replay equality.
 - Add `tokio = { workspace = true, features = ["test-util"] }` under `[dev-dependencies]` in [the adapter](../crates/minkgw-dataplane/Cargo.toml), as in [core](../crates/minkgw-dataplane-core/Cargo.toml). Verify the adapter package alone so another member cannot mask a missing feature.
 
@@ -210,7 +239,19 @@ The adapter builds core as a regular dependency, so it cannot use the [router's 
 
 The production provider returns the worker's current counter before a wrapping increment and draws random rolls on demand. Core still computes the weighted interval and calls `should_mirror_with_roll` for fractional samples. Consume no counter value for empty or zero-total lists and no roll for deterministic sampling. The adapter fixture supplies scripted positions and rolls at these same call sites. Include the script cursors in the state key and reject unexpected draws. Record dispatches before spawning mirror tasks.
 
-Replay each script twice on the same worker with fresh fixtures. With weights `[1, 1]`, position 1 must select the second backend. A 50% mirror must dispatch at 0.25 and skip at 0.50. For the sampled request, expect mirror dispatch then primary send. With route auth, require an allow first, followed by those same two calls. A denial consumes no deferred roll and suppresses both sends. Compare the selected backend, consumed choices and ordered effects across runs. Also enumerate interval boundaries and a zero-weight entry.
+Replay each script twice on the same worker with fresh fixtures. With weights `[1, 1]`, position 1 must select the second backend. A 50% mirror must dispatch at 0.25 and skip at 0.50. For the sampled request, expect mirror dispatch then primary send. With route auth, require an allow first, followed by those same two calls. A denial consumes no deferred roll and suppresses both sends. Compare the selected backend, consumed choices and ordered effects across runs. Also enumerate interval boundaries and require `[0, 1]` to select only the second backend.
+
+[Gateway API v1.7.1](https://github.com/kubernetes-sigs/gateway-api/blob/v1.7.1/apis/v1/shared_types.go#L316-L325) assigns no traffic to a zero-weight backend. Test `[0]` and `[0, 0]` on an otherwise valid HTTP route, with a usable default backend to expose accidental fallback. For a non-empty zero-total list, require HTTP 500 after any required auth allows, no primary send and no counter advance. The status is a proposed minkgw choice. Today `select_weighted_backend` returns the first entry. Keep this outcome distinct from an empty list. Returning `None` alone would make the planner fall back to the ordinary route backend.
+
+### 4.5 TCP and UDP backend selection
+
+**Namespace.** Carry `WeightedBackend.service_namespace` from [the existing wire type](../proto/minkgw/v1/config.proto) through `l4_targets` into `L4Backend`. Use `resolve_namespaced_backend` with the same `L4Config` that supplied the target in both the TCP path and [new UDP sessions](../crates/minkgw-dataplane-core/src/udp_proxy.rs). Pass that snapshot into UDP resolution. A qualified miss must fail closed even if the namespaced map is empty. Restrict the helper's name-only fallback to explicitly unqualified fixtures.
+
+Give `a/db` and `b/db` the same port and distinct peers. Route to each in turn and reverse the order of the backend groups. Check the selected pool and which peer actually receives traffic for a new TCP connection and a new UDP session. Then remove the requested group while leaving the other one healthy. Expect no upstream connection or datagram.
+
+**Weighted position.** Today `l4_targets` rebuilds each target with its counter at zero. Preserve the counter across applies when the Gateway, listener name, transport, port and ordered list of `(namespace, Service, port, weight)` tuples are unchanged. Retain this identity alongside the target. Reuse the target `Arc` and resolve endpoints from the current snapshot. A changed list starts at position zero. TCP and UDP have independent counters.
+
+For each transport, start at zero with weights `[1, 1]`. Open four sequential TCP connections or four new UDP sessions. Publish an unrelated HTTP change between each pair of selections. Require `A, B, A, B` with and without the updates. An extra datagram on a live session between selections keeps its backend and consumes no position. Also check a weight change and a zero-total list, for which `L4RouteTarget::select` returns `None`.
 
 ## 5. Concurrent workers and connection lifetimes
 
@@ -235,6 +276,15 @@ Also start `put` at 1,024 with exactly one expired entry. Pause A after its swee
 
 If confirmed, try a per-pool conditional disable and a permit reserved before inserting an idle connection. Use the same atomic reservation on the fast path and after either eviction path. Pause A before that reservation in the two eviction tests. If B wins the slot, A must drop the return or evict and retry the reservation. Check permit release on rejection, checkout, sweep and eviction. Keep checkpoints outside any new critical section and rerun the tests. Benchmark contention before choosing a fix. For a small extracted synchronization primitive, a [Loom](https://docs.rs/loom/) test can explore memory orderings using its instrumented primitives. The barrier tests alone cover selected schedules.
 
+#### Ejection across pools
+
+Keep the fixed-membership race above. Also run two sequential cases with a single `Outliers` instance. It currently indexes records by address while each pool owns its enable flags. Scope active ejections and their timers to a pool instance and address. Reusing the same pool preserves its ejection. A replacement pool has independent flags.
+
+1. In pool P with endpoints A and B, report a connect failure on A. Verify that only B can be selected. Publish a changed set A, B, C and observe a distinct pool Q. Before P's ejection expires, fail A again in Q. Require a new ejection in Q and selection only from B and C.
+2. Give two Services separate pools that share address A, each with another ready endpoint. Eject A in one pool. A must remain eligible in the other until its own failure, which must eject it there too.
+
+In each case, stagger the failures and arm both timers. At the first expiry, A must still be disabled in the second pool. At its own expiry, A becomes eligible there. Check pool identity, `ready` and actual selections at each step.
+
 ### 5.2 Replay against Rama without vendoring
 
 Extend the existing `TestIo` in [`rama/client.rs`](../crates/minkgw-dataplane/src/rama/client.rs). It already wraps `tokio::io::duplex` and implements `AsyncRead`, `AsyncWrite` and `ExtensionsRef`. Split the dial from the handshake so the production [HTTP/1][h1] and [HTTP/2][h2] builders and connection drivers can run over this stream. Use a `Send + Unpin + 'static` wrapper for both. Script the peer to split writes, hold a read, send trailers, close or reset. Drive two exchanges with distinct payloads so the test can detect a response delivered to the wrong request.
@@ -242,10 +292,18 @@ Extend the existing `TestIo` in [`rama/client.rs`](../crates/minkgw-dataplane/sr
 | Boundary | Assertion |
 |---|---|
 | Response headers, body pending, end of stream, body error or early drop | [`GuardedBody`][guard] holds the lease while pending and releases it exactly once on completion, error or drop. Check whether the connection may be reused separately. |
-| Cancel a send after request headers and before response headers | HTTP/1 closes the connection. HTTP/2 resets only the cancelled stream. Require the same-connection trace below. |
-| Drop a partially read HTTP/1 body, then issue another request | Observe the next exchange on the wire. It must never consume the previous response's remaining bytes. Allow a fresh connection. |
+| Cancel a send after request headers and before response headers | HTTP/1 must retire the connection and pass the immediate follow-up test below. HTTP/2 resets only the cancelled stream. |
+| Drop a partially read HTTP/1 body | Exclude the connection from the idle pool immediately. Require a successful next exchange with no bytes from the first response. |
 | Upgrade or change target | A successful upgrade transfers ownership to the byte streams. Reuse requires the same `(addr, tls, tls_key, h2)` and a usable sender. HTTP/2 connections never enter the HTTP/1 idle queues. |
-| [Drain](../crates/minkgw-dataplane/src/rama/serve.rs) | After cancellation, the handoff loop must exit even with an open, empty input channel. In-flight work may finish within the drain limit. An idle keep-alive must not pin shutdown. Test the timeout path too. |
+| [Drain](../crates/minkgw-dataplane/src/rama/serve.rs) | After cancellation, the handoff loop exits even with an open, empty input channel. An idle keep-alive cannot pin shutdown. Active sessions get the window in Section 5.3. |
+
+#### HTTP/1 abandonment and the next exchange
+
+Use a current-thread runtime, an empty pool and one target. Cancel a pending send after the peer sees the request. In a separate run, deliver response headers and a body prefix, hold the remainder and drop the partially read body. In both cases check `idle_total == 0` and no idle entry for the abandoned connection. **Immediately poll a second send to that target with retries disabled.** Do this in the same task without yielding, sleeping or waiting for the old driver to close. Require a fresh dial, exactly one follow-up request at the peer and its complete, distinct 200 response. Verify the old connection closes separately.
+
+Today HTTP/1 leases start reusable, so `Lease::drop` can return a connection before its driver records closure. Initialize `reusable` to false. Have the response body mark it true only on clean end of stream, including an already complete empty body, before releasing the lease. Keep upgrades, cancellation, errors and early drops ineligible. As a control, fully consume an ordinary keep-alive response and require one idle entry and reuse on the next request. Apply the same rule to the discarded 503 in Section 4.3.
+
+#### HTTP/2 cancellation on a shared connection
 
 Two `Upstream::send` calls to one target can dial twice. `h2_pick` requests a dial until the set reaches 32 connections, then rotates through them. Extract the part of `send` after lease acquisition and drive it with two HTTP/2 leases sharing one `Arc<Conn>` from a single `TestIo` handshake. Set `reusable = false` on both as in the HTTP/2 lease path. Each send clones the shared sender.
 
@@ -256,6 +314,14 @@ Two `Upstream::send` calls to one target can dial twice. `h2_pick` requests a di
 Keep a loopback test for real socket handoff, ALPN and shutdown. [Rama's executor][exec] spawns Tokio tasks. A scripted peer controls wire events but leaves internal task scheduling to Tokio. Record these runs as integration tests.
 
 For [UDP](../crates/minkgw-dataplane-core/src/udp_proxy.rs), use two peers and a session cap of one. A live peer keeps its chosen backend across a reload. Traffic in either direction refreshes activity. A dead or expired session releases its slot on reap, and the next new session uses the current config.
+
+### 5.3 Drain active sessions together
+
+Apply the [MIP-0001 drain window](mip-0001-ha.md) to established TCP, upgraded WebSocket and UDP sessions. The listener manager currently runs on a separate thread and [upgrade copying](../crates/minkgw-dataplane/src/rama/proxy.rs) uses a plain spawn. Include these sessions in the [shutdown guard](../crates/minkgw-dataplane/src/rama/mod.rs) lifetime. Register before handing off work and transfer ownership through the upgrade. Signal the listener thread when drain starts. Stop new connections and UDP peers, including on later reconciliation ticks. Keep the UDP socket and reply pumps for existing peers until reap or the shared deadline.
+
+Run a subprocess test for each protocol alone, then with all three and a shorter HTTP request. Confirm bidirectional traffic before SIGTERM. Require readiness to go false, reject new work and exchange another payload on every established session after the short request finishes. In the single-session cases exchange it after drain starts. Finishing HTTP must never end a longer session.
+
+Close TCP and WebSocket normally and let UDP expire using an idle period longer than the short HTTP request but short enough for expiry and reap within the drain window. Require exit status 0 after the last guard drops. Repeat with one session kept active through `MINKGW_DRAIN_SECONDS`. Expect the process to close its sockets and exit with status 1 at the shared deadline. Allow bounded scheduling slack and fail any early exit.
 
 ## 6. How much Rama to vendor
 
@@ -294,14 +360,14 @@ Land each phase independently. The following bounds and time budgets are propose
 | Phase | First scenarios | Evidence required to advance |
 |---|---|---|
 | 1. Listener recovery | The two-socket world in Section 2 and a real bind failure | Reproduce the failure or explain any difference from the model. Check the retry flag across removal and partial success. In the deep tier, rebind on the first tick after release. Restoring the faulty skip condition must produce the missing-port trace. |
-| 2. Config and readiness | Two fingerprints, a legacy message, up to three deliveries, one reconnect, one delayed or failed report, one failed bind and one drain across focused scenarios | Both rollback traces pass. A repeated unsupported-auth message catches a comparison against the advertised identity. With unsupported auth, a cold pod times out without binding and a warm pod follows the new ports. Exercise both orders of the report reply and the first poll past the startup deadline. An acknowledged listener recovers without a new publication, including after reconnect. |
-| 3. Request effects | Two snapshots, two requests, two backends, one mirror, one retry and one cancellation, split into focused scenarios | Reload during auth, denial, retry and deadline boundaries all have witnesses. Replay weighted and fractional mirror choices twice on one worker. Moving a deferred mirror ahead of auth fails the trace check. |
-| 4. Worker and transport tests | Two-worker schedules including both eviction paths, two HTTP/2 streams on one connection, one UDP session and drain | Report Rust reproductions separately from model results. Check the idle cap, guard release, stream reset and sibling completion without a redial. |
+| 2. Config and readiness | Two fingerprints, a legacy message, up to three deliveries, one reconnect, one delayed or failed report, one failed bind and one drain across focused scenarios | Require both rollback traces, repeated unsupported auth, cold and warm startup and both orders of the reply and the first poll past the deadline. Reject reserved listeners, recover valid ones without another publication even after reconnect, and clear the last certificate. |
+| 3. Request effects and L4 selection | Two HTTP snapshots and requests, two backends, one mirror, one retry and one cancellation. Separately, four L4 selections per transport with three intervening updates. | Check reload during auth, denial, retry delivery, mirror bytes, deadline boundaries, namespace isolation and weighted position. Replay choices twice on one worker. Catch premature mirror dispatch and all-zero forwarding. |
+| 4. Worker and transport tests | Two workers, two pools, both eviction paths, two HTTP/2 streams on one connection, TCP, WebSocket and UDP drain | Verify ejection after reload, the idle cap, immediate HTTP/1 follow-up, stream reset and sibling completion without redial, and normal and timed-out drain. Report Rust reproductions separately from model results. |
 | 5. Optional protocol internals | One private property with a documented reason public replay cannot observe it | Reproducible pinned source, an independent oracle, passing boundary vectors and a comparison with the registry build. |
 
 **Fast tier.** Run the smallest complete worlds, checker tests and deliberate mutations in the normal serial workspace test job. Target under 30 seconds of added wall time for the dataplane checks combined. Require deterministic replay and complete searches within the declared bounds. Preserve the controller's checker tests and exact outcomes. Test the dataplane verdict on a correct timer loop, a missing listener with a self-loop, both good and bad loops with exits and a bad effect that leads to an already visited state.
 
-**Deep tier.** Run larger budgets, the bounded release delays in Section 2.3, simultaneous faults, worker schedules and protocol replays in a separate scheduled or manually triggered job. Start advisory. Publish the commit, scenario, bounds, states, edges, runtime and verdict. Keep any optional model-checking toolchain out of normal builds.
+**Deep tier.** Add a separate `.github/workflows/dp-deep.yml` with a nightly schedule and `workflow_dispatch`. Leave [`esr-deep.yml`](../.github/workflows/esr-deep.yml) scoped to the controller. Run the two dataplane packages separately with `cargo test --locked --release -p <package> -- dp_model:: --ignored --nocapture --test-threads=1`. Start advisory. Cover larger budgets, the bounded release delays in Section 2.3, simultaneous faults, worker schedules and protocol replays. Publish the commit, scenario, bounds, states, edges, runtime and verdict. Keep any optional model-checking toolchain out of normal builds.
 
 **Failure handling.** Distinguish a counterexample from an incomplete search. A state cap, timeout or divergent replay fails a required check as `INCONCLUSIVE`. Print a replayable sequence of synthetic IDs and events, excluding credential material, real request bodies and user headers. Minimize a failing trace, turn it into a focused regression test and keep the scenario after the fix.
 
