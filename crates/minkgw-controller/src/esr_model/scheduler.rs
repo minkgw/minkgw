@@ -83,10 +83,12 @@ pub(crate) enum GatewayClassStage {
     LkgWrite {
         lkg_ns: String,
         eval: Box<GatewayClassEvaluation>,
+        eval_ts: k8s_openapi::jiff::Timestamp,
         responses: Vec<RecordedResponse>,
     },
     StatusPatch {
         desired_conditions: Vec<k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition>,
+        eval_ts: k8s_openapi::jiff::Timestamp,
     },
 }
 
@@ -97,13 +99,16 @@ pub(crate) enum GatewayStage {
     },
     Provisioning {
         prepared: Box<GatewayPrepared>,
+        prepared_ts: k8s_openapi::jiff::Timestamp,
         gw_ref: Box<GatewayRef>,
         static_addrs: Vec<RequestedStaticAddress>,
         responses: Vec<RecordedResponse>,
     },
     StatusPatch {
         prepared: Box<GatewayPrepared>,
+        prepared_ts: k8s_openapi::jiff::Timestamp,
         post: Box<GatewayPostReconcile>,
+        post_ts: k8s_openapi::jiff::Timestamp,
     },
 }
 
@@ -119,18 +124,27 @@ impl Clone for GatewayStage {
             },
             Self::Provisioning {
                 prepared,
+                prepared_ts,
                 gw_ref,
                 static_addrs,
                 responses,
             } => Self::Provisioning {
                 prepared: prepared.clone(),
+                prepared_ts: *prepared_ts,
                 gw_ref: gw_ref.clone(),
                 static_addrs: static_addrs.clone(),
                 responses: responses.clone(),
             },
-            Self::StatusPatch { prepared, post } => Self::StatusPatch {
+            Self::StatusPatch {
+                prepared,
+                prepared_ts,
+                post,
+                post_ts,
+            } => Self::StatusPatch {
                 prepared: prepared.clone(),
+                prepared_ts: *prepared_ts,
                 post: post.clone(),
+                post_ts: *post_ts,
             },
         }
     }
@@ -816,6 +830,7 @@ impl Sim {
                                 gw_ref,
                                 static_addrs,
                                 responses,
+                                ..
                             } => {
                                 1u8.hash(&mut h);
                                 hash_gateway_prepared(prepared, &mut h);
@@ -832,7 +847,7 @@ impl Sim {
                                     hash_for_digest(&rk, &resp.body, &rv_ranks, &mut h);
                                 }
                             }
-                            GatewayStage::StatusPatch { prepared, post } => {
+                            GatewayStage::StatusPatch { prepared, post, .. } => {
                                 2u8.hash(&mut h);
                                 hash_gateway_prepared(prepared, &mut h);
                                 post.attached_routes_changed.hash(&mut h);
@@ -867,6 +882,7 @@ impl Sim {
                                 lkg_ns,
                                 eval,
                                 responses,
+                                ..
                             } => {
                                 1u8.hash(&mut h);
                                 lkg_ns.hash(&mut h);
@@ -878,7 +894,9 @@ impl Sim {
                                     hash_for_digest(&rk, &resp.body, &rv_ranks, &mut h);
                                 }
                             }
-                            GatewayClassStage::StatusPatch { desired_conditions } => {
+                            GatewayClassStage::StatusPatch {
+                                desired_conditions, ..
+                            } => {
                                 2u8.hash(&mut h);
                                 hash_conditions_without_timestamp(desired_conditions, &mut h);
                             }
@@ -1453,7 +1471,16 @@ impl Sim {
                         );
                     }
                     Ok(GatewayPreReconcile::Continue(prepared)) => {
-                        self.in_flight_gateway_after_pre(key, object, gw, prepared, &h.template, h);
+                        let prepared_ts = crate::status::now_timestamp();
+                        self.in_flight_gateway_after_pre(
+                            key,
+                            object,
+                            gw,
+                            prepared,
+                            prepared_ts,
+                            &h.template,
+                            h,
+                        );
                     }
                     Err(e) => {
                         let _ = self.settle(Kind::Gateway, key, Err(e));
@@ -1546,6 +1573,7 @@ impl Sim {
             return;
         };
 
+        let eval_ts = crate::status::now_timestamp();
         self.store.pending_lkg_cleanups.remove(name);
         if eval.hold_status_patch {
             if self.store.insert_and_notify(
@@ -1574,6 +1602,7 @@ impl Sim {
                     stage: GatewayClassStage::LkgWrite {
                         lkg_ns,
                         eval: Box::new(eval),
+                        eval_ts,
                         responses: Vec::new(),
                     },
                 },
@@ -1581,7 +1610,7 @@ impl Sim {
             return;
         }
 
-        self.finish_gateway_class_post_lkg(key, object, &gc, &lkg_ns, eval);
+        self.finish_gateway_class_post_lkg(key, object, &gc, &lkg_ns, eval, eval_ts);
     }
 
     fn finish_gateway_class_post_lkg(
@@ -1591,6 +1620,7 @@ impl Sim {
         gc: &GatewayClass,
         lkg_ns: &str,
         eval: GatewayClassEvaluation,
+        eval_ts: k8s_openapi::jiff::Timestamp,
     ) {
         let name = gc.metadata.name.as_deref().unwrap_or_default();
         let desired_conditions =
@@ -1601,7 +1631,10 @@ impl Sim {
                     (Kind::GatewayClass, key),
                     InFlightReconcile::GatewayClass {
                         object,
-                        stage: GatewayClassStage::StatusPatch { desired_conditions },
+                        stage: GatewayClassStage::StatusPatch {
+                            desired_conditions,
+                            eval_ts,
+                        },
                     },
                 );
             }
@@ -1665,7 +1698,16 @@ impl Sim {
                 );
             }
             Ok(GatewayPreReconcile::Continue(prepared)) => {
-                self.in_flight_gateway_after_pre(key, object, gw, prepared, &h.template, h);
+                let prepared_ts = crate::status::now_timestamp();
+                self.in_flight_gateway_after_pre(
+                    key,
+                    object,
+                    gw,
+                    prepared,
+                    prepared_ts,
+                    &h.template,
+                    h,
+                );
             }
             Err(e) => {
                 let _ = self.settle(Kind::Gateway, key, Err(e));
@@ -1673,18 +1715,28 @@ impl Sim {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn in_flight_gateway_after_pre(
         &mut self,
         key: Key,
         object: Arc<Value>,
         gw: Gateway,
         prepared: Box<GatewayPrepared>,
+        prepared_ts: k8s_openapi::jiff::Timestamp,
         template: &DataplaneTemplate,
         h: &Harness,
     ) {
         match gw_rec::plan_gateway_provisioning(&gw, &self.store, &prepared, template) {
             GatewayProvisionPlan::Outcome(outcome) => {
-                self.finish_gateway_provisioning(key, object, gw, prepared, outcome, h);
+                self.finish_gateway_provisioning(
+                    key,
+                    object,
+                    gw,
+                    prepared,
+                    prepared_ts,
+                    outcome,
+                    h,
+                );
             }
             GatewayProvisionPlan::Apply {
                 gw_ref,
@@ -1696,6 +1748,7 @@ impl Sim {
                         object,
                         stage: GatewayStage::Provisioning {
                             prepared,
+                            prepared_ts,
                             gw_ref,
                             static_addrs,
                             responses: Vec::new(),
@@ -1712,6 +1765,7 @@ impl Sim {
         key: Key,
         object: Arc<Value>,
         prepared: Box<GatewayPrepared>,
+        prepared_ts: k8s_openapi::jiff::Timestamp,
         gw_ref: Box<GatewayRef>,
         static_addrs: Vec<RequestedStaticAddress>,
         mut responses: Vec<RecordedResponse>,
@@ -1735,6 +1789,7 @@ impl Sim {
                         object,
                         stage: GatewayStage::Provisioning {
                             prepared,
+                            prepared_ts,
                             gw_ref,
                             static_addrs,
                             responses,
@@ -1753,7 +1808,15 @@ impl Sim {
                     Ok(outcome) => {
                         let gw: Gateway = serde_json::from_value((*object).clone())
                             .expect("Gateway deserializes");
-                        self.finish_gateway_provisioning(key, object, gw, prepared, outcome, h);
+                        self.finish_gateway_provisioning(
+                            key,
+                            object,
+                            gw,
+                            prepared,
+                            prepared_ts,
+                            outcome,
+                            h,
+                        );
                     }
                     Err(reconcile_err) => {
                         let _ = self.settle(Kind::Gateway, key, Err(reconcile_err));
@@ -1763,12 +1826,14 @@ impl Sim {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_gateway_provisioning(
         &mut self,
         key: Key,
         object: Arc<Value>,
         gw: Gateway,
         prepared: Box<GatewayPrepared>,
+        prepared_ts: k8s_openapi::jiff::Timestamp,
         outcome: ProvisioningOutcome,
         h: &Harness,
     ) {
@@ -1797,6 +1862,7 @@ impl Sim {
             outcome,
             probe_outcome,
         );
+        let post_ts = crate::status::now_timestamp();
         if post.attached_routes_changed || post.addresses_changed || post.conditions_changed {
             self.in_flight.insert(
                 (Kind::Gateway, key),
@@ -1804,7 +1870,9 @@ impl Sim {
                     object,
                     stage: GatewayStage::StatusPatch {
                         prepared,
+                        prepared_ts,
                         post: Box::new(post),
+                        post_ts,
                     },
                 },
             );
@@ -1835,6 +1903,7 @@ impl Sim {
                 }
                 GatewayStage::Provisioning {
                     prepared,
+                    prepared_ts,
                     gw_ref,
                     static_addrs,
                     responses,
@@ -1843,13 +1912,14 @@ impl Sim {
                         key,
                         object,
                         prepared,
+                        prepared_ts,
                         gw_ref,
                         static_addrs,
                         responses,
                         h,
                     );
                 }
-                GatewayStage::StatusPatch { prepared, post } => {
+                GatewayStage::StatusPatch { prepared, post, .. } => {
                     let gw: Gateway =
                         serde_json::from_value((*object).clone()).expect("Gateway deserializes");
                     let ctx = ReconcileContext {
@@ -1926,6 +1996,7 @@ impl Sim {
                     GatewayClassStage::LkgWrite {
                         lkg_ns,
                         eval,
+                        eval_ts,
                         mut responses,
                     } => {
                         let run = match &eval.lkg_action {
@@ -1962,6 +2033,7 @@ impl Sim {
                                         stage: GatewayClassStage::LkgWrite {
                                             lkg_ns,
                                             eval,
+                                            eval_ts,
                                             responses,
                                         },
                                     },
@@ -1977,12 +2049,14 @@ impl Sim {
                             }
                             StepRun::Finished(Ok(())) => {
                                 self.finish_gateway_class_post_lkg(
-                                    key, object, &gc, &lkg_ns, *eval,
+                                    key, object, &gc, &lkg_ns, *eval, eval_ts,
                                 );
                             }
                         }
                     }
-                    GatewayClassStage::StatusPatch { desired_conditions } => {
+                    GatewayClassStage::StatusPatch {
+                        desired_conditions, ..
+                    } => {
                         *h.slot.lock().unwrap_or_else(|e| e.into_inner()) =
                             std::mem::take(&mut self.cluster);
                         let res = h.rt.block_on(gc_rec::apply_gateway_class_status_patch(
@@ -2226,7 +2300,12 @@ fn hash_gateway_prepared(prepared: &GatewayPrepared, h: &mut TwinHasher) {
         .hash(h);
     prepared.gateway_tls.backend_client_cert_blocked.hash(h);
     prepared.backend_resolved_refs.hash(h);
-    format!("{:?}", prepared.per_listener_conditions).hash(h);
+    prepared.per_listener_conditions.len().hash(h);
+    for (name, conds, kinds) in &prepared.per_listener_conditions {
+        name.hash(h);
+        hash_conditions_without_timestamp(conds, h);
+        kinds.hash(h);
+    }
 
     let mut nc_listeners: Vec<_> = prepared.audit.noncompliant_listeners.iter().collect();
     nc_listeners.sort();

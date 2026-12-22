@@ -1103,21 +1103,23 @@ fn mutation_redundant_gateway_status_rewrite_fails() {
     // Omit EndpointSlice so the Gateway rests with its address-probe timer
     // active: a redundant status rewrite on each tick must fail with WRITE LOOP.
     let initial = settled_world_without_endpoint_slice(&h, &tcp_world_objects(), 0);
-    let _guard_rewrite = mutations::with_force_gateway_status_rewrite();
-    let _guard_ts = mutations::with_skip_preserve_last_transition_times();
-    let _guard_prop = mutations::with_skip_condition_transition_time_property();
-    let report = check(initial, &h, MAX_STATES);
-    let Outcome::Violations(violations) = report.outcome else {
-        panic!(
-            "expected redundant Gateway status rewrite mutation to fail, got {:?}",
-            report.outcome
+    let _guard = mutations::with_force_gateway_status_rewrite();
+    for (mode, report) in [
+        ("full", check(initial.fork(), &h, MAX_STATES)),
+        ("reduced", check_reduced(initial, &h, MAX_STATES)),
+    ] {
+        let Outcome::Violations(violations) = report.outcome else {
+            panic!(
+                "expected redundant Gateway status rewrite mutation to fail ({mode}), got {:?}",
+                report.outcome
+            );
+        };
+        assert!(
+            violations[0].contains("WRITE LOOP") && violations[0].contains("Reconcile(Gateway"),
+            "{mode}: {}",
+            violations[0]
         );
-    };
-    assert!(
-        violations[0].contains("WRITE LOOP") && violations[0].contains("Reconcile(Gateway"),
-        "{}",
-        violations[0]
-    );
+    }
 }
 
 #[test]
@@ -3830,4 +3832,196 @@ fn split_gateway_retained_class_pauses_before_owned_deployment_lookup() {
         sim.cluster.fault.is_none(),
         "first Continue(Gateway) must execute the owned Deployment GET and consume the fault"
     );
+}
+
+#[test]
+fn split_gateway_digest_ignores_prepared_listener_timestamps_in_provisioning_and_status_patch() {
+    use super::scheduler::{GatewayStage, InFlightReconcile};
+
+    let h = Harness::new();
+    let gw_short = (gw_key().1, gw_key().2);
+    let cont_gw = Step::Continue(Kind::Gateway, gw_short.clone());
+
+    let mut cluster = Cluster::default();
+    cluster.put(gw_key(), gateway_object());
+    let mut sim = Sim::starting_in(
+        Arc::new(World::tcp_without_endpoint_slice()),
+        &cluster.objects,
+        0,
+        true,
+    );
+    sim.split_api_calls = true;
+    while sim.enabled().contains(&Step::Watch(Kind::Gateway)) {
+        sim.apply(&Step::Watch(Kind::Gateway), &h);
+    }
+
+    sim.apply(&Step::Reconcile(Kind::Gateway, gw_short.clone()), &h);
+    assert!(matches!(
+        sim.in_flight.get(&(Kind::Gateway, gw_short.clone())),
+        Some(InFlightReconcile::Gateway {
+            stage: GatewayStage::Provisioning { .. },
+            ..
+        })
+    ));
+
+    let assert_stage_digest_sensitivity = |base: &Sim, label: &str| {
+        let base_digest = base.digest();
+
+        // Changing only a prepared listener condition's last_transition_time must not split states.
+        let mut ts_only = base.fork();
+        let stage = match ts_only
+            .in_flight
+            .get_mut(&(Kind::Gateway, gw_short.clone()))
+            .expect("in-flight Gateway")
+        {
+            InFlightReconcile::Gateway { stage, .. } => stage,
+            _ => panic!("expected Gateway in-flight state"),
+        };
+        let prepared = match stage {
+            GatewayStage::Provisioning { prepared, .. }
+            | GatewayStage::StatusPatch { prepared, .. } => prepared,
+            GatewayStage::LookupThenPre { .. } => panic!("unexpected LookupThenPre stage"),
+        };
+        let old_ts = prepared.per_listener_conditions[0].1[0]
+            .last_transition_time
+            .0;
+        prepared.per_listener_conditions[0].1[0].last_transition_time =
+            k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                old_ts + std::time::Duration::from_secs(60),
+            );
+        assert_eq!(
+            ts_only.digest(),
+            base_digest,
+            "{label}: changing only prepared listener last_transition_time must preserve digest()"
+        );
+
+        // Flipping that listener condition's status must change digest().
+        let mut flipped = base.fork();
+        let stage = match flipped
+            .in_flight
+            .get_mut(&(Kind::Gateway, gw_short.clone()))
+            .expect("in-flight Gateway")
+        {
+            InFlightReconcile::Gateway { stage, .. } => stage,
+            _ => panic!("expected Gateway in-flight state"),
+        };
+        let prepared = match stage {
+            GatewayStage::Provisioning { prepared, .. }
+            | GatewayStage::StatusPatch { prepared, .. } => prepared,
+            GatewayStage::LookupThenPre { .. } => panic!("unexpected LookupThenPre stage"),
+        };
+        prepared.per_listener_conditions[0].1[0].status = "False".to_string();
+        assert_ne!(
+            flipped.digest(),
+            base_digest,
+            "{label}: flipping prepared listener condition status must change digest()"
+        );
+    };
+
+    assert_stage_digest_sensitivity(&sim, "Provisioning");
+
+    let mut guard = 0usize;
+    while !matches!(
+        sim.in_flight.get(&(Kind::Gateway, gw_short.clone())),
+        Some(InFlightReconcile::Gateway {
+            stage: GatewayStage::StatusPatch { .. },
+            ..
+        })
+    ) {
+        guard += 1;
+        assert!(guard <= 32, "Gateway did not reach StatusPatch stage");
+        assert!(sim.enabled().contains(&cont_gw));
+        sim.apply(&cont_gw, &h);
+    }
+
+    assert_stage_digest_sensitivity(&sim, "StatusPatch");
+}
+
+#[test]
+fn split_gateway_transition_time_check_tracks_stage_timestamps_across_unrelated_writes() {
+    use super::properties;
+    use super::scheduler::{GatewayStage, InFlightReconcile};
+
+    let h = Harness::new();
+    let gw_short = (gw_key().1, gw_key().2);
+    let cont_gw = Step::Continue(Kind::Gateway, gw_short.clone());
+
+    let mut cluster = Cluster::default();
+    cluster.put(gw_key(), gateway_object());
+    let mut sim = Sim::starting_in(
+        Arc::new(World::tcp_without_endpoint_slice()),
+        &cluster.objects,
+        1,
+        true,
+    );
+    sim.allowed_actions = vec![UserAction::create(svc_key())];
+    sim.split_api_calls = true;
+    while sim.enabled().contains(&Step::Watch(Kind::Gateway)) {
+        sim.apply(&Step::Watch(Kind::Gateway), &h);
+    }
+
+    sim.apply(&Step::Reconcile(Kind::Gateway, gw_short.clone()), &h);
+    let mut guard = 0usize;
+    while !matches!(
+        sim.in_flight.get(&(Kind::Gateway, gw_short.clone())),
+        Some(InFlightReconcile::Gateway {
+            stage: GatewayStage::StatusPatch { .. },
+            ..
+        })
+    ) {
+        guard += 1;
+        assert!(guard <= 32, "Gateway did not reach StatusPatch stage");
+        assert!(sim.enabled().contains(&cont_gw));
+        sim.apply(&cont_gw, &h);
+    }
+
+    // Perform an unrelated write so cluster.rv advances between preparation/post and PATCH.
+    let rv_before_unrelated = sim.cluster.rv;
+    sim.apply(&Step::User(UserAction::create(svc_key())), &h);
+    assert!(sim.cluster.rv > rv_before_unrelated);
+
+    // Positive control: real prepared/post stamps pass even after unrelated writes advance rv.
+    let mut ok_after = sim.fork();
+    ok_after.apply(&cont_gw, &h);
+    let ok_writes = std::mem::take(&mut ok_after.cluster.last_writes);
+    assert!(
+        properties::check_condition_transition_times(&cont_gw, &sim, &ok_after, &ok_writes).is_ok(),
+        "expected split Gateway PATCH to pass exact stage-timestamp check after unrelated write"
+    );
+
+    // Negative control: a newly added listener condition stamped earlier than preparation must fail.
+    let mut bad_before = sim.fork();
+    let old_stamp: k8s_openapi::jiff::Timestamp = "2025-01-01T00:00:00Z".parse().unwrap();
+    if let Some(InFlightReconcile::Gateway {
+        stage:
+            GatewayStage::StatusPatch {
+                prepared,
+                prepared_ts,
+                post,
+                ..
+            },
+        ..
+    }) = bad_before
+        .in_flight
+        .get_mut(&(Kind::Gateway, gw_short.clone()))
+    {
+        assert!(old_stamp < *prepared_ts);
+        prepared.per_listener_conditions[0].1[0].last_transition_time =
+            k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(old_stamp);
+        post.desired_status["status"]["listeners"][0]["conditions"][0]["lastTransitionTime"] =
+            json!("2025-01-01T00:00:00Z");
+    } else {
+        panic!("expected Gateway in StatusPatch stage");
+    }
+    let mut bad_after = bad_before.fork();
+    bad_after.apply(&cont_gw, &h);
+    let bad_writes = std::mem::take(&mut bad_after.cluster.last_writes);
+    let err = properties::check_condition_transition_times(
+        &cont_gw,
+        &bad_before,
+        &bad_after,
+        &bad_writes,
+    )
+    .expect_err("expected listener timestamp older than prepared_ts to fail Property 4");
+    assert!(err.contains("Listener"), "unexpected error: {err}");
 }

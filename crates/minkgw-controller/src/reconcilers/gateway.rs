@@ -2608,7 +2608,7 @@ pub(crate) async fn apply_gateway_status_tail(
     gw: &Gateway,
     ctx: &ReconcileContext,
     prepared: &GatewayPrepared,
-    post: GatewayPostReconcile,
+    mut post: GatewayPostReconcile,
 ) -> Result<Action, ReconcileError> {
     let namespace = prepared.key.namespace.as_str();
     let name = prepared.key.name.as_str();
@@ -2632,7 +2632,7 @@ pub(crate) async fn apply_gateway_status_tail(
             ctx.store.note_status_written(&updated);
             false
         } else {
-            let mut initial_payload = Some(post.desired_status.clone());
+            let mut initial_payload = Some(post.desired_status.take());
             match status::patch_atomic_status_with_rv(&api, name, gw, |current| {
                 if let Some(payload) = initial_payload.take() {
                     Some(payload)

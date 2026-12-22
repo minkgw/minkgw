@@ -360,28 +360,42 @@ fn extract_conditions(obj: &Value, default_ns: &str) -> ConditionMap {
     out
 }
 
+/// Expected `lastTransitionTime` values for newly added or transitioned
+/// conditions during a single `/status` write.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExpectedConditionTimes {
+    /// Expected stamp for new/transitioned TopLevel, Parent, and Ancestor conditions.
+    pub(crate) top_level: k8s_openapi::jiff::Timestamp,
+    /// Expected stamp for new/transitioned Listener conditions.
+    pub(crate) listener: k8s_openapi::jiff::Timestamp,
+}
+
+impl ExpectedConditionTimes {
+    pub(crate) fn uniform(ts: k8s_openapi::jiff::Timestamp) -> Self {
+        Self {
+            top_level: ts,
+            listener: ts,
+        }
+    }
+}
+
 /// Verify Kubernetes `metav1.Condition.lastTransitionTime` semantics for one
 /// object across a single server-mutating reconcile step:
-/// - Unchanged `(scope, type, status)` must ALWAYS keep its exact prior timestamp.
-/// - Transitioned `status`:
-///   - When `exact_freshness` is `true` (`Step::Reconcile` or non-split steps),
-///     must receive `step_ts_str` (distinct from prior).
-///   - When `exact_freshness` is `false` (`Step::Continue` on `Gateway` or
-///     `GatewayClass`, where conditions were built in an earlier step), must
-///     parse to a timestamp strictly greater than prior and `<= step_ts`.
-/// - Newly added conditions must receive `step_ts_str` when `exact_freshness`
-///   is `true`, or parse to a timestamp `<= step_ts` when `false`.
+/// - Unchanged `(scope, type, status)` must keep its exact prior timestamp.
+/// - Transitioned `status` must receive the expected stage timestamp (distinct
+///   from prior).
+/// - Newly added conditions must receive the expected stage timestamp.
 pub(crate) fn check_object_condition_transition_times(
     key: &ObjKey,
     before_obj: &Value,
     after_obj: &Value,
-    step_ts: k8s_openapi::jiff::Timestamp,
-    step_ts_str: &str,
-    exact_freshness: bool,
+    expected: ExpectedConditionTimes,
 ) -> Result<(), String> {
     if before_obj["metadata"]["uid"] != after_obj["metadata"]["uid"] {
         return Ok(());
     }
+    let top_ts_str = expected.top_level.to_string();
+    let listener_ts_str = expected.listener.to_string();
     let before_map = extract_conditions(before_obj, &key.1);
     let after_map = extract_conditions(after_obj, &key.1);
     for ((scope, cond_type), (after_status, after_ltt)) in &after_map {
@@ -390,6 +404,12 @@ pub(crate) fn check_object_condition_transition_times(
                 "{} {}/{}: {scope:?} condition {cond_type} missing lastTransitionTime",
                 key.0, key.1, key.2
             ));
+        };
+        let expected_ts = match scope {
+            ConditionScope::Listener(_) => listener_ts_str.as_str(),
+            ConditionScope::TopLevel
+            | ConditionScope::Parent { .. }
+            | ConditionScope::Ancestor { .. } => top_ts_str.as_str(),
         };
         if let Some((before_status, before_ltt)) =
             before_map.get(&(scope.clone(), cond_type.clone()))
@@ -401,56 +421,17 @@ pub(crate) fn check_object_condition_transition_times(
                         key.0, key.1, key.2
                     ));
                 }
-            } else if exact_freshness {
-                if after_ltt_str != step_ts_str || after_ltt == before_ltt {
-                    return Err(format!(
-                        "{} {}/{}: {scope:?} condition {cond_type} transitioned {before_status:?} -> {after_status:?} with lastTransitionTime={after_ltt:?} (prior={before_ltt:?}, expected {step_ts_str})",
-                        key.0, key.1, key.2
-                    ));
-                }
-            } else {
-                let parsed_after = after_ltt_str
-                    .parse::<k8s_openapi::jiff::Timestamp>()
-                    .map_err(|e| {
-                        format!(
-                            "{} {}/{}: {scope:?} condition {cond_type} has unparseable lastTransitionTime {after_ltt_str:?}: {e}",
-                            key.0, key.1, key.2
-                        )
-                    })?;
-                let parsed_before = before_ltt
-                    .as_deref()
-                    .and_then(|s| s.parse::<k8s_openapi::jiff::Timestamp>().ok());
-                let valid =
-                    parsed_after <= step_ts && parsed_before.is_none_or(|b| parsed_after > b);
-                if !valid {
-                    return Err(format!(
-                        "{} {}/{}: {scope:?} condition {cond_type} transitioned {before_status:?} -> {after_status:?} with lastTransitionTime={after_ltt:?} (prior={before_ltt:?}, expected <= {step_ts_str} and > prior)",
-                        key.0, key.1, key.2
-                    ));
-                }
-            }
-        } else if exact_freshness {
-            if after_ltt_str != step_ts_str {
+            } else if after_ltt_str != expected_ts || after_ltt == before_ltt {
                 return Err(format!(
-                    "{} {}/{}: new {scope:?} condition {cond_type} has lastTransitionTime={after_ltt:?} (expected {step_ts_str})",
+                    "{} {}/{}: {scope:?} condition {cond_type} transitioned {before_status:?} -> {after_status:?} with lastTransitionTime={after_ltt:?} (prior={before_ltt:?}, expected {expected_ts})",
                     key.0, key.1, key.2
                 ));
             }
-        } else {
-            let parsed_after = after_ltt_str
-                .parse::<k8s_openapi::jiff::Timestamp>()
-                .map_err(|e| {
-                    format!(
-                        "{} {}/{}: new {scope:?} condition {cond_type} has unparseable lastTransitionTime {after_ltt_str:?}: {e}",
-                        key.0, key.1, key.2
-                    )
-                })?;
-            if parsed_after > step_ts {
-                return Err(format!(
-                    "{} {}/{}: new {scope:?} condition {cond_type} has lastTransitionTime={after_ltt:?} (expected <= {step_ts_str})",
-                    key.0, key.1, key.2
-                ));
-            }
+        } else if after_ltt_str != expected_ts {
+            return Err(format!(
+                "{} {}/{}: new {scope:?} condition {cond_type} has lastTransitionTime={after_ltt:?} (expected {expected_ts})",
+                key.0, key.1, key.2
+            ));
         }
     }
     Ok(())
@@ -464,9 +445,38 @@ pub(crate) fn check_condition_transition_times(
     after: &Sim,
     writes: &[(ObjKey, Option<String>)],
 ) -> Result<(), String> {
+    use super::scheduler::{GatewayClassStage, GatewayStage, InFlightReconcile};
+
     let step_ts = super::scheduler::model_timestamp(before.cluster.rv);
-    let step_ts_str = step_ts.to_string();
-    let exact_freshness = !matches!(step, Step::Continue(Kind::Gateway | Kind::GatewayClass, ..));
+    let expected = match step {
+        Step::Continue(Kind::Gateway, key) => {
+            match before.in_flight.get(&(Kind::Gateway, key.clone())) {
+                Some(InFlightReconcile::Gateway {
+                    stage:
+                        GatewayStage::StatusPatch {
+                            prepared_ts,
+                            post_ts,
+                            ..
+                        },
+                    ..
+                }) => ExpectedConditionTimes {
+                    top_level: *post_ts,
+                    listener: *prepared_ts,
+                },
+                _ => ExpectedConditionTimes::uniform(step_ts),
+            }
+        }
+        Step::Continue(Kind::GatewayClass, key) => {
+            match before.in_flight.get(&(Kind::GatewayClass, key.clone())) {
+                Some(InFlightReconcile::GatewayClass {
+                    stage: GatewayClassStage::StatusPatch { eval_ts, .. },
+                    ..
+                }) => ExpectedConditionTimes::uniform(*eval_ts),
+                _ => ExpectedConditionTimes::uniform(step_ts),
+            }
+        }
+        _ => ExpectedConditionTimes::uniform(step_ts),
+    };
     let mut seen: BTreeSet<&ObjKey> = BTreeSet::new();
     for (key, sub) in writes {
         if sub.as_deref() != Some("status") || !seen.insert(key) {
@@ -478,14 +488,7 @@ pub(crate) fn check_condition_transition_times(
         ) else {
             continue;
         };
-        check_object_condition_transition_times(
-            key,
-            before_obj,
-            after_obj,
-            step_ts,
-            &step_ts_str,
-            exact_freshness,
-        )?;
+        check_object_condition_transition_times(key, before_obj, after_obj, expected)?;
     }
     Ok(())
 }
@@ -543,68 +546,71 @@ mod tests {
                 &gw_key,
                 &gw_before,
                 &gw_after_ok,
-                t2,
-                t2_str,
-                true
+                ExpectedConditionTimes::uniform(t2),
             )
             .is_ok()
         );
 
-        // Split-API Step::Continue (exact_freshness = false): transitioned/new at t2
-        // written at step_ts = t3 is valid while unchanged Accepted must stay t1.
+        // Split-API Gateway: listener conditions stamped at prepared_ts (t2),
+        // top-level conditions stamped at post_ts (t3), even when PATCH runs at t4.
+        let split_expected = ExpectedConditionTimes {
+            top_level: t3,
+            listener: t2,
+        };
+        let gw_split_ok = json!({
+            "metadata": { "uid": "u1" },
+            "status": {
+                "conditions": [
+                    { "type": "Accepted", "status": "True", "lastTransitionTime": t1_str },
+                    { "type": "Programmed", "status": "True", "lastTransitionTime": t3_str },
+                    { "type": "ResolvedRefs", "status": "True", "lastTransitionTime": t3_str }
+                ],
+                "listeners": [{
+                    "name": "http",
+                    "conditions": [
+                        { "type": "Accepted", "status": "True", "lastTransitionTime": t1_str },
+                        { "type": "ResolvedRefs", "status": "True", "lastTransitionTime": t2_str }
+                    ]
+                }]
+            }
+        });
         assert!(
             check_object_condition_transition_times(
                 &gw_key,
                 &gw_before,
-                &gw_after_ok,
-                t3,
-                t3_str,
-                false
+                &gw_split_ok,
+                split_expected,
             )
             .is_ok()
         );
-        let mut gw_split_bad_reset = gw_after_ok.clone();
-        gw_split_bad_reset["status"]["conditions"][0]["lastTransitionTime"] = json!(t2_str);
+
+        // Negative: new listener condition stamped earlier than preparation (t1 < t2) -> Err.
+        let mut gw_split_old_listener = gw_split_ok.clone();
+        gw_split_old_listener["status"]["listeners"][0]["conditions"][1]["lastTransitionTime"] =
+            json!(t1_str);
         assert!(
             check_object_condition_transition_times(
                 &gw_key,
                 &gw_before,
-                &gw_split_bad_reset,
-                t3,
-                t3_str,
-                false
+                &gw_split_old_listener,
+                split_expected,
             )
             .unwrap_err()
-            .contains("Accepted")
+            .contains("Listener")
         );
-        let mut gw_split_bad_stale = gw_after_ok.clone();
-        gw_split_bad_stale["status"]["conditions"][1]["lastTransitionTime"] = json!(t1_str);
+
+        // Negative: new top-level condition stamped earlier than post (t2 < t3) -> Err.
+        let mut gw_split_old_top = gw_split_ok.clone();
+        gw_split_old_top["status"]["conditions"][2]["lastTransitionTime"] = json!(t2_str);
         assert!(
             check_object_condition_transition_times(
                 &gw_key,
                 &gw_before,
-                &gw_split_bad_stale,
-                t3,
-                t3_str,
-                false
+                &gw_split_old_top,
+                split_expected,
             )
             .unwrap_err()
-            .contains("Programmed")
-        );
-        let mut gw_split_bad_future = gw_after_ok.clone();
-        gw_split_bad_future["status"]["conditions"][1]["lastTransitionTime"] =
-            json!("2026-01-01T00:00:04Z");
-        assert!(
-            check_object_condition_transition_times(
-                &gw_key,
-                &gw_before,
-                &gw_split_bad_future,
-                t3,
-                t3_str,
-                false
-            )
-            .unwrap_err()
-            .contains("Programmed")
+            .contains("ResolvedRefs")
         );
 
         // Unchanged top-level condition resetting timestamp -> Err.
@@ -615,9 +621,7 @@ mod tests {
                 &gw_key,
                 &gw_before,
                 &gw_bad_reset,
-                t2,
-                t2_str,
-                true
+                ExpectedConditionTimes::uniform(t2),
             )
             .unwrap_err()
             .contains("Accepted")
@@ -631,9 +635,7 @@ mod tests {
                 &gw_key,
                 &gw_before,
                 &gw_bad_stale,
-                t2,
-                t2_str,
-                true
+                ExpectedConditionTimes::uniform(t2),
             )
             .unwrap_err()
             .contains("Programmed")
@@ -647,9 +649,7 @@ mod tests {
                 &gw_key,
                 &gw_before,
                 &gw_bad_new,
-                t2,
-                t2_str,
-                true
+                ExpectedConditionTimes::uniform(t2),
             )
             .unwrap_err()
             .contains("ResolvedRefs")
@@ -664,9 +664,7 @@ mod tests {
                 &gw_key,
                 &gw_before,
                 &gw_bad_listener,
-                t2,
-                t2_str,
-                true
+                ExpectedConditionTimes::uniform(t2),
             )
             .unwrap_err()
             .contains("Listener")
@@ -680,9 +678,7 @@ mod tests {
                 &gw_key,
                 &gw_before,
                 &gw_recreated,
-                t2,
-                t2_str,
-                true
+                ExpectedConditionTimes::uniform(t2),
             )
             .is_ok()
         );
@@ -718,9 +714,7 @@ mod tests {
                 &rt_key,
                 &rt_before,
                 &rt_after_ok,
-                t2,
-                t2_str,
-                true
+                ExpectedConditionTimes::uniform(t2),
             )
             .is_ok()
         );
@@ -731,9 +725,7 @@ mod tests {
                 &rt_key,
                 &rt_before,
                 &rt_after_bad,
-                t2,
-                t2_str,
-                true
+                ExpectedConditionTimes::uniform(t2),
             )
             .unwrap_err()
             .contains("Parent")
@@ -770,9 +762,7 @@ mod tests {
                 &pol_key,
                 &pol_before,
                 &pol_after_bad,
-                t2,
-                t2_str,
-                true
+                ExpectedConditionTimes::uniform(t2),
             )
             .unwrap_err()
             .contains("Ancestor")

@@ -162,7 +162,7 @@ pub fn conditions_to_json(conditions: &[Condition]) -> Vec<serde_json::Value> {
                 "reason": c.reason,
                 "message": c.message,
                 "observedGeneration": c.observed_generation,
-                "lastTransitionTime": c.last_transition_time.0.to_string(),
+                "lastTransitionTime": c.last_transition_time,
             })
         })
         .collect()
@@ -2123,5 +2123,131 @@ mod tests {
         let mut from_empty = vec![build_condition("Accepted", true, "Accepted", "ok", 1)];
         preserve_last_transition_times(&[], &mut from_empty);
         assert_eq!(from_empty[0].last_transition_time.0, t2);
+    }
+
+    #[tokio::test]
+    async fn patch_route_parent_status_presync_merge_preserves_fractional_clock_precision() {
+        use crate::gateway_types::HTTPRoute;
+        use crate::store::{ParentKind, ParentRefState};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Mutex};
+
+        let t1_frac: k8s_openapi::jiff::Timestamp =
+            "2026-01-01T00:00:01.123456789Z".parse().unwrap();
+        let t2_frac: k8s_openapi::jiff::Timestamp =
+            "2026-01-01T00:00:02.987654321Z".parse().unwrap();
+
+        let pref_state = |name: &str| ParentRefState {
+            parent_kind: ParentKind::Gateway,
+            gateway_namespace: "apps".into(),
+            gateway_name: name.into(),
+            section_name: None,
+            port: None,
+            accepted: true,
+            resolved_refs: true,
+            reject_reason: None,
+        };
+        let raw_ts = |obj: &serde_json::Value, gw: &str, ty: &str| -> String {
+            obj["status"]["parents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["controllerName"] == CONTROLLER_NAME && p["parentRef"]["name"] == gw)
+                .unwrap()["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["type"] == ty)
+                .unwrap()["lastTransitionTime"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let route_json = serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": { "name": "rt", "namespace": "apps", "uid": "u1", "resourceVersion": "1", "generation": 1 },
+            "spec": {}
+        });
+        let route: HTTPRoute = serde_json::from_value(route_json.clone()).unwrap();
+        let state = Arc::new(Mutex::new(route_json));
+        let conflicts = Arc::new(AtomicUsize::new(0));
+        let api: Api<HTTPRoute> = Api::namespaced(
+            mock_rv_client(Arc::clone(&state), Arc::clone(&conflicts)),
+            "apps",
+        );
+
+        let _clock1 = pin_condition_time(t1_frac);
+        let desired_a = DesiredParentStatus::from_parent_ref_state(
+            &pref_state("gw-a"),
+            vec![
+                build_condition("Accepted", true, "Accepted", "ok", 1),
+                build_condition("ResolvedRefs", true, "ResolvedRefs", "ok", 1),
+            ],
+        );
+        let desired_b = DesiredParentStatus::from_parent_ref_state(
+            &pref_state("gw-b"),
+            vec![build_condition("Accepted", true, "Accepted", "ok", 1)],
+        );
+        patch_route_parent_status(
+            &api,
+            "HTTPRoute",
+            "rt",
+            "apps",
+            &route,
+            &[desired_a, desired_b],
+            true,
+            |r| {
+                r.status
+                    .as_ref()
+                    .map(|s| s.parents.as_slice())
+                    .unwrap_or_default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let after_initial = state.lock().unwrap().clone();
+        let gw_b_before = raw_ts(&after_initial, "gw-b", "Accepted");
+        assert_eq!(gw_b_before, "2026-01-01T00:00:01Z");
+        let after_initial_route: HTTPRoute = serde_json::from_value(after_initial).unwrap();
+
+        let _clock2 = pin_condition_time(t2_frac);
+        let desired_a_updated = DesiredParentStatus::from_parent_ref_state(
+            &pref_state("gw-a"),
+            vec![
+                build_condition("Accepted", true, "Accepted", "ok", 1),
+                build_condition("ResolvedRefs", false, "Failed", "missing", 1),
+            ],
+        );
+        patch_route_parent_status(
+            &api,
+            "HTTPRoute",
+            "rt",
+            "apps",
+            &after_initial_route,
+            std::slice::from_ref(&desired_a_updated),
+            false,
+            |r| {
+                r.status
+                    .as_ref()
+                    .map(|s| s.parents.as_slice())
+                    .unwrap_or_default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let after_presync = state.lock().unwrap().clone();
+        assert_eq!(raw_ts(&after_presync, "gw-b", "Accepted"), gw_b_before);
+        assert_eq!(
+            raw_ts(&after_presync, "gw-a", "Accepted"),
+            "2026-01-01T00:00:01Z"
+        );
+        assert_eq!(
+            raw_ts(&after_presync, "gw-a", "ResolvedRefs"),
+            "2026-01-01T00:00:02Z"
+        );
     }
 }

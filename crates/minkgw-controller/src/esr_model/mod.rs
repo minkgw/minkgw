@@ -35,7 +35,6 @@ pub(crate) mod mutations {
         static COMPARE_WALL_CLOCK_FOR_TAKEOVER: Cell<bool> = const { Cell::new(false) };
         static SKIP_PRESERVE_LAST_TRANSITION_TIMES: Cell<bool> = const { Cell::new(false) };
         static SKIP_GATEWAY_STATUS_RV: Cell<bool> = const { Cell::new(false) };
-        static SKIP_CONDITION_TRANSITION_TIME_PROPERTY: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(crate) struct MutationGuard {
@@ -172,13 +171,5 @@ pub(crate) mod mutations {
 
     pub(crate) fn with_skip_gateway_status_rv() -> MutationGuard {
         set(&SKIP_GATEWAY_STATUS_RV)
-    }
-
-    pub(crate) fn skip_condition_transition_time_property() -> bool {
-        SKIP_CONDITION_TRANSITION_TIME_PROPERTY.with(Cell::get)
-    }
-
-    pub(crate) fn with_skip_condition_transition_time_property() -> MutationGuard {
-        set(&SKIP_CONDITION_TRANSITION_TIME_PROPERTY)
     }
 }
