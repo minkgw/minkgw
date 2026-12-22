@@ -774,14 +774,8 @@ pub async fn reconcile_listener_set(
         ctx.store.publish(Event::ListenerSet { key, parent });
     }
 
-    // Write status. AttachedRoutes count is intentionally 0 here — the
-    // compilation loop updates it after routes are reconciled (matches how
-    // Gateway.listeners[].attachedRoutes is handled).
-    let current_conditions = ls
-        .status
-        .as_ref()
-        .map(|s| s.conditions.as_slice())
-        .unwrap_or(&[]);
+    // Write status. AttachedRoutes count is intentionally computed from the
+    // store cache right before patching.
 
     // Count HTTPRoutes (+ GRPCRoutes) attached to each ListenerSet listener.
     // A route is attached when:
@@ -873,71 +867,27 @@ pub async fn reconcile_listener_set(
         .map(|l| (l.name.clone(), l.port))
         .collect();
 
-    let listener_statuses: Vec<serde_json::Value> = per_listener
+    let attached_routes: Vec<i64> = per_listener
         .iter()
-        .map(|(lname, conds, supported_kinds)| {
+        .map(|(lname, _, _)| {
             let port = listener_port_by_name.get(lname).copied().unwrap_or(0);
-            let attached = count_attached(lname, port);
-            json!({
-                "name": lname,
-                "attachedRoutes": attached,
-                "conditions": conds.iter().map(|c| json!({
-                    "type": c.type_,
-                    "status": c.status,
-                    "reason": c.reason,
-                    "message": c.message,
-                    "observedGeneration": c.observed_generation,
-                    "lastTransitionTime": c.last_transition_time.0.to_string(),
-                })).collect::<Vec<_>>(),
-                "supportedKinds": supported_kinds.iter().map(|(g, k)| json!({"group": g, "kind": k})).collect::<Vec<_>>(),
-            })
+            count_attached(lname, port)
         })
         .collect();
 
-    let desired_status = json!({
-        "apiVersion": "gateway.networking.k8s.io/v1",
-        "kind": "ListenerSet",
-        "metadata": {
-            "name": name,
-            "namespace": namespace,
-        },
-        "status": {
-            "conditions": top_conditions.iter().map(|c| json!({
-                "type": c.type_,
-                "status": c.status,
-                "reason": c.reason,
-                "message": c.message,
-                "observedGeneration": c.observed_generation,
-                "lastTransitionTime": c.last_transition_time.0.to_string(),
-            })).collect::<Vec<_>>(),
-            "listeners": listener_statuses,
-        }
-    });
-
-    // Also detect listener-entry changes (attachedRoutes count, owned
-    // per-listener conditions) while ignoring foreign condition types and SSA
-    // list ordering.
-    let (owned_current_top, owned_desired_top) = (
-        status::filter_and_sort_conditions(current_conditions, OWNED_LISTENER_SET_CONDITIONS),
-        status::filter_and_sort_conditions(&top_conditions, OWNED_LISTENER_SET_CONDITIONS),
-    );
-    let listener_status_changed =
-        listener_set_listeners_changed(ls.status.as_ref(), &per_listener, &listener_statuses);
-
     let api: Api<ListenerSet> = Api::namespaced(ctx.client.clone(), &namespace);
-    let mut status_stale = false;
-    if listener_status_changed || !status::conditions_equal(&owned_current_top, &owned_desired_top)
-    {
-        let pp = kube::api::PatchParams::apply("minkgw").force();
-        let updated = status::with_write_timeout(
-            "ListenerSet status patch",
-            api.patch_status(&name, &pp, &kube::api::Patch::Apply(desired_status)),
+    let status_write = status::patch_atomic_status_with_rv(&api, &name, ls.as_ref(), |current| {
+        build_listener_set_status_patch(
+            current,
+            &name,
+            &namespace,
+            &top_conditions,
+            &per_listener,
+            &attached_routes,
         )
-        .await?;
-        ctx.store.note_status_written(&updated);
-    } else {
-        status_stale = ctx.store.note_status_unchanged(ls.as_ref());
-    }
+    })
+    .await?;
+    let status_stale = status_write.record(&ctx.store, ls.as_ref());
 
     crate::tls_policy::emit_policy_warning_events(&ctx.client, &audit.warning_events).await;
 
@@ -956,6 +906,71 @@ pub const OWNED_LISTENER_SET_CONDITIONS: &[&str] = &["Accepted", "Programmed"];
 /// Condition types owned by minkgw on `ListenerSet.status.listeners[].conditions`.
 pub const OWNED_LISTENER_CONDITIONS: &[&str] =
     &["Accepted", "Programmed", "Conflicted", "ResolvedRefs"];
+
+fn build_listener_set_status_patch(
+    current: &ListenerSet,
+    name: &str,
+    namespace: &str,
+    top_conditions: &[Condition],
+    per_listener: &[status::DesiredListenerStatus],
+    attached_routes: &[i64],
+) -> Option<serde_json::Value> {
+    let current_conditions = current
+        .status
+        .as_ref()
+        .map(|s| s.conditions.as_slice())
+        .unwrap_or(&[]);
+    let current_listeners = current
+        .status
+        .as_ref()
+        .map(|s| s.listeners.as_slice())
+        .unwrap_or(&[]);
+
+    let listener_statuses: Vec<serde_json::Value> = per_listener
+        .iter()
+        .enumerate()
+        .map(|(idx, (lname, conds, supported_kinds))| {
+            let mut preserved = conds.clone();
+            if let Some(existing) = current_listeners.iter().find(|l| l.name == *lname) {
+                status::preserve_last_transition_times(&existing.conditions, &mut preserved);
+            }
+            let attached = attached_routes.get(idx).copied().unwrap_or(0);
+            json!({
+                "name": lname,
+                "attachedRoutes": attached,
+                "conditions": status::conditions_to_json(&preserved),
+                "supportedKinds": supported_kinds.iter().map(|(g, k)| json!({"group": g, "kind": k})).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+
+    let (owned_current_top, owned_desired_top) = (
+        status::filter_and_sort_conditions(current_conditions, OWNED_LISTENER_SET_CONDITIONS),
+        status::filter_and_sort_conditions(top_conditions, OWNED_LISTENER_SET_CONDITIONS),
+    );
+    let listener_status_changed =
+        listener_set_listeners_changed(current.status.as_ref(), per_listener, &listener_statuses);
+    if !listener_status_changed && status::conditions_equal(&owned_current_top, &owned_desired_top)
+    {
+        return None;
+    }
+
+    let mut preserved_top = top_conditions.to_vec();
+    status::preserve_last_transition_times(current_conditions, &mut preserved_top);
+
+    Some(json!({
+        "apiVersion": "gateway.networking.k8s.io/v1",
+        "kind": "ListenerSet",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+        },
+        "status": {
+            "conditions": status::conditions_to_json(&preserved_top),
+            "listeners": listener_statuses,
+        }
+    }))
+}
 
 fn listener_set_listeners_changed(
     current_status: Option<&crate::gateway_types::ListenerSetStatus>,
@@ -1785,5 +1800,174 @@ mod tests {
                 .reason,
             "UnsupportedValue"
         );
+    }
+
+    #[test]
+    fn build_listener_set_status_patch_preserves_last_transition_time_for_top_and_listener_conditions()
+     {
+        let t1: k8s_openapi::jiff::Timestamp = "2026-01-01T00:00:01Z".parse().unwrap();
+        let t2: k8s_openapi::jiff::Timestamp = "2026-01-01T00:00:02Z".parse().unwrap();
+        let _clock = status::pin_condition_time(t2);
+
+        let ls: ListenerSet = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "ListenerSet",
+            "metadata": { "name": "ls", "namespace": "apps", "generation": 2, "resourceVersion": "2" },
+            "spec": { "parentRef": { "name": "gw" }, "listeners": [] },
+            "status": {
+                "conditions": [
+                    { "type": "Accepted", "status": "True", "reason": "Accepted", "message": "ok", "observedGeneration": 1, "lastTransitionTime": t1.to_string() },
+                    { "type": "Programmed", "status": "False", "reason": "Pending", "message": "wait", "observedGeneration": 1, "lastTransitionTime": t1.to_string() }
+                ],
+                "listeners": [
+                    {
+                        "name": "http",
+                        "attachedRoutes": 0,
+                        "conditions": [
+                            { "type": "Accepted", "status": "True", "reason": "Accepted", "message": "ok", "observedGeneration": 1, "lastTransitionTime": t1.to_string() },
+                            { "type": "Programmed", "status": "False", "reason": "Pending", "message": "wait", "observedGeneration": 1, "lastTransitionTime": t1.to_string() }
+                        ]
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let top_desired = vec![
+            status::build_condition("Accepted", true, "Accepted", "ListenerSet accepted", 2),
+            status::build_condition(
+                "Programmed",
+                true,
+                "Programmed",
+                "ListenerSet programmed",
+                2,
+            ),
+        ];
+        let per_listener = vec![(
+            "http".to_string(),
+            vec![
+                status::build_condition("Accepted", true, "Accepted", "Listener accepted", 2),
+                status::build_condition("Programmed", true, "Programmed", "Listener programmed", 2),
+            ],
+            vec![(
+                "gateway.networking.k8s.io".to_string(),
+                "HTTPRoute".to_string(),
+            )],
+        )];
+        let payload =
+            build_listener_set_status_patch(&ls, "ls", "apps", &top_desired, &per_listener, &[1])
+                .unwrap();
+
+        fn ts_of<'a>(conds: &'a [serde_json::Value], ty: &str) -> &'a str {
+            conds.iter().find(|c| c["type"] == ty).unwrap()["lastTransitionTime"]
+                .as_str()
+                .unwrap()
+        }
+        let top_conds = payload["status"]["conditions"].as_array().unwrap();
+        assert_eq!(ts_of(top_conds, "Accepted"), t1.to_string());
+        assert_eq!(ts_of(top_conds, "Programmed"), t2.to_string());
+        let l_conds = payload["status"]["listeners"][0]["conditions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(ts_of(l_conds, "Accepted"), t1.to_string());
+        assert_eq!(ts_of(l_conds, "Programmed"), t2.to_string());
+        assert_eq!(payload["status"]["listeners"][0]["attachedRoutes"], 1);
+    }
+
+    #[tokio::test]
+    async fn listener_set_stale_rv_conflict_preserves_server_last_transition_time() {
+        use kube::client::Body;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let t1: k8s_openapi::jiff::Timestamp = "2026-01-01T00:00:01Z".parse().unwrap();
+        let t2: k8s_openapi::jiff::Timestamp = "2026-01-01T00:00:02Z".parse().unwrap();
+        let _clock = status::pin_condition_time(t2);
+
+        let stale_ls: ListenerSet = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "ListenerSet",
+            "metadata": { "name": "ls", "namespace": "apps", "uid": "ls-1", "generation": 1, "resourceVersion": "1" },
+            "spec": { "parentRef": { "name": "gw" }, "listeners": [] }
+        }))
+        .unwrap();
+        let server = Arc::new(Mutex::new(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "ListenerSet",
+            "metadata": { "name": "ls", "namespace": "apps", "uid": "ls-1", "generation": 1, "resourceVersion": "2" },
+            "spec": { "parentRef": { "name": "gw" }, "listeners": [] },
+            "status": {
+                "conditions": [
+                    { "type": "Accepted", "status": "True", "reason": "Accepted", "message": "ok", "observedGeneration": 1, "lastTransitionTime": t1.to_string() },
+                    { "type": "Programmed", "status": "False", "reason": "Pending", "message": "wait", "observedGeneration": 1, "lastTransitionTime": t1.to_string() }
+                ],
+                "listeners": []
+            }
+        })));
+        let conflicts = Arc::new(AtomicUsize::new(0));
+        let server_svc = Arc::clone(&server);
+        let conflicts_svc = Arc::clone(&conflicts);
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let server = Arc::clone(&server_svc);
+            let conflicts = Arc::clone(&conflicts_svc);
+            async move {
+                if req.method() == http::Method::GET {
+                    let body = serde_json::to_vec(&*server.lock().unwrap()).unwrap();
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                        http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    );
+                }
+                let bytes = req.into_body().collect_bytes().await.unwrap();
+                let patch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let sent_rv = patch["metadata"]["resourceVersion"].as_str().unwrap_or("");
+                let mut guard = server.lock().unwrap();
+                if guard["metadata"]["resourceVersion"].as_str().unwrap_or("") != sent_rv {
+                    conflicts.fetch_add(1, Ordering::SeqCst);
+                    let err = serde_json::to_vec(&json!({
+                        "kind": "Status", "apiVersion": "v1", "status": "Failure",
+                        "reason": "Conflict", "code": 409
+                    }))
+                    .unwrap();
+                    return Ok(http::Response::builder()
+                        .status(409)
+                        .header("content-type", "application/json")
+                        .body(Body::from(err))
+                        .unwrap());
+                }
+                guard["status"] = patch["status"].clone();
+                guard["metadata"]["resourceVersion"] = json!("3");
+                let body = serde_json::to_vec(&*guard).unwrap();
+                Ok(http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap())
+            }
+        });
+        let api: Api<ListenerSet> = Api::namespaced(kube::Client::new(svc, "default"), "apps");
+        let top_desired = vec![
+            status::build_condition("Accepted", true, "Accepted", "ok", 1),
+            status::build_condition("Programmed", true, "Programmed", "ready", 1),
+        ];
+        status::patch_atomic_status_with_rv(&api, "ls", &stale_ls, |current| {
+            build_listener_set_status_patch(current, "ls", "apps", &top_desired, &[], &[])
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(conflicts.load(Ordering::SeqCst), 1);
+        let final_obj = server.lock().unwrap().clone();
+        let conds = final_obj["status"]["conditions"].as_array().unwrap();
+        let ts_of = |ty: &str| {
+            conds.iter().find(|c| c["type"] == ty).unwrap()["lastTransitionTime"]
+                .as_str()
+                .unwrap()
+        };
+        assert_eq!(ts_of("Accepted"), t1.to_string());
+        assert_eq!(ts_of("Programmed"), t2.to_string());
     }
 }

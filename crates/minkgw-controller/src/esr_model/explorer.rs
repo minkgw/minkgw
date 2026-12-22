@@ -137,6 +137,7 @@ pub(crate) fn check_step_properties(
 ) -> Result<(), String> {
     if mutated_server && matches!(step, Step::Reconcile(..) | Step::Continue(..)) {
         properties::check_foreign_status_preserved(&before.cluster, &after.cluster, writes)?;
+        properties::check_condition_transition_times(step, before, after, writes)?;
     }
     Ok(())
 }

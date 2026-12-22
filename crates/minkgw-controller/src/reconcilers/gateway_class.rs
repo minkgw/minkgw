@@ -1176,28 +1176,17 @@ pub(crate) fn apply_gateway_class_eval_to_store(
 /// needed.
 pub(crate) fn plan_gateway_class_status_patch(
     gc: &GatewayClass,
-    mut desired_conditions: Vec<Condition>,
+    desired_conditions: &[Condition],
 ) -> Option<serde_json::Value> {
     let name = gc.metadata.name.as_deref()?;
-    if !gateway_class_status_needs_patch(
-        gc.status.as_ref(),
-        &desired_conditions,
-        SUPPORTED_FEATURES,
-    ) {
+    if !gateway_class_status_needs_patch(gc.status.as_ref(), desired_conditions, SUPPORTED_FEATURES)
+    {
         return None;
     }
 
-    // Preserve lastTransitionTime for conditions whose status hasn't changed.
+    let mut preserved = desired_conditions.to_vec();
     if let Some(current_status) = gc.status.as_ref() {
-        for desired in &mut desired_conditions {
-            if let Some(existing) = current_status
-                .conditions
-                .iter()
-                .find(|c| c.type_ == desired.type_ && c.status == desired.status)
-            {
-                desired.last_transition_time = existing.last_transition_time.clone();
-            }
-        }
+        status::preserve_last_transition_times(&current_status.conditions, &mut preserved);
     }
 
     Some(json!({
@@ -1207,31 +1196,35 @@ pub(crate) fn plan_gateway_class_status_patch(
             "name": name,
         },
         "status": {
-            "conditions": desired_conditions.iter().map(|c| json!({
-                "type": c.type_,
-                "status": c.status,
-                "reason": c.reason,
-                "message": c.message,
-                "observedGeneration": c.observed_generation,
-                "lastTransitionTime": c.last_transition_time.0.to_string(),
-            })).collect::<Vec<_>>(),
+            "conditions": status::conditions_to_json(&preserved),
             "supportedFeatures": SUPPORTED_FEATURES.iter().map(|f| json!({"name": f})).collect::<Vec<_>>(),
         }
     }))
 }
 
-/// Apply a planned `GatewayClass /status` patch and record the written RV in
-/// `store.status_watch_gate`.
+/// Apply a `GatewayClass /status` patch with optimistic `resourceVersion`
+/// concurrency and record the written RV in `store.status_watch_gate`.
 pub(crate) async fn apply_gateway_class_status_patch(
-    gc_name: &str,
-    desired_status: serde_json::Value,
+    gc: &GatewayClass,
+    desired_conditions: &[Condition],
     client: &kube::Client,
     store: &ConfigStore,
 ) -> Result<Action, ReconcileError> {
+    let name = gc
+        .metadata
+        .name
+        .as_deref()
+        .ok_or_else(|| ReconcileError::MissingField("metadata.name".to_string()))?;
     let api: Api<GatewayClass> = Api::all(client.clone());
-    let updated = status::apply_status(&api, gc_name, desired_status).await?;
-    store.note_status_written(&updated);
-    Ok(Action::await_change())
+    let status_write = status::patch_atomic_status_with_rv(&api, name, gc, |current| {
+        plan_gateway_class_status_patch(current, desired_conditions)
+    })
+    .await?;
+    if status_write.record(store, gc) {
+        Ok(Action::requeue(std::time::Duration::ZERO))
+    } else {
+        Ok(Action::await_change())
+    }
 }
 
 pub async fn reconcile_gateway_class_with_support(
@@ -1299,15 +1292,8 @@ pub async fn reconcile_gateway_class_with_support(
     }
 
     let desired_conditions = apply_gateway_class_eval_to_store(&ctx.store, name, lkg_ns, eval);
-    let Some(desired_status) = plan_gateway_class_status_patch(gc.as_ref(), desired_conditions)
-    else {
-        if ctx.store.note_status_unchanged(gc.as_ref()) {
-            return Ok(Action::requeue(std::time::Duration::ZERO));
-        }
-        return Ok(Action::await_change());
-    };
-
-    apply_gateway_class_status_patch(name, desired_status, &ctx.client, &ctx.store).await
+    apply_gateway_class_status_patch(gc.as_ref(), &desired_conditions, &ctx.client, &ctx.store)
+        .await
 }
 
 pub async fn reconcile_gateway_class(
@@ -2684,5 +2670,55 @@ mod tests {
             *deleted_keys.lock().unwrap(),
             vec!["mip2-corrupt".to_string()]
         );
+    }
+
+    #[test]
+    fn plan_gateway_class_status_patch_preserves_unchanged_and_updates_transitioned_condition() {
+        let t1: k8s_openapi::jiff::Timestamp = "2026-01-01T00:00:01Z".parse().unwrap();
+        let t2: k8s_openapi::jiff::Timestamp = "2026-01-01T00:00:02Z".parse().unwrap();
+        let _clock = status::pin_condition_time(t2);
+
+        let gc: GatewayClass = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GatewayClass",
+            "metadata": { "name": "minkgw", "generation": 2 },
+            "spec": { "controllerName": CONTROLLER_NAME },
+            "status": {
+                "conditions": [
+                    {
+                        "type": "Accepted", "status": "True", "reason": "Accepted",
+                        "message": "ok", "observedGeneration": 1,
+                        "lastTransitionTime": t1.to_string()
+                    },
+                    {
+                        "type": "SupportedVersion", "status": "True", "reason": "SupportedVersion",
+                        "message": "v1", "observedGeneration": 1,
+                        "lastTransitionTime": t1.to_string()
+                    }
+                ],
+                "supportedFeatures": SUPPORTED_FEATURES.iter().map(|f| json!({ "name": f })).collect::<Vec<_>>()
+            }
+        }))
+        .unwrap();
+
+        let desired = vec![
+            status::build_condition("Accepted", false, "InvalidParameters", "bad config", 2),
+            status::build_condition(
+                "SupportedVersion",
+                true,
+                "SupportedVersion",
+                "Gateway API v1 supported",
+                2,
+            ),
+        ];
+        let payload = plan_gateway_class_status_patch(&gc, &desired).unwrap();
+        let conds = payload["status"]["conditions"].as_array().unwrap();
+        let ts_of = |ty: &str| {
+            conds.iter().find(|c| c["type"] == ty).unwrap()["lastTransitionTime"]
+                .as_str()
+                .unwrap()
+        };
+        assert_eq!(ts_of("Accepted"), t2.to_string());
+        assert_eq!(ts_of("SupportedVersion"), t1.to_string());
     }
 }

@@ -6,10 +6,16 @@
 //!   a resting place.
 //! - Compiling the resting `ConfigStore` yields the same `CompiledConfig`
 //!   (including `config_fingerprint`) as compiling a fresh controller's store.
+//! - Condition `lastTransitionTime` stays unchanged for unchanged `(scope,
+//!   type, status)` conditions and advances appropriately on transitions and
+//!   newly added conditions across every controller `/status` write.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::api_server::{Cluster, ObjKey};
+use super::api_server::{Cluster, Kind, ObjKey};
+use super::scheduler::{Sim, Step};
 use crate::compiler::{compile_config_with_withheld, config_fingerprint};
 use crate::reconcilers::CONTROLLER_NAME;
 use crate::store::{ConfigStore, NamespacedName, ParentKind, ParentRefState};
@@ -223,4 +229,543 @@ pub(crate) fn check_compiled_config_matches_fresh(
         ));
     }
     Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct NormalizedRef {
+    group: String,
+    kind: String,
+    namespace: String,
+    name: String,
+    section_name: Option<String>,
+    port: Option<i64>,
+}
+
+fn normalize_ref(val: &Value, default_ns: &str) -> NormalizedRef {
+    let norm_str = |key: &str, default: &str| {
+        val.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default)
+            .to_string()
+    };
+    let section_name = val
+        .get("sectionName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    NormalizedRef {
+        group: norm_str("group", "gateway.networking.k8s.io"),
+        kind: norm_str("kind", "Gateway"),
+        namespace: norm_str("namespace", default_ns),
+        name: val
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        section_name,
+        port: val.get("port").and_then(Value::as_i64),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ConditionScope {
+    TopLevel,
+    Listener(String),
+    Parent {
+        controller_name: String,
+        parent_ref: NormalizedRef,
+    },
+    Ancestor {
+        controller_name: String,
+        ancestor_ref: NormalizedRef,
+    },
+}
+
+type ConditionMap = BTreeMap<(ConditionScope, String), (Option<String>, Option<String>)>;
+
+fn record_conditions(out: &mut ConditionMap, scope: ConditionScope, conds: Option<&Value>) {
+    let Some(arr) = conds.and_then(Value::as_array) else {
+        return;
+    };
+    for c in arr {
+        let Some(ty) = c.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        let status = c.get("status").and_then(Value::as_str).map(str::to_string);
+        let ltt = c
+            .get("lastTransitionTime")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        out.insert((scope.clone(), ty.to_string()), (status, ltt));
+    }
+}
+
+fn extract_conditions(obj: &Value, default_ns: &str) -> ConditionMap {
+    let mut out = ConditionMap::new();
+    let Some(status) = obj.get("status") else {
+        return out;
+    };
+    record_conditions(&mut out, ConditionScope::TopLevel, status.get("conditions"));
+    if let Some(listeners) = status.get("listeners").and_then(Value::as_array) {
+        for l in listeners {
+            let name = l
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            record_conditions(
+                &mut out,
+                ConditionScope::Listener(name),
+                l.get("conditions"),
+            );
+        }
+    }
+    if let Some(parents) = status.get("parents").and_then(Value::as_array) {
+        for p in parents {
+            let controller_name = p
+                .get("controllerName")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let parent_ref = normalize_ref(&p["parentRef"], default_ns);
+            record_conditions(
+                &mut out,
+                ConditionScope::Parent {
+                    controller_name,
+                    parent_ref,
+                },
+                p.get("conditions"),
+            );
+        }
+    }
+    if let Some(ancestors) = status.get("ancestors").and_then(Value::as_array) {
+        for a in ancestors {
+            let controller_name = a
+                .get("controllerName")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let ancestor_ref = normalize_ref(&a["ancestorRef"], default_ns);
+            record_conditions(
+                &mut out,
+                ConditionScope::Ancestor {
+                    controller_name,
+                    ancestor_ref,
+                },
+                a.get("conditions"),
+            );
+        }
+    }
+    out
+}
+
+/// Expected `lastTransitionTime` values for newly added or transitioned
+/// conditions during a single `/status` write.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExpectedConditionTimes {
+    /// Expected stamp for new/transitioned TopLevel, Parent, and Ancestor conditions.
+    pub(crate) top_level: k8s_openapi::jiff::Timestamp,
+    /// Expected stamp for new/transitioned Listener conditions.
+    pub(crate) listener: k8s_openapi::jiff::Timestamp,
+}
+
+impl ExpectedConditionTimes {
+    pub(crate) fn uniform(ts: k8s_openapi::jiff::Timestamp) -> Self {
+        Self {
+            top_level: ts,
+            listener: ts,
+        }
+    }
+}
+
+/// Verify Kubernetes `metav1.Condition.lastTransitionTime` semantics for one
+/// object across a single server-mutating reconcile step:
+/// - Unchanged `(scope, type, status)` must keep its exact prior timestamp.
+/// - Transitioned `status` must receive the expected stage timestamp (distinct
+///   from prior).
+/// - Newly added conditions must receive the expected stage timestamp.
+pub(crate) fn check_object_condition_transition_times(
+    key: &ObjKey,
+    before_obj: &Value,
+    after_obj: &Value,
+    expected: ExpectedConditionTimes,
+) -> Result<(), String> {
+    if before_obj["metadata"]["uid"] != after_obj["metadata"]["uid"] {
+        return Ok(());
+    }
+    let top_ts_str = expected.top_level.to_string();
+    let listener_ts_str = expected.listener.to_string();
+    let before_map = extract_conditions(before_obj, &key.1);
+    let after_map = extract_conditions(after_obj, &key.1);
+    for ((scope, cond_type), (after_status, after_ltt)) in &after_map {
+        let Some(after_ltt_str) = after_ltt.as_deref().filter(|s| !s.is_empty()) else {
+            return Err(format!(
+                "{} {}/{}: {scope:?} condition {cond_type} missing lastTransitionTime",
+                key.0, key.1, key.2
+            ));
+        };
+        let expected_ts = match scope {
+            ConditionScope::Listener(_) => listener_ts_str.as_str(),
+            ConditionScope::TopLevel
+            | ConditionScope::Parent { .. }
+            | ConditionScope::Ancestor { .. } => top_ts_str.as_str(),
+        };
+        if let Some((before_status, before_ltt)) =
+            before_map.get(&(scope.clone(), cond_type.clone()))
+        {
+            if before_status == after_status {
+                if after_ltt != before_ltt {
+                    return Err(format!(
+                        "{} {}/{}: {scope:?} condition {cond_type} (status={after_status:?}) changed lastTransitionTime from {before_ltt:?} to {after_ltt:?}",
+                        key.0, key.1, key.2
+                    ));
+                }
+            } else if after_ltt_str != expected_ts || after_ltt == before_ltt {
+                return Err(format!(
+                    "{} {}/{}: {scope:?} condition {cond_type} transitioned {before_status:?} -> {after_status:?} with lastTransitionTime={after_ltt:?} (prior={before_ltt:?}, expected {expected_ts})",
+                    key.0, key.1, key.2
+                ));
+            }
+        } else if after_ltt_str != expected_ts {
+            return Err(format!(
+                "{} {}/{}: new {scope:?} condition {cond_type} has lastTransitionTime={after_ltt:?} (expected {expected_ts})",
+                key.0, key.1, key.2
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Property 4: verify `lastTransitionTime` preservation and freshness across
+/// every `/status` write issued by `Step::Reconcile` or `Step::Continue`.
+pub(crate) fn check_condition_transition_times(
+    step: &Step,
+    before: &Sim,
+    after: &Sim,
+    writes: &[(ObjKey, Option<String>)],
+) -> Result<(), String> {
+    use super::scheduler::{GatewayClassStage, GatewayStage, InFlightReconcile};
+
+    let step_ts = super::scheduler::model_timestamp(before.cluster.rv);
+    let expected = match step {
+        Step::Continue(Kind::Gateway, key) => {
+            match before.in_flight.get(&(Kind::Gateway, key.clone())) {
+                Some(InFlightReconcile::Gateway {
+                    stage:
+                        GatewayStage::StatusPatch {
+                            prepared_ts,
+                            post_ts,
+                            ..
+                        },
+                    ..
+                }) => ExpectedConditionTimes {
+                    top_level: *post_ts,
+                    listener: *prepared_ts,
+                },
+                _ => ExpectedConditionTimes::uniform(step_ts),
+            }
+        }
+        Step::Continue(Kind::GatewayClass, key) => {
+            match before.in_flight.get(&(Kind::GatewayClass, key.clone())) {
+                Some(InFlightReconcile::GatewayClass {
+                    stage: GatewayClassStage::StatusPatch { eval_ts, .. },
+                    ..
+                }) => ExpectedConditionTimes::uniform(*eval_ts),
+                _ => ExpectedConditionTimes::uniform(step_ts),
+            }
+        }
+        _ => ExpectedConditionTimes::uniform(step_ts),
+    };
+    let mut seen: BTreeSet<&ObjKey> = BTreeSet::new();
+    for (key, sub) in writes {
+        if sub.as_deref() != Some("status") || !seen.insert(key) {
+            continue;
+        }
+        let (Some(before_obj), Some(after_obj)) = (
+            before.cluster.objects.get(key),
+            after.cluster.objects.get(key),
+        ) else {
+            continue;
+        };
+        check_object_condition_transition_times(key, before_obj, after_obj, expected)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn check_object_condition_transition_times_verifies_all_scopes_and_rules() {
+        let t1_str = "2026-01-01T00:00:01Z";
+        let t2_str = "2026-01-01T00:00:02Z";
+        let t3_str = "2026-01-01T00:00:03Z";
+        let t2: k8s_openapi::jiff::Timestamp = t2_str.parse().unwrap();
+        let t3: k8s_openapi::jiff::Timestamp = t3_str.parse().unwrap();
+        let gw_key: ObjKey = ("gateways".into(), "infra".into(), "gw".into());
+        let rt_key: ObjKey = ("tcproutes".into(), "apps".into(), "r".into());
+        let pol_key: ObjKey = ("backendtlspolicies".into(), "apps".into(), "p".into());
+
+        // Top-level + listener: unchanged keeps t1, flipped gets t2, new gets t2 -> Ok.
+        let gw_before = json!({
+            "metadata": { "uid": "u1" },
+            "status": {
+                "conditions": [
+                    { "type": "Accepted", "status": "True", "lastTransitionTime": t1_str },
+                    { "type": "Programmed", "status": "False", "lastTransitionTime": t1_str }
+                ],
+                "listeners": [{
+                    "name": "http",
+                    "conditions": [
+                        { "type": "Accepted", "status": "True", "lastTransitionTime": t1_str }
+                    ]
+                }]
+            }
+        });
+        let gw_after_ok = json!({
+            "metadata": { "uid": "u1" },
+            "status": {
+                "conditions": [
+                    { "type": "Accepted", "status": "True", "lastTransitionTime": t1_str },
+                    { "type": "Programmed", "status": "True", "lastTransitionTime": t2_str },
+                    { "type": "ResolvedRefs", "status": "True", "lastTransitionTime": t2_str }
+                ],
+                "listeners": [{
+                    "name": "http",
+                    "conditions": [
+                        { "type": "Accepted", "status": "True", "lastTransitionTime": t1_str }
+                    ]
+                }]
+            }
+        });
+        assert!(
+            check_object_condition_transition_times(
+                &gw_key,
+                &gw_before,
+                &gw_after_ok,
+                ExpectedConditionTimes::uniform(t2),
+            )
+            .is_ok()
+        );
+
+        // Split-API Gateway: listener conditions stamped at prepared_ts (t2),
+        // top-level conditions stamped at post_ts (t3), even when PATCH runs at t4.
+        let split_expected = ExpectedConditionTimes {
+            top_level: t3,
+            listener: t2,
+        };
+        let gw_split_ok = json!({
+            "metadata": { "uid": "u1" },
+            "status": {
+                "conditions": [
+                    { "type": "Accepted", "status": "True", "lastTransitionTime": t1_str },
+                    { "type": "Programmed", "status": "True", "lastTransitionTime": t3_str },
+                    { "type": "ResolvedRefs", "status": "True", "lastTransitionTime": t3_str }
+                ],
+                "listeners": [{
+                    "name": "http",
+                    "conditions": [
+                        { "type": "Accepted", "status": "True", "lastTransitionTime": t1_str },
+                        { "type": "ResolvedRefs", "status": "True", "lastTransitionTime": t2_str }
+                    ]
+                }]
+            }
+        });
+        assert!(
+            check_object_condition_transition_times(
+                &gw_key,
+                &gw_before,
+                &gw_split_ok,
+                split_expected,
+            )
+            .is_ok()
+        );
+
+        // Negative: new listener condition stamped earlier than preparation (t1 < t2) -> Err.
+        let mut gw_split_old_listener = gw_split_ok.clone();
+        gw_split_old_listener["status"]["listeners"][0]["conditions"][1]["lastTransitionTime"] =
+            json!(t1_str);
+        assert!(
+            check_object_condition_transition_times(
+                &gw_key,
+                &gw_before,
+                &gw_split_old_listener,
+                split_expected,
+            )
+            .unwrap_err()
+            .contains("Listener")
+        );
+
+        // Negative: new top-level condition stamped earlier than post (t2 < t3) -> Err.
+        let mut gw_split_old_top = gw_split_ok.clone();
+        gw_split_old_top["status"]["conditions"][2]["lastTransitionTime"] = json!(t2_str);
+        assert!(
+            check_object_condition_transition_times(
+                &gw_key,
+                &gw_before,
+                &gw_split_old_top,
+                split_expected,
+            )
+            .unwrap_err()
+            .contains("ResolvedRefs")
+        );
+
+        // Unchanged top-level condition resetting timestamp -> Err.
+        let mut gw_bad_reset = gw_after_ok.clone();
+        gw_bad_reset["status"]["conditions"][0]["lastTransitionTime"] = json!(t2_str);
+        assert!(
+            check_object_condition_transition_times(
+                &gw_key,
+                &gw_before,
+                &gw_bad_reset,
+                ExpectedConditionTimes::uniform(t2),
+            )
+            .unwrap_err()
+            .contains("Accepted")
+        );
+
+        // Flipped condition keeping stale timestamp -> Err.
+        let mut gw_bad_stale = gw_after_ok.clone();
+        gw_bad_stale["status"]["conditions"][1]["lastTransitionTime"] = json!(t1_str);
+        assert!(
+            check_object_condition_transition_times(
+                &gw_key,
+                &gw_before,
+                &gw_bad_stale,
+                ExpectedConditionTimes::uniform(t2),
+            )
+            .unwrap_err()
+            .contains("Programmed")
+        );
+
+        // New condition stamped with stale timestamp -> Err.
+        let mut gw_bad_new = gw_after_ok.clone();
+        gw_bad_new["status"]["conditions"][2]["lastTransitionTime"] = json!(t1_str);
+        assert!(
+            check_object_condition_transition_times(
+                &gw_key,
+                &gw_before,
+                &gw_bad_new,
+                ExpectedConditionTimes::uniform(t2),
+            )
+            .unwrap_err()
+            .contains("ResolvedRefs")
+        );
+
+        // Unchanged listener condition resetting timestamp -> Err.
+        let mut gw_bad_listener = gw_after_ok.clone();
+        gw_bad_listener["status"]["listeners"][0]["conditions"][0]["lastTransitionTime"] =
+            json!(t2_str);
+        assert!(
+            check_object_condition_transition_times(
+                &gw_key,
+                &gw_before,
+                &gw_bad_listener,
+                ExpectedConditionTimes::uniform(t2),
+            )
+            .unwrap_err()
+            .contains("Listener")
+        );
+
+        // Different UID (recreated incarnation) -> skipped.
+        let mut gw_recreated = gw_bad_reset.clone();
+        gw_recreated["metadata"]["uid"] = json!("u2");
+        assert!(
+            check_object_condition_transition_times(
+                &gw_key,
+                &gw_before,
+                &gw_recreated,
+                ExpectedConditionTimes::uniform(t2),
+            )
+            .is_ok()
+        );
+
+        // Route parent scope normalizes default group/kind/namespace.
+        let rt_before = json!({
+            "metadata": { "uid": "r1" },
+            "status": {
+                "parents": [{
+                    "parentRef": { "name": "gw" },
+                    "controllerName": "github.com/minkgw/minkgw",
+                    "conditions": [{ "type": "Accepted", "status": "True", "lastTransitionTime": t1_str }]
+                }]
+            }
+        });
+        let rt_after_ok = json!({
+            "metadata": { "uid": "r1" },
+            "status": {
+                "parents": [{
+                    "parentRef": {
+                        "group": "gateway.networking.k8s.io",
+                        "kind": "Gateway",
+                        "namespace": "apps",
+                        "name": "gw"
+                    },
+                    "controllerName": "github.com/minkgw/minkgw",
+                    "conditions": [{ "type": "Accepted", "status": "True", "lastTransitionTime": t1_str }]
+                }]
+            }
+        });
+        assert!(
+            check_object_condition_transition_times(
+                &rt_key,
+                &rt_before,
+                &rt_after_ok,
+                ExpectedConditionTimes::uniform(t2),
+            )
+            .is_ok()
+        );
+        let mut rt_after_bad = rt_after_ok.clone();
+        rt_after_bad["status"]["parents"][0]["conditions"][0]["lastTransitionTime"] = json!(t2_str);
+        assert!(
+            check_object_condition_transition_times(
+                &rt_key,
+                &rt_before,
+                &rt_after_bad,
+                ExpectedConditionTimes::uniform(t2),
+            )
+            .unwrap_err()
+            .contains("Parent")
+        );
+
+        // Policy ancestor scope checks normalized ancestorRef.
+        let pol_before = json!({
+            "metadata": { "uid": "p1" },
+            "status": {
+                "ancestors": [{
+                    "ancestorRef": { "name": "gw" },
+                    "controllerName": "github.com/minkgw/minkgw",
+                    "conditions": [{ "type": "ResolvedRefs", "status": "True", "lastTransitionTime": t1_str }]
+                }]
+            }
+        });
+        let pol_after_bad = json!({
+            "metadata": { "uid": "p1" },
+            "status": {
+                "ancestors": [{
+                    "ancestorRef": {
+                        "group": "gateway.networking.k8s.io",
+                        "kind": "Gateway",
+                        "namespace": "apps",
+                        "name": "gw"
+                    },
+                    "controllerName": "github.com/minkgw/minkgw",
+                    "conditions": [{ "type": "ResolvedRefs", "status": "True", "lastTransitionTime": t2_str }]
+                }]
+            }
+        });
+        assert!(
+            check_object_condition_transition_times(
+                &pol_key,
+                &pol_before,
+                &pol_after_bad,
+                ExpectedConditionTimes::uniform(t2),
+            )
+            .unwrap_err()
+            .contains("Ancestor")
+        );
+    }
 }

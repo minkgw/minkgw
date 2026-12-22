@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use super::api_server::{canonical_observable, clean_for_oracle};
+use super::api_server::{ObjKey, canonical_observable, clean_for_oracle};
 use super::explorer::{
     self, ExploreResult, Graph, GraphNode, InvariantViolation, ReductionMode, StateInvariant,
     ViolationOrigin, explore_with_mode, path_to, replay,
@@ -11,11 +11,17 @@ use super::properties;
 use super::scheduler::{Harness, Sim, Step};
 use crate::store::ConfigStore;
 
+fn edge_writes_status(writes: &[(ObjKey, Option<String>)]) -> bool {
+    writes
+        .iter()
+        .any(|(_, sub)| sub.as_deref() == Some("status"))
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct CheckEdge {
     pub(crate) is_system: bool,
     pub(crate) is_timer: bool,
-    pub(crate) mutated_server: bool,
+    pub(crate) writes_status_or_mutates: bool,
     pub(crate) label: String,
     pub(crate) to: usize,
 }
@@ -412,7 +418,7 @@ pub(crate) fn check_abstract_graph_with_properties(
                     .edges
                     .iter()
                     .enumerate()
-                    .find(|(_, e)| e.is_system && comp_of[e.to] == c && e.mutated_server)
+                    .find(|(_, e)| e.is_system && comp_of[e.to] == c && e.writes_status_or_mutates)
                     .map(|(ei, e)| (m, ei, e.label.clone()))
             })
             .min_by_key(|&(m, _, _)| (dist[m], m))
@@ -423,7 +429,7 @@ pub(crate) fn check_abstract_graph_with_properties(
                 dist[from].saturating_add(1),
                 BadWitness::WriteEdge { from, edge_idx },
                 format!(
-                    "WRITE LOOP: resting place mutates the API server ({write_label}), reached by\n{}",
+                    "WRITE LOOP: resting component attempted a status write or changed server state ({write_label}), reached by\n{}",
                     format_trace(&steps)
                 ),
             ));
@@ -498,7 +504,7 @@ fn to_check_graph(nodes: &[GraphNode]) -> CheckGraph {
                     .map(|e| CheckEdge {
                         is_system: e.step.is_system(),
                         is_timer: e.step.is_timer(),
-                        mutated_server: e.mutated_server,
+                        writes_status_or_mutates: e.mutated_server || edge_writes_status(&e.writes),
                         label: format!("{:?}", e.step),
                         to: e.to,
                     })
@@ -603,9 +609,10 @@ fn verify_witness_in_full_model(
             let rv_before = before.cluster.rv;
             let mut after = before.fork();
             after.apply(step, h);
-            assert_ne!(
-                after.cluster.rv, rv_before,
-                "write-loop edge ({step:?}) did not mutate the API server in the full model"
+            let writes = std::mem::take(&mut after.cluster.last_writes);
+            assert!(
+                after.cluster.rv != rv_before || edge_writes_status(&writes),
+                "write-loop edge ({step:?}) neither mutated the API server nor wrote /status in the full model"
             );
         }
         BadWitness::ObservableDrift { first, path_edges } => {
@@ -818,7 +825,7 @@ mod tests {
         CheckEdge {
             is_system: true,
             is_timer: false,
-            mutated_server: false,
+            writes_status_or_mutates: false,
             label: label.into(),
             to,
         }
@@ -828,7 +835,7 @@ mod tests {
         CheckEdge {
             is_system: true,
             is_timer: true,
-            mutated_server: false,
+            writes_status_or_mutates: false,
             label: label.into(),
             to,
         }
@@ -987,7 +994,7 @@ mod tests {
                     edges: vec![CheckEdge {
                         is_system: true,
                         is_timer: true,
-                        mutated_server: true,
+                        writes_status_or_mutates: true,
                         label: "Reconcile(Gateway)".into(),
                         to: 1,
                     }],
@@ -1018,7 +1025,7 @@ mod tests {
                     edges: vec![CheckEdge {
                         is_system: true,
                         is_timer: true,
-                        mutated_server: true,
+                        writes_status_or_mutates: true,
                         label: "Reconcile(Gateway)".into(),
                         to: 0,
                     }],
