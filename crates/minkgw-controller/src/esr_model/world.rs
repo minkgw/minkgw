@@ -107,6 +107,10 @@ impl World {
                     (route_key(), Arc::from(ATTACH_ROUTE)),
                     json!({"spec": {"parentRefs": [{"name": "gw", "namespace": "infra"}]}}),
                 ),
+                (
+                    (route_key(), Arc::from(BUMP_ROUTE_PORT)),
+                    json!({"spec": {"rules": [{"backendRefs": [{"name": "backend", "port": 8080}]}]}}),
+                ),
             ]),
             actions: vec![
                 UserAction::create(gw_key()),
@@ -135,6 +139,8 @@ impl World {
 pub(crate) const DETACH_ROUTE: &str = "detach";
 /// Edit label: point the route back at `infra/gw`.
 pub(crate) const ATTACH_ROUTE: &str = "attach";
+/// Edit label: change backend port while keeping the route attached and valid.
+pub(crate) const BUMP_ROUTE_PORT: &str = "bump-port";
 
 pub(crate) fn gw_key() -> ObjKey {
     ("gateways".into(), "infra".into(), "gw".into())

@@ -15,8 +15,8 @@ use super::explorer::{MAX_STATES, ReductionMode, budget, replay};
 use super::mutations;
 use super::scheduler::{Harness, Sim, Step};
 use super::world::{
-    ATTACH_ROUTE, DETACH_ROUTE, UserAction, World, gateway_object, gw_key, route_key, route_object,
-    service_object, svc_key,
+    ATTACH_ROUTE, BUMP_ROUTE_PORT, DETACH_ROUTE, UserAction, World, gateway_object, gw_key,
+    route_key, route_object, service_object, svc_key,
 };
 use crate::reconcilers::provisioner::ServiceReplacementState;
 use crate::store::{AppliedState, NamespacedName, PendingLkgCleanup};
@@ -1103,7 +1103,9 @@ fn mutation_redundant_gateway_status_rewrite_fails() {
     // Omit EndpointSlice so the Gateway rests with its address-probe timer
     // active: a redundant status rewrite on each tick must fail with WRITE LOOP.
     let initial = settled_world_without_endpoint_slice(&h, &tcp_world_objects(), 0);
-    let _guard = mutations::with_force_gateway_status_rewrite();
+    let _guard_rewrite = mutations::with_force_gateway_status_rewrite();
+    let _guard_ts = mutations::with_skip_preserve_last_transition_times();
+    let _guard_prop = mutations::with_skip_condition_transition_time_property();
     let report = check(initial, &h, MAX_STATES);
     let Outcome::Violations(violations) = report.outcome else {
         panic!(
@@ -1113,6 +1115,111 @@ fn mutation_redundant_gateway_status_rewrite_fails() {
     };
     assert!(
         violations[0].contains("WRITE LOOP") && violations[0].contains("Reconcile(Gateway"),
+        "{}",
+        violations[0]
+    );
+}
+
+#[test]
+fn route_spec_edit_preserving_conditions_keeps_last_transition_time() {
+    let h = Harness::new();
+    let mut initial = settled_world(&h, &tcp_world_objects(), budget(1));
+    initial.allowed_actions = vec![UserAction::edit(route_key(), BUMP_ROUTE_PORT)];
+    assert_converges(&check(initial, &h, MAX_STATES));
+}
+
+#[test]
+fn mutation_skip_preserve_last_transition_times_fails_on_gateway_and_route() {
+    let h = Harness::new();
+    let _guard = mutations::with_skip_preserve_last_transition_times();
+
+    // 1. Gateway attachedRoutes changes 1 -> 0 while conditions stay unchanged.
+    let mut gw_case = settled_world(&h, &tcp_world_objects(), 1);
+    gw_case.allowed_actions = vec![UserAction::delete(route_key())];
+    let gw_report = check(gw_case.fork(), &h, MAX_STATES);
+    let Outcome::Violations(gw_violations) = gw_report.outcome else {
+        panic!(
+            "expected Gateway lastTransitionTime mutation to fail, got {:?}",
+            gw_report.outcome
+        );
+    };
+    assert!(
+        gw_violations[0].contains("INVARIANT VIOLATED")
+            && gw_violations[0].contains("gateways infra/gw")
+            && gw_violations[0].contains("lastTransitionTime"),
+        "{}",
+        gw_violations[0]
+    );
+
+    // Also verify reduced (POR) search catches Property 4 and replays cleanly in full model.
+    let gw_reduced = check_reduced(gw_case, &h, MAX_STATES);
+    let Outcome::Violations(gw_reduced_violations) = gw_reduced.outcome else {
+        panic!(
+            "expected Gateway lastTransitionTime mutation to fail in reduced search, got {:?}",
+            gw_reduced.outcome
+        );
+    };
+    assert!(
+        gw_reduced_violations[0].contains("INVARIANT VIOLATED")
+            && gw_reduced_violations[0].contains("lastTransitionTime"),
+        "{}",
+        gw_reduced_violations[0]
+    );
+
+    // 2. TCPRoute ResolvedRefs flips True -> False while Accepted stays True.
+    let mut svc_case = settled_world(&h, &tcp_world_objects(), 1);
+    svc_case.allowed_actions = vec![UserAction::delete(svc_key())];
+    let svc_report = check(svc_case, &h, MAX_STATES);
+    let Outcome::Violations(svc_violations) = svc_report.outcome else {
+        panic!(
+            "expected TCPRoute flip lastTransitionTime mutation to fail, got {:?}",
+            svc_report.outcome
+        );
+    };
+    assert!(
+        svc_violations[0].contains("INVARIANT VIOLATED")
+            && svc_violations[0].contains("tcproutes apps/r")
+            && svc_violations[0].contains("Accepted"),
+        "{}",
+        svc_violations[0]
+    );
+
+    // 3. TCPRoute observedGeneration bumps 1 -> 2 while all conditions keep status=True.
+    let mut gen_case = settled_world(&h, &tcp_world_objects(), 1);
+    gen_case.allowed_actions = vec![UserAction::edit(route_key(), BUMP_ROUTE_PORT)];
+    let gen_report = check(gen_case, &h, MAX_STATES);
+    let Outcome::Violations(gen_violations) = gen_report.outcome else {
+        panic!(
+            "expected TCPRoute observedGeneration lastTransitionTime mutation to fail, got {:?}",
+            gen_report.outcome
+        );
+    };
+    assert!(
+        gen_violations[0].contains("INVARIANT VIOLATED")
+            && gen_violations[0].contains("tcproutes apps/r")
+            && gen_violations[0].contains("lastTransitionTime"),
+        "{}",
+        gen_violations[0]
+    );
+}
+
+#[test]
+fn mutation_gateway_status_without_rv_fails_on_stale_cache() {
+    let h = Harness::new();
+    let _guard = mutations::with_skip_gateway_status_rv();
+    let mut initial = Sim::starting_on(&BTreeMap::new(), 1);
+    initial.allowed_actions = vec![UserAction::create(gw_key())];
+    let report = check(initial, &h, MAX_STATES);
+    let Outcome::Violations(violations) = report.outcome else {
+        panic!(
+            "expected Gateway stale-cache status mutation to fail, got {:?}",
+            report.outcome
+        );
+    };
+    assert!(
+        violations[0].contains("INVARIANT VIOLATED")
+            && violations[0].contains("gateways infra/gw")
+            && violations[0].contains("lastTransitionTime"),
         "{}",
         violations[0]
     );

@@ -546,8 +546,22 @@ pub const MAX_POLICY_ANCESTORS: usize = 16;
 /// overflow signaling.
 struct AncestorStatusPlan<'a> {
     foreign: Vec<&'a PolicyAncestorStatus>,
+    existing_ours: Vec<&'a PolicyAncestorStatus>,
     publishable: Vec<(String, String)>,
     unrepresentable: Vec<(String, String)>,
+}
+
+fn ancestor_ref_key<'a>(
+    a: &'a PolicyAncestorStatus,
+    policy_namespace: &'a str,
+) -> (&'a str, &'a str) {
+    let ns = a
+        .ancestor_ref
+        .namespace
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(policy_namespace);
+    (ns, a.ancestor_ref.name.as_str())
 }
 
 fn plan_ancestor_status<'a>(
@@ -559,10 +573,15 @@ fn plan_ancestor_status<'a>(
         .filter(|a| a.controller_name != CONTROLLER_NAME)
         .take(MAX_POLICY_ANCESTORS)
         .collect();
+    let existing_ours: Vec<&PolicyAncestorStatus> = existing_ancestors
+        .iter()
+        .filter(|a| a.controller_name == CONTROLLER_NAME)
+        .collect();
     let available = MAX_POLICY_ANCESTORS.saturating_sub(foreign.len());
     let split = desired_ancestors.len().min(available);
     AncestorStatusPlan {
         foreign,
+        existing_ours,
         publishable: desired_ancestors[..split].to_vec(),
         unrepresentable: desired_ancestors[split..].to_vec(),
     }
@@ -574,21 +593,16 @@ fn build_status_payload(
     plan: &AncestorStatusPlan<'_>,
     desired_conditions: &[Condition],
 ) -> serde_json::Value {
-    let conditions_json: Vec<_> = desired_conditions
-        .iter()
-        .map(|c| {
-            json!({
-                "type": c.type_,
-                "status": c.status,
-                "reason": c.reason,
-                "message": c.message,
-                "observedGeneration": c.observed_generation,
-                "lastTransitionTime": c.last_transition_time.0.to_string(),
-            })
-        })
-        .collect();
-
     let ours = plan.publishable.iter().map(|(gw_ns, gw_name)| {
+        let mut conds = desired_conditions.to_vec();
+        if let Some(existing) = plan
+            .existing_ours
+            .iter()
+            .find(|a| ancestor_ref_key(a, namespace) == (gw_ns.as_str(), gw_name.as_str()))
+        {
+            status::preserve_last_transition_times(&existing.conditions, &mut conds);
+        }
+        let conditions_json = status::conditions_to_json(&conds);
         json!({
             "ancestorRef": {
                 "group": "gateway.networking.k8s.io",
@@ -633,15 +647,7 @@ fn own_ancestor_conditions(
 
     let existing_refs: Vec<(&str, &str)> = existing_ours
         .iter()
-        .map(|a| {
-            (
-                a.ancestor_ref
-                    .namespace
-                    .as_deref()
-                    .unwrap_or(policy_namespace),
-                a.ancestor_ref.name.as_str(),
-            )
-        })
+        .map(|a| ancestor_ref_key(a, policy_namespace))
         .collect();
     let desired_refs: Vec<(&str, &str)> = publishable_ancestors
         .iter()
@@ -2885,5 +2891,105 @@ mod tests {
             crate::tls_policy::TLS_POLICY_METRICS.noncompliant_count(class_audit, "backend_ca"),
             1
         );
+    }
+
+    #[test]
+    fn build_status_payload_preserves_last_transition_time_per_ancestor() {
+        let t1: k8s_openapi::jiff::Timestamp = "2026-01-01T00:00:01Z".parse().unwrap();
+        let t2: k8s_openapi::jiff::Timestamp = "2026-01-01T00:00:02Z".parse().unwrap();
+        let _clock = status::pin_condition_time(t2);
+
+        let existing: Vec<PolicyAncestorStatus> = serde_json::from_value(json!([
+            {
+                "ancestorRef": { "name": "gw-a" },
+                "controllerName": CONTROLLER_NAME,
+                "conditions": [
+                    {
+                        "type": "Accepted", "status": "True", "reason": "Accepted",
+                        "message": "ok", "observedGeneration": 1,
+                        "lastTransitionTime": t1.to_string()
+                    },
+                    {
+                        "type": "ResolvedRefs", "status": "True", "reason": "ResolvedRefs",
+                        "message": "ok", "observedGeneration": 1,
+                        "lastTransitionTime": t1.to_string()
+                    }
+                ]
+            }
+        ]))
+        .unwrap();
+
+        let ancestors = vec![
+            ("apps".to_string(), "gw-a".to_string()),
+            ("apps".to_string(), "gw-b".to_string()),
+        ];
+        let plan = plan_ancestor_status(&existing, &ancestors);
+        let find_ts = |payload: &serde_json::Value, gw: &str, ty: &str| -> String {
+            payload["status"]["ancestors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["ancestorRef"]["name"] == gw)
+                .unwrap()["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["type"] == ty)
+                .unwrap()["lastTransitionTime"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        // Case 1: Accepted flips True -> False, ResolvedRefs stays True, gw-b added.
+        let flipped_conds = vec![
+            status::build_condition("Accepted", false, "Conflicted", "lost", 2),
+            status::build_condition("ResolvedRefs", true, "ResolvedRefs", "ok", 2),
+        ];
+        let payload1 = build_status_payload("pol", "apps", &plan, &flipped_conds);
+        assert_eq!(find_ts(&payload1, "gw-a", "Accepted"), t2.to_string());
+        assert_eq!(find_ts(&payload1, "gw-a", "ResolvedRefs"), t1.to_string());
+        assert_eq!(find_ts(&payload1, "gw-b", "Accepted"), t2.to_string());
+        assert_eq!(find_ts(&payload1, "gw-b", "ResolvedRefs"), t2.to_string());
+
+        // Case 2: No condition flips, gw-b added -> gw-a keeps T1 for both, gw-b gets T2 for both.
+        let same_conds = vec![
+            status::build_condition("Accepted", true, "Accepted", "ok", 2),
+            status::build_condition("ResolvedRefs", true, "ResolvedRefs", "ok", 2),
+        ];
+        let payload2 = build_status_payload("pol", "apps", &plan, &same_conds);
+        assert_eq!(find_ts(&payload2, "gw-a", "Accepted"), t1.to_string());
+        assert_eq!(find_ts(&payload2, "gw-a", "ResolvedRefs"), t1.to_string());
+        assert_eq!(find_ts(&payload2, "gw-b", "Accepted"), t2.to_string());
+        assert_eq!(find_ts(&payload2, "gw-b", "ResolvedRefs"), t2.to_string());
+
+        // Case 3: Empty namespace normalizes to policy namespace in own_ancestor_conditions.
+        let empty_ns_existing: Vec<PolicyAncestorStatus> = serde_json::from_value(json!([
+            {
+                "ancestorRef": { "name": "gw-a", "namespace": "" },
+                "controllerName": CONTROLLER_NAME,
+                "conditions": [
+                    {
+                        "type": "Accepted", "status": "True", "reason": "Accepted",
+                        "message": "ok", "observedGeneration": 2,
+                        "lastTransitionTime": t1.to_string()
+                    },
+                    {
+                        "type": "ResolvedRefs", "status": "True", "reason": "ResolvedRefs",
+                        "message": "ok", "observedGeneration": 2,
+                        "lastTransitionTime": t1.to_string()
+                    }
+                ]
+            }
+        ]))
+        .unwrap();
+        let own_conds = own_ancestor_conditions(
+            &empty_ns_existing,
+            "apps",
+            &[("apps".to_string(), "gw-a".to_string())],
+            &same_conds,
+        );
+        assert!(status::conditions_equal(&own_conds, &same_conds));
+        assert_eq!(own_conds[0].last_transition_time.0, t1);
     }
 }

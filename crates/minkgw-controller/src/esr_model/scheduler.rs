@@ -86,7 +86,7 @@ pub(crate) enum GatewayClassStage {
         responses: Vec<RecordedResponse>,
     },
     StatusPatch {
-        desired_status: Value,
+        desired_conditions: Vec<k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition>,
     },
 }
 
@@ -189,7 +189,7 @@ enum StepRun<T> {
     Paused(Option<RecordedResponse>),
 }
 
-fn model_timestamp(rv: u64) -> k8s_openapi::jiff::Timestamp {
+pub(crate) fn model_timestamp(rv: u64) -> k8s_openapi::jiff::Timestamp {
     let base: k8s_openapi::jiff::Timestamp =
         "2026-01-01T00:00:00Z".parse().expect("valid timestamp");
     base + std::time::Duration::from_secs(rv.saturating_add(1))
@@ -839,9 +839,13 @@ impl Sim {
                                 post.addresses_changed.hash(&mut h);
                                 post.conditions_changed.hash(&mut h);
                                 format!("{:?}", post.action).hash(&mut h);
-                                post.desired_status.to_string().hash(&mut h);
-                                format!("{:?}", post.all_current_conditions).hash(&mut h);
-                                format!("{:?}", post.all_desired_conditions).hash(&mut h);
+                                canonical_observable(&post.desired_status)
+                                    .to_string()
+                                    .hash(&mut h);
+                                post.desired_addresses.hash(&mut h);
+                                hash_conditions_without_timestamp(&post.gateway_conditions, &mut h);
+                                post.listener_attached_routes.hash(&mut h);
+                                post.attached_listener_sets.hash(&mut h);
                             }
                         }
                     }
@@ -874,9 +878,9 @@ impl Sim {
                                     hash_for_digest(&rk, &resp.body, &rv_ranks, &mut h);
                                 }
                             }
-                            GatewayClassStage::StatusPatch { desired_status } => {
+                            GatewayClassStage::StatusPatch { desired_conditions } => {
                                 2u8.hash(&mut h);
-                                desired_status.to_string().hash(&mut h);
+                                hash_conditions_without_timestamp(desired_conditions, &mut h);
                             }
                         }
                     }
@@ -1591,13 +1595,13 @@ impl Sim {
         let name = gc.metadata.name.as_deref().unwrap_or_default();
         let desired_conditions =
             gc_rec::apply_gateway_class_eval_to_store(&self.store, name, lkg_ns, eval);
-        match gc_rec::plan_gateway_class_status_patch(gc, desired_conditions) {
-            Some(desired_status) => {
+        match gc_rec::plan_gateway_class_status_patch(gc, &desired_conditions) {
+            Some(_) => {
                 self.in_flight.insert(
                     (Kind::GatewayClass, key),
                     InFlightReconcile::GatewayClass {
                         object,
-                        stage: GatewayClassStage::StatusPatch { desired_status },
+                        stage: GatewayClassStage::StatusPatch { desired_conditions },
                     },
                 );
             }
@@ -1978,12 +1982,12 @@ impl Sim {
                             }
                         }
                     }
-                    GatewayClassStage::StatusPatch { desired_status } => {
+                    GatewayClassStage::StatusPatch { desired_conditions } => {
                         *h.slot.lock().unwrap_or_else(|e| e.into_inner()) =
                             std::mem::take(&mut self.cluster);
                         let res = h.rt.block_on(gc_rec::apply_gateway_class_status_patch(
-                            &name,
-                            desired_status,
+                            &gc,
+                            &desired_conditions,
                             &client,
                             &self.store,
                         ));
@@ -2236,6 +2240,20 @@ fn hash_gateway_prepared(prepared: &GatewayPrepared, h: &mut TwinHasher) {
     format!("{:?}", prepared.audit.warning_events).hash(h);
 }
 
+fn hash_conditions_without_timestamp(
+    conditions: &[k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition],
+    h: &mut TwinHasher,
+) {
+    conditions.len().hash(h);
+    for c in conditions {
+        c.type_.hash(h);
+        c.status.hash(h);
+        c.reason.hash(h);
+        c.message.hash(h);
+        c.observed_generation.hash(h);
+    }
+}
+
 fn hash_gateway_class_eval(
     eval: &GatewayClassEvaluation,
     rv_ranks: &HashMap<ObjKey, Vec<u64>>,
@@ -2295,14 +2313,7 @@ fn hash_gateway_class_eval(
             pre_sync.hash(h);
         }
     }
-    eval.conditions.len().hash(h);
-    for c in &eval.conditions {
-        c.type_.hash(h);
-        c.status.hash(h);
-        c.reason.hash(h);
-        c.message.hash(h);
-        c.observed_generation.hash(h);
-    }
+    hash_conditions_without_timestamp(&eval.conditions, h);
     match &eval.lkg_action {
         LkgAction::None => 0u8.hash(h),
         LkgAction::PersistActive(bytes) => {
