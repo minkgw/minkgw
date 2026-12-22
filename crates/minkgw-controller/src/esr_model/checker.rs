@@ -429,7 +429,7 @@ pub(crate) fn check_abstract_graph_with_properties(
                 dist[from].saturating_add(1),
                 BadWitness::WriteEdge { from, edge_idx },
                 format!(
-                    "WRITE LOOP: resting place mutates the API server ({write_label}), reached by\n{}",
+                    "WRITE LOOP: resting component attempted a status write or changed server state ({write_label}), reached by\n{}",
                     format_trace(&steps)
                 ),
             ));

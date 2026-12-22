@@ -15,7 +15,7 @@ use super::explorer::{MAX_STATES, ReductionMode, budget, replay};
 use super::mutations;
 use super::scheduler::{Harness, Sim, Step};
 use super::world::{
-    ATTACH_ROUTE, BUMP_ROUTE_PORT, DETACH_ROUTE, UserAction, World, gateway_object, gw_key,
+    ATTACH_ROUTE, BUMP_ROUTE_WEIGHT, DETACH_ROUTE, UserAction, World, gateway_object, gw_key,
     route_key, route_object, service_object, svc_key,
 };
 use crate::reconcilers::provisioner::ServiceReplacementState;
@@ -1115,7 +1115,9 @@ fn mutation_redundant_gateway_status_rewrite_fails() {
             );
         };
         assert!(
-            violations[0].contains("WRITE LOOP") && violations[0].contains("Reconcile(Gateway"),
+            violations[0].contains("WRITE LOOP")
+                && violations[0].contains("attempted a status write or changed server state")
+                && violations[0].contains("Reconcile(Gateway"),
             "{mode}: {}",
             violations[0]
         );
@@ -1126,8 +1128,52 @@ fn mutation_redundant_gateway_status_rewrite_fails() {
 fn route_spec_edit_preserving_conditions_keeps_last_transition_time() {
     let h = Harness::new();
     let mut initial = settled_world(&h, &tcp_world_objects(), budget(1));
-    initial.allowed_actions = vec![UserAction::edit(route_key(), BUMP_ROUTE_PORT)];
-    assert_converges(&check(initial, &h, MAX_STATES));
+    initial.allowed_actions = vec![UserAction::edit(route_key(), BUMP_ROUTE_WEIGHT)];
+    assert_converges(&check(initial.fork(), &h, MAX_STATES));
+
+    let cond_snapshot = |sim: &Sim, ty: &str| -> (String, i64, String) {
+        let cond = sim.cluster.objects[&route_key()]["status"]["parents"][0]["conditions"]
+            .as_array()
+            .expect("route parent conditions")
+            .iter()
+            .find(|c| c["type"] == ty)
+            .unwrap_or_else(|| panic!("missing condition {ty}"));
+        (
+            cond["status"].as_str().expect("status").to_string(),
+            cond["observedGeneration"]
+                .as_i64()
+                .expect("observedGeneration"),
+            cond["lastTransitionTime"]
+                .as_str()
+                .expect("lastTransitionTime")
+                .to_string(),
+        )
+    };
+    let accepted_before = cond_snapshot(&initial, "Accepted");
+    let resolved_before = cond_snapshot(&initial, "ResolvedRefs");
+    assert_eq!(accepted_before.0, "True");
+    assert_eq!(accepted_before.1, 1);
+    assert_eq!(resolved_before.0, "True");
+    assert_eq!(resolved_before.1, 1);
+
+    initial.apply(
+        &Step::User(UserAction::edit(route_key(), BUMP_ROUTE_WEIGHT)),
+        &h,
+    );
+    initial.run_to_rest(&h);
+
+    let accepted_after = cond_snapshot(&initial, "Accepted");
+    let resolved_after = cond_snapshot(&initial, "ResolvedRefs");
+    assert_eq!(
+        accepted_after,
+        ("True".to_string(), 2, accepted_before.2),
+        "Accepted must remain True, bump observedGeneration, and keep lastTransitionTime"
+    );
+    assert_eq!(
+        resolved_after,
+        ("True".to_string(), 2, resolved_before.2),
+        "ResolvedRefs must remain True, bump observedGeneration, and keep lastTransitionTime"
+    );
 }
 
 #[test]
@@ -1188,7 +1234,7 @@ fn mutation_skip_preserve_last_transition_times_fails_on_gateway_and_route() {
 
     // 3. TCPRoute observedGeneration bumps 1 -> 2 while all conditions keep status=True.
     let mut gen_case = settled_world(&h, &tcp_world_objects(), 1);
-    gen_case.allowed_actions = vec![UserAction::edit(route_key(), BUMP_ROUTE_PORT)];
+    gen_case.allowed_actions = vec![UserAction::edit(route_key(), BUMP_ROUTE_WEIGHT)];
     let gen_report = check(gen_case, &h, MAX_STATES);
     let Outcome::Violations(gen_violations) = gen_report.outcome else {
         panic!(

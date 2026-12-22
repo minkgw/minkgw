@@ -108,8 +108,8 @@ impl World {
                     json!({"spec": {"parentRefs": [{"name": "gw", "namespace": "infra"}]}}),
                 ),
                 (
-                    (route_key(), Arc::from(BUMP_ROUTE_PORT)),
-                    json!({"spec": {"rules": [{"backendRefs": [{"name": "backend", "port": 8080}]}]}}),
+                    (route_key(), Arc::from(BUMP_ROUTE_WEIGHT)),
+                    json!({"spec": {"rules": [{"backendRefs": [{"name": "backend", "port": 80, "weight": 2}]}]}}),
                 ),
             ]),
             actions: vec![
@@ -139,8 +139,8 @@ impl World {
 pub(crate) const DETACH_ROUTE: &str = "detach";
 /// Edit label: point the route back at `infra/gw`.
 pub(crate) const ATTACH_ROUTE: &str = "attach";
-/// Edit label: change backend port while keeping the route attached and valid.
-pub(crate) const BUMP_ROUTE_PORT: &str = "bump-port";
+/// Edit label: change backend weight while keeping port 80 and all conditions True.
+pub(crate) const BUMP_ROUTE_WEIGHT: &str = "bump-weight";
 
 pub(crate) fn gw_key() -> ObjKey {
     ("gateways".into(), "infra".into(), "gw".into())
