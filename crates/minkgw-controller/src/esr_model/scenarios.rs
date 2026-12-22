@@ -1156,6 +1156,7 @@ fn route_spec_edit_preserving_conditions_keeps_last_transition_time() {
     assert_eq!(resolved_before.0, "True");
     assert_eq!(resolved_before.1, 1);
 
+    initial.user_budget = 1;
     initial.apply(
         &Step::User(UserAction::edit(route_key(), BUMP_ROUTE_WEIGHT)),
         &h,
