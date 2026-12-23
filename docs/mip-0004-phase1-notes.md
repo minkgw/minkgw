@@ -48,10 +48,24 @@ Restart-survival notes for Phase 1 of `docs/mip-0004-dp-verification.md`.
 - `dp-deep.yml` covers only `minkgw-dataplane-core`. Add a step for
   `minkgw-dataplane` together with its first deep `dp_model` scenario.
 
-## Later phases
+## Status across phases (2026-12-23)
 
-- Phase 2 covers issues #76 (frontend client validation bypass) and #77
-  (ungranted ListenerSet certificate). Split into several PRs.
-- Phase 2a (`claude/mip-0004-p2a-cert-grant`, issue #77, controller only):
-  coding.
+| PR | Branch | State |
+|---|---|---|
+| #78 | `claude/mip-0004-p1a-listener-retry` | Astra clean, CI green |
+| #79 | `claude/mip-0004-p1b-model-check` | Astra clean, CI green |
+| #80 | `claude/mip-0004-p2a-cert-grant` (#77) | Astra clean, CI green |
+| #81 | `claude/mip-0004-p2b-backend-cert-grant` | Astra clean, CI green |
+| #83 | `claude/mip-0004-p2c-tls-table` (#76) | awaiting reviews |
+| not opened | `claude/mip-0004-p1c-listener-model` | open after #78 and #79 merge |
+
+- Open question to the user: whether Astra's review alone is enough to merge,
+  since no Claude review has arrived. Do not merge before an answer or a
+  Claude LGTM.
+- Expect `CHANGELOG.md` conflicts between #80, #81 and #83.
+- PR #82 is not part of this work.
+- Phase 2 left: reserved ports; Secret validation and ListenerSet Secret events
+  (include `certificateRefs[].group/kind` in the ListenerSet reconciler);
+  malformed-certificate denial; schema 5 empty client CA list (replaces the
+  omission stopgap in #83); receiver and startup-gate model.
 - Phase 5 is optional (§8): skip unless a concrete private property needs it.
