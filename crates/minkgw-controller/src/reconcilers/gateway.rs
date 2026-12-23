@@ -1687,8 +1687,11 @@ pub(crate) struct GatewayPostReconcile {
     pub(crate) attached_routes_changed: bool,
     pub(crate) addresses_changed: bool,
     pub(crate) conditions_changed: bool,
-    pub(crate) all_current_conditions: Vec<Condition>,
-    pub(crate) all_desired_conditions: Vec<Condition>,
+    pub(crate) addresses: Vec<serde_json::Value>,
+    pub(crate) desired_addresses: Vec<(String, String)>,
+    pub(crate) gateway_conditions: Vec<Condition>,
+    pub(crate) listener_attached_routes: Vec<i64>,
+    pub(crate) attached_listener_sets: i32,
     pub(crate) action: Action,
 }
 
@@ -1712,10 +1715,10 @@ pub(crate) fn reconcile_gateway_post(
     // Look up the gateway state we just inserted to get listener details
     let gateway_state_for_counting = store.gateways.get(gateway_key).map(|g| g.clone());
 
-    let listener_statuses: Vec<serde_json::Value> = prepared
+    let listener_attached_routes: Vec<i64> = prepared
         .per_listener_conditions
         .iter()
-        .map(|(listener_name, conditions, supported_kinds)| {
+        .map(|(listener_name, _, _)| {
             // Find this listener's details (hostname, port, protocol, allowed_routes)
             let listener_info = gateway_state_for_counting
                 .as_ref()
@@ -1859,27 +1862,7 @@ pub(crate) fn reconcile_gateway_post(
             let attached_tcp = attached_l4(&store.tcp_routes, "TCP");
             let attached_udp = attached_l4(&store.udp_routes, "UDP");
 
-            let attached_routes =
-                attached_routes + attached_grpc + attached_tls + attached_tcp + attached_udp;
-
-            let kinds_json: Vec<serde_json::Value> = supported_kinds
-                .iter()
-                .map(|(g, k)| json!({"group": g, "kind": k}))
-                .collect();
-
-            json!({
-                "name": listener_name,
-                "attachedRoutes": attached_routes,
-                "supportedKinds": kinds_json,
-                "conditions": conditions.iter().map(|c| json!({
-                    "type": c.type_,
-                    "status": c.status,
-                    "reason": c.reason,
-                    "message": c.message,
-                    "observedGeneration": c.observed_generation,
-                    "lastTransitionTime": c.last_transition_time.0.to_string(),
-                })).collect::<Vec<_>>(),
-            })
+            attached_routes + attached_grpc + attached_tls + attached_tcp + attached_udp
         })
         .collect();
 
@@ -2191,54 +2174,6 @@ pub(crate) fn reconcile_gateway_post(
         })
         .count() as i32;
 
-    let desired_status = json!({
-        "apiVersion": "gateway.networking.k8s.io/v1",
-        "kind": "Gateway",
-        "metadata": {
-            "name": name,
-            "namespace": namespace,
-        },
-        "status": {
-            "addresses": addresses,
-            "conditions": gateway_conditions.iter().map(|c| json!({
-                "type": c.type_,
-                "status": c.status,
-                "reason": c.reason,
-                "message": c.message,
-                "observedGeneration": c.observed_generation,
-                "lastTransitionTime": c.last_transition_time.0.to_string(),
-            })).collect::<Vec<_>>(),
-            "listeners": listener_statuses,
-            "attachedListenerSets": attached_listener_sets,
-        }
-    });
-
-    // Compare Gateway-level owned conditions and per-listener status (matching
-    // listeners by name and ignoring foreign-only obsolete listener remnants so
-    // SSA foreign conditions never trigger status patch loops).
-    let (all_current_conditions, all_desired_conditions) = owned_gateway_condition_diff_lists(
-        gw.status.as_ref(),
-        &gateway_conditions,
-        &prepared.per_listener_conditions,
-    );
-
-    let attached_routes_changed = gw.status.as_ref().is_none_or(|s| {
-        s.attached_listener_sets.unwrap_or(0) != attached_listener_sets
-            || status::listeners_need_patch(
-                &s.listeners,
-                &prepared.per_listener_conditions,
-                &listener_statuses,
-                OWNED_LISTENER_CONDITIONS,
-            )
-    });
-    #[cfg(all(test, not(coverage)))]
-    let attached_routes_changed = attached_routes_changed
-        && !crate::esr_model::mutations::ignore_gateway_attached_routes_change();
-
-    let conditions_changed =
-        !status::conditions_equal(&all_current_conditions, &all_desired_conditions);
-    // Addresses can change with no condition change (they appear once the
-    // dataplane Service has a ready endpoint), so they need their own check.
     let desired_addresses: Vec<(String, String)> = addresses
         .iter()
         .map(|a| {
@@ -2254,13 +2189,19 @@ pub(crate) fn reconcile_gateway_post(
             )
         })
         .collect();
-    let current_addresses: Vec<crate::gateway_types::GatewayAddress> = gw
-        .status
-        .as_ref()
-        .map(|s| s.addresses.clone())
-        .unwrap_or_default();
-    let addresses_changed =
-        super::provisioner::addresses_changed(&current_addresses, &desired_addresses);
+
+    let (desired_status, attached_routes_changed, addresses_changed, conditions_changed) =
+        build_gateway_status_for(
+            gw,
+            name,
+            namespace,
+            &addresses,
+            &desired_addresses,
+            &gateway_conditions,
+            &prepared.per_listener_conditions,
+            &listener_attached_routes,
+            attached_listener_sets,
+        );
     log::info!(
         "Gateway {}/{}: gen={}, gc_accepted={}, listeners={}, attached_routes_changed={}, conditions_changed={}, addresses_changed={}, current_status={}",
         namespace,
@@ -2277,10 +2218,6 @@ pub(crate) fn reconcile_gateway_post(
             "none"
         }
     );
-
-    #[cfg(all(test, not(coverage)))]
-    let addresses_changed =
-        addresses_changed || crate::esr_model::mutations::force_gateway_status_rewrite();
 
     // Everything this status derives from re-runs the Gateway through the
     // store's events (its class, routes and ListenerSets, data plane acks,
@@ -2303,10 +2240,139 @@ pub(crate) fn reconcile_gateway_post(
         attached_routes_changed,
         addresses_changed,
         conditions_changed,
-        all_current_conditions,
-        all_desired_conditions,
+        addresses,
+        desired_addresses,
+        gateway_conditions,
+        listener_attached_routes,
+        attached_listener_sets,
         action,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_gateway_status_for(
+    current: &Gateway,
+    name: &str,
+    namespace: &str,
+    addresses: &[serde_json::Value],
+    desired_addresses: &[(String, String)],
+    gateway_conditions: &[Condition],
+    per_listener_conditions: &[status::DesiredListenerStatus],
+    listener_attached_routes: &[i64],
+    attached_listener_sets: i32,
+) -> (serde_json::Value, bool, bool, bool) {
+    let current_top = current
+        .status
+        .as_ref()
+        .map(|s| s.conditions.as_slice())
+        .unwrap_or(&[]);
+    let current_listeners = current
+        .status
+        .as_ref()
+        .map(|s| s.listeners.as_slice())
+        .unwrap_or(&[]);
+
+    let mut preserved_gateway_conditions = gateway_conditions.to_vec();
+    status::preserve_last_transition_times(current_top, &mut preserved_gateway_conditions);
+
+    let listener_statuses: Vec<serde_json::Value> = per_listener_conditions
+        .iter()
+        .enumerate()
+        .map(|(idx, (listener_name, conditions, supported_kinds))| {
+            let mut preserved = conditions.clone();
+            if let Some(existing) = current_listeners.iter().find(|l| l.name == *listener_name) {
+                status::preserve_last_transition_times(&existing.conditions, &mut preserved);
+            }
+            let attached_routes = listener_attached_routes.get(idx).copied().unwrap_or(0);
+            let kinds_json: Vec<serde_json::Value> = supported_kinds
+                .iter()
+                .map(|(g, k)| json!({"group": g, "kind": k}))
+                .collect();
+            json!({
+                "name": listener_name,
+                "attachedRoutes": attached_routes,
+                "supportedKinds": kinds_json,
+                "conditions": status::conditions_to_json(&preserved),
+            })
+        })
+        .collect();
+
+    let desired_status = json!({
+        "apiVersion": "gateway.networking.k8s.io/v1",
+        "kind": "Gateway",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+        },
+        "status": {
+            "addresses": addresses,
+            "conditions": status::conditions_to_json(&preserved_gateway_conditions),
+            "listeners": listener_statuses,
+            "attachedListenerSets": attached_listener_sets,
+        }
+    });
+
+    // Compare Gateway-level owned conditions and per-listener status (matching
+    // listeners by name and ignoring foreign-only obsolete listener remnants so
+    // SSA foreign conditions never trigger status patch loops).
+    let (all_current_conditions, all_desired_conditions) = owned_gateway_condition_diff_lists(
+        current.status.as_ref(),
+        gateway_conditions,
+        per_listener_conditions,
+    );
+
+    let attached_routes_changed = current.status.as_ref().is_none_or(|s| {
+        s.attached_listener_sets.unwrap_or(0) != attached_listener_sets
+            || status::listeners_need_patch(
+                &s.listeners,
+                per_listener_conditions,
+                &listener_statuses,
+                OWNED_LISTENER_CONDITIONS,
+            )
+    });
+    #[cfg(all(test, not(coverage)))]
+    let attached_routes_changed = attached_routes_changed
+        && !crate::esr_model::mutations::ignore_gateway_attached_routes_change();
+
+    let conditions_changed =
+        !status::conditions_equal(&all_current_conditions, &all_desired_conditions);
+    let current_addresses: Vec<crate::gateway_types::GatewayAddress> = current
+        .status
+        .as_ref()
+        .map(|s| s.addresses.clone())
+        .unwrap_or_default();
+    let addresses_changed =
+        super::provisioner::addresses_changed(&current_addresses, desired_addresses);
+    #[cfg(all(test, not(coverage)))]
+    let addresses_changed =
+        addresses_changed || crate::esr_model::mutations::force_gateway_status_rewrite();
+
+    (
+        desired_status,
+        attached_routes_changed,
+        addresses_changed,
+        conditions_changed,
+    )
+}
+
+fn build_gateway_status_patch_for(
+    current: &Gateway,
+    prepared: &GatewayPrepared,
+    post: &GatewayPostReconcile,
+) -> Option<serde_json::Value> {
+    let (desired_status, attached_routes_changed, addresses_changed, conditions_changed) =
+        build_gateway_status_for(
+            current,
+            prepared.key.name.as_str(),
+            prepared.key.namespace.as_str(),
+            &post.addresses,
+            &post.desired_addresses,
+            &post.gateway_conditions,
+            &prepared.per_listener_conditions,
+            &post.listener_attached_routes,
+            post.attached_listener_sets,
+        );
+    (attached_routes_changed || addresses_changed || conditions_changed).then_some(desired_status)
 }
 
 pub async fn reconcile_gateway(
@@ -2542,79 +2608,48 @@ pub(crate) async fn apply_gateway_status_tail(
     gw: &Gateway,
     ctx: &ReconcileContext,
     prepared: &GatewayPrepared,
-    post: GatewayPostReconcile,
+    mut post: GatewayPostReconcile,
 ) -> Result<Action, ReconcileError> {
     let namespace = prepared.key.namespace.as_str();
     let name = prepared.key.name.as_str();
     let api: Api<Gateway> = Api::namespaced(ctx.client.clone(), namespace);
-    let mut status_stale = false;
-    if post.attached_routes_changed || post.addresses_changed {
-        log::info!(
-            "Gateway {}/{}: patching status (attached_routes_changed={}, addresses_changed={})",
-            namespace,
-            name,
-            post.attached_routes_changed,
-            post.addresses_changed
-        );
-        let pp = kube::api::PatchParams::apply("minkgw").force();
-        match status::with_write_timeout(
-            "Gateway status patch",
-            api.patch_status(name, &pp, &kube::api::Patch::Apply(post.desired_status)),
-        )
-        .await
-        {
-            Ok(updated) => {
-                ctx.store.note_status_written(&updated);
-                log::info!(
-                    "Gateway {}/{}: status patched successfully",
-                    namespace,
-                    name
-                );
-            }
-            Err(e) => {
-                log::error!("Gateway {}/{}: status patch FAILED: {}", namespace, name, e);
-                return Err(e.into());
-            }
-        }
-    } else if post.conditions_changed {
-        log::info!(
-            "Gateway {}/{}: patching status (conditions_changed)",
-            namespace,
-            name
-        );
-        match status::patch_status_if_changed(
-            &api,
-            name,
-            post.desired_status,
-            &post.all_current_conditions,
-            &post.all_desired_conditions,
-        )
-        .await
-        {
-            Ok(Some(updated)) => {
-                ctx.store.note_status_written(&updated);
-                log::info!(
-                    "Gateway {}/{}: status patched successfully",
-                    namespace,
-                    name
-                );
-            }
-            Ok(None) => {
-                status_stale = ctx.store.note_status_unchanged(gw);
-            }
-            Err(e) => {
-                log::error!("Gateway {}/{}: status patch FAILED: {}", namespace, name, e);
-                return Err(e.into());
-            }
-        }
-    } else {
+    let needs_patch =
+        post.attached_routes_changed || post.addresses_changed || post.conditions_changed;
+    let status_stale = if !needs_patch {
         log::debug!(
             "Gateway {}/{}: status unchanged, skipping patch",
             namespace,
             name
         );
-        status_stale = ctx.store.note_status_unchanged(gw);
-    }
+        ctx.store.note_status_unchanged(gw)
+    } else {
+        #[cfg(all(test, not(coverage)))]
+        let skip_rv = crate::esr_model::mutations::skip_gateway_status_rv();
+        #[cfg(not(all(test, not(coverage))))]
+        let skip_rv = false;
+        if skip_rv {
+            let updated = status::apply_status(&api, name, post.desired_status).await?;
+            ctx.store.note_status_written(&updated);
+            false
+        } else {
+            let mut initial_payload = Some(post.desired_status.take());
+            match status::patch_atomic_status_with_rv(&api, name, gw, |current| {
+                if let Some(payload) = initial_payload.take() {
+                    Some(payload)
+                } else {
+                    build_gateway_status_patch_for(current, prepared, &post)
+                }
+            })
+            .await
+            {
+                Ok(write) => write.record(&ctx.store, gw),
+                Err(e) => {
+                    log::error!("Gateway {}/{}: status patch FAILED: {}", namespace, name, e);
+                    return Err(e.into());
+                }
+            }
+        }
+    };
 
     emit_policy_warning_events(&ctx.client, &prepared.audit.warning_events).await;
 
@@ -8854,5 +8889,211 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             store.static_address_conflicts.get(&key).map(|e| *e),
             Some((2, 1))
         );
+    }
+
+    #[test]
+    fn build_gateway_status_for_preserves_last_transition_time_for_top_and_listeners() {
+        let t1: k8s_openapi::jiff::Timestamp = "2026-01-01T00:00:01Z".parse().unwrap();
+        let t2: k8s_openapi::jiff::Timestamp = "2026-01-01T00:00:02Z".parse().unwrap();
+        let _clock = status::pin_condition_time(t2);
+
+        let gw: Gateway = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": { "name": "gw", "namespace": "infra", "generation": 2, "resourceVersion": "2" },
+            "spec": { "gatewayClassName": "minkgw", "listeners": [] },
+            "status": {
+                "conditions": [
+                    { "type": "Accepted", "status": "True", "reason": "Accepted", "message": "ok", "observedGeneration": 1, "lastTransitionTime": t1.to_string() },
+                    { "type": "Programmed", "status": "False", "reason": "Pending", "message": "wait", "observedGeneration": 1, "lastTransitionTime": t1.to_string() }
+                ],
+                "listeners": [{
+                    "name": "http",
+                    "attachedRoutes": 0,
+                    "conditions": [
+                        { "type": "Accepted", "status": "True", "reason": "Accepted", "message": "ok", "observedGeneration": 1, "lastTransitionTime": t1.to_string() },
+                        { "type": "Programmed", "status": "True", "reason": "Programmed", "message": "ok", "observedGeneration": 1, "lastTransitionTime": t1.to_string() },
+                        { "type": "Conflicted", "status": "False", "reason": "NoConflicts", "message": "ok", "observedGeneration": 1, "lastTransitionTime": t1.to_string() },
+                        { "type": "ResolvedRefs", "status": "True", "reason": "ResolvedRefs", "message": "ok", "observedGeneration": 1, "lastTransitionTime": t1.to_string() }
+                    ]
+                }],
+                "attachedListenerSets": 0
+            }
+        }))
+        .unwrap();
+
+        let gw_conds = vec![
+            status::build_condition("Accepted", true, "Accepted", "ok", 2),
+            status::build_condition("Programmed", true, "Programmed", "ready", 2),
+        ];
+        let listener_conds = vec![(
+            "http".to_string(),
+            vec![
+                status::build_condition("Accepted", true, "Accepted", "ok", 2),
+                status::build_condition("Programmed", true, "Programmed", "ok", 2),
+                status::build_condition("Conflicted", false, "NoConflicts", "ok", 2),
+                status::build_condition("ResolvedRefs", true, "ResolvedRefs", "ok", 2),
+            ],
+            vec![(
+                "gateway.networking.k8s.io".to_string(),
+                "HTTPRoute".to_string(),
+            )],
+        )];
+        let (payload, attached_changed, addr_changed, cond_changed) = build_gateway_status_for(
+            &gw,
+            "gw",
+            "infra",
+            &[],
+            &[],
+            &gw_conds,
+            &listener_conds,
+            &[1],
+            0,
+        );
+        assert!(attached_changed);
+        assert!(!addr_changed);
+        assert!(cond_changed);
+
+        fn ts_of<'a>(conds: &'a [serde_json::Value], ty: &str) -> &'a str {
+            conds.iter().find(|c| c["type"] == ty).unwrap()["lastTransitionTime"]
+                .as_str()
+                .unwrap()
+        }
+        let top = payload["status"]["conditions"].as_array().unwrap();
+        assert_eq!(ts_of(top, "Accepted"), t1.to_string());
+        assert_eq!(ts_of(top, "Programmed"), t2.to_string());
+        let l_conds = payload["status"]["listeners"][0]["conditions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(payload["status"]["listeners"][0]["attachedRoutes"], 1);
+        assert_eq!(ts_of(l_conds, "Accepted"), t1.to_string());
+        assert_eq!(ts_of(l_conds, "Programmed"), t1.to_string());
+        assert_eq!(ts_of(l_conds, "Conflicted"), t1.to_string());
+        assert_eq!(ts_of(l_conds, "ResolvedRefs"), t1.to_string());
+    }
+
+    #[tokio::test]
+    async fn reconcile_gateway_stale_rv_conflict_preserves_server_last_transition_time() {
+        use kube::client::Body;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let t1: k8s_openapi::jiff::Timestamp = "2026-01-01T00:00:01Z".parse().unwrap();
+        let t2: k8s_openapi::jiff::Timestamp = "2026-01-01T00:00:02Z".parse().unwrap();
+        let _clock = status::pin_condition_time(t2);
+
+        let stale_gw: Gateway = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": { "name": "gw", "namespace": "infra", "uid": "gw-1", "generation": 1, "resourceVersion": "1" },
+            "spec": { "gatewayClassName": "minkgw", "listeners": [] }
+        }))
+        .unwrap();
+        let server = Arc::new(Mutex::new(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": { "name": "gw", "namespace": "infra", "uid": "gw-1", "generation": 1, "resourceVersion": "2" },
+            "spec": { "gatewayClassName": "minkgw", "listeners": [] },
+            "status": {
+                "conditions": [
+                    { "type": "Accepted", "status": "True", "reason": "Accepted", "message": "ok", "observedGeneration": 1, "lastTransitionTime": t1.to_string() },
+                    { "type": "Programmed", "status": "False", "reason": "Pending", "message": "wait", "observedGeneration": 1, "lastTransitionTime": t1.to_string() }
+                ],
+                "listeners": [],
+                "attachedListenerSets": 0
+            }
+        })));
+        let conflicts = Arc::new(AtomicUsize::new(0));
+        let server_svc = Arc::clone(&server);
+        let conflicts_svc = Arc::clone(&conflicts);
+        let svc = tower::service_fn(move |req: http::Request<Body>| {
+            let server = Arc::clone(&server_svc);
+            let conflicts = Arc::clone(&conflicts_svc);
+            async move {
+                if req.method() == http::Method::GET {
+                    let body = serde_json::to_vec(&*server.lock().unwrap()).unwrap();
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                        http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    );
+                }
+                let bytes = req.into_body().collect_bytes().await.unwrap();
+                let patch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let sent_rv = patch["metadata"]["resourceVersion"].as_str().unwrap_or("");
+                let mut guard = server.lock().unwrap();
+                if guard["metadata"]["resourceVersion"].as_str().unwrap_or("") != sent_rv {
+                    conflicts.fetch_add(1, Ordering::SeqCst);
+                    let err = serde_json::to_vec(&json!({
+                        "kind": "Status", "apiVersion": "v1", "status": "Failure",
+                        "reason": "Conflict", "code": 409
+                    }))
+                    .unwrap();
+                    return Ok(http::Response::builder()
+                        .status(409)
+                        .header("content-type", "application/json")
+                        .body(Body::from(err))
+                        .unwrap());
+                }
+                guard["status"] = patch["status"].clone();
+                guard["metadata"]["resourceVersion"] = json!("3");
+                let body = serde_json::to_vec(&*guard).unwrap();
+                Ok(http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap())
+            }
+        });
+        let api: Api<Gateway> = Api::namespaced(kube::Client::new(svc, "default"), "infra");
+        let gw_conds = vec![
+            status::build_condition("Accepted", true, "Accepted", "ok", 1),
+            status::build_condition("Programmed", true, "Programmed", "ready", 1),
+        ];
+        let prepared = GatewayPrepared {
+            key: NamespacedName {
+                namespace: "infra".into(),
+                name: "gw".into(),
+            },
+            generation: 1,
+            gc_accepted: true,
+            gw_accepted: true,
+            gw_reason: "Accepted",
+            gw_message: "ok".into(),
+            gateway_tls: GatewayTlsState::default(),
+            backend_resolved_refs: None,
+            per_listener_conditions: Vec::new(),
+            audit: GatewayTlsPolicyAudit::default(),
+        };
+        let post = GatewayPostReconcile {
+            desired_status: json!({}),
+            attached_routes_changed: true,
+            addresses_changed: false,
+            conditions_changed: true,
+            addresses: Vec::new(),
+            desired_addresses: Vec::new(),
+            gateway_conditions: gw_conds,
+            listener_attached_routes: Vec::new(),
+            attached_listener_sets: 0,
+            action: Action::await_change(),
+        };
+        status::patch_atomic_status_with_rv(&api, "gw", &stale_gw, |current| {
+            build_gateway_status_patch_for(current, &prepared, &post)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(conflicts.load(Ordering::SeqCst), 1);
+        let final_obj = server.lock().unwrap().clone();
+        let conds = final_obj["status"]["conditions"].as_array().unwrap();
+        let ts_of = |ty: &str| {
+            conds.iter().find(|c| c["type"] == ty).unwrap()["lastTransitionTime"]
+                .as_str()
+                .unwrap()
+        };
+        assert_eq!(ts_of("Accepted"), t1.to_string());
+        assert_eq!(ts_of("Programmed"), t2.to_string());
     }
 }

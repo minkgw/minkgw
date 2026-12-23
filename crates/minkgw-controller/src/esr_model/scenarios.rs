@@ -15,8 +15,8 @@ use super::explorer::{MAX_STATES, ReductionMode, budget, replay};
 use super::mutations;
 use super::scheduler::{Harness, Sim, Step};
 use super::world::{
-    ATTACH_ROUTE, DETACH_ROUTE, UserAction, World, gateway_object, gw_key, route_key, route_object,
-    service_object, svc_key,
+    ATTACH_ROUTE, BUMP_ROUTE_WEIGHT, DETACH_ROUTE, UserAction, World, gateway_object, gw_key,
+    route_key, route_object, service_object, svc_key,
 };
 use crate::reconcilers::provisioner::ServiceReplacementState;
 use crate::store::{AppliedState, NamespacedName, PendingLkgCleanup};
@@ -1104,15 +1104,171 @@ fn mutation_redundant_gateway_status_rewrite_fails() {
     // active: a redundant status rewrite on each tick must fail with WRITE LOOP.
     let initial = settled_world_without_endpoint_slice(&h, &tcp_world_objects(), 0);
     let _guard = mutations::with_force_gateway_status_rewrite();
+    for (mode, report) in [
+        ("full", check(initial.fork(), &h, MAX_STATES)),
+        ("reduced", check_reduced(initial, &h, MAX_STATES)),
+    ] {
+        let Outcome::Violations(violations) = report.outcome else {
+            panic!(
+                "expected redundant Gateway status rewrite mutation to fail ({mode}), got {:?}",
+                report.outcome
+            );
+        };
+        assert!(
+            violations[0].contains("WRITE LOOP")
+                && violations[0].contains("attempted a status write or changed server state")
+                && violations[0].contains("Reconcile(Gateway"),
+            "{mode}: {}",
+            violations[0]
+        );
+    }
+}
+
+#[test]
+fn route_spec_edit_preserving_conditions_keeps_last_transition_time() {
+    let h = Harness::new();
+    let mut initial = settled_world(&h, &tcp_world_objects(), budget(1));
+    initial.allowed_actions = vec![UserAction::edit(route_key(), BUMP_ROUTE_WEIGHT)];
+    assert_converges(&check(initial.fork(), &h, MAX_STATES));
+
+    let cond_snapshot = |sim: &Sim, ty: &str| -> (String, i64, String) {
+        let cond = sim.cluster.objects[&route_key()]["status"]["parents"][0]["conditions"]
+            .as_array()
+            .expect("route parent conditions")
+            .iter()
+            .find(|c| c["type"] == ty)
+            .unwrap_or_else(|| panic!("missing condition {ty}"));
+        (
+            cond["status"].as_str().expect("status").to_string(),
+            cond["observedGeneration"]
+                .as_i64()
+                .expect("observedGeneration"),
+            cond["lastTransitionTime"]
+                .as_str()
+                .expect("lastTransitionTime")
+                .to_string(),
+        )
+    };
+    let accepted_before = cond_snapshot(&initial, "Accepted");
+    let resolved_before = cond_snapshot(&initial, "ResolvedRefs");
+    assert_eq!(accepted_before.0, "True");
+    assert_eq!(accepted_before.1, 1);
+    assert_eq!(resolved_before.0, "True");
+    assert_eq!(resolved_before.1, 1);
+
+    initial.user_budget = 1;
+    initial.apply(
+        &Step::User(UserAction::edit(route_key(), BUMP_ROUTE_WEIGHT)),
+        &h,
+    );
+    initial.run_to_rest(&h);
+
+    let accepted_after = cond_snapshot(&initial, "Accepted");
+    let resolved_after = cond_snapshot(&initial, "ResolvedRefs");
+    assert_eq!(
+        accepted_after,
+        ("True".to_string(), 2, accepted_before.2),
+        "Accepted must remain True, bump observedGeneration, and keep lastTransitionTime"
+    );
+    assert_eq!(
+        resolved_after,
+        ("True".to_string(), 2, resolved_before.2),
+        "ResolvedRefs must remain True, bump observedGeneration, and keep lastTransitionTime"
+    );
+}
+
+#[test]
+fn mutation_skip_preserve_last_transition_times_fails_on_gateway_and_route() {
+    let h = Harness::new();
+    let _guard = mutations::with_skip_preserve_last_transition_times();
+
+    // 1. Gateway attachedRoutes changes 1 -> 0 while conditions stay unchanged.
+    let mut gw_case = settled_world(&h, &tcp_world_objects(), 1);
+    gw_case.allowed_actions = vec![UserAction::delete(route_key())];
+    let gw_report = check(gw_case.fork(), &h, MAX_STATES);
+    let Outcome::Violations(gw_violations) = gw_report.outcome else {
+        panic!(
+            "expected Gateway lastTransitionTime mutation to fail, got {:?}",
+            gw_report.outcome
+        );
+    };
+    assert!(
+        gw_violations[0].contains("INVARIANT VIOLATED")
+            && gw_violations[0].contains("gateways infra/gw")
+            && gw_violations[0].contains("lastTransitionTime"),
+        "{}",
+        gw_violations[0]
+    );
+
+    // Also verify reduced (POR) search catches Property 4 and replays cleanly in full model.
+    let gw_reduced = check_reduced(gw_case, &h, MAX_STATES);
+    let Outcome::Violations(gw_reduced_violations) = gw_reduced.outcome else {
+        panic!(
+            "expected Gateway lastTransitionTime mutation to fail in reduced search, got {:?}",
+            gw_reduced.outcome
+        );
+    };
+    assert!(
+        gw_reduced_violations[0].contains("INVARIANT VIOLATED")
+            && gw_reduced_violations[0].contains("lastTransitionTime"),
+        "{}",
+        gw_reduced_violations[0]
+    );
+
+    // 2. TCPRoute ResolvedRefs flips True -> False while Accepted stays True.
+    let mut svc_case = settled_world(&h, &tcp_world_objects(), 1);
+    svc_case.allowed_actions = vec![UserAction::delete(svc_key())];
+    let svc_report = check(svc_case, &h, MAX_STATES);
+    let Outcome::Violations(svc_violations) = svc_report.outcome else {
+        panic!(
+            "expected TCPRoute flip lastTransitionTime mutation to fail, got {:?}",
+            svc_report.outcome
+        );
+    };
+    assert!(
+        svc_violations[0].contains("INVARIANT VIOLATED")
+            && svc_violations[0].contains("tcproutes apps/r")
+            && svc_violations[0].contains("Accepted"),
+        "{}",
+        svc_violations[0]
+    );
+
+    // 3. TCPRoute observedGeneration bumps 1 -> 2 while all conditions keep status=True.
+    let mut gen_case = settled_world(&h, &tcp_world_objects(), 1);
+    gen_case.allowed_actions = vec![UserAction::edit(route_key(), BUMP_ROUTE_WEIGHT)];
+    let gen_report = check(gen_case, &h, MAX_STATES);
+    let Outcome::Violations(gen_violations) = gen_report.outcome else {
+        panic!(
+            "expected TCPRoute observedGeneration lastTransitionTime mutation to fail, got {:?}",
+            gen_report.outcome
+        );
+    };
+    assert!(
+        gen_violations[0].contains("INVARIANT VIOLATED")
+            && gen_violations[0].contains("tcproutes apps/r")
+            && gen_violations[0].contains("lastTransitionTime"),
+        "{}",
+        gen_violations[0]
+    );
+}
+
+#[test]
+fn mutation_gateway_status_without_rv_fails_on_stale_cache() {
+    let h = Harness::new();
+    let _guard = mutations::with_skip_gateway_status_rv();
+    let mut initial = Sim::starting_on(&BTreeMap::new(), 1);
+    initial.allowed_actions = vec![UserAction::create(gw_key())];
     let report = check(initial, &h, MAX_STATES);
     let Outcome::Violations(violations) = report.outcome else {
         panic!(
-            "expected redundant Gateway status rewrite mutation to fail, got {:?}",
+            "expected Gateway stale-cache status mutation to fail, got {:?}",
             report.outcome
         );
     };
     assert!(
-        violations[0].contains("WRITE LOOP") && violations[0].contains("Reconcile(Gateway"),
+        violations[0].contains("INVARIANT VIOLATED")
+            && violations[0].contains("gateways infra/gw")
+            && violations[0].contains("lastTransitionTime"),
         "{}",
         violations[0]
     );
@@ -3723,4 +3879,196 @@ fn split_gateway_retained_class_pauses_before_owned_deployment_lookup() {
         sim.cluster.fault.is_none(),
         "first Continue(Gateway) must execute the owned Deployment GET and consume the fault"
     );
+}
+
+#[test]
+fn split_gateway_digest_ignores_prepared_listener_timestamps_in_provisioning_and_status_patch() {
+    use super::scheduler::{GatewayStage, InFlightReconcile};
+
+    let h = Harness::new();
+    let gw_short = (gw_key().1, gw_key().2);
+    let cont_gw = Step::Continue(Kind::Gateway, gw_short.clone());
+
+    let mut cluster = Cluster::default();
+    cluster.put(gw_key(), gateway_object());
+    let mut sim = Sim::starting_in(
+        Arc::new(World::tcp_without_endpoint_slice()),
+        &cluster.objects,
+        0,
+        true,
+    );
+    sim.split_api_calls = true;
+    while sim.enabled().contains(&Step::Watch(Kind::Gateway)) {
+        sim.apply(&Step::Watch(Kind::Gateway), &h);
+    }
+
+    sim.apply(&Step::Reconcile(Kind::Gateway, gw_short.clone()), &h);
+    assert!(matches!(
+        sim.in_flight.get(&(Kind::Gateway, gw_short.clone())),
+        Some(InFlightReconcile::Gateway {
+            stage: GatewayStage::Provisioning { .. },
+            ..
+        })
+    ));
+
+    let assert_stage_digest_sensitivity = |base: &Sim, label: &str| {
+        let base_digest = base.digest();
+
+        // Changing only a prepared listener condition's last_transition_time must not split states.
+        let mut ts_only = base.fork();
+        let stage = match ts_only
+            .in_flight
+            .get_mut(&(Kind::Gateway, gw_short.clone()))
+            .expect("in-flight Gateway")
+        {
+            InFlightReconcile::Gateway { stage, .. } => stage,
+            _ => panic!("expected Gateway in-flight state"),
+        };
+        let prepared = match stage {
+            GatewayStage::Provisioning { prepared, .. }
+            | GatewayStage::StatusPatch { prepared, .. } => prepared,
+            GatewayStage::LookupThenPre { .. } => panic!("unexpected LookupThenPre stage"),
+        };
+        let old_ts = prepared.per_listener_conditions[0].1[0]
+            .last_transition_time
+            .0;
+        prepared.per_listener_conditions[0].1[0].last_transition_time =
+            k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                old_ts + std::time::Duration::from_secs(60),
+            );
+        assert_eq!(
+            ts_only.digest(),
+            base_digest,
+            "{label}: changing only prepared listener last_transition_time must preserve digest()"
+        );
+
+        // Flipping that listener condition's status must change digest().
+        let mut flipped = base.fork();
+        let stage = match flipped
+            .in_flight
+            .get_mut(&(Kind::Gateway, gw_short.clone()))
+            .expect("in-flight Gateway")
+        {
+            InFlightReconcile::Gateway { stage, .. } => stage,
+            _ => panic!("expected Gateway in-flight state"),
+        };
+        let prepared = match stage {
+            GatewayStage::Provisioning { prepared, .. }
+            | GatewayStage::StatusPatch { prepared, .. } => prepared,
+            GatewayStage::LookupThenPre { .. } => panic!("unexpected LookupThenPre stage"),
+        };
+        prepared.per_listener_conditions[0].1[0].status = "False".to_string();
+        assert_ne!(
+            flipped.digest(),
+            base_digest,
+            "{label}: flipping prepared listener condition status must change digest()"
+        );
+    };
+
+    assert_stage_digest_sensitivity(&sim, "Provisioning");
+
+    let mut guard = 0usize;
+    while !matches!(
+        sim.in_flight.get(&(Kind::Gateway, gw_short.clone())),
+        Some(InFlightReconcile::Gateway {
+            stage: GatewayStage::StatusPatch { .. },
+            ..
+        })
+    ) {
+        guard += 1;
+        assert!(guard <= 32, "Gateway did not reach StatusPatch stage");
+        assert!(sim.enabled().contains(&cont_gw));
+        sim.apply(&cont_gw, &h);
+    }
+
+    assert_stage_digest_sensitivity(&sim, "StatusPatch");
+}
+
+#[test]
+fn split_gateway_transition_time_check_tracks_stage_timestamps_across_unrelated_writes() {
+    use super::properties;
+    use super::scheduler::{GatewayStage, InFlightReconcile};
+
+    let h = Harness::new();
+    let gw_short = (gw_key().1, gw_key().2);
+    let cont_gw = Step::Continue(Kind::Gateway, gw_short.clone());
+
+    let mut cluster = Cluster::default();
+    cluster.put(gw_key(), gateway_object());
+    let mut sim = Sim::starting_in(
+        Arc::new(World::tcp_without_endpoint_slice()),
+        &cluster.objects,
+        1,
+        true,
+    );
+    sim.allowed_actions = vec![UserAction::create(svc_key())];
+    sim.split_api_calls = true;
+    while sim.enabled().contains(&Step::Watch(Kind::Gateway)) {
+        sim.apply(&Step::Watch(Kind::Gateway), &h);
+    }
+
+    sim.apply(&Step::Reconcile(Kind::Gateway, gw_short.clone()), &h);
+    let mut guard = 0usize;
+    while !matches!(
+        sim.in_flight.get(&(Kind::Gateway, gw_short.clone())),
+        Some(InFlightReconcile::Gateway {
+            stage: GatewayStage::StatusPatch { .. },
+            ..
+        })
+    ) {
+        guard += 1;
+        assert!(guard <= 32, "Gateway did not reach StatusPatch stage");
+        assert!(sim.enabled().contains(&cont_gw));
+        sim.apply(&cont_gw, &h);
+    }
+
+    // Perform an unrelated write so cluster.rv advances between preparation/post and PATCH.
+    let rv_before_unrelated = sim.cluster.rv;
+    sim.apply(&Step::User(UserAction::create(svc_key())), &h);
+    assert!(sim.cluster.rv > rv_before_unrelated);
+
+    // Positive control: real prepared/post stamps pass even after unrelated writes advance rv.
+    let mut ok_after = sim.fork();
+    ok_after.apply(&cont_gw, &h);
+    let ok_writes = std::mem::take(&mut ok_after.cluster.last_writes);
+    assert!(
+        properties::check_condition_transition_times(&cont_gw, &sim, &ok_after, &ok_writes).is_ok(),
+        "expected split Gateway PATCH to pass exact stage-timestamp check after unrelated write"
+    );
+
+    // Negative control: a newly added listener condition stamped earlier than preparation must fail.
+    let mut bad_before = sim.fork();
+    let old_stamp: k8s_openapi::jiff::Timestamp = "2025-01-01T00:00:00Z".parse().unwrap();
+    if let Some(InFlightReconcile::Gateway {
+        stage:
+            GatewayStage::StatusPatch {
+                prepared,
+                prepared_ts,
+                post,
+                ..
+            },
+        ..
+    }) = bad_before
+        .in_flight
+        .get_mut(&(Kind::Gateway, gw_short.clone()))
+    {
+        assert!(old_stamp < *prepared_ts);
+        prepared.per_listener_conditions[0].1[0].last_transition_time =
+            k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(old_stamp);
+        post.desired_status["status"]["listeners"][0]["conditions"][0]["lastTransitionTime"] =
+            json!("2025-01-01T00:00:00Z");
+    } else {
+        panic!("expected Gateway in StatusPatch stage");
+    }
+    let mut bad_after = bad_before.fork();
+    bad_after.apply(&cont_gw, &h);
+    let bad_writes = std::mem::take(&mut bad_after.cluster.last_writes);
+    let err = properties::check_condition_transition_times(
+        &cont_gw,
+        &bad_before,
+        &bad_after,
+        &bad_writes,
+    )
+    .expect_err("expected listener timestamp older than prepared_ts to fail Property 4");
+    assert!(err.contains("Listener"), "unexpected error: {err}");
 }

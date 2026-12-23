@@ -33,6 +33,8 @@ pub(crate) mod mutations {
         static ANCHOR_LEASE_AT_RESPONSE_TIME: Cell<bool> = const { Cell::new(false) };
         static RELEASE_LEASE_DESPITE_UNCONFIRMED_DRAIN: Cell<bool> = const { Cell::new(false) };
         static COMPARE_WALL_CLOCK_FOR_TAKEOVER: Cell<bool> = const { Cell::new(false) };
+        static SKIP_PRESERVE_LAST_TRANSITION_TIMES: Cell<bool> = const { Cell::new(false) };
+        static SKIP_GATEWAY_STATUS_RV: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(crate) struct MutationGuard {
@@ -153,5 +155,21 @@ pub(crate) mod mutations {
 
     pub(crate) fn with_compare_wall_clock_for_takeover() -> MutationGuard {
         set(&COMPARE_WALL_CLOCK_FOR_TAKEOVER)
+    }
+
+    pub(crate) fn skip_preserve_last_transition_times() -> bool {
+        SKIP_PRESERVE_LAST_TRANSITION_TIMES.with(Cell::get)
+    }
+
+    pub(crate) fn with_skip_preserve_last_transition_times() -> MutationGuard {
+        set(&SKIP_PRESERVE_LAST_TRANSITION_TIMES)
+    }
+
+    pub(crate) fn skip_gateway_status_rv() -> bool {
+        SKIP_GATEWAY_STATUS_RV.with(Cell::get)
+    }
+
+    pub(crate) fn with_skip_gateway_status_rv() -> MutationGuard {
+        set(&SKIP_GATEWAY_STATUS_RV)
     }
 }
