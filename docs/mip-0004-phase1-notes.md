@@ -51,11 +51,9 @@ Restart-survival notes for Phase 1 of `docs/mip-0004-dp-verification.md`.
 
 ## Status across phases (2026-12-23)
 
-- Merged: #79 (model check library), #81 (backend certificate grant).
-- Open: #78 (1a) and #80 (2a, #77) waiting on CI after merging main; #83 (2c,
-  #76) needs main merged once #78 and #80 are in.
-- Then open the PR for `claude/mip-0004-p1c-listener-model`.
-- Benchmark gate (user request): `claude/mip-0004-p1d-bench-gate`, coding.
+- Merged: #78, #79, #80, #81, #83 (issues #76 and #77 closed).
+- Open: #84 (1c). Benchmark gate (user request):
+  `claude/mip-0004-p1d-bench-gate`, coding.
 - Expect `CHANGELOG.md` conflicts. PR #82 is not part of this work.
 - Phase 2 left: reserved ports; Secret validation and ListenerSet Secret events
   (include `certificateRefs[].group/kind` in the ListenerSet reconciler);
