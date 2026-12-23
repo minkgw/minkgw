@@ -15,6 +15,8 @@ pub mod promotion;
 pub mod prune;
 pub mod reconcilers;
 pub mod registry;
+#[cfg(test)]
+mod reserved_port_tests;
 pub mod rollout;
 pub mod shutdown;
 pub mod status;

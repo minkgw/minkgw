@@ -58,8 +58,8 @@ pub const LABEL_MANAGED_BY: &str = "app.kubernetes.io/managed-by";
 pub const LABEL_GATEWAY_API_NAME: &str = "gateway.networking.k8s.io/gateway-name";
 pub const LABEL_COMPONENT: &str = "app.kubernetes.io/component";
 
-const HEALTH_PORT: i32 = 8081;
-const METRICS_PORT: i32 = 9090;
+const HEALTH_PORT: i32 = minkgw_types::HEALTH_PORT as i32;
+const METRICS_PORT: i32 = minkgw_types::METRICS_PORT as i32;
 
 /// How per-Gateway dataplane Pods are spread across failure domains.
 #[derive(Debug, Clone, PartialEq)]
@@ -897,9 +897,7 @@ fn service_ports(gw: &GatewayRef) -> Vec<ListenerPort> {
         .ports
         .iter()
         .copied()
-        .filter(|p| {
-            p.port != 0 && i32::from(p.port) != HEALTH_PORT && i32::from(p.port) != METRICS_PORT
-        })
+        .filter(|p| p.port != 0 && !minkgw_types::is_reserved_port(p.port))
         .collect();
     ports.sort_unstable();
     ports.dedup();

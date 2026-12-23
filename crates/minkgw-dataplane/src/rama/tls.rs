@@ -5,6 +5,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use log::debug;
 use rama::Service;
 use rama::crypto::pki_types::{CertificateDer, PrivateKeyDer};
 use rama::error::BoxError;
@@ -22,10 +23,9 @@ use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::{RootCertStore, ServerConfig};
 
-use minkgw_dataplane_core::bootstrap::FrontendTls;
 use minkgw_dataplane_core::ext_authz::url_encode_cert_der_as_pem;
 use minkgw_dataplane_core::router::{BackendTlsInfo, ClientIdentity};
-use minkgw_dataplane_core::tls::{SanCheckingVerifier, crypto_provider};
+use minkgw_dataplane_core::tls::{PortServerConfigs, SanCheckingVerifier, crypto_provider};
 
 /// Verified frontend leaf client certificate encoded as Envoy URL-escaped PEM.
 #[derive(Clone, Debug)]
@@ -34,17 +34,17 @@ pub struct FrontendClientCert(pub Arc<str>);
 impl rama::extensions::Extension for FrontendClientCert {}
 
 /// Terminates TLS with the `ServerConfig` the core holds for the port the
-/// connection arrived on (frontend client-certificate validation is per
-/// port), else the default hot-reloaded config. Stores the ClientHello so the
+/// connection arrived on (certificates and client validation are per port) and
+/// refuses connections to any other port. Stores the ClientHello so the
 /// request path can read the SNI.
 #[derive(Clone)]
 pub struct PortTlsAcceptor<S> {
-    tls: Arc<FrontendTls>,
+    tls: Arc<PortServerConfigs>,
     inner: S,
 }
 
 impl<S> PortTlsAcceptor<S> {
-    pub fn new(tls: Arc<FrontendTls>, inner: S) -> Self {
+    pub fn new(tls: Arc<PortServerConfigs>, inner: S) -> Self {
         Self { tls, inner }
     }
 }
@@ -104,27 +104,39 @@ where
             .get_ref::<SocketInfo>()
             .and_then(|s| s.local_addr())
             .map(|a| a.port);
-        let config = port
-            .and_then(|p| self.tls.port_configs.config_for_port(p))
-            .unwrap_or_else(|| self.tls.server_config.clone());
-        let tls_config = TlsServerConfig::new().with_dynamic_config(Arc::new(Fixed(config)));
+        let provider = PortConfig {
+            tls: Arc::clone(&self.tls),
+            port,
+        };
+        let tls_config = TlsServerConfig::new().with_dynamic_config(Arc::new(provider));
         TlsAcceptorService::new(tls_config, PeerCertExtractor(self.inner.clone()), true)
             .serve(stream)
             .await
     }
 }
 
-/// A "dynamic" provider that always answers with the config chosen from the
-/// local port. Rama resolves it after reading the ClientHello, which also
-/// gives the request path the SNI.
-struct Fixed(Arc<ServerConfig>);
+/// Looks up the config for the local port when Rama has read the ClientHello,
+/// not when the connection was accepted: the listener may have been withdrawn
+/// in between, and an error here ends the connection before HTTP.
+struct PortConfig {
+    tls: Arc<PortServerConfigs>,
+    port: Option<u16>,
+}
 
-impl DynamicConfigProvider for Fixed {
+impl DynamicConfigProvider for PortConfig {
     async fn get_config(
         &self,
         _client_hello: rustls::server::ClientHello<'_>,
     ) -> Result<Arc<ServerConfig>, BoxError> {
-        Ok(Arc::clone(&self.0))
+        self.port
+            .and_then(|port| self.tls.config_for_port(port))
+            .ok_or_else(|| {
+                debug!(
+                    "rama: refusing TLS handshake: local port {:?} is not an active HTTPS port",
+                    self.port
+                );
+                BoxError::from("local port is not an active HTTPS port")
+            })
     }
 }
 

@@ -8,6 +8,7 @@ pub mod gateway_class;
 pub mod grpc_route;
 pub mod http_route;
 pub mod l4_route;
+pub(crate) mod listener_certs;
 pub mod listener_set;
 pub mod namespace;
 pub mod policy_common;
@@ -418,6 +419,14 @@ mod parent_known_tests {
 
 /// Per-listener status output: (listener name, conditions, supported route kinds as (group, kind)).
 pub(crate) type PerListenerConditions = Vec<(String, Vec<Condition>, Vec<(String, String)>)>;
+
+/// Why a listener on `port` is rejected with `Accepted=False/PortUnavailable`,
+/// or `None` if the port is free for listeners.
+pub(crate) fn port_unavailable_message(port: u16) -> Option<String> {
+    minkgw_types::is_reserved_port(port).then(|| {
+        format!("Port {port} is reserved for the data plane's own health and metrics endpoints")
+    })
+}
 
 /// Check if a route hostname matches a listener hostname per Gateway API spec.
 ///

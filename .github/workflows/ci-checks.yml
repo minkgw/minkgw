@@ -76,6 +76,9 @@ jobs:
       - name: Test badge helper scripts
         run: python3 -W error .github/scripts/test_badge_scripts.py -v
 
+      - name: Test Makefile disk guard
+        run: python3 -W error .github/scripts/test_disk_targets.py -v
+
       - name: Test docs and release metadata alignment
         run: python3 -W error .github/scripts/test_docs_and_release_drift.py -v
 

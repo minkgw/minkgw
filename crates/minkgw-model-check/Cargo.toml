@@ -1,0 +1,12 @@
+[package]
+name = "minkgw-model-check"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Graph checks shared by the minkgw model checkers (test-only)"
+license = "Apache-2.0"
+repository = "https://github.com/minkgw/minkgw"
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
