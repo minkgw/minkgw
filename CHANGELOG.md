@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 - **Cross-namespace listener certificates need a current `ReferenceGrant` ([#77](https://github.com/minkgw/minkgw/issues/77)):** a `ListenerSet` listener that referenced another namespace's certificate Secret without a grant, and also had an invalid `ExternalAuth` filter, was compiled with that Secret's certificate and private key and sent to the Gateway's dataplane. The `ListenerSet` reconciler now keeps only permitted certificate references. The compiler checks the grant again for `Gateway` and `ListenerSet` listeners and for `TLSRoute` termination, so a revoked grant takes effect on the next compile. Such a listener still denies requests, and a later entry in `certificateRefs` never replaces a forbidden first one.
+- **A revoked `ReferenceGrant` now stops use of a cross-namespace backend client certificate on the next compile:** the compiler checks the grant again before it reads the Secret named by a Gateway's `spec.tls.backend.clientCertificateRef`. Previously, the certificate and private key were still sent to the Gateway's dataplane until the Gateway was reconciled.
 
 ## [0.7.1] - 2026-12-18
 
