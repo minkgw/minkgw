@@ -16,6 +16,7 @@ pub mod config_receiver;
 pub mod ext_authz;
 pub mod h2;
 pub mod l4_proxy;
+mod listener_manager;
 pub mod metrics;
 pub mod otel;
 pub mod outlier;
