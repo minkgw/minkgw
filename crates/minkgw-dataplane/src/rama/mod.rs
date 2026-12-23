@@ -4,6 +4,8 @@
 mod client;
 #[cfg(test)]
 mod ext_authz_tests;
+#[cfg(test)]
+mod frontend_tls_tests;
 mod health;
 mod proxy;
 mod serve;
@@ -74,7 +76,7 @@ pub fn run(boot: Bootstrap) -> ! {
         let proxy = Arc::new(ProxyService::new(snapshot, metrics.clone(), outliers, client::Upstream::new(plain.clone())));
 
         let http = http_server(exec.clone()).service(proxy.clone());
-        let https = PortTlsAcceptor::new(Arc::new(tls), http_server(exec.clone()).service(proxy));
+        let https = PortTlsAcceptor::new(tls, http_server(exec.clone()).service(proxy));
 
         exec.spawn_task(serve::handoff_loop(http_handoff, http, exec.clone(), shutdown.guard()));
         exec.spawn_task(serve::handoff_loop(https_handoff, https, exec.clone(), shutdown.guard()));

@@ -961,7 +961,7 @@ mod tests {
         use minkgw_dataplane_core::router::BackendTlsInfo;
         use minkgw_dataplane_core::stack::StackCache;
         use minkgw_dataplane_core::tls::{
-            ReloadableCertResolver, build_reloadable_tls_config, load_certified_key_from_pem,
+            SniCertResolver, build_https_tls_config, load_certified_key_from_pem,
         };
         use rama::Service;
         use rama::http::server::HttpServer;
@@ -991,9 +991,11 @@ mod tests {
         let (untrusted_ca_der, _, _) = ca_signed_server_cert("other.example.com");
 
         let certified_key = load_certified_key_from_pem(&cert_pem, &key_pem).unwrap();
-        let mut server_tls =
-            build_reloadable_tls_config(Arc::new(ReloadableCertResolver::new(certified_key)))
-                .unwrap();
+        let mut server_tls = build_https_tls_config(Arc::new(SniCertResolver::new(
+            Arc::new(certified_key),
+            Default::default(),
+        )))
+        .unwrap();
         server_tls.alpn_protocols = vec![b"h2".to_vec()];
         let server_tls = Arc::new(server_tls);
 

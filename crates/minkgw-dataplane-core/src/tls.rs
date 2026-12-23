@@ -1,166 +1,82 @@
-//! TLS certificate hot-reload module.
+//! Frontend TLS material and the rustls configs built from it.
 //!
 //! Provides:
 //! - Certificate loading and validation (`load_certified_key`, `load_certified_key_from_pem`)
-//! - `ReloadableCertResolver` — a lock-free `rustls::server::ResolvesServerCert`
-//!   backed by `ArcSwap` for atomic certificate replacement without restarts
-//! - `build_reloadable_tls_config` — constructs a `rustls::ServerConfig` wired to
-//!   the resolver, for the network stack's TLS acceptor
-//! - `start_tls_cert_hot_reload` — background thread woken by `apply_config`
-//!   whenever the controller pushes new certs; parses them and atomically swaps
-//!   them into the resolver
-//! - Self-signed bootstrap cert generation for immediate HTTPS startup
+//! - `PortServerConfigs` — the frontend TLS table: one `rustls::ServerConfig`
+//!   per active HTTPS port, replaced as a whole by `apply_config`
+//! - `SniCertResolver` — SNI certificate selection for one port
+//! - Client certificate verifiers for `spec.tls.frontend`
+//! - The self-signed bootstrap certificate for ports without one
 
 use arc_swap::ArcSwap;
-#[cfg(test)]
-use log::warn;
-use log::{error, info};
+use log::{error, info, warn};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ResolvesServerCert, WantsServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{ConfigBuilder, ServerConfig, WantsVerifier};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, LazyLock};
-#[cfg(test)]
-use std::time::Duration;
 
-use crate::config_receiver::{ClientValidationMode, PortClientValidation, TlsCertSlot};
-use crate::metrics::ProxyMetrics;
+use crate::config_receiver::{ClientValidationMode, PortClientValidation, PortTls};
 
 // ---------------------------------------------------------------------------
-// ReloadableCertResolver
+// SniCertResolver
 // ---------------------------------------------------------------------------
 
-/// SNI-based cert map: hostname pattern → certified key.
-/// Stored behind ArcSwap for lock-free reads on the TLS handshake path.
-struct CertMap {
-    /// Exact hostname → cert (e.g., "minkgw.example.com")
-    exact: hashbrown::HashMap<String, Arc<CertifiedKey>>,
-    /// Wildcard suffix → cert (e.g., ".example.com" for "*.example.com")
-    wildcard: Vec<(String, Arc<CertifiedKey>)>,
-    /// Default cert when no SNI match (listener with empty hostname)
-    default: Option<Arc<CertifiedKey>>,
-}
-
-/// Production cert resolver for the HTTPS listener.
-///
-/// Implements `rustls::server::ResolvesServerCert` using lock-free `ArcSwap`
-/// for atomic cert replacement. Supports SNI-based certificate selection:
-/// each HTTPS listener can have a different hostname and cert pair.
+/// SNI certificate selection for one HTTPS port.
 ///
 /// Resolution order:
 /// 1. Exact hostname match
 /// 2. Wildcard match (e.g., *.example.com matches foo.example.com)
-/// 3. Default cert (listener with no hostname restriction)
-/// 4. First available cert as fallback
-pub struct ReloadableCertResolver {
-    /// Legacy single-cert field, used as bootstrap and by tests.
-    pub certified_key: ArcSwap<CertifiedKey>,
-    /// SNI-based cert map for multi-listener support.
-    cert_map: ArcSwap<CertMap>,
+/// 3. Default certificate
+pub struct SniCertResolver {
+    /// Exact hostname → cert (e.g., "minkgw.example.com")
+    exact: hashbrown::HashMap<String, Arc<CertifiedKey>>,
+    /// Wildcard suffix → cert (e.g., ".example.com" for "*.example.com")
+    wildcard: Vec<(String, Arc<CertifiedKey>)>,
+    default: Arc<CertifiedKey>,
 }
 
-impl ReloadableCertResolver {
-    /// Create a new resolver with the given initial certified key.
-    pub fn new(initial: CertifiedKey) -> Self {
-        let arc_key = Arc::new(initial);
-        let map = CertMap {
-            exact: hashbrown::HashMap::new(),
-            wildcard: Vec::new(),
-            default: Some(Arc::clone(&arc_key)),
-        };
-        Self {
-            certified_key: ArcSwap::from(arc_key),
-            cert_map: ArcSwap::from_pointee(map),
-        }
-    }
-
-    /// Atomically swap the stored certified key (single-cert mode).
-    /// Also updates the default in the cert map.
-    #[cfg(test)]
-    pub fn swap(&self, new_key: CertifiedKey) {
-        let arc_key = Arc::new(new_key);
-        self.certified_key.store(Arc::clone(&arc_key));
-        // Update default in cert map
-        let old_map = self.cert_map.load();
-        let new_map = CertMap {
-            exact: old_map.exact.clone(),
-            wildcard: old_map.wildcard.clone(),
-            default: Some(arc_key),
-        };
-        self.cert_map.store(Arc::new(new_map));
-    }
-
-    /// Replace the entire cert map with new entries from multiple listeners.
-    pub fn swap_map(&self, entries: Vec<(String, CertifiedKey)>) {
+impl SniCertResolver {
+    /// `named` maps listener hostnames, exact or `*.` wildcards, to their
+    /// certificates; every other name, and no SNI, gets `default`.
+    pub fn new(default: Arc<CertifiedKey>, named: BTreeMap<String, Arc<CertifiedKey>>) -> Self {
         let mut exact = hashbrown::HashMap::new();
         let mut wildcard = Vec::new();
-        let mut default: Option<Arc<CertifiedKey>> = None;
-        let mut first: Option<Arc<CertifiedKey>> = None;
-
-        for (hostname, key) in entries {
-            let arc_key = Arc::new(key);
-            if first.is_none() {
-                first = Some(Arc::clone(&arc_key));
-            }
-
-            if hostname.is_empty() {
-                default = Some(arc_key);
-            } else if hostname.starts_with("*.") {
-                // *.example.com → suffix ".example.com"
-                let suffix = hostname[1..].to_string();
-                wildcard.push((suffix, arc_key));
-            } else {
-                exact.insert(hostname, arc_key);
+        for (hostname, key) in named {
+            match hostname.strip_prefix('*').filter(|s| s.starts_with('.')) {
+                Some(suffix) => wildcard.push((suffix.to_string(), key)),
+                None => {
+                    exact.insert(hostname, key);
+                }
             }
         }
-
-        // If no explicit default, use the first cert as fallback
-        if default.is_none() {
-            default = first;
-        }
-
-        // Also update the single-cert field for backward compat
-        if let Some(ref d) = default {
-            self.certified_key.store(Arc::clone(d));
-        }
-
-        let exact_count = exact.len();
-        let wildcard_count = wildcard.len();
-        let has_default = default.is_some();
-        self.cert_map.store(Arc::new(CertMap {
+        Self {
             exact,
             wildcard,
             default,
-        }));
-        info!(
-            "updated TLS cert map: {} exact, {} wildcard, default={}",
-            exact_count, wildcard_count, has_default
-        );
+        }
     }
 }
 
-impl fmt::Debug for ReloadableCertResolver {
+impl fmt::Debug for SniCertResolver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ReloadableCertResolver")
-            .field("has_key", &true)
-            .finish()
+        f.write_str("SniCertResolver")
     }
 }
 
-impl ResolvesServerCert for ReloadableCertResolver {
+impl ResolvesServerCert for SniCertResolver {
     fn resolve(&self, client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let map = self.cert_map.load();
-
         if let Some(sni) = client_hello.server_name() {
             // 1. Exact match
-            if let Some(key) = map.exact.get(sni) {
+            if let Some(key) = self.exact.get(sni) {
                 return Some(Arc::clone(key));
             }
             // 2. Wildcard match: foo.example.com matches suffix ".example.com"
-            for (suffix, key) in &map.wildcard {
+            for (suffix, key) in &self.wildcard {
                 if sni.ends_with(suffix.as_str()) {
                     // RFC 6125: wildcard matches exactly one label
                     let prefix = &sni[..sni.len() - suffix.len()];
@@ -172,7 +88,7 @@ impl ResolvesServerCert for ReloadableCertResolver {
         }
 
         // 3. Default cert
-        map.default.as_ref().map(Arc::clone)
+        Some(Arc::clone(&self.default))
     }
 }
 
@@ -279,21 +195,16 @@ fn https_server_config_builder() -> Result<ConfigBuilder<ServerConfig, WantsVeri
 /// HTTP/2 and HTTP/1.1 offered over ALPN.
 fn finish_https_server_config(
     builder: ConfigBuilder<ServerConfig, WantsServerCert>,
-    resolver: Arc<ReloadableCertResolver>,
+    resolver: Arc<SniCertResolver>,
 ) -> ServerConfig {
     let mut config = builder.with_cert_resolver(resolver);
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     config
 }
 
-/// Build a rustls `ServerConfig` using the given `ReloadableCertResolver`.
-///
-/// Called from `main.rs` to create the `ServerConfig` that is passed to
-/// the network stack's TLS acceptor. The resolver
-/// is consulted on every TLS handshake, enabling lock-free cert hot-reload.
-pub fn build_reloadable_tls_config(
-    resolver: Arc<ReloadableCertResolver>,
-) -> Result<ServerConfig, String> {
+/// Build the `ServerConfig` of an HTTPS port that does not ask for client
+/// certificates.
+pub fn build_https_tls_config(resolver: Arc<SniCertResolver>) -> Result<ServerConfig, String> {
     let builder = https_server_config_builder()?.with_no_client_auth();
     Ok(finish_https_server_config(builder, resolver))
 }
@@ -488,82 +399,143 @@ pub fn build_client_cert_verifier(
     }
 }
 
-/// Build a `ServerConfig` that shares `resolver` (SNI certificate selection)
-/// with the default HTTPS config but additionally requests and validates
-/// client certificates with `verifier`.
+/// Build the `ServerConfig` of an HTTPS port that requests client certificates
+/// and validates them with `verifier`.
 pub fn build_client_auth_tls_config(
-    resolver: Arc<ReloadableCertResolver>,
+    resolver: Arc<SniCertResolver>,
     verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
 ) -> Result<ServerConfig, String> {
     let builder = https_server_config_builder()?.with_client_cert_verifier(verifier);
     Ok(finish_https_server_config(builder, resolver))
 }
 
-/// One `ServerConfig` per HTTPS listener port that validates client
-/// certificates. Ports absent from the map use the default (no client auth).
-pub fn build_port_configs(
-    specs: &[PortClientValidation],
-    resolver: &Arc<ReloadableCertResolver>,
-) -> Result<hashbrown::HashMap<u16, Arc<ServerConfig>>, String> {
-    specs
+/// Build the `ServerConfig` of one HTTPS port: its certificates and its client
+/// validation policy together. A certificate that does not load is skipped; a
+/// port left without any presents `bootstrap`. Every config starts with
+/// resumption state of its own, so no session outlives the policy it was
+/// established under.
+fn build_port_config(
+    port: u16,
+    tls: &PortTls,
+    bootstrap: &Arc<CertifiedKey>,
+) -> Result<Arc<ServerConfig>, String> {
+    let certs: BTreeMap<String, Arc<CertifiedKey>> = tls
+        .certs
         .iter()
-        .map(|spec| {
-            let verifier = build_client_cert_verifier(spec);
-            let config = build_client_auth_tls_config(Arc::clone(resolver), verifier)?;
-            Ok((spec.port, Arc::new(config)))
+        .filter_map(|(hostname, cert)| Some((hostname, cert.as_ref()?)))
+        .filter_map(|(hostname, cert)| {
+            match load_certified_key_from_pem(&cert.cert_pem, &cert.key_pem) {
+                Ok(key) => Some((hostname.clone(), Arc::new(key))),
+                Err(e) => {
+                    error!(
+                        "HTTPS port {port}: skipping invalid certificate for hostname '{hostname}': {e}"
+                    );
+                    None
+                }
+            }
         })
-        .collect()
+        .collect();
+    let default = tls
+        .fallback
+        .as_ref()
+        .and_then(|hostname| certs.get(hostname))
+        .or_else(|| certs.values().next())
+        .unwrap_or_else(|| {
+            warn!("HTTPS port {port}: no certificate, using the self-signed bootstrap certificate");
+            bootstrap
+        });
+    let resolver = Arc::new(SniCertResolver::new(Arc::clone(default), certs.clone()));
+    let config = match &tls.client_validation {
+        Some(spec) => build_client_auth_tls_config(resolver, build_client_cert_verifier(spec)),
+        None => build_https_tls_config(resolver),
+    }?;
+    Ok(Arc::new(config))
 }
 
-/// Per-port `ServerConfig` selection for the HTTPS endpoint.
+/// The frontend TLS table: one `ServerConfig` for every active HTTPS port, and
+/// no entry for any other port.
 ///
-/// The listener manager hands every HTTPS port's sockets to one HTTPS service,
-/// so client certificate policy cannot live in a single `ServerConfig`. The
-/// network stack asks once the ClientHello is read; the answer comes from the
-/// port the connection was accepted on. Swapped atomically by the cert
-/// hot-reload thread; handshakes never block on it.
-#[derive(Default)]
+/// The listener manager hands every HTTPS port's sockets to one HTTPS service.
+/// The network stack looks up the port the connection arrived on when it
+/// processes the ClientHello, and must refuse the connection when the port has
+/// no entry: its listener is gone, along with the policy that protected it.
 pub struct PortServerConfigs {
-    by_port: ArcSwap<hashbrown::HashMap<u16, Arc<ServerConfig>>>,
+    /// Presented by ports that have no certificate of their own.
+    bootstrap: Arc<CertifiedKey>,
+    table: ArcSwap<PortTable>,
+    /// Makes [`Self::install`] fail, which no input can.
+    #[cfg(test)]
+    pub(crate) fail_install: std::sync::atomic::AtomicBool,
+}
+
+/// Configs and the inputs they were built from, published together.
+#[derive(Default)]
+struct PortTable {
+    inputs: BTreeMap<u16, PortTls>,
+    configs: hashbrown::HashMap<u16, Arc<ServerConfig>>,
 }
 
 impl PortServerConfigs {
-    pub fn store(&self, configs: hashbrown::HashMap<u16, Arc<ServerConfig>>) {
+    /// An empty table; `bootstrap` is what ports without a certificate present.
+    pub fn new(bootstrap: CertifiedKey) -> Self {
+        Self {
+            bootstrap: Arc::new(bootstrap),
+            table: ArcSwap::default(),
+            #[cfg(test)]
+            fail_install: Default::default(),
+        }
+    }
+
+    /// An empty table with a freshly generated bootstrap certificate.
+    pub fn with_bootstrap_cert() -> Result<Self, String> {
+        let (cert_pem, key_pem) = generate_self_signed_cert()
+            .map_err(|e| format!("failed to generate bootstrap cert: {e}"))?;
+        load_certified_key_from_pem(&cert_pem, &key_pem)
+            .map(Self::new)
+            .map_err(|e| format!("failed to parse self-signed bootstrap cert: {e}"))
+    }
+
+    /// Make the table serve exactly the ports in `inputs`. Unchanged inputs
+    /// keep the installed configs and their session caches; otherwise every
+    /// port is rebuilt and the table replaced in one store. On error the
+    /// installed table stays.
+    pub fn install(&self, inputs: BTreeMap<u16, PortTls>) -> Result<(), String> {
+        if self.table.load().inputs == inputs {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if self.fail_install.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("injected failure".to_string());
+        }
+        let configs = inputs
+            .iter()
+            .map(|(port, tls)| Ok((*port, build_port_config(*port, tls, &self.bootstrap)?)))
+            .collect::<Result<_, String>>()?;
         info!(
-            "client certificate validation active on {} HTTPS port(s)",
-            configs.len()
+            "frontend TLS: serving {} HTTPS port(s), {} with client certificate validation",
+            inputs.len(),
+            inputs
+                .values()
+                .filter(|tls| tls.client_validation.is_some())
+                .count()
         );
-        self.by_port.store(Arc::new(configs));
+        self.table.store(Arc::new(PortTable { inputs, configs }));
+        Ok(())
     }
 
+    /// The config for connections that arrived on `port`; `None` when it is
+    /// not an active HTTPS port.
     pub fn config_for_port(&self, port: u16) -> Option<Arc<ServerConfig>> {
-        self.by_port.load().get(&port).cloned()
+        self.table.load().configs.get(&port).cloned()
     }
-}
-
-/// Order-independent content hash of the per-port client validation policy.
-pub fn client_validation_fingerprint(specs: &[PortClientValidation]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut fp: u64 = 0;
-    for spec in specs {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        spec.hash(&mut h);
-        fp = fp.wrapping_add(h.finish());
-    }
-    fp
 }
 
 // ---------------------------------------------------------------------------
 // Self-signed bootstrap cert
 // ---------------------------------------------------------------------------
 
-/// Generate a self-signed TLS certificate for bootstrapping the HTTPS listener.
-///
-/// **Security note**: This certificate is only used as a placeholder until the
-/// controller delivers a real certificate. While this cert is active, the
-/// readiness probe returns 503 so that no load balancer or ingress will route
-/// real traffic to this instance. The hot-reload thread replaces it as soon as
-/// the controller pushes a valid cert.
+/// Generate a self-signed TLS certificate: the placeholder an HTTPS port
+/// presents while its listeners have no certificate.
 ///
 /// Returns (cert_pem, key_pem) as strings.
 pub fn generate_self_signed_cert() -> Result<(String, String), Box<dyn std::error::Error>> {
@@ -573,154 +545,9 @@ pub fn generate_self_signed_cert() -> Result<(String, String), Box<dyn std::erro
     Ok((cert_pem, key_pem))
 }
 
-// ---------------------------------------------------------------------------
-// TLS cert hot-reload from controller config stream
-// ---------------------------------------------------------------------------
-
-/// Order-independent content hash of a TLS entry set: hostname, certificate
-/// and key bytes all participate, so any rotation changes it.
-pub fn tls_entries_fingerprint(entries: &[crate::config_receiver::TlsCertEntry]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut fp: u64 = 0;
-    for e in entries {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        e.hostname.hash(&mut h);
-        e.cert_pem.hash(&mut h);
-        e.key_pem.hash(&mut h);
-        fp = fp.wrapping_add(h.finish());
-    }
-    fp
-}
-
-/// Start a background thread that polls `TlsCertSlot` for new certificates
-/// pushed by the gRPC controller, and atomically swaps them into the
-/// `ReloadableCertResolver`.
-///
-/// Supports multiple certificates for SNI-based selection. Each HTTPS listener
-/// can have a different hostname and cert pair. The resolver selects the correct
-/// cert based on the client's SNI during TLS handshake.
-///
-/// The thread:
-/// 1. Waits on `notify` (woken by `apply_config` after it stores new PEM data);
-///    also runs once at startup in case certs arrived before the thread did
-/// 2. When new PEM data appears, parses and validates all cert entries
-/// 3. On success, calls `resolver.swap_map()` — all new TLS handshakes
-///    immediately use the new certs; existing connections are unaffected
-/// 4. On failure for individual certs, logs an error but loads the valid ones
-/// 5. Updates the `tls_cert_expiry_seconds` Prometheus metric (shortest expiry)
-pub fn start_tls_cert_hot_reload(
-    tls_cert: TlsCertSlot,
-    notify: Arc<tokio::sync::Notify>,
-    resolver: Arc<ReloadableCertResolver>,
-    port_configs: Arc<PortServerConfigs>,
-    metrics: Arc<ProxyMetrics>,
-) {
-    std::thread::spawn(move || {
-        info!("TLS cert hot-reload thread started");
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                error!(
-                    "TLS cert hot-reload: failed to build runtime: {e}; certs will not hot-reload"
-                );
-                return;
-            }
-        };
-
-        // Track fingerprint of all cert PEMs to detect changes.
-        let mut last_fingerprint: Option<u64> = None;
-        let mut first_pass = true;
-
-        loop {
-            if !first_pass {
-                rt.block_on(notify.notified());
-            }
-            first_pass = false;
-
-            let guard = tls_cert.load();
-            let current = match &**guard {
-                Some(data) => data,
-                None => continue,
-            };
-
-            // Content fingerprint of every (hostname, cert, key). A rotated
-            // certificate almost always has the same PEM length as the one it
-            // replaces, so comparing lengths (the previous rule) silently kept
-            // serving the old cert forever.
-            let fingerprint = tls_entries_fingerprint(&current.entries)
-                .wrapping_add(client_validation_fingerprint(&current.client_validation));
-
-            if last_fingerprint == Some(fingerprint) {
-                continue;
-            }
-
-            info!(
-                "TLS cert hot-reload: {} certificate(s) detected, validating...",
-                current.entries.len()
-            );
-
-            let mut entries = Vec::new();
-            let mut shortest_expiry: Option<f64> = None;
-
-            for entry in &current.entries {
-                match load_certified_key_from_pem(&entry.cert_pem, &entry.key_pem) {
-                    Ok(certified_key) => {
-                        info!(
-                            "TLS cert hot-reload: loaded cert for hostname='{}'",
-                            entry.hostname
-                        );
-                        if let Some(expiry) = read_cert_expiry_from_pem(&entry.cert_pem) {
-                            shortest_expiry =
-                                Some(shortest_expiry.map_or(expiry, |prev: f64| prev.min(expiry)));
-                        }
-                        entries.push((entry.hostname.clone(), certified_key));
-                    }
-                    Err(e) => {
-                        error!(
-                            "TLS cert hot-reload: cert for hostname='{}' is INVALID, skipping. \
-                             Error: {}",
-                            entry.hostname, e
-                        );
-                    }
-                }
-            }
-
-            if !entries.is_empty() {
-                resolver.swap_map(entries);
-                // Per-port client certificate policy shares the resolver, so it
-                // is rebuilt whenever the certificate set or the policy changes.
-                match build_port_configs(&current.client_validation, &resolver) {
-                    Ok(configs) => port_configs.store(configs),
-                    // Unreachable in practice: the builder is the one startup
-                    // already used for the default HTTPS config. Keep the
-                    // previous per-port policy rather than dropping it.
-                    Err(e) => error!(
-                        "TLS cert hot-reload: keeping the previous client certificate policy: {e}"
-                    ),
-                }
-                last_fingerprint = Some(fingerprint);
-
-                if let Some(expiry) = shortest_expiry {
-                    metrics.tls_cert_expiry_seconds.set(expiry);
-                    info!(
-                        "TLS cert hot-reload: loaded {} cert(s), shortest expiry_ts={}",
-                        current.entries.len(),
-                        expiry
-                    );
-                }
-            } else {
-                error!("TLS cert hot-reload: ALL certificates invalid, keeping current certs");
-            }
-        }
-    });
-}
-
 /// Read the expiry timestamp from a PEM certificate string.
 /// Returns Unix epoch seconds, or None on parse failure.
-fn read_cert_expiry_from_pem(cert_pem: &str) -> Option<f64> {
+pub(crate) fn read_cert_expiry_from_pem(cert_pem: &str) -> Option<f64> {
     let (_, pem) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes()).ok()?;
     let (_, cert) = x509_parser::parse_x509_certificate(&pem.contents).ok()?;
     Some(cert.validity().not_after.timestamp() as f64)
@@ -1010,47 +837,14 @@ mlMFuOUI1YNH4Hyldg8G3cWE
     }
 
     #[test]
-    fn test_resolver_returns_cert() {
-        let cert_path = write_temp_file("resolver-cert.pem", TEST_CERT_PEM);
-        let key_path = write_temp_file("resolver-key.pem", TEST_KEY_PEM);
-        let ck = load_certified_key(&cert_path, &key_path).unwrap();
-        let resolver = ReloadableCertResolver::new(ck);
-        let loaded = resolver.certified_key.load_full();
-        assert!(!loaded.cert.is_empty(), "resolver should hold a cert");
-    }
-
-    #[test]
-    fn test_resolver_swap_updates_cert() {
-        let cert_path = write_temp_file("swap-cert.pem", TEST_CERT_PEM);
-        let key_path = write_temp_file("swap-key.pem", TEST_KEY_PEM);
-
-        let ck1 = load_certified_key(&cert_path, &key_path).unwrap();
-        let ck2 = load_certified_key(&cert_path, &key_path).unwrap();
-
-        let resolver = ReloadableCertResolver::new(ck1);
-        let before = resolver.certified_key.load_full();
-        let before_ptr = Arc::as_ptr(&before);
-        drop(before);
-
-        resolver.swap(ck2);
-        let after = resolver.certified_key.load_full();
-        let after_ptr = Arc::as_ptr(&after);
-
-        assert_ne!(
-            before_ptr, after_ptr,
-            "swap should produce a different Arc pointer"
-        );
-    }
-
-    #[test]
-    fn test_build_reloadable_tls_config_has_alpn() {
+    fn test_build_https_tls_config_has_alpn() {
         // ServerConfig::builder requires a crypto provider to be installed
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let cert_path = write_temp_file("config-cert.pem", TEST_CERT_PEM);
         let key_path = write_temp_file("config-key.pem", TEST_KEY_PEM);
         let ck = load_certified_key(&cert_path, &key_path).unwrap();
-        let resolver = Arc::new(ReloadableCertResolver::new(ck));
-        let config = build_reloadable_tls_config(resolver).unwrap();
+        let resolver = Arc::new(SniCertResolver::new(Arc::new(ck), BTreeMap::new()));
+        let config = build_https_tls_config(resolver).unwrap();
         assert_eq!(
             config.alpn_protocols,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()],
@@ -1125,26 +919,6 @@ mlMFuOUI1YNH4Hyldg8G3cWE
     }
 
     #[test]
-    fn test_resolver_swap_with_pem_loaded_key() {
-        let ck1 = load_certified_key_from_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
-        let ck2 = load_certified_key_from_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
-
-        let resolver = ReloadableCertResolver::new(ck1);
-        let before = resolver.certified_key.load_full();
-        let before_ptr = Arc::as_ptr(&before);
-        drop(before);
-
-        resolver.swap(ck2);
-        let after = resolver.certified_key.load_full();
-        let after_ptr = Arc::as_ptr(&after);
-
-        assert_ne!(
-            before_ptr, after_ptr,
-            "swap should produce a different Arc pointer"
-        );
-    }
-
-    #[test]
     fn test_generate_self_signed_cert_produces_valid_pem() {
         let (cert_pem, key_pem) =
             generate_self_signed_cert().expect("self-signed cert generation should not fail");
@@ -1155,28 +929,6 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             !ck.cert.is_empty(),
             "self-signed cert chain should not be empty"
         );
-    }
-
-    #[test]
-    fn test_self_signed_cert_works_with_resolver() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let (cert_pem, key_pem) = generate_self_signed_cert().unwrap();
-        let ck = load_certified_key_from_pem(&cert_pem, &key_pem).unwrap();
-        let resolver = Arc::new(ReloadableCertResolver::new(ck));
-        let config = build_reloadable_tls_config(resolver.clone()).unwrap();
-        assert_eq!(
-            config.alpn_protocols,
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-        );
-        // Swap in a new self-signed cert
-        let (cert2, key2) = generate_self_signed_cert().unwrap();
-        let ck2 = load_certified_key_from_pem(&cert2, &key2).unwrap();
-        let before = resolver.certified_key.load_full();
-        let before_ptr = Arc::as_ptr(&before);
-        drop(before);
-        resolver.swap(ck2);
-        let after = resolver.certified_key.load_full();
-        assert_ne!(Arc::as_ptr(&after), before_ptr, "cert should be swapped");
     }
 
     #[test]
@@ -1194,184 +946,12 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         let expiry = read_cert_expiry_from_pem("not a cert");
         assert!(expiry.is_none(), "should return None for invalid PEM");
     }
-
-    /// Test the hot-reload loop directly by simulating the core logic
-    /// without spawning a background thread (avoids ProxyMetrics registration
-    /// conflicts with other test modules sharing the Prometheus global registry).
-    #[test]
-    fn test_hot_reload_swaps_cert_from_tls_cert_slot() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        // Create resolver with self-signed bootstrap cert
-        let (boot_cert, boot_key) = generate_self_signed_cert().unwrap();
-        let boot_ck = load_certified_key_from_pem(&boot_cert, &boot_key).unwrap();
-        let resolver = Arc::new(ReloadableCertResolver::new(boot_ck));
-        let before = resolver.certified_key.load_full();
-        let before_ptr = Arc::as_ptr(&before);
-        drop(before);
-
-        // Simulate what the hot-reload thread does: parse the cert and swap
-        let certified_key = load_certified_key_from_pem(TEST_CERT_PEM, TEST_KEY_PEM)
-            .expect("test cert should be valid");
-        resolver.swap(certified_key);
-
-        let after = resolver.certified_key.load_full();
-        let after_ptr = Arc::as_ptr(&after);
-
-        assert_ne!(
-            before_ptr, after_ptr,
-            "hot-reload swap should have replaced the cert"
-        );
-        assert!(!after.cert.is_empty(), "new cert should not be empty");
-    }
-
-    #[test]
-    fn test_hot_reload_ignores_invalid_cert() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        // Create resolver with a valid cert
-        let ck = load_certified_key_from_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
-        let resolver = Arc::new(ReloadableCertResolver::new(ck));
-        let before = resolver.certified_key.load_full();
-        let before_ptr = Arc::as_ptr(&before);
-        drop(before);
-
-        // Simulate what the hot-reload thread does with an invalid cert
-        let result = load_certified_key_from_pem("not a real cert", "not a real key");
-        assert!(result.is_err(), "invalid PEM should fail validation");
-
-        // Since validation failed, swap is never called — cert is unchanged
-        let after = resolver.certified_key.load_full();
-        let after_ptr = Arc::as_ptr(&after);
-
-        assert_eq!(
-            before_ptr, after_ptr,
-            "resolver should still hold the original cert after invalid cert is rejected"
-        );
-    }
-
-    /// Integration test: start the actual hot-reload thread and verify it
-    /// picks up cert changes from the TlsCertSlot.
-    #[test]
-    fn test_hot_reload_thread_integration() {
-        use crate::config_receiver::{TlsCertData, TlsCertEntry};
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        // Use catch_unwind for ProxyMetrics to handle Prometheus global
-        // registry conflicts when running the full test suite.
-        let metrics = match std::panic::catch_unwind(crate::metrics::ProxyMetrics::new) {
-            Ok(m) => Arc::new(m),
-            Err(_) => {
-                // Metrics already registered by another test — skip this
-                // integration test. The unit tests above cover the logic.
-                eprintln!(
-                    "skipping hot-reload thread integration test \
-                     (Prometheus metrics already registered)"
-                );
-                return;
-            }
-        };
-
-        let (boot_cert, boot_key) = generate_self_signed_cert().unwrap();
-        let boot_ck = load_certified_key_from_pem(&boot_cert, &boot_key).unwrap();
-        let resolver = Arc::new(ReloadableCertResolver::new(boot_ck));
-        let before = resolver.certified_key.load_full();
-        let before_ptr = Arc::as_ptr(&before);
-        drop(before);
-
-        let tls_cert: TlsCertSlot = Arc::new(ArcSwap::from_pointee(Some(TlsCertData {
-            entries: vec![TlsCertEntry {
-                hostname: String::new(),
-                cert_pem: TEST_CERT_PEM.to_string(),
-                key_pem: TEST_KEY_PEM.to_string(),
-            }],
-            client_validation: Vec::new(),
-        })));
-
-        let notify = Arc::new(tokio::sync::Notify::new());
-        start_tls_cert_hot_reload(
-            tls_cert,
-            notify.clone(),
-            resolver.clone(),
-            Arc::new(PortServerConfigs::default()),
-            metrics,
-        );
-
-        // The thread processes whatever is in the slot on its first pass; a
-        // notification must also be harmless when nothing changed.
-        notify.notify_one();
-        std::thread::sleep(Duration::from_millis(500));
-
-        let after = resolver.certified_key.load_full();
-        assert_ne!(
-            Arc::as_ptr(&after),
-            before_ptr,
-            "hot-reload thread should have swapped in the new cert"
-        );
-    }
-
-    #[test]
-    fn test_server_config_with_resolver_swap() {
-        // Verify that a ServerConfig built with our resolver allows cert swap.
-        // The stack's TLS acceptor serves this ServerConfig as-is; the
-        // resolver's ArcSwap is what makes new handshakes pick up swapped certs.
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let ck = load_certified_key_from_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
-        let resolver = Arc::new(ReloadableCertResolver::new(ck));
-        let config = build_reloadable_tls_config(resolver.clone()).unwrap();
-
-        // Verify ServerConfig has correct ALPN
-        assert_eq!(
-            config.alpn_protocols,
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-        );
-
-        // Swap in a new cert
-        let (cert2, key2) = generate_self_signed_cert().unwrap();
-        let ck2 = load_certified_key_from_pem(&cert2, &key2).unwrap();
-        let before = resolver.certified_key.load_full();
-        let before_ptr = Arc::as_ptr(&before);
-        drop(before);
-
-        resolver.swap(ck2);
-        let after = resolver.certified_key.load_full();
-        assert_ne!(Arc::as_ptr(&after), before_ptr, "cert should be swapped");
-        assert!(!after.cert.is_empty());
-    }
 }
 
 #[cfg(test)]
-mod fingerprint_tests {
+mod port_config_tests {
     use super::*;
-    use crate::config_receiver::TlsCertEntry;
-
-    fn entry(host: &str, cert: &str, key: &str) -> TlsCertEntry {
-        TlsCertEntry {
-            hostname: host.to_string(),
-            cert_pem: cert.to_string(),
-            key_pem: key.to_string(),
-        }
-    }
-
-    #[test]
-    fn rotated_cert_of_identical_length_changes_the_fingerprint() {
-        let a = [entry("", "-----CERT-A-----", "-----KEY-A-----")];
-        let b = [entry("", "-----CERT-B-----", "-----KEY-A-----")];
-        assert_eq!(
-            a[0].cert_pem.len(),
-            b[0].cert_pem.len(),
-            "same length by construction"
-        );
-        assert_ne!(tls_entries_fingerprint(&a), tls_entries_fingerprint(&b));
-        // Same content, any order => same fingerprint.
-        let two = [entry("x", "c1", "k1"), entry("y", "c2", "k2")];
-        let two_rev = [entry("y", "c2", "k2"), entry("x", "c1", "k1")];
-        assert_eq!(
-            tls_entries_fingerprint(&two),
-            tls_entries_fingerprint(&two_rev)
-        );
-        assert_eq!(tls_entries_fingerprint(&[]), 0);
-    }
+    use crate::config_receiver::ListenerCert;
 
     // -----------------------------------------------------------------------
     // Frontend client certificate validation
@@ -1512,7 +1092,9 @@ mod fingerprint_tests {
 
     struct Fixture {
         server_ca: String,
-        resolver: Arc<ReloadableCertResolver>,
+        server_cert: String,
+        server_key: String,
+        resolver: Arc<SniCertResolver>,
         client_ca: String,
         client_cert: String,
         client_key: String,
@@ -1524,13 +1106,16 @@ mod fingerprint_tests {
     fn fixture() -> Fixture {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (server_ca, server_cert, server_key) = ca_signed_pair("localhost", false);
-        let resolver = Arc::new(ReloadableCertResolver::new(
-            load_certified_key_from_pem(&server_cert, &server_key).unwrap(),
+        let resolver = Arc::new(SniCertResolver::new(
+            Arc::new(load_certified_key_from_pem(&server_cert, &server_key).unwrap()),
+            BTreeMap::new(),
         ));
         let (client_ca, client_cert, client_key) = ca_signed_pair("client", true);
         let (other_ca, other_cert, other_key) = ca_signed_pair("per-port-client", true);
         Fixture {
             server_ca,
+            server_cert,
+            server_key,
             resolver,
             client_ca,
             client_cert,
@@ -1549,7 +1134,7 @@ mod fingerprint_tests {
             .iter()
             .map(|g| g.name())
             .collect();
-        let default_cfg = Arc::new(build_reloadable_tls_config(Arc::clone(&f.resolver)).unwrap());
+        let default_cfg = Arc::new(build_https_tls_config(Arc::clone(&f.resolver)).unwrap());
         let client_auth_cfg = Arc::new(
             build_client_auth_tls_config(
                 Arc::clone(&f.resolver),
@@ -1667,7 +1252,7 @@ mod fingerprint_tests {
     #[test]
     fn default_config_without_client_validation_never_asks_for_a_certificate() {
         let f = fixture();
-        let cfg = Arc::new(build_reloadable_tls_config(Arc::clone(&f.resolver)).unwrap());
+        let cfg = Arc::new(build_https_tls_config(Arc::clone(&f.resolver)).unwrap());
         // A client willing to present a certificate is never asked for one.
         assert_eq!(
             handshake(
@@ -1705,127 +1290,249 @@ mod fingerprint_tests {
         assert!(handshake(cfg, &f.server_ca, None).is_err());
     }
 
+    /// Inputs of a port whose only listener has no hostname.
+    fn port_tls(cert: Option<(&str, &str)>, policy: Option<PortClientValidation>) -> PortTls {
+        named_port_tls(&[("", cert)], policy)
+    }
+
+    /// Inputs of a port with one listener per `(hostname, (cert, key))`.
+    fn named_port_tls(
+        listeners: &[(&str, Option<(&str, &str)>)],
+        client_validation: Option<PortClientValidation>,
+    ) -> PortTls {
+        let certs: BTreeMap<String, Option<ListenerCert>> = listeners
+            .iter()
+            .map(|(hostname, cert)| {
+                let cert = cert.map(|(cert_pem, key_pem)| ListenerCert {
+                    cert_pem: cert_pem.to_string(),
+                    key_pem: key_pem.to_string(),
+                });
+                (hostname.to_string(), cert)
+            })
+            .collect();
+        PortTls {
+            fallback: listeners
+                .iter()
+                .find(|(_, cert)| cert.is_some())
+                .map(|(hostname, _)| hostname.to_string()),
+            certs,
+            client_validation,
+        }
+    }
+
+    /// An empty table and the CA that verifies its bootstrap certificate.
+    fn empty_table() -> (PortServerConfigs, String) {
+        let (ca, cert, key) = ca_signed_pair("localhost", false);
+        let bootstrap = load_certified_key_from_pem(&cert, &key).unwrap();
+        (PortServerConfigs::new(bootstrap), ca)
+    }
+
     #[test]
-    fn port_server_configs_pick_by_local_port() {
+    fn every_https_port_has_its_own_entry_and_client_policy() {
         let f = fixture();
-        let specs = vec![
-            spec(
-                443,
-                vec![f.client_ca.clone()],
+        let (table, _) = empty_table();
+        let cert = Some((f.server_cert.as_str(), f.server_key.as_str()));
+        let strict = |port, ca: &String| {
+            Some(spec(
+                port,
+                vec![ca.clone()],
                 ClientValidationMode::AllowValidOnly,
-            ),
-            spec(
-                8443,
-                vec![f.other_ca.clone()],
-                ClientValidationMode::AllowValidOnly,
-            ),
-        ];
-        let configs = build_port_configs(&specs, &f.resolver).unwrap();
-        assert_eq!(configs.len(), 2);
-        let chooser = PortServerConfigs::default();
-        chooser.store(configs);
+            ))
+        };
+        table
+            .install(BTreeMap::from([
+                (443, port_tls(cert, strict(443, &f.client_ca))),
+                (8443, port_tls(cert, strict(8443, &f.other_ca))),
+                (9443, port_tls(cert, None)),
+            ]))
+            .unwrap();
+        let config = |port| table.config_for_port(port).expect("active HTTPS port");
+        assert!(table.config_for_port(80).is_none());
 
-        let cfg_443 = chooser.config_for_port(443).expect("443 configured");
-        let cfg_8443 = chooser.config_for_port(8443).expect("8443 configured");
-        assert!(!Arc::ptr_eq(&cfg_443, &cfg_8443));
-        assert!(
-            chooser.config_for_port(9443).is_none(),
-            "ports without validation use the default config"
-        );
+        let client = Some((f.client_cert.as_str(), f.client_key.as_str()));
+        let other = Some((f.other_cert.as_str(), f.other_key.as_str()));
+        assert_eq!(handshake(config(443), &f.server_ca, client), Ok(true));
+        assert!(handshake(config(443), &f.server_ca, other).is_err());
+        assert!(handshake(config(443), &f.server_ca, None).is_err());
+        assert_eq!(handshake(config(8443), &f.server_ca, other), Ok(true));
+        assert!(handshake(config(8443), &f.server_ca, client).is_err());
+        // Never asked for a certificate.
+        assert_eq!(handshake(config(9443), &f.server_ca, client), Ok(false));
 
-        // The per-port configs enforce their own CA: the 443 client is rejected on 8443.
-        assert_eq!(
-            handshake(
-                cfg_443.clone(),
-                &f.server_ca,
-                Some((&f.client_cert, &f.client_key))
-            ),
-            Ok(true)
-        );
-        assert!(
-            handshake(
-                cfg_8443.clone(),
-                &f.server_ca,
-                Some((&f.client_cert, &f.client_key))
-            )
-            .is_err()
-        );
-        assert_eq!(
-            handshake(cfg_8443, &f.server_ca, Some((&f.other_cert, &f.other_key))),
-            Ok(true)
-        );
+        table.install(BTreeMap::new()).unwrap();
+        for port in [443, 8443, 9443] {
+            assert!(table.config_for_port(port).is_none(), "withdrawn {port}");
+        }
     }
 
     #[test]
-    fn client_validation_fingerprint_tracks_mode_ca_and_port() {
-        let base = vec![spec(
-            443,
-            vec!["A".to_string()],
-            ClientValidationMode::AllowValidOnly,
-        )];
-        let same_other_order = vec![
-            spec(
-                8443,
-                vec!["B".to_string()],
-                ClientValidationMode::AllowValidOnly,
-            ),
-            spec(
-                443,
-                vec!["A".to_string()],
-                ClientValidationMode::AllowValidOnly,
-            ),
-        ];
-        let two = vec![
-            spec(
-                443,
-                vec!["A".to_string()],
-                ClientValidationMode::AllowValidOnly,
-            ),
-            spec(
-                8443,
-                vec!["B".to_string()],
-                ClientValidationMode::AllowValidOnly,
-            ),
-        ];
-        assert_eq!(
-            client_validation_fingerprint(&two),
-            client_validation_fingerprint(&same_other_order)
-        );
-        assert_ne!(
-            client_validation_fingerprint(&base),
-            client_validation_fingerprint(&two)
-        );
-        let mode = vec![spec(
-            443,
-            vec!["A".to_string()],
-            ClientValidationMode::AllowInsecureFallback,
-        )];
-        assert_ne!(
-            client_validation_fingerprint(&base),
-            client_validation_fingerprint(&mode)
-        );
-        let ca = vec![spec(
-            443,
-            vec!["C".to_string()],
-            ClientValidationMode::AllowValidOnly,
-        )];
-        assert_ne!(
-            client_validation_fingerprint(&base),
-            client_validation_fingerprint(&ca)
-        );
-        assert_eq!(client_validation_fingerprint(&[]), 0);
+    fn port_without_a_usable_certificate_keeps_its_policy_and_presents_the_bootstrap() {
+        let f = fixture();
+        let (table, bootstrap_ca) = empty_table();
+        let client = Some((f.client_cert.as_str(), f.client_key.as_str()));
+        for cert in [None, Some(("not a certificate", "not a key"))] {
+            let good = Some((f.server_cert.as_str(), f.server_key.as_str()));
+            for cert in [good, cert] {
+                let policy = spec(
+                    443,
+                    vec![f.client_ca.clone()],
+                    ClientValidationMode::AllowValidOnly,
+                );
+                table
+                    .install(BTreeMap::from([(443, port_tls(cert, Some(policy)))]))
+                    .unwrap();
+            }
+            let config = table.config_for_port(443).unwrap();
+            assert_eq!(handshake(config.clone(), &bootstrap_ca, client), Ok(true));
+            assert!(handshake(config.clone(), &bootstrap_ca, None).is_err());
+            assert!(
+                handshake(config, &f.server_ca, client).is_err(),
+                "the removed certificate must be retired"
+            );
+        }
     }
 
-    fn resolver_with_cert() -> ReloadableCertResolver {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let (cert, key) = generate_self_signed_cert().unwrap();
-        ReloadableCertResolver::new(load_certified_key_from_pem(&cert, &key).unwrap())
+    #[test]
+    fn port_certificates_are_selected_by_sni() {
+        let leaf = |config: Arc<ServerConfig>, sni: &str| {
+            let accept_any = rustls::RootCertStore::empty();
+            let client = rustls::ClientConfig::builder_with_provider(crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(accept_any)
+                .with_no_client_auth();
+            let name = rustls_pki_types::ServerName::try_from(sni.to_string()).unwrap();
+            let mut client = rustls::ClientConnection::new(Arc::new(client), name).unwrap();
+            let mut acceptor = rustls::server::Acceptor::default();
+            let mut hello = Vec::new();
+            client.write_tls(&mut hello).unwrap();
+            acceptor.read_tls(&mut hello.as_slice()).unwrap();
+            let accepted = acceptor.accept().unwrap().unwrap();
+            config
+                .cert_resolver
+                .resolve(accepted.client_hello())
+                .unwrap()
+                .cert[0]
+                .to_vec()
+        };
+        let pairs: Vec<_> = (0..3).map(|_| ca_signed_pair("localhost", false)).collect();
+        let der = |i: usize| {
+            CertificateDer::from_pem_slice(pairs[i].1.as_bytes())
+                .unwrap()
+                .to_vec()
+        };
+        let pem = |i: usize| Some((pairs[i].1.as_str(), pairs[i].2.as_str()));
+        let (table, _) = empty_table();
+        table
+            .install(BTreeMap::from([
+                (
+                    443,
+                    named_port_tls(
+                        &[("*.example.com", pem(0)), ("a.example.com", pem(1))],
+                        None,
+                    ),
+                ),
+                (8443, named_port_tls(&[("a.example.com", pem(2))], None)),
+            ]))
+            .unwrap();
+        let on = |port, sni| leaf(table.config_for_port(port).unwrap(), sni);
+        assert_eq!(on(443, "a.example.com"), der(1), "exact before wildcard");
+        assert_eq!(on(443, "b.example.com"), der(0));
+        assert_eq!(
+            on(443, "c.b.example.com"),
+            der(0),
+            "fallback: first listener"
+        );
+        assert_eq!(on(443, "other.test"), der(0), "fallback: first listener");
+        assert_eq!(
+            on(8443, "a.example.com"),
+            der(2),
+            "other ports are separate"
+        );
+        assert_eq!(on(8443, "b.example.com"), der(2));
+    }
+
+    #[test]
+    fn unchanged_inputs_keep_the_configs_and_any_change_starts_fresh_session_caches() {
+        let f = fixture();
+        let rotated = ca_signed_pair("localhost", false);
+        let cert = (f.server_cert.as_str(), f.server_key.as_str());
+        let strict = |cas: &[&String]| {
+            Some(spec(
+                443,
+                cas.iter().map(|ca| ca.to_string()).collect(),
+                ClientValidationMode::AllowValidOnly,
+            ))
+        };
+        let base = || BTreeMap::from([(443, port_tls(Some(cert), strict(&[&f.client_ca])))]);
+        let changed = [
+            ("client CA", port_tls(Some(cert), strict(&[&f.other_ca]))),
+            ("empty CA list", port_tls(Some(cert), strict(&[]))),
+            ("no policy", port_tls(Some(cert), None)),
+            (
+                "mode",
+                port_tls(
+                    Some(cert),
+                    Some(spec(
+                        443,
+                        vec![f.client_ca.clone()],
+                        ClientValidationMode::AllowInsecureFallback,
+                    )),
+                ),
+            ),
+            (
+                "certificate",
+                port_tls(Some((&rotated.1, &rotated.2)), strict(&[&f.client_ca])),
+            ),
+            ("no certificate", port_tls(None, strict(&[&f.client_ca]))),
+            (
+                "hostname",
+                named_port_tls(&[("localhost", Some(cert))], strict(&[&f.client_ca])),
+            ),
+        ];
+        let (table, _) = empty_table();
+        for (what, tls) in changed {
+            table.install(base()).unwrap();
+            let old = table.config_for_port(443).unwrap();
+            table.install(base()).unwrap();
+            assert!(Arc::ptr_eq(&old, &table.config_for_port(443).unwrap()));
+
+            table.install(BTreeMap::from([(443, tls)])).unwrap();
+            let new = table.config_for_port(443).unwrap();
+            assert!(!Arc::ptr_eq(&old, &new), "{what}");
+            assert!(
+                !Arc::ptr_eq(&old.session_storage, &new.session_storage),
+                "{what}"
+            );
+        }
+
+        // Moving the same listener to another port is a change too.
+        table.install(base()).unwrap();
+        let moved = port_tls(Some(cert), strict(&[&f.client_ca]));
+        table.install(BTreeMap::from([(8443, moved)])).unwrap();
+        assert!(table.config_for_port(443).is_none());
+        assert!(table.config_for_port(8443).is_some());
+    }
+
+    #[test]
+    fn failed_install_keeps_the_table_and_does_not_suppress_a_retry() {
+        use std::sync::atomic::Ordering;
+        let (table, _) = empty_table();
+        let on = |port| BTreeMap::from([(port, port_tls(None, None))]);
+        table.install(on(443)).unwrap();
+        table.fail_install.store(true, Ordering::SeqCst);
+        assert!(table.install(on(8443)).is_err());
+        assert!(table.config_for_port(443).is_some());
+        assert!(table.config_for_port(8443).is_none());
+        table.fail_install.store(false, Ordering::SeqCst);
+        table.install(on(8443)).unwrap();
+        assert!(table.config_for_port(443).is_none());
+        assert!(table.config_for_port(8443).is_some());
     }
 
     #[test]
     fn tls_config_offers_h2_and_http11() {
-        let resolver = Arc::new(resolver_with_cert());
-        let config = build_reloadable_tls_config(resolver).unwrap();
+        let config = build_https_tls_config(fixture().resolver).unwrap();
         assert_eq!(
             config.alpn_protocols,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]

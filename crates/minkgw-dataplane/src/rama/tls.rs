@@ -22,10 +22,9 @@ use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::{RootCertStore, ServerConfig};
 
-use minkgw_dataplane_core::bootstrap::FrontendTls;
 use minkgw_dataplane_core::ext_authz::url_encode_cert_der_as_pem;
 use minkgw_dataplane_core::router::{BackendTlsInfo, ClientIdentity};
-use minkgw_dataplane_core::tls::{SanCheckingVerifier, crypto_provider};
+use minkgw_dataplane_core::tls::{PortServerConfigs, SanCheckingVerifier, crypto_provider};
 
 /// Verified frontend leaf client certificate encoded as Envoy URL-escaped PEM.
 #[derive(Clone, Debug)]
@@ -34,17 +33,17 @@ pub struct FrontendClientCert(pub Arc<str>);
 impl rama::extensions::Extension for FrontendClientCert {}
 
 /// Terminates TLS with the `ServerConfig` the core holds for the port the
-/// connection arrived on (frontend client-certificate validation is per
-/// port), else the default hot-reloaded config. Stores the ClientHello so the
+/// connection arrived on (certificates and client validation are per port) and
+/// refuses connections to any other port. Stores the ClientHello so the
 /// request path can read the SNI.
 #[derive(Clone)]
 pub struct PortTlsAcceptor<S> {
-    tls: Arc<FrontendTls>,
+    tls: Arc<PortServerConfigs>,
     inner: S,
 }
 
 impl<S> PortTlsAcceptor<S> {
-    pub fn new(tls: Arc<FrontendTls>, inner: S) -> Self {
+    pub fn new(tls: Arc<PortServerConfigs>, inner: S) -> Self {
         Self { tls, inner }
     }
 }
@@ -105,8 +104,8 @@ where
             .and_then(|s| s.local_addr())
             .map(|a| a.port);
         let config = port
-            .and_then(|p| self.tls.port_configs.config_for_port(p))
-            .unwrap_or_else(|| self.tls.server_config.clone());
+            .and_then(|p| self.tls.config_for_port(p))
+            .ok_or("local port is not an active HTTPS port")?;
         let tls_config = TlsServerConfig::new().with_dynamic_config(Arc::new(Fixed(config)));
         TlsAcceptorService::new(tls_config, PeerCertExtractor(self.inner.clone()), true)
             .serve(stream)
