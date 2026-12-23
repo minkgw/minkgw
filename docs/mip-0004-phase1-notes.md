@@ -17,11 +17,13 @@ Restart-survival notes for Phase 1 of `docs/mip-0004-dp-verification.md`.
 
 ## PR plan
 
-| PR (branch `claude/mip-0004-p<id>-…`) | Content | State |
-|---|---|---|
-| 1a | Extract one `run_l4_proxy` iteration, retry flag, regression tests (§2.2) | PR #78, in review |
-| 1b | `crates/minkgw-model-check` extracted from the controller checker (§3) | PR #79, in review |
-| 1c | Dataplane `dp_model` listener world, progress verdict, `dp-deep.yml` (§2.3, §3.2, §7) | implemented on top of #78 and #79; PR after both |
+| PR | Content |
+|---|---|
+| #78 (1a) | Extract one `run_l4_proxy` iteration, retry flag, regression tests (§2.2) |
+| #79 (1b) | `crates/minkgw-model-check` extracted from the controller checker (§3) |
+| #84 (1c) | Dataplane `dp_model` listener world, progress verdict, `dp-deep.yml` (§2.3, §3.2, §7) |
+
+State is in "Status across phases" below.
 
 ## Phase 1c results
 
