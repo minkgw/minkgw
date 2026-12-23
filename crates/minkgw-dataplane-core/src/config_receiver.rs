@@ -1,9 +1,9 @@
-use arc_swap::ArcSwap;
 use hashbrown::HashMap;
 use http::{HeaderName, HeaderValue};
 use log::{info, warn};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,17 +19,16 @@ use crate::stack::StackCache;
 use crate::types::{BackendProtocol, PathMatchType};
 
 use crate::l4_proxy::{L4Config, L4ConfigSlot};
+use crate::tls::PortServerConfigs;
 
-/// A single TLS certificate entry with its associated listener hostname.
-#[derive(Debug, Clone)]
-pub struct TlsCertEntry {
-    /// Listener hostname (e.g., "*.example.com"). Empty = default/catch-all cert.
-    pub hostname: String,
+/// An HTTPS listener's certificate chain and private key.
+#[derive(PartialEq, Eq)]
+pub struct ListenerCert {
     pub cert_pem: String,
     pub key_pem: String,
 }
 
-impl Drop for TlsCertEntry {
+impl Drop for ListenerCert {
     fn drop(&mut self) {
         use zeroize::Zeroize;
         self.key_pem.zeroize();
@@ -74,17 +73,20 @@ impl ClientValidationMode {
     }
 }
 
-/// TLS certificate data from the controller's compiled config.
-/// Contains all HTTPS listener certs for SNI-based selection, plus the
-/// per-port client certificate validation policy.
-#[derive(Debug, Clone, Default)]
-pub struct TlsCertData {
-    pub entries: Vec<TlsCertEntry>,
-    pub client_validation: Vec<PortClientValidation>,
+/// Everything the frontend TLS config of one HTTPS port is built from. Equal
+/// values build equivalent configs, so the installed one can be kept.
+#[derive(Default, PartialEq, Eq)]
+pub struct PortTls {
+    /// Listener hostname (e.g. "*.example.com", empty for a listener without
+    /// one) → its certificate, `None` when the listener has none.
+    pub certs: BTreeMap<String, Option<ListenerCert>>,
+    /// Hostname in `certs` whose certificate answers clients no listener
+    /// matches: the listener without a hostname, else the first in config
+    /// order that has a certificate.
+    pub fallback: Option<String>,
+    /// Client certificate policy; `None` only when the port has no policy.
+    pub client_validation: Option<PortClientValidation>,
 }
-
-/// Type alias for the TLS cert data slot.
-pub type TlsCertSlot = Arc<ArcSwap<Option<TlsCertData>>>;
 
 /// Per-(service, port) keyed maps built from the proto config.
 pub type BackendKey = (Arc<str>, u16);
@@ -104,11 +106,22 @@ pub struct ProxyState {
     /// Separate LB map for the L4 proxy thread.
     pub lbs: ServiceLbMap,
     pub l4_config: L4ConfigSlot,
-    /// TLS certificate data from HTTPS listeners. Updated when config changes.
-    pub tls_cert: TlsCertSlot,
-    /// Woken after `tls_cert` is replaced so the cert hot-reload thread can
-    /// re-parse immediately instead of polling.
-    pub tls_cert_notify: Arc<tokio::sync::Notify>,
+    /// Frontend TLS table, shared with the network stack's TLS acceptor.
+    pub frontend_tls: Arc<PortServerConfigs>,
+}
+
+impl ProxyState {
+    /// When the first certificate in use on an HTTPS port or for TLSRoute
+    /// termination expires, in Unix epoch seconds; `None` without any.
+    fn cert_expiry(&self) -> Option<f64> {
+        let l4 = self.l4_config.load();
+        let terminating = l4.tls_listeners.iter().filter_map(|l| l.cert.as_deref());
+        self.frontend_tls
+            .cert_expiry()
+            .into_iter()
+            .chain(crate::tls::earliest_expiry(terminating))
+            .reduce(f64::min)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1117,6 +1130,45 @@ pub fn client_validation_from_listeners(
     out
 }
 
+/// Frontend TLS inputs for exactly the ports in `https_ports`, whether or not
+/// their listeners have certificates.
+pub fn port_tls_from_listeners(
+    https_ports: &BTreeSet<u16>,
+    listeners: &[minkgw_types::Listener],
+) -> BTreeMap<u16, PortTls> {
+    let mut ports: BTreeMap<u16, PortTls> = https_ports
+        .iter()
+        .map(|port| (*port, PortTls::default()))
+        .collect();
+    for listener in listeners.iter().filter(|l| l.protocol == "HTTPS") {
+        let Some(port) = u16::try_from(listener.port)
+            .ok()
+            .and_then(|port| ports.get_mut(&port))
+        else {
+            continue;
+        };
+        let cert = port.certs.entry(listener.hostname.clone()).or_default();
+        if let Some(cert_ref) = &listener.tls_cert_ref
+            && !cert_ref.cert_pem.is_empty()
+            && !cert_ref.key_pem.is_empty()
+        {
+            *cert = Some(ListenerCert {
+                cert_pem: cert_ref.cert_pem.clone(),
+                key_pem: cert_ref.key_pem.clone(),
+            });
+            if port.fallback.is_none() || listener.hostname.is_empty() {
+                port.fallback = Some(listener.hostname.clone());
+            }
+        }
+    }
+    for spec in client_validation_from_listeners(listeners) {
+        if let Some(port) = ports.get_mut(&spec.port) {
+            port.client_validation = Some(spec);
+        }
+    }
+    ports
+}
+
 /// The client certificate this data plane presents to TLS backends: the
 /// `gateway_backend_tls` entry of the Gateway it serves. A data plane serves
 /// exactly one Gateway, so its slice carries at most one entry; anything else
@@ -1569,7 +1621,32 @@ pub fn validate_config(config: &minkgw_types::CompiledConfig) -> Result<Vec<Stri
 
 /// Apply a received CompiledConfig using the shadow-build pattern.
 /// Takes ownership so TLS key material can be zeroized before drop.
-pub fn apply_config(mut config: minkgw_types::CompiledConfig, state: &ProxyState) {
+///
+/// On success everything the config asks for is installed, frontend TLS
+/// included, so the caller may report it. On error nothing changed.
+pub fn apply_config(
+    mut config: minkgw_types::CompiledConfig,
+    state: &ProxyState,
+) -> Result<(), String> {
+    let result = publish_config(&config, state);
+
+    // SEC F-11: Zeroize credential fields in proto before dropping, so
+    // sensitive material does not linger in freed memory.
+    use zeroize::Zeroize;
+    // Zeroize TLS key material from listeners
+    for listener in config.listeners.iter_mut() {
+        if let Some(ref mut cert_ref) = listener.tls_cert_ref {
+            cert_ref.key_pem.zeroize();
+        }
+    }
+    // Zeroize TLS key material from TLS passthrough routes (Terminate mode)
+    for tls_route in config.tls_passthrough_routes.iter_mut() {
+        tls_route.key_pem.zeroize();
+    }
+    result
+}
+
+fn publish_config(config: &minkgw_types::CompiledConfig, state: &ProxyState) -> Result<(), String> {
     let current_snap = state.snapshot.load();
 
     // Shadow-build: construct new listener buckets.
@@ -1586,48 +1663,25 @@ pub fn apply_config(mut config: minkgw_types::CompiledConfig, state: &ProxyState
             &current_snap.namespaced_lbs,
             &current_snap.namespaced_lb_signatures,
         );
-    let mut new_l4 = build_l4_config_from_proto_with_lbs(&config, new_namespaced_lbs.clone());
+    let mut new_l4 = build_l4_config_from_proto_with_lbs(config, new_namespaced_lbs.clone());
 
-    // Extract TLS certificates from all HTTPS listeners for SNI-based selection.
-    // Each listener may have a different hostname and cert (e.g., *.example.com vs *.q.qumu.lol).
-    let mut tls_entries = Vec::new();
-    for listener in &config.listeners {
-        if let Some(ref cert_ref) = listener.tls_cert_ref
-            && !cert_ref.cert_pem.is_empty()
-            && !cert_ref.key_pem.is_empty()
-        {
-            info!(
-                "collected TLS certificate from listener '{}' hostname='{}' ({}:{})",
-                listener.name, listener.hostname, listener.protocol, listener.port
-            );
-            tls_entries.push(TlsCertEntry {
-                hostname: listener.hostname.clone(),
-                cert_pem: cert_ref.cert_pem.clone(),
-                key_pem: cert_ref.key_pem.clone(),
-            });
-        }
-    }
-    let client_validation = client_validation_from_listeners(&config.listeners);
-    let tls_updated = !tls_entries.is_empty();
-    if tls_updated {
-        info!(
-            "storing {} TLS certificate(s) for SNI selection, client validation on {} port(s)",
-            tls_entries.len(),
-            client_validation.len()
-        );
-        state.tls_cert.store(Arc::new(Some(TlsCertData {
-            entries: tls_entries,
-            client_validation,
-        })));
-        state.tls_cert_notify.notify_one();
-    }
+    // Frontend TLS goes first: a withdrawn port must stop completing
+    // handshakes, and a new policy must be in force, before anything else of
+    // this config is visible.
+    state
+        .frontend_tls
+        .install(port_tls_from_listeners(
+            &new_l4.https_ports,
+            &config.listeners,
+        ))
+        .map_err(|e| format!("failed to install frontend TLS: {e}"))?;
 
     // Atomic swap — one store for all per-request maps, plus the separate LB
     // map for the L4 proxy thread. Reuse the backend TLS map already parsed
     // for L4Config and attach the Gateway's backend client cert to both.
     let new_backend_tls = new_l4.backend_tls.clone();
     let (gw_ns, gw_name) = gateway_identity();
-    let new_backend_client_cert = build_backend_client_cert_from_proto(&config, (&gw_ns, &gw_name));
+    let new_backend_client_cert = build_backend_client_cert_from_proto(config, (&gw_ns, &gw_name));
     let new_mirror_tls_configs = build_mirror_tls_configs_from_proto(
         &config.routes,
         &new_backend_tls,
@@ -1649,7 +1703,7 @@ pub fn apply_config(mut config: minkgw_types::CompiledConfig, state: &ProxyState
     state.l4_config.store(Arc::new(new_l4));
 
     info!(
-        "applied config v{} (schema {}): {} routes, {} backend groups, {} TLS passthrough, {} TCP proxy, {} UDP proxy, tls_updated={}",
+        "applied config v{} (schema {}): {} routes, {} backend groups, {} TLS passthrough, {} TCP proxy, {} UDP proxy",
         config.version,
         config.schema_version,
         config.routes.len(),
@@ -1657,25 +1711,8 @@ pub fn apply_config(mut config: minkgw_types::CompiledConfig, state: &ProxyState
         config.tls_passthrough_routes.len(),
         config.tcp_proxy_routes.len(),
         config.udp_proxy_routes.len(),
-        tls_updated,
     );
-
-    // SEC F-11: Zeroize credential fields in proto before dropping.
-    // After extracting all needed data above, scrub sensitive material so it
-    // does not linger in freed memory.
-    {
-        use zeroize::Zeroize;
-        // Zeroize TLS key material from listeners
-        for listener in config.listeners.iter_mut() {
-            if let Some(ref mut cert_ref) = listener.tls_cert_ref {
-                cert_ref.key_pem.zeroize();
-            }
-        }
-        // Zeroize TLS key material from TLS passthrough routes (Terminate mode)
-        for tls_route in config.tls_passthrough_routes.iter_mut() {
-            tls_route.key_pem.zeroize();
-        }
-    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2098,7 +2135,23 @@ async fn stream_from_client(
                 .with_label_values(&[group.service_name.as_str()])
                 .set(group.endpoints.len() as i64);
         }
-        apply_config(config, state);
+        if let Err(e) = apply_config(config, state) {
+            log::error!(
+                "failed to apply config v{version} (fingerprint {fingerprint:#x}): {e}; \
+                 retaining current working state and withholding ReportApplied"
+            );
+            metrics
+                .watcher_errors_total
+                .with_label_values(&["apply_config"])
+                .inc();
+            // As for an unsupported policy above: claim nothing on reconnect,
+            // and treat neither a retry nor a rollback as a heartbeat.
+            *applied = AppliedConfig::default();
+            continue;
+        }
+        metrics
+            .tls_cert_expiry_seconds
+            .set(state.cert_expiry().unwrap_or(0.0));
 
         if unsupported_auth {
             log::error!(
@@ -2189,6 +2242,7 @@ async fn stream_from_client(
 mod tests {
     use super::*;
     use crate::router::lookup_domain_wildcard;
+    use arc_swap::ArcSwap;
     use minkgw_types::*;
 
     /// Flatten listener buckets back to a (host_map, wildcard, domain_wildcards)
@@ -2257,8 +2311,7 @@ mod tests {
             snapshot: Arc::new(ArcSwap::new(Arc::new(ProxySnapshot::default()))),
             lbs: Arc::new(ArcSwap::new(Arc::new(HashMap::new()))),
             l4_config: Arc::new(ArcSwap::from_pointee(L4Config::default())),
-            tls_cert: Arc::new(ArcSwap::from_pointee(None)),
-            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
+            frontend_tls: Arc::new(PortServerConfigs::with_bootstrap_cert().unwrap()),
         }
     }
 
@@ -2378,7 +2431,8 @@ mod tests {
                 ..Default::default()
             },
             &state,
-        );
+        )
+        .unwrap();
         let key = (Arc::from("svc") as Arc<str>, 80u16);
         let lb_v1 = Arc::clone(state.snapshot.load().lbs.get(&key).unwrap());
         // A new route on the same backend must not rebuild the LoadBalancer.
@@ -2390,7 +2444,8 @@ mod tests {
                 ..Default::default()
             },
             &state,
-        );
+        )
+        .unwrap();
         let snap = state.snapshot.load();
         assert!(Arc::ptr_eq(&lb_v1, snap.lbs.get(&key).unwrap()));
         assert!(Arc::ptr_eq(&lb_v1, state.lbs.load().get(&key).unwrap()));
@@ -2430,7 +2485,7 @@ mod tests {
             ..Default::default()
         };
 
-        apply_config(config, &state);
+        apply_config(config, &state).unwrap();
 
         {
             let snap = state.snapshot.load();
@@ -5364,84 +5419,6 @@ mod tests {
         );
     }
 
-    // --- TLS cert storage tests ---
-
-    #[test]
-    fn test_apply_config_with_tls_cert_stores_cert_data() {
-        let state = empty_proxy_state();
-
-        // Verify no TLS cert initially
-        assert!(
-            state.tls_cert.load().is_none(),
-            "should have no TLS cert initially"
-        );
-
-        // Apply config with TLS cert in a listener
-        let config = CompiledConfig {
-            schema_version: "1.0.0".to_string(),
-            version: 1,
-            listeners: vec![minkgw_types::Listener {
-                name: "https".to_string(),
-                port: 443,
-                protocol: "HTTPS".to_string(),
-                hostname: "example.com".to_string(),
-                tls_cert_ref: Some(minkgw_types::TlsCertRef {
-                    cert_pem: "CERT_DATA".to_string(),
-                    key_pem: "KEY_DATA".to_string(),
-                }),
-                gateway_namespace: String::new(),
-                gateway_name: String::new(),
-                client_validation: None,
-                external_auth_filters: vec![],
-                tls_cert_blocked: false,
-            }],
-            ..Default::default()
-        };
-
-        apply_config(config, &state);
-
-        // The TLS cert data should be stored
-        let tls_data = state.tls_cert.load();
-        let tls_data = tls_data
-            .as_ref()
-            .as_ref()
-            .expect("should have TLS cert after apply");
-        assert_eq!(tls_data.entries.len(), 1);
-        assert_eq!(tls_data.entries[0].hostname, "example.com");
-        assert_eq!(tls_data.entries[0].cert_pem, "CERT_DATA");
-        assert_eq!(tls_data.entries[0].key_pem, "KEY_DATA");
-    }
-
-    #[test]
-    fn test_apply_config_without_tls_cert_keeps_none() {
-        let state = empty_proxy_state();
-
-        let config = CompiledConfig {
-            schema_version: "1.0.0".to_string(),
-            version: 1,
-            listeners: vec![minkgw_types::Listener {
-                name: "http".to_string(),
-                port: 80,
-                protocol: "HTTP".to_string(),
-                hostname: String::new(),
-                tls_cert_ref: None,
-                gateway_namespace: String::new(),
-                gateway_name: String::new(),
-                client_validation: None,
-                external_auth_filters: vec![],
-                tls_cert_blocked: false,
-            }],
-            ..Default::default()
-        };
-
-        apply_config(config, &state);
-
-        assert!(
-            state.tls_cert.load().is_none(),
-            "should have no TLS cert for HTTP-only config"
-        );
-    }
-
     #[test]
     fn test_parse_protocol_h2c_and_ws() {
         assert_eq!(parse_protocol("H2C"), BackendProtocol::H2c);
@@ -5981,9 +5958,8 @@ mod tests {
 
     // SEC-3: Zeroize TLS private key memory on drop
     #[test]
-    fn test_tls_cert_entry_drop_does_not_panic() {
-        let entry = TlsCertEntry {
-            hostname: "*.example.com".to_string(),
+    fn test_listener_cert_drop_does_not_panic() {
+        let entry = ListenerCert {
             cert_pem: "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----".to_string(),
             key_pem: "-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----".to_string(),
         };
@@ -6652,35 +6628,361 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_config_stores_client_validation_with_certs() {
-        let state = empty_proxy_state();
-        let config = CompiledConfig {
-            schema_version: "1.0.0".to_string(),
-            version: 1,
-            listeners: vec![https_listener(
-                "https",
-                443,
-                Some(cv(&["CA"], "AllowValidOnly")),
-            )],
-            ..Default::default()
+    fn test_port_tls_from_listeners_groups_by_active_port() {
+        let named = |name: &str, port: u32, hostname: &str| minkgw_types::Listener {
+            hostname: hostname.to_string(),
+            ..https_listener(name, port, None)
         };
-        apply_config(config, &state);
-        let data = state.tls_cert.load();
-        let data = data.as_ref().as_ref().expect("TLS data stored");
-        assert_eq!(data.entries.len(), 1);
-        assert_eq!(data.client_validation.len(), 1);
-        assert_eq!(data.client_validation[0].port, 443);
+        let without_cert = |l: minkgw_types::Listener| minkgw_types::Listener {
+            tls_cert_ref: None,
+            ..l
+        };
+        let listeners = vec![
+            without_cert(named("no-cert", 443, "a.example.com")),
+            named("wildcard", 443, "*.example.com"),
+            named("exact", 443, "b.example.com"),
+            https_listener("policy", 8443, Some(cv(&["CA"], "AllowValidOnly"))),
+            without_cert(https_listener("bare", 9443, None)),
+            minkgw_types::Listener {
+                protocol: "TLS".to_string(),
+                ..named("terminate", 443, "tls.example.com")
+            },
+            https_listener("inactive", 10443, None),
+        ];
+        let ports = port_tls_from_listeners(&BTreeSet::from([443, 8443, 9443]), &listeners);
+        assert_eq!(ports.keys().copied().collect::<Vec<_>>(), [443, 8443, 9443]);
+        let certs = |port: u16| -> Vec<(&str, bool)> {
+            ports[&port]
+                .certs
+                .iter()
+                .map(|(hostname, cert)| (hostname.as_str(), cert.is_some()))
+                .collect()
+        };
+        assert_eq!(
+            certs(443),
+            [
+                ("*.example.com", true),
+                ("a.example.com", false),
+                ("b.example.com", true)
+            ]
+        );
+        assert_eq!(ports[&443].fallback.as_deref(), Some("*.example.com"));
+        assert!(ports[&443].client_validation.is_none());
+        assert_eq!(certs(8443), [("", true)]);
+        let policy = ports[&8443].client_validation.as_ref().expect("policy");
+        assert_eq!(policy.ca_cert_pems, ["CA"]);
+        assert_eq!(certs(9443), [("", false)]);
+        assert!(ports[&9443].fallback.is_none());
 
-        // Removing the validation (certs unchanged) clears it on the next apply.
-        let config = CompiledConfig {
-            schema_version: "1.0.0".to_string(),
-            version: 2,
-            listeners: vec![https_listener("https", 443, None)],
+        // A listener without a hostname is the fallback wherever it is listed,
+        // and the order of the others behind the first does not matter.
+        let first = named("first", 443, "a.example.com");
+        let (x, y) = (named("x", 443, "x.test"), named("y", 443, ""));
+        let on_443 = |listeners: &[minkgw_types::Listener]| {
+            port_tls_from_listeners(&BTreeSet::from([443]), listeners)
+        };
+        let one = on_443(&[first.clone(), x.clone(), y.clone()]);
+        assert_eq!(one[&443].fallback.as_deref(), Some(""));
+        assert!(one == on_443(&[y, x, first]));
+    }
+
+    #[test]
+    fn test_apply_config_failing_to_install_frontend_tls_changes_nothing() {
+        let state = empty_proxy_state();
+        let config = |port| CompiledConfig {
+            listeners: vec![https_listener("https", port, None)],
             ..Default::default()
         };
-        apply_config(config, &state);
-        let data = state.tls_cert.load();
-        assert!(data.as_ref().as_ref().unwrap().client_validation.is_empty());
+        apply_config(config(443), &state).unwrap();
+        let (snapshot, l4) = (state.snapshot.load_full(), state.l4_config.load_full());
+        let fail = &state.frontend_tls.fail_install;
+        fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(apply_config(config(8443), &state).is_err());
+        assert!(Arc::ptr_eq(&snapshot, &state.snapshot.load_full()));
+        assert!(Arc::ptr_eq(&l4, &state.l4_config.load_full()));
+        assert!(state.frontend_tls.config_for_port(443).is_some());
+    }
+
+    /// MIP-0004 "Install frontend TLS before the first report": a cold pod has
+    /// the table when the controller gets the report, before the startup gate
+    /// opens. An install that fails is neither reported nor advertised on
+    /// reconnect, and the same config is retried.
+    #[tokio::test]
+    async fn test_frontend_tls_is_installed_before_the_config_is_reported() {
+        use minkgw_types::proto::minkgw::config::v1::config_distribution_client::ConfigDistributionClient;
+        use minkgw_types::proto::minkgw::config::v1::config_distribution_server::{
+            ConfigDistribution, ConfigDistributionServer,
+        };
+        use std::sync::atomic::Ordering;
+        use tokio_stream::wrappers::ReceiverStream;
+
+        /// What the data plane had installed when a report arrived:
+        /// (fingerprint, protected port active, startup gate open).
+        type Seen = (u64, bool, bool);
+
+        struct Controller {
+            state: Arc<ProxyState>,
+            readiness: Arc<Readiness>,
+            seen: Arc<tokio::sync::Mutex<Vec<Seen>>>,
+        }
+
+        #[tonic::async_trait]
+        impl ConfigDistribution for Controller {
+            type StreamConfigStream = ReceiverStream<Result<CompiledConfig, tonic::Status>>;
+
+            /// Sends the same config on every connection, then ends the stream.
+            async fn stream_config(
+                &self,
+                _request: tonic::Request<ConfigRequest>,
+            ) -> Result<tonic::Response<Self::StreamConfigStream>, tonic::Status> {
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                let config = CompiledConfig {
+                    version: 1,
+                    schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+                    fingerprint: 0x7676,
+                    listeners: vec![https_listener(
+                        "https",
+                        443,
+                        Some(cv(&["CA"], "AllowValidOnly")),
+                    )],
+                    ..Default::default()
+                };
+                tx.try_send(Ok(config)).expect("empty channel");
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn report_applied(
+                &self,
+                request: tonic::Request<AppliedReport>,
+            ) -> Result<tonic::Response<AppliedAck>, tonic::Status> {
+                self.seen.lock().await.push((
+                    request.into_inner().fingerprint,
+                    self.state.frontend_tls.config_for_port(443).is_some(),
+                    self.readiness.config_received.load(Ordering::SeqCst),
+                ));
+                Ok(tonic::Response::new(AppliedAck {}))
+            }
+        }
+
+        let state = Arc::new(empty_proxy_state());
+        let readiness = Arc::new(Readiness::default());
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let controller = Controller {
+            state: Arc::clone(&state),
+            readiness: Arc::clone(&readiness),
+            seen: Arc::clone(&seen),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(ConfigDistributionServer::new(controller))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let mut client = ConfigDistributionClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap();
+        let mut applied = AppliedConfig::default();
+        let fail = &state.frontend_tls.fail_install;
+
+        fail.store(true, Ordering::SeqCst);
+        for expected in [&[][..], &[(0x7676, true, false)][..]] {
+            stream_from_client(
+                &mut client,
+                "controller",
+                "dp",
+                "ns",
+                "gw",
+                &state,
+                &readiness,
+                crate::metrics::shared_metrics(),
+                &mut applied,
+            )
+            .await
+            .unwrap();
+            assert_eq!(seen.lock().await.as_slice(), expected);
+            let installed = !expected.is_empty();
+            assert_eq!(applied.fingerprint != 0, installed);
+            assert_eq!(applied.live_fingerprint != 0, installed);
+            assert_eq!(readiness.config_received.load(Ordering::SeqCst), installed);
+            fail.store(false, Ordering::SeqCst);
+        }
+        server.abort();
+    }
+
+    /// `proxy_tls_cert_expiry_seconds` covers the certificates that can be
+    /// served: a pair whose key does not load neither hides nor lowers it.
+    #[tokio::test]
+    async fn test_cert_expiry_gauge_counts_only_loaded_certificates() {
+        use minkgw_types::proto::minkgw::config::v1::config_distribution_client::ConfigDistributionClient;
+        use minkgw_types::proto::minkgw::config::v1::config_distribution_server::{
+            ConfigDistribution, ConfigDistributionServer,
+        };
+        use tokio_stream::wrappers::ReceiverStream;
+
+        /// Sends the next config on every connection, then ends the stream.
+        struct Controller(tokio::sync::Mutex<std::collections::VecDeque<CompiledConfig>>);
+
+        #[tonic::async_trait]
+        impl ConfigDistribution for Controller {
+            type StreamConfigStream = ReceiverStream<Result<CompiledConfig, tonic::Status>>;
+
+            async fn stream_config(
+                &self,
+                _request: tonic::Request<ConfigRequest>,
+            ) -> Result<tonic::Response<Self::StreamConfigStream>, tonic::Status> {
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                let config = self.0.lock().await.pop_front().expect("config left");
+                tx.try_send(Ok(config)).expect("empty channel");
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn report_applied(
+                &self,
+                _request: tonic::Request<AppliedReport>,
+            ) -> Result<tonic::Response<AppliedAck>, tonic::Status> {
+                Ok(tonic::Response::new(AppliedAck {}))
+            }
+        }
+
+        // A leaf expiring at the start of `year`, and that time.
+        let pair = |year: i32| {
+            let mut params = rcgen::CertificateParams::new(vec!["a.test".to_string()]).unwrap();
+            params.not_after = rcgen::date_time_ymd(year, 1, 1);
+            let expiry = params.not_after.unix_timestamp() as f64;
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert_pem = params.self_signed(&key).unwrap().pem();
+            let key_pem = key.serialize_pem();
+            (TlsCertRef { cert_pem, key_pem }, expiry)
+        };
+        let ((usable, expiry), (later, later_expiry)) = (pair(2040), pair(2050));
+        let bad_key = |cert: TlsCertRef| TlsCertRef {
+            key_pem: "malformed".to_string(),
+            ..cert
+        };
+        let (short_lived, long_lived) = (bad_key(pair(2030).0), bad_key(pair(2060).0));
+        let https = |port, cert: &TlsCertRef| Listener {
+            tls_cert_ref: Some(cert.clone()),
+            ..https_listener("https", port, None)
+        };
+        let listeners = |listeners: Vec<Listener>| CompiledConfig {
+            listeners,
+            ..Default::default()
+        };
+        let terminate = |cert: &TlsCertRef, hostname: &str| TlsPassthroughRoute {
+            listener_hostname: hostname.to_string(),
+            listener_port: 8883,
+            tls_mode: "Terminate".to_string(),
+            cert_pem: cert.cert_pem.clone(),
+            key_pem: cert.key_pem.clone(),
+            ..Default::default()
+        };
+        let mixed = || {
+            vec![
+                https(443, &short_lived),
+                https(8443, &usable),
+                https(9443, &later),
+            ]
+        };
+        let cases = [
+            ("usable pair", listeners(vec![https(443, &usable)]), expiry),
+            (
+                "only a rejected pair",
+                listeners(vec![https(443, &long_lived)]),
+                0.0,
+            ),
+            (
+                "a rejected pair next to usable ones",
+                listeners(mixed()),
+                expiry,
+            ),
+            (
+                "endpoint-only update",
+                CompiledConfig {
+                    backends: vec![BackendGroup {
+                        service_name: "app".to_string(),
+                        port: 80,
+                        ..Default::default()
+                    }],
+                    ..listeners(mixed())
+                },
+                expiry,
+            ),
+            (
+                "TLSRoute termination",
+                CompiledConfig {
+                    listeners: vec![
+                        https(443, &later),
+                        Listener {
+                            protocol: "TLS".to_string(),
+                            hostname: "a.test".to_string(),
+                            ..https(8883, &usable)
+                        },
+                        Listener {
+                            protocol: "TLS".to_string(),
+                            hostname: "b.test".to_string(),
+                            ..https(8883, &short_lived)
+                        },
+                    ],
+                    tls_passthrough_routes: vec![
+                        terminate(&usable, "a.test"),
+                        terminate(&short_lived, "b.test"),
+                    ],
+                    ..Default::default()
+                },
+                expiry,
+            ),
+            (
+                "TLSRoute termination withdrawn",
+                listeners(vec![https(443, &later)]),
+                later_expiry,
+            ),
+            ("no certificate", listeners(vec![]), 0.0),
+        ];
+
+        let configs = cases
+            .iter()
+            .zip(1..)
+            .map(|((_, config, _), id)| CompiledConfig {
+                version: id,
+                fingerprint: id,
+                schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+                ..config.clone()
+            })
+            .collect();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(ConfigDistributionServer::new(Controller(
+                    tokio::sync::Mutex::new(configs),
+                )))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let mut client = ConfigDistributionClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap();
+        let state = Arc::new(empty_proxy_state());
+        let metrics = crate::metrics::shared_metrics();
+        let mut applied = AppliedConfig::default();
+        for ((what, _, expected), id) in cases.iter().zip(1..) {
+            stream_from_client(
+                &mut client,
+                "controller",
+                "dp",
+                "ns",
+                "gw",
+                &state,
+                &Readiness::default(),
+                metrics,
+                &mut applied,
+            )
+            .await
+            .unwrap();
+            assert_eq!(applied.fingerprint, id, "{what}");
+            assert_eq!(metrics.tls_cert_expiry_seconds.get(), *expected, "{what}");
+        }
+        server.abort();
     }
 
     fn backend_route(gw: &str, service: &str, port: u32) -> RouteConfig {
@@ -6767,7 +7069,7 @@ mod tests {
             gateway_backend_tls: vec![client_cert_entry("gw", &cert_pem, &key_pem)],
             ..Default::default()
         };
-        apply_config(config, &state);
+        apply_config(config, &state).unwrap();
         unsafe {
             std::env::remove_var("GATEWAY_NAMESPACE");
             std::env::remove_var("GATEWAY_NAME");
