@@ -194,6 +194,7 @@ pub fn evaluate_listener_set_with_audit(
 
     for l in &ls.spec.listeners {
         let protocol_supported = matches!(l.protocol.as_str(), "HTTP" | "HTTPS" | "TLS" | "TCP");
+        let port_unavailable = super::port_unavailable_message(l.port);
         let hostname_key = l.hostname.clone().unwrap_or_default();
         let hostname_conflicted = hostname_claims.contains(&(l.port, hostname_key.clone()));
         let protocol_conflicted = protocol_claims
@@ -467,6 +468,7 @@ pub fn evaluate_listener_set_with_audit(
         let resolved_refs = base_resolved_refs && policy_cert_error.is_none();
         let l_accepted = attach_allowed
             && protocol_supported
+            && port_unavailable.is_none()
             && !conflicted
             && base_resolved_refs
             && !no_valid_ca
@@ -489,22 +491,30 @@ pub fn evaluate_listener_set_with_audit(
         });
 
         // Accepted/reason depends on what went wrong (priority: NotAllowed >
-        // UnsupportedProtocol > HostnameConflict / ProtocolConflict >
-        // InvalidRouteKinds / RefNotPermitted > listener filters > Accepted).
+        // UnsupportedProtocol > PortUnavailable > HostnameConflict /
+        // ProtocolConflict > InvalidRouteKinds / RefNotPermitted > listener
+        // filters > Accepted).
+        let conflict: Option<(&str, &str)> = if hostname_conflicted {
+            Some((
+                "HostnameConflict",
+                "Hostname conflicts with higher-precedence listener",
+            ))
+        } else if protocol_conflicted {
+            Some((
+                "ProtocolConflict",
+                "Protocol conflicts with higher-precedence listener on same port",
+            ))
+        } else {
+            None
+        };
         let (accept_reason, accept_msg): (&str, &str) = if !attach_allowed {
             ("NotAllowed", "ListenerSet not allowed on parent Gateway")
         } else if !protocol_supported {
             ("UnsupportedProtocol", "Protocol not supported")
-        } else if hostname_conflicted {
-            (
-                "HostnameConflict",
-                "Hostname conflicts with higher-precedence listener",
-            )
-        } else if protocol_conflicted {
-            (
-                "ProtocolConflict",
-                "Protocol conflicts with higher-precedence listener on same port",
-            )
+        } else if let Some(message) = port_unavailable.as_deref() {
+            ("PortUnavailable", message)
+        } else if let Some(conflict) = conflict {
+            conflict
         } else if invalid_route_kinds {
             (
                 "InvalidRouteKinds",
@@ -580,21 +590,12 @@ pub fn evaluate_listener_set_with_audit(
             generation,
         );
         // Conflicted condition — True when hostname/protocol conflict detected.
+        let (conflict_reason, conflict_msg) = conflict.unwrap_or(("NoConflicts", "No conflicts"));
         let conflicted_cond = status::build_condition(
             "Conflicted",
             conflicted,
-            if hostname_conflicted {
-                "HostnameConflict"
-            } else if protocol_conflicted {
-                "ProtocolConflict"
-            } else {
-                "NoConflicts"
-            },
-            if conflicted {
-                accept_msg
-            } else {
-                "No conflicts"
-            },
+            conflict_reason,
+            conflict_msg,
             generation,
         );
         per_listener.push((
