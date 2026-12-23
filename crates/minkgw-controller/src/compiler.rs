@@ -449,7 +449,7 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
 pub fn compile_config_with_withheld(
     store: &ConfigStore,
 ) -> (CompiledConfig, std::collections::HashSet<NamespacedName>) {
-    compile_parents(store, Parents::snapshot(store, || {}))
+    compile_parents(store, Parents::snapshot(store, |_| {}))
 }
 
 /// The Gateways and ListenerSets one compilation works on, copied out of the
@@ -459,6 +459,17 @@ struct Parents {
     listener_sets: Vec<(NamespacedName, crate::store::ListenerSetState)>,
 }
 
+/// A point in [`Parents::snapshot`].
+#[derive(Clone, Copy, PartialEq)]
+enum SnapshotStep {
+    /// All Gateways are read, no ListenerSet is.
+    BeforeListing,
+    /// Before a Gateway with ListenerSets is read again.
+    BeforeGateway,
+    /// That Gateway is read and its guard held.
+    BeforeItsListenerSets,
+}
+
 impl Parents {
     /// A ListenerSet's listeners take their client validation from its Gateway,
     /// so each Gateway that has ListenerSets is read again together with them,
@@ -466,15 +477,14 @@ impl Parents {
     /// the store changes. Like the ListenerSet reconciler, it locks `gateways`
     /// before `listener_sets`; the reverse could deadlock.
     ///
-    /// `between` runs before each of the later reads, with no guard held; tests
-    /// change the store there.
-    fn snapshot(store: &ConfigStore, mut between: impl FnMut()) -> Self {
+    /// `at` runs at each [`SnapshotStep`]; tests change the store there.
+    fn snapshot(store: &ConfigStore, mut at: impl FnMut(SnapshotStep)) -> Self {
         let mut gateways: BTreeMap<NamespacedName, GatewayState> = store
             .gateways
             .iter()
             .map(|e| (e.key().clone(), e.value().clone()))
             .collect();
-        between();
+        at(SnapshotStep::BeforeListing);
         let mut sets_by_parent: BTreeMap<NamespacedName, Vec<NamespacedName>> = BTreeMap::new();
         for entry in store.listener_sets.iter() {
             sets_by_parent
@@ -483,18 +493,27 @@ impl Parents {
                 .push(entry.key().clone());
         }
         let mut listener_sets = Vec::new();
-        for (parent, mut sets) in sets_by_parent {
-            sets.sort();
-            between();
+        for (parent, keys) in sets_by_parent {
+            at(SnapshotStep::BeforeGateway);
             let gateway = store.gateways.get(&parent);
-            listener_sets.extend(sets.into_iter().filter_map(|key| {
-                let set = store.listener_sets.get(&key)?.clone();
-                (set.parent_gateway == parent).then_some((key, set))
-            }));
+            at(SnapshotStep::BeforeItsListenerSets);
+            let mut sets: Vec<_> = keys
+                .into_iter()
+                .filter_map(|key| {
+                    let set = store.listener_sets.get(&key)?.clone();
+                    (set.parent_gateway == parent).then_some((key, set))
+                })
+                .collect();
             match gateway {
                 Some(gateway) => gateways.insert(parent, gateway.clone()),
                 None => gateways.remove(&parent),
             };
+            // The precedence the ListenerSet reconciler gives siblings: data
+            // planes serve the first of two certificates for a hostname.
+            sets.sort_by(|(ka, a), (kb, b)| {
+                (a.creation_timestamp, ka).cmp(&(b.creation_timestamp, kb))
+            });
+            listener_sets.extend(sets);
         }
         Self {
             gateways: gateways.into_iter().collect(),
@@ -8924,13 +8943,13 @@ mod tests {
 
         // The Gateway goes away during a compilation.
         let store = client_validation_store(ca.clone(), "AllowValidOnly");
-        let parents = Parents::snapshot(&store, || {});
+        let parents = Parents::snapshot(&store, |_| {});
         store.evict_gateway(&gw);
         assert_eq!(cas_on_443(&store, parents), [Some(1); 2]);
 
         // One edit removes its policy and its listener on the port.
         let store = client_validation_store(ca, "AllowValidOnly");
-        let parents = Parents::snapshot(&store, || {});
+        let parents = Parents::snapshot(&store, |_| {});
         store.gateways.get_mut(&gw).unwrap().listeners.remove(0);
         store.set_gateway_tls(&gw, Default::default());
         assert_eq!(cas_on_443(&store, parents), [Some(1); 2]);
@@ -8946,7 +8965,10 @@ mod tests {
         store.set_gateway_tls(&gw, Default::default());
 
         // Both are stored between the reads of the Gateways and the ListenerSets.
-        let parents = Parents::snapshot(&store, || {
+        let parents = Parents::snapshot(&store, |step| {
+            if step == SnapshotStep::BeforeItsListenerSets {
+                return;
+            }
             store.set_gateway_tls(&gw, policy.clone());
             store.listener_sets.insert(set.clone(), added_set.clone());
         });
@@ -8968,7 +8990,10 @@ mod tests {
         );
 
         let mut calls = 0;
-        let parents = Parents::snapshot(&store, || {
+        let parents = Parents::snapshot(&store, |step| {
+            if step == SnapshotStep::BeforeItsListenerSets {
+                return;
+            }
             calls += 1;
             assert!(calls <= 10, "the snapshot starts over on every change");
             let policy = if calls % 2 == 1 {
@@ -8991,38 +9016,107 @@ mod tests {
         assert_eq!(on_443[0].client_validation, on_443[1].client_validation);
     }
 
-    /// The ListenerSet is only ever stored while its Gateway has the policy.
-    /// The writers take the same locks as the reconcilers.
+    /// A ListenerSet and the policy it relies on, stored between the reads of
+    /// the Gateway and of its ListenerSets, must not end up with the Gateway
+    /// as it was before.
     #[test]
-    fn test_snapshot_never_pairs_a_listener_set_with_a_gateway_without_its_policy() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    fn test_snapshot_reads_a_gateway_and_its_listener_sets_under_one_guard() {
+        use dashmap::try_result::TryResult;
 
         let gw = key("default", "mtls-gw");
         let set = key("default", "extra");
         let store = client_validation_store(key("default", "default-ca"), "AllowValidOnly");
-        let strict = store.gateways.get(&gw).unwrap().clone();
-        let open = GatewayState {
-            tls: Default::default(),
-            ..strict.clone()
-        };
-        let extra = store.listener_sets.get(&set).unwrap().clone();
-        let done = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while !done.load(Ordering::Relaxed) {
-                    store.remove_and_notify(&store.listener_sets, &set);
-                    store.insert_and_notify(&store.gateways, gw.clone(), open.clone());
-                    store.insert_and_notify(&store.gateways, gw.clone(), strict.clone());
-                    store.insert_and_notify(&store.listener_sets, set.clone(), extra.clone());
+        let strict = store.gateway_tls_state(&gw);
+        let mut extra = None;
+        let mut gateway_was_locked = None;
+
+        let parents = Parents::snapshot(&store, |step| match step {
+            SnapshotStep::BeforeListing => {}
+            SnapshotStep::BeforeGateway => {
+                extra = store.listener_sets.remove(&set);
+                store.set_gateway_tls(&gw, Default::default());
+            }
+            // Writes only if that does not block, which it would forever here.
+            SnapshotStep::BeforeItsListenerSets => {
+                let locked = match store.gateways.try_get_mut(&gw) {
+                    TryResult::Present(mut gateway) => {
+                        gateway.tls = strict.clone();
+                        false
+                    }
+                    TryResult::Absent => panic!("the Gateway is stored"),
+                    TryResult::Locked => true,
+                };
+                if !locked {
+                    let (set, state) = extra.take().unwrap();
+                    store.listener_sets.insert(set, state);
                 }
-            });
-            let unprotected = (0..20_000).any(|_| {
-                let parents = Parents::snapshot(&store, || {});
-                !parents.listener_sets.is_empty() && parents.gateways[0].1.tls != strict.tls
-            });
-            done.store(true, Ordering::Relaxed);
-            assert!(!unprotected);
+                gateway_was_locked = Some(locked);
+            }
         });
+        assert_eq!(gateway_was_locked, Some(true));
+        assert!(parents.listener_sets.is_empty());
+        assert_eq!(parents.gateways[0].1.tls, Default::default());
+        assert_eq!(cas_on_443(&store, parents), [None]);
+    }
+
+    /// Until the ListenerSet that lost a hostname reconciles, both are sent.
+    /// Data planes serve the first, so that must be the one the ListenerSet
+    /// reconciler gives precedence: the older, then the first by name.
+    #[test]
+    fn test_compile_sibling_listener_sets_in_order_of_precedence() {
+        let names = [("a", "z"), ("b", "a"), ("b", "b")];
+        for (created, expected) in [
+            ([3, 2, 1], [2, 1, 0]),
+            ([2, 1, 2], [1, 0, 2]),
+            ([1, 1, 1], [0, 1, 2]),
+        ] {
+            let store = tls_gateway_store();
+            let certs = names.map(|(namespace, name)| {
+                let pair = rcgen::generate_simple_self_signed(vec!["a.test".into()]).unwrap();
+                let cert = pair.cert.pem();
+                store.secrets.insert(
+                    key(namespace, name),
+                    SecretState::from_secret(
+                        HashMap::from([
+                            ("tls.crt".to_string(), cert.clone()),
+                            ("tls.key".to_string(), pair.signing_key.serialize_pem()),
+                        ]),
+                        None,
+                    ),
+                );
+                cert
+            });
+            for ((namespace, name), creation_timestamp) in names.into_iter().zip(created) {
+                store.listener_sets.insert(
+                    key(namespace, name),
+                    crate::store::ListenerSetState {
+                        name: name.to_string(),
+                        namespace: namespace.to_string(),
+                        parent_gateway: key("default", "mtls-gw"),
+                        listeners: vec![ListenerState {
+                            protocol: "HTTPS".to_string(),
+                            tls_cert_refs: vec![(namespace.to_string(), name.to_string())],
+                            ..make_listener_on_port("https", Some("a.test"), 9443)
+                        }],
+                        accepted: true,
+                        generation: 1,
+                        not_accepted_reason: None,
+                        creation_timestamp,
+                    },
+                );
+            }
+            let config = compile_config(&store);
+            let sent: Vec<_> = config
+                .listeners
+                .iter()
+                .filter(|l| l.port == 9443)
+                .map(|l| {
+                    let cert = &l.tls_cert_ref.as_ref().unwrap().cert_pem;
+                    certs.iter().position(|c| c == cert).unwrap()
+                })
+                .collect();
+            assert_eq!(sent, expected, "created {created:?}");
+        }
     }
 
     /// The compiler can run after a ReferenceGrant is revoked but before the
