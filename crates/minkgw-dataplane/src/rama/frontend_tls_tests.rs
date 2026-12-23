@@ -468,6 +468,46 @@ async fn withdrawn_https_port_rejects_a_connection_waiting_for_the_tls_acceptor(
     withdrawn_https_port_rejects_a_held_connection(HeldAt::AfterHandoff).await;
 }
 
+/// The slices the controller sends when P loses its server certificate and then
+/// its only client CA: P stays protected throughout and ends up refused.
+#[tokio::test]
+async fn deleting_the_certificate_and_then_the_client_ca_never_admits_anonymous_clients() {
+    let (backend, hits) = backend("app").await;
+    let server = server_cert("localhost");
+    let client_ca = issue("client", rcgen::ExtendedKeyUsagePurpose::ClientAuth);
+    let (p, q) = (free_port().await, free_port().await);
+    let mut proxy = Proxy::start().await;
+    let trust = [server.ca.as_str(), proxy.bootstrap_cert.as_str()];
+    let anonymous = client(&trust, None);
+    let authenticated = client(&trust, Some(&client_ca));
+    let on_q = || https(q, "", Some(&server), None);
+
+    for cert in [Some(&server), None] {
+        proxy.install(config(
+            vec![https(p, "", cert, Some(&client_ca)), on_q()],
+            backend,
+        ));
+        assert!(proxy.get(p, &anonymous, "localhost").await.is_err());
+        assert_ok(
+            proxy.get(p, &authenticated, "localhost").await,
+            "authenticated",
+        );
+    }
+    let held = proxy.connect(p).await;
+    assert!(proxy.get(p, &anonymous, "localhost").await.is_err());
+
+    proxy.install(config(vec![on_q()], backend));
+    assert!(refused_by_server(
+        proxy.handshake(held, &anonymous, "localhost").await
+    ));
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "authenticated requests only"
+    );
+    assert_ok(proxy.get(q, &anonymous, "localhost").await, "Q");
+}
+
 /// Whether a handshake that must fail did so because the server ended it, not
 /// because this client distrusts the certificate.
 fn refused_by_server(result: std::io::Result<TlsStream<TcpStream>>) -> bool {

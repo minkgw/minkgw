@@ -1506,6 +1506,29 @@ mod port_config_tests {
             );
         }
 
+        // So is another fallback among the same two named certificates.
+        let named = |fallback: &str| PortTls {
+            fallback: Some(fallback.to_string()),
+            ..named_port_tls(
+                &[
+                    ("a.test", Some(cert)),
+                    ("b.test", Some((&rotated.1, &rotated.2))),
+                ],
+                None,
+            )
+        };
+        table
+            .install(BTreeMap::from([(443, named("a.test"))]))
+            .unwrap();
+        let old = table.config_for_port(443).unwrap();
+        assert!(handshake(Arc::clone(&old), &f.server_ca, None).is_ok());
+        table
+            .install(BTreeMap::from([(443, named("b.test"))]))
+            .unwrap();
+        let new = table.config_for_port(443).unwrap();
+        assert!(!Arc::ptr_eq(&old.session_storage, &new.session_storage));
+        assert!(handshake(new, &rotated.0, None).is_ok());
+
         // Moving the same listener to another port is a change too.
         table.install(base()).unwrap();
         let moved = port_tls(Some(cert), strict(&[&f.client_ca]));

@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 - **Clients could bypass frontend client certificate validation while an HTTPS listener was withdrawn ([#76](https://github.com/minkgw/minkgw/issues/76)):** a connection opened before the withdrawal that sent its ClientHello afterwards completed the TLS handshake without a certificate, and its requests reached the backend once the listener was restored. The dataplane now keeps a TLS configuration for each active HTTPS port, looks it up when it processes the ClientHello, and refuses the handshake if the port has none.
+- **A missing client CA could turn frontend client certificate validation off:** while the CA ConfigMap of an `AllowValidOnly` policy was missing, the controller could send its HTTPS listeners without the policy, and the dataplane served them to clients without a certificate. The controller now omits HTTPS listeners whose configured validation has no usable CA. It also checks, each time it compiles, that a ReferenceGrant still permits a CA ConfigMap in another namespace. `AllowInsecureFallback` listeners keep serving until the Gateway reconciles, because that mode admits clients without a certificate.
 
 ### Fixed
 - Certificate and client validation changes now take effect before the dataplane reports a config as applied, including when the last HTTPS certificate is removed. An HTTPS port without a usable certificate now presents the self-signed bootstrap certificate; before, it could present another port's certificate or keep a removed one.
