@@ -20,7 +20,7 @@ cd minkgw
 cargo build --workspace
 ```
 
-The workspace contains four crates:
+The workspace contains five crates:
 
 | Crate | Path | What it does |
 |-------|------|--------------|
@@ -28,6 +28,7 @@ The workspace contains four crates:
 | `minkgw-dataplane-core` | `crates/minkgw-dataplane-core` | Network-stack-independent data plane -- config receiver, router, TLS, SNI mux, L4/UDP proxies, OTLP tracing |
 | `minkgw-dataplane` | `crates/minkgw-dataplane` | The data plane binary -- the core served on Rama, health/metrics |
 | `minkgw-types` | `crates/minkgw-types` | Protobuf-generated types shared between controller and dataplane |
+| `minkgw-model-check` | `crates/minkgw-model-check` | Test-only graph checks shared by the bounded model checkers |
 
 ## Development Workflow
 
