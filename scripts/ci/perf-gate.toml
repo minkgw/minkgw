@@ -1,0 +1,16 @@
+# Limits of the performance gate, scripts/ci/perf-gate.py.
+
+# A scenario fails when it executes more than this many percent more
+# instructions than on the base commit.
+max_increase_percent = 5.0
+
+# To accept a regression, add an entry in the pull request that causes it:
+#
+#   [[accepted]]
+#   scenario = "apply_config_cold"
+#   max_increase_percent = 12.0
+#   reason = "Certificates are now validated before the config is acknowledged (#123)."
+#
+# Use `removed = true` instead of a percentage for a scenario that was removed
+# or renamed. An entry only counts in the change that adds or edits it, so a
+# merged one accepts nothing later and can be deleted at any time.
