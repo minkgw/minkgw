@@ -71,6 +71,14 @@ fn populated_store() -> ConfigStore {
                 listener("https", 443, "HTTPS"),
             ],
             generation: 1,
+            tls: GatewayTlsState {
+                frontend_default: Some(ClientValidationOutcome::Valid(ClientValidationRefs {
+                    ca_config_maps: vec![key("client-ca")],
+                    mode: "AllowValidOnly".into(),
+                    ref_error: None,
+                })),
+                ..Default::default()
+            },
             ..Default::default()
         },
     );
@@ -88,17 +96,6 @@ fn populated_store() -> ConfigStore {
     store.config_maps.insert(
         key("client-ca"),
         SecretState::from_config_map(HashMap::from([("ca.crt".into(), CA_PEM.into())])),
-    );
-    store.gateway_tls.insert(
-        key("gw"),
-        GatewayTlsState {
-            frontend_default: Some(ClientValidationOutcome::Valid(ClientValidationRefs {
-                ca_config_maps: vec![key("client-ca")],
-                mode: "AllowValidOnly".into(),
-                ref_error: None,
-            })),
-            ..Default::default()
-        },
     );
     for h in 0..HOSTS {
         for r in 0..ROUTES_PER_HOST {

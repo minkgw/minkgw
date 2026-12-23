@@ -459,15 +459,15 @@ struct Parents {
     listener_sets: Vec<(NamespacedName, crate::store::ListenerSetState)>,
 }
 
-/// A point in [`Parents::snapshot`].
+/// A read in [`Parents::snapshot`] that follows its read of all Gateways.
 #[derive(Clone, Copy, PartialEq)]
-enum SnapshotStep {
-    /// All Gateways are read, no ListenerSet is.
-    BeforeListing,
-    /// Before a Gateway with ListenerSets is read again.
-    BeforeGateway,
-    /// That Gateway is read and its guard held.
-    BeforeItsListenerSets,
+enum SnapshotRead {
+    /// The keys of all ListenerSets.
+    ListenerSetKeys,
+    /// A Gateway with ListenerSets, again.
+    Gateway,
+    /// The ListenerSets of that Gateway, whose guard is held.
+    ItsListenerSets,
 }
 
 impl Parents {
@@ -477,14 +477,14 @@ impl Parents {
     /// the store changes. Like the ListenerSet reconciler, it locks `gateways`
     /// before `listener_sets`; the reverse could deadlock.
     ///
-    /// `at` runs at each [`SnapshotStep`]; tests change the store there.
-    fn snapshot(store: &ConfigStore, mut at: impl FnMut(SnapshotStep)) -> Self {
+    /// `before` runs before each [`SnapshotRead`]; tests change the store there.
+    fn snapshot(store: &ConfigStore, mut before: impl FnMut(SnapshotRead)) -> Self {
         let mut gateways: BTreeMap<NamespacedName, GatewayState> = store
             .gateways
             .iter()
             .map(|e| (e.key().clone(), e.value().clone()))
             .collect();
-        at(SnapshotStep::BeforeListing);
+        before(SnapshotRead::ListenerSetKeys);
         let mut sets_by_parent: BTreeMap<NamespacedName, Vec<NamespacedName>> = BTreeMap::new();
         for entry in store.listener_sets.iter() {
             sets_by_parent
@@ -494,9 +494,9 @@ impl Parents {
         }
         let mut listener_sets = Vec::new();
         for (parent, keys) in sets_by_parent {
-            at(SnapshotStep::BeforeGateway);
+            before(SnapshotRead::Gateway);
             let gateway = store.gateways.get(&parent);
-            at(SnapshotStep::BeforeItsListenerSets);
+            before(SnapshotRead::ItsListenerSets);
             let mut sets: Vec<_> = keys
                 .into_iter()
                 .filter_map(|key| {
@@ -8965,8 +8965,8 @@ mod tests {
         store.set_gateway_tls(&gw, Default::default());
 
         // Both are stored between the reads of the Gateways and the ListenerSets.
-        let parents = Parents::snapshot(&store, |step| {
-            if step == SnapshotStep::BeforeItsListenerSets {
+        let parents = Parents::snapshot(&store, |read| {
+            if read == SnapshotRead::ItsListenerSets {
                 return;
             }
             store.set_gateway_tls(&gw, policy.clone());
@@ -8990,8 +8990,8 @@ mod tests {
         );
 
         let mut calls = 0;
-        let parents = Parents::snapshot(&store, |step| {
-            if step == SnapshotStep::BeforeItsListenerSets {
+        let parents = Parents::snapshot(&store, |read| {
+            if read == SnapshotRead::ItsListenerSets {
                 return;
             }
             calls += 1;
@@ -9030,14 +9030,14 @@ mod tests {
         let mut extra = None;
         let mut gateway_was_locked = None;
 
-        let parents = Parents::snapshot(&store, |step| match step {
-            SnapshotStep::BeforeListing => {}
-            SnapshotStep::BeforeGateway => {
+        let parents = Parents::snapshot(&store, |read| match read {
+            SnapshotRead::ListenerSetKeys => {}
+            SnapshotRead::Gateway => {
                 extra = store.listener_sets.remove(&set);
                 store.set_gateway_tls(&gw, Default::default());
             }
             // Writes only if that does not block, which it would forever here.
-            SnapshotStep::BeforeItsListenerSets => {
+            SnapshotRead::ItsListenerSets => {
                 let locked = match store.gateways.try_get_mut(&gw) {
                     TryResult::Present(mut gateway) => {
                         gateway.tls = strict.clone();
