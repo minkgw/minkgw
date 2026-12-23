@@ -3444,10 +3444,50 @@ macro_rules! impl_policy_state {
 
 impl_policy_state!(BackendTLSPolicyState);
 
+/// Data of a Secret or ConfigMap, with the verdict on the TLS pair it holds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SecretState {
     /// Key-value data from the Secret (keys are data field names, values are decoded strings)
     pub data: HashMap<String, String>,
+    /// Structural and key check of `tls.crt`/`tls.key`, made when they were
+    /// stored. `None` for a ConfigMap or without a complete pair.
+    tls_verdict: Option<Result<(), String>>,
+}
+
+impl SecretState {
+    /// State of a Secret. The TLS pair, if complete, is validated unless
+    /// `previous` holds the same one.
+    pub fn from_secret(data: HashMap<String, String>, previous: Option<&Self>) -> Self {
+        let tls_verdict = tls_pair_fields(&data).map(|pair| {
+            previous
+                .filter(|p| tls_pair_fields(&p.data) == Some(pair))
+                .and_then(|p| p.tls_verdict.clone())
+                .unwrap_or_else(|| crate::tls::validate_server_pair(pair.0, pair.1))
+        });
+        Self { data, tls_verdict }
+    }
+
+    /// State of a ConfigMap, which never supplies a private key.
+    pub fn from_config_map(data: HashMap<String, String>) -> Self {
+        Self {
+            data,
+            tls_verdict: None,
+        }
+    }
+
+    /// The certificate chain and private key, or why they cannot be served.
+    pub fn tls_pair(&self) -> Result<(&str, &str), &str> {
+        let pair = tls_pair_fields(&self.data);
+        match (&self.tls_verdict, pair) {
+            (Some(Ok(())), Some(pair)) => Ok(pair),
+            (Some(Err(e)), Some(_)) => Err(e),
+            _ => Err("tls.crt and tls.key are both required"),
+        }
+    }
+}
+
+fn tls_pair_fields(data: &HashMap<String, String>) -> Option<(&str, &str)> {
+    Some((data.get("tls.crt")?, data.get("tls.key")?))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3640,9 +3680,7 @@ mod tests {
         store.insert_and_notify(
             &store.secrets,
             key,
-            SecretState {
-                data: std::collections::HashMap::new(),
-            },
+            SecretState::from_secret(std::collections::HashMap::new(), None),
         );
         assert_eq!(store.secrets.len(), 1);
 
@@ -3662,9 +3700,7 @@ mod tests {
         };
         store.secrets.insert(
             key.clone(),
-            SecretState {
-                data: std::collections::HashMap::new(),
-            },
+            SecretState::from_secret(std::collections::HashMap::new(), None),
         );
 
         let store2 = store.clone();

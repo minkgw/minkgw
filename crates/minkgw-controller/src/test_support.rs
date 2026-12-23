@@ -38,6 +38,43 @@ y03/D7taJRgPzBnE/7uQIJckktB7oXAc2ZRjoifAFrlrr07q5gK0l2L9
 -----END PRIVATE KEY-----
 ";
 
+/// State of a Secret holding `TEST_CERT_PEM` and its key.
+pub(crate) fn server_pair_secret() -> crate::store::SecretState {
+    use crate::reconcilers::gateway::tests::{TEST_CERT_PEM, TEST_KEY_PEM};
+    crate::store::SecretState::from_secret(
+        std::collections::HashMap::from([
+            ("tls.crt".to_string(), TEST_CERT_PEM.to_string()),
+            ("tls.key".to_string(), TEST_KEY_PEM.to_string()),
+        ]),
+        None,
+    )
+}
+
+/// The faults of MIP-0004 section 4.2 as `(name, tls.crt, tls.key)`, each
+/// derived from the valid `TEST_CERT_PEM` pair.
+pub(crate) fn malformed_server_pairs() -> [(&'static str, String, &'static str); 3] {
+    use crate::reconcilers::gateway::tests::{TEST_CERT_PEM, TEST_KEY_PEM};
+    let with_block = |base64: &str| {
+        format!(
+            "{TEST_CERT_PEM}\n-----BEGIN CERTIFICATE-----\n{base64}\n-----END CERTIFICATE-----\n"
+        )
+    };
+    [
+        ("corrupt later PEM block", with_block("!!!!"), TEST_KEY_PEM),
+        // "not a certificate"
+        (
+            "invalid X.509 intermediate",
+            with_block("bm90IGEgY2VydGlmaWNhdGU="),
+            TEST_KEY_PEM,
+        ),
+        (
+            "mismatched key",
+            TEST_CERT_PEM.to_string(),
+            MISMATCHED_KEY_PEM,
+        ),
+    ]
+}
+
 pub(crate) fn json_response(
     status: u16,
     val: &serde_json::Value,

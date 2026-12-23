@@ -6192,12 +6192,10 @@ mod tests {
                     namespace: ns.to_string(),
                     name: cm.to_string(),
                 },
-                crate::store::SecretState {
-                    data: std::collections::HashMap::from([(
-                        "ca.crt".to_string(),
-                        pem.to_string(),
-                    )]),
-                },
+                crate::store::SecretState::from_config_map(std::collections::HashMap::from([(
+                    "ca.crt".to_string(),
+                    pem.to_string(),
+                )])),
             );
         }
         // Route 1: hostnames [example.org], no sectionName → both listeners are
@@ -6422,12 +6420,13 @@ mod tests {
                 namespace: ns.to_string(),
                 name: "tls-checks-client-certificate".to_string(),
             },
-            crate::store::SecretState {
-                data: std::collections::HashMap::from([
+            crate::store::SecretState::from_secret(
+                std::collections::HashMap::from([
                     ("tls.crt".to_string(), "CLIENT-CERT".to_string()),
                     ("tls.key".to_string(), "CLIENT-KEY".to_string()),
                 ]),
-            },
+                None,
+            ),
         );
         store.gateway_tls.insert(
             NamespacedName {

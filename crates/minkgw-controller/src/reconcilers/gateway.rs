@@ -1,4 +1,5 @@
 use crate::gateway_types::Gateway;
+use crate::reconcilers::listener_certs::resolve_listener_certificates;
 use crate::reconcilers::{ReconcileContext, ReconcileError};
 use crate::status;
 use crate::store::{
@@ -816,179 +817,91 @@ pub(crate) fn evaluate_gateway_with_policy(
 
         // Validate certificateRefs for HTTPS/TLS listeners
         if resolved_refs && matches!(l.protocol.as_str(), "HTTPS" | "TLS") {
-            if let Some(ref tls_config) = l.tls {
-                let mode = tls_config.mode.as_deref().unwrap_or("Terminate");
-                if mode == "Terminate" {
-                    if tls_config.certificate_refs.is_empty() {
+            let certs = resolve_listener_certificates(l.tls.as_ref(), "Gateway", namespace, store);
+            if let Some(error) = &certs.error {
+                resolved_refs = false;
+                resolved_refs_reason = error.reason();
+                resolved_refs_message_owned = Some(error.message().to_string());
+            }
+            tls_cert_refs = certs.refs;
+
+            let ref_count = l
+                .tls
+                .as_ref()
+                .filter(|t| t.mode.as_deref().unwrap_or("Terminate") == "Terminate")
+                .map_or(0, |t| t.certificate_refs.len());
+            if policy.is_some() && ref_count > 1 && !name.is_empty() {
+                audit_report.warning_events.push(PolicyWarningEvent {
+                    object_api_version: "gateway.networking.k8s.io/v1",
+                    object_kind: "Gateway",
+                    object_namespace: namespace.to_string(),
+                    object_name: name.to_string(),
+                    reason: "UnusedCertificateRefs",
+                    discriminator: format!("listener-extra-certs:{}", l.name),
+                    message: format!(
+                        "Listener '{}' specifies {ref_count} certificateRefs; minkgw serves and audits only certificateRefs[0] and ignores certificateRefs[1..]",
+                        l.name,
+                    ),
+                });
+            }
+
+            // The policy judges the primary certificate on its own, whether or
+            // not the pair is usable.
+            let primary = policy
+                .and(tls_cert_refs.first())
+                .and_then(|(ns, secret_name)| {
+                    let secret = store.secrets.get(&NamespacedName {
+                        namespace: ns.clone(),
+                        name: secret_name.clone(),
+                    })?;
+                    Some((ns, secret_name, secret.data.get("tls.crt")?.clone()))
+                });
+            if let Some((cert_ns, cert_name, cert_pem)) = primary {
+                let violation = if let Some(rs) = frontend_enforce
+                    && let Some(blocked) = first_blocked_cert_in_pem(&cert_pem, rs)
+                {
+                    let message = format!(
+                        "Listener '{}' certificate Secret {cert_ns}/{cert_name} uses key algorithm {blocked} blocked by GatewayClass '{gateway_class_name}' enforce policy",
+                        l.name
+                    );
+                    tls_cert_blocked = true;
+                    if resolved_refs {
                         resolved_refs = false;
                         resolved_refs_reason = "InvalidCertificateRef";
-                        resolved_refs_message =
-                            "No certificateRefs specified for Terminate mode listener";
-                    } else {
-                        if policy.is_some()
-                            && tls_config.certificate_refs.len() > 1
-                            && !name.is_empty()
-                        {
-                            audit_report.warning_events.push(PolicyWarningEvent {
-                                object_api_version: "gateway.networking.k8s.io/v1",
-                                object_kind: "Gateway",
-                                object_namespace: namespace.to_string(),
-                                object_name: name.to_string(),
-                                reason: "UnusedCertificateRefs",
-                                discriminator: format!("listener-extra-certs:{}", l.name),
-                                message: format!(
-                                    "Listener '{}' specifies {} certificateRefs; minkgw serves and audits only certificateRefs[0] and ignores certificateRefs[1..]",
-                                    l.name,
-                                    tls_config.certificate_refs.len()
-                                ),
-                            });
-                        }
-                        for (idx, cert_ref) in tls_config.certificate_refs.iter().enumerate() {
-                            let group = cert_ref.group.as_deref().unwrap_or("");
-                            let kind = cert_ref.kind.as_deref().unwrap_or("Secret");
-                            // Only core group Secrets are supported
-                            if !group.is_empty() || kind != "Secret" {
-                                if resolved_refs {
-                                    resolved_refs = false;
-                                    resolved_refs_reason = "InvalidCertificateRef";
-                                    resolved_refs_message =
-                                        "CertificateRef must reference a core Secret";
-                                }
-                                break;
-                            }
-                            // Check cross-namespace reference permission
-                            let cert_ns = cert_ref.namespace.as_deref().unwrap_or(namespace);
-                            if cert_ns != namespace {
-                                // Cross-namespace ref requires a ReferenceGrant in the target namespace
-                                let has_grant = store.reference_grants.iter().any(|entry| {
-                                    let rg = entry.value();
-                                    rg.namespace == cert_ns
-                                        && rg.from.iter().any(|f| {
-                                            f.group == "gateway.networking.k8s.io"
-                                                && f.kind == "Gateway"
-                                                && f.namespace == namespace
-                                        })
-                                        && rg.to.iter().any(|t| {
-                                            t.group.is_empty()
-                                                && t.kind == "Secret"
-                                                && t.name
-                                                    .as_deref()
-                                                    .is_none_or(|n| n == cert_ref.name)
-                                        })
-                                });
-                                if !has_grant {
-                                    if resolved_refs {
-                                        resolved_refs = false;
-                                        resolved_refs_reason = "RefNotPermitted";
-                                        resolved_refs_message = "Cross-namespace certificate reference not permitted by ReferenceGrant";
-                                    }
-                                    break;
-                                }
-                            }
-                            // Check if the secret exists in the store
-                            let secret_key = NamespacedName {
-                                namespace: cert_ns.to_string(),
-                                name: cert_ref.name.clone(),
-                            };
-                            let secret_entry = store.secrets.get(&secret_key);
-                            if secret_entry.is_none() {
-                                if resolved_refs {
-                                    resolved_refs = false;
-                                    resolved_refs_reason = "InvalidCertificateRef";
-                                    resolved_refs_message = "Referenced Secret not found";
-                                }
-                                break;
-                            }
-                            // Validate that the PEM data in the Secret is well-formed
-                            let secret_data = &secret_entry.unwrap();
-                            let cert_pem = secret_data
-                                .data
-                                .get("tls.crt")
-                                .map(|v| v.as_str())
-                                .unwrap_or("");
-                            let key_pem = secret_data
-                                .data
-                                .get("tls.key")
-                                .map(|v| v.as_str())
-                                .unwrap_or("");
-                            let cert_valid = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
-                                .next()
-                                .is_some_and(|r| r.is_ok());
-                            let key_valid =
-                                PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).is_ok();
-                            if !cert_valid || !key_valid {
-                                if resolved_refs {
-                                    resolved_refs = false;
-                                    resolved_refs_reason = "InvalidCertificateRef";
-                                    resolved_refs_message = "Referenced Secret contains malformed TLS certificate or key data";
-                                }
-                                break;
-                            }
-                            if idx == 0 {
-                                if let Some(rs) = frontend_enforce
-                                    && let Some(blocked) = first_blocked_cert_in_pem(cert_pem, rs)
-                                {
-                                    tls_cert_blocked = true;
-                                    resolved_refs = false;
-                                    resolved_refs_reason = "InvalidCertificateRef";
-                                    resolved_refs_message_owned = Some(format!(
-                                        "Listener '{}' certificate Secret {}/{} uses key algorithm {} blocked by GatewayClass '{}' enforce policy",
-                                        l.name, cert_ns, cert_ref.name, blocked, gateway_class_name
-                                    ));
-                                    audit_report
-                                        .noncompliant_listeners
-                                        .insert((cert_ns.to_string(), cert_ref.name.clone()));
-                                    if !name.is_empty() {
-                                        audit_report.warning_events.push(PolicyWarningEvent {
-                                            object_api_version: "gateway.networking.k8s.io/v1",
-                                            object_kind: "Gateway",
-                                            object_namespace: namespace.to_string(),
-                                            object_name: name.to_string(),
-                                            reason: "TlsPolicyNonCompliant",
-                                            discriminator: format!(
-                                                "listener-cert:{}:{cert_ns}:{}",
-                                                l.name, cert_ref.name
-                                            ),
-                                            message: format!(
-                                                "Listener '{}' certificate Secret {}/{} uses key algorithm {} blocked by GatewayClass '{}' enforce policy",
-                                                l.name, cert_ns, cert_ref.name, blocked, gateway_class_name
-                                            ),
-                                        });
-                                    }
-                                } else if let Some(rs) = frontend_audit.as_ref()
-                                    && let Some(blocked) = first_blocked_cert_in_pem(cert_pem, rs)
-                                {
-                                    audit_report
-                                        .noncompliant_listeners
-                                        .insert((cert_ns.to_string(), cert_ref.name.clone()));
-                                    if !name.is_empty() {
-                                        audit_report.warning_events.push(PolicyWarningEvent {
-                                            object_api_version: "gateway.networking.k8s.io/v1",
-                                            object_kind: "Gateway",
-                                            object_namespace: namespace.to_string(),
-                                            object_name: name.to_string(),
-                                            reason: "TlsPolicyAuditViolation",
-                                            discriminator: format!(
-                                                "listener-cert:{}:{cert_ns}:{}",
-                                                l.name, cert_ref.name
-                                            ),
-                                            message: format!(
-                                                "Listener '{}' certificate Secret {}/{} uses key algorithm {} flagged by GatewayClass '{}' audit policy",
-                                                l.name, cert_ns, cert_ref.name, blocked, gateway_class_name
-                                            ),
-                                        });
-                                    }
-                                }
-                            }
-                            tls_cert_refs.push((cert_ns.to_string(), cert_ref.name.clone()));
-                        }
+                        resolved_refs_message_owned = Some(message.clone());
+                    }
+                    Some(("TlsPolicyNonCompliant", message))
+                } else {
+                    frontend_audit
+                        .as_ref()
+                        .and_then(|rs| first_blocked_cert_in_pem(&cert_pem, rs))
+                        .map(|blocked| {
+                            let message = format!(
+                                "Listener '{}' certificate Secret {cert_ns}/{cert_name} uses key algorithm {blocked} flagged by GatewayClass '{gateway_class_name}' audit policy",
+                                l.name
+                            );
+                            ("TlsPolicyAuditViolation", message)
+                        })
+                };
+                if let Some((reason, message)) = violation {
+                    audit_report
+                        .noncompliant_listeners
+                        .insert((cert_ns.clone(), cert_name.clone()));
+                    if !name.is_empty() {
+                        audit_report.warning_events.push(PolicyWarningEvent {
+                            object_api_version: "gateway.networking.k8s.io/v1",
+                            object_kind: "Gateway",
+                            object_namespace: namespace.to_string(),
+                            object_name: name.to_string(),
+                            reason,
+                            discriminator: format!(
+                                "listener-cert:{}:{cert_ns}:{cert_name}",
+                                l.name
+                            ),
+                            message,
+                        });
                     }
                 }
-            } else {
-                // HTTPS/TLS listener without TLS config
-                resolved_refs = false;
-                resolved_refs_reason = "InvalidCertificateRef";
-                resolved_refs_message = "HTTPS/TLS listener requires TLS configuration";
             }
         }
 
@@ -2946,16 +2859,6 @@ mlMFuOUI1YNH4Hyldg8G3cWE
 -----END PRIVATE KEY-----
 ";
 
-    /// Helper: create a valid TLS secret state with parseable PEM data.
-    fn make_valid_tls_secret() -> crate::store::SecretState {
-        crate::store::SecretState {
-            data: std::collections::HashMap::from([
-                ("tls.crt".to_string(), TEST_CERT_PEM.to_string()),
-                ("tls.key".to_string(), TEST_KEY_PEM.to_string()),
-            ]),
-        }
-    }
-
     // --- hostnames_overlap tests ---
 
     #[test]
@@ -3491,7 +3394,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 namespace: "default".to_string(),
                 name: "tls-secret".to_string(),
             },
-            make_valid_tls_secret(),
+            crate::test_support::server_pair_secret(),
         );
 
         let (state, conditions, _) = evaluate_gateway(
@@ -3583,7 +3486,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 namespace: "default".to_string(),
                 name: "tls-secret".to_string(),
             },
-            make_valid_tls_secret(),
+            crate::test_support::server_pair_secret(),
         );
 
         let (state, _, _) = evaluate_gateway(
@@ -4185,9 +4088,10 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 namespace: ns.to_string(),
                 name: name.to_string(),
             },
-            crate::store::SecretState {
-                data: std::collections::HashMap::from([("ca.crt".to_string(), pem.to_string())]),
-            },
+            crate::store::SecretState::from_config_map(std::collections::HashMap::from([(
+                "ca.crt".to_string(),
+                pem.to_string(),
+            )])),
         );
     }
 
@@ -4221,7 +4125,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 namespace: "default".to_string(),
                 name: "tls-validity-checks-certificate".to_string(),
             },
-            make_valid_tls_secret(),
+            crate::test_support::server_pair_secret(),
         );
         let tls = |_: &str| crate::gateway_types::GatewayTLSConfig {
             mode: None,
@@ -4583,7 +4487,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 namespace: "default".to_string(),
                 name: "tls-checks-client-certificate".to_string(),
             },
-            make_valid_tls_secret(),
+            crate::test_support::server_pair_secret(),
         );
         let (state, cond) = resolve_gateway_tls(Some(&tls), "default", &store);
         assert_eq!(
@@ -4603,12 +4507,13 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 namespace: "default".to_string(),
                 name: "tls-checks-client-certificate".to_string(),
             },
-            crate::store::SecretState {
-                data: std::collections::HashMap::from([
+            crate::store::SecretState::from_secret(
+                std::collections::HashMap::from([
                     ("tls.crt".to_string(), TEST_CERT_PEM.to_string()),
                     ("tls.key".to_string(), "not a key".to_string()),
                 ]),
-            },
+                None,
+            ),
         );
         let (_, cond) = resolve_gateway_tls(Some(&tls), "default", &store);
         assert_eq!(cond.unwrap().1, "InvalidClientCertificateRef");
@@ -4619,7 +4524,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 namespace: "certs".to_string(),
                 name: "client".to_string(),
             },
-            make_valid_tls_secret(),
+            crate::test_support::server_pair_secret(),
         );
         let mut cross = cert_ref;
         cross.name = "client".to_string();
@@ -8055,50 +7960,62 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         )
         .unwrap();
 
-        let p256_cert = crate::tls_policy::tests::test_cert_pem_p256();
-        let p384_cert = crate::tls_policy::tests::test_cert_pem_p384();
+        let pair = |alg| {
+            let key = rcgen::KeyPair::generate_for(alg).unwrap();
+            let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+                .unwrap()
+                .self_signed(&key)
+                .unwrap();
+            (cert.pem(), key.serialize_pem())
+        };
+        let (p256_cert, p256_key) = pair(&rcgen::PKCS_ECDSA_P256_SHA256);
+        let (p384_cert, p384_key) = pair(&rcgen::PKCS_ECDSA_P384_SHA384);
 
         store.secrets.insert(
             NamespacedName {
                 namespace: "ns-aud".into(),
                 name: "sec-p256".into(),
             },
-            crate::store::SecretState {
-                data: HashMap::from([
+            crate::store::SecretState::from_secret(
+                HashMap::from([
                     ("tls.crt".into(), p256_cert.clone()),
-                    ("tls.key".into(), TEST_KEY_PEM.into()),
+                    ("tls.key".into(), p256_key),
                 ]),
-            },
+                None,
+            ),
         );
         store.secrets.insert(
             NamespacedName {
                 namespace: "ns-aud".into(),
                 name: "sec-p384".into(),
             },
-            crate::store::SecretState {
-                data: HashMap::from([
+            crate::store::SecretState::from_secret(
+                HashMap::from([
                     ("tls.crt".into(), p384_cert.clone()),
-                    ("tls.key".into(), TEST_KEY_PEM.into()),
+                    ("tls.key".into(), p384_key.clone()),
                 ]),
-            },
+                None,
+            ),
         );
         store.config_maps.insert(
             NamespacedName {
                 namespace: "ns-aud".into(),
                 name: "ca-p256".into(),
             },
-            crate::store::SecretState {
-                data: HashMap::from([("ca.crt".into(), p256_cert.clone())]),
-            },
+            crate::store::SecretState::from_config_map(HashMap::from([(
+                "ca.crt".into(),
+                p256_cert.clone(),
+            )])),
         );
         store.config_maps.insert(
             NamespacedName {
                 namespace: "ns-aud".into(),
                 name: "ca-mixed".into(),
             },
-            crate::store::SecretState {
-                data: HashMap::from([("ca.crt".into(), format!("{p256_cert}\n{p384_cert}"))]),
-            },
+            crate::store::SecretState::from_config_map(HashMap::from([(
+                "ca.crt".into(),
+                format!("{p256_cert}\n{p384_cert}"),
+            )])),
         );
 
         let tls_spec: crate::gateway_types::GatewayTLS = serde_json::from_value(json!({
@@ -8153,6 +8070,39 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             }
         ]))
         .unwrap();
+
+        // The policy judges the certificate even when the key does not match it.
+        store.secrets.insert(
+            NamespacedName {
+                namespace: "ns-aud".into(),
+                name: "sec-mismatched".into(),
+            },
+            crate::store::SecretState::from_secret(
+                HashMap::from([
+                    ("tls.crt".into(), p256_cert.clone()),
+                    ("tls.key".into(), p384_key.clone()),
+                ]),
+                None,
+            ),
+        );
+        let mut mismatched = listeners[0].clone();
+        mismatched.tls.as_mut().unwrap().certificate_refs[0].name = "sec-mismatched".into();
+        let (mismatched_state, _, _) = evaluate_gateway_with_policy(
+            "",
+            "ns-aud",
+            1,
+            class_enf,
+            true,
+            Some(&enf_policy),
+            &[mismatched],
+            &GatewayTlsState::default(),
+            None,
+            vec![],
+            &store,
+            &mut GatewayTlsPolicyAudit::default(),
+        );
+        assert!(mismatched_state.listeners[0].tls_cert_blocked);
+        assert!(!mismatched_state.listeners[0].resolved_refs);
 
         // 1. Enforce: listener sec-p256 -> tls_cert_blocked + ResolvedRefs=False + UnusedCertificateRefs warning;
         //    backend clientCertificateRef -> blocked; default ca-p256 -> Invalid + NoValidCACertificate;

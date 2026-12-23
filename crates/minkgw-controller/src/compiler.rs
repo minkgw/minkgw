@@ -312,34 +312,61 @@ fn retain_enforceable_listeners(
     });
 }
 
-/// The certificate and key of a listener's primary `certificateRefs` entry, if
-/// its owner (`owner_kind` in `owner_namespace`) may reference the Secret now.
-/// The stored listener state can predate a ReferenceGrant's removal.
-fn permitted_listener_cert(
-    store: &ConfigStore,
-    owner_kind: &str,
-    owner_namespace: &str,
-    listener: &crate::store::ListenerState,
-) -> Option<TlsCertRef> {
-    let (namespace, name) = listener.tls_cert_refs.first()?;
-    if !crate::reconcilers::is_reference_allowed(
-        &store.reference_grants,
-        owner_namespace,
-        owner_kind,
-        namespace,
-        "Secret",
-        Some(name),
-    ) {
-        return None;
+/// Server certificates resolved in one compilation. A listener and its
+/// TLSRoute entries share a single read of the Secret, so a rotation during the
+/// compilation cannot give them different revisions.
+struct ListenerCerts<'a> {
+    store: &'a ConfigStore,
+    /// By owner kind, owner namespace and Secret.
+    resolved: HashMap<(&'static str, String, NamespacedName), Option<TlsCertRef>>,
+}
+
+impl<'a> ListenerCerts<'a> {
+    fn new(store: &'a ConfigStore) -> Self {
+        Self {
+            store,
+            resolved: HashMap::new(),
+        }
     }
-    let secret = store.secrets.get(&NamespacedName {
-        namespace: namespace.clone(),
-        name: name.clone(),
-    })?;
-    Some(TlsCertRef {
-        cert_pem: secret.data.get("tls.crt")?.clone(),
-        key_pem: secret.data.get("tls.key")?.clone(),
-    })
+
+    /// The certificate and key of a listener's primary `certificateRefs` entry,
+    /// if its owner may reference the Secret now and the Secret holds a valid
+    /// pair. The stored listener state can predate both the removal of a
+    /// ReferenceGrant and a change to the Secret.
+    fn get(
+        &mut self,
+        owner_kind: &'static str,
+        owner_namespace: &str,
+        listener: &crate::store::ListenerState,
+    ) -> Option<TlsCertRef> {
+        let (namespace, name) = listener.tls_cert_refs.first()?;
+        let secret = NamespacedName {
+            namespace: namespace.clone(),
+            name: name.clone(),
+        };
+        let store = self.store;
+        self.resolved
+            .entry((owner_kind, owner_namespace.to_string(), secret))
+            .or_insert_with_key(|(_, _, secret)| {
+                if !crate::reconcilers::is_reference_allowed(
+                    &store.reference_grants,
+                    owner_namespace,
+                    owner_kind,
+                    &secret.namespace,
+                    "Secret",
+                    Some(&secret.name),
+                ) {
+                    return None;
+                }
+                let state = store.secrets.get(secret)?;
+                let (cert_pem, key_pem) = state.tls_pair().ok()?;
+                Some(TlsCertRef {
+                    cert_pem: cert_pem.to_string(),
+                    key_pem: key_pem.to_string(),
+                })
+            })
+            .clone()
+    }
 }
 
 /// Backend client certificates (`spec.tls.backend.clientCertificateRef`), one
@@ -550,6 +577,7 @@ pub fn compile_config_with_withheld(
                 .into_iter()
                 .map(move |l| (gw_owner.clone(), listener_owner.clone(), l))
         });
+    let mut listener_certs = ListenerCerts::new(store);
     for ((gw_ns, gw_name), (owner_kind, owner_ns), listener) in
         gateway_listener_iter.chain(listener_set_listener_iter)
     {
@@ -564,10 +592,12 @@ pub fn compile_config_with_withheld(
             if listener.accepted || has_fail_closed_auth {
                 // For HTTPS/TLS Terminate listeners, resolve cert data from Secrets
                 // unless active TLS policy enforce blocks the leaf/chain SPKI.
+                // A malformed pair is omitted without `tls_cert_blocked`: data
+                // planes reject the whole slice on that marker.
                 let tls_cert_ref = if !listener.tls_cert_blocked
                     && matches!(listener.protocol.as_str(), "HTTPS" | "TLS")
                 {
-                    permitted_listener_cert(store, owner_kind, &owner_ns, listener)
+                    listener_certs.get(owner_kind, &owner_ns, listener)
                 } else {
                     None
                 };
@@ -1311,7 +1341,8 @@ pub fn compile_config_with_withheld(
                 // For Terminate mode, resolve cert data from the listener's certificateRef Secret
                 let tls_cert_blocked = tls_mode == "Terminate" && listener.tls_cert_blocked;
                 let (cert_pem, key_pem) = if tls_mode == "Terminate" && !tls_cert_blocked {
-                    permitted_listener_cert(store, "Gateway", &gw.namespace, listener)
+                    listener_certs
+                        .get("Gateway", &gw.namespace, listener)
                         .map(|cert| (cert.cert_pem, cert.key_pem))
                         .unwrap_or_default()
                 } else {
@@ -6347,22 +6378,7 @@ mod tests {
                 namespace: "default".to_string(),
                 name: "my-tls-secret".to_string(),
             },
-            SecretState {
-                data: {
-                    let mut m = std::collections::HashMap::new();
-                    m.insert(
-                        "tls.crt".to_string(),
-                        "-----BEGIN CERTIFICATE-----\nFAKECERT\n-----END CERTIFICATE-----\n"
-                            .to_string(),
-                    );
-                    m.insert(
-                        "tls.key".to_string(),
-                        "-----BEGIN PRIVATE KEY-----\nFAKEKEY\n-----END PRIVATE KEY-----\n"
-                            .to_string(),
-                    );
-                    m
-                },
-            },
+            crate::test_support::server_pair_secret(),
         );
 
         // Create a gateway with an HTTPS listener referencing the secret
@@ -6410,14 +6426,8 @@ mod tests {
             .tls_cert_ref
             .as_ref()
             .expect("tls_cert_ref should be populated");
-        assert!(
-            tls_ref.cert_pem.contains("FAKECERT"),
-            "cert_pem should contain the certificate"
-        );
-        assert!(
-            tls_ref.key_pem.contains("FAKEKEY"),
-            "key_pem should contain the private key"
-        );
+        assert!(tls_ref.cert_pem == crate::reconcilers::gateway::tests::TEST_CERT_PEM);
+        assert!(tls_ref.key_pem == crate::reconcilers::gateway::tests::TEST_KEY_PEM);
     }
 
     #[test]
@@ -7260,12 +7270,7 @@ mod tests {
                 namespace: "default".to_string(),
                 name: "tls-secret".to_string(),
             },
-            crate::store::SecretState {
-                data: std::collections::HashMap::from([
-                    ("tls.crt".to_string(), "CERT-PEM-DATA".to_string()),
-                    ("tls.key".to_string(), "KEY-PEM-DATA".to_string()),
-                ]),
-            },
+            crate::test_support::server_pair_secret(),
         );
 
         // Add a gateway with a TLS Terminate listener on port 8443
@@ -7337,8 +7342,8 @@ mod tests {
         assert_eq!(config.tls_passthrough_routes.len(), 1);
         let tls = &config.tls_passthrough_routes[0];
         assert_eq!(tls.tls_mode, "Terminate");
-        assert_eq!(tls.cert_pem, "CERT-PEM-DATA");
-        assert_eq!(tls.key_pem, "KEY-PEM-DATA");
+        assert!(tls.cert_pem == crate::reconcilers::gateway::tests::TEST_CERT_PEM);
+        assert!(tls.key_pem == crate::reconcilers::gateway::tests::TEST_KEY_PEM);
         assert_eq!(tls.listener_port, 8443);
         assert_eq!(tls.backend_service, "backend-svc");
         assert_eq!(tls.backend_port, 9443);
@@ -7436,12 +7441,7 @@ mod tests {
                 namespace: "default".to_string(),
                 name: "tls-terminate-checks-certificate".to_string(),
             },
-            crate::store::SecretState {
-                data: std::collections::HashMap::from([
-                    ("tls.crt".to_string(), "TERMINATE-CERT-PEM".to_string()),
-                    ("tls.key".to_string(), "TERMINATE-KEY-PEM".to_string()),
-                ]),
-            },
+            crate::test_support::server_pair_secret(),
         );
 
         // Gateway with 2 TLS listeners on port 8883
@@ -7586,8 +7586,8 @@ mod tests {
         );
         let terminate_route = terminate_route.unwrap();
         assert_eq!(terminate_route.tls_mode, "Terminate");
-        assert_eq!(terminate_route.cert_pem, "TERMINATE-CERT-PEM");
-        assert_eq!(terminate_route.key_pem, "TERMINATE-KEY-PEM");
+        assert!(terminate_route.cert_pem == crate::reconcilers::gateway::tests::TEST_CERT_PEM);
+        assert!(terminate_route.key_pem == crate::reconcilers::gateway::tests::TEST_KEY_PEM);
         assert_eq!(terminate_route.listener_port, 8883);
         assert_eq!(terminate_route.backend_service, "tcp-backend");
         assert_eq!(terminate_route.backend_port, 3000);
@@ -8364,18 +8364,20 @@ mod tests {
                 namespace: "default".to_string(),
                 name: "default-ca".to_string(),
             },
-            crate::store::SecretState {
-                data: HashMap::from([("ca.crt".to_string(), "DEFAULT-CA-PEM".to_string())]),
-            },
+            crate::store::SecretState::from_config_map(HashMap::from([(
+                "ca.crt".to_string(),
+                "DEFAULT-CA-PEM".to_string(),
+            )])),
         );
         store.config_maps.insert(
             NamespacedName {
                 namespace: "default".to_string(),
                 name: "per-port-ca".to_string(),
             },
-            crate::store::SecretState {
-                data: HashMap::from([("ca.crt".to_string(), "PER-PORT-CA-PEM".to_string())]),
-            },
+            crate::store::SecretState::from_config_map(HashMap::from([(
+                "ca.crt".to_string(),
+                "PER-PORT-CA-PEM".to_string(),
+            )])),
         );
         store
     }
@@ -8511,15 +8513,9 @@ mod tests {
         let store = tls_gateway_store();
         let gw = key("default", "mtls-gw");
         let cert = key("default", "server-cert");
-        store.secrets.insert(
-            cert.clone(),
-            crate::store::SecretState {
-                data: HashMap::from([
-                    ("tls.crt".to_string(), "CERT".to_string()),
-                    ("tls.key".to_string(), "KEY".to_string()),
-                ]),
-            },
-        );
+        store
+            .secrets
+            .insert(cert.clone(), crate::test_support::server_pair_secret());
         let https = |name: &str, hostname| ListenerState {
             protocol: "HTTPS".to_string(),
             tls_cert_refs: vec![(cert.namespace.clone(), cert.name.clone())],
@@ -8657,9 +8653,10 @@ mod tests {
         let store = client_validation_store(ca.clone(), "AllowValidOnly");
         store.config_maps.insert(
             ca,
-            crate::store::SecretState {
-                data: HashMap::from([("ca.crt".to_string(), "SHARED-CA-PEM".to_string())]),
-            },
+            crate::store::SecretState::from_config_map(HashMap::from([(
+                "ca.crt".to_string(),
+                "SHARED-CA-PEM".to_string(),
+            )])),
         );
         let grant = |from_kind: &str, to_name: &str| {
             store.reference_grants.insert(
@@ -8767,8 +8764,8 @@ mod tests {
         };
         store.secrets.insert(
             secret_key.clone(),
-            SecretState {
-                data: HashMap::from([
+            SecretState::from_secret(
+                HashMap::from([
                     (
                         "tls.crt".to_string(),
                         gateway_tests::TEST_CERT_PEM.to_string(),
@@ -8778,7 +8775,8 @@ mod tests {
                         gateway_tests::TEST_KEY_PEM.to_string(),
                     ),
                 ]),
-            },
+                None,
+            ),
         );
         let grant_key = NamespacedName {
             namespace: "certs".to_string(),
@@ -8872,12 +8870,13 @@ mod tests {
                 namespace: "default".to_string(),
                 name: "client-cert".to_string(),
             },
-            crate::store::SecretState {
-                data: HashMap::from([
+            crate::store::SecretState::from_secret(
+                HashMap::from([
                     ("tls.crt".to_string(), "CLIENT-CERT".to_string()),
                     ("tls.key".to_string(), "CLIENT-KEY".to_string()),
                 ]),
-            },
+                None,
+            ),
         );
         store.gateway_tls.insert(
             NamespacedName {
@@ -8932,12 +8931,13 @@ mod tests {
                 namespace: "default".to_string(),
                 name: "client-cert".to_string(),
             },
-            crate::store::SecretState {
-                data: HashMap::from([
+            crate::store::SecretState::from_secret(
+                HashMap::from([
                     ("tls.crt".to_string(), "CLIENT-CERT-ROTATED".to_string()),
                     ("tls.key".to_string(), "CLIENT-KEY-ROTATED".to_string()),
                 ]),
-            },
+                None,
+            ),
         );
         let rotated = compile_config(&store);
         assert_ne!(config_fingerprint(&config), config_fingerprint(&rotated));
@@ -9115,12 +9115,13 @@ mod tests {
                     namespace: ns.into(),
                     name: "gw-cert".into(),
                 },
-                crate::store::SecretState {
-                    data: HashMap::from([
+                crate::store::SecretState::from_secret(
+                    HashMap::from([
                         ("tls.crt".into(), "GW-CERT".into()),
                         ("tls.key".into(), "GW-KEY".into()),
                     ]),
-                },
+                    None,
+                ),
             );
         };
         mk_tls_gw("default", "gw-shared");
@@ -11691,24 +11692,26 @@ mod tests {
                 namespace: "infra".into(),
                 name: "blocked-secret".into(),
             },
-            SecretState {
-                data: HashMap::from([
+            SecretState::from_secret(
+                HashMap::from([
                     ("tls.crt".to_string(), blocked_cert.clone()),
                     ("tls.key".to_string(), key_pem.clone()),
                 ]),
-            },
+                None,
+            ),
         );
         store.secrets.insert(
             NamespacedName {
                 namespace: "infra".into(),
                 name: "client-blocked".into(),
             },
-            SecretState {
-                data: HashMap::from([
+            SecretState::from_secret(
+                HashMap::from([
                     ("tls.crt".to_string(), blocked_cert),
                     ("tls.key".to_string(), key_pem),
                 ]),
-            },
+                None,
+            ),
         );
 
         let allowed_all = AllowedRoutesState {
@@ -11898,12 +11901,13 @@ mod tests {
                 namespace: lkg_ns.clone(),
                 name: crate::tls_policy::LKG_SECRET_NAME.into(),
             },
-            SecretState {
-                data: HashMap::from([(
+            SecretState::from_secret(
+                HashMap::from([(
                     crate::tls_policy::lkg_entry_key("hardened"),
                     serde_json::to_string(&lkg_rec).unwrap(),
                 )]),
-            },
+                None,
+            ),
         );
         assert!(crate::reconcilers::gateway_class::on_deleted(
             &store, "hardened", &lkg_ns
@@ -11992,9 +11996,10 @@ mod tests {
         // Deleted Unresolved class whose LKG Secret subsequently disappears continues withholding updates.
         store.secrets.insert(
             lkg_secret_key.clone(),
-            SecretState {
-                data: HashMap::from([("corrupt-deleted".into(), "{corrupt-json".into())]),
-            },
+            SecretState::from_secret(
+                HashMap::from([("corrupt-deleted".into(), "{corrupt-json".into())]),
+                None,
+            ),
         );
         crate::reconcilers::gateway_class::synthesize_deleted_class_lkg_states(
             &store,
@@ -12113,12 +12118,13 @@ mod tests {
             };
             store.secrets.insert(
                 key(namespace, name),
-                SecretState {
-                    data: HashMap::from([
+                SecretState::from_secret(
+                    HashMap::from([
                         ("tls.crt".to_string(), pair.cert.clone()),
                         ("tls.key".to_string(), pair.key.clone()),
                     ]),
-                },
+                    None,
+                ),
             );
             pair
         }
@@ -12342,6 +12348,26 @@ mod tests {
             let conditions = f.reconcile(secondary);
             f.assert_ref_not_permitted(&conditions);
             f.assert_denies_without_certificate();
+        }
+
+        /// A Secret rotated during a compilation cannot give a listener and its
+        /// TLSRoute entries different revisions.
+        #[test]
+        fn one_compilation_reads_each_certificate_once() {
+            let store = empty_store();
+            let first = insert_pair(&store, "infra", "cert");
+            let listener = ListenerState {
+                tls_cert_refs: vec![("infra".into(), "cert".into())],
+                ..make_listener_on_port("https", None, 443)
+            };
+            let mut certs = ListenerCerts::new(&store);
+            let mut get = || certs.get("Gateway", "infra", &listener).unwrap();
+            assert!(get().key_pem == first.key);
+
+            let second = insert_pair(&store, "infra", "cert");
+            assert!(get().cert_pem == first.cert && get().key_pem == first.key);
+            let next = ListenerCerts::new(&store).get("Gateway", "infra", &listener);
+            assert!(next.unwrap().key_pem == second.key);
         }
 
         #[test]

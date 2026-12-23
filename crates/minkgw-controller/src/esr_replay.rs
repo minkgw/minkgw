@@ -1497,21 +1497,17 @@ mod tests {
         let store_r = ConfigStore::new_for_model();
         store_m.secrets.insert(
             sec_key.clone(),
-            crate::store::SecretState {
-                data: std::collections::HashMap::from([(
-                    "tls.key".into(),
-                    model_sentinel.to_string(),
-                )]),
-            },
+            crate::store::SecretState::from_secret(
+                std::collections::HashMap::from([("tls.key".into(), model_sentinel.to_string())]),
+                None,
+            ),
         );
         store_r.secrets.insert(
             sec_key.clone(),
-            crate::store::SecretState {
-                data: std::collections::HashMap::from([(
-                    "tls.key".into(),
-                    model_sentinel.to_string(),
-                )]),
-            },
+            crate::store::SecretState::from_secret(
+                std::collections::HashMap::from([("tls.key".into(), model_sentinel.to_string())]),
+                None,
+            ),
         );
         store_m.namespace_labels.insert(
             "apps".into(),
@@ -1552,12 +1548,10 @@ mod tests {
         );
         store_r.secrets.insert(
             sec_key,
-            crate::store::SecretState {
-                data: std::collections::HashMap::from([(
-                    "tls.key".into(),
-                    real_sentinel.to_string(),
-                )]),
-            },
+            crate::store::SecretState::from_secret(
+                std::collections::HashMap::from([("tls.key".into(), real_sentinel.to_string())]),
+                None,
+            ),
         );
         let cp_m2 = ReplayCheckpoint {
             step_index: 0,
