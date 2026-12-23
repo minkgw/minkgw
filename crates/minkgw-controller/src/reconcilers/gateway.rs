@@ -924,16 +924,13 @@ pub(crate) fn evaluate_gateway_with_policy(
         // Frontend client certificate validation (spec.tls.frontend) applies to
         // HTTPS listeners: a per-port override or the default. An unusable CA
         // reference fails ResolvedRefs; no usable CA at all also rejects the
-        // listener with NoValidCACertificate.
+        // listener with NoValidCACertificate. This holds when ResolvedRefs has
+        // already failed for another reason, which is the one reported.
         let mut client_validation_message = String::new();
-        if resolved_refs && l.protocol == "HTTPS" {
-            match gateway_tls.frontend_validation_for_port(l.port) {
+        if l.protocol == "HTTPS" {
+            let ref_error = match gateway_tls.frontend_validation_for_port(l.port) {
                 Some(ClientValidationOutcome::Invalid { reason, message }) => {
-                    resolved_refs = false;
-                    resolved_refs_reason = reason.as_str();
-                    client_validation_message = message.clone();
-                    accepted = false;
-                    if port_unavailable.is_none()
+                    if accepted
                         && let Some(c) = conditions.iter_mut().find(|c| c.type_ == "Accepted")
                     {
                         *c = status::build_condition(
@@ -944,15 +941,19 @@ pub(crate) fn evaluate_gateway_with_policy(
                             generation,
                         );
                     }
+                    accepted = false;
+                    Some((reason, message))
                 }
-                Some(ClientValidationOutcome::Valid(v)) => {
-                    if let Some((reason, message)) = v.ref_error.as_ref() {
-                        resolved_refs = false;
-                        resolved_refs_reason = reason.as_str();
-                        client_validation_message = message.clone();
-                    }
-                }
-                None => {}
+                Some(ClientValidationOutcome::Valid(v)) => v
+                    .ref_error
+                    .as_ref()
+                    .map(|(reason, message)| (reason, message)),
+                None => None,
+            };
+            if resolved_refs && let Some((reason, message)) = ref_error {
+                resolved_refs = false;
+                resolved_refs_reason = reason.as_str();
+                client_validation_message = message.clone();
             }
         }
         if !client_validation_message.is_empty() {

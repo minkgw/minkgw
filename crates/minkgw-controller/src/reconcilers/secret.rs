@@ -83,9 +83,10 @@ pub fn reconcile_inner(secret: &Secret, store: &ConfigStore) -> Result<(), Recon
         }
         diff
     };
-    // Cloned so that no map shard stays locked while a new pair is validated.
-    let previous = store.secrets.get(&key).map(|s| s.value().clone());
-    let state = SecretState::from_secret(data, previous.as_ref());
+    // A statement of its own, so that the map guard is dropped before a new
+    // pair is validated.
+    let known = store.secrets.get(&key).and_then(|s| s.verdict_for(&data));
+    let state = SecretState::from_secret(data, known);
     let data_changed = store.insert_and_notify(&store.secrets, key.clone(), state);
     if invalid_changed && !data_changed {
         store.notify_change();

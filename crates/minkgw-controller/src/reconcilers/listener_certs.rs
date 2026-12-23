@@ -159,6 +159,7 @@ mod tests {
     struct Fixture {
         store: ConfigStore,
         refs: Value,
+        gateway_tls: GatewayTlsState,
     }
 
     impl Fixture {
@@ -218,6 +219,7 @@ mod tests {
             Self {
                 store,
                 refs: json!([{ "name": "shared", "namespace": "certs" }]),
+                gateway_tls: GatewayTlsState::default(),
             }
         }
 
@@ -259,12 +261,15 @@ mod tests {
                 1,
                 "minkgw",
                 &listeners,
-                &GatewayTlsState::default(),
+                &self.gateway_tls,
                 Some("All".into()),
                 vec![],
                 &self.store,
             );
             self.store.gateways.insert(key("infra", "gw"), gw);
+            self.store
+                .gateway_tls
+                .insert(key("infra", "gw"), self.gateway_tls.clone());
             let ls: ListenerSet = serde_json::from_value(json!({
                 "apiVersion": "gateway.networking.k8s.io/v1",
                 "kind": "ListenerSet",
@@ -480,6 +485,51 @@ mod tests {
         f.apply_secret(json!({ "stringData": { "tls.crt": TEST_CERT_PEM } }));
         f.assert_serves_nothing();
         assert_conditions(&f.reconcile_owners(), INVALID, "both required");
+    }
+
+    /// Without a usable client CA an HTTPS listener stays rejected, whatever
+    /// happens to its server key.
+    #[test]
+    fn missing_client_ca_rejects_listeners_whatever_the_server_key() {
+        let mut f = Fixture::new();
+        f.gateway_tls.frontend_default = Some(crate::store::ClientValidationOutcome::Invalid {
+            reason: "InvalidCACertificateRef".into(),
+            message: "client CA is gone".into(),
+        });
+        for (state, private_key) in [
+            ("valid", TEST_KEY_PEM),
+            ("mismatched", MISMATCHED_KEY_PEM),
+            ("repaired", TEST_KEY_PEM),
+        ] {
+            f.apply_pair(TEST_CERT_PEM, private_key);
+            for (name, conditions) in f.reconcile_owners() {
+                if name == "tls" {
+                    continue; // Client validation applies to HTTPS only.
+                }
+                let get = |type_: &str| conditions.iter().find(|c| c.type_ == type_).unwrap();
+                let accepted = get("Accepted");
+                assert_eq!(
+                    (accepted.status.as_str(), accepted.reason.as_str()),
+                    ("False", "NoValidCACertificate"),
+                    "{state}: {name}"
+                );
+                assert_eq!(get("ResolvedRefs").status, "False", "{state}: {name}");
+                assert_eq!(get("Programmed").status, "False", "{state}: {name}");
+                if name == "https" {
+                    let expected = if state == "mismatched" {
+                        "InvalidCertificateRef"
+                    } else {
+                        "InvalidCACertificateRef"
+                    };
+                    assert_eq!(get("ResolvedRefs").reason, expected, "{state}");
+                }
+            }
+            let config = compile_config(&f.store);
+            assert!(
+                config.listeners.iter().all(|l| l.protocol != "HTTPS"),
+                "{state}"
+            );
+        }
     }
 
     #[test]

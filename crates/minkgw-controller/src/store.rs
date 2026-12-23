@@ -3444,6 +3444,9 @@ macro_rules! impl_policy_state {
 
 impl_policy_state!(BackendTLSPolicyState);
 
+/// Whether a TLS pair can be served, or why not.
+pub type TlsVerdict = Result<(), String>;
+
 /// Data of a Secret or ConfigMap, with the verdict on the TLS pair it holds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SecretState {
@@ -3451,20 +3454,24 @@ pub struct SecretState {
     pub data: HashMap<String, String>,
     /// Structural and key check of `tls.crt`/`tls.key`, made when they were
     /// stored. `None` for a ConfigMap or without a complete pair.
-    tls_verdict: Option<Result<(), String>>,
+    tls_verdict: Option<TlsVerdict>,
 }
 
 impl SecretState {
-    /// State of a Secret. The TLS pair, if complete, is validated unless
-    /// `previous` holds the same one.
-    pub fn from_secret(data: HashMap<String, String>, previous: Option<&Self>) -> Self {
-        let tls_verdict = tls_pair_fields(&data).map(|pair| {
-            previous
-                .filter(|p| tls_pair_fields(&p.data) == Some(pair))
-                .and_then(|p| p.tls_verdict.clone())
-                .unwrap_or_else(|| crate::tls::validate_server_pair(pair.0, pair.1))
+    /// State of a Secret. The TLS pair, if complete, is validated unless its
+    /// verdict is `known` from [`Self::verdict_for`].
+    pub fn from_secret(data: HashMap<String, String>, known: Option<TlsVerdict>) -> Self {
+        let tls_verdict = tls_pair_fields(&data).map(|(cert, key)| {
+            known.unwrap_or_else(|| crate::tls::validate_server_pair(cert, key))
         });
         Self { data, tls_verdict }
+    }
+
+    /// The verdict stored here, if `data` holds the same TLS pair.
+    pub fn verdict_for(&self, data: &HashMap<String, String>) -> Option<TlsVerdict> {
+        (tls_pair_fields(&self.data) == tls_pair_fields(data))
+            .then(|| self.tls_verdict.clone())
+            .flatten()
     }
 
     /// State of a ConfigMap, which never supplies a private key.
