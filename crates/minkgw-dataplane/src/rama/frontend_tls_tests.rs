@@ -594,7 +594,8 @@ fn malformed(pair: &Issued) -> [(&'static str, Issued); 3] {
 /// certificate, marked by the controller or malformed on the wire, while
 /// `*.example.com` on the same port rotates its own. A is denied even to a
 /// client that trusts every certificate on the pod, B and plain HTTP are not
-/// disturbed, and A recovers.
+/// disturbed, and A recovers. Each fault is both the first config of a cold pod
+/// and one that follows a healthy config.
 #[tokio::test]
 async fn hostname_with_an_unusable_certificate_is_denied_until_repaired() {
     let (backend, hits) = backend("app").await;
@@ -626,32 +627,37 @@ async fn hostname_with_an_unusable_certificate_is_denied_until_repaired() {
         faults.push((fault, listener_a(Some(&pair))));
     }
 
-    let mut proxy = Proxy::start().await;
-    let trusting_all = client(&[&a.ca, &b.ca, &rotated.ca, &proxy.bootstrap_cert], None);
     let trusting_a = client(&[&a.ca], None);
     let trusting_rotated = client(&[&rotated.ca], None);
-    // The first faulty slice is also the first this pod gets; every later one
-    // follows a healthy slice.
     for (fault, faulty) in faults {
-        for a_first in [true, false] {
+        for (a_first, warm) in [(true, false), (false, false), (true, true), (false, true)] {
+            let case = format!("{fault}, A first: {a_first}, warm: {warm}");
+            let mut proxy = Proxy::start().await;
+            let trusting_all = client(&[&a.ca, &b.ca, &rotated.ca, &proxy.bootstrap_cert], None);
+            let healthy = || slice(listener_a(Some(&a)), &b, a_first);
+            if warm {
+                proxy.install(healthy());
+                assert_ok(proxy.get(port, &trusting_a, "a.example.com").await, &case);
+            }
+
             proxy.install(slice(faulty.clone(), &rotated, a_first));
             let before = hits.load(Ordering::SeqCst);
             let tcp = proxy.connect(port).await;
             let denied = proxy.handshake(tcp, &trusting_all, "a.example.com").await;
-            let error = denied.err().unwrap_or_else(|| panic!("{fault}: A served"));
-            assert!(is_access_denied(&error), "{fault}: {error}");
-            assert_eq!(hits.load(Ordering::SeqCst), before, "{fault}");
+            let error = denied.err().unwrap_or_else(|| panic!("{case}: A served"));
+            assert!(is_access_denied(&error), "{case}: {error}");
+            assert_eq!(hits.load(Ordering::SeqCst), before, "{case}");
             assert_ok(
                 proxy.get(port, &trusting_rotated, "b.example.com").await,
-                fault,
+                &case,
             );
-            assert_ok(proxy.get_plain(http_port, "plain.test").await, fault);
-            assert_eq!(hits.load(Ordering::SeqCst), before + 2, "{fault}: B, HTTP");
+            assert_ok(proxy.get_plain(http_port, "plain.test").await, &case);
+            assert_eq!(hits.load(Ordering::SeqCst), before + 2, "{case}: B, HTTP");
 
-            proxy.install(slice(listener_a(Some(&a)), &b, a_first));
-            assert_ok(proxy.get(port, &trusting_a, "a.example.com").await, fault);
-            assert_ok(proxy.get_plain(http_port, "plain.test").await, fault);
-            assert_eq!(hits.load(Ordering::SeqCst), before + 4, "{fault}: A, HTTP");
+            proxy.install(healthy());
+            assert_ok(proxy.get(port, &trusting_a, "a.example.com").await, &case);
+            assert_ok(proxy.get_plain(http_port, "plain.test").await, &case);
+            assert_eq!(hits.load(Ordering::SeqCst), before + 4, "{case}: A, HTTP");
         }
     }
 }

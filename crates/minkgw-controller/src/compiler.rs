@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(test)]
@@ -460,32 +460,45 @@ struct Parents {
 }
 
 impl Parents {
-    /// A ListenerSet's listeners take their client validation from the
-    /// Gateway, so both are read again if a Gateway's `spec.tls` changed before
-    /// the ListenerSets were read. `between` runs after the Gateways are read
-    /// and before the ListenerSets are, where tests change the store.
+    /// A ListenerSet's listeners take their client validation from its Gateway,
+    /// so each Gateway that has ListenerSets is read again together with them,
+    /// under a read guard that keeps it from changing. One pass, however often
+    /// the store changes. Like the ListenerSet reconciler, it locks `gateways`
+    /// before `listener_sets`; the reverse could deadlock.
+    ///
+    /// `between` runs before each of the later reads, with no guard held; tests
+    /// change the store there.
     fn snapshot(store: &ConfigStore, mut between: impl FnMut()) -> Self {
-        loop {
-            let gateways: Vec<(NamespacedName, GatewayState)> = store
-                .gateways
-                .iter()
-                .map(|e| (e.key().clone(), e.value().clone()))
-                .collect();
+        let mut gateways: BTreeMap<NamespacedName, GatewayState> = store
+            .gateways
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect();
+        between();
+        let mut sets_by_parent: BTreeMap<NamespacedName, Vec<NamespacedName>> = BTreeMap::new();
+        for entry in store.listener_sets.iter() {
+            sets_by_parent
+                .entry(entry.value().parent_gateway.clone())
+                .or_default()
+                .push(entry.key().clone());
+        }
+        let mut listener_sets = Vec::new();
+        for (parent, mut sets) in sets_by_parent {
+            sets.sort();
             between();
-            let listener_sets = store
-                .listener_sets
-                .iter()
-                .map(|e| (e.key().clone(), e.value().clone()))
-                .collect();
-            let current = gateways
-                .iter()
-                .all(|(key, gw)| store.gateways.get(key).is_none_or(|now| now.tls == gw.tls));
-            if current {
-                return Self {
-                    gateways,
-                    listener_sets,
-                };
-            }
+            let gateway = store.gateways.get(&parent);
+            listener_sets.extend(sets.into_iter().filter_map(|key| {
+                let set = store.listener_sets.get(&key)?.clone();
+                (set.parent_gateway == parent).then_some((key, set))
+            }));
+            match gateway {
+                Some(gateway) => gateways.insert(parent, gateway.clone()),
+                None => gateways.remove(&parent),
+            };
+        }
+        Self {
+            gateways: gateways.into_iter().collect(),
+            listener_sets,
         }
     }
 }
@@ -8938,6 +8951,78 @@ mod tests {
             store.listener_sets.insert(set.clone(), added_set.clone());
         });
         assert_eq!(cas_on_443(&store, parents), [Some(1); 2]);
+    }
+
+    /// A Gateway whose `spec.tls` never stops changing does not hold up the
+    /// others.
+    #[test]
+    fn test_compile_finishes_while_a_client_validation_policy_keeps_changing() {
+        let gw = key("default", "mtls-gw");
+        let store = client_validation_store(key("default", "default-ca"), "AllowValidOnly");
+        let strict = store.gateway_tls_state(&gw);
+        setup_gateway_with_listeners(
+            &store,
+            "other",
+            "plain-gw",
+            vec![make_listener_on_port("new", None, 8080)],
+        );
+
+        let mut calls = 0;
+        let parents = Parents::snapshot(&store, || {
+            calls += 1;
+            assert!(calls <= 10, "the snapshot starts over on every change");
+            let policy = if calls % 2 == 1 {
+                Default::default()
+            } else {
+                strict.clone()
+            };
+            store.set_gateway_tls(&gw, policy);
+        });
+        let (config, _) = compile_parents(&store, parents);
+        assert!(
+            config
+                .listeners
+                .iter()
+                .any(|l| l.gateway_name == "plain-gw" && l.port == 8080),
+            "the other Gateway's update"
+        );
+        let on_443: Vec<_> = config.listeners.iter().filter(|l| l.port == 443).collect();
+        assert_eq!(on_443.len(), 2);
+        assert_eq!(on_443[0].client_validation, on_443[1].client_validation);
+    }
+
+    /// The ListenerSet is only ever stored while its Gateway has the policy.
+    /// The writers take the same locks as the reconcilers.
+    #[test]
+    fn test_snapshot_never_pairs_a_listener_set_with_a_gateway_without_its_policy() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let gw = key("default", "mtls-gw");
+        let set = key("default", "extra");
+        let store = client_validation_store(key("default", "default-ca"), "AllowValidOnly");
+        let strict = store.gateways.get(&gw).unwrap().clone();
+        let open = GatewayState {
+            tls: Default::default(),
+            ..strict.clone()
+        };
+        let extra = store.listener_sets.get(&set).unwrap().clone();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    store.remove_and_notify(&store.listener_sets, &set);
+                    store.insert_and_notify(&store.gateways, gw.clone(), open.clone());
+                    store.insert_and_notify(&store.gateways, gw.clone(), strict.clone());
+                    store.insert_and_notify(&store.listener_sets, set.clone(), extra.clone());
+                }
+            });
+            let unprotected = (0..20_000).any(|_| {
+                let parents = Parents::snapshot(&store, || {});
+                !parents.listener_sets.is_empty() && parents.gateways[0].1.tls != strict.tls
+            });
+            done.store(true, Ordering::Relaxed);
+            assert!(!unprotected);
+        });
     }
 
     /// The compiler can run after a ReferenceGrant is revoked but before the
