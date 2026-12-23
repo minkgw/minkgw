@@ -586,7 +586,7 @@ The HTTP/1 idle pool is not covered: it is private to the `minkgw-dataplane` bin
 
 **Accepting a regression.** Add an entry with the new limit and the reason to [`scripts/ci/perf-gate.toml`](../scripts/ci/perf-gate.toml) in the same pull request, where reviewers see it. The entry counts only in the change that adds or edits it.
 
-**Running it locally.** `make perf-gate` compares the working tree with its merge base on `main`. The gate cannot see several increases below 5% add up, so at the end of each phase also compare with a commit from before the phase using `make perf-gate PERF_BASE=<commit>`. A commit older than the gate has no benches of its own, so this works for it only if the current ones build against it.
+**Running it locally.** `make perf-gate` compares the working tree with its merge base on `main`. The gate cannot see several increases below 5% add up, so at the end of each phase also compare with a commit from before the phase using `make perf-gate PERF_BASE=<commit>`. That comparison ignores accepted regressions, because each is accepted relative to its own parent, so check its failures against the reasons in the file's history. A commit older than the gate has no benches of its own, so this works for it only if the current ones build against it.
 
 ## 8. Decisions for review
 

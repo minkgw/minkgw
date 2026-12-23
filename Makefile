@@ -218,7 +218,8 @@ ext-authz-e2e:
 ha-dataplane-e2e:
 	$(PYTHON) -W error tests/e2e/ha_dataplane_smoke.py --verbose --cleanup
 
-# Instruction counts of the hot paths compared with PERF_BASE (default: the
-# merge base with origin/main), as in CI. Needs valgrind, so Linux only.
+# Instruction counts of the hot paths compared with the merge base with
+# origin/main, as in CI, or with an older commit PERF_BASE, for which accepted
+# regressions do not count. Needs valgrind, so Linux only.
 perf-gate:
-	$(PYTHON) scripts/ci/perf-gate.py $(if $(PERF_BASE),--base $(PERF_BASE))
+	$(PYTHON) scripts/ci/perf-gate.py $(if $(PERF_BASE),--since $(PERF_BASE))

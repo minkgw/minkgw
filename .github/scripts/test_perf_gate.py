@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline unit tests for the performance gate, scripts/ci/perf-gate.py."""
 
+import fcntl
 import importlib.util
 import os
 import pathlib
@@ -207,15 +208,26 @@ class EndToEndTests(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "commit")
 
-    def run_gate(self) -> subprocess.CompletedProcess[str]:
+    def start_gate(self, *args: str) -> subprocess.Popen[str]:
         env = {k: v for k, v in os.environ.items() if k not in ("CARGO_TARGET_DIR", "GITHUB_STEP_SUMMARY")}
         env["PATH"] = f"{self.bin}{os.pathsep}{env['PATH']}"
-        proc = subprocess.run(
-            [sys.executable, "scripts/ci/perf-gate.py", "--base", "HEAD"],
-            cwd=self.repo, env=env, text=True, capture_output=True, check=False,
+        return subprocess.Popen(
+            [sys.executable, "scripts/ci/perf-gate.py", *(args or ("--base", "HEAD"))],
+            cwd=self.repo, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
-        self.assertEqual(len(self.git("worktree", "list").splitlines()), 1, "the base worktree is removed")
-        return proc
+
+    def run_gate(self, *args: str) -> subprocess.CompletedProcess[str]:
+        worktrees = self.git("worktree", "list")
+        gate_run = self.start_gate(*args)
+        stdout, stderr = gate_run.communicate()
+        self.assertEqual(self.git("worktree", "list"), worktrees, "only the run's own worktree is removed")
+        return subprocess.CompletedProcess(gate_run.args, gate_run.returncode, stdout, stderr)
+
+    def accept(self, *entries: tuple[int, str]) -> None:
+        self.write(gate.CONFIG, "max_increase_percent = 5\n" + "".join(
+            f"[[accepted]]\nscenario = 'plan'\nmax_increase_percent = {limit}\nreason = '{reason}'\n"
+            for limit, reason in entries
+        ))
 
     def test_unchanged_passes_and_a_regression_fails(self) -> None:
         proc = self.run_gate()
@@ -233,6 +245,55 @@ class EndToEndTests(unittest.TestCase):
         self.commit()
         self.counts("minkgw-dataplane-core", "plan 1210")
         self.assertEqual(self.run_gate().returncode, 1)
+
+    def test_accepted_regressions_do_not_apply_to_a_comparison_over_several_changes(self) -> None:
+        phase_start = self.git("rev-parse", "HEAD").strip()
+        self.counts("minkgw-dataplane-core", "plan 1100")
+        self.accept((12, "first"))
+        self.commit()
+        self.counts("minkgw-dataplane-core", "plan 1120")
+        self.assertEqual(self.run_gate().returncode, 0, "within the limit of this change")
+        proc = self.run_gate("--since", phase_start)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("| `plan` | 1,000 | 1,120 | +12.00% | **regressed**, limit +5% |", proc.stdout)
+
+    def test_a_history_with_two_entries_for_a_scenario_can_be_compared(self) -> None:
+        phase_start = self.git("rev-parse", "HEAD").strip()
+        self.counts("minkgw-dataplane-core", "plan 1100")
+        self.accept((12, "first"))
+        self.commit()
+        self.counts("minkgw-dataplane-core", "plan 1210")
+        self.accept((12, "first"), (12, "second"))
+        self.assertEqual(self.run_gate().returncode, 0, "the second entry accepts this change")
+        self.commit()
+        proc = self.run_gate("--since", phase_start)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("+21.00% | **regressed**", proc.stdout)
+        self.counts("minkgw-dataplane-core", "plan 1010")
+        proc = self.run_gate("--since", phase_start)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_a_worktree_the_run_did_not_create_survives(self) -> None:
+        other = self.repo / "target" / "perf-gate-base"
+        self.git("worktree", "add", "-q", "--detach", str(other))
+        (other / "unsaved").write_text("work\n", encoding="utf-8")
+        self.assertEqual(self.run_gate().returncode, 0)
+        self.assertEqual((other / "unsaved").read_text(encoding="utf-8"), "work\n")
+
+    def test_runs_sharing_a_target_directory_take_turns(self) -> None:
+        lock_path = self.repo / "target" / "perf-gate.lock"
+        lock_path.parent.mkdir()
+        with open(lock_path, "w", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            runs = [self.start_gate(), self.start_gate()]
+            waiting = [run.stderr.readline() for run in runs]
+            self.assertEqual([run.poll() for run in runs], [None, None])
+        for run, message in zip(runs, waiting):
+            stdout, stderr = run.communicate()
+            self.assertIn("waiting", message)
+            self.assertEqual(run.returncode, 0, stdout + stderr)
+        self.assertEqual(len(self.git("worktree", "list").splitlines()), 1)
+        self.assertEqual([p.name for p in lock_path.parent.iterdir()], ["perf-gate.lock"])
 
     def test_a_base_without_benches_is_measured_with_the_benches_of_the_change(self) -> None:
         for package, files in gate.BENCHES.items():
@@ -260,7 +321,7 @@ class EndToEndTests(unittest.TestCase):
         (self.repo / "broken").unlink()
         proc = self.run_gate()
         self.assertEqual(proc.returncode, 2)
-        self.assertIn("perf-gate-base", proc.stderr)
+        self.assertRegex(proc.stderr, r"do not build in \S+/target/perf-gate-\S+/base\n")
 
     def test_a_scenario_that_crashes_fails(self) -> None:
         self.counts("minkgw-dataplane-core", "plan crash")
@@ -291,7 +352,7 @@ class WiringTests(unittest.TestCase):
 
     def test_make_target(self) -> None:
         makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
-        self.assertRegex(makefile, r"(?m)^perf-gate:\n\t\$\(PYTHON\) scripts/ci/perf-gate\.py")
+        self.assertRegex(makefile, r"(?m)^perf-gate:\n\t\$\(PYTHON\) scripts/ci/perf-gate\.py \$\(if \$\(PERF_BASE\),--since ")
 
 
 if __name__ == "__main__":

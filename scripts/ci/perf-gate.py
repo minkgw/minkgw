@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Fail when a change makes a hot path execute more instructions.
 
-    scripts/ci/perf-gate.py [--base REV]
+    scripts/ci/perf-gate.py [--base REV | --since REV]
 
 Builds the `perf_gate` benches of the working tree and of REV (default: the
 merge base with origin/main), counts the instructions of every scenario under
 callgrind and compares them. Limits and accepted regressions are in
 perf-gate.toml next to this script.
+
+`--base` checks one change against its parent. `--since` compares over several
+changes, for example a whole phase, and ignores accepted regressions, because
+each is accepted relative to its own parent.
 
 Each side runs its own version of the benches, so a scenario stays comparable
 when the API it calls changes. A scenario only the working tree has is
@@ -19,6 +23,8 @@ scenario regressed, and 2 when the comparison could not be made.
 """
 
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import pathlib
@@ -29,7 +35,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
@@ -290,27 +296,46 @@ def base_config(sha: str) -> list[Accepted]:
     return parse_config(_git("show", f"{sha}:{CONFIG}"))[1]
 
 
-def run_gate(base: str | None) -> bool:
-    base = base or _git("merge-base", "origin/main", "HEAD").strip()
+@contextlib.contextmanager
+def exclusive(target_dir: pathlib.Path) -> Iterator[None]:
+    """Let one run at a time build into `target_dir` and measure the result."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    with open(target_dir / "perf-gate.lock", "w", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"perf-gate: waiting for another run that uses {target_dir}", file=sys.stderr, flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+@contextlib.contextmanager
+def checkout(sha: str, parent: pathlib.Path) -> Iterator[pathlib.Path]:
+    """A temporary worktree of commit `sha` in a new directory in `parent`."""
+    with tempfile.TemporaryDirectory(prefix="perf-gate-", dir=parent) as tmp:
+        tree = pathlib.Path(tmp, "base")
+        _git("worktree", "add", "--detach", str(tree), sha)
+        try:
+            yield tree
+        finally:
+            _git("worktree", "remove", "--force", str(tree))
+
+
+def run_gate(base: str | None, since: str | None) -> bool:
+    base = since or base or _git("merge-base", "origin/main", "HEAD").strip()
     sha = _git("rev-parse", "--verify", f"{base}^{{commit}}").strip()
     limit, head_accepted = parse_config((REPO_ROOT / CONFIG).read_text(encoding="utf-8"))
-    accepted = new_accepted(head_accepted, base_config(sha))
+    # An accepted limit is relative to the parent of the change that added it.
+    accepted = {} if since else new_accepted(head_accepted, base_config(sha))
 
     target_dir = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", "target"))
     target_dir = (REPO_ROOT / target_dir).resolve()
-    # First, because this side is the more likely one not to build.
-    head_counts = measure(build(REPO_ROOT, target_dir))
-
-    # A run that was killed leaves its worktree behind.
-    base_tree = target_dir / "perf-gate-base"
-    if base_tree.exists():
-        _git("worktree", "remove", "--force", str(base_tree))
-    _git("worktree", "add", "--detach", str(base_tree), sha)
-    try:
-        added = add_missing_benches(base_tree, REPO_ROOT)
-        base_counts = measure(build(base_tree, target_dir))
-    finally:
-        _git("worktree", "remove", "--force", str(base_tree))
+    with exclusive(target_dir):
+        # First, because this side is the more likely one not to build.
+        head_counts = measure(build(REPO_ROOT, target_dir))
+        with checkout(sha, target_dir) as base_tree:
+            added = add_missing_benches(base_tree, REPO_ROOT)
+            base_counts = measure(build(base_tree, target_dir))
     rows = compare(base_counts, head_counts, limit, accepted)
 
     report = render(rows, sha[:12])
@@ -325,10 +350,16 @@ def run_gate(base: str | None) -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Compare instruction counts with a base commit.")
-    parser.add_argument("--base", help="commit to compare with (default: merge base with origin/main)")
+    revision = parser.add_mutually_exclusive_group()
+    revision.add_argument(
+        "--base", help="parent commit of the change to check (default: merge base with origin/main)"
+    )
+    revision.add_argument(
+        "--since", help="older commit to compare with; accepted regressions do not apply"
+    )
     args = parser.parse_args()
     try:
-        return 0 if run_gate(args.base) else 1
+        return 0 if run_gate(args.base, args.since) else 1
     except GateError as err:
         print(f"perf-gate: {err}", file=sys.stderr)
         return 2
