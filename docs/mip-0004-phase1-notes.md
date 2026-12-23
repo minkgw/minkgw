@@ -8,8 +8,9 @@ Restart-survival notes for Phase 1 of `docs/mip-0004-dp-verification.md`.
 - PR branches are named `claude/<task-id>-<short-description>` (user
   instruction), with task ids `mip-0004-p<phase><letter>`, for example
   `claude/mip-0004-p1a-listener-retry`. Independent PRs may be open in parallel.
-- External reviewers post on the PR ("Astra reviewed <sha>", "Claude reviewed
-  <sha>"). Merge only when they say LGTM for the current head and CI is green.
+- Merge rule (user, 2026-12-23): squash-merge when the external review (Astra)
+  and the internal Opus reviewer both say LGTM and CI is green. Claude reviews
+  are not required.
 - Toolchain in a fresh sandbox:
   `rustup toolchain install 1.100.1 --component clippy,rustfmt` and
   `apt-get install -y protobuf-compiler`; run cargo as `cargo +1.100.1`.
@@ -50,20 +51,12 @@ Restart-survival notes for Phase 1 of `docs/mip-0004-dp-verification.md`.
 
 ## Status across phases (2026-12-23)
 
-| PR | Branch | State |
-|---|---|---|
-| #78 | `claude/mip-0004-p1a-listener-retry` | Astra clean, CI green |
-| #79 | `claude/mip-0004-p1b-model-check` | Astra clean, CI green |
-| #80 | `claude/mip-0004-p2a-cert-grant` (#77) | Astra clean, CI green |
-| #81 | `claude/mip-0004-p2b-backend-cert-grant` | Astra clean, CI green |
-| #83 | `claude/mip-0004-p2c-tls-table` (#76) | awaiting reviews |
-| not opened | `claude/mip-0004-p1c-listener-model` | open after #78 and #79 merge |
-
-- Open question to the user: whether Astra's review alone is enough to merge,
-  since no Claude review has arrived. Do not merge before an answer or a
-  Claude LGTM.
-- Expect `CHANGELOG.md` conflicts between #80, #81 and #83.
-- PR #82 is not part of this work.
+- Merged: #79 (model check library), #81 (backend certificate grant).
+- Open: #78 (1a) and #80 (2a, #77) waiting on CI after merging main; #83 (2c,
+  #76) needs main merged once #78 and #80 are in.
+- Then open the PR for `claude/mip-0004-p1c-listener-model`.
+- Benchmark gate (user request): `claude/mip-0004-p1d-bench-gate`, coding.
+- Expect `CHANGELOG.md` conflicts. PR #82 is not part of this work.
 - Phase 2 left: reserved ports; Secret validation and ListenerSet Secret events
   (include `certificateRefs[].group/kind` in the ListenerSet reconciler);
   malformed-certificate denial; schema 5 empty client CA list (replaces the
