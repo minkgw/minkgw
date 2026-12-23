@@ -173,7 +173,7 @@ make build      # images
 make deploy     # Gateway API CRDs, image import, helm install (ClusterIP Services, one pod per Gateway)
 ```
 
-The workspace contains four crates:
+The workspace contains five crates:
 
 | Crate | Path | Description |
 |-------|------|-------------|
@@ -181,6 +181,7 @@ The workspace contains four crates:
 | `minkgw-dataplane-core` | `crates/minkgw-dataplane-core` | Network-stack-independent data plane: config receiver, route matching, endpoint pools, TLS material, SNI mux, L4/UDP proxies, OTLP tracing, metrics |
 | `minkgw-dataplane` | `crates/minkgw-dataplane` | The data plane binary: the core served on Rama |
 | `minkgw-types` | `crates/minkgw-types` | Protobuf-generated types shared between controller and dataplane |
+| `minkgw-model-check` | `crates/minkgw-model-check` | Test-only graph checks shared by the bounded model checkers |
 
 Release builds use `opt-level = 3`, fat LTO, single codegen unit, and `panic = abort`.
 

@@ -3933,14 +3933,12 @@ mod tests {
 
     #[tokio::test]
     async fn pre_routing_passes_verified_mtls_client_cert_and_omits_for_plain_tls() {
-        use minkgw_dataplane_core::bootstrap::FrontendTls;
+        use super::super::frontend_tls_tests::{accepted_on_443, tls_table_443};
         use minkgw_dataplane_core::ext_authz::{ExternalAuthFilter, url_encode_cert_der_as_pem};
         use minkgw_dataplane_core::outlier::{OutlierConfig, Outliers};
         use minkgw_dataplane_core::pool::Pool;
         use minkgw_dataplane_core::router::{HostRoutes, ListenerBucket, ProxySnapshot};
-        use minkgw_dataplane_core::tls::{
-            PortServerConfigs, ReloadableCertResolver, crypto_provider,
-        };
+        use minkgw_dataplane_core::tls::{PortServerConfigs, crypto_provider};
         use minkgw_types::proto::envoy::service::auth::v3::{
             CheckResponse, OkHttpResponse, check_response::HttpResponse,
         };
@@ -3948,11 +3946,7 @@ mod tests {
         use rama::Service;
         use rama::http::server::HttpServer;
         use rama::rt::Executor;
-        use rama::tcp::TcpStream;
         use rustls::RootCertStore;
-        use rustls::crypto::aws_lc_rs::sign::any_supported_type;
-        use rustls::server::WebPkiClientVerifier;
-        use rustls::sign::CertifiedKey;
         use rustls_pki_types::pem::PemObject;
         use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3967,8 +3961,6 @@ mod tests {
             CertificateDer::pem_slice_iter(srv_pem.as_bytes())
                 .map(|c| c.unwrap())
                 .collect();
-        let srv_key: PrivateKeyDer<'static> =
-            PrivateKeyDer::from_pem_slice(srv_key_pem.as_bytes()).unwrap();
 
         let mut ca_params = rcgen::CertificateParams::default();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -4013,16 +4005,7 @@ mod tests {
         let (backend_addr, backend_hits, _) = spawn_http_capture_backend().await;
 
         let make_tls_server_and_run =
-            |server_cfg: Arc<rustls::ServerConfig>,
-             port_for_snapshot: u16,
-             proxy_snap: ProxySnapshot| {
-                let resolver_key =
-                    CertifiedKey::new(srv_chain.clone(), any_supported_type(&srv_key).unwrap());
-                let frontend_tls = Arc::new(FrontendTls {
-                    resolver: Arc::new(ReloadableCertResolver::new(resolver_key)),
-                    server_config: server_cfg,
-                    port_configs: Arc::new(PortServerConfigs::default()),
-                });
+            |tls_table: Arc<PortServerConfigs>, proxy_snap: ProxySnapshot| {
                 let slot = SnapshotSlot::default();
                 slot.store(Arc::new(proxy_snap));
                 let proxy = Arc::new(ProxyService::new(
@@ -4032,9 +4015,7 @@ mod tests {
                     Upstream::new(Executor::default()),
                 ));
                 let http = HttpServer::auto(Executor::default()).service(proxy);
-                let acceptor =
-                    Arc::new(super::super::tls::PortTlsAcceptor::new(frontend_tls, http));
-                let _ = port_for_snapshot;
+                let acceptor = Arc::new(super::super::tls::PortTlsAcceptor::new(tls_table, http));
                 async move {
                     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                     let addr = listener.local_addr().unwrap();
@@ -4045,7 +4026,7 @@ mod tests {
                             };
                             let svc = Arc::clone(&acceptor);
                             tokio::spawn(async move {
-                                let _ = svc.serve(TcpStream::new(stream)).await;
+                                let _ = svc.serve(accepted_on_443(stream)).await;
                             });
                         }
                     });
@@ -4080,8 +4061,6 @@ mod tests {
                 }]),
             };
             let mut snap = ProxySnapshot::default();
-            // Listener TcpStream in test without SocketInfo defaults local_port=80; also register 443.
-            snap.listeners_by_port.insert(80, vec![make_bucket()]);
             snap.listeners_by_port.insert(443, vec![make_bucket()]);
             snap.namespaced_lbs.insert(
                 (Arc::from("auth-ns"), Arc::from("bridge"), 9001),
@@ -4094,36 +4073,11 @@ mod tests {
             snap
         };
 
-        let mut client_ca_roots = RootCertStore::empty();
-        client_ca_roots.add(ca_cert.der().clone()).unwrap();
-        let client_verifier = WebPkiClientVerifier::builder_with_provider(
-            Arc::new(client_ca_roots),
-            crypto_provider(),
-        )
-        .build()
-        .unwrap();
-        let server_builder = || {
-            rustls::ServerConfig::builder_with_provider(crypto_provider())
-                .with_safe_default_protocol_versions()
-                .unwrap()
-        };
-        let mtls_server_cfg = Arc::new(
-            server_builder()
-                .with_client_cert_verifier(client_verifier)
-                .with_single_cert(srv_chain.clone(), srv_key.clone_key())
-                .unwrap(),
-        );
-        let plain_server_cfg = Arc::new(
-            server_builder()
-                .with_no_client_auth()
-                .with_single_cert(srv_chain.clone(), srv_key.clone_key())
-                .unwrap(),
-        );
-
-        let mtls_addr =
-            make_tls_server_and_run(mtls_server_cfg, 443, build_snap(backend_addr.port())).await;
+        let mtls_table = tls_table_443((&srv_pem, &srv_key_pem), Some(&ca_cert.pem()));
+        let plain_table = tls_table_443((&srv_pem, &srv_key_pem), None);
+        let mtls_addr = make_tls_server_and_run(mtls_table, build_snap(backend_addr.port())).await;
         let plain_addr =
-            make_tls_server_and_run(plain_server_cfg, 443, build_snap(backend_addr.port())).await;
+            make_tls_server_and_run(plain_table, build_snap(backend_addr.port())).await;
 
         let mut srv_roots = RootCertStore::empty();
         for c in &srv_chain {

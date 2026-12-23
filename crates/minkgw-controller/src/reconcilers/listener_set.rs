@@ -12,7 +12,7 @@
 //! parent refs with kind=ListenerSet.
 
 use crate::gateway_types::ListenerSet;
-use crate::reconcilers::{ReconcileContext, ReconcileError};
+use crate::reconcilers::{ReconcileContext, ReconcileError, is_reference_allowed};
 use crate::status;
 use crate::store::{
     AllowedRoutesState, ConfigStore, Event, ListenerSetState, ListenerState, NamespacedName,
@@ -194,6 +194,7 @@ pub fn evaluate_listener_set_with_audit(
 
     for l in &ls.spec.listeners {
         let protocol_supported = matches!(l.protocol.as_str(), "HTTP" | "HTTPS" | "TLS" | "TCP");
+        let port_unavailable = super::port_unavailable_message(l.port);
         let hostname_key = l.hostname.clone().unwrap_or_default();
         let hostname_conflicted = hostname_claims.contains(&(l.port, hostname_key.clone()));
         let protocol_conflicted = protocol_claims
@@ -291,21 +292,30 @@ pub fn evaluate_listener_set_with_audit(
             None
         };
 
+        // Keep only the permitted references before the first forbidden one:
+        // dropping just the forbidden ones would promote a later reference to
+        // primary.
         let tls_cert_refs: Vec<(String, String)> = l
             .tls
-            .as_ref()
-            .map(|t| {
-                t.certificate_refs
-                    .iter()
-                    .map(|r| {
-                        (
-                            r.namespace.clone().unwrap_or_else(|| namespace.clone()),
-                            r.name.clone(),
-                        )
-                    })
-                    .collect()
+            .iter()
+            .flat_map(|t| t.certificate_refs.iter())
+            .map(|r| {
+                (
+                    r.namespace.clone().unwrap_or_else(|| namespace.clone()),
+                    r.name.clone(),
+                )
             })
-            .unwrap_or_default();
+            .take_while(|(cert_ns, cert_name)| {
+                is_reference_allowed(
+                    &store.reference_grants,
+                    &namespace,
+                    "ListenerSet",
+                    cert_ns,
+                    "Secret",
+                    Some(cert_name),
+                )
+            })
+            .collect();
 
         // Cross-namespace cert ref check via ReferenceGrant. HTTPS/TLS-Terminate
         // listeners whose certificateRefs point to a different namespace need a
@@ -323,29 +333,7 @@ pub fn evaluate_listener_set_with_audit(
             if mode == "Terminate"
                 && let Some(tls_config) = l.tls.as_ref()
             {
-                for cert_ref in &tls_config.certificate_refs {
-                    let cert_ns = cert_ref.namespace.as_deref().unwrap_or(&namespace);
-                    if cert_ns != namespace {
-                        let has_grant = store.reference_grants.iter().any(|entry| {
-                            let rg = entry.value();
-                            rg.namespace == cert_ns
-                                && rg.from.iter().any(|f| {
-                                    f.group == "gateway.networking.k8s.io"
-                                        && f.kind == "ListenerSet"
-                                        && f.namespace == namespace
-                                })
-                                && rg.to.iter().any(|t| {
-                                    t.group.is_empty()
-                                        && t.kind == "Secret"
-                                        && t.name.as_deref().is_none_or(|n| n == cert_ref.name)
-                                })
-                        });
-                        if !has_grant {
-                            ref_not_permitted = true;
-                            break;
-                        }
-                    }
-                }
+                ref_not_permitted = tls_cert_refs.len() < tls_config.certificate_refs.len();
                 if !ref_not_permitted && let Some(cls_policy) = policy.as_ref() {
                     let class_label = parent_class_name.as_deref().unwrap_or("");
                     if tls_config.certificate_refs.len() > 1 && !name.is_empty() {
@@ -480,6 +468,7 @@ pub fn evaluate_listener_set_with_audit(
         let resolved_refs = base_resolved_refs && policy_cert_error.is_none();
         let l_accepted = attach_allowed
             && protocol_supported
+            && port_unavailable.is_none()
             && !conflicted
             && base_resolved_refs
             && !no_valid_ca
@@ -502,22 +491,30 @@ pub fn evaluate_listener_set_with_audit(
         });
 
         // Accepted/reason depends on what went wrong (priority: NotAllowed >
-        // UnsupportedProtocol > HostnameConflict / ProtocolConflict >
-        // InvalidRouteKinds / RefNotPermitted > listener filters > Accepted).
+        // UnsupportedProtocol > PortUnavailable > HostnameConflict /
+        // ProtocolConflict > InvalidRouteKinds / RefNotPermitted > listener
+        // filters > Accepted).
+        let conflict: Option<(&str, &str)> = if hostname_conflicted {
+            Some((
+                "HostnameConflict",
+                "Hostname conflicts with higher-precedence listener",
+            ))
+        } else if protocol_conflicted {
+            Some((
+                "ProtocolConflict",
+                "Protocol conflicts with higher-precedence listener on same port",
+            ))
+        } else {
+            None
+        };
         let (accept_reason, accept_msg): (&str, &str) = if !attach_allowed {
             ("NotAllowed", "ListenerSet not allowed on parent Gateway")
         } else if !protocol_supported {
             ("UnsupportedProtocol", "Protocol not supported")
-        } else if hostname_conflicted {
-            (
-                "HostnameConflict",
-                "Hostname conflicts with higher-precedence listener",
-            )
-        } else if protocol_conflicted {
-            (
-                "ProtocolConflict",
-                "Protocol conflicts with higher-precedence listener on same port",
-            )
+        } else if let Some(message) = port_unavailable.as_deref() {
+            ("PortUnavailable", message)
+        } else if let Some(conflict) = conflict {
+            conflict
         } else if invalid_route_kinds {
             (
                 "InvalidRouteKinds",
@@ -593,21 +590,12 @@ pub fn evaluate_listener_set_with_audit(
             generation,
         );
         // Conflicted condition — True when hostname/protocol conflict detected.
+        let (conflict_reason, conflict_msg) = conflict.unwrap_or(("NoConflicts", "No conflicts"));
         let conflicted_cond = status::build_condition(
             "Conflicted",
             conflicted,
-            if hostname_conflicted {
-                "HostnameConflict"
-            } else if protocol_conflicted {
-                "ProtocolConflict"
-            } else {
-                "NoConflicts"
-            },
-            if conflicted {
-                accept_msg
-            } else {
-                "No conflicts"
-            },
+            conflict_reason,
+            conflict_msg,
             generation,
         );
         per_listener.push((
@@ -1189,6 +1177,75 @@ mod tests {
         let resolved = conds.iter().find(|c| c.type_ == "ResolvedRefs").unwrap();
         assert_eq!(resolved.status, "False");
         assert_eq!(resolved.reason, "RefNotPermitted");
+    }
+
+    /// #77: `tls_cert_refs` holds only the permitted references before the
+    /// first forbidden one, so a later reference never becomes the primary.
+    #[test]
+    fn listener_set_state_keeps_only_permitted_cert_refs() {
+        let store = ConfigStore::new();
+        let parent = NamespacedName {
+            namespace: "infra".to_string(),
+            name: "gw".to_string(),
+        };
+        store
+            .gateways
+            .insert(parent.clone(), base_gateway("infra", "gw"));
+        let stored_refs = |names: &[(Option<&str>, &str)]| {
+            let listener = Listener {
+                name: "https".to_string(),
+                port: 443,
+                protocol: "HTTPS".to_string(),
+                tls: Some(GatewayTLSConfig {
+                    mode: Some("Terminate".to_string()),
+                    certificate_refs: names
+                        .iter()
+                        .map(|(namespace, name)| SecretObjectReference {
+                            group: None,
+                            kind: None,
+                            name: name.to_string(),
+                            namespace: namespace.map(str::to_string),
+                        })
+                        .collect(),
+                }),
+                ..Default::default()
+            };
+            let ls = ls_with_listener("apps", "ls", &parent, listener);
+            let (state, _, _) = evaluate_listener_set(&ls, &store, &empty());
+            state.listeners[0].tls_cert_refs.clone()
+        };
+        let pair = |namespace: &str, name: &str| (namespace.to_string(), name.to_string());
+        let foreign = (Some("certs"), "c");
+        let local = (None, "d");
+
+        assert!(stored_refs(&[foreign]).is_empty());
+        assert!(stored_refs(&[foreign, local]).is_empty());
+        assert_eq!(stored_refs(&[local, foreign]), vec![pair("apps", "d")]);
+
+        store.reference_grants.insert(
+            NamespacedName {
+                namespace: "certs".to_string(),
+                name: "rg".to_string(),
+            },
+            ReferenceGrantState {
+                namespace: "certs".to_string(),
+                from: vec![ReferenceGrantFrom {
+                    group: "gateway.networking.k8s.io".to_string(),
+                    kind: "ListenerSet".to_string(),
+                    namespace: "apps".to_string(),
+                }],
+                to: vec![ReferenceGrantTo {
+                    group: String::new(),
+                    kind: "Secret".to_string(),
+                    name: Some("c".to_string()),
+                }],
+            },
+        );
+        assert_eq!(
+            stored_refs(&[foreign, local]),
+            vec![pair("certs", "c"), pair("apps", "d")]
+        );
+        assert!(stored_refs(&[(Some("certs"), "other"), local]).is_empty());
     }
 
     #[test]

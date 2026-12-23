@@ -11,7 +11,6 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 
-use minkgw_dataplane_core::bootstrap::FrontendTls;
 use minkgw_dataplane_core::config_receiver::{
     has_unsupported_external_auth, is_schema_compatible, is_schema_compatible_for_major,
 };
@@ -24,7 +23,6 @@ use minkgw_dataplane_core::router::{
     BackendTlsEntry, BackendTlsInfo, HeaderMatchEntry, HeaderMatchType, HostRoutes, ListenerBucket,
     PathRoute, ProxySnapshot, SnapshotSlot,
 };
-use minkgw_dataplane_core::tls::{PortServerConfigs, ReloadableCertResolver};
 use minkgw_dataplane_core::types::{BackendProtocol, PathMatchType};
 use minkgw_types::proto::envoy::config::core::v3::{
     HeaderValue as EnvoyHeaderValue, HeaderValueOption, header_value_option::HeaderAppendAction,
@@ -51,6 +49,7 @@ use rama::tls::client::{ClientHello, ClientHelloExtension};
 use rama::tls::{ProtocolVersion, SecureTransport};
 
 use super::client::Upstream;
+use super::frontend_tls_tests::{accepted_on_443, tls_table_443};
 use super::proxy::{ProxyService, ext_authz_test_metrics};
 use super::tls::PortTlsAcceptor;
 
@@ -1553,15 +1552,11 @@ async fn scenario_12_combined_pre_and_post_routing_with_mtls_and_header_actions(
     use minkgw_dataplane_core::tls::crypto_provider;
     use rustls::RootCertStore;
     use rustls::pki_types::PrivateKeyDer;
-    use rustls::server::WebPkiClientVerifier;
-    use rustls::sign::CertifiedKey;
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // Server cert for localhost
     let srv_cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-    let srv_chain = vec![srv_cert.cert.der().clone()];
-    let srv_key = PrivateKeyDer::Pkcs8(srv_cert.signing_key.serialize_der().into());
     let srv_root = {
         let mut store = RootCertStore::empty();
         store.add(srv_cert.cert.der().clone()).unwrap();
@@ -1686,7 +1681,6 @@ async fn scenario_12_combined_pre_and_post_routing_with_mtls_and_header_actions(
     };
 
     let mut snap = ProxySnapshot::default();
-    snap.listeners_by_port.insert(80, vec![make_bucket()]);
     snap.listeners_by_port.insert(443, vec![make_bucket()]);
     snap.namespaced_lbs.insert(
         (Arc::from("auth"), Arc::from("pre-bridge"), 9001),
@@ -1705,34 +1699,10 @@ async fn scenario_12_combined_pre_and_post_routing_with_mtls_and_header_actions(
         Arc::new(Pool::new([backend_addr])),
     );
 
-    let mut client_ca_roots = RootCertStore::empty();
-    client_ca_roots.add(ca_cert.der().clone()).unwrap();
-    let verifier =
-        WebPkiClientVerifier::builder_with_provider(Arc::new(client_ca_roots), crypto_provider())
-            .build()
-            .unwrap();
-    let mtls_cfg = Arc::new(
-        rustls::ServerConfig::builder_with_provider(crypto_provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(
-                srv_chain.clone(),
-                rustls::pki_types::PrivateKeyDer::Pkcs8(
-                    srv_cert.signing_key.serialize_der().into(),
-                ),
-            )
-            .unwrap(),
+    let tls_table = tls_table_443(
+        (&srv_cert.cert.pem(), &srv_cert.signing_key.serialize_pem()),
+        Some(&ca_cert.pem()),
     );
-    let resolver_key = CertifiedKey::new(
-        srv_chain,
-        rustls::crypto::ring::sign::any_supported_type(&srv_key).unwrap(),
-    );
-    let frontend_tls = Arc::new(FrontendTls {
-        resolver: Arc::new(ReloadableCertResolver::new(resolver_key)),
-        server_config: mtls_cfg,
-        port_configs: Arc::new(PortServerConfigs::default()),
-    });
     let slot = SnapshotSlot::default();
     slot.store(Arc::new(snap));
     let proxy = Arc::new(ProxyService::new(
@@ -1742,7 +1712,7 @@ async fn scenario_12_combined_pre_and_post_routing_with_mtls_and_header_actions(
         Upstream::new(Executor::default()),
     ));
     let http = HttpServer::auto(Executor::default()).service(proxy);
-    let acceptor = Arc::new(PortTlsAcceptor::new(frontend_tls, http));
+    let acceptor = Arc::new(PortTlsAcceptor::new(tls_table, http));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mtls_addr = listener.local_addr().unwrap();
@@ -1753,7 +1723,7 @@ async fn scenario_12_combined_pre_and_post_routing_with_mtls_and_header_actions(
             };
             let svc = Arc::clone(&acceptor);
             tokio::spawn(async move {
-                let _ = svc.serve(TcpStream::new(stream)).await;
+                let _ = svc.serve(accepted_on_443(stream)).await;
             });
         }
     });

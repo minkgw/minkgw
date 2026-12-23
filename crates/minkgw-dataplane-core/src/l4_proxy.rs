@@ -12,6 +12,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use log::{info, warn};
 
+use crate::listener_manager::{ListenerManager, SocketBinder};
 use crate::router::ServiceLbMap;
 
 /// Global semaphore limiting concurrent L4 connections to prevent unbounded resource consumption.
@@ -757,9 +758,11 @@ pub async fn hand_off_to_stack(
     })
 }
 
-/// Ports the network stack itself binds (health, metrics); the listener manager must
-/// never try to bind them even if a Gateway asks.
-const RESERVED_PORTS: [u16; 2] = [8081, 9090];
+/// Whether the listener manager may bind `port`: never port zero or the ports
+/// the network stack itself binds (health, metrics), even if a Gateway asks.
+fn is_bindable(port: u16) -> bool {
+    port != 0 && !minkgw_types::is_reserved_port(port)
+}
 
 /// TCP ports the listener manager should be bound to for a given config: every
 /// stream listener port the controller has programmed - HTTP, HTTPS, TLS and
@@ -778,7 +781,7 @@ pub fn desired_l4_ports(cfg: &L4Config) -> std::collections::BTreeSet<u16> {
             .map(|l| l.listener_port)
             .filter(|p| *p > 0),
     );
-    desired.retain(|p| *p != 0 && !RESERVED_PORTS.contains(p));
+    desired.retain(|p| is_bindable(*p));
     desired
 }
 
@@ -789,12 +792,12 @@ pub fn desired_udp_ports(cfg: &L4Config) -> std::collections::BTreeSet<u16> {
     let mut desired: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
     desired.extend(cfg.udp_proxy.keys().copied());
     desired.extend(cfg.udp_ports.iter().copied());
-    desired.retain(|p| *p != 0);
+    desired.retain(|p| is_bindable(*p));
     desired
 }
 
 /// Accept loop for one listener port. Runs until aborted.
-async fn accept_loop(
+pub(crate) async fn accept_loop(
     listener: tokio::net::TcpListener,
     port: u16,
     l4_config: L4ConfigSlot,
@@ -842,7 +845,9 @@ async fn accept_loop(
 /// Binds every Gateway listener port in the current config - HTTP, HTTPS, TLS,
 /// TCP and UDP - and **follows config changes**: a listener on a new port is
 /// bound within a second of the controller programming it and released when it
-/// goes away. Health and metrics ports are never touched.
+/// goes away. A failed bind is retried every second while the port is wanted.
+/// Health and metrics ports are never touched. Each pass is one
+/// `ListenerManager::tick`.
 ///
 /// For each incoming connection:
 /// - port has a TCPRoute: pick a weighted backend and proxy raw bytes
@@ -851,111 +856,14 @@ async fn accept_loop(
 /// - otherwise: peek the ClientHello, decide per SNI - TLS passthrough,
 ///   TLSRoute terminate, HTTPS hand-off to the stack, or reject
 pub async fn run_l4_proxy(l4_config: L4ConfigSlot, lbs: ServiceLbMap, handoffs: Handoffs) {
-    let mut bound: HashMap<u16, tokio::task::JoinHandle<()>> = HashMap::new();
-    let mut bound_udp: HashMap<u16, tokio::task::JoinHandle<()>> = HashMap::new();
-    let mut warned_bind_failure: std::collections::HashSet<u16> = std::collections::HashSet::new();
-    let mut warned_udp_bind_failure: std::collections::HashSet<u16> =
-        std::collections::HashSet::new();
-    let mut last_cfg: Option<Arc<L4Config>> = None;
-
+    let mut manager = ListenerManager::new();
+    let mut binder = SocketBinder {
+        l4_config: l4_config.clone(),
+        lbs,
+        handoffs,
+    };
     loop {
-        let cfg = l4_config.load_full();
-        let cfg_changed = last_cfg
-            .as_ref()
-            .is_none_or(|prev| !Arc::ptr_eq(prev, &cfg));
-        let any_dead = bound
-            .values()
-            .chain(bound_udp.values())
-            .any(|h| h.is_finished());
-
-        if cfg_changed || any_dead {
-            // UDP listeners.
-            let desired_udp = desired_udp_ports(&cfg);
-            let stale_udp: Vec<u16> = bound_udp
-                .keys()
-                .copied()
-                .filter(|p| !desired_udp.contains(p))
-                .collect();
-            for port in stale_udp {
-                if let Some(h) = bound_udp.remove(&port) {
-                    h.abort();
-                    info!("L4 proxy: released UDP port {}", port);
-                }
-            }
-            for port in desired_udp {
-                if bound_udp.get(&port).is_some_and(|h| !h.is_finished()) {
-                    continue;
-                }
-                match tokio::net::UdpSocket::bind(("0.0.0.0", port)).await {
-                    Ok(socket) => {
-                        info!("L4 proxy: listening on UDP port {}", port);
-                        warned_udp_bind_failure.remove(&port);
-                        bound_udp.insert(
-                            port,
-                            tokio::spawn(crate::udp_proxy::udp_listener_loop(
-                                Arc::new(socket),
-                                port,
-                                l4_config.clone(),
-                                lbs.clone(),
-                            )),
-                        );
-                    }
-                    Err(e) => {
-                        if warned_udp_bind_failure.insert(port) {
-                            warn!(
-                                "L4 proxy: failed to bind UDP port {} ({}); will retry",
-                                port, e
-                            );
-                        }
-                    }
-                }
-            }
-
-            let desired = desired_l4_ports(&cfg);
-
-            // Release ports that are no longer wanted.
-            let stale: Vec<u16> = bound
-                .keys()
-                .copied()
-                .filter(|p| !desired.contains(p))
-                .collect();
-            for port in stale {
-                if let Some(h) = bound.remove(&port) {
-                    h.abort();
-                    info!("L4 proxy: released port {}", port);
-                }
-            }
-
-            // Bind anything new (or whose accept loop died).
-            for port in desired {
-                if bound.get(&port).is_some_and(|h| !h.is_finished()) {
-                    continue;
-                }
-                match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
-                    Ok(listener) => {
-                        info!("L4 proxy: listening on port {}", port);
-                        warned_bind_failure.remove(&port);
-                        bound.insert(
-                            port,
-                            tokio::spawn(accept_loop(
-                                listener,
-                                port,
-                                l4_config.clone(),
-                                lbs.clone(),
-                                handoffs.clone(),
-                            )),
-                        );
-                    }
-                    Err(e) => {
-                        if warned_bind_failure.insert(port) {
-                            warn!("L4 proxy: failed to bind port {} ({}); will retry", port, e);
-                        }
-                    }
-                }
-            }
-            last_cfg = Some(cfg);
-        }
-
+        manager.tick(&l4_config, &mut binder).await;
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }
@@ -1631,6 +1539,63 @@ mod tests {
         assert_eq!(ports, vec![80, 8443, 9300]);
         // Empty config binds nothing: every port comes from a Gateway listener.
         assert!(desired_l4_ports(&L4Config::default()).is_empty());
+    }
+
+    /// The raw filters are the dataplane's own guard, whatever the controller
+    /// sends: every source of a desired port is filtered, for both transports.
+    #[test]
+    fn reserved_ports_are_filtered_from_every_source_on_both_transports() {
+        for port in [8081, 9090] {
+            for wanted in [port, 8000] {
+                let mut sources: Vec<L4Config> = Vec::new();
+                let mut source = |fill: &dyn Fn(&mut L4Config)| {
+                    let mut cfg = L4Config::default();
+                    fill(&mut cfg);
+                    sources.push(cfg);
+                };
+                source(&|c| {
+                    c.tcp_proxy.insert(wanted, tcp_target(&[("a", 3000, 1)]));
+                });
+                source(&|c| {
+                    c.http_ports.insert(wanted);
+                });
+                source(&|c| {
+                    c.https_ports.insert(wanted);
+                });
+                source(&|c| {
+                    c.tls_ports.insert(wanted);
+                });
+                source(&|c| {
+                    c.tcp_ports.insert(wanted);
+                });
+                source(&|c| {
+                    c.tls_listeners.push(TlsPassthroughListener {
+                        hostname: String::new(),
+                        routes: HashMap::new(),
+                        tls_mode: TlsMode::Passthrough,
+                        cert: None,
+                        listener_port: wanted,
+                    })
+                });
+                let expected: Vec<u16> = (wanted == 8000).then_some(8000).into_iter().collect();
+                for (i, cfg) in sources.iter().enumerate() {
+                    let ports: Vec<u16> = desired_l4_ports(cfg).into_iter().collect();
+                    assert_eq!(ports, expected, "TCP source {i}, port {wanted}");
+                    assert!(desired_udp_ports(cfg).is_empty());
+                }
+
+                let mut sources = [L4Config::default(), L4Config::default()];
+                sources[0].udp_ports.insert(wanted);
+                sources[1]
+                    .udp_proxy
+                    .insert(wanted, tcp_target(&[("a", 3000, 1)]));
+                for (i, cfg) in sources.iter().enumerate() {
+                    let ports: Vec<u16> = desired_udp_ports(cfg).into_iter().collect();
+                    assert_eq!(ports, expected, "UDP source {i}, port {wanted}");
+                    assert!(desired_l4_ports(cfg).is_empty());
+                }
+            }
+        }
     }
 
     #[test]
