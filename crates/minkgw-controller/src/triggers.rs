@@ -471,16 +471,25 @@ pub fn gateway_references_client_cert_secret(gw: &Gateway, ns: &str, name: &str)
 /// True when any listener on `gw` references Secret `ns/name` in `tls.certificateRefs`.
 pub fn gateway_references_listener_cert_secret(gw: &Gateway, ns: &str, name: &str) -> bool {
     let gw_ns = gw.metadata.namespace.as_deref().unwrap_or("default");
-    gw.spec
-        .listeners
+    listeners_reference_cert_secret(&gw.spec.listeners, gw_ns, ns, name)
+}
+
+/// True when any of `listeners`, owned by an object in `owner_ns`, references
+/// Secret `ns/name` in `tls.certificateRefs`.
+fn listeners_reference_cert_secret(
+    listeners: &[crate::gateway_types::Listener],
+    owner_ns: &str,
+    ns: &str,
+    name: &str,
+) -> bool {
+    listeners
         .iter()
         .flat_map(|l| l.tls.iter())
         .flat_map(|t| t.certificate_refs.iter())
         .any(|r| {
             r.name == name
-                && r.group.as_deref().unwrap_or("").is_empty()
-                && r.kind.as_deref().unwrap_or("Secret") == "Secret"
-                && r.namespace.as_deref().unwrap_or(gw_ns) == ns
+                && crate::reconcilers::listener_certs::is_core_secret(r)
+                && r.namespace.as_deref().unwrap_or(owner_ns) == ns
         })
 }
 
@@ -613,7 +622,8 @@ fn listener_set_parent(ls: &ListenerSet) -> NamespacedName {
 /// ListenerSets whose status depends on the changed object: their parent
 /// Gateway (acceptance, `Programmed`), GatewayClass policy changes, siblings
 /// on the same parent (listener precedence), routes attached to them,
-/// ExternalAuth Services/ReferenceGrants, and Namespace labels (selectors).
+/// ExternalAuth Services/ReferenceGrants, listener certificate Secrets, and
+/// Namespace labels (selectors).
 pub fn listener_sets_for(event: &Event, sets: &[Arc<ListenerSet>]) -> Vec<ObjectRef<ListenerSet>> {
     let affected = |ls: &ListenerSet| -> bool {
         let ls_ns = ls.meta().namespace.as_deref().unwrap_or_default();
@@ -647,10 +657,15 @@ pub fn listener_sets_for(event: &Event, sets: &[Arc<ListenerSet>]) -> Vec<Object
                         })
             }
             Event::Namespace(_) => true,
+            Event::Secret(sec) => listeners_reference_cert_secret(
+                &ls.spec.listeners,
+                ls_ns,
+                &sec.namespace,
+                &sec.name,
+            ),
             Event::Policy { .. }
             | Event::AuthBackends(_)
             | Event::ConfigMap(_)
-            | Event::Secret(_)
             | Event::PolicyInputsSynced
             | Event::ParentsSynced => false,
         }
@@ -1077,6 +1092,62 @@ mod tests {
             },
             status: None,
         })
+    }
+
+    /// Each ListenerSet with a matching reference in any listener is woken
+    /// once, whether or not the Secret exists or a grant permits it.
+    #[test]
+    fn listener_sets_follow_their_certificate_secrets() {
+        let set = |ns: &str, name: &str, listeners: &[Vec<serde_json::Value>]| {
+            let mut ls = listener_set(ns, name, Some("infra"), "gw");
+            Arc::make_mut(&mut ls).spec.listeners = listeners
+                .iter()
+                .enumerate()
+                .map(|(i, refs)| {
+                    serde_json::from_value(serde_json::json!({
+                        "name": format!("l{i}"), "port": 443 + i, "protocol": "HTTPS",
+                        "tls": {"certificateRefs": refs}
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            ls
+        };
+        let cert = |ns: Option<&str>| match ns {
+            Some(ns) => serde_json::json!({"name": "cert", "namespace": ns}),
+            None => serde_json::json!({"name": "cert"}),
+        };
+        let other = serde_json::json!({"name": "other"});
+        let sets = vec![
+            set("certs", "local", &[vec![cert(None)], vec![cert(None)]]),
+            set(
+                "apps",
+                "later-ref",
+                &[vec![other.clone()], vec![other, cert(Some("certs"))]],
+            ),
+            set("apps", "same-name", &[vec![cert(None)]]),
+            set(
+                "certs",
+                "other-kind",
+                &[vec![
+                    serde_json::json!({"name": "cert", "kind": "ConfigMap"}),
+                    serde_json::json!({"name": "cert", "group": "example.com"}),
+                ]],
+            ),
+            set("certs", "no-refs", &[vec![]]),
+        ];
+        assert_eq!(
+            names(listener_sets_for(
+                &Event::Secret(nn("certs", "cert")),
+                &sets
+            )),
+            vec!["apps/later-ref", "certs/local"]
+        );
+        assert_eq!(
+            names(listener_sets_for(&Event::Secret(nn("apps", "cert")), &sets)),
+            vec!["apps/same-name"]
+        );
+        assert!(listener_sets_for(&Event::Secret(nn("infra", "cert")), &sets).is_empty());
     }
 
     #[test]

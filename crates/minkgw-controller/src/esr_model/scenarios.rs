@@ -2738,6 +2738,277 @@ fn converges_tls_listener_secret_lifecycle() {
     assert_converges(&check(malformed_sim, &h, MAX_STATES));
 }
 
+/// Gateway, the two ListenerSets that share `certs/tls-cert` and its grant.
+/// The Secret itself is left out.
+fn listener_set_tls_objects() -> Vec<(super::api_server::ObjKey, Value)> {
+    use super::world::{
+        LS_CERT_NAMESPACE, http_gateway_object, https_listener_set_object, https_ls_key,
+    };
+    vec![
+        (gw_key(), http_gateway_object("gw", "*.example.com", true)),
+        (
+            https_ls_key(LS_CERT_NAMESPACE),
+            https_listener_set_object(LS_CERT_NAMESPACE, 8443, None),
+        ),
+        (
+            https_ls_key("apps"),
+            https_listener_set_object("apps", 9443, Some(LS_CERT_NAMESPACE)),
+        ),
+        (
+            (
+                "referencegrants".into(),
+                LS_CERT_NAMESPACE.into(),
+                "allow".into(),
+            ),
+            json!({
+                "apiVersion": "gateway.networking.k8s.io/v1beta1", "kind": "ReferenceGrant",
+                "metadata": {"name": "allow", "namespace": LS_CERT_NAMESPACE, "generation": 1},
+                "spec": {
+                    "from": [{"group": "gateway.networking.k8s.io", "kind": "ListenerSet", "namespace": "apps"}],
+                    "to": [{"group": "", "kind": "Secret", "name": "tls-cert"}]
+                }
+            }),
+        ),
+    ]
+}
+
+/// Drives one Secret change at a time through the scheduler and the production
+/// ListenerSet trigger (MIP-0004 section 4.2, "ListenerSet status on Secret
+/// changes").
+struct ListenerSetTls {
+    h: Harness,
+    sim: Sim,
+}
+
+impl ListenerSetTls {
+    const OWNERS: [&'static str; 2] = ["apps", super::world::LS_CERT_NAMESPACE];
+
+    fn new(with_secret: bool) -> Self {
+        use super::world::{
+            LS_CERT_NAMESPACE, https_listener_set_object, https_ls_key, in_namespace,
+            ls_tls_secret_key, tls_secret_object,
+        };
+        let h = Harness::new();
+        let mut objects = listener_set_tls_objects();
+        // Control: same Secret name in another namespace.
+        objects.push((
+            https_ls_key("other"),
+            https_listener_set_object("other", 10443, None),
+        ));
+        objects.push((
+            ("secrets".into(), "other".into(), "tls-cert".into()),
+            in_namespace(tls_secret_object(true), "other"),
+        ));
+        if with_secret {
+            objects.push((
+                ls_tls_secret_key(),
+                in_namespace(tls_secret_object(true), LS_CERT_NAMESPACE),
+            ));
+        }
+        let sim = settled_world_in(&h, World::listener_set_tls_secret(), &objects, 10);
+        let mut this = Self { h, sim };
+        this.ack_slice();
+        this.sim.run_to_rest(&this.h);
+        this
+    }
+
+    /// Compile, and let the data plane apply the Gateway's slice at once, so
+    /// the Gateway stays programmed. Returns the certificate each ListenerSet
+    /// listener got.
+    fn ack_slice(&self) -> Vec<(String, bool)> {
+        use crate::compiler::{compile_config, config_fingerprint, scope_config};
+        let store = &self.sim.store;
+        let gw = NamespacedName {
+            namespace: gw_key().1,
+            name: gw_key().2,
+        };
+        let full = compile_config(store);
+        let slice = scope_config(&full, &gw.namespace, &gw.name);
+        let fingerprint = config_fingerprint(&slice);
+        store.compiled_fingerprint.store(
+            config_fingerprint(&full),
+            std::sync::atomic::Ordering::Release,
+        );
+        store.set_compiled_slice(&gw, fingerprint);
+        assert!(store.record_applied("dp-0", gw.clone(), fingerprint));
+        assert!(store.is_programmed_for(&gw));
+        let mut served: Vec<_> = slice
+            .listeners
+            .iter()
+            .filter(|l| l.protocol == "HTTPS")
+            .map(|l| {
+                assert!(!l.tls_cert_blocked);
+                let valid = l.tls_cert_ref.as_ref().is_some_and(|c| {
+                    c.cert_pem == crate::reconcilers::gateway::tests::TEST_CERT_PEM
+                        && c.key_pem == crate::reconcilers::gateway::tests::TEST_KEY_PEM
+                });
+                assert_eq!(valid, l.tls_cert_ref.is_some(), "only the valid pair");
+                (l.hostname.clone(), valid)
+            })
+            .collect();
+        served.sort();
+        served
+    }
+
+    fn apply_all(&mut self, wanted: impl Fn(&Step) -> bool) {
+        for _ in 0..100 {
+            let Some(step) = self.sim.enabled().into_iter().find(|s| wanted(s)) else {
+                return;
+            };
+            self.sim.apply(&step, &self.h);
+        }
+        panic!("the scheduler did not drain");
+    }
+
+    fn assert_listeners(&self, healthy: bool) {
+        for owner in ["apps", super::world::LS_CERT_NAMESPACE, "other"] {
+            let healthy = healthy || owner == "other";
+            let ls = &self.sim.cluster.objects[&super::world::https_ls_key(owner)];
+            let conditions = ls["status"]["listeners"][0]["conditions"]
+                .as_array()
+                .expect("listener conditions");
+            let get = |type_: &str| {
+                let c = conditions.iter().find(|c| c["type"] == type_).unwrap();
+                (c["status"].as_str().unwrap(), c["reason"].as_str().unwrap())
+            };
+            let expected = if healthy {
+                (("True", "ResolvedRefs"), "True")
+            } else {
+                (("False", "InvalidCertificateRef"), "False")
+            };
+            assert_eq!(
+                (get("ResolvedRefs"), get("Programmed").0),
+                expected,
+                "{owner}"
+            );
+            assert_eq!(get("Accepted").0, "True", "{owner}");
+        }
+    }
+
+    fn change_secret(&mut self, action: UserAction, healthy_after: bool) {
+        // Nothing is pending, so only the Secret can wake an owner.
+        assert!(
+            self.sim.enabled().iter().all(|s| s.is_timer()),
+            "{:?}",
+            self.sim.enabled()
+        );
+        self.sim.apply(&Step::User(action), &self.h);
+        self.apply_all(|s| {
+            matches!(
+                s,
+                Step::Watch(Kind::Secret) | Step::Reconcile(Kind::Secret, _)
+            )
+        });
+        let pending: Vec<_> = self
+            .sim
+            .sched(Kind::ListenerSet)
+            .pending
+            .iter()
+            .cloned()
+            .collect();
+        let secret = super::world::ls_tls_secret_key();
+        assert_eq!(
+            pending,
+            [crate::store::Event::Secret(NamespacedName {
+                namespace: secret.1,
+                name: secret.2,
+            })]
+        );
+        assert!(self.sim.sched(Kind::ListenerSet).queue.is_empty());
+
+        // The compiler runs before either owner.
+        let expected: Vec<_> = Self::OWNERS
+            .iter()
+            .map(|ns| (format!("{ns}.example.com"), healthy_after))
+            .chain([("other.example.com".to_string(), true)])
+            .collect();
+        assert_eq!(self.ack_slice(), expected);
+
+        self.apply_all(|s| matches!(s, Step::Bus(Kind::ListenerSet)));
+        let queued: Vec<_> = self
+            .sim
+            .sched(Kind::ListenerSet)
+            .queue
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(
+            queued,
+            Self::OWNERS.map(|ns| (ns.to_string(), "ls-tls".to_string()))
+        );
+        self.apply_all(|s| matches!(s, Step::Reconcile(Kind::ListenerSet, _)));
+        self.assert_listeners(healthy_after);
+
+        assert_eq!(self.ack_slice(), expected);
+        self.apply_all(|s| s.is_system() && !s.is_timer());
+        self.assert_listeners(healthy_after);
+    }
+}
+
+#[test]
+fn secret_fault_and_repair_update_listener_set_status() {
+    use super::world::{EDIT_SECRET_VALID_KEY, ls_tls_secret_key};
+    for (fault, _, _) in crate::test_support::malformed_server_pairs() {
+        let mut t = ListenerSetTls::new(true);
+        t.assert_listeners(true);
+        t.change_secret(UserAction::edit(ls_tls_secret_key(), fault), false);
+        t.change_secret(
+            UserAction::edit(ls_tls_secret_key(), EDIT_SECRET_VALID_KEY),
+            true,
+        );
+    }
+}
+
+#[test]
+fn secret_deletion_and_late_arrival_update_listener_set_status() {
+    use super::world::ls_tls_secret_key;
+    let mut t = ListenerSetTls::new(true);
+    t.assert_listeners(true);
+    t.change_secret(UserAction::delete(ls_tls_secret_key()), false);
+
+    let mut t = ListenerSetTls::new(false);
+    t.assert_listeners(false);
+    t.change_secret(UserAction::create(ls_tls_secret_key()), true);
+}
+
+/// Every interleaving of a Secret change with the reconciles it causes ends in
+/// the status a fresh controller would write.
+#[test]
+fn converges_listener_set_tls_secret_lifecycle() {
+    use super::world::{
+        EDIT_SECRET_VALID_KEY, LS_CERT_NAMESPACE, in_namespace, ls_tls_secret_key,
+        tls_secret_object,
+    };
+    let h = Harness::new();
+    let mismatched = crate::test_support::malformed_server_pairs()[2].0;
+    let secret = |valid| {
+        Some((
+            ls_tls_secret_key(),
+            in_namespace(tls_secret_object(valid), LS_CERT_NAMESPACE),
+        ))
+    };
+    for (initial, actions) in [
+        (
+            secret(true),
+            vec![
+                UserAction::edit(ls_tls_secret_key(), mismatched),
+                UserAction::delete(ls_tls_secret_key()),
+            ],
+        ),
+        (
+            secret(false),
+            vec![UserAction::edit(ls_tls_secret_key(), EDIT_SECRET_VALID_KEY)],
+        ),
+        (None, vec![UserAction::create(ls_tls_secret_key())]),
+    ] {
+        let mut objects = listener_set_tls_objects();
+        objects.extend(initial);
+        let mut sim = settled_world_in(&h, World::listener_set_tls_secret(), &objects, budget(1));
+        sim.allowed_actions = actions;
+        assert_converges(&check(sim, &h, MAX_STATES));
+    }
+}
+
 /// Deterministic, timer-free trace proving a Secret edit to a malformed PEM key
 /// wakes the referencing HTTPS Gateway and drives `ResolvedRefs`:
 /// `True` -> `False (InvalidCertificateRef)` -> `True (ResolvedRefs)`.

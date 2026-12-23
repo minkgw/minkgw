@@ -308,7 +308,6 @@ fn is_ignored_bus_event(kind: Kind, event: &Event) -> bool {
             Event::Policy { .. }
                 | Event::AuthBackends(_)
                 | Event::ConfigMap(_)
-                | Event::Secret(_)
                 | Event::PolicyInputsSynced
                 | Event::ParentsSynced
         ),
