@@ -1,15 +1,96 @@
-//! Fixtures for tests that put `PortTlsAcceptor` behind an HTTPS port.
+//! Frontend TLS table end to end: the real listener manager, hand-off queue,
+//! `PortTlsAcceptor` and `ProxyService`, driven by `apply_config`. Tests move
+//! every HTTPS socket from the listener manager to the acceptor themselves, so
+//! they can hold a connection across a config update.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::time::Duration;
 
-use tokio::net::TcpStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio_rustls::client::TlsStream;
 
-use minkgw_dataplane_core::config_receiver::port_tls_from_listeners;
-use minkgw_dataplane_core::tls::PortServerConfigs;
-use minkgw_types::{ClientValidation, Listener, TlsCertRef};
+use minkgw_dataplane_core::config_receiver::{ProxyState, apply_config, port_tls_from_listeners};
+use minkgw_dataplane_core::l4_proxy::{Handoffs, run_l4_proxy};
+use minkgw_dataplane_core::outlier::{OutlierConfig, Outliers};
+use minkgw_dataplane_core::tls::{
+    PortServerConfigs, crypto_provider, generate_self_signed_cert, load_certified_key_from_pem,
+};
+use minkgw_types::{
+    BackendEndpoint, BackendGroup, ClientValidation, CompiledConfig, Listener, PathRule,
+    RouteConfig, TlsCertRef,
+};
 use rama::extensions::ExtensionsRef;
+use rama::http::server::HttpServer;
 use rama::net::stream::SocketInfo;
+use rama::rt::Executor;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+
+use super::client::Upstream;
+use super::proxy::{ProxyService, ext_authz_test_metrics};
+use super::serve::handoff_loop;
+use super::tls::PortTlsAcceptor;
+
+const IN_TIME: Duration = Duration::from_secs(4);
+
+/// A CA and one leaf it signed for `name`, all PEM.
+struct Issued {
+    ca: String,
+    cert: String,
+    key: String,
+}
+
+fn issue(name: &str, usage: rcgen::ExtendedKeyUsagePurpose) -> Issued {
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, format!("{name} CA"));
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca = ca_params.self_signed(&ca_key).unwrap().pem();
+    let issuer = rcgen::Issuer::new(ca_params, ca_key);
+    let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+    params.extended_key_usages = vec![usage];
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = params.signed_by(&key, &issuer).unwrap().pem();
+    Issued {
+        ca,
+        cert,
+        key: key.serialize_pem(),
+    }
+}
+
+fn server_cert(name: &str) -> Issued {
+    issue(name, rcgen::ExtendedKeyUsagePurpose::ServerAuth)
+}
+
+fn certs(pem: &str) -> Vec<CertificateDer<'static>> {
+    CertificateDer::pem_slice_iter(pem.as_bytes())
+        .map(|c| c.unwrap())
+        .collect()
+}
+
+fn https(port: u16, hostname: &str, cert: Option<&Issued>, client_ca: Option<&Issued>) -> Listener {
+    Listener {
+        name: format!("https-{port}-{hostname}"),
+        port: port.into(),
+        protocol: "HTTPS".to_string(),
+        hostname: hostname.to_string(),
+        tls_cert_ref: cert.map(|c| TlsCertRef {
+            cert_pem: c.cert.clone(),
+            key_pem: c.key.clone(),
+        }),
+        client_validation: client_ca.map(|c| ClientValidation {
+            ca_cert_pems: vec![c.ca.clone()],
+            mode: "AllowValidOnly".to_string(),
+        }),
+        ..Default::default()
+    }
+}
 
 /// The table for a single HTTPS listener on 443 presenting `cert` (chain and
 /// key PEM), requiring client certificates from `client_ca` if given.
@@ -43,4 +124,517 @@ pub(super) fn accepted_on_443(stream: TcpStream) -> rama::tcp::TcpStream {
         .extensions()
         .insert(SocketInfo::new(Some(local.into()), peer.into()));
     stream
+}
+
+/// `listeners`, each routing every host to the Service at `backend`.
+fn config(listeners: Vec<Listener>, backend: SocketAddr) -> CompiledConfig {
+    CompiledConfig {
+        routes: listeners
+            .iter()
+            .map(|l| RouteConfig {
+                host: "*".to_string(),
+                listener_hostname: l.hostname.clone(),
+                listener_port: l.port,
+                paths: vec![PathRule {
+                    path: "/".to_string(),
+                    match_type: "Prefix".to_string(),
+                }],
+                service_namespace: "default".to_string(),
+                service_name: "app".to_string(),
+                port: 80,
+                ..Default::default()
+            })
+            .collect(),
+        listeners,
+        backends: vec![BackendGroup {
+            service_namespace: "default".to_string(),
+            service_name: "app".to_string(),
+            port: 80,
+            endpoints: vec![BackendEndpoint {
+                address: backend.ip().to_string(),
+                port: backend.port().into(),
+            }],
+            backend_tls: None,
+        }],
+        ..Default::default()
+    }
+}
+
+/// Answers every request with `200` and a body of `name`; counts requests.
+async fn backend(name: &'static str) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let server = HttpServer::auto(Executor::default()).service(rama::service::service_fn(
+        move |_req: rama::http::Request| {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, std::convert::Infallible>(rama::http::Response::new(
+                    rama::http::Body::from(name),
+                ))
+            }
+        },
+    ));
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let server = server.clone();
+            tokio::spawn(async move {
+                let _ = rama::Service::serve(&server, rama::tcp::TcpStream::new(stream)).await;
+            });
+        }
+    });
+    (addr, hits)
+}
+
+/// A port nothing listens on, below the range outgoing connections use.
+async fn free_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(21_000);
+    loop {
+        let port = NEXT.fetch_add(1, Ordering::Relaxed);
+        if TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
+            .await
+            .is_ok()
+        {
+            return port;
+        }
+    }
+}
+
+/// A client that trusts `trust` and presents `identity`, if any.
+fn client(trust: &[&str], identity: Option<&Issued>) -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in trust.iter().flat_map(|pem| certs(pem)) {
+        roots.add(cert).unwrap();
+    }
+    let builder = rustls::ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots);
+    Arc::new(match identity {
+        Some(id) => builder
+            .with_client_auth_cert(
+                certs(&id.cert),
+                PrivateKeyDer::from_pem_slice(id.key.as_bytes()).unwrap(),
+            )
+            .unwrap(),
+        None => builder.with_no_client_auth(),
+    })
+}
+
+async fn handshake(
+    tcp: TcpStream,
+    client: &Arc<rustls::ClientConfig>,
+    sni: &str,
+) -> std::io::Result<TlsStream<TcpStream>> {
+    let name = ServerName::try_from(sni.to_string()).unwrap();
+    tokio_rustls::TlsConnector::from(Arc::clone(client))
+        .connect(name, tcp)
+        .await
+}
+
+/// One request for `host`; the response, or how the connection failed.
+async fn request(tls: &mut TlsStream<TcpStream>, host: &str) -> std::io::Result<String> {
+    let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    tls.write_all(request.as_bytes()).await?;
+    let mut response = Vec::new();
+    tls.read_to_end(&mut response).await?;
+    Ok(String::from_utf8_lossy(&response).into_owned())
+}
+
+/// The data plane under test.
+struct Proxy {
+    /// PEM of what ports without a certificate present.
+    bootstrap_cert: String,
+    state: Arc<ProxyState>,
+    /// HTTPS sockets the listener manager handed off, held here.
+    handed_off: mpsc::Receiver<std::net::TcpStream>,
+    /// The queue the TLS acceptor reads.
+    acceptor: mpsc::Sender<std::net::TcpStream>,
+    _shutdown: rama::graceful::Shutdown,
+}
+
+impl Proxy {
+    async fn start() -> Self {
+        let (bootstrap_cert, key) = generate_self_signed_cert().unwrap();
+        let tls = Arc::new(PortServerConfigs::new(
+            load_certified_key_from_pem(&bootstrap_cert, &key).unwrap(),
+        ));
+        let state = Arc::new(ProxyState {
+            snapshot: Default::default(),
+            lbs: Default::default(),
+            l4_config: Default::default(),
+            frontend_tls: Arc::clone(&tls),
+        });
+
+        let (http, _) = mpsc::channel(1);
+        let (https, handed_off) = mpsc::channel(16);
+        let (l4, lbs) = (state.l4_config.clone(), state.lbs.clone());
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_l4_proxy(l4, lbs, Handoffs { http, https }));
+        });
+
+        let proxy = Arc::new(ProxyService::new(
+            state.snapshot.clone(),
+            ext_authz_test_metrics(),
+            Arc::new(Outliers::new(OutlierConfig::default())),
+            Upstream::new(Executor::default()),
+        ));
+        let service =
+            PortTlsAcceptor::new(tls, HttpServer::auto(Executor::default()).service(proxy));
+        let (acceptor, queue) = mpsc::channel(16);
+        let shutdown = rama::graceful::Shutdown::new(std::future::pending::<()>());
+        tokio::spawn(handoff_loop(
+            queue,
+            service,
+            Executor::default(),
+            shutdown.guard(),
+        ));
+        Self {
+            bootstrap_cert,
+            state,
+            handed_off,
+            acceptor,
+            _shutdown: shutdown,
+        }
+    }
+
+    /// Install `config` up to the point where the receiver would report it.
+    fn install(&self, config: CompiledConfig) {
+        apply_config(config, &self.state).unwrap();
+    }
+
+    /// Connect to `port` once the listener manager has bound it.
+    async fn connect(&self, port: u16) -> TcpStream {
+        tokio::time::timeout(IN_TIME, async {
+            loop {
+                if let Ok(tcp) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
+                    return tcp;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("listener bound in time")
+    }
+
+    /// The next socket the listener manager hands off.
+    async fn next_handoff(&mut self) -> std::net::TcpStream {
+        tokio::time::timeout(IN_TIME, self.handed_off.recv())
+            .await
+            .expect("socket handed off in time")
+            .expect("listener manager running")
+    }
+
+    /// Finish the TLS handshake on `tcp`, passing its socket straight through
+    /// the hand-off queue. A server that never answers fails the test.
+    async fn handshake(
+        &mut self,
+        tcp: TcpStream,
+        client: &Arc<rustls::ClientConfig>,
+        sni: &str,
+    ) -> std::io::Result<TlsStream<TcpStream>> {
+        let pass = async {
+            let socket = self.next_handoff().await;
+            self.acceptor.send(socket).await.unwrap();
+        };
+        let (tls, ()) = tokio::time::timeout(IN_TIME, async {
+            tokio::join!(handshake(tcp, client, sni), pass)
+        })
+        .await
+        .expect("handshake decided in time");
+        tls
+    }
+
+    /// A request on a new connection to `port`.
+    async fn get(
+        &mut self,
+        port: u16,
+        client: &Arc<rustls::ClientConfig>,
+        sni: &str,
+    ) -> std::io::Result<String> {
+        let tcp = self.connect(port).await;
+        let mut tls = self.handshake(tcp, client, sni).await?;
+        tokio::time::timeout(IN_TIME, request(&mut tls, sni))
+            .await
+            .expect("request decided in time")
+    }
+}
+
+fn assert_ok(response: std::io::Result<String>, what: &str) {
+    let response = response.unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert!(response.starts_with("HTTP/1.1 200"), "{what}: {response}");
+}
+
+/// Where a connection waits while its listener is withdrawn.
+#[derive(Clone, Copy, PartialEq)]
+enum HeldAt {
+    /// Accepted; the listener manager waits for the ClientHello.
+    BeforeClientHello,
+    /// In the queue between the listener manager and the TLS acceptor.
+    AfterHandoff,
+}
+
+/// MIP-0004 "HTTPS withdrawal during handoff" (#76): P requires client
+/// certificates and Q does not. A connection to P without a certificate is
+/// held while P is withdrawn.
+async fn withdrawn_https_port_rejects_a_held_connection(held_at: HeldAt) {
+    let (backend, hits) = backend("app").await;
+    let server = server_cert("localhost");
+    let client_ca = issue("client", rcgen::ExtendedKeyUsagePurpose::ClientAuth);
+    let anonymous = client(&[&server.ca], None);
+    let authenticated = client(&[&server.ca], Some(&client_ca));
+    let (p, q) = (free_port().await, free_port().await);
+    let with_p = || {
+        config(
+            vec![
+                https(p, "", Some(&server), Some(&client_ca)),
+                https(q, "", Some(&server), None),
+            ],
+            backend,
+        )
+    };
+
+    let mut proxy = Proxy::start().await;
+    proxy.install(with_p());
+    let held = proxy.connect(p).await;
+    // Connections are accepted in order, so by the time this one is decided
+    // the listener manager has loaded the old config for `held` as well.
+    assert!(
+        proxy.get(p, &anonymous, "localhost").await.is_err(),
+        "P must require a client certificate before the withdrawal"
+    );
+
+    let withdrawn = config(vec![https(q, "", Some(&server), None)], backend);
+    let held = match held_at {
+        HeldAt::BeforeClientHello => {
+            proxy.install(withdrawn);
+            proxy.handshake(held, &anonymous, "localhost").await
+        }
+        HeldAt::AfterHandoff => {
+            let hello = handshake(held, &anonymous, "localhost");
+            let resume = async {
+                let socket = proxy.next_handoff().await;
+                proxy.install(withdrawn);
+                proxy.acceptor.send(socket).await.unwrap();
+            };
+            let (held, ()) = tokio::time::timeout(IN_TIME, async { tokio::join!(hello, resume) })
+                .await
+                .expect("held handshake decided in time");
+            held
+        }
+    };
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_ok(
+        proxy.get(q, &anonymous, "localhost").await,
+        "Q while P is withdrawn",
+    );
+
+    proxy.install(with_p());
+    assert!(proxy.get(p, &anonymous, "localhost").await.is_err());
+    assert_ok(
+        proxy.get(p, &authenticated, "localhost").await,
+        "authenticated client after P is restored",
+    );
+    let expected = hits.load(Ordering::SeqCst);
+    assert_eq!(
+        expected, 2,
+        "only Q and the authenticated client got through"
+    );
+
+    let accepted = held.is_ok();
+    if let Ok(mut tls) = held {
+        let _ = tokio::time::timeout(IN_TIME, request(&mut tls, "localhost")).await;
+    }
+    assert_eq!(
+        (accepted, hits.load(Ordering::SeqCst) - expected),
+        (false, 0),
+        "(handshake accepted without a certificate, requests that reached the backend after restore)"
+    );
+}
+
+#[tokio::test]
+async fn withdrawn_https_port_rejects_a_connection_waiting_for_its_client_hello() {
+    withdrawn_https_port_rejects_a_held_connection(HeldAt::BeforeClientHello).await;
+}
+
+#[tokio::test]
+async fn withdrawn_https_port_rejects_a_connection_waiting_for_the_tls_acceptor() {
+    withdrawn_https_port_rejects_a_held_connection(HeldAt::AfterHandoff).await;
+}
+
+/// Whether a handshake that must fail did so because the server ended it, not
+/// because this client distrusts the certificate.
+fn refused_by_server(result: std::io::Result<TlsStream<TcpStream>>) -> bool {
+    use std::io::ErrorKind::{ConnectionReset, UnexpectedEof};
+    result.is_err_and(|e| matches!(e.kind(), UnexpectedEof | ConnectionReset))
+}
+
+/// MIP-0004 "When to reuse the TLS table", endpoint-only update: the installed
+/// configs and their session caches stay, and new requests reach the new
+/// endpoint.
+#[tokio::test]
+async fn endpoint_only_update_keeps_the_tls_table() {
+    let ((old, old_hits), (new, new_hits)) = (backend("old").await, backend("new").await);
+    let server = server_cert("localhost");
+    let client_ca = issue("client", rcgen::ExtendedKeyUsagePurpose::ClientAuth);
+    let anonymous = client(&[&server.ca], None);
+    let (p, q) = (free_port().await, free_port().await);
+    let listeners = || {
+        vec![
+            https(p, "", Some(&server), Some(&client_ca)),
+            https(q, "", Some(&server), None),
+        ]
+    };
+    let mut proxy = Proxy::start().await;
+    proxy.install(config(listeners(), old));
+    assert_ok(proxy.get(q, &anonymous, "localhost").await, "old endpoint");
+    let handles =
+        |proxy: &Proxy| [p, q].map(|port| proxy.state.frontend_tls.config_for_port(port).unwrap());
+    let before = handles(&proxy);
+
+    proxy.install(config(listeners(), new));
+    for (before, after) in before.iter().zip(&handles(&proxy)) {
+        assert!(Arc::ptr_eq(before, after));
+        assert!(Arc::ptr_eq(&before.session_storage, &after.session_storage));
+        assert!(Arc::ptr_eq(&before.ticketer, &after.ticketer));
+    }
+    assert_ok(proxy.get(q, &anonymous, "localhost").await, "new endpoint");
+    assert_eq!(
+        (
+            old_hits.load(Ordering::SeqCst),
+            new_hits.load(Ordering::SeqCst)
+        ),
+        (1, 1)
+    );
+}
+
+/// MIP-0004 "When to reuse the TLS table", port move: the only listener on P
+/// moves to Q, unused or already serving a second name.
+async fn moved_listener_serves_its_certificate_on_the_new_port_only(q_in_use: bool) {
+    let (backend, _) = backend("app").await;
+    let (moved, other) = (server_cert("moved.test"), server_cert("other.test"));
+    let trusting_moved = client(&[&moved.ca], None);
+    let trusting_other = client(&[&other.ca], None);
+    let (p, q) = (free_port().await, free_port().await);
+    let listeners = |port: u16| {
+        let mut listeners = vec![https(port, "moved.test", Some(&moved), None)];
+        if q_in_use {
+            listeners.push(https(q, "other.test", Some(&other), None));
+        }
+        config(listeners, backend)
+    };
+    let mut proxy = Proxy::start().await;
+    proxy.install(listeners(p));
+    // Accepted before the request below, so under the old config.
+    let held = proxy.connect(p).await;
+    assert_ok(
+        proxy.get(p, &trusting_moved, "moved.test").await,
+        "P before the move",
+    );
+    if q_in_use {
+        let on_q = proxy.connect(q).await;
+        let hidden = proxy.handshake(on_q, &trusting_moved, "moved.test").await;
+        assert!(hidden.is_err(), "P's certificate must not leak to Q");
+    }
+
+    proxy.install(listeners(q));
+    let old_port = proxy.handshake(held, &trusting_moved, "moved.test").await;
+    assert!(refused_by_server(old_port), "P after the move");
+    assert_ok(
+        proxy.get(q, &trusting_moved, "moved.test").await,
+        "Q after the move",
+    );
+    if q_in_use {
+        assert_ok(
+            proxy.get(q, &trusting_other, "other.test").await,
+            "Q's own name",
+        );
+    }
+}
+
+#[tokio::test]
+async fn listener_moved_to_an_unused_port_serves_its_certificate_there() {
+    moved_listener_serves_its_certificate_on_the_new_port_only(false).await;
+}
+
+#[tokio::test]
+async fn listener_moved_to_a_port_in_use_serves_its_certificate_there() {
+    moved_listener_serves_its_certificate_on_the_new_port_only(true).await;
+}
+
+/// MIP-0004 "When to reuse the TLS table", new port without a certificate: it
+/// presents the bootstrap certificate, not one from another port.
+#[tokio::test]
+async fn new_port_without_a_certificate_presents_the_bootstrap_certificate() {
+    let (backend, _) = backend("app").await;
+    let server = server_cert("localhost");
+    let (p, q) = (free_port().await, free_port().await);
+    let mut proxy = Proxy::start().await;
+    proxy.install(config(vec![https(p, "", Some(&server), None)], backend));
+    proxy.install(config(
+        vec![https(p, "", Some(&server), None), https(q, "", None, None)],
+        backend,
+    ));
+    let trusting_bootstrap = client(&[&proxy.bootstrap_cert], None);
+    assert_ok(
+        proxy.get(q, &trusting_bootstrap, "localhost").await,
+        "port without a certificate",
+    );
+}
+
+/// Whether `PortTlsAcceptor`, on its own, refuses a TLS handshake on the stream
+/// `accept` makes of an accepted socket. `before_hello` runs while the acceptor
+/// waits for the ClientHello.
+async fn acceptor_refuses(
+    table: Arc<PortServerConfigs>,
+    server_ca: &str,
+    accept: impl FnOnce(TcpStream) -> rama::tcp::TcpStream,
+    before_hello: impl FnOnce(),
+) -> bool {
+    let service = PortTlsAcceptor::new(
+        table,
+        rama::service::service_fn(|_: rama::tls::rustls::server::TlsStream<_>| async {
+            Ok::<_, rama::error::BoxError>(())
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let stream = accept(listener.accept().await.unwrap().0);
+    let anonymous = client(&[server_ca], None);
+    let connect = async {
+        // `join!` polls the acceptor first, so it is already reading.
+        before_hello();
+        handshake(tcp, &anonymous, "localhost").await
+    };
+    let (served, tls) = tokio::join!(rama::Service::serve(&service, stream), connect);
+    let refused = refused_by_server(tls);
+    assert_eq!(served.is_err(), refused);
+    refused
+}
+
+#[tokio::test]
+async fn port_is_looked_up_when_the_client_hello_arrives() {
+    let server = server_cert("localhost");
+    let table = || tls_table_443((&server.cert, &server.key), None);
+    assert!(!acceptor_refuses(table(), &server.ca, accepted_on_443, || ()).await);
+
+    let shared = table();
+    let withdraw = || shared.install(Default::default()).unwrap();
+    assert!(acceptor_refuses(Arc::clone(&shared), &server.ca, accepted_on_443, withdraw).await);
+}
+
+/// A connection without a known local port has no policy to apply.
+#[tokio::test]
+async fn unknown_local_port_is_refused() {
+    let server = server_cert("localhost");
+    let table = tls_table_443((&server.cert, &server.key), None);
+    assert!(acceptor_refuses(table, &server.ca, rama::tcp::TcpStream::new, || ()).await);
 }

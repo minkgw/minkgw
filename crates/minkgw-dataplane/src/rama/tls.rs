@@ -5,6 +5,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use log::debug;
 use rama::Service;
 use rama::crypto::pki_types::{CertificateDer, PrivateKeyDer};
 use rama::error::BoxError;
@@ -103,27 +104,39 @@ where
             .get_ref::<SocketInfo>()
             .and_then(|s| s.local_addr())
             .map(|a| a.port);
-        let config = port
-            .and_then(|p| self.tls.config_for_port(p))
-            .ok_or("local port is not an active HTTPS port")?;
-        let tls_config = TlsServerConfig::new().with_dynamic_config(Arc::new(Fixed(config)));
+        let provider = PortConfig {
+            tls: Arc::clone(&self.tls),
+            port,
+        };
+        let tls_config = TlsServerConfig::new().with_dynamic_config(Arc::new(provider));
         TlsAcceptorService::new(tls_config, PeerCertExtractor(self.inner.clone()), true)
             .serve(stream)
             .await
     }
 }
 
-/// A "dynamic" provider that always answers with the config chosen from the
-/// local port. Rama resolves it after reading the ClientHello, which also
-/// gives the request path the SNI.
-struct Fixed(Arc<ServerConfig>);
+/// Looks up the config for the local port when Rama has read the ClientHello,
+/// not when the connection was accepted: the listener may have been withdrawn
+/// in between, and an error here ends the connection before HTTP.
+struct PortConfig {
+    tls: Arc<PortServerConfigs>,
+    port: Option<u16>,
+}
 
-impl DynamicConfigProvider for Fixed {
+impl DynamicConfigProvider for PortConfig {
     async fn get_config(
         &self,
         _client_hello: rustls::server::ClientHello<'_>,
     ) -> Result<Arc<ServerConfig>, BoxError> {
-        Ok(Arc::clone(&self.0))
+        self.port
+            .and_then(|port| self.tls.config_for_port(port))
+            .ok_or_else(|| {
+                debug!(
+                    "rama: refusing TLS handshake: local port {:?} is not an active HTTPS port",
+                    self.port
+                );
+                BoxError::from("local port is not an active HTTPS port")
+            })
     }
 }
 
