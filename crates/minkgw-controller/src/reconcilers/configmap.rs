@@ -62,7 +62,9 @@ pub fn reconcile_configmap_inner(
         .map(|existing| existing.data != data)
         .unwrap_or(true)
         || rv_changed;
-    store.config_maps.insert(key.clone(), SecretState { data });
+    store
+        .config_maps
+        .insert(key.clone(), SecretState::from_config_map(data));
     // Only notify when data actually changed to avoid flooding the compilation loop
     // with irrelevant ConfigMap updates (kube-system, helm releases, etc.)
     if is_new_or_changed {

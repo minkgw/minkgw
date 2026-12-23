@@ -878,7 +878,7 @@ mod tests {
                 namespace: ns.to_string(),
                 name: name.to_string(),
             },
-            SecretState { data },
+            SecretState::from_config_map(data),
         );
     }
 
@@ -995,9 +995,7 @@ mod tests {
                 namespace: "default".to_string(),
                 name: "malformed-ca".to_string(),
             },
-            SecretState {
-                data: HashMap::new(),
-            },
+            SecretState::from_config_map(HashMap::new()),
         );
 
         let policy = make_policy(

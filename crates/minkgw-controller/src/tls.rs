@@ -102,6 +102,67 @@ impl GrpcTlsPaths {
     }
 }
 
+/// Check that `cert_pem` and `key_pem` form a server certificate that can be
+/// served: every certificate block decodes to exactly one X.509 certificate,
+/// and the signing key belongs to the first of them. Trust, names and validity
+/// dates are not checked.
+///
+/// The key check compares SubjectPublicKeyInfo bytes. rustls'
+/// `CertifiedKey::keys_match` would reparse the leaf with webpki, which rejects
+/// certificates that clients accept today, such as X.509 v1 leaves and v3 leaves
+/// with a critical `certificatePolicies` extension.
+pub(crate) fn validate_server_pair(cert_pem: &str, key_pem: &str) -> Result<(), String> {
+    #[cfg(test)]
+    SERVER_PAIR_VALIDATIONS.with(|n| n.set(n.get() + 1));
+
+    let chain = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("tls.crt is not valid PEM: {e}"))?;
+    let certs = chain
+        .iter()
+        .enumerate()
+        .map(
+            |(i, der)| match x509_parser::parse_x509_certificate(der.as_ref()) {
+                Ok(([], cert)) => Ok(cert),
+                Ok(_) => Err(format!(
+                    "certificate {} in tls.crt has trailing bytes",
+                    i + 1
+                )),
+                Err(e) => Err(format!(
+                    "certificate {} in tls.crt is not valid X.509: {e}",
+                    i + 1
+                )),
+            },
+        )
+        .collect::<Result<Vec<_>, _>>()?;
+    let leaf = certs
+        .first()
+        .ok_or_else(|| "tls.crt contains no certificate".to_string())?;
+
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .map_err(|e| format!("tls.key is not a valid PEM private key: {e}"))?;
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
+        .map_err(|e| format!("tls.key cannot be loaded: {e}"))?;
+    let public_key = signing_key
+        .public_key()
+        .ok_or_else(|| "tls.key has no public key to compare with tls.crt".to_string())?;
+    if leaf.public_key().raw != public_key.as_ref() {
+        return Err("tls.key does not match the first certificate in tls.crt".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static SERVER_PAIR_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Calls to [`validate_server_pair`] on this thread.
+#[cfg(test)]
+pub(crate) fn server_pair_validations() -> usize {
+    SERVER_PAIR_VALIDATIONS.with(std::cell::Cell::get)
+}
+
 fn read_non_empty(label: &str, path: &str) -> Result<String, String> {
     let contents = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read {label} at {path}: {e}"))?;
@@ -259,5 +320,118 @@ mod tests {
             .unwrap()
             .expect("mTLS config must be built");
         assert!(tls_mtls.mtls_enabled);
+    }
+
+    /// X.509 v1 leaf for `TEST_KEY_PEM`, with the hostname in its common name.
+    const V1_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIICsTCCAZkCFEiiioTxuD6oSXENm0PKZtDX8zmjMA0GCSqGSIb3DQEBCwUAMBQx
+EjAQBgNVBAMMCWxvY2FsaG9zdDAgFw0yNjEyMjMxOTQ4MjhaGA8yMTI2MTEyOTE5
+NDgyOFowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEFAAOC
+AQ8AMIIBCgKCAQEAtWS6t8vttgYcJJvaCvC57FlXhqyqaMSC3weevQ5CexSE707E
+Z9fFmWYeDxIJeXK6v6PO2mHzNkMfTsPojLfh8TsPY/5qcmu3C4dpvM17Kb9vMSmB
+21hA2I42oSW9VeLnLpnwOoRL/offZPlsyp64E4Nptay7/4LTirvVW0dk47+VQNMg
+PFy4HR6ca7UduodeHsz2v/b+GHM3A/bILWQjRcGamAWO6awUfxq7TwV8SqWKtzHq
+Pr88RqhpQIelcQCKGPQSmTNb3Rwh4zZ8FNJI9y87arqPPA0yx0MgZnxlq80K7Nbz
+87gLw/gK31ywnpXfR/VGFDWHVk91nzMmSdOztQIDAQABMA0GCSqGSIb3DQEBCwUA
+A4IBAQChkWNQulZuIhxk4iTU7JZd9AwxGe6U5Fspyef8/2WUn5D/Ymf1e0NbrxYa
+LIx6OpLhdnE5yf5L2ehMxz/x6KSA48TZLprBncN87Ceut35mptxlpX2LluQ+fVVE
+abynIwlZHgUV6GqZMccKii7tfVlUEovGCa0aUqPtMHzJocCxoWa6Y0ttQypUNOmC
+Q7sF3vAIISzcFTLPEwGYzwijK4cYFWqIdcQNG93NCu0lXXpw0nOQB7TtqUYRWq6q
+XpMYVi+BU9pLkRNBDY6s+pOM3pMELg7r40t8Ovqc+NazKu2d5Ou8FCMtWH2Cm3iS
+Ri5PHQpSK6UhHoZzH9+k14qdwQHe
+-----END CERTIFICATE-----
+";
+
+    /// Whether rustls' own key check accepts the pair.
+    fn keys_match(cert_pem: &str, key_pem: &str) -> bool {
+        let chain = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+        let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).unwrap();
+        rustls::sign::CertifiedKey::new(chain, key)
+            .keys_match()
+            .is_ok()
+    }
+
+    #[test]
+    fn server_pair_accepts_every_supported_key_type() {
+        validate_server_pair(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+        for alg in [
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ED25519,
+        ] {
+            let key = rcgen::KeyPair::generate_for(alg).unwrap();
+            let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+                .unwrap()
+                .self_signed(&key)
+                .unwrap();
+            // The leaf comes first; its issuer's key is irrelevant.
+            let chain = format!("{}{TEST_CERT_PEM}", cert.pem());
+            validate_server_pair(&chain, &key.serialize_pem()).unwrap();
+            let reversed = format!("{TEST_CERT_PEM}{}", cert.pem());
+            assert!(validate_server_pair(&reversed, &key.serialize_pem()).is_err());
+        }
+    }
+
+    /// Leaves that webpki rejects but clients accept today.
+    #[test]
+    fn server_pair_accepts_v1_and_critical_policy_leaves() {
+        validate_server_pair(V1_CERT_PEM, TEST_KEY_PEM).unwrap();
+        assert!(!keys_match(V1_CERT_PEM, TEST_KEY_PEM));
+
+        // certificatePolicies = { anyPolicy }, critical.
+        let mut policies = rcgen::CustomExtension::from_oid_content(
+            &[2, 5, 29, 32],
+            vec![0x30, 0x08, 0x30, 0x06, 0x06, 0x04, 0x55, 0x1d, 0x20, 0x00],
+        );
+        policies.set_criticality(true);
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params.custom_extensions = vec![policies];
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap().pem();
+        let key = key.serialize_pem();
+        validate_server_pair(&cert, &key).unwrap();
+        assert!(!keys_match(&cert, &key));
+
+        for cert in [V1_CERT_PEM, &cert] {
+            assert!(validate_server_pair(cert, MISMATCHED_KEY_PEM).is_err());
+        }
+    }
+
+    #[test]
+    fn server_pair_rejects_malformed_material() {
+        for (fault, cert, key) in crate::test_support::malformed_server_pairs() {
+            assert!(validate_server_pair(&cert, key).is_err(), "{fault}");
+        }
+
+        let der = CertificateDer::from_pem_slice(TEST_CERT_PEM.as_bytes()).unwrap();
+        let mut trailing = der.to_vec();
+        trailing.push(0);
+        let trailing = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            serde_json::to_value(k8s_openapi::ByteString(trailing))
+                .unwrap()
+                .as_str()
+                .unwrap()
+        );
+        for (cert, key, expected) in [
+            (trailing.as_str(), TEST_KEY_PEM, "trailing bytes"),
+            ("", TEST_KEY_PEM, "no certificate"),
+            ("garbage", TEST_KEY_PEM, "no certificate"),
+            (TEST_KEY_PEM, TEST_KEY_PEM, "no certificate"),
+            (TEST_CERT_PEM, "", "not a valid PEM private key"),
+            (TEST_CERT_PEM, TEST_CERT_PEM, "not a valid PEM private key"),
+            (
+                TEST_CERT_PEM,
+                "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+                "cannot be loaded",
+            ),
+            (TEST_CERT_PEM, MISMATCHED_KEY_PEM, "does not match"),
+        ] {
+            let error = validate_server_pair(cert, key).unwrap_err();
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
     }
 }

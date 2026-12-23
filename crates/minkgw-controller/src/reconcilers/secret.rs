@@ -1,8 +1,9 @@
 //! Secret reconciler.
 //!
 //! Caches Secret data so Gateway listeners (certificateRefs) and the Gateway
-//! backend client certificate can be resolved at compile time. When a Secret
-//! changes, triggers recompilation so listeners pick up new certificates.
+//! backend client certificate can be resolved at compile time. A TLS pair is
+//! validated once, when it arrives, and the verdict is stored with it. When a
+//! Secret changes, triggers recompilation so listeners pick up new certificates.
 
 use super::{ReconcileContext, ReconcileError};
 use crate::store::{ConfigStore, NamespacedName, SecretState};
@@ -82,7 +83,11 @@ pub fn reconcile_inner(secret: &Secret, store: &ConfigStore) -> Result<(), Recon
         }
         diff
     };
-    let data_changed = store.insert_and_notify(&store.secrets, key.clone(), SecretState { data });
+    // A statement of its own, so that the map guard is dropped before a new
+    // pair is validated.
+    let known = store.secrets.get(&key).and_then(|s| s.verdict_for(&data));
+    let state = SecretState::from_secret(data, known);
+    let data_changed = store.insert_and_notify(&store.secrets, key.clone(), state);
     if invalid_changed && !data_changed {
         store.notify_change();
     }

@@ -44,8 +44,8 @@ fn store() -> ConfigStore {
     );
     store.secrets.insert(
         key("cert"),
-        SecretState {
-            data: HashMap::from([
+        SecretState::from_secret(
+            HashMap::from([
                 (
                     "tls.crt".to_string(),
                     gateway_tests::TEST_CERT_PEM.to_string(),
@@ -55,7 +55,8 @@ fn store() -> ConfigStore {
                     gateway_tests::TEST_KEY_PEM.to_string(),
                 ),
             ]),
-        },
+            None,
+        ),
     );
     store
 }
