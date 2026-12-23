@@ -13,6 +13,8 @@
 
 pub mod bootstrap;
 pub mod config_receiver;
+#[cfg(all(test, not(coverage)))]
+mod dp_model;
 pub mod ext_authz;
 pub mod h2;
 pub mod l4_proxy;

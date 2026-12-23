@@ -2322,6 +2322,7 @@ dependencies = [
  "http",
  "hyper-util",
  "log",
+ "minkgw-model-check",
  "minkgw-types",
  "prometheus",
  "rand",
