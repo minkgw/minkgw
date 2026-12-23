@@ -76,6 +76,9 @@ jobs:
       - name: Test badge helper scripts
         run: python3 -W error .github/scripts/test_badge_scripts.py -v
 
+      - name: Test performance gate script
+        run: python3 -W error .github/scripts/test_perf_gate.py -v
+
       - name: Test docs and release metadata alignment
         run: python3 -W error .github/scripts/test_docs_and_release_drift.py -v
 
@@ -163,6 +166,36 @@ jobs:
 
       - name: Check advisories
         run: cargo deny --locked check advisories
+
+  # Compares the instructions the hot paths execute with the parent commit:
+  # the tip of the base branch for a pull request's merge commit, and the
+  # previous commit on main. Pushes to main also fill the build cache that
+  # pull requests start from.
+  perf-gate:
+    name: performance gate
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install protoc and valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler valgrind
+
+      - name: Compare instruction counts
+        run: python3 scripts/ci/perf-gate.py --base HEAD^1
 
   # Line coverage measurement and artifact upload for badge publication. The
   # job has read-only access; badge publication is a separate job.

@@ -565,6 +565,29 @@ cargo test --locked -p minkgw-dataplane-core dp_model -- --test-threads=1
 cargo test --locked -p minkgw-dataplane dp_model -- --test-threads=1
 ```
 
+### Performance gate
+
+The `performance gate` job in [`ci-checks.yml`](../.github/workflows/ci-checks.yml) keeps the changes of each phase from slowing down the hot paths. [`scripts/ci/perf-gate.py`](../scripts/ci/perf-gate.py) builds the `perf_gate` benches of a change and of its parent commit with the release profile. It runs both under callgrind on the same machine and compares the instructions executed. A scenario that executes over 5% more fails the job.
+
+It counts instructions because wall-clock times on shared runners vary by more than the regressions worth catching. Repeated runs of a scenario give the same count, or one within about 1% where hash maps use random seeds, so the gate takes the median of three. The count leaves out lock contention, cache misses, time in the kernel and network latency. Measure those separately when a change affects them.
+
+| Scenario | Measured work |
+|---|---|
+| `plan_request_exact`, `plan_request_prefix_scan`, `plan_request_no_match` | Listener selection, route matching and planning for one request with 500 routes on 10 hosts |
+| `apply_config_cold` | First config: 500 routes and 500 Services, without HTTPS listeners |
+| `apply_config_endpoint_update` | One endpoint changes; certificates and all other endpoints stay the same |
+| `frontend_tls_select` | `ServerConfig` and certificate for four ClientHellos, after the hello is parsed |
+| `listener_manager_idle_100_ticks` | 100 passes of the listener manager with 16 bound ports and an unchanged config, including the Tokio timer |
+| `compile_config` | Controller compile of 500 HTTPRoutes attached to an HTTP and an HTTPS listener |
+
+The HTTP/1 idle pool is not covered: it is private to the `minkgw-dataplane` binary, which benches cannot link.
+
+**Comparing across API changes.** Each commit runs its own version of the benches. A change to a benchmarked API therefore updates the bench in the same pull request and keeps the scenario name, and a change to the workload renames the scenario. New scenarios are reported and cannot fail. A removed scenario fails until it is accepted. When the parent has no benches at all, it is measured with those of the change. A commit that does not build its benches fails the job.
+
+**Accepting a regression.** Add an entry with the new limit and the reason to [`scripts/ci/perf-gate.toml`](../scripts/ci/perf-gate.toml) in the same pull request, where reviewers see it. The entry counts only in the change that adds or edits it.
+
+**Running it locally.** `make perf-gate` compares the working tree with its merge base on `main`. The gate cannot see several increases below 5% add up, so at the end of each phase also compare with a commit from before the phase using `make perf-gate PERF_BASE=<commit>`. A commit older than the gate has no benches of its own, so this works for it only if the current ones build against it.
+
 ## 8. Decisions for review
 
 - **Start with listener recovery.** The entire failure fits in one port, one fault and an unchanged config. It exercises progress, state identity and replay before adding the HTTP runtime.

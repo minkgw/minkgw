@@ -39,5 +39,9 @@ minkgw-model-check = { path = "../minkgw-model-check" }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true }
 
+[[bench]]
+name = "perf_gate"
+harness = false
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
