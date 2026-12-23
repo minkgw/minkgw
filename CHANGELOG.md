@@ -12,6 +12,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Target Gateway API v1.7.1, which [GHSA-mgfg-vvp2-32xf](https://github.com/kubernetes-sigs/gateway-api/security/advisories/GHSA-mgfg-vvp2-32xf) recommends: the documented install commands, the chart's `ListenerSet` CRD, the conformance suite and CI now use the v1.7.1 experimental bundle. The CRD schemas are unchanged from v1.7.0, so v1.7.0 CRDs keep working. The bundle adds a `ValidatingAdmissionPolicy` that rejects control headers in `externalAuth.http.allowedResponseHeaders`; minkgw supports only the `GRPC` protocol and already rejects `http` configuration. v1.7.1 also requires a forwarded body over `forwardBody.maxSize` to be rejected with `413`, which minkgw already does.
 - Parse `tlsPolicy.yaml` with `serde-saphyr`, a pure-Rust YAML parser with size and alias-expansion limits, replacing `serde_yaml_ng` and its unmaintained `unsafe-libyaml` backend ([RUSTSEC-2024-0449](https://rustsec.org/advisories/RUSTSEC-2024-0449)). Besides the `!` tag and negative zero above, a lone `...` and `!!null` now read as null, and parse errors now carry a line and column. Every other input in a 152-case comparison of the two parsers is accepted or rejected as before.
 
+### Security
+- **A revoked `ReferenceGrant` now stops use of a cross-namespace backend client certificate on the next compile:** the compiler checks the grant again before it reads the Secret named by a Gateway's `spec.tls.backend.clientCertificateRef`. Previously, the certificate and private key were still sent to the Gateway's dataplane until the Gateway was reconciled.
+
 ### Fixed
 - When the first bind of a listener port fails, the dataplane now retries it every second until it is bound or no longer wanted. Previously a TCP or UDP port that was briefly in use when its listener was published stayed unbound until the next config change.
 
