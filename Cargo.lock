@@ -2267,6 +2267,7 @@ dependencies = [
  "minkgw-model-check",
  "minkgw-types",
  "prost",
+ "rcgen",
  "regex",
  "rustls",
  "schemars",
