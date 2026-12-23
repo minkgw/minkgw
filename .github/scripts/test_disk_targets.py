@@ -30,8 +30,18 @@ class DiskTargetTests(unittest.TestCase):
             f'echo "/dev/root 999999999 1 {free_kib} 1% /"',
         )
 
+    def fake_disk_usage(self, body):
+        """Replace `shutil.disk_usage` in every Python that `make` starts."""
+        (self.tmp / "sitecustomize.py").write_text(
+            f"import shutil\n\ndef disk_usage(path):\n    {body}\n\nshutil.disk_usage = disk_usage\n"
+        )
+
+    def fake_free(self, free_kib):
+        self.fake_df(free_kib)
+        self.fake_disk_usage(f"return shutil._ntuple_diskusage(0, 0, {free_kib} * 1024)")
+
     def make(self, *args):
-        env = dict(os.environ, HOME=str(self.tmp), PATH=f"{self.tmp}{os.pathsep}{os.environ['PATH']}")
+        env = dict(os.environ, HOME=str(self.tmp), PATH=f"{self.tmp}{os.pathsep}{os.environ['PATH']}", PYTHONPATH=str(self.tmp))
         env.pop("MAKEFLAGS", None)
         return subprocess.run(
             ["make", "--no-print-directory", *args],
@@ -39,24 +49,33 @@ class DiskTargetTests(unittest.TestCase):
         )
 
     def test_disk_check_passes_at_the_minimum(self):
-        self.fake_df(20 * GIB_IN_KIB)
+        self.fake_free(20 * GIB_IN_KIB)
         result = self.make("disk-check")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "")
 
     def test_disk_check_refuses_below_the_minimum(self):
-        self.fake_df(20 * GIB_IN_KIB - 1)
+        self.fake_free(20 * GIB_IN_KIB - 1)
         result = self.make("disk-check")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("19 GiB free", result.stdout)
 
+    def test_disk_check_is_not_misled_by_spaces_in_the_filesystem_name(self):
+        self.fake_free(GIB_IN_KIB)
+        self.fake("df", 'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"\n'
+                        'echo "//nas/Team Share 104857600 103809024 1048576 99% /home"')
+        result = self.make("disk-check")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("1 GiB free", result.stdout)
+
     def test_disk_check_refuses_when_free_space_is_unknown(self):
         self.fake("df", "exit 1")
+        self.fake_disk_usage('raise OSError("lookup failed")')
         result = self.make("disk-check")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cannot read free space", result.stdout)
 
-    def test_disk_check_works_with_the_system_df(self):
+    def test_disk_check_works_with_the_real_filesystem(self):
         result = self.make("disk-check", "DISK_MIN_FREE_GB=999999999")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("GiB free", result.stdout)

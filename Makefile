@@ -52,8 +52,8 @@ DISK_MIN_FREE_GB ?= 20
 K3D_NODE := k3d-$(K3D_CLUSTER)-server-0
 
 disk-check:
-	@free=$$(df -Pk "$$HOME" | awk 'NR==2 {print int($$4 / 1048576)}'); \
-	if [ -z "$$free" ]; then echo "disk-check: cannot read free space for $$HOME from df"; exit 1; fi; \
+	@free=$$($(PYTHON) -c 'import os, shutil; print(shutil.disk_usage(os.environ["HOME"]).free >> 30)'); \
+	if [ -z "$$free" ]; then echo "disk-check: cannot read free space for $$HOME"; exit 1; fi; \
 	if [ "$$free" -lt $(DISK_MIN_FREE_GB) ]; then \
 	  echo "disk-check: $$free GiB free on the host, need $(DISK_MIN_FREE_GB); run 'make disk-prune' (and 'make disk-report' to see what is using it)"; exit 1; fi
 
