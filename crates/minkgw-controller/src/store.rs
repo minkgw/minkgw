@@ -34,9 +34,6 @@ pub struct ConfigStore {
     /// Latest Kubernetes `metadata.resourceVersion` observed per ConfigMap,
     /// included in GatewayClass status messages when citing active/retained inputs.
     pub config_map_rvs: DashMap<NamespacedName, String>,
-    /// Gateway-wide TLS settings (`spec.tls`), keyed by Gateway. Written by the
-    /// Gateway reconciler next to `gateways`; absent = no mTLS on that Gateway.
-    pub gateway_tls: DashMap<NamespacedName, GatewayTlsState>,
     /// Maps (namespace, service_name, service_port) → target_port.
     /// Populated by the Service reconciler. Used by the compiler to translate
     /// service ports (referenced in HTTPRoute backendRefs) to endpoint ports
@@ -288,7 +285,6 @@ impl ConfigStore {
             secret_invalid_utf8_keys: DashMap::new(),
             config_maps: DashMap::new(),
             config_map_rvs: DashMap::new(),
-            gateway_tls: DashMap::new(),
             service_port_map: DashMap::new(),
             service_app_protocols: DashMap::new(),
             service_port_names: DashMap::new(),
@@ -549,6 +545,16 @@ impl ConfigStore {
         true
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_gateway_tls(&self, key: &NamespacedName, tls: GatewayTlsState) {
+        self.gateways.get_mut(key).unwrap().tls = tls;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gateway_tls_state(&self, key: &NamespacedName) -> GatewayTlsState {
+        self.gateways.get(key).unwrap().tls.clone()
+    }
+
     /// Evict a Gateway and all derived state/metrics from the store.
     /// Returns true if an entry in `self.gateways` was removed.
     pub fn evict_gateway(&self, key: &NamespacedName) -> bool {
@@ -561,7 +567,6 @@ impl ConfigStore {
     }
 
     fn evict_gateway_inner(&self, key: &NamespacedName, publish_gateway_event: bool) -> bool {
-        self.gateway_tls.remove(key);
         self.static_address_conflicts.remove(key);
         self.service_replacements.remove(key);
         self.gateway_dataplane_service.remove(key);
@@ -1636,26 +1641,22 @@ impl ConfigStore {
     /// Gateway (certificateRefs or backend client certificate) in the store.
     /// Used by the secret reconciler to avoid storing unreferenced secrets.
     pub fn is_secret_referenced(&self, namespace: &str, name: &str) -> bool {
-        // Check Gateway TLS certificate references
         for entry in self.gateways.iter() {
+            if entry
+                .value()
+                .tls
+                .backend_client_cert_ref
+                .as_ref()
+                .is_some_and(|r| r.namespace == namespace && r.name == name)
+            {
+                return true;
+            }
             for listener in &entry.value().listeners {
                 for (cert_ns, cert_name) in &listener.tls_cert_refs {
                     if cert_ns == namespace && cert_name == name {
                         return true;
                     }
                 }
-            }
-        }
-
-        // Check Gateway backend client certificate references
-        for entry in self.gateway_tls.iter() {
-            if entry
-                .value()
-                .backend_client_cert_ref
-                .as_ref()
-                .is_some_and(|r| r.namespace == namespace && r.name == name)
-            {
-                return true;
             }
         }
 
@@ -1845,7 +1846,6 @@ impl ConfigStore {
             secret_invalid_utf8_keys: model_map(),
             config_maps: model_map(),
             config_map_rvs: model_map(),
-            gateway_tls: model_map(),
             service_port_map: model_map(),
             service_app_protocols: model_map(),
             service_port_names: model_map(),
@@ -1904,7 +1904,6 @@ impl ConfigStore {
             secret_invalid_utf8_keys,
             config_maps,
             config_map_rvs,
-            gateway_tls,
             service_port_map,
             service_app_protocols,
             service_port_names,
@@ -1961,7 +1960,6 @@ impl ConfigStore {
             secret_invalid_utf8_keys: clone_model_map(secret_invalid_utf8_keys),
             config_maps: clone_model_map(config_maps),
             config_map_rvs: clone_model_map(config_map_rvs),
-            gateway_tls: clone_model_map(gateway_tls),
             service_port_map: clone_model_map(service_port_map),
             service_app_protocols: clone_model_map(service_app_protocols),
             service_port_names: clone_model_map(service_port_names),
@@ -2077,7 +2075,6 @@ impl ConfigStore {
             secret_invalid_utf8_keys,
             config_maps,
             config_map_rvs,
-            gateway_tls,
             service_port_map,
             service_app_protocols,
             service_port_names,
@@ -2196,30 +2193,6 @@ impl ConfigStore {
                 .collect();
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             out.push_str(&format!("config_map_rvs: {entries:?}\n"));
-        }
-        if !gateway_tls.is_empty() {
-            let mut entries: Vec<_> = gateway_tls
-                .iter()
-                .map(|e| {
-                    let v = e.value();
-                    let per_port: BTreeMap<u16, ClientValidationOutcome> = v
-                        .frontend_per_port
-                        .iter()
-                        .map(|(&p, o)| (p, o.clone()))
-                        .collect();
-                    (
-                        e.key().clone(),
-                        (
-                            v.frontend_default.clone(),
-                            per_port,
-                            v.backend_client_cert_ref.clone(),
-                            v.backend_client_cert_blocked,
-                        ),
-                    )
-                })
-                .collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            out.push_str(&format!("gateway_tls: {entries:?}\n"));
         }
 
         dump_service_key_map(&mut out, "service_port_map", service_port_map);
@@ -2379,7 +2352,6 @@ impl ConfigStore {
             secret_invalid_utf8_keys,
             config_maps,
             config_map_rvs,
-            gateway_tls,
             service_port_map,
             service_app_protocols,
             service_port_names,
@@ -2583,31 +2555,6 @@ impl ConfigStore {
                     (0u8, rank).hash(h);
                 } else {
                     (1u8, rv).hash(h);
-                }
-            }
-        }
-        if !gateway_tls.is_empty() {
-            use std::fmt::Write as _;
-
-            "gateway_tls".hash(h);
-            let mut keys: Vec<NamespacedName> =
-                gateway_tls.iter().map(|e| e.key().clone()).collect();
-            keys.sort();
-            keys.len().hash(h);
-            for k in &keys {
-                k.hash(h);
-                if let Some(entry) = gateway_tls.get(k) {
-                    let v = entry.value();
-                    let per_port: BTreeMap<u16, &ClientValidationOutcome> =
-                        v.frontend_per_port.iter().map(|(&p, o)| (p, o)).collect();
-                    let _ = write!(
-                        HashWriter(h),
-                        "{:?}|{per_port:?}|{:?}|{}",
-                        v.frontend_default,
-                        v.backend_client_cert_ref,
-                        v.backend_client_cert_blocked
-                    );
-                    0xffu8.hash(h);
                 }
             }
         }
@@ -3023,6 +2970,9 @@ pub struct GatewayState {
     /// entry is (label_key, label_value). All must match on the ListenerSet's
     /// namespace for acceptance.
     pub allowed_listener_match_labels: Vec<(String, String)>,
+    /// `spec.tls`. Kept with the listeners so that no reader sees them without
+    /// the client validation that goes with them.
+    pub tls: GatewayTlsState,
 }
 
 /// Validated ListenerSet state. Mirrors the subset of ListenerSetSpec + status
@@ -3053,7 +3003,7 @@ pub struct GatewayTlsState {
     pub frontend_default: Option<ClientValidationOutcome>,
     /// `spec.tls.frontend.perPort[]`, keyed by port. Overrides the default for
     /// HTTPS listeners on that port.
-    pub frontend_per_port: HashMap<u16, ClientValidationOutcome>,
+    pub frontend_per_port: BTreeMap<u16, ClientValidationOutcome>,
     /// `spec.tls.backend.clientCertificateRef`, resolved to a Secret key when
     /// the reference is valid and compliant. The compiler inlines the Secret's PEM data.
     pub backend_client_cert_ref: Option<NamespacedName>,
@@ -3091,6 +3041,9 @@ pub enum ClientValidationOutcome {
     /// Listener `ResolvedRefs=False` with this reason/message and
     /// `Accepted=False/NoValidCACertificate`.
     Invalid {
+        /// The configured mode, which the compiler keeps sending while a
+        /// listener on the port is still compiled.
+        mode: String,
         reason: String,
         message: String,
     },

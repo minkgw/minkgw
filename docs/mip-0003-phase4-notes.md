@@ -16,7 +16,7 @@ Restart-survival pointers for Phase 4 of `docs/mip-0003-verification.md`.
 
 - Created `crates/minkgw-controller/src/esr_model/properties.rs`:
   - `check_foreign_status_preserved`: checks that every `/status` write on routes (`parents`) and `BackendTLSPolicy` (`ancestors`) preserves all foreign `controllerName` entries verbatim (`Vec<Value>`).
-  - `check_no_dangling_store_parents`: checks at every resting place that no stored route, accepted `ListenerSet`, `Gateway`, `gateway_dataplane_service`, `gateway_tls`, or `provisioned_gateways` entry refers to an absent/unaccepted parent.
+  - `check_no_dangling_store_parents`: checks at every resting place that no stored route, accepted `ListenerSet`, `Gateway`, `gateway_dataplane_service`, or `provisioned_gateways` entry refers to an absent/unaccepted parent.
   - `check_compiled_config_matches_fresh`: compiles both resting and fresh-oracle `ConfigStore` via `compile_config_with_withheld`, computes `config_fingerprint` before sorting unordered collections (`prost::Message::encode_to_vec`), and verifies exact equality of `CompiledConfig`, fingerprint, and sorted withheld Gateway set.
 - Exported `properties` and added `#[cfg(all(test, not(coverage)))]` mutation switches in `crates/minkgw-controller/src/esr_model/mod.rs`:
   - `drop_foreign_status_entries` (`crates/minkgw-controller/src/status.rs::merge_route_parents`)

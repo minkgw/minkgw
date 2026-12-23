@@ -2351,10 +2351,12 @@ version = "0.7.1"
 dependencies = [
  "prost",
  "prost-types",
+ "rustls",
  "tonic",
  "tonic-build",
  "tonic-prost",
  "tonic-prost-build",
+ "x509-parser",
 ]
 
 [[package]]

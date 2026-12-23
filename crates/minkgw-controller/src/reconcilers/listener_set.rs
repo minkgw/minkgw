@@ -412,11 +412,13 @@ pub fn evaluate_listener_set_with_audit(
         // port, ListenerSet listeners included. An invalid block fails
         // ResolvedRefs and rejects the listener (NoValidCACertificate).
         let frontend_validation_error: Option<(String, String)> = if l.protocol == "HTTPS" {
-            store.gateway_tls.get(&parent_key).and_then(|tls| {
-                match tls.frontend_validation_for_port(l.port) {
-                    Some(crate::store::ClientValidationOutcome::Invalid { reason, message }) => {
-                        Some((reason.clone(), message.clone()))
-                    }
+            gateway_entry.as_ref().and_then(|gw| {
+                match gw.tls.frontend_validation_for_port(l.port) {
+                    Some(crate::store::ClientValidationOutcome::Invalid {
+                        reason,
+                        message,
+                        ..
+                    }) => Some((reason.clone(), message.clone())),
                     Some(crate::store::ClientValidationOutcome::Valid(v)) => v.ref_error.clone(),
                     None => None,
                 }
@@ -425,9 +427,9 @@ pub fn evaluate_listener_set_with_audit(
             None
         };
         let no_valid_ca = l.protocol == "HTTPS"
-            && store.gateway_tls.get(&parent_key).is_some_and(|tls| {
+            && gateway_entry.as_ref().is_some_and(|gw| {
                 matches!(
-                    tls.frontend_validation_for_port(l.port),
+                    gw.tls.frontend_validation_for_port(l.port),
                     Some(crate::store::ClientValidationOutcome::Invalid { .. })
                 )
             });

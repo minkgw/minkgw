@@ -239,23 +239,31 @@ mod tests {
             self.apply_secret(json!({ "stringData": { "tls.crt": cert, "tls.key": key } }));
         }
 
+        fn listener(&self, name: &str, port: u16, protocol: &str) -> Value {
+            json!({
+                "name": name,
+                "port": port,
+                "protocol": protocol,
+                "hostname": format!("{name}.example.com"),
+                "tls": { "mode": "Terminate", "certificateRefs": self.refs },
+            })
+        }
+
         /// Reconcile both owners. Returns each listener's conditions.
         fn reconcile_owners(&self) -> Vec<(String, Vec<Condition>)> {
-            let listener = |name: &str, port: u16, protocol: &str| {
-                json!({
-                    "name": name,
-                    "port": port,
-                    "protocol": protocol,
-                    "hostname": format!("{name}.example.com"),
-                    "tls": { "mode": "Terminate", "certificateRefs": self.refs },
-                })
-            };
+            let mut conditions = self.reconcile_gateway();
+            conditions.extend(self.reconcile_listener_set());
+            conditions
+        }
+
+        /// Reconcile the Gateway against `gateway_tls`.
+        fn reconcile_gateway(&self) -> Vec<(String, Vec<Condition>)> {
             let listeners = serde_json::from_value::<Vec<crate::gateway_types::Listener>>(json!([
-                listener("https", 443, "HTTPS"),
-                listener("tls", 8443, "TLS"),
+                self.listener("https", 443, "HTTPS"),
+                self.listener("tls", 8443, "TLS"),
             ]))
             .unwrap();
-            let (gw, mut conditions, _) = gateway::evaluate_gateway(
+            let (gw, conditions, _) = gateway::evaluate_gateway(
                 "gw",
                 "infra",
                 1,
@@ -267,23 +275,26 @@ mod tests {
                 &self.store,
             );
             self.store.gateways.insert(key("infra", "gw"), gw);
-            self.store
-                .gateway_tls
-                .insert(key("infra", "gw"), self.gateway_tls.clone());
+            conditions
+                .into_iter()
+                .map(|(name, conditions, _)| (name, conditions))
+                .collect()
+        }
+
+        fn reconcile_listener_set(&self) -> Vec<(String, Vec<Condition>)> {
             let ls: ListenerSet = serde_json::from_value(json!({
                 "apiVersion": "gateway.networking.k8s.io/v1",
                 "kind": "ListenerSet",
                 "metadata": { "name": "ls", "namespace": "apps", "generation": 1 },
                 "spec": {
                     "parentRef": { "name": "gw", "namespace": "infra" },
-                    "listeners": [listener("ls-https", 444, "HTTPS")],
+                    "listeners": [self.listener("ls-https", 444, "HTTPS")],
                 },
             }))
             .unwrap();
-            let (state, _, per_listener) =
+            let (state, _, conditions) =
                 listener_set::evaluate_listener_set(&ls, &self.store, &Default::default());
             self.store.listener_sets.insert(key("apps", "ls"), state);
-            conditions.extend(per_listener);
             conditions
                 .into_iter()
                 .map(|(name, conditions, _)| (name, conditions))
@@ -301,8 +312,9 @@ mod tests {
         }
 
         /// The full config and the Gateway's slice. Every listener and the
-        /// TLSRoute entry are present, without a blocked marker.
-        fn outputs(&self) -> [CompiledConfig; 2] {
+        /// TLSRoute entry are present. Only the HTTPS listeners may carry the
+        /// blocked marker, as `blocked` says.
+        fn outputs(&self, blocked: bool) -> [CompiledConfig; 2] {
             let full = compile_config(&self.store);
             let slice = scope_config(&full, "infra", "gw");
             for config in [&full, &slice] {
@@ -315,8 +327,8 @@ mod tests {
                 assert_eq!(
                     listeners,
                     [
-                        (443, "https.example.com", false),
-                        (444, "ls-https.example.com", false),
+                        (443, "https.example.com", blocked),
+                        (444, "ls-https.example.com", blocked),
                         (8443, "tls.example.com", false),
                     ]
                 );
@@ -334,7 +346,7 @@ mod tests {
 
         // Plain `assert!`s below, so a failure never prints key material.
         fn assert_serves_test_pair(&self) {
-            for config in self.outputs() {
+            for config in self.outputs(false) {
                 for listener in &config.listeners {
                     let served = listener.tls_cert_ref.as_ref().expect("certificate");
                     assert!(served.cert_pem == TEST_CERT_PEM && served.key_pem == TEST_KEY_PEM);
@@ -344,8 +356,9 @@ mod tests {
             }
         }
 
-        fn assert_serves_nothing(&self) {
-            for config in self.outputs() {
+        /// `blocked`: the HTTPS hostnames are denied, not just uncertified.
+        fn assert_serves_nothing(&self, blocked: bool) {
+            for config in self.outputs(blocked) {
                 assert!(config.listeners.iter().all(|l| l.tls_cert_ref.is_none()));
                 let route = &config.tls_passthrough_routes[0];
                 assert!(route.cert_pem.is_empty() && route.key_pem.is_empty());
@@ -393,7 +406,7 @@ mod tests {
         };
         let use_everywhere = || {
             f.reconcile_owners();
-            f.outputs();
+            compile_config(&f.store);
         };
         let pair = |cert: &str, key: &str| json!({ "tls.crt": cert, "tls.key": key });
 
@@ -467,7 +480,7 @@ mod tests {
             f.assert_serves_test_pair();
 
             f.apply_pair(&cert, private_key);
-            f.assert_serves_nothing();
+            f.assert_serves_nothing(true);
             let conditions = f.reconcile_owners();
             assert_conditions(&conditions, INVALID, "malformed TLS certificate or key");
             assert!(
@@ -476,14 +489,14 @@ mod tests {
                     .all(|refs| *refs == [("certs".to_string(), "shared".to_string())]),
                 "{fault}: the primary reference stays"
             );
-            f.assert_serves_nothing();
+            f.assert_serves_nothing(true);
 
             f.apply_pair(TEST_CERT_PEM, TEST_KEY_PEM);
             f.assert_serves_test_pair();
         }
 
         f.apply_secret(json!({ "stringData": { "tls.crt": TEST_CERT_PEM } }));
-        f.assert_serves_nothing();
+        f.assert_serves_nothing(true);
         assert_conditions(&f.reconcile_owners(), INVALID, "both required");
     }
 
@@ -493,6 +506,7 @@ mod tests {
     fn missing_client_ca_rejects_listeners_whatever_the_server_key() {
         let mut f = Fixture::new();
         f.gateway_tls.frontend_default = Some(crate::store::ClientValidationOutcome::Invalid {
+            mode: "AllowValidOnly".into(),
             reason: "InvalidCACertificateRef".into(),
             message: "client CA is gone".into(),
         });
@@ -536,14 +550,133 @@ mod tests {
     fn certificate_of_a_late_secret_is_served_before_owners_reconcile() {
         let f = Fixture::new();
         assert_conditions(&f.reconcile_owners(), INVALID, "Secret not found");
-        f.assert_serves_nothing();
+        f.assert_serves_nothing(false);
         f.apply_pair(TEST_CERT_PEM, TEST_KEY_PEM);
         f.assert_serves_test_pair();
         assert_conditions(&f.reconcile_owners(), RESOLVED, "");
 
         f.store.evict_secret(&key("certs", "shared"));
-        f.assert_serves_nothing();
+        f.assert_serves_nothing(false);
         assert_conditions(&f.reconcile_owners(), INVALID, "Secret not found");
+    }
+
+    /// A permitted but malformed Secret denies its hostname; without permission
+    /// the verdict must not be used, not even to deny.
+    #[test]
+    fn revoked_grant_withdraws_the_blocked_marker() {
+        let f = Fixture::new();
+        f.apply_pair(TEST_CERT_PEM, MISMATCHED_KEY_PEM);
+        f.reconcile_owners();
+        f.assert_serves_nothing(true);
+        f.store.reference_grants.remove(&key("certs", "grant"));
+        f.assert_serves_nothing(false);
+    }
+
+    /// The HTTPS listeners a compilation retains, as `(name, has certificate,
+    /// number of CAs)`; all of them must keep the strict policy.
+    fn https_listeners(f: &Fixture) -> Vec<(String, bool, usize)> {
+        let full = compile_config(&f.store);
+        let slice = scope_config(&full, "infra", "gw");
+        let [full, slice] = [full, slice].map(|config| {
+            let mut listeners: Vec<_> = config
+                .listeners
+                .iter()
+                .filter(|l| l.protocol == "HTTPS")
+                .map(|l| {
+                    let policy = l.client_validation.as_ref().expect("policy");
+                    assert_eq!(policy.mode, "AllowValidOnly");
+                    let has_cert = l.tls_cert_ref.is_some();
+                    (l.name.clone(), has_cert, policy.ca_cert_pems.len())
+                })
+                .collect();
+            listeners.sort_unstable();
+            listeners
+        });
+        assert_eq!(full, slice);
+        full
+    }
+
+    /// MIP-0004 "Removing the last client CA": until its owner reconciles, a
+    /// listener keeps `AllowValidOnly` with an empty CA list. The order in which
+    /// the CA and the server certificate go does not matter.
+    #[test]
+    fn listeners_without_a_client_ca_keep_their_policy_until_withdrawn() {
+        let ca = key("infra", "client-ca");
+        let resolve = |f: &mut Fixture| {
+            let validation = serde_json::from_value(json!({
+                "caCertificateRefs": [{ "group": "", "kind": "ConfigMap", "name": "client-ca" }],
+            }))
+            .unwrap();
+            f.gateway_tls.frontend_default = Some(gateway::resolve_frontend_validation(
+                &validation,
+                "infra",
+                &f.store,
+            ));
+        };
+        let apply_ca = |f: &Fixture| {
+            let config_map = serde_json::from_value(json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": { "name": "client-ca", "namespace": "infra" },
+                "data": { "ca.crt": TEST_CERT_PEM },
+            }))
+            .unwrap();
+            configmap::reconcile_configmap_inner(&config_map, &f.store).unwrap();
+        };
+        let both = |has_cert: bool, cas: usize| {
+            ["https", "ls-https"].map(|name| (name.to_string(), has_cert, cas))
+        };
+        let condition = |conditions: &[(String, Vec<Condition>)], name: &str, type_: &str| {
+            let (_, conditions) = conditions.iter().find(|(n, _)| n == name).unwrap();
+            let c = conditions.iter().find(|c| c.type_ == type_).unwrap();
+            (c.status.clone(), c.reason.clone())
+        };
+        let no_ca = ("False".to_string(), "NoValidCACertificate".to_string());
+
+        for deletions in [&["ca"][..], &["ca", "cert"], &["cert", "ca"]] {
+            let mut f = Fixture::new();
+            f.apply_pair(TEST_CERT_PEM, TEST_KEY_PEM);
+            apply_ca(&f);
+            resolve(&mut f);
+            assert_conditions(&f.reconcile_owners(), RESOLVED, "");
+            assert_eq!(https_listeners(&f), both(true, 1));
+
+            let (mut has_cert, mut cas) = (true, 1);
+            for deletion in deletions {
+                if *deletion == "ca" {
+                    f.store.config_maps.remove(&ca);
+                    cas = 0;
+                } else {
+                    f.store.evict_secret(&key("certs", "shared"));
+                    has_cert = false;
+                }
+                assert_eq!(https_listeners(&f), both(has_cert, cas), "{deletions:?}");
+            }
+
+            resolve(&mut f);
+            let conditions = f.reconcile_gateway();
+            assert_eq!(condition(&conditions, "https", "Accepted"), no_ca);
+            assert_eq!(condition(&conditions, "https", "ResolvedRefs").0, "False");
+            assert_eq!(condition(&conditions, "tls", "Accepted").0, "True");
+            assert_eq!(
+                https_listeners(&f),
+                [("ls-https".to_string(), has_cert, 0)],
+                "{deletions:?}: the ListenerSet has not reconciled"
+            );
+            let conditions = f.reconcile_listener_set();
+            assert_eq!(condition(&conditions, "ls-https", "Accepted"), no_ca);
+            assert_eq!(
+                condition(&conditions, "ls-https", "ResolvedRefs").0,
+                "False"
+            );
+            assert_eq!(https_listeners(&f), [], "{deletions:?}");
+
+            f.apply_pair(TEST_CERT_PEM, TEST_KEY_PEM);
+            apply_ca(&f);
+            resolve(&mut f);
+            assert_conditions(&f.reconcile_owners(), RESOLVED, "");
+            assert_eq!(https_listeners(&f), both(true, 1));
+        }
     }
 
     /// Only core Secrets are certificates, even when a valid Secret has the
@@ -563,7 +696,7 @@ mod tests {
                 "must reference a core Secret",
             );
             assert!(f.stored_refs().iter().all(Vec::is_empty), "{field}");
-            f.assert_serves_nothing();
+            f.assert_serves_nothing(false);
 
             f.refs = json!([valid, unsupported]);
             assert_conditions(

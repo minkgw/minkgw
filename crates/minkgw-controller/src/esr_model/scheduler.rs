@@ -2285,8 +2285,7 @@ fn hash_gateway_prepared(prepared: &GatewayPrepared, h: &mut TwinHasher) {
     prepared.gw_reason.hash(h);
     prepared.gw_message.hash(h);
     format!("{:?}", prepared.gateway_tls.frontend_default).hash(h);
-    let mut per_port: Vec<_> = prepared.gateway_tls.frontend_per_port.iter().collect();
-    per_port.sort_by_key(|(port, _)| *port);
+    let per_port = &prepared.gateway_tls.frontend_per_port;
     per_port.len().hash(h);
     for (port, outcome) in per_port {
         port.hash(h);

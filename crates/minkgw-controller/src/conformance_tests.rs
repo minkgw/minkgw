@@ -6255,8 +6255,8 @@ mod tests {
         let gw = "client-validation-default";
         let store = empty_store();
         client_validation_gateway(&store, ns, gw);
-        store.gateway_tls.insert(
-            NamespacedName {
+        store.set_gateway_tls(
+            &NamespacedName {
                 namespace: ns.to_string(),
                 name: gw.to_string(),
             },
@@ -6266,7 +6266,7 @@ mod tests {
                     "tls-validity-checks-ca-certificate",
                     "AllowValidOnly",
                 )),
-                frontend_per_port: std::collections::HashMap::from([(
+                frontend_per_port: std::collections::BTreeMap::from([(
                     8443u16,
                     client_validation_refs(
                         ns,
@@ -6321,8 +6321,8 @@ mod tests {
         let gw = "client-validation-insecure-fallback";
         let store = empty_store();
         client_validation_gateway(&store, ns, gw);
-        store.gateway_tls.insert(
-            NamespacedName {
+        store.set_gateway_tls(
+            &NamespacedName {
                 namespace: ns.to_string(),
                 name: gw.to_string(),
             },
@@ -6332,7 +6332,7 @@ mod tests {
                     "tls-validity-checks-ca-certificate",
                     "AllowInsecureFallback",
                 )),
-                frontend_per_port: std::collections::HashMap::from([(
+                frontend_per_port: std::collections::BTreeMap::from([(
                     8443u16,
                     client_validation_refs(
                         ns,
@@ -6428,8 +6428,8 @@ mod tests {
                 None,
             ),
         );
-        store.gateway_tls.insert(
-            NamespacedName {
+        store.set_gateway_tls(
+            &NamespacedName {
                 namespace: ns.to_string(),
                 name: gw.to_string(),
             },

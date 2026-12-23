@@ -1506,11 +1506,14 @@ fn scenario_11_multi_version_schema_compatibility() {
     assert!(!is_schema_compatible_for_major("3.0.0", "2"));
     // 3.0.0 dataplane rejects 4.0.0 configs carrying MIP-0002 TLS crypto policies.
     assert!(!is_schema_compatible_for_major("4.0.0", "3"));
-    // 4.0.0 dataplane rejects pre-4.0.0 and accepts 4.0.0+.
+    // 4.0.0 dataplane rejects 5.0.0 configs, whose empty client CA lists it drops.
+    assert!(!is_schema_compatible_for_major("5.0.0", "4"));
+    // 5.0.0 dataplane rejects pre-5.0.0 and accepts 5.0.0+.
     assert!(!is_schema_compatible("1.0.0"));
     assert!(!is_schema_compatible("2.0.0"));
     assert!(!is_schema_compatible("3.0.0"));
-    assert!(is_schema_compatible("4.0.0"));
+    assert!(!is_schema_compatible("4.0.0"));
+    assert!(is_schema_compatible("5.0.0"));
 
     // Unsupported HTTP-mode filters flag both listener and route checks, while gRPC passes.
     let grpc_cfg = CompiledConfig {

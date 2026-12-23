@@ -160,15 +160,6 @@ pub(crate) fn check_no_dangling_store_parents(store: &ConfigStore) -> Result<(),
             ));
         }
     }
-    for entry in store.gateway_tls.iter() {
-        if !store.gateways.contains_key(entry.key()) {
-            return Err(format!(
-                "DANGLING STORE PARENT: gateway_tls entry {}/{} has no Gateway in store",
-                entry.key().namespace,
-                entry.key().name
-            ));
-        }
-    }
     for entry in store.provisioned_gateways.iter() {
         if !store.gateways.contains_key(entry.key()) {
             return Err(format!(
