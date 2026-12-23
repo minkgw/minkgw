@@ -1397,13 +1397,12 @@ mod tests {
         let state = ProxyState {
             snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
             lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
-            tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
-            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
+            frontend_tls: Arc::new(crate::tls::PortServerConfigs::with_bootstrap_cert().unwrap()),
             l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(
                 crate::l4_proxy::L4Config::default(),
             )),
         };
-        apply_config(config, &state);
+        apply_config(config, &state).unwrap();
         let snap = state.snapshot.load();
 
         // Sanity-check that ns-b's invalid entry is stored, proving isolation comes from exact lookup.
@@ -1895,13 +1894,12 @@ mod tests {
         let state = ProxyState {
             snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
             lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
-            tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
-            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
+            frontend_tls: Arc::new(crate::tls::PortServerConfigs::with_bootstrap_cert().unwrap()),
             l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(
                 crate::l4_proxy::L4Config::default(),
             )),
         };
-        apply_config(config, &state);
+        apply_config(config, &state).unwrap();
         let snap = state.snapshot.load();
 
         // Mirror target TLS ClientConfig is prebuilt once per snapshot and reused via Arc::ptr_eq.
@@ -2077,13 +2075,12 @@ mod tests {
         let state = ProxyState {
             snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
             lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
-            tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
-            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
+            frontend_tls: Arc::new(crate::tls::PortServerConfigs::with_bootstrap_cert().unwrap()),
             l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(
                 crate::l4_proxy::L4Config::default(),
             )),
         };
-        apply_config(config, &state);
+        apply_config(config, &state).unwrap();
         let snap = state.snapshot.load();
         let metrics = metrics();
 
@@ -2444,13 +2441,12 @@ mod tests {
         let state = ProxyState {
             snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
             lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
-            tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
-            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
+            frontend_tls: Arc::new(crate::tls::PortServerConfigs::with_bootstrap_cert().unwrap()),
             l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(
                 crate::l4_proxy::L4Config::default(),
             )),
         };
-        apply_config(config, &state);
+        apply_config(config, &state).unwrap();
         let snap = state.snapshot.load();
         let metrics = metrics();
         let hdrs = HeaderMap::new();
@@ -2637,13 +2633,12 @@ mod tests {
         let state = ProxyState {
             snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
             lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
-            tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
-            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
+            frontend_tls: Arc::new(crate::tls::PortServerConfigs::with_bootstrap_cert().unwrap()),
             l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(
                 crate::l4_proxy::L4Config::default(),
             )),
         };
-        apply_config(config, &state);
+        apply_config(config, &state).unwrap();
         let snap = state.snapshot.load();
         let metrics = metrics();
         let hdrs = HeaderMap::new();
@@ -2755,13 +2750,12 @@ mod tests {
         let state = ProxyState {
             snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
             lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
-            tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
-            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
+            frontend_tls: Arc::new(crate::tls::PortServerConfigs::with_bootstrap_cert().unwrap()),
             l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(
                 crate::l4_proxy::L4Config::default(),
             )),
         };
-        apply_config(config, &state);
+        apply_config(config, &state).unwrap();
         let snap = state.snapshot.load();
         let metrics = metrics();
         let hdrs = HeaderMap::new();
@@ -2967,13 +2961,12 @@ mod tests {
         let state = ProxyState {
             snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
             lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
-            tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
-            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
+            frontend_tls: Arc::new(crate::tls::PortServerConfigs::with_bootstrap_cert().unwrap()),
             l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(
                 crate::l4_proxy::L4Config::default(),
             )),
         };
-        apply_config(config, &state);
+        apply_config(config, &state).unwrap();
         let snap = state.snapshot.load();
         let metrics = metrics();
 
@@ -3278,13 +3271,12 @@ mod tests {
         let state = ProxyState {
             snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
             lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
-            tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
-            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
+            frontend_tls: Arc::new(crate::tls::PortServerConfigs::with_bootstrap_cert().unwrap()),
             l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(
                 crate::l4_proxy::L4Config::default(),
             )),
         };
-        apply_config(config, &state);
+        apply_config(config, &state).unwrap();
         reset_weight_counter();
         let snap = state.snapshot.load();
         let metrics = metrics();
@@ -3523,13 +3515,12 @@ mod tests {
         let state = ProxyState {
             snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
             lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
-            tls_cert: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
-            tls_cert_notify: Arc::new(tokio::sync::Notify::new()),
+            frontend_tls: Arc::new(crate::tls::PortServerConfigs::with_bootstrap_cert().unwrap()),
             l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(
                 crate::l4_proxy::L4Config::default(),
             )),
         };
-        apply_config(config, &state);
+        apply_config(config, &state).unwrap();
         let snap = state.snapshot.load();
         let metrics = metrics();
         let empty_hdrs = HeaderMap::new();

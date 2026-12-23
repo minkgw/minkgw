@@ -1,6 +1,6 @@
 //! Everything a data plane does before its network stack starts serving:
 //! shared state, the first config from the controller stream, the listener
-//! manager and the frontend TLS material.
+//! manager and the frontend TLS table.
 //!
 //! A stack adapter calls [`bootstrap`] once and receives the handles it needs
 //! to serve traffic; nothing in here depends on which stack that is.
@@ -11,20 +11,16 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use hashbrown::HashMap;
-use log::{error, info, warn};
-use rustls::ServerConfig;
+use log::{error, info};
 
-use crate::config_receiver::{ProxyState, TlsCertSlot, config_stream_loop};
+use crate::config_receiver::{ProxyState, config_stream_loop};
 use crate::l4_proxy::{self, Handoffs, L4Config, L4ConfigSlot};
 use crate::metrics::ProxyMetrics;
 use crate::outlier::{OutlierConfig, Outliers};
 use crate::readiness::Readiness;
 use crate::router;
 use crate::router::{ProxySnapshot, ServiceLbMap, SnapshotSlot};
-use crate::tls::{
-    PortServerConfigs, ReloadableCertResolver, build_reloadable_tls_config,
-    generate_self_signed_cert, load_certified_key_from_pem, start_tls_cert_hot_reload,
-};
+use crate::tls::PortServerConfigs;
 
 /// Bound on accepted connections not yet picked up by the network stack (one
 /// queue each for HTTP and HTTPS). Beyond this the listener manager
@@ -33,16 +29,6 @@ pub const HANDOFF_QUEUE: usize = 4096;
 
 /// How long to wait for the controller's first config before giving up.
 const FIRST_CONFIG_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Frontend TLS: the SNI-aware certificate resolver, the default
-/// `ServerConfig` built on it and the per-port configs for listeners with
-/// client certificate validation. All three are hot-reloaded by the thread
-/// [`bootstrap`] starts.
-pub struct FrontendTls {
-    pub resolver: Arc<ReloadableCertResolver>,
-    pub server_config: Arc<ServerConfig>,
-    pub port_configs: Arc<PortServerConfigs>,
-}
 
 /// Handles a network stack needs to serve one Gateway.
 pub struct Bootstrap {
@@ -53,7 +39,8 @@ pub struct Bootstrap {
     pub readiness: Arc<Readiness>,
     pub metrics: Arc<ProxyMetrics>,
     pub outliers: Arc<Outliers>,
-    pub tls: FrontendTls,
+    /// One `ServerConfig` per active HTTPS port, replaced by `apply_config`.
+    pub tls: Arc<PortServerConfigs>,
     /// Plain HTTP connections accepted by the listener manager, on the
     /// original socket (real peer address and listener port).
     pub http_handoff: tokio::sync::mpsc::Receiver<std::net::TcpStream>,
@@ -80,15 +67,15 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
     let l4_config: L4ConfigSlot = Arc::new(ArcSwap::from_pointee(L4Config::default()));
     let readiness = Arc::new(Readiness::from_env());
     let metrics = Arc::new(ProxyMetrics::new());
-    let tls_cert: TlsCertSlot = Arc::new(ArcSwap::from_pointee(None));
-    let tls_cert_notify = Arc::new(tokio::sync::Notify::new());
+    // Created before the receiver starts: the first config installs its
+    // frontend TLS here before it is reported.
+    let tls = Arc::new(PortServerConfigs::with_bootstrap_cert()?);
 
     let state = Arc::new(ProxyState {
         snapshot: snapshot.clone(),
         lbs: lbs.clone(),
         l4_config: l4_config.clone(),
-        tls_cert: tls_cert.clone(),
-        tls_cert_notify: tls_cert_notify.clone(),
+        frontend_tls: tls.clone(),
     });
 
     let config_handle = {
@@ -151,7 +138,6 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
     }
 
     let outliers = Arc::new(Outliers::new(OutlierConfig::default()));
-    let tls = frontend_tls(&tls_cert, &tls_cert_notify, &metrics)?;
 
     Ok(Bootstrap {
         state,
@@ -164,60 +150,6 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
         tls,
         http_handoff,
         https_handoff,
-    })
-}
-
-/// Initial HTTPS material and the hot-reload thread that follows the config.
-///
-/// The first config has already been applied, and `apply_config` fills the TLS
-/// slot before flagging the config as received, so an empty slot here means
-/// the Gateway has no HTTPS listener with a certificate: a self-signed
-/// bootstrap certificate holds the listener until one arrives, and readiness
-/// is unaffected (HTTP-only and TLS-passthrough Gateways never wait).
-fn frontend_tls(
-    tls_cert: &TlsCertSlot,
-    notify: &Arc<tokio::sync::Notify>,
-    metrics: &Arc<ProxyMetrics>,
-) -> Result<FrontendTls, String> {
-    let initial_key = {
-        let guard = tls_cert.load();
-        if let Some(ref data) = **guard {
-            info!("HTTPS: using TLS certificate from controller");
-            let first = data
-                .entries
-                .first()
-                .ok_or_else(|| "controller provided TLS cert data with no entries".to_string())?;
-            load_certified_key_from_pem(&first.cert_pem, &first.key_pem)
-                .map_err(|e| format!("controller provided invalid TLS cert at startup: {e}"))?
-        } else {
-            warn!(
-                "HTTPS listener using self-signed bootstrap certificate — no HTTPS listener \
-                 certificate in the current config; replaced as soon as one arrives"
-            );
-            let (cert_pem, key_pem) = generate_self_signed_cert()
-                .map_err(|e| format!("failed to generate bootstrap cert: {e}"))?;
-            load_certified_key_from_pem(&cert_pem, &key_pem)
-                .map_err(|e| format!("failed to parse self-signed bootstrap cert: {e}"))?
-        }
-    };
-
-    let resolver = Arc::new(ReloadableCertResolver::new(initial_key));
-    let server_config = Arc::new(build_reloadable_tls_config(resolver.clone())?);
-    // Frontend mTLS: ports whose Gateway configures client certificate
-    // validation get their own ServerConfig (same certs, plus a verifier),
-    // picked per connection from the local port.
-    let port_configs = Arc::new(PortServerConfigs::default());
-    start_tls_cert_hot_reload(
-        tls_cert.clone(),
-        notify.clone(),
-        resolver.clone(),
-        port_configs.clone(),
-        metrics.clone(),
-    );
-    Ok(FrontendTls {
-        resolver,
-        server_config,
-        port_configs,
     })
 }
 

@@ -329,9 +329,9 @@ The gRPC connection uses HTTP/2 keepalives (15s interval, 60s timeout) and adapt
 
 ### TLS Certificate Not Loading
 
-**Symptom**: HTTPS requests fail with TLS errors. The dataplane starts with a self-signed bootstrap cert instead of the real one.
+**Symptom**: HTTPS requests fail with TLS errors. The dataplane presents its self-signed bootstrap cert instead of the real one.
 
-**What to check**: Look for `tls_updated` in the dataplane's applied config logs. When the controller pushes a config that includes TLS certificate data, the dataplane logs whether it applied the cert successfully.
+**What to check**: Look for `HTTPS port <port>:` in the dataplane's logs. The dataplane logs a warning for each HTTPS port that has no certificate, and an error for each certificate it cannot load.
 
 ```bash
 kubectl logs -n minkgw -l app.kubernetes.io/component=dataplane --tail=100 | grep -i tls

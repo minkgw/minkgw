@@ -229,29 +229,47 @@ pub fn scope_config(config: &CompiledConfig, namespace: &str, name: &str) -> Com
     scoped
 }
 
-/// The compiled frontend client validation for an HTTPS listener on `port` of
-/// Gateway `gw_ns/gw_name`: the Gateway's per-port override or its default,
-/// with every referenced ConfigMap's `ca.crt` inlined. `None` when the Gateway
-/// configures no validation for that port (or the block is invalid, in which
-/// case the listener was not accepted and is not compiled either).
-fn client_validation_for_listener(
-    store: &ConfigStore,
-    gw_ns: &str,
-    gw_name: &str,
-    port: u16,
-) -> Option<ClientValidation> {
-    let key = NamespacedName {
-        namespace: gw_ns.to_string(),
-        name: gw_name.to_string(),
+/// What frontend client validation means for the HTTPS listeners on one port of
+/// a Gateway, its ListenerSets' included.
+enum ClientPolicy {
+    /// No validation configured, or `AllowInsecureFallback` without a usable
+    /// CA: that mode accepts clients without a certificate anyway.
+    Anonymous,
+    Validate(ClientValidation),
+    /// Validation is configured but no CA is usable. The data plane reads a
+    /// listener without `client_validation` as one without a policy, so the
+    /// listeners must not be compiled at all.
+    Unenforceable,
+}
+
+/// Resolve the per-port override or default of Gateway `gw`, inlining the
+/// `ca.crt` of every referenced ConfigMap that exists and that the Gateway may
+/// still reference. Permission and presence are checked here because the
+/// outcome in the store lags behind both until the Gateway reconciles.
+fn client_policy_for_port(store: &ConfigStore, gw: &NamespacedName, port: u16) -> ClientPolicy {
+    let Some(tls) = store.gateway_tls.get(gw) else {
+        return ClientPolicy::Anonymous;
     };
-    let tls = store.gateway_tls.get(&key)?;
-    let refs = match tls.frontend_validation_for_port(port)? {
-        crate::store::ClientValidationOutcome::Valid(v) => v,
-        crate::store::ClientValidationOutcome::Invalid { .. } => return None,
+    let refs = match tls.frontend_validation_for_port(port) {
+        None => return ClientPolicy::Anonymous,
+        Some(crate::store::ClientValidationOutcome::Invalid { .. }) => {
+            return ClientPolicy::Unenforceable;
+        }
+        Some(crate::store::ClientValidationOutcome::Valid(refs)) => refs,
     };
     let ca_cert_pems: Vec<String> = refs
         .ca_config_maps
         .iter()
+        .filter(|cm| {
+            crate::reconcilers::is_reference_allowed(
+                &store.reference_grants,
+                &gw.namespace,
+                "Gateway",
+                &cm.namespace,
+                "ConfigMap",
+                Some(&cm.name),
+            )
+        })
         .filter_map(|cm_key| {
             store
                 .config_maps
@@ -260,13 +278,38 @@ fn client_validation_for_listener(
                 .filter(|pem| !pem.trim().is_empty())
         })
         .collect();
-    if ca_cert_pems.is_empty() {
-        return None;
+    if !ca_cert_pems.is_empty() {
+        ClientPolicy::Validate(ClientValidation {
+            ca_cert_pems,
+            mode: refs.mode.clone(),
+        })
+    } else if refs.mode == crate::store::CLIENT_VALIDATION_INSECURE_FALLBACK {
+        ClientPolicy::Anonymous
+    } else {
+        ClientPolicy::Unenforceable
     }
-    Some(ClientValidation {
-        ca_cert_pems,
-        mode: refs.mode.clone(),
-    })
+}
+
+/// Client policies already resolved in one compilation, by Gateway and port.
+type ClientPolicies = HashMap<(NamespacedName, u16), ClientPolicy>;
+
+/// Drop the HTTPS listeners of Gateway `gw` whose client policy cannot be
+/// enforced, recording every policy looked up in `policies`.
+fn retain_enforceable_listeners(
+    store: &ConfigStore,
+    gw: &NamespacedName,
+    listeners: &mut Vec<crate::store::ListenerState>,
+    policies: &mut ClientPolicies,
+) {
+    listeners.retain(|l| {
+        l.protocol != "HTTPS"
+            || !matches!(
+                policies
+                    .entry((gw.clone(), l.port))
+                    .or_insert_with(|| client_policy_for_port(store, gw, l.port)),
+                ClientPolicy::Unenforceable
+            )
+    });
 }
 
 /// The certificate and key of a listener's primary `certificateRefs` entry, if
@@ -391,22 +434,36 @@ pub fn compile_config_with_withheld(
     // Snapshot DashMaps into owned collections at the start of compilation.
     // This bounds shard lock hold time to O(n) copies instead of holding
     // read locks across the entire compilation duration.
-    let gateways: Vec<(NamespacedName, GatewayState)> = store
+    let mut gateways: Vec<(NamespacedName, GatewayState)> = store
         .gateways
         .iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
+    // Each port's client policy is resolved once, so a CA that disappears
+    // during compilation cannot leave its listener without one.
+    let mut client_policies = ClientPolicies::new();
+    for (key, gw) in &mut gateways {
+        retain_enforceable_listeners(store, key, &mut gw.listeners, &mut client_policies);
+    }
     let gw_map: HashMap<NamespacedName, GatewayState> = gateways
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     // Snapshot ListenerSets so the HTTP/gRPC compile paths can resolve
     // parentRefs with kind=ListenerSet alongside Gateway parents.
-    let listener_sets: Vec<(NamespacedName, crate::store::ListenerSetState)> = store
+    let mut listener_sets: Vec<(NamespacedName, crate::store::ListenerSetState)> = store
         .listener_sets
         .iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
+    for (_, ls) in &mut listener_sets {
+        retain_enforceable_listeners(
+            store,
+            &ls.parent_gateway,
+            &mut ls.listeners,
+            &mut client_policies,
+        );
+    }
     let ls_map: HashMap<NamespacedName, crate::store::ListenerSetState> =
         listener_sets.iter().cloned().collect();
     let mut http_routes: Vec<(NamespacedName, HTTPRouteState)> = store
@@ -516,12 +573,16 @@ pub fn compile_config_with_withheld(
                 };
 
                 // Frontend client certificate validation (Gateway spec.tls.frontend)
-                // for HTTPS listeners: per-port override, else the default. CA PEMs
-                // are inlined from the referenced ConfigMaps' `ca.crt` keys.
-                let client_validation = if listener.protocol == "HTTPS" {
-                    client_validation_for_listener(store, &gw_ns, &gw_name, listener.port)
-                } else {
-                    None
+                // for HTTPS listeners, as resolved above.
+                let gateway = NamespacedName {
+                    namespace: gw_ns.clone(),
+                    name: gw_name.clone(),
+                };
+                let client_validation = match client_policies.get(&(gateway, listener.port)) {
+                    Some(ClientPolicy::Validate(cv)) if listener.protocol == "HTTPS" => {
+                        Some(cv.clone())
+                    }
+                    _ => None,
                 };
 
                 let external_auth_filters: Vec<ExternalAuthConfig> = listener
@@ -8427,15 +8488,268 @@ mod tests {
             https.client_validation.as_ref().unwrap().ca_cert_pems,
             vec!["DEFAULT-CA-PEM".to_string()]
         );
-        let per_port = config
-            .listeners
-            .iter()
-            .find(|l| l.name == "https-with-hostname")
-            .unwrap();
         assert!(
-            per_port.client_validation.is_none(),
-            "an invalid block compiles to no validation"
+            config
+                .listeners
+                .iter()
+                .all(|l| l.name != "https-with-hostname"),
+            "a listener with an invalid block is not compiled"
         );
+    }
+
+    fn key(namespace: &str, name: &str) -> NamespacedName {
+        NamespacedName {
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+        }
+    }
+
+    /// [`tls_gateway_store`] with `mode` and the CA `ca` on 443 only, a
+    /// ListenerSet that adds a second listener there, a server certificate for
+    /// both and a route on the whole Gateway.
+    fn client_validation_store(ca: NamespacedName, mode: &str) -> ConfigStore {
+        let store = tls_gateway_store();
+        let gw = key("default", "mtls-gw");
+        let cert = key("default", "server-cert");
+        store.secrets.insert(
+            cert.clone(),
+            crate::store::SecretState {
+                data: HashMap::from([
+                    ("tls.crt".to_string(), "CERT".to_string()),
+                    ("tls.key".to_string(), "KEY".to_string()),
+                ]),
+            },
+        );
+        let https = |name: &str, hostname| ListenerState {
+            protocol: "HTTPS".to_string(),
+            tls_cert_refs: vec![(cert.namespace.clone(), cert.name.clone())],
+            ..make_listener_on_port(name, hostname, 443)
+        };
+        store.gateways.get_mut(&gw).unwrap().listeners[0] = https("https", None);
+        store.listener_sets.insert(
+            key("default", "extra"),
+            crate::store::ListenerSetState {
+                name: "extra".to_string(),
+                namespace: "default".to_string(),
+                parent_gateway: gw.clone(),
+                listeners: vec![https("ls-https", Some("ls.example.org"))],
+                accepted: true,
+                generation: 1,
+                not_accepted_reason: None,
+                creation_timestamp: 0,
+            },
+        );
+        store.http_routes.insert(
+            key("default", "route"),
+            make_http_route(
+                "default",
+                vec![],
+                vec![make_parent_ref("default", "mtls-gw", None)],
+                "/",
+                "app",
+            ),
+        );
+        store.gateway_tls.insert(
+            gw,
+            crate::store::GatewayTlsState {
+                frontend_per_port: HashMap::from([(
+                    443u16,
+                    crate::store::ClientValidationOutcome::Valid(
+                        crate::store::ClientValidationRefs {
+                            ca_config_maps: vec![ca],
+                            mode: mode.to_string(),
+                            ref_error: None,
+                        },
+                    ),
+                )]),
+                ..Default::default()
+            },
+        );
+        store
+    }
+
+    /// For the full config and the Gateway's slice: the listeners on 443 as
+    /// `(name, has certificate, CA bundles)`. The other ports must be intact.
+    fn listeners_on_443(store: &ConfigStore) -> Vec<(String, bool, Option<usize>)> {
+        let full = compile_config(store);
+        let [full, scoped] = [&full, &scope_config(&full, "default", "mtls-gw")].map(|config| {
+            for port in [80, 8443] {
+                assert!(config.listeners.iter().any(|l| l.port == port), "{port}");
+            }
+            assert_eq!(
+                config.routes.iter().any(|r| r.listener_port == 443),
+                config.listeners.iter().any(|l| l.port == 443),
+                "routes on 443 follow its listeners"
+            );
+            let mut on_443: Vec<_> = config
+                .listeners
+                .iter()
+                .filter(|l| l.port == 443)
+                .map(|l| {
+                    let cas = l.client_validation.as_ref().map(|cv| cv.ca_cert_pems.len());
+                    (l.name.clone(), l.tls_cert_ref.is_some(), cas)
+                })
+                .collect();
+            on_443.sort();
+            on_443
+        });
+        assert_eq!(full, scoped);
+        full
+    }
+
+    fn both_on_443(has_cert: bool, cas: Option<usize>) -> Vec<(String, bool, Option<usize>)> {
+        ["https", "ls-https"]
+            .map(|name| (name.to_string(), has_cert, cas))
+            .to_vec()
+    }
+
+    #[test]
+    fn test_compile_omits_https_listeners_whose_client_ca_is_gone() {
+        let ca = key("default", "default-ca");
+        let store = client_validation_store(ca.clone(), "AllowValidOnly");
+        assert_eq!(listeners_on_443(&store), both_on_443(true, Some(1)));
+
+        // Server certificate first, then the client CA, with neither owner
+        // reconciled yet: the port keeps its policy, then disappears.
+        store.secrets.remove(&key("default", "server-cert"));
+        assert_eq!(listeners_on_443(&store), both_on_443(false, Some(1)));
+        store.config_maps.remove(&ca);
+        assert_eq!(listeners_on_443(&store), []);
+
+        // The Gateway has reconciled; both listeners still say accepted.
+        store
+            .gateway_tls
+            .get_mut(&key("default", "mtls-gw"))
+            .unwrap()
+            .frontend_per_port
+            .insert(
+                443,
+                crate::store::ClientValidationOutcome::Invalid {
+                    reason: "InvalidCACertificateRef".to_string(),
+                    message: "gone".to_string(),
+                },
+            );
+        assert_eq!(listeners_on_443(&store), []);
+
+        // A fail-closed ExternalAuth filter does not bring the listener back.
+        store
+            .gateways
+            .get_mut(&key("default", "mtls-gw"))
+            .unwrap()
+            .listeners[0]
+            .external_auth_filters =
+            vec![crate::store::ExternalAuthFilterState::fail_closed_sentinel()];
+        assert_eq!(listeners_on_443(&store), []);
+    }
+
+    #[test]
+    fn test_compile_keeps_insecure_fallback_listeners_whose_client_ca_is_gone() {
+        let ca = key("default", "default-ca");
+        let store = client_validation_store(ca.clone(), "AllowInsecureFallback");
+        assert_eq!(listeners_on_443(&store), both_on_443(true, Some(1)));
+        store.config_maps.remove(&ca);
+        assert_eq!(listeners_on_443(&store), both_on_443(true, None));
+    }
+
+    #[test]
+    fn test_compile_rechecks_the_grant_for_a_cross_namespace_client_ca() {
+        let ca = key("ca-ns", "shared-ca");
+        let store = client_validation_store(ca.clone(), "AllowValidOnly");
+        store.config_maps.insert(
+            ca,
+            crate::store::SecretState {
+                data: HashMap::from([("ca.crt".to_string(), "SHARED-CA-PEM".to_string())]),
+            },
+        );
+        let grant = |from_kind: &str, to_name: &str| {
+            store.reference_grants.insert(
+                key("ca-ns", "grant"),
+                ReferenceGrantState {
+                    namespace: "ca-ns".to_string(),
+                    from: vec![ReferenceGrantFrom {
+                        group: "gateway.networking.k8s.io".to_string(),
+                        kind: from_kind.to_string(),
+                        namespace: "default".to_string(),
+                    }],
+                    to: vec![ReferenceGrantTo {
+                        group: String::new(),
+                        kind: "ConfigMap".to_string(),
+                        name: Some(to_name.to_string()),
+                    }],
+                },
+            );
+        };
+        assert_eq!(listeners_on_443(&store), [], "never granted");
+        grant("Gateway", "shared-ca");
+        assert_eq!(listeners_on_443(&store), both_on_443(true, Some(1)));
+        // The policy belongs to the Gateway, so its grant is what counts.
+        for (from_kind, to_name) in [("ListenerSet", "shared-ca"), ("Gateway", "other-ca")] {
+            grant(from_kind, to_name);
+            assert_eq!(listeners_on_443(&store), [], "{from_kind} -> {to_name}");
+        }
+        grant("Gateway", "shared-ca");
+        store.reference_grants.remove(&key("ca-ns", "grant"));
+        assert_eq!(listeners_on_443(&store), [], "revoked");
+    }
+
+    /// Losing the server certificate keeps a listener, denying or not, but
+    /// never without its client policy.
+    #[test]
+    fn test_compile_revoked_listener_cert_keeps_client_validation() {
+        let ca = key("default", "default-ca");
+        let store = client_validation_store(ca.clone(), "AllowValidOnly");
+        let cert = key("certs", "server-cert");
+        let (_, secret) = store
+            .secrets
+            .remove(&key("default", "server-cert"))
+            .unwrap();
+        store.secrets.insert(cert.clone(), secret);
+        let cert_refs = vec![(cert.namespace, cert.name)];
+        let gw = key("default", "mtls-gw");
+        store.gateways.get_mut(&gw).unwrap().listeners[0].tls_cert_refs = cert_refs.clone();
+        store
+            .listener_sets
+            .get_mut(&key("default", "extra"))
+            .unwrap()
+            .listeners[0]
+            .tls_cert_refs = cert_refs;
+        let from = |kind: &str| ReferenceGrantFrom {
+            group: "gateway.networking.k8s.io".to_string(),
+            kind: kind.to_string(),
+            namespace: "default".to_string(),
+        };
+        store.reference_grants.insert(
+            key("certs", "grant"),
+            ReferenceGrantState {
+                namespace: "certs".to_string(),
+                from: vec![from("Gateway"), from("ListenerSet")],
+                to: vec![ReferenceGrantTo {
+                    group: String::new(),
+                    kind: "Secret".to_string(),
+                    name: None,
+                }],
+            },
+        );
+        assert_eq!(listeners_on_443(&store), both_on_443(true, Some(1)));
+
+        store.reference_grants.remove(&key("certs", "grant"));
+        assert_eq!(listeners_on_443(&store), both_on_443(false, Some(1)));
+
+        {
+            let mut gateway = store.gateways.get_mut(&gw).unwrap();
+            gateway.listeners[0].accepted = false;
+            gateway.listeners[0].external_auth_filters =
+                vec![crate::store::ExternalAuthFilterState::fail_closed_sentinel()];
+        }
+        // Not accepted, so without routes: compiled only to deny.
+        let config = compile_config(&store);
+        let denying = config.listeners.iter().find(|l| l.name == "https").unwrap();
+        assert!(denying.external_auth_filters[0].fail_closed_invalid);
+        assert!(denying.tls_cert_ref.is_none());
+        assert!(denying.client_validation.is_some());
+
+        store.config_maps.remove(&ca);
+        assert_eq!(listeners_on_443(&store), []);
     }
 
     /// The compiler can run after a ReferenceGrant is revoked but before the
@@ -11785,13 +12099,6 @@ mod tests {
             d: Pair,
         }
 
-        fn nn(namespace: &str, name: &str) -> NamespacedName {
-            NamespacedName {
-                namespace: namespace.into(),
-                name: name.into(),
-            }
-        }
-
         fn contains(haystack: &[u8], needle: &str) -> bool {
             haystack
                 .windows(needle.len())
@@ -11805,7 +12112,7 @@ mod tests {
                 key: generated.signing_key.serialize_pem(),
             };
             store.secrets.insert(
-                nn(namespace, name),
+                key(namespace, name),
                 SecretState {
                     data: HashMap::from([
                         ("tls.crt".to_string(), pair.cert.clone()),
@@ -11912,7 +12219,7 @@ mod tests {
                     vec![],
                     &self.store,
                 );
-                self.store.gateways.insert(nn("infra", "gw"), gw);
+                self.store.gateways.insert(key("infra", "gw"), gw);
                 if self.owner == Owner::ListenerSet {
                     let ls: ListenerSet = serde_json::from_value(json!({
                         "apiVersion": "gateway.networking.k8s.io/v1",
@@ -11929,7 +12236,7 @@ mod tests {
                         &self.store,
                         &std::collections::BTreeMap::new(),
                     );
-                    self.store.listener_sets.insert(nn("apps", "ls"), state);
+                    self.store.listener_sets.insert(key("apps", "ls"), state);
                     conditions = per_listener;
                 }
                 conditions.remove(0).1
@@ -11940,7 +12247,7 @@ mod tests {
                     Owner::Gateway => self
                         .store
                         .gateways
-                        .get(&nn("infra", "gw"))
+                        .get(&key("infra", "gw"))
                         .unwrap()
                         .listeners[0]
                         .tls_cert_refs
@@ -11948,7 +12255,7 @@ mod tests {
                     Owner::ListenerSet => self
                         .store
                         .listener_sets
-                        .get(&nn("apps", "ls"))
+                        .get(&key("apps", "ls"))
                         .unwrap()
                         .listeners[0]
                         .tls_cert_refs
@@ -12072,7 +12379,7 @@ mod tests {
             // Listener state from before the grant changed hands.
             f.store
                 .listener_sets
-                .get_mut(&nn("apps", "ls"))
+                .get_mut(&key("apps", "ls"))
                 .unwrap()
                 .listeners[0]
                 .tls_cert_refs = vec![("certs".into(), "cert-c".into())];
@@ -12108,9 +12415,9 @@ mod tests {
                 vec![],
                 &f.store,
             );
-            f.store.gateways.insert(nn("infra", "gw"), gw);
+            f.store.gateways.insert(key("infra", "gw"), gw);
             f.store.tls_routes.insert(
-                nn("infra", "route"),
+                key("infra", "route"),
                 TLSRouteState {
                     namespace: "infra".into(),
                     hostnames: vec!["localhost".into()],
