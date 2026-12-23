@@ -413,12 +413,13 @@ pub fn build_client_auth_tls_config(
 /// validation policy together. A certificate that does not load is skipped; a
 /// port left without any presents `bootstrap`. Every config starts with
 /// resumption state of its own, so no session outlives the policy it was
-/// established under.
+/// established under. Also returns the earliest expiry among the certificates
+/// that loaded.
 fn build_port_config(
     port: u16,
     tls: &PortTls,
     bootstrap: &Arc<CertifiedKey>,
-) -> Result<Arc<ServerConfig>, String> {
+) -> Result<(Arc<ServerConfig>, Option<f64>), String> {
     let certs: BTreeMap<String, Arc<CertifiedKey>> = tls
         .certs
         .iter()
@@ -435,6 +436,7 @@ fn build_port_config(
             }
         })
         .collect();
+    let expiry = earliest_expiry(certs.values().map(Arc::as_ref));
     let default = tls
         .fallback
         .as_ref()
@@ -449,7 +451,7 @@ fn build_port_config(
         Some(spec) => build_client_auth_tls_config(resolver, build_client_cert_verifier(spec)),
         None => build_https_tls_config(resolver),
     }?;
-    Ok(Arc::new(config))
+    Ok((Arc::new(config), expiry))
 }
 
 /// The frontend TLS table: one `ServerConfig` for every active HTTPS port, and
@@ -473,6 +475,8 @@ pub struct PortServerConfigs {
 struct PortTable {
     inputs: BTreeMap<u16, PortTls>,
     configs: hashbrown::HashMap<u16, Arc<ServerConfig>>,
+    /// Earliest expiry among the loaded certificates, bootstrap excluded.
+    cert_expiry: Option<f64>,
 }
 
 impl PortServerConfigs {
@@ -507,10 +511,13 @@ impl PortServerConfigs {
         if self.fail_install.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("injected failure".to_string());
         }
-        let configs = inputs
-            .iter()
-            .map(|(port, tls)| Ok((*port, build_port_config(*port, tls, &self.bootstrap)?)))
-            .collect::<Result<_, String>>()?;
+        let mut configs = hashbrown::HashMap::with_capacity(inputs.len());
+        let mut cert_expiry: Option<f64> = None;
+        for (port, tls) in &inputs {
+            let (config, expiry) = build_port_config(*port, tls, &self.bootstrap)?;
+            configs.insert(*port, config);
+            cert_expiry = cert_expiry.into_iter().chain(expiry).reduce(f64::min);
+        }
         info!(
             "frontend TLS: serving {} HTTPS port(s), {} with client certificate validation",
             inputs.len(),
@@ -519,7 +526,11 @@ impl PortServerConfigs {
                 .filter(|tls| tls.client_validation.is_some())
                 .count()
         );
-        self.table.store(Arc::new(PortTable { inputs, configs }));
+        self.table.store(Arc::new(PortTable {
+            inputs,
+            configs,
+            cert_expiry,
+        }));
         Ok(())
     }
 
@@ -527,6 +538,12 @@ impl PortServerConfigs {
     /// not an active HTTPS port.
     pub fn config_for_port(&self, port: u16) -> Option<Arc<ServerConfig>> {
         self.table.load().configs.get(&port).cloned()
+    }
+
+    /// When the first of the installed listener certificates expires, in Unix
+    /// epoch seconds; `None` without any.
+    pub(crate) fn cert_expiry(&self) -> Option<f64> {
+        self.table.load().cert_expiry
     }
 }
 
@@ -545,12 +562,14 @@ pub fn generate_self_signed_cert() -> Result<(String, String), Box<dyn std::erro
     Ok((cert_pem, key_pem))
 }
 
-/// Read the expiry timestamp from a PEM certificate string.
-/// Returns Unix epoch seconds, or None on parse failure.
-pub(crate) fn read_cert_expiry_from_pem(cert_pem: &str) -> Option<f64> {
-    let (_, pem) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes()).ok()?;
-    let (_, cert) = x509_parser::parse_x509_certificate(&pem.contents).ok()?;
-    Some(cert.validity().not_after.timestamp() as f64)
+/// The earliest expiry among the leaf certificates of `keys`, in Unix epoch
+/// seconds. Leaves that do not parse are left out.
+pub(crate) fn earliest_expiry<'a>(keys: impl Iterator<Item = &'a CertifiedKey>) -> Option<f64> {
+    keys.filter_map(|key| {
+        let (_, leaf) = x509_parser::parse_x509_certificate(key.cert.first()?).ok()?;
+        Some(leaf.validity().not_after.timestamp() as f64)
+    })
+    .reduce(f64::min)
 }
 
 // ---------------------------------------------------------------------------
@@ -932,19 +951,18 @@ mlMFuOUI1YNH4Hyldg8G3cWE
     }
 
     #[test]
-    fn test_read_cert_expiry_from_pem_returns_timestamp() {
-        let expiry = read_cert_expiry_from_pem(TEST_CERT_PEM);
-        assert!(expiry.is_some(), "should parse expiry from valid PEM");
-        assert!(
-            expiry.unwrap() > 0.0,
-            "expiry should be a positive timestamp"
+    fn test_earliest_expiry_skips_leaves_that_do_not_parse() {
+        let valid = load_certified_key_from_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap();
+        let invalid = CertifiedKey::new(
+            vec![CertificateDer::from(b"not a cert".to_vec())],
+            Arc::clone(&valid.key),
         );
-    }
-
-    #[test]
-    fn test_read_cert_expiry_from_pem_invalid() {
-        let expiry = read_cert_expiry_from_pem("not a cert");
-        assert!(expiry.is_none(), "should return None for invalid PEM");
+        // 2027-03-18T14:50:19Z
+        assert_eq!(
+            earliest_expiry([&invalid, &valid].into_iter()),
+            Some(1_805_381_419.0)
+        );
+        assert_eq!(earliest_expiry([&invalid].into_iter()), None);
     }
 }
 

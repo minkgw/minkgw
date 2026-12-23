@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::client::TlsStream;
 
 use minkgw_dataplane_core::config_receiver::{ProxyState, apply_config, port_tls_from_listeners};
@@ -243,6 +243,46 @@ async fn request(tls: &mut TlsStream<TcpStream>, host: &str) -> std::io::Result<
     Ok(String::from_utf8_lossy(&response).into_owned())
 }
 
+/// `run_l4_proxy` on a thread of its own, ended and joined on drop.
+struct ListenerManager {
+    shutdown: Option<oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ListenerManager {
+    fn start(state: &ProxyState, handoffs: Handoffs) -> Self {
+        let (l4, lbs) = (state.l4_config.clone(), state.lbs.clone());
+        let (shutdown, stopped) = oneshot::channel();
+        let thread = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    tokio::select! {
+                        () = run_l4_proxy(l4, lbs, handoffs) => {}
+                        _ = stopped => {}
+                    }
+                });
+        });
+        Self {
+            shutdown: Some(shutdown),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for ListenerManager {
+    fn drop(&mut self) {
+        // Closing the channel is the signal.
+        drop(self.shutdown.take());
+        let ended = self.thread.take().map(std::thread::JoinHandle::join);
+        if !std::thread::panicking() {
+            assert!(matches!(ended, Some(Ok(()))), "listener manager panicked");
+        }
+    }
+}
+
 /// The data plane under test.
 struct Proxy {
     /// PEM of what ports without a certificate present.
@@ -253,6 +293,7 @@ struct Proxy {
     /// The queue the TLS acceptor reads.
     acceptor: mpsc::Sender<std::net::TcpStream>,
     _shutdown: rama::graceful::Shutdown,
+    _listener_manager: ListenerManager,
 }
 
 impl Proxy {
@@ -270,14 +311,7 @@ impl Proxy {
 
         let (http, _) = mpsc::channel(1);
         let (https, handed_off) = mpsc::channel(16);
-        let (l4, lbs) = (state.l4_config.clone(), state.lbs.clone());
-        std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(run_l4_proxy(l4, lbs, Handoffs { http, https }));
-        });
+        let listener_manager = ListenerManager::start(&state, Handoffs { http, https });
 
         let proxy = Arc::new(ProxyService::new(
             state.snapshot.clone(),
@@ -301,6 +335,7 @@ impl Proxy {
             handed_off,
             acceptor,
             _shutdown: shutdown,
+            _listener_manager: listener_manager,
         }
     }
 
@@ -626,6 +661,23 @@ async fn new_port_without_a_certificate_presents_the_bootstrap_certificate() {
         proxy.get(q, &trusting_bootstrap, "localhost").await,
         "port without a certificate",
     );
+}
+
+/// Dropping the fixture ends its listener manager, so no later test shares
+/// ports with it.
+#[tokio::test]
+async fn dropping_the_proxy_releases_its_ports() {
+    let port = free_port().await;
+    let proxy = Proxy::start().await;
+    proxy.install(config(
+        vec![https(port, "", None, None)],
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+    ));
+    drop(proxy.connect(port).await);
+    drop(proxy);
+    TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
+        .await
+        .expect("port released");
 }
 
 /// Whether `PortTlsAcceptor`, on its own, refuses a TLS handshake on the stream

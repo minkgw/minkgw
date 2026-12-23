@@ -110,6 +110,20 @@ pub struct ProxyState {
     pub frontend_tls: Arc<PortServerConfigs>,
 }
 
+impl ProxyState {
+    /// When the first certificate in use on an HTTPS port or for TLSRoute
+    /// termination expires, in Unix epoch seconds; `None` without any.
+    fn cert_expiry(&self) -> Option<f64> {
+        let l4 = self.l4_config.load();
+        let terminating = l4.tls_listeners.iter().filter_map(|l| l.cert.as_deref());
+        self.frontend_tls
+            .cert_expiry()
+            .into_iter()
+            .chain(crate::tls::earliest_expiry(terminating))
+            .reduce(f64::min)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Proto -> internal type conversion helpers
 // ---------------------------------------------------------------------------
@@ -2121,12 +2135,6 @@ async fn stream_from_client(
                 .with_label_values(&[group.service_name.as_str()])
                 .set(group.endpoints.len() as i64);
         }
-        let cert_expiry = config
-            .listeners
-            .iter()
-            .filter_map(|l| l.tls_cert_ref.as_ref())
-            .filter_map(|c| crate::tls::read_cert_expiry_from_pem(&c.cert_pem))
-            .reduce(f64::min);
         if let Err(e) = apply_config(config, state) {
             log::error!(
                 "failed to apply config v{version} (fingerprint {fingerprint:#x}): {e}; \
@@ -2143,7 +2151,7 @@ async fn stream_from_client(
         }
         metrics
             .tls_cert_expiry_seconds
-            .set(cert_expiry.unwrap_or(0.0));
+            .set(state.cert_expiry().unwrap_or(0.0));
 
         if unsupported_auth {
             log::error!(
@@ -6798,6 +6806,181 @@ mod tests {
             assert_eq!(applied.live_fingerprint != 0, installed);
             assert_eq!(readiness.config_received.load(Ordering::SeqCst), installed);
             fail.store(false, Ordering::SeqCst);
+        }
+        server.abort();
+    }
+
+    /// `proxy_tls_cert_expiry_seconds` covers the certificates that can be
+    /// served: a pair whose key does not load neither hides nor lowers it.
+    #[tokio::test]
+    async fn test_cert_expiry_gauge_counts_only_loaded_certificates() {
+        use minkgw_types::proto::minkgw::config::v1::config_distribution_client::ConfigDistributionClient;
+        use minkgw_types::proto::minkgw::config::v1::config_distribution_server::{
+            ConfigDistribution, ConfigDistributionServer,
+        };
+        use tokio_stream::wrappers::ReceiverStream;
+
+        /// Sends the next config on every connection, then ends the stream.
+        struct Controller(tokio::sync::Mutex<std::collections::VecDeque<CompiledConfig>>);
+
+        #[tonic::async_trait]
+        impl ConfigDistribution for Controller {
+            type StreamConfigStream = ReceiverStream<Result<CompiledConfig, tonic::Status>>;
+
+            async fn stream_config(
+                &self,
+                _request: tonic::Request<ConfigRequest>,
+            ) -> Result<tonic::Response<Self::StreamConfigStream>, tonic::Status> {
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                let config = self.0.lock().await.pop_front().expect("config left");
+                tx.try_send(Ok(config)).expect("empty channel");
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn report_applied(
+                &self,
+                _request: tonic::Request<AppliedReport>,
+            ) -> Result<tonic::Response<AppliedAck>, tonic::Status> {
+                Ok(tonic::Response::new(AppliedAck {}))
+            }
+        }
+
+        // A leaf expiring at the start of `year`, and that time.
+        let pair = |year: i32| {
+            let mut params = rcgen::CertificateParams::new(vec!["a.test".to_string()]).unwrap();
+            params.not_after = rcgen::date_time_ymd(year, 1, 1);
+            let expiry = params.not_after.unix_timestamp() as f64;
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert_pem = params.self_signed(&key).unwrap().pem();
+            let key_pem = key.serialize_pem();
+            (TlsCertRef { cert_pem, key_pem }, expiry)
+        };
+        let ((usable, expiry), (later, later_expiry)) = (pair(2040), pair(2050));
+        let bad_key = |cert: TlsCertRef| TlsCertRef {
+            key_pem: "malformed".to_string(),
+            ..cert
+        };
+        let (short_lived, long_lived) = (bad_key(pair(2030).0), bad_key(pair(2060).0));
+        let https = |port, cert: &TlsCertRef| Listener {
+            tls_cert_ref: Some(cert.clone()),
+            ..https_listener("https", port, None)
+        };
+        let listeners = |listeners: Vec<Listener>| CompiledConfig {
+            listeners,
+            ..Default::default()
+        };
+        let terminate = |cert: &TlsCertRef, hostname: &str| TlsPassthroughRoute {
+            listener_hostname: hostname.to_string(),
+            listener_port: 8883,
+            tls_mode: "Terminate".to_string(),
+            cert_pem: cert.cert_pem.clone(),
+            key_pem: cert.key_pem.clone(),
+            ..Default::default()
+        };
+        let mixed = || {
+            vec![
+                https(443, &short_lived),
+                https(8443, &usable),
+                https(9443, &later),
+            ]
+        };
+        let cases = [
+            ("usable pair", listeners(vec![https(443, &usable)]), expiry),
+            (
+                "only a rejected pair",
+                listeners(vec![https(443, &long_lived)]),
+                0.0,
+            ),
+            (
+                "a rejected pair next to usable ones",
+                listeners(mixed()),
+                expiry,
+            ),
+            (
+                "endpoint-only update",
+                CompiledConfig {
+                    backends: vec![BackendGroup {
+                        service_name: "app".to_string(),
+                        port: 80,
+                        ..Default::default()
+                    }],
+                    ..listeners(mixed())
+                },
+                expiry,
+            ),
+            (
+                "TLSRoute termination",
+                CompiledConfig {
+                    listeners: vec![
+                        https(443, &later),
+                        Listener {
+                            protocol: "TLS".to_string(),
+                            hostname: "a.test".to_string(),
+                            ..https(8883, &usable)
+                        },
+                        Listener {
+                            protocol: "TLS".to_string(),
+                            hostname: "b.test".to_string(),
+                            ..https(8883, &short_lived)
+                        },
+                    ],
+                    tls_passthrough_routes: vec![
+                        terminate(&usable, "a.test"),
+                        terminate(&short_lived, "b.test"),
+                    ],
+                    ..Default::default()
+                },
+                expiry,
+            ),
+            (
+                "TLSRoute termination withdrawn",
+                listeners(vec![https(443, &later)]),
+                later_expiry,
+            ),
+            ("no certificate", listeners(vec![]), 0.0),
+        ];
+
+        let configs = cases
+            .iter()
+            .zip(1..)
+            .map(|((_, config, _), id)| CompiledConfig {
+                version: id,
+                fingerprint: id,
+                schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+                ..config.clone()
+            })
+            .collect();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(ConfigDistributionServer::new(Controller(
+                    tokio::sync::Mutex::new(configs),
+                )))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let mut client = ConfigDistributionClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap();
+        let state = Arc::new(empty_proxy_state());
+        let metrics = crate::metrics::shared_metrics();
+        let mut applied = AppliedConfig::default();
+        for ((what, _, expected), id) in cases.iter().zip(1..) {
+            stream_from_client(
+                &mut client,
+                "controller",
+                "dp",
+                "ns",
+                "gw",
+                &state,
+                &Readiness::default(),
+                metrics,
+                &mut applied,
+            )
+            .await
+            .unwrap();
+            assert_eq!(applied.fingerprint, id, "{what}");
+            assert_eq!(metrics.tls_cert_expiry_seconds.get(), *expected, "{what}");
         }
         server.abort();
     }
