@@ -43,8 +43,29 @@ pub struct SniCertResolver {
     fallback: Arc<CertifiedKey>,
 }
 
-/// Name → its certificate, `None` to deny the name.
-type ServerNames = hashbrown::HashMap<String, Option<Arc<CertifiedKey>>>;
+/// Name → its certificate, `None` to deny the name. Sorted by length, then
+/// name: most ports have few hostnames, where a binary search that seldom has
+/// to compare the names themselves costs less than hashing the SNI.
+struct ServerNames(Vec<(String, Option<Arc<CertifiedKey>>)>);
+
+impl ServerNames {
+    fn new(mut names: Vec<(String, Option<Arc<CertifiedKey>>)>) -> Self {
+        names.sort_by(|(a, _), (b, _)| Self::order(a, b));
+        Self(names)
+    }
+
+    fn order(a: &str, b: &str) -> std::cmp::Ordering {
+        a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+    }
+
+    fn get(&self, name: &str) -> Option<&Option<Arc<CertifiedKey>>> {
+        let i = self
+            .0
+            .binary_search_by(|(entry, _)| Self::order(entry, name))
+            .ok()?;
+        Some(&self.0[i].1)
+    }
+}
 
 impl SniCertResolver {
     /// `listeners` maps hostnames, exact, `*.` wildcards or empty, to the
@@ -54,32 +75,43 @@ impl SniCertResolver {
         mut listeners: BTreeMap<String, Option<Arc<CertifiedKey>>>,
     ) -> Self {
         let unnamed = listeners.remove("");
-        let mut exact = ServerNames::new();
-        let mut wildcard = ServerNames::new();
+        let mut exact = Vec::new();
+        let mut wildcard = Vec::new();
         for (hostname, key) in listeners {
             match hostname.strip_prefix("*.") {
-                Some(parent) => wildcard.insert(parent.to_string(), key),
-                None => exact.insert(hostname, key),
-            };
+                Some(parent) => wildcard.push((parent.to_string(), key)),
+                None => exact.push((hostname, key)),
+            }
         }
         Self {
-            exact,
-            wildcard,
+            exact: ServerNames::new(exact),
+            wildcard: ServerNames::new(wildcard),
             unnamed,
             fallback,
         }
     }
 
     fn select(&self, sni: Option<&str>) -> Option<Arc<CertifiedKey>> {
-        sni.and_then(|name| {
-            let name = name.strip_suffix('.').unwrap_or(name);
-            self.exact.get(name).or_else(|| {
-                let (label, parent) = name.split_once('.')?;
-                self.wildcard.get(parent).filter(|_| !label.is_empty())
-            })
+        match sni
+            .and_then(|name| self.named(name))
+            .or(self.unnamed.as_ref())
+        {
+            Some(cert) => cert.clone(),
+            None => Some(Arc::clone(&self.fallback)),
+        }
+    }
+
+    /// The entry of the listener whose hostname matches `name`.
+    fn named(&self, name: &str) -> Option<&Option<Arc<CertifiedKey>>> {
+        let name = name.strip_suffix('.').unwrap_or(name);
+        self.exact.get(name).or_else(|| {
+            // Labels are short: a plain loop beats the setup of `str::find`.
+            let dot = name
+                .bytes()
+                .position(|b| b == b'.')
+                .filter(|&dot| dot > 0)?;
+            self.wildcard.get(&name[dot + 1..])
         })
-        .or(self.unnamed.as_ref())
-        .map_or_else(|| Some(Arc::clone(&self.fallback)), Clone::clone)
     }
 }
 
