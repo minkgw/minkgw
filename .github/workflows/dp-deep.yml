@@ -46,9 +46,11 @@ jobs:
         shell: bash
         run: >-
           cargo test --locked --release -p minkgw-dataplane-core --lib --
-          dp_model:: --ignored --nocapture --test-threads=1
+          dp_model:: --ignored --nocapture --test-threads=1 2>&1
           | tee dp-deep.log
 
+      # A failed search panics with INCONCLUSIVE or with its COUNTEREXAMPLE and
+      # trace, so the summary repeats every panic message in full.
       - name: Publish the results
         if: ${{ !cancelled() }}
         shell: bash
@@ -56,7 +58,11 @@ jobs:
           {
             echo "Commit \`$GITHUB_SHA\`"
             echo '```'
-            grep -oE 'dp_model scenario=.*|INCONCLUSIVE: .*|test result: .*' dp-deep.log \
-              || echo "no results"
+            awk '
+              /^(note: |FAILED|test |failures:)/ { failure = 0 }
+              /panicked at / { failure = 1 }
+              failure { print; next }
+              match($0, /dp_model scenario=.*|test result: .*/) { print substr($0, RSTART) }
+            ' dp-deep.log
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"

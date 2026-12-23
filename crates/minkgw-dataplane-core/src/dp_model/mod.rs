@@ -44,6 +44,12 @@ pub(crate) enum Mutation {
     IgnoreRetry,
     /// Let the TCP half of a pass overwrite a failed UDP bind.
     ForgetUdpFailure,
+    /// Release every tracked port in a pass, wanted or not.
+    AbortWanted,
+    /// Retry failed ports from the remembered warnings, wanted or not.
+    RetryRemovedPorts,
+    /// Bind every wanted port in a pass, even if its listener is alive.
+    RebindLive,
 }
 
 thread_local! {

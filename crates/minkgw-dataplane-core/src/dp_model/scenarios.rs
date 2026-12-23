@@ -247,6 +247,43 @@ fn forgetting_a_udp_failure_loses_only_the_udp_port() {
 }
 
 #[test]
+fn unsafe_socket_operations_are_reported_with_their_trace() {
+    let bind_fails = Step::Tick {
+        failing: [TCP].into(),
+    };
+    for (mutation, path, violation) in [
+        (
+            // The retry of TCP must leave the healthy UDP listener alone.
+            Mutation::AbortWanted,
+            vec![Step::publish(&[TCP, UDP]), bind_fails.clone(), Step::tick()],
+            "abort of wanted {udp:8000}",
+        ),
+        (
+            Mutation::RetryRemovedPorts,
+            vec![
+                Step::publish(&[TCP]),
+                bind_fails.clone(),
+                Step::publish(&[]),
+                Step::tick(),
+            ],
+            "bind of unwanted {tcp:8000}",
+        ),
+        (
+            Mutation::RebindLive,
+            vec![Step::publish(&[TCP, UDP]), bind_fails, Step::tick()],
+            "second bind of live {udp:8000}",
+        ),
+    ] {
+        let exploration = mutation.during(|| explored(&two_sockets()));
+        let found = progress(&exploration).expect_err("the operation is forbidden");
+        assert_eq!(found.failure, Failure::UnsafeStep, "{mutation:?}");
+        assert_eq!(exploration.steps_of(&found.path), path, "{mutation:?}");
+        let text = describe(&exploration, &found);
+        assert!(text.contains(&format!("tick -- {violation}")), "{text}");
+    }
+}
+
+#[test]
 fn delayed_release_recovers_on_the_first_tick_after_release() {
     for delay in 0..=2 {
         let exploration = assert_recovers(&delayed_release(delay));

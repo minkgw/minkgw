@@ -125,18 +125,32 @@ impl<T: ListenerTask> BoundPorts<T> {
         let label = self.transport.port_label();
         self.tasks.retain(|port, task| {
             let wanted = desired.contains(port);
+            #[cfg(all(test, not(coverage)))]
+            let wanted = wanted && !Mutation::AbortWanted.is_active();
             if !wanted {
                 task.abort();
                 info!("L4 proxy: released {label} {port}");
             }
             wanted
         });
+        #[cfg(all(test, not(coverage)))]
+        let with_removed;
+        #[cfg(all(test, not(coverage)))]
+        let desired = if Mutation::RetryRemovedPorts.is_active() {
+            with_removed = desired.iter().chain(&self.warned).copied().collect();
+            &with_removed
+        } else {
+            desired
+        };
         // A port that leaves the desired set is warned about afresh if it returns.
         self.warned.retain(|port| desired.contains(port));
 
         let mut failed = false;
         for &port in desired {
-            if self.tasks.get(&port).is_some_and(|t| !t.is_finished()) {
+            let alive = self.tasks.get(&port).is_some_and(|t| !t.is_finished());
+            #[cfg(all(test, not(coverage)))]
+            let alive = alive && !Mutation::RebindLive.is_active();
+            if alive {
                 continue;
             }
             match binder.bind(self.transport, port).await {
