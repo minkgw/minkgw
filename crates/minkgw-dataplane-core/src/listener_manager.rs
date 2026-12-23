@@ -129,6 +129,8 @@ impl<T: ListenerTask> BoundPorts<T> {
             }
             wanted
         });
+        // A port that leaves the desired set is warned about afresh if it returns.
+        self.warned.retain(|port| desired.contains(port));
 
         let mut failed = false;
         for &port in desired {
@@ -394,6 +396,40 @@ mod tests {
             s.publish(&[]);
             s.tick(&[], &[]);
             assert!(!s.manager.retry, "nothing is left to retry");
+        }
+    }
+
+    #[test]
+    fn healthy_pass_records_the_config_so_later_ticks_skip() {
+        let mut s = Scenario::new(&[(Tcp, 8000)]);
+        s.tick(&[(Tcp, 8000)], &[(Tcp, 8000)]);
+        let last = s.manager.last_cfg.as_ref().expect("a completed pass");
+        assert!(Arc::ptr_eq(last, &s.slot.load_full()));
+        assert!(!s.manager.retry);
+    }
+
+    #[test]
+    fn bind_warning_is_remembered_only_while_the_port_is_wanted() {
+        for socket in [(Tcp, 8000), (Udp, 8000)] {
+            let warned = |s: &Scenario| match socket.0 {
+                Tcp => s.manager.tcp.warned.contains(&socket.1),
+                Udp => s.manager.udp.warned.contains(&socket.1),
+            };
+            let mut s = Scenario::new(&[socket]);
+            s.fail(socket, 2);
+            s.tick(&[socket], &[]);
+            assert!(warned(&s));
+            s.tick(&[socket], &[]);
+            assert!(warned(&s), "a retry stays quiet");
+            s.publish(&[]);
+            s.tick(&[], &[]);
+            assert!(!warned(&s), "a removed port is forgotten");
+            s.publish(&[socket]);
+            s.fail(socket, 1);
+            s.tick(&[socket], &[]);
+            assert!(warned(&s));
+            s.tick(&[socket], &[socket]);
+            assert!(!warned(&s), "a successful bind resets the warning");
         }
     }
 

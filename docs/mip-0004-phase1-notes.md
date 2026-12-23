@@ -18,12 +18,14 @@ Restart-survival notes for Phase 1 of `docs/mip-0004-dp-verification.md`.
 
 | PR (branch `claude/mip-0004-p<id>-…`) | Content | State |
 |---|---|---|
-| 1a | Extract one `run_l4_proxy` iteration, retry flag, regression tests (§2.2) | in progress |
-| 1b | `crates/minkgw-model-check` extracted from the controller checker (§3) | not started |
+| 1a | Extract one `run_l4_proxy` iteration, retry flag, regression tests (§2.2) | in review |
+| 1b | `crates/minkgw-model-check` extracted from the controller checker (§3) | coding |
 | 1c | Dataplane `dp_model` listener world, progress verdict, `dp-deep.yml` (§2.3, §3.2, §7) | not started |
 
 ## Later phases
 
 - Phase 2 covers issues #76 (frontend client validation bypass) and #77
   (ungranted ListenerSet certificate). Split into several PRs.
+- Phase 2a (`claude/mip-0004-p2a-cert-grant`, issue #77, controller only):
+  coding.
 - Phase 5 is optional (§8): skip unless a concrete private property needs it.
