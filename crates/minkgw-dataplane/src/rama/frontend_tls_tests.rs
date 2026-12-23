@@ -543,6 +543,169 @@ async fn deleting_the_certificate_and_then_the_client_ca_never_admits_anonymous_
     assert_ok(proxy.get(q, &anonymous, "localhost").await, "Q");
 }
 
+/// The faults of MIP-0004 section 4.2 in `pair`, as `(name, faulty pair)`.
+fn malformed(pair: &Issued) -> [(&'static str, Issued); 3] {
+    let faulty = |cert: String, key: &str| Issued {
+        ca: pair.ca.clone(),
+        cert,
+        key: key.to_string(),
+    };
+    let with_block = |base64: &str| {
+        format!(
+            "{}\n-----BEGIN CERTIFICATE-----\n{base64}\n-----END CERTIFICATE-----\n",
+            pair.cert
+        )
+    };
+    [
+        (
+            "corrupt later PEM block",
+            faulty(with_block("!!!!"), &pair.key),
+        ),
+        // "not a certificate"
+        (
+            "invalid X.509 intermediate",
+            faulty(with_block("bm90IGEgY2VydGlmaWNhdGU="), &pair.key),
+        ),
+        (
+            "mismatched key",
+            faulty(pair.cert.clone(), &server_cert("other.test").key),
+        ),
+    ]
+}
+
+/// MIP-0004 "HTTPS rotation trace", data plane side: `a.example.com` loses its
+/// certificate, marked by the controller or malformed on the wire, while
+/// `*.example.com` on the same port rotates its own. A is denied even to a
+/// client that trusts every certificate on the pod, B and the HTTP port are not
+/// disturbed, and A recovers.
+#[tokio::test]
+async fn hostname_with_an_unusable_certificate_is_denied_until_repaired() {
+    let (backend, hits) = backend("app").await;
+    let a = server_cert("a.example.com");
+    let (b, rotated) = (server_cert("*.example.com"), server_cert("*.example.com"));
+    let (port, http_port) = (free_port().await, free_port().await);
+    let listener_a = |cert: Option<&Issued>| https(port, "a.example.com", cert, None);
+    let slice = |a: Listener, b: &Issued, a_first: bool| {
+        let mut listeners = vec![a, https(port, "*.example.com", Some(b), None)];
+        if !a_first {
+            listeners.reverse();
+        }
+        listeners.push(Listener {
+            name: "http".to_string(),
+            port: http_port.into(),
+            protocol: "HTTP".to_string(),
+            ..Default::default()
+        });
+        config(listeners, backend)
+    };
+    let mut faults = vec![(
+        "marker",
+        Listener {
+            tls_cert_blocked: true,
+            ..listener_a(None)
+        },
+    )];
+    for (fault, pair) in malformed(&a) {
+        faults.push((fault, listener_a(Some(&pair))));
+    }
+
+    let mut proxy = Proxy::start().await;
+    let trusting_all = client(&[&a.ca, &b.ca, &rotated.ca, &proxy.bootstrap_cert], None);
+    let trusting_a = client(&[&a.ca], None);
+    let trusting_rotated = client(&[&rotated.ca], None);
+    // The first faulty slice is also the first this pod gets; every later one
+    // follows a healthy slice.
+    for (fault, faulty) in faults {
+        for a_first in [true, false] {
+            proxy.install(slice(faulty.clone(), &rotated, a_first));
+            let before = hits.load(Ordering::SeqCst);
+            let tcp = proxy.connect(port).await;
+            let denied = proxy.handshake(tcp, &trusting_all, "a.example.com").await;
+            let error = denied.err().unwrap_or_else(|| panic!("{fault}: A served"));
+            assert!(is_access_denied(&error), "{fault}: {error}");
+            assert_eq!(hits.load(Ordering::SeqCst), before, "{fault}");
+            assert_ok(
+                proxy.get(port, &trusting_rotated, "b.example.com").await,
+                fault,
+            );
+            proxy.connect(http_port).await;
+
+            proxy.install(slice(listener_a(Some(&a)), &b, a_first));
+            assert_ok(proxy.get(port, &trusting_a, "a.example.com").await, fault);
+        }
+    }
+}
+
+/// Whether the server ended the handshake with the alert for a denied name.
+fn is_access_denied(error: &std::io::Error) -> bool {
+    matches!(
+        error.get_ref().and_then(|e| e.downcast_ref()),
+        Some(rustls::Error::AlertReceived(
+            rustls::AlertDescription::AccessDenied
+        ))
+    )
+}
+
+/// MIP-0004 "Removing the last client CA" (#76): a listener that keeps
+/// `AllowValidOnly` without any CA rejects every client, on a pod that served
+/// authenticated clients before and as the first config of a cold one, and
+/// admits only authenticated ones again once the CA is back.
+#[tokio::test]
+async fn listener_without_a_client_ca_rejects_every_client() {
+    let (backend, hits) = backend("app").await;
+    let server = server_cert("localhost");
+    let client_ca = issue("client", rcgen::ExtendedKeyUsagePurpose::ClientAuth);
+    let anonymous = client(&[&server.ca], None);
+    let authenticated = client(&[&server.ca], Some(&client_ca));
+    let port = free_port().await;
+    let with_ca = || {
+        config(
+            vec![https(port, "", Some(&server), Some(&client_ca))],
+            backend,
+        )
+    };
+    let without_ca = || {
+        let mut config = with_ca();
+        let policy = config.listeners[0].client_validation.as_mut().unwrap();
+        policy.ca_cert_pems.clear();
+        config
+    };
+
+    for warm in [true, false] {
+        let mut proxy = Proxy::start().await;
+        hits.store(0, Ordering::SeqCst);
+        if warm {
+            proxy.install(with_ca());
+            assert_ok(proxy.get(port, &authenticated, "localhost").await, "warm");
+            hits.store(0, Ordering::SeqCst);
+        }
+        let old = proxy.state.frontend_tls.config_for_port(port);
+        proxy.install(without_ca());
+        let new = proxy.state.frontend_tls.config_for_port(port).unwrap();
+        if let Some(old) = old {
+            assert!(!Arc::ptr_eq(&old, &new));
+            assert!(!Arc::ptr_eq(&old.session_storage, &new.session_storage));
+        }
+        for (who, client) in [
+            ("authenticated", &authenticated),
+            ("anonymous", &anonymous),
+            ("authenticated", &authenticated),
+        ] {
+            let response = proxy.get(port, client, "localhost").await;
+            assert!(response.is_err(), "warm {warm}, {who}: {response:?}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "warm {warm}");
+
+        proxy.install(with_ca());
+        assert_ok(
+            proxy.get(port, &authenticated, "localhost").await,
+            "restored",
+        );
+        assert!(proxy.get(port, &anonymous, "localhost").await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "warm {warm}");
+    }
+}
+
 /// Whether a handshake that must fail did so because the server ended it, not
 /// because this client distrusts the certificate.
 fn refused_by_server(result: std::io::Result<TlsStream<TcpStream>>) -> bool {

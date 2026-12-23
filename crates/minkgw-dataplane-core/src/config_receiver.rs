@@ -73,18 +73,32 @@ impl ClientValidationMode {
     }
 }
 
+/// What an HTTPS listener has for its hostname.
+#[derive(Default, PartialEq, Eq)]
+pub enum ServerCert {
+    /// No certificate, and no reason to deny the hostname: it gets the port's
+    /// next best match.
+    #[default]
+    Missing,
+    /// The controller withheld the certificate (`tls_cert_blocked`): deny the
+    /// hostname.
+    Blocked,
+    Pair(ListenerCert),
+}
+
 /// Everything the frontend TLS config of one HTTPS port is built from. Equal
 /// values build equivalent configs, so the installed one can be kept.
 #[derive(Default, PartialEq, Eq)]
 pub struct PortTls {
     /// Listener hostname (e.g. "*.example.com", empty for a listener without
-    /// one) → its certificate, `None` when the listener has none.
-    pub certs: BTreeMap<String, Option<ListenerCert>>,
+    /// one) → its certificate.
+    pub certs: BTreeMap<String, ServerCert>,
     /// Hostname in `certs` whose certificate answers clients no listener
     /// matches: the listener without a hostname, else the first in config
     /// order that has a certificate.
     pub fallback: Option<String>,
-    /// Client certificate policy; `None` only when the port has no policy.
+    /// Client certificate policy; `None` only when the port has no policy. A
+    /// policy without any CA accepts no client certificate.
     pub client_validation: Option<PortClientValidation>,
 }
 
@@ -252,15 +266,20 @@ pub enum TlsCryptoPolicySupport {
 }
 
 /// Evaluate whether this dataplane build supports all `GatewayTlsCryptoPolicy`
-/// rules and blocked-certificate wire markers carried in `config`.
+/// rules and blocked-certificate wire markers carried in `config`. Of the
+/// markers, only that of an HTTPS listener is enforced.
 pub fn evaluate_tls_crypto_policy_support(
     config: &minkgw_types::CompiledConfig,
 ) -> TlsCryptoPolicySupport {
-    if config.listeners.iter().any(|l| l.tls_cert_blocked) {
-        return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(
-            "compiled config carries blocked listener certificate marker (tls_cert_blocked=true) requiring Phase 2 dataplane enforcement"
-                .to_string(),
-        );
+    if let Some(l) = config
+        .listeners
+        .iter()
+        .find(|l| l.tls_cert_blocked && l.protocol != "HTTPS")
+    {
+        return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
+            "listener '{}' on port {} carries a blocked certificate marker (tls_cert_blocked=true), which this dataplane enforces only for HTTPS listeners, not {}",
+            l.name, l.port, l.protocol
+        ));
     }
     if config
         .tls_passthrough_routes
@@ -1084,7 +1103,8 @@ pub fn build_mirror_tls_configs_from_proto(
 
 /// Frontend client validation per HTTPS listener port. All HTTPS listeners on
 /// a port share one policy (the Gateway API keys it by port); if two disagree
-/// the first wins and the conflict is logged.
+/// the first wins and the conflict is logged. A policy without a usable CA is
+/// kept: dropping it would turn client validation off.
 pub fn client_validation_from_listeners(
     listeners: &[minkgw_types::Listener],
 ) -> Vec<PortClientValidation> {
@@ -1105,13 +1125,6 @@ pub fn client_validation_from_listeners(
             .filter(|p| !p.trim().is_empty())
             .cloned()
             .collect();
-        if ca_cert_pems.is_empty() {
-            warn!(
-                "listener '{}' on port {} has client validation without CA certificates; ignoring",
-                listener.name, port
-            );
-            continue;
-        }
         let spec = PortClientValidation {
             port,
             ca_cert_pems,
@@ -1131,7 +1144,8 @@ pub fn client_validation_from_listeners(
 }
 
 /// Frontend TLS inputs for exactly the ports in `https_ports`, whether or not
-/// their listeners have certificates.
+/// their listeners have certificates. Should two listeners share a port and
+/// hostname, a blocked certificate denies it for both.
 pub fn port_tls_from_listeners(
     https_ports: &BTreeSet<u16>,
     listeners: &[minkgw_types::Listener],
@@ -1148,11 +1162,12 @@ pub fn port_tls_from_listeners(
             continue;
         };
         let cert = port.certs.entry(listener.hostname.clone()).or_default();
-        if let Some(cert_ref) = &listener.tls_cert_ref
-            && !cert_ref.cert_pem.is_empty()
-            && !cert_ref.key_pem.is_empty()
+        if listener.tls_cert_blocked {
+            *cert = ServerCert::Blocked;
+        } else if let Some(cert_ref) = &listener.tls_cert_ref
+            && *cert != ServerCert::Blocked
         {
-            *cert = Some(ListenerCert {
+            *cert = ServerCert::Pair(ListenerCert {
                 cert_pem: cert_ref.cert_pem.clone(),
                 key_pem: cert_ref.key_pem.clone(),
             });
@@ -1287,7 +1302,10 @@ pub fn build_l4_config_from_proto_with_lbs(
             match load_certified_key_from_pem(&tls_route.cert_pem, &tls_route.key_pem) {
                 Ok(ck) => Some(Arc::new(ck)),
                 Err(e) => {
-                    warn!("failed to load TLS cert for terminate route: {}", e);
+                    warn!(
+                        "listener '{}' on port {listener_port}: rejecting TLS connections, its certificate cannot be served: {e}",
+                        tls_route.listener_name
+                    );
                     None
                 }
             }
@@ -2521,9 +2539,9 @@ mod tests {
 
     #[test]
     fn test_schema_version_compatible() {
-        assert!(is_schema_compatible("4.0.0"));
-        assert!(is_schema_compatible("4.1.0"));
-        assert!(is_schema_compatible("4.99.0"));
+        assert!(is_schema_compatible("5.0.0"));
+        assert!(is_schema_compatible("5.1.0"));
+        assert!(is_schema_compatible("5.99.0"));
     }
 
     #[test]
@@ -2534,13 +2552,17 @@ mod tests {
         assert!(!is_schema_compatible("2.1.0"));
         assert!(!is_schema_compatible("3.0.0"));
         assert!(!is_schema_compatible("3.1.0"));
-        assert!(!is_schema_compatible("5.0.0"));
+        assert!(!is_schema_compatible("4.0.0"));
+        assert!(!is_schema_compatible("4.99.0"));
+        assert!(!is_schema_compatible("6.0.0"));
         assert!(!is_schema_compatible("0.1.0"));
         assert!(!is_schema_compatible(""));
         // Verify 1.x, 2.x, and 3.x dataplanes reject 4.0.0 snapshots carrying MIP-0002 fields.
         assert!(!is_schema_compatible_for_major("4.0.0", "1"));
         assert!(!is_schema_compatible_for_major("4.0.0", "2"));
         assert!(!is_schema_compatible_for_major("4.0.0", "3"));
+        // 4.x dataplanes would drop the empty client CA list of 5.0.0 snapshots.
+        assert!(!is_schema_compatible_for_major("5.0.0", "4"));
         assert!(is_schema_compatible_for_major("1.0.0", "1"));
         assert!(is_schema_compatible_for_major("2.0.0", "2"));
         assert!(is_schema_compatible_for_major("3.0.0", "3"));
@@ -6595,17 +6617,23 @@ mod tests {
                 protocol: "HTTP".to_string(),
                 ..https_listener("http", 80, Some(cv(&["IGNORED"], "AllowValidOnly")))
             },
-            // Empty PEMs are dropped rather than compiled into a policy.
-            https_listener("empty", 10443, Some(cv(&["", "  "], "AllowValidOnly"))),
+            // A policy without a usable CA is still a policy.
+            https_listener("blank", 10443, Some(cv(&["", "  "], "AllowValidOnly"))),
+            https_listener("empty", 11443, Some(cv(&[], "AllowValidOnly"))),
         ];
         let specs = client_validation_from_listeners(&listeners);
-        assert_eq!(specs.len(), 2, "{specs:?}");
+        assert_eq!(specs.len(), 4, "{specs:?}");
         assert_eq!(specs[0].port, 443);
         assert_eq!(specs[0].ca_cert_pems, vec!["DEFAULT-CA".to_string()]);
         assert_eq!(specs[0].mode, ClientValidationMode::AllowValidOnly);
         assert_eq!(specs[1].port, 8443);
         assert_eq!(specs[1].ca_cert_pems, vec!["PER-PORT-CA".to_string()]);
         assert_eq!(specs[1].mode, ClientValidationMode::AllowInsecureFallback);
+        for (spec, port) in specs[2..].iter().zip([10443, 11443]) {
+            assert_eq!(spec.port, port);
+            assert!(spec.ca_cert_pems.is_empty());
+            assert_eq!(spec.mode, ClientValidationMode::AllowValidOnly);
+        }
     }
 
     #[test]
@@ -6655,7 +6683,7 @@ mod tests {
             ports[&port]
                 .certs
                 .iter()
-                .map(|(hostname, cert)| (hostname.as_str(), cert.is_some()))
+                .map(|(hostname, cert)| (hostname.as_str(), matches!(cert, ServerCert::Pair(_))))
                 .collect()
         };
         assert_eq!(
@@ -6684,6 +6712,260 @@ mod tests {
         let one = on_443(&[first.clone(), x.clone(), y.clone()]);
         assert_eq!(one[&443].fallback.as_deref(), Some(""));
         assert!(one == on_443(&[y, x, first]));
+    }
+
+    /// Only the marker of an HTTPS listener is enforced; any other one must
+    /// still make the data plane refuse the config.
+    #[test]
+    fn test_blocked_certificate_marker_is_supported_on_https_listeners_only() {
+        let listener = |protocol: &str| CompiledConfig {
+            listeners: vec![minkgw_types::Listener {
+                protocol: protocol.to_string(),
+                tls_cert_blocked: true,
+                ..https_listener("blocked", 443, None)
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_tls_crypto_policy_support(&listener("HTTPS")),
+            TlsCryptoPolicySupport::Supported
+        );
+        let route = CompiledConfig {
+            tls_passthrough_routes: vec![TlsPassthroughRoute {
+                tls_mode: "Terminate".to_string(),
+                tls_cert_blocked: true,
+                ..Default::default()
+            }],
+            ..listener("HTTPS")
+        };
+        let backend = CompiledConfig {
+            gateway_backend_tls: vec![minkgw_types::GatewayBackendTls {
+                cert_blocked: true,
+                ..Default::default()
+            }],
+            ..listener("HTTPS")
+        };
+        for unsupported in [listener("TLS"), route, backend] {
+            assert!(matches!(
+                evaluate_tls_crypto_policy_support(&unsupported),
+                TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(_)
+            ));
+        }
+    }
+
+    /// MIP-0004 "TLSRoute rotation trace", receiver side: a `Terminate` listener
+    /// whose certificate is withheld by the controller, or is malformed on the
+    /// wire, keeps its route but rejects every connection.
+    #[test]
+    fn test_terminate_listener_without_a_usable_certificate_rejects() {
+        use crate::l4_proxy::{MuxDecision, TlsMode, sni_mux_decision_for_port};
+        use crate::tls::{pair_loads, port_config_tests as pairs};
+
+        let (_, cert, key) = pairs::ca_signed_pair("a.test", false);
+        let install = |cert_pem: &str, key_pem: &str| {
+            let before = pair_loads();
+            let l4 = build_l4_config_from_proto(&CompiledConfig {
+                listeners: vec![Listener {
+                    protocol: "TLS".to_string(),
+                    hostname: "a.test".to_string(),
+                    tls_cert_ref: None,
+                    ..https_listener("tls", 8443, None)
+                }],
+                tls_passthrough_routes: vec![TlsPassthroughRoute {
+                    sni_hostnames: vec!["a.test".to_string()],
+                    listener_hostname: "a.test".to_string(),
+                    listener_port: 8443,
+                    tls_mode: "Terminate".to_string(),
+                    backend_namespace: "apps".to_string(),
+                    backend_service: "tcp".to_string(),
+                    backend_port: 9000,
+                    cert_pem: cert_pem.to_string(),
+                    key_pem: key_pem.to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            (l4, pair_loads() - before)
+        };
+
+        let (l4, _) = install(&cert, &key);
+        let healthy = sni_mux_decision_for_port(&l4, Some("a.test"), 8443);
+        assert!(matches!(healthy, MuxDecision::TlsTerminate { .. }));
+
+        let withheld = [("withheld", String::new(), String::new())];
+        for (fault, cert, key) in withheld
+            .into_iter()
+            .chain(pairs::malformed_pairs(&cert, &key))
+        {
+            let (l4, loads) = install(&cert, &key);
+            assert_eq!(loads, usize::from(fault != "withheld"), "{fault}");
+            let [listener] = l4.tls_listeners.as_slice() else {
+                panic!("one TLS listener");
+            };
+            assert_eq!(listener.tls_mode, TlsMode::Terminate, "{fault}");
+            assert!(listener.cert.is_none(), "{fault}");
+            assert_eq!(listener.routes["a.test"].service, "tcp", "{fault}");
+            let decision = sni_mux_decision_for_port(&l4, Some("a.test"), 8443);
+            assert!(matches!(decision, MuxDecision::Reject), "{fault}");
+        }
+    }
+
+    /// MIP-0004 "Cold start with an empty CA list" and "Mixed versions": a
+    /// config with another major is neither applied nor reported. One with a
+    /// denied hostname and one without a client CA are, and by the time the
+    /// report arrives the table already rejects every client.
+    #[tokio::test]
+    async fn test_schema_5_restrictions_are_installed_before_the_report() {
+        use crate::tls::port_config_tests::{ca_signed_pair, handshake};
+        use minkgw_types::proto::minkgw::config::v1::config_distribution_client::ConfigDistributionClient;
+        use minkgw_types::proto::minkgw::config::v1::config_distribution_server::{
+            ConfigDistribution, ConfigDistributionServer,
+        };
+        use std::sync::atomic::Ordering;
+        use tokio_stream::wrappers::ReceiverStream;
+
+        /// (fingerprint, config of port 443 at the report, startup gate open).
+        type Seen = (u64, Option<Arc<rustls::ServerConfig>>, bool);
+
+        struct Controller {
+            configs: Vec<CompiledConfig>,
+            state: Arc<ProxyState>,
+            readiness: Arc<Readiness>,
+            seen: Arc<tokio::sync::Mutex<Vec<Seen>>>,
+        }
+
+        #[tonic::async_trait]
+        impl ConfigDistribution for Controller {
+            type StreamConfigStream = ReceiverStream<Result<CompiledConfig, tonic::Status>>;
+
+            async fn stream_config(
+                &self,
+                _request: tonic::Request<ConfigRequest>,
+            ) -> Result<tonic::Response<Self::StreamConfigStream>, tonic::Status> {
+                let (tx, rx) = tokio::sync::mpsc::channel(8);
+                for config in &self.configs {
+                    tx.try_send(Ok(config.clone())).expect("room for all");
+                }
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn report_applied(
+                &self,
+                request: tonic::Request<AppliedReport>,
+            ) -> Result<tonic::Response<AppliedAck>, tonic::Status> {
+                self.seen.lock().await.push((
+                    request.into_inner().fingerprint,
+                    self.state.frontend_tls.config_for_port(443),
+                    self.readiness.config_received.load(Ordering::SeqCst),
+                ));
+                Ok(tonic::Response::new(AppliedAck {}))
+            }
+        }
+
+        let (server_ca, cert_pem, key_pem) = ca_signed_pair("localhost", false);
+        let (client_ca, client_cert, client_key) = ca_signed_pair("client", true);
+        let config = |schema: &str, fingerprint, cas: &[&str], blocked: bool| CompiledConfig {
+            version: fingerprint,
+            fingerprint,
+            schema_version: schema.to_string(),
+            listeners: vec![Listener {
+                tls_cert_ref: (!blocked).then(|| TlsCertRef {
+                    cert_pem: cert_pem.clone(),
+                    key_pem: key_pem.clone(),
+                }),
+                tls_cert_blocked: blocked,
+                ..https_listener("https", 443, Some(cv(cas, "AllowValidOnly")))
+            }],
+            ..Default::default()
+        };
+        let ca = [client_ca.as_str()];
+        let with_ca = config("5.0.0", 1, &ca, false);
+        let without_ca = config("5.0.0", 2, &[], false);
+        let blocked = config("5.0.0", 3, &ca, true);
+        let other_major = |config: &CompiledConfig| CompiledConfig {
+            schema_version: "4.0.0".to_string(),
+            fingerprint: 4,
+            ..config.clone()
+        };
+        // Whether the authenticated client gets through after each report.
+        let runs = [
+            (vec![other_major(&with_ca)], vec![]),
+            (vec![without_ca.clone()], vec![(2, false)]),
+            (vec![blocked.clone()], vec![(3, false)]),
+            (
+                vec![
+                    with_ca.clone(),
+                    other_major(&without_ca),
+                    without_ca,
+                    blocked,
+                    with_ca,
+                ],
+                vec![(1, true), (2, false), (3, false), (1, true)],
+            ),
+        ];
+        for (configs, expected) in runs {
+            let state = Arc::new(empty_proxy_state());
+            let readiness = Arc::new(Readiness::default());
+            let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            let controller = Controller {
+                configs,
+                state: Arc::clone(&state),
+                readiness: Arc::clone(&readiness),
+                seen: Arc::clone(&seen),
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(ConfigDistributionServer::new(controller))
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+            );
+            let mut client = ConfigDistributionClient::connect(format!("http://{addr}"))
+                .await
+                .unwrap();
+            let mut applied = AppliedConfig::default();
+            stream_from_client(
+                &mut client,
+                "controller",
+                "dp",
+                "ns",
+                "gw",
+                &state,
+                &readiness,
+                crate::metrics::shared_metrics(),
+                &mut applied,
+            )
+            .await
+            .unwrap();
+            server.abort();
+
+            let seen = std::mem::take(&mut *seen.lock().await);
+            let reported: Vec<u64> = seen.iter().map(|(fingerprint, ..)| *fingerprint).collect();
+            let fingerprints: Vec<u64> = expected.iter().map(|(f, _)| *f).collect();
+            assert_eq!(reported, fingerprints);
+            assert_eq!(applied.fingerprint, reported.last().copied().unwrap_or(0));
+            assert_eq!(
+                readiness.config_received.load(Ordering::SeqCst),
+                !expected.is_empty()
+            );
+            for (i, ((_, tls, gate_open), (fingerprint, admits))) in
+                seen.into_iter().zip(expected).enumerate()
+            {
+                assert_eq!(gate_open, i > 0, "{fingerprint}");
+                let tls = tls.expect("installed before the report");
+                let (ca, cert, key) = (server_ca.clone(), client_cert.clone(), client_key.clone());
+                // The helper runs a runtime of its own.
+                let (anonymous, authenticated) = tokio::task::spawn_blocking(move || {
+                    (
+                        handshake(Arc::clone(&tls), &ca, None).is_ok(),
+                        handshake(tls, &ca, Some((&cert, &key))).is_ok(),
+                    )
+                })
+                .await
+                .unwrap();
+                assert_eq!((anonymous, authenticated), (false, admits), "{fingerprint}");
+            }
+        }
     }
 
     #[test]

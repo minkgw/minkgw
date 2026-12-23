@@ -71,18 +71,24 @@ pub use prost_types;
 // Re-export for convenience
 pub use proto::minkgw::config::v1::*;
 
+pub mod server_pair;
+pub use server_pair::load_server_pair;
+
 pub mod tls_policy_schema;
 pub use tls_policy_schema::*;
 
 /// Current controller <-> dataplane config stream schema version.
 ///
-/// Major version 4 adds fail-closed `GatewayTlsCryptoPolicy` on `CompiledConfig`
-/// alongside blocked cert markers and policy digest reporting on top of major
-/// version 3 (`ExternalAuthConfig`), so `<= 3.x` dataplanes must reject `4.0.0`
-/// snapshots and `4.0.0` controllers must reject `<= 3.x` dataplanes rather than
-/// silently dropping cryptographic policy fields as unknown proto3 fields.
-pub const SCHEMA_VERSION: &str = "4.0.0";
-pub const SCHEMA_MAJOR: &str = "4";
+/// Both sides refuse a peer with another major version, because each major
+/// carries fail-closed content that an older data plane would drop or misread:
+/// - 3: `ExternalAuthConfig`.
+/// - 4: `GatewayTlsCryptoPolicy`, blocked certificate markers and policy digests.
+/// - 5: `ClientValidation` without any CA, which rejects every client under
+///   `AllowValidOnly` and which 4.x data planes read as "no client validation";
+///   and `Listener.tls_cert_blocked` on HTTPS listeners, which denies the
+///   listener's hostname and for which 4.x data planes refuse the whole config.
+pub const SCHEMA_VERSION: &str = "5.0.0";
+pub const SCHEMA_MAJOR: &str = "5";
 
 /// Port of the dataplane's health and readiness endpoints.
 pub const HEALTH_PORT: u16 = 8081;
@@ -114,9 +120,9 @@ mod tests {
     use prost::Message;
 
     #[test]
-    fn schema_version_is_4_0_0() {
-        assert_eq!(SCHEMA_VERSION, "4.0.0");
-        assert_eq!(SCHEMA_MAJOR, "4");
+    fn schema_version_is_5_0_0() {
+        assert_eq!(SCHEMA_VERSION, "5.0.0");
+        assert_eq!(SCHEMA_MAJOR, "5");
     }
 
     #[test]

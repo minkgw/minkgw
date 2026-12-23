@@ -2832,17 +2832,25 @@ impl ListenerSetTls {
         store.set_compiled_slice(&gw, fingerprint);
         assert!(store.record_applied("dp-0", gw.clone(), fingerprint));
         assert!(store.is_programmed_for(&gw));
+        let (_, namespace, name) = super::world::ls_tls_secret_key();
+        let secret_exists = store
+            .secrets
+            .contains_key(&NamespacedName { namespace, name });
         let mut served: Vec<_> = slice
             .listeners
             .iter()
             .filter(|l| l.protocol == "HTTPS")
             .map(|l| {
-                assert!(!l.tls_cert_blocked);
                 let valid = l.tls_cert_ref.as_ref().is_some_and(|c| {
                     c.cert_pem == crate::reconcilers::gateway::tests::TEST_CERT_PEM
                         && c.key_pem == crate::reconcilers::gateway::tests::TEST_KEY_PEM
                 });
                 assert_eq!(valid, l.tls_cert_ref.is_some(), "only the valid pair");
+                assert_eq!(
+                    l.tls_cert_blocked,
+                    !valid && secret_exists,
+                    "a Secret without a valid pair denies the hostname, a missing one does not"
+                );
                 (l.hostname.clone(), valid)
             })
             .collect();

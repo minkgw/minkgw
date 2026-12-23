@@ -414,9 +414,11 @@ pub fn evaluate_listener_set_with_audit(
         let frontend_validation_error: Option<(String, String)> = if l.protocol == "HTTPS" {
             store.gateway_tls.get(&parent_key).and_then(|tls| {
                 match tls.frontend_validation_for_port(l.port) {
-                    Some(crate::store::ClientValidationOutcome::Invalid { reason, message }) => {
-                        Some((reason.clone(), message.clone()))
-                    }
+                    Some(crate::store::ClientValidationOutcome::Invalid {
+                        reason,
+                        message,
+                        ..
+                    }) => Some((reason.clone(), message.clone())),
                     Some(crate::store::ClientValidationOutcome::Valid(v)) => v.ref_error.clone(),
                     None => None,
                 }

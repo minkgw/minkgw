@@ -12,8 +12,10 @@ categories = ["network-programming"]
 [dependencies]
 prost = { workspace = true }
 prost-types = { workspace = true }
+rustls = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
+x509-parser = { workspace = true }
 
 [build-dependencies]
 tonic-build = { workspace = true }

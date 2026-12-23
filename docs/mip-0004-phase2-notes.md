@@ -9,12 +9,24 @@ Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
 |---|---|---|
 | 2a `cert-grant` | Issue #77, controller part of §4.2 "Cross-namespace certificate permission" | in review |
 | 2b | Backend client certificate grant recheck (see below) | not started |
+| 2e `secret-validation` | Secret validation, ListenerSet Secret events | in review |
+| 2f `cert-denial` | §4.2 "One malformed server certificate" (data plane), "Removing the last client CA", "Mixed versions": schema `5.0.0`. Stacked on 2e | in review |
 
-Still to plan: reserved ports, Secret validation and ListenerSet Secret events,
-frontend TLS install before ACK with port-aware selection (issue #76), client CA
-removal and schema 5, receiver and startup-gate model.
+Still to plan: reserved ports, receiver and startup-gate model.
+
+## Decisions in 2f
+
+- The empty client CA list replaces the listener omission that #83 introduced.
+  A listener is withdrawn only by its owner's reconciliation.
+- `load_server_pair` in `minkgw-types` holds the certificate checks for both sides.
+- Only the HTTPS listener marker is supported. A policy-blocked TLSRoute or
+  backend client certificate, and any `enforce` policy, still make the data
+  plane refuse the config (MIP-0002 phase 2).
 
 ## Open findings
+
+- The mixed-version traces replay the version check on each side. They do not run
+  the old receiver binary (`6f2ac56`).
 
 - `compile_gateway_backend_tls` does not recheck the ReferenceGrant for the
   Gateway's backend client certificate. Confirmed by a temporary test: after

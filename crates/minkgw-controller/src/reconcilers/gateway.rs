@@ -246,12 +246,15 @@ pub(crate) fn resolve_frontend_validation_with_policy(
         && mode != crate::store::CLIENT_VALIDATION_INSECURE_FALLBACK
     {
         return ClientValidationOutcome::Invalid {
+            // Data planes enforce the strict mode for any mode they do not know.
+            mode: crate::store::CLIENT_VALIDATION_ALLOW_VALID_ONLY.to_string(),
             reason: "UnsupportedValue".to_string(),
             message: format!("frontend validation mode '{}' is not supported", mode),
         };
     }
     if validation.ca_certificate_refs.is_empty() {
         return ClientValidationOutcome::Invalid {
+            mode: mode.to_string(),
             reason: "InvalidCACertificateRef".to_string(),
             message: "frontend validation has no caCertificateRefs".to_string(),
         };
@@ -402,7 +405,11 @@ pub(crate) fn resolve_frontend_validation_with_policy(
     }
 
     match (ca_config_maps.is_empty(), first_error) {
-        (true, Some((reason, message))) => ClientValidationOutcome::Invalid { reason, message },
+        (true, Some((reason, message))) => ClientValidationOutcome::Invalid {
+            mode: mode.to_string(),
+            reason,
+            message,
+        },
         (_, ref_error) => ClientValidationOutcome::Valid(ClientValidationRefs {
             ca_config_maps,
             mode: mode.to_string(),
@@ -929,7 +936,9 @@ pub(crate) fn evaluate_gateway_with_policy(
         let mut client_validation_message = String::new();
         if l.protocol == "HTTPS" {
             let ref_error = match gateway_tls.frontend_validation_for_port(l.port) {
-                Some(ClientValidationOutcome::Invalid { reason, message }) => {
+                Some(ClientValidationOutcome::Invalid {
+                    reason, message, ..
+                }) => {
                     if accepted
                         && let Some(c) = conditions.iter_mut().find(|c| c.type_ == "Accepted")
                     {
@@ -4440,7 +4449,9 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         ca_config_map(&store, "default", "empty", "");
         let empty = validation(vec!["empty"], None);
         match resolve_frontend_validation(empty.validation.as_ref().unwrap(), "default", &store) {
-            ClientValidationOutcome::Invalid { reason, message } => {
+            ClientValidationOutcome::Invalid {
+                reason, message, ..
+            } => {
                 assert_eq!(reason, "InvalidCACertificateRef");
                 assert!(message.contains("ca.crt"), "{message}");
             }

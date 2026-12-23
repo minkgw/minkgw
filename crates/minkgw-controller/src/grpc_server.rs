@@ -100,9 +100,9 @@ impl ConfigDistribution for ConfigServer {
 
         // Validate schema version compatibility (major version must match).
         // Reject older major versions (e.g. 1.x, 2.x) and empty versions so an
-        // incompatible dataplane cannot accept a 3.x snapshot and silently drop
-        // fail-closed fields like ExternalAuthConfig or BackendTlsConfig.invalid
-        // as unknown proto3 fields.
+        // incompatible dataplane cannot accept a snapshot and silently drop its
+        // fail-closed content: unknown proto3 fields like ExternalAuthConfig or
+        // BackendTlsConfig.invalid, or a ClientValidation without any CA.
         let our_major = minkgw_types::SCHEMA_MAJOR;
         let their_major = req.schema_version.split('.').next().unwrap_or("");
         if req.schema_version.is_empty() || their_major != our_major {
@@ -577,14 +577,15 @@ mod tests {
         };
 
         for bad_version in [
-            "1.0.0", "1.9.0", "2.0.0", "2.1.0", "3.0.0", "3.1.0", "", "5.0.0",
+            "1.0.0", "1.9.0", "2.0.0", "2.1.0", "3.0.0", "3.1.0", "4.0.0", "4.9.0", "", "6.0.0",
         ] {
             let request = Request::new(ConfigRequest {
                 node_id: format!("dp-{bad_version}"),
                 last_known_version: 0,
                 schema_version: bad_version.to_string(),
                 last_applied_version: 0,
-                last_applied_fingerprint: 0,
+                // A warm data plane reconnecting: must not count as an ACK.
+                last_applied_fingerprint: 0x4000,
                 gateway_namespace: "ns".to_string(),
                 gateway_name: "gw".to_string(),
                 last_applied_enforce_digest: String::new(),
@@ -603,7 +604,7 @@ mod tests {
         }
         assert!(store.data_plane_applied.is_empty());
 
-        for ok_version in ["4.0.0", "4.1.0"] {
+        for ok_version in ["5.0.0", "5.1.0"] {
             let request = Request::new(ConfigRequest {
                 node_id: format!("dp-{ok_version}"),
                 last_known_version: 0,

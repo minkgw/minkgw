@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 
-use crate::config_receiver::{ClientValidationMode, PortClientValidation, PortTls};
+use crate::config_receiver::{ClientValidationMode, PortClientValidation, PortTls, ServerCert};
 
 // ---------------------------------------------------------------------------
 // SniCertResolver
@@ -28,37 +28,57 @@ use crate::config_receiver::{ClientValidationMode, PortClientValidation, PortTls
 
 /// SNI certificate selection for one HTTPS port.
 ///
-/// Resolution order:
-/// 1. Exact hostname match
-/// 2. Wildcard match (e.g., *.example.com matches foo.example.com)
-/// 3. Default certificate
+/// The most specific listener that matches decides: the exact hostname, then a
+/// wildcard (RFC 6125: `*.example.com` covers exactly one more label), then the
+/// listener without a hostname, which is also where a client without SNI
+/// starts. `None` there denies the handshake; no less specific listener is
+/// consulted. Only a name no listener matches gets the fallback certificate.
 pub struct SniCertResolver {
     /// Exact hostname → cert (e.g., "minkgw.example.com")
-    exact: hashbrown::HashMap<String, Arc<CertifiedKey>>,
-    /// Wildcard suffix → cert (e.g., ".example.com" for "*.example.com")
-    wildcard: Vec<(String, Arc<CertifiedKey>)>,
-    default: Arc<CertifiedKey>,
+    exact: ServerNames,
+    /// Parent domain → cert (e.g., "example.com" for "*.example.com")
+    wildcard: ServerNames,
+    /// The listener without a hostname, if it has an entry.
+    unnamed: Option<Option<Arc<CertifiedKey>>>,
+    fallback: Arc<CertifiedKey>,
 }
 
+/// Name → its certificate, `None` to deny the name.
+type ServerNames = hashbrown::HashMap<String, Option<Arc<CertifiedKey>>>;
+
 impl SniCertResolver {
-    /// `named` maps listener hostnames, exact or `*.` wildcards, to their
-    /// certificates; every other name, and no SNI, gets `default`.
-    pub fn new(default: Arc<CertifiedKey>, named: BTreeMap<String, Arc<CertifiedKey>>) -> Self {
-        let mut exact = hashbrown::HashMap::new();
-        let mut wildcard = Vec::new();
-        for (hostname, key) in named {
-            match hostname.strip_prefix('*').filter(|s| s.starts_with('.')) {
-                Some(suffix) => wildcard.push((suffix.to_string(), key)),
-                None => {
-                    exact.insert(hostname, key);
-                }
-            }
+    /// `listeners` maps hostnames, exact, `*.` wildcards or empty, to the
+    /// certificate to present or to `None` to deny the handshake.
+    pub fn new(
+        fallback: Arc<CertifiedKey>,
+        mut listeners: BTreeMap<String, Option<Arc<CertifiedKey>>>,
+    ) -> Self {
+        let unnamed = listeners.remove("");
+        let mut exact = ServerNames::new();
+        let mut wildcard = ServerNames::new();
+        for (hostname, key) in listeners {
+            match hostname.strip_prefix("*.") {
+                Some(parent) => wildcard.insert(parent.to_string(), key),
+                None => exact.insert(hostname, key),
+            };
         }
         Self {
             exact,
             wildcard,
-            default,
+            unnamed,
+            fallback,
         }
+    }
+
+    fn select(&self, sni: Option<&str>) -> Option<Arc<CertifiedKey>> {
+        sni.and_then(|name| {
+            self.exact.get(name).or_else(|| {
+                let (label, parent) = name.split_once('.')?;
+                self.wildcard.get(parent).filter(|_| !label.is_empty())
+            })
+        })
+        .or(self.unnamed.as_ref())
+        .map_or_else(|| Some(Arc::clone(&self.fallback)), Clone::clone)
     }
 }
 
@@ -70,25 +90,7 @@ impl fmt::Debug for SniCertResolver {
 
 impl ResolvesServerCert for SniCertResolver {
     fn resolve(&self, client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        if let Some(sni) = client_hello.server_name() {
-            // 1. Exact match
-            if let Some(key) = self.exact.get(sni) {
-                return Some(Arc::clone(key));
-            }
-            // 2. Wildcard match: foo.example.com matches suffix ".example.com"
-            for (suffix, key) in &self.wildcard {
-                if sni.ends_with(suffix.as_str()) {
-                    // RFC 6125: wildcard matches exactly one label
-                    let prefix = &sni[..sni.len() - suffix.len()];
-                    if !prefix.contains('.') && !prefix.is_empty() {
-                        return Some(Arc::clone(key));
-                    }
-                }
-            }
-        }
-
-        // 3. Default cert
-        Some(Arc::clone(&self.default))
+        self.select(client_hello.server_name())
     }
 }
 
@@ -107,30 +109,24 @@ pub fn private_key_from_pem(pem: &[u8]) -> Result<Option<PrivateKeyDer<'static>>
     }
 }
 
-/// Load a TLS certificate chain and private key from PEM strings (in-memory).
-///
-/// Used when certificates are delivered via the gRPC config stream from the
-/// controller (e.g., from Kubernetes TLS Secrets). Returns a `CertifiedKey`
-/// suitable for use with rustls, or a descriptive error string on failure.
+/// Load a server certificate chain and private key from PEM strings, with the
+/// checks the controller applies to the same pair before it sends it.
 pub fn load_certified_key_from_pem(cert_pem: &str, key_pem: &str) -> Result<CertifiedKey, String> {
-    // Parse certificate chain from PEM string
-    let certs: Vec<_> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("failed to parse certs from PEM string: {}", e))?;
-    if certs.is_empty() {
-        return Err("no certificates found in PEM string".to_string());
-    }
+    #[cfg(test)]
+    PAIR_LOADS.with(|n| n.set(n.get() + 1));
 
-    // Parse private key from PEM string
-    let key = private_key_from_pem(key_pem.as_bytes())
-        .map_err(|e| format!("failed to parse key from PEM string: {}", e))?
-        .ok_or_else(|| "no private key found in PEM string".to_string())?;
+    minkgw_types::load_server_pair(cert_pem, key_pem)
+}
 
-    // Convert to signing key
-    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
-        .map_err(|e| format!("unsupported private key type in PEM string: {}", e))?;
+#[cfg(test)]
+thread_local! {
+    static PAIR_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
-    Ok(CertifiedKey::new(certs, signing_key))
+/// Calls to [`load_certified_key_from_pem`] on this thread.
+#[cfg(test)]
+pub(crate) fn pair_loads() -> usize {
+    PAIR_LOADS.with(std::cell::Cell::get)
 }
 
 /// Load a TLS certificate chain and private key from PEM files on disk.
@@ -283,8 +279,8 @@ impl rustls::server::danger::ClientCertVerifier for InsecureFallbackVerifier {
     }
 }
 
-/// Fail-closed verifier used when a port's CA bundle cannot be turned into a
-/// trust store: every client certificate (and its absence) is rejected, so a
+/// Fail-closed verifier used when a port's policy has no CA or its CA bundle
+/// cannot be turned into a trust store: every client certificate (and its absence) is rejected, so a
 /// broken CA never degrades into "no client authentication".
 #[derive(Debug)]
 struct RejectAllClientCerts {
@@ -345,9 +341,9 @@ impl rustls::server::danger::ClientCertVerifier for RejectAllClientCerts {
 /// Build the rustls client certificate verifier for one port's policy.
 ///
 /// The CA bundles are parsed into a `RootCertStore`; certificates that fail to
-/// parse are skipped. With no usable trust anchor at all the verifier fails
-/// closed (rejects every handshake) and the problem is logged, because the
-/// controller only ships validation blocks it has already checked.
+/// parse are skipped. With no usable trust anchor at all, which is also what
+/// the controller sends while every configured CA is missing, no client
+/// certificate validates: `AllowValidOnly` then rejects every handshake.
 pub fn build_client_cert_verifier(
     spec: &PortClientValidation,
 ) -> Arc<dyn rustls::server::danger::ClientCertVerifier> {
@@ -370,7 +366,7 @@ pub fn build_client_cert_verifier(
     }
     let strict: Arc<dyn rustls::server::danger::ClientCertVerifier> = if roots.is_empty() {
         error!(
-            "port {}: client certificate validation has no usable CA certificate; rejecting all client certificates",
+            "port {}: client certificate validation has no usable CA certificate; no client certificate will validate",
             spec.port
         );
         Arc::new(RejectAllClientCerts { provider })
@@ -410,43 +406,52 @@ pub fn build_client_auth_tls_config(
 }
 
 /// Build the `ServerConfig` of one HTTPS port: its certificates and its client
-/// validation policy together. A certificate that does not load is skipped; a
-/// port left without any presents `bootstrap`. Every config starts with
-/// resumption state of its own, so no session outlives the policy it was
-/// established under. Also returns the earliest expiry among the certificates
-/// that loaded.
+/// validation policy together. A hostname whose certificate is blocked or does
+/// not load is denied; a port left without any certificate presents `bootstrap`
+/// for the other names. Every config starts with resumption state of its own,
+/// so no session outlives the policy it was established under. Also returns the
+/// earliest expiry among the certificates that loaded.
 fn build_port_config(
     port: u16,
     tls: &PortTls,
     bootstrap: &Arc<CertifiedKey>,
 ) -> Result<(Arc<ServerConfig>, Option<f64>), String> {
-    let certs: BTreeMap<String, Arc<CertifiedKey>> = tls
+    let listeners: BTreeMap<String, Option<Arc<CertifiedKey>>> = tls
         .certs
         .iter()
-        .filter_map(|(hostname, cert)| Some((hostname, cert.as_ref()?)))
         .filter_map(|(hostname, cert)| {
-            match load_certified_key_from_pem(&cert.cert_pem, &cert.key_pem) {
-                Ok(key) => Some((hostname.clone(), Arc::new(key))),
-                Err(e) => {
-                    error!(
-                        "HTTPS port {port}: skipping invalid certificate for hostname '{hostname}': {e}"
-                    );
+            let key = match cert {
+                ServerCert::Missing => return None,
+                ServerCert::Blocked => {
+                    warn!("HTTPS port {port}: denying hostname '{hostname}': its certificate is blocked");
                     None
                 }
-            }
+                ServerCert::Pair(cert) => {
+                    load_certified_key_from_pem(&cert.cert_pem, &cert.key_pem)
+                        .map(Arc::new)
+                        .inspect_err(|e| {
+                            error!("HTTPS port {port}: denying hostname '{hostname}': its certificate cannot be served: {e}");
+                        })
+                        .ok()
+                }
+            };
+            Some((hostname.clone(), key))
         })
         .collect();
-    let expiry = earliest_expiry(certs.values().map(Arc::as_ref));
-    let default = tls
+    let expiry = earliest_expiry(listeners.values().flatten().map(Arc::as_ref));
+    let fallback = tls
         .fallback
         .as_ref()
-        .and_then(|hostname| certs.get(hostname))
-        .or_else(|| certs.values().next())
+        .and_then(|hostname| listeners.get(hostname)?.as_ref())
+        .or_else(|| listeners.values().flatten().next())
         .unwrap_or_else(|| {
             warn!("HTTPS port {port}: no certificate, using the self-signed bootstrap certificate");
             bootstrap
         });
-    let resolver = Arc::new(SniCertResolver::new(Arc::clone(default), certs.clone()));
+    let resolver = Arc::new(SniCertResolver::new(
+        Arc::clone(fallback),
+        listeners.clone(),
+    ));
     let config = match &tls.client_validation {
         Some(spec) => build_client_auth_tls_config(resolver, build_client_cert_verifier(spec)),
         None => build_https_tls_config(resolver),
@@ -900,7 +905,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         // A certificate where the key belongs: well-formed PEM, but no key in it.
         let missing = load_certified_key_from_pem(TEST_CERT_PEM, TEST_CERT_PEM)
             .expect_err("a key PEM without a key must be rejected");
-        assert_eq!(missing, "no private key found in PEM string");
+        assert!(missing.contains("no items found"), "{missing}");
 
         let malformed = load_certified_key_from_pem(
             TEST_CERT_PEM,
@@ -908,7 +913,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         )
         .expect_err("a key PEM that does not decode must be rejected");
         assert!(
-            malformed.starts_with("failed to parse key from PEM string:"),
+            malformed.starts_with("tls.key is not a valid PEM private key:")
+                && !malformed.contains("no items found"),
             "{malformed}"
         );
     }
@@ -967,7 +973,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
 }
 
 #[cfg(test)]
-mod port_config_tests {
+pub(crate) mod port_config_tests {
     use super::*;
     use crate::config_receiver::ListenerCert;
 
@@ -976,7 +982,7 @@ mod port_config_tests {
     // -----------------------------------------------------------------------
 
     /// A CA plus one leaf it signed: (ca_pem, leaf_cert_pem, leaf_key_pem).
-    fn ca_signed_pair(cn: &str, client_auth: bool) -> (String, String, String) {
+    pub(crate) fn ca_signed_pair(cn: &str, client_auth: bool) -> (String, String, String) {
         use rcgen::{
             BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
             KeyPair,
@@ -1012,9 +1018,28 @@ mod port_config_tests {
         }
     }
 
+    /// The faults of MIP-0004 section 4.2 in the pair `(cert, key)`, as
+    /// `(name, certificate chain, key)`.
+    pub(crate) fn malformed_pairs(cert: &str, key: &str) -> [(&'static str, String, String); 3] {
+        let with_block = |base64: &str| {
+            format!("{cert}\n-----BEGIN CERTIFICATE-----\n{base64}\n-----END CERTIFICATE-----\n")
+        };
+        let (_, _, other_key) = ca_signed_pair("other", false);
+        [
+            ("corrupt later PEM block", with_block("!!!!"), key.into()),
+            // "not a certificate"
+            (
+                "invalid X.509 intermediate",
+                with_block("bm90IGEgY2VydGlmaWNhdGU="),
+                key.into(),
+            ),
+            ("mismatched key", cert.into(), other_key),
+        ]
+    }
+
     /// Run a full TLS handshake over an in-memory pipe. Returns the server
     /// side's view: `Ok(client_presented_certificate)` or the handshake error.
-    fn handshake(
+    pub(crate) fn handshake(
         server_config: Arc<ServerConfig>,
         server_ca_pem: &str,
         client_cert: Option<(&str, &str)>,
@@ -1286,26 +1311,28 @@ mod port_config_tests {
     #[test]
     fn unusable_ca_bundle_fails_closed() {
         let f = fixture();
-        let cfg = Arc::new(
-            build_client_auth_tls_config(
-                Arc::clone(&f.resolver),
-                build_client_cert_verifier(&spec(
-                    443,
-                    vec!["not a pem".to_string()],
-                    ClientValidationMode::AllowValidOnly,
-                )),
-            )
-            .unwrap(),
-        );
-        assert!(
-            handshake(
-                cfg.clone(),
-                &f.server_ca,
-                Some((&f.client_cert, &f.client_key))
-            )
-            .is_err()
-        );
-        assert!(handshake(cfg, &f.server_ca, None).is_err());
+        for cas in [vec![], vec!["not a pem".to_string()]] {
+            let cfg = Arc::new(
+                build_client_auth_tls_config(
+                    Arc::clone(&f.resolver),
+                    build_client_cert_verifier(&spec(
+                        443,
+                        cas,
+                        ClientValidationMode::AllowValidOnly,
+                    )),
+                )
+                .unwrap(),
+            );
+            assert!(
+                handshake(
+                    cfg.clone(),
+                    &f.server_ca,
+                    Some((&f.client_cert, &f.client_key))
+                )
+                .is_err()
+            );
+            assert!(handshake(cfg, &f.server_ca, None).is_err());
+        }
     }
 
     /// Inputs of a port whose only listener has no hostname.
@@ -1318,12 +1345,14 @@ mod port_config_tests {
         listeners: &[(&str, Option<(&str, &str)>)],
         client_validation: Option<PortClientValidation>,
     ) -> PortTls {
-        let certs: BTreeMap<String, Option<ListenerCert>> = listeners
+        let certs: BTreeMap<String, ServerCert> = listeners
             .iter()
             .map(|(hostname, cert)| {
-                let cert = cert.map(|(cert_pem, key_pem)| ListenerCert {
-                    cert_pem: cert_pem.to_string(),
-                    key_pem: key_pem.to_string(),
+                let cert = cert.map_or(ServerCert::Missing, |(cert_pem, key_pem)| {
+                    ServerCert::Pair(ListenerCert {
+                        cert_pem: cert_pem.to_string(),
+                        key_pem: key_pem.to_string(),
+                    })
                 });
                 (hostname.to_string(), cert)
             })
@@ -1384,61 +1413,171 @@ mod port_config_tests {
     }
 
     #[test]
-    fn port_without_a_usable_certificate_keeps_its_policy_and_presents_the_bootstrap() {
+    fn port_without_a_certificate_keeps_its_policy_and_presents_the_bootstrap() {
         let f = fixture();
         let (table, bootstrap_ca) = empty_table();
         let client = Some((f.client_cert.as_str(), f.client_key.as_str()));
-        for cert in [None, Some(("not a certificate", "not a key"))] {
-            let good = Some((f.server_cert.as_str(), f.server_key.as_str()));
-            for cert in [good, cert] {
-                let policy = spec(
-                    443,
-                    vec![f.client_ca.clone()],
-                    ClientValidationMode::AllowValidOnly,
-                );
-                table
-                    .install(BTreeMap::from([(443, port_tls(cert, Some(policy)))]))
-                    .unwrap();
-            }
-            let config = table.config_for_port(443).unwrap();
-            assert_eq!(handshake(config.clone(), &bootstrap_ca, client), Ok(true));
-            assert!(handshake(config.clone(), &bootstrap_ca, None).is_err());
-            assert!(
-                handshake(config, &f.server_ca, client).is_err(),
-                "the removed certificate must be retired"
+        for cert in [Some((f.server_cert.as_str(), f.server_key.as_str())), None] {
+            let policy = spec(
+                443,
+                vec![f.client_ca.clone()],
+                ClientValidationMode::AllowValidOnly,
             );
+            table
+                .install(BTreeMap::from([(443, port_tls(cert, Some(policy)))]))
+                .unwrap();
+        }
+        let config = table.config_for_port(443).unwrap();
+        assert_eq!(handshake(config.clone(), &bootstrap_ca, client), Ok(true));
+        assert!(handshake(config.clone(), &bootstrap_ca, None).is_err());
+        assert!(
+            handshake(config, &f.server_ca, client).is_err(),
+            "the removed certificate must be retired"
+        );
+    }
+
+    /// The leaf `config` presents for `sni`, `None` when it denies the
+    /// handshake.
+    fn leaf(config: &ServerConfig, sni: Option<&str>) -> Option<Vec<u8>> {
+        let client = rustls::ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        // No SNI is sent for an IP address.
+        let name = sni.unwrap_or("127.0.0.1").to_string();
+        let name = rustls_pki_types::ServerName::try_from(name).unwrap();
+        let mut client = rustls::ClientConnection::new(Arc::new(client), name).unwrap();
+        let mut acceptor = rustls::server::Acceptor::default();
+        let mut hello = Vec::new();
+        client.write_tls(&mut hello).unwrap();
+        acceptor.read_tls(&mut hello.as_slice()).unwrap();
+        let accepted = acceptor.accept().unwrap().unwrap();
+        assert_eq!(accepted.client_hello().server_name(), sni);
+        let key = config.cert_resolver.resolve(accepted.client_hello())?;
+        Some(key.cert[0].to_vec())
+    }
+
+    fn der(pem: &str) -> Option<Vec<u8>> {
+        Some(
+            CertificateDer::from_pem_slice(pem.as_bytes())
+                .unwrap()
+                .to_vec(),
+        )
+    }
+
+    /// The name precedence table of MIP-0004 section 4.2, "One malformed server
+    /// certificate", for a marked listener and for each fault sent directly, in
+    /// both listener orders.
+    #[test]
+    fn denied_hostnames_do_not_fall_back_to_another_certificate() {
+        use crate::config_receiver::port_tls_from_listeners;
+        use minkgw_types::{Listener, TlsCertRef};
+
+        let (_, good_cert, good_key) = ca_signed_pair("localhost", false);
+        let (_, bad_cert, bad_key) = ca_signed_pair("localhost", false);
+        let listener = |hostname: &str| Listener {
+            port: 443,
+            protocol: "HTTPS".to_string(),
+            hostname: hostname.to_string(),
+            ..Default::default()
+        };
+        let with_pair = |hostname: &str, cert: &str, key: &str| Listener {
+            tls_cert_ref: Some(TlsCertRef {
+                cert_pem: cert.to_string(),
+                key_pem: key.to_string(),
+            }),
+            ..listener(hostname)
+        };
+        let named = |hostname: &str, listener: &Listener| Listener {
+            hostname: hostname.to_string(),
+            ..listener.clone()
+        };
+        let marked = Listener {
+            tls_cert_blocked: true,
+            ..listener("")
+        };
+        let no_key = ("no key", bad_cert.clone(), String::new());
+        let mut denied_as = vec![("marker", marked.clone())];
+        for (fault, cert, key) in malformed_pairs(&bad_cert, &bad_key)
+            .into_iter()
+            .chain([no_key])
+        {
+            denied_as.push((fault, with_pair("", &cert, &key)));
+        }
+
+        let (a, b, apex) = (
+            Some("a.example.com"),
+            Some("b.example.com"),
+            Some("example.com"),
+        );
+        type Names<'a> = &'a [Option<&'a str>];
+        let cases: [(&str, &str, Names, Names); 5] = [
+            ("a.example.com", "*.example.com", &[b], &[a]),
+            ("*.example.com", "b.example.com", &[b], &[a]),
+            ("", "b.example.com", &[b], &[a, None]),
+            ("*.example.com", "", &[apex, None], &[a]),
+            ("", "*.example.com", &[b], &[apex, None]),
+        ];
+        let (table, _) = empty_table();
+        for (how, denying) in &denied_as {
+            let deny = |hostname: &str| named(hostname, denying);
+            for (denied, healthy, served, rejected) in cases {
+                let healthy_listener = with_pair(healthy, &good_cert, &good_key);
+                for listeners in [
+                    [deny(denied), healthy_listener.clone()],
+                    [healthy_listener.clone(), deny(denied)],
+                ] {
+                    table
+                        .install(port_tls_from_listeners(&[443].into(), &listeners))
+                        .unwrap();
+                    let config = table.config_for_port(443).unwrap();
+                    let what = format!("{how}: {denied:?} denied, {healthy:?} healthy");
+                    for sni in served {
+                        assert_eq!(leaf(&config, *sni), der(&good_cert), "{what}, {sni:?}");
+                    }
+                    for sni in rejected {
+                        assert_eq!(leaf(&config, *sni), None, "{what}, {sni:?}");
+                    }
+                }
+            }
+
+            // Nor to the bootstrap certificate, when nothing else is left.
+            table
+                .install(port_tls_from_listeners(
+                    &[443].into(),
+                    &[deny("a.example.com"), deny("*.example.com")],
+                ))
+                .unwrap();
+            let config = table.config_for_port(443).unwrap();
+            assert_eq!(leaf(&config, a), None, "{how}");
+            assert_eq!(leaf(&config, b), None, "{how}");
+            assert!(leaf(&config, Some("other.test")).is_some(), "{how}");
+        }
+
+        // A denial holds against a duplicate of the same hostname.
+        for listeners in [
+            [
+                named("a.test", &marked),
+                with_pair("a.test", &good_cert, &good_key),
+            ],
+            [
+                with_pair("a.test", &good_cert, &good_key),
+                named("a.test", &marked),
+            ],
+        ] {
+            table
+                .install(port_tls_from_listeners(&[443].into(), &listeners))
+                .unwrap();
+            let config = table.config_for_port(443).unwrap();
+            assert_eq!(leaf(&config, Some("a.test")), None);
         }
     }
 
     #[test]
     fn port_certificates_are_selected_by_sni() {
-        let leaf = |config: Arc<ServerConfig>, sni: &str| {
-            let accept_any = rustls::RootCertStore::empty();
-            let client = rustls::ClientConfig::builder_with_provider(crypto_provider())
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(accept_any)
-                .with_no_client_auth();
-            let name = rustls_pki_types::ServerName::try_from(sni.to_string()).unwrap();
-            let mut client = rustls::ClientConnection::new(Arc::new(client), name).unwrap();
-            let mut acceptor = rustls::server::Acceptor::default();
-            let mut hello = Vec::new();
-            client.write_tls(&mut hello).unwrap();
-            acceptor.read_tls(&mut hello.as_slice()).unwrap();
-            let accepted = acceptor.accept().unwrap().unwrap();
-            config
-                .cert_resolver
-                .resolve(accepted.client_hello())
-                .unwrap()
-                .cert[0]
-                .to_vec()
-        };
         let pairs: Vec<_> = (0..3).map(|_| ca_signed_pair("localhost", false)).collect();
-        let der = |i: usize| {
-            CertificateDer::from_pem_slice(pairs[i].1.as_bytes())
-                .unwrap()
-                .to_vec()
-        };
+        let der = |i: usize| der(&pairs[i].1);
         let pem = |i: usize| Some((pairs[i].1.as_str(), pairs[i].2.as_str()));
         let (table, _) = empty_table();
         table
@@ -1453,7 +1592,7 @@ mod port_config_tests {
                 (8443, named_port_tls(&[("a.example.com", pem(2))], None)),
             ]))
             .unwrap();
-        let on = |port, sni| leaf(table.config_for_port(port).unwrap(), sni);
+        let on = |port, sni| leaf(&table.config_for_port(port).unwrap(), Some(sni));
         assert_eq!(on(443, "a.example.com"), der(1), "exact before wildcard");
         assert_eq!(on(443, "b.example.com"), der(0));
         assert_eq!(
@@ -1503,6 +1642,13 @@ mod port_config_tests {
                 port_tls(Some((&rotated.1, &rotated.2)), strict(&[&f.client_ca])),
             ),
             ("no certificate", port_tls(None, strict(&[&f.client_ca]))),
+            (
+                "blocked certificate",
+                PortTls {
+                    certs: BTreeMap::from([(String::new(), ServerCert::Blocked)]),
+                    ..port_tls(None, strict(&[&f.client_ca]))
+                },
+            ),
             (
                 "hostname",
                 named_port_tls(&[("localhost", Some(cert))], strict(&[&f.client_ca])),

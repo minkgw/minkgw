@@ -3091,6 +3091,9 @@ pub enum ClientValidationOutcome {
     /// Listener `ResolvedRefs=False` with this reason/message and
     /// `Accepted=False/NoValidCACertificate`.
     Invalid {
+        /// The configured mode, which the compiler keeps sending while a
+        /// listener on the port is still compiled.
+        mode: String,
         reason: String,
         message: String,
     },

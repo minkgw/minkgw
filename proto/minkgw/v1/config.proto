@@ -83,12 +83,15 @@ message Listener {
   string gateway_namespace = 6;
   string gateway_name = 7;
   // Frontend client certificate validation (Gateway `spec.tls.frontend`),
-  // HTTPS listeners only. Absent = clients are not asked for a certificate.
+  // HTTPS listeners only. Absent = the port has no policy: clients are not asked for a
+  // certificate.
   optional ClientValidation client_validation = 8;
   // Ordered pre-routing ExternalAuth filters (GEP-5224 `listeners[].filters.requests`).
   repeated ExternalAuthConfig external_auth_filters = 9;
-  // Set true by controller when listener cert SPKI violates active `enforce` policy;
-  // private key material (`tls_cert_ref`) is omitted while dataplane installs an SNI tombstone.
+  // Set true by controller when the listener's certificate must not be served: its Secret
+  // holds no valid pair (HTTPS only) or its SPKI violates the active `enforce` policy.
+  // `tls_cert_ref` is omitted, and the dataplane denies TLS handshakes for this hostname
+  // instead of presenting another certificate.
   bool tls_cert_blocked = 10;
 }
 
@@ -99,7 +102,10 @@ message TlsCertRef {
 
 // Client (frontend) certificate validation for an HTTPS listener.
 message ClientValidation {
-  repeated string ca_cert_pems = 1;  // trust anchors (PEM bundles, one per caCertificateRef)
+  // Trust anchors (PEM bundles, one per usable caCertificateRef). Empty = a policy is
+  // configured but no CA is usable: no client certificate validates, so "AllowValidOnly"
+  // rejects every connection (schema 5; 4.x dataplanes ignored such a policy).
+  repeated string ca_cert_pems = 1;
   // "AllowValidOnly" (default): connections without a valid client certificate are
   // rejected. "AllowInsecureFallback": a certificate is requested but connections
   // without one, or with one that does not validate, are still accepted.

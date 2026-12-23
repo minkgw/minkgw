@@ -46,6 +46,15 @@ Dataplanes are not chart objects. For every accepted Gateway the controller prov
 - **Upgrading from `0.5.0` (default single-step path):** `controller.leaderSelector.enabled: true` uses `RollingUpdate` (`maxSurge: 1, maxUnavailable: 0`), pulling and booting the new controller as a standby while the `0.5.0` controller continues serving. Established `StreamConfig` connections normally survive under `kube-proxy` iptables/IPVS conntrack; once `0.5.0` exits, `0.5.0` dataplane pods idle for >120s briefly report `/readyz = 503` until they reconnect to the promoted leader (bounded by promotion plus `<= 5s` reconnect backoff). All subsequent controller upgrades and failovers have zero dataplane readiness dips.
 - **Optional conservative two-stage path:** To keep the legacy Service selector during the initial upgrade, pass `--set controller.leaderSelector.enabled=false` (selects `Recreate` automatically while still rolling dataplanes onto `disconnected_since` readiness), verify all Gateways pass the completion gate in [MIP-0001 §2.3](./mip-0001-ha.md#23-routing-dataplanes-strictly-to-the-active-leader), and then upgrade again with `controller.leaderSelector.enabled: true` (and `controller.replicas: 2` if desired).
 
+- **Config stream schema (`5.0.0`):** a controller only serves dataplanes with the same schema major version, and rejects others with `FailedPrecondition`. Dataplanes from releases with schema `3.x` (up to `0.7.1`) keep serving their last config, without endpoint, route or certificate updates, until they are replaced. Do not pin `dataplane.image.tag` to another release than the controller's: such pods receive no config, and new ones never become ready. The same holds for a rollback.
+- **Removing a client CA or certificate around an upgrade:** a rejected dataplane keeps the client CAs and certificates of its last config, and `Programmed` can reflect a single updated pod. Before you consider a CA removed, check that every pod of the Gateway runs the new image and that the old ones have left the Service's endpoints:
+
+  ```bash
+  kubectl get pods -A -l app.kubernetes.io/managed-by=minkgw,app.kubernetes.io/component=dataplane \
+    -o 'custom-columns=NAMESPACE:.metadata.namespace,POD:.metadata.name,IMAGE:.spec.containers[*].image'
+  kubectl get endpointslices -n <gateway-namespace> -l kubernetes.io/service-name=<gateway-service>
+  ```
+
 ### Dataplane Autoscaling & External Scalers
 
 By default (`dataplane.manageReplicas: true`), the controller manages `Deployment.spec.replicas` at `dataplane.replicasPerGateway`. Two scaling modes delegate `spec.replicas` safely without resetting existing Gateways to `1`:
@@ -331,9 +340,9 @@ The gRPC connection uses HTTP/2 keepalives (15s interval, 60s timeout) and adapt
 
 ### TLS Certificate Not Loading
 
-**Symptom**: HTTPS requests fail with TLS errors. The dataplane presents its self-signed bootstrap cert instead of the real one.
+**Symptom**: HTTPS requests fail with TLS errors. The dataplane presents its self-signed bootstrap cert instead of the real one, or ends the handshake with an `access denied` alert.
 
-**What to check**: Look for `HTTPS port <port>:` in the dataplane's logs. The dataplane logs a warning for each HTTPS port that has no certificate, and an error for each certificate it cannot load.
+**What to check**: Look for `HTTPS port <port>:` in the dataplane's logs. The dataplane logs a warning for each HTTPS port that has no certificate and for each hostname it denies because the controller withheld a malformed certificate, and an error for each certificate it cannot load itself.
 
 ```bash
 kubectl logs -n minkgw -l app.kubernetes.io/component=dataplane --tail=100 | grep -i tls
@@ -341,7 +350,8 @@ kubectl logs -n minkgw -l app.kubernetes.io/component=dataplane --tail=100 | gre
 
 Common causes:
 - The TLS Secret referenced by the Gateway listener doesn't exist or is in a different namespace without a ReferenceGrant.
-- The Secret data is malformed (not valid PEM, or the cert and key don't match).
+- The Secret data is malformed (not valid PEM or X.509, or the cert and key don't match). The listener reports `ResolvedRefs=False` with reason `InvalidCertificateRef`, and handshakes for its hostname are denied until the Secret is repaired.
+- If every client is rejected on a port with client certificate validation, no `caCertificateRefs` ConfigMap of the policy is usable.
 - The controller doesn't have permission to read Secrets (check the ClusterRole).
 
 ### Routes Not Compiling
