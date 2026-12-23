@@ -714,6 +714,7 @@ pub(crate) fn evaluate_gateway_with_policy(
         let mut tls_cert_refs: Vec<(String, String)> = Vec::new();
 
         let mut conditions = Vec::new();
+        let mut port_unavailable: Option<String> = None;
 
         if !gc_accepted {
             // GatewayClass not accepted -- reject all listeners
@@ -745,6 +746,20 @@ pub(crate) fn evaluate_gateway_with_policy(
             }
 
             if accepted {
+                port_unavailable = super::port_unavailable_message(l.port);
+            }
+            if let Some(message) = &port_unavailable {
+                accepted = false;
+                conditions.push(status::build_condition(
+                    "Accepted",
+                    false,
+                    "PortUnavailable",
+                    message,
+                    generation,
+                ));
+            }
+
+            if accepted {
                 conditions.push(status::build_condition(
                     "Accepted",
                     true,
@@ -757,7 +772,8 @@ pub(crate) fn evaluate_gateway_with_policy(
 
         // Determine supported route kinds for this listener based on protocol.
         // If the listener was rejected (e.g., unsupported TLS mode), report empty kinds.
-        let default_kinds: Vec<(&str, &str)> = if !accepted {
+        // An unavailable port says nothing about the protocol, whose kinds stay supported.
+        let default_kinds: Vec<(&str, &str)> = if !accepted && port_unavailable.is_none() {
             vec![]
         } else {
             match l.protocol.as_str() {
@@ -917,7 +933,9 @@ pub(crate) fn evaluate_gateway_with_policy(
                     resolved_refs_reason = reason.as_str();
                     client_validation_message = message.clone();
                     accepted = false;
-                    if let Some(c) = conditions.iter_mut().find(|c| c.type_ == "Accepted") {
+                    if port_unavailable.is_none()
+                        && let Some(c) = conditions.iter_mut().find(|c| c.type_ == "Accepted")
+                    {
                         *c = status::build_condition(
                             "Accepted",
                             false,
@@ -974,6 +992,14 @@ pub(crate) fn evaluate_gateway_with_policy(
                 true,
                 "Programmed",
                 "Configuration compiled and available to data plane",
+                generation,
+            ));
+        } else if let Some(message) = &port_unavailable {
+            conditions.push(status::build_condition(
+                "Programmed",
+                false,
+                "Invalid",
+                message,
                 generation,
             ));
         } else {

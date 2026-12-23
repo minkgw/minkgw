@@ -758,9 +758,11 @@ pub async fn hand_off_to_stack(
     })
 }
 
-/// Ports the network stack itself binds (health, metrics); the listener manager must
-/// never try to bind them even if a Gateway asks.
-const RESERVED_PORTS: [u16; 2] = [8081, 9090];
+/// Whether the listener manager may bind `port`: never port zero or the ports
+/// the network stack itself binds (health, metrics), even if a Gateway asks.
+fn is_bindable(port: u16) -> bool {
+    port != 0 && !minkgw_types::is_reserved_port(port)
+}
 
 /// TCP ports the listener manager should be bound to for a given config: every
 /// stream listener port the controller has programmed - HTTP, HTTPS, TLS and
@@ -779,7 +781,7 @@ pub fn desired_l4_ports(cfg: &L4Config) -> std::collections::BTreeSet<u16> {
             .map(|l| l.listener_port)
             .filter(|p| *p > 0),
     );
-    desired.retain(|p| *p != 0 && !RESERVED_PORTS.contains(p));
+    desired.retain(|p| is_bindable(*p));
     desired
 }
 
@@ -790,7 +792,7 @@ pub fn desired_udp_ports(cfg: &L4Config) -> std::collections::BTreeSet<u16> {
     let mut desired: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
     desired.extend(cfg.udp_proxy.keys().copied());
     desired.extend(cfg.udp_ports.iter().copied());
-    desired.retain(|p| *p != 0);
+    desired.retain(|p| is_bindable(*p));
     desired
 }
 
@@ -1537,6 +1539,63 @@ mod tests {
         assert_eq!(ports, vec![80, 8443, 9300]);
         // Empty config binds nothing: every port comes from a Gateway listener.
         assert!(desired_l4_ports(&L4Config::default()).is_empty());
+    }
+
+    /// The raw filters are the dataplane's own guard, whatever the controller
+    /// sends: every source of a desired port is filtered, for both transports.
+    #[test]
+    fn reserved_ports_are_filtered_from_every_source_on_both_transports() {
+        for port in [8081, 9090] {
+            for wanted in [port, 8000] {
+                let mut sources: Vec<L4Config> = Vec::new();
+                let mut source = |fill: &dyn Fn(&mut L4Config)| {
+                    let mut cfg = L4Config::default();
+                    fill(&mut cfg);
+                    sources.push(cfg);
+                };
+                source(&|c| {
+                    c.tcp_proxy.insert(wanted, tcp_target(&[("a", 3000, 1)]));
+                });
+                source(&|c| {
+                    c.http_ports.insert(wanted);
+                });
+                source(&|c| {
+                    c.https_ports.insert(wanted);
+                });
+                source(&|c| {
+                    c.tls_ports.insert(wanted);
+                });
+                source(&|c| {
+                    c.tcp_ports.insert(wanted);
+                });
+                source(&|c| {
+                    c.tls_listeners.push(TlsPassthroughListener {
+                        hostname: String::new(),
+                        routes: HashMap::new(),
+                        tls_mode: TlsMode::Passthrough,
+                        cert: None,
+                        listener_port: wanted,
+                    })
+                });
+                let expected: Vec<u16> = (wanted == 8000).then_some(8000).into_iter().collect();
+                for (i, cfg) in sources.iter().enumerate() {
+                    let ports: Vec<u16> = desired_l4_ports(cfg).into_iter().collect();
+                    assert_eq!(ports, expected, "TCP source {i}, port {wanted}");
+                    assert!(desired_udp_ports(cfg).is_empty());
+                }
+
+                let mut sources = [L4Config::default(), L4Config::default()];
+                sources[0].udp_ports.insert(wanted);
+                sources[1]
+                    .udp_proxy
+                    .insert(wanted, tcp_target(&[("a", 3000, 1)]));
+                for (i, cfg) in sources.iter().enumerate() {
+                    let ports: Vec<u16> = desired_udp_ports(cfg).into_iter().collect();
+                    assert_eq!(ports, expected, "UDP source {i}, port {wanted}");
+                    assert!(desired_l4_ports(cfg).is_empty());
+                }
+            }
+        }
     }
 
     #[test]
