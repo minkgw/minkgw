@@ -69,37 +69,59 @@ The k3d cluster is `minkgw-local` (`make k3d-up`); the helm release is `minkgw` 
 
 For fast iteration use the `.dev` Dockerfiles (debug profile); `make build` builds the release ones. Give each build a new tag so that the pods roll.
 
+Your current kube context may be another cluster, and `make k3d-up` does not switch it. Run cluster commands inside the guarded subshells below: they stop at the first failure and pin `KUBECONFIG` to `minkgw-local`.
+
 ```bash
-make disk-check gateway-api-crds
-TAG="dev-$(date +%s)"
+(
+  set -eu
+  make disk-check
+  KUBECONFIG=$(mise exec -- k3d kubeconfig write minkgw-local)
+  export KUBECONFIG
+  test -s "$KUBECONFIG"
+  make gateway-api-crds
+  TAG="dev-$(date +%s)"
 
-# BuildKit cache mounts keep the cargo registry and target dir: warm rebuilds take
-# seconds to a few minutes. Never pass --no-cache unless the cache is suspect.
-docker build -t minkgw/controller:$TAG -f deploy/docker/Dockerfile.controller.dev .
-docker build -t minkgw/dataplane:$TAG -f deploy/docker/Dockerfile.dataplane.dev .
-mise exec -- k3d image import minkgw/controller:$TAG minkgw/dataplane:$TAG -c minkgw-local
+  # BuildKit cache mounts keep the cargo registry and target dir: warm rebuilds take
+  # seconds to a few minutes. Never pass --no-cache unless the cache is suspect.
+  docker build -t minkgw/controller:$TAG -f deploy/docker/Dockerfile.controller.dev .
+  docker build -t minkgw/dataplane:$TAG -f deploy/docker/Dockerfile.dataplane.dev .
+  mise exec -- k3d image import minkgw/controller:$TAG minkgw/dataplane:$TAG -c minkgw-local
 
-mise exec -- helm upgrade --install minkgw deploy/helm --namespace minkgw --create-namespace \
-  --set controller.image.repository=minkgw/controller --set controller.image.tag=$TAG --set controller.image.pullPolicy=Never \
-  --set dataplane.image.repository=minkgw/dataplane --set dataplane.image.tag=$TAG --set dataplane.image.pullPolicy=Never \
-  --set dataplane.service.type=ClusterIP --set dataplane.replicasPerGateway=1 \
-  --wait
+  mise exec -- helm upgrade --install minkgw deploy/helm --namespace minkgw --create-namespace \
+    --set controller.image.repository=minkgw/controller --set controller.image.tag=$TAG --set controller.image.pullPolicy=Never \
+    --set dataplane.image.repository=minkgw/dataplane --set dataplane.image.tag=$TAG --set dataplane.image.pullPolicy=Never \
+    --set dataplane.service.type=ClusterIP --set dataplane.replicasPerGateway=1 \
+    --wait
 
-# Controller pod 1/1 Running with ZERO restarts (dataplanes appear per Gateway)
-mise exec -- kubectl get pods -n minkgw
+  # Controller pod 1/1 Running with ZERO restarts (dataplanes appear per Gateway)
+  mise exec -- kubectl get pods -n minkgw
+)
 ```
 
-For a clean slate, run these before the install:
+For a clean slate, run this before the install:
 ```bash
-mise exec -- helm uninstall minkgw -n minkgw
-mise exec -- kubectl delete lease minkgw-controller -n minkgw --ignore-not-found
+(
+  set -eu
+  KUBECONFIG=$(mise exec -- k3d kubeconfig write minkgw-local)
+  export KUBECONFIG
+  test -s "$KUBECONFIG"
+  mise exec -- helm uninstall minkgw -n minkgw --ignore-not-found
+  mise exec -- kubectl delete lease minkgw-controller -n minkgw --ignore-not-found
+)
 ```
 
 Conformance runs in-cluster (Gateway addresses are per-Gateway ClusterIPs the host cannot reach):
 ```bash
-make conformance-image     # build + import the runner (rebuild after editing tests/conformance/conformance_test.go)
-make conformance-run       # all five profiles (HTTP, GRPC, TLS, TCP, UDP), ~7 min (4 min of it is the suite's fixed setup); report -> tests/conformance/conformance-report.yaml
-make conformance-run CONFORMANCE_RUN='TestConformance/(GatewayFrontendClientCertificateValidation|TCPRouteWeightedRouting)$$'
+(
+  set -eu
+  KUBECONFIG=$(mise exec -- k3d kubeconfig write minkgw-local)
+  export KUBECONFIG
+  test -s "$KUBECONFIG"
+  make conformance-image     # build + import the runner (rebuild after editing tests/conformance/conformance_test.go)
+  make conformance-run       # all five profiles (HTTP, GRPC, TLS, TCP, UDP), ~7 min (4 min of it is the suite's fixed setup); report -> tests/conformance/conformance-report.yaml
+  # To run a subset, use this in place of the line above:
+  # make conformance-run CONFORMANCE_RUN='TestConformance/(GatewayFrontendClientCertificateValidation|TCPRouteWeightedRouting)$$'
+)
 ```
 Iterate on a subset, run the full suite once at the end. Never pipe `make conformance-run` through `head`: it kills the log stream but not the Job.
 
