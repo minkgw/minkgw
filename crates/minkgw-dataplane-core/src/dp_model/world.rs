@@ -93,7 +93,7 @@ impl Step {
     }
 }
 
-fn show<'a>(sockets: impl IntoIterator<Item = &'a Socket>) -> String {
+pub(super) fn show<'a>(sockets: impl IntoIterator<Item = &'a Socket>) -> String {
     let names: Vec<String> = sockets
         .into_iter()
         .map(|(transport, port)| match transport {

@@ -50,6 +50,8 @@ pub(crate) enum Mutation {
     RetryRemovedPorts,
     /// Bind every wanted port in a pass, even if its listener is alive.
     RebindLive,
+    /// Skip one tick before each retry.
+    DeferRetry,
 }
 
 thread_local! {

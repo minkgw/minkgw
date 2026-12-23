@@ -205,6 +205,13 @@ impl<T: ListenerTask> ListenerManager<T> {
         let retry = self.retry;
         #[cfg(all(test, not(coverage)))]
         let retry = retry && !Mutation::IgnoreRetry.is_active();
+        #[cfg(all(test, not(coverage)))]
+        if retry && !cfg_changed && Mutation::DeferRetry.is_active() {
+            // Forgetting the config makes the next tick run the pass.
+            self.retry = false;
+            self.last_cfg = None;
+            return;
+        }
         if !(cfg_changed || retry || self.tcp.any_dead() || self.udp.any_dead()) {
             return;
         }

@@ -6,12 +6,16 @@
 //! step at all. A cycle with an exit still fails, because it can repeat for
 //! ever. A cycle of good states is legal, with or without an exit, as long as
 //! it leaves the sockets alone.
+//!
+//! A tick must also bind every wanted socket that is free, so that recovery
+//! happens on the first tick after a release (§2.3). A later tick may repair a
+//! missed bind, so this is checked on every step.
 
 use std::fmt;
 
 use minkgw_model_check::{CheckEdge, CheckGraph, EdgeRef};
 
-use super::world::Effects;
+use super::world::{Effects, show};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Failure {
@@ -23,6 +27,8 @@ pub(super) enum Failure {
     BadTerminal,
     /// The first step of the cycle binds or aborts a socket.
     RestingEffect,
+    /// The last step of the path left a free, wanted socket unbound.
+    MissedBind,
 }
 
 /// A path from the initial state and, for the cyclic failures, a cycle of
@@ -57,6 +63,9 @@ impl Counterexample {
                 out.push_str(&format!("    {}", edge.label));
                 if let Some(violation) = &edge.effect.violation {
                     out.push_str(&format!(" -- {violation}"));
+                } else if !edge.effect.missed.is_empty() {
+                    let missed = show(&edge.effect.missed);
+                    out.push_str(&format!(" -- left free {missed} unbound"));
                 } else if edge.effect.touches_sockets() {
                     out.push_str(&format!(" -- {:?}", edge.effect));
                 }
@@ -85,24 +94,28 @@ pub(super) fn check_progress(
     let paths = graph.shortest_paths();
 
     // Every edge counts, not only those that first reached a state.
-    let unsafe_step = nodes
-        .iter()
-        .filter_map(|&n| {
+    let first_step = |failure, matches: fn(&Effects) -> bool| {
+        let find = |&n: &usize| {
             let index = graph.nodes[n]
                 .edges
                 .iter()
-                .position(|e| e.effect.violation.is_some())?;
+                .position(|e| matches(&e.effect))?;
             Some((n, index))
-        })
-        .min_by_key(|&(n, _)| paths.distance(n));
-    if let Some(step) = unsafe_step {
+        };
+        let step = nodes
+            .iter()
+            .filter_map(find)
+            .min_by_key(|&(n, _)| paths.distance(n))?;
         let mut path = paths.path_to(step.0);
         path.push(step);
-        return Err(Counterexample {
-            failure: Failure::UnsafeStep,
+        Some(Counterexample {
+            failure,
             path,
             cycle: Vec::new(),
-        });
+        })
+    };
+    if let Some(found) = first_step(Failure::UnsafeStep, |e| e.violation.is_some()) {
+        return Err(found);
     }
 
     let components = graph.components(is_system);
@@ -152,7 +165,7 @@ pub(super) fn check_progress(
             cycle,
         });
     }
-    Ok(())
+    first_step(Failure::MissedBind, |e| !e.missed.is_empty()).map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
@@ -331,6 +344,28 @@ mod tests {
         assert_eq!(found.path, [(0, 1)], "the second edge, not its twin");
         edges[1].3 = quiet();
         assert_eq!(failure(&graph(2, &edges), &[0, 1]), None);
+    }
+
+    #[test]
+    fn missed_bind_repaired_by_the_next_tick_fails() {
+        let missed = Effects {
+            missed: [(Tcp, 8000)].into(),
+            ..Effects::default()
+        };
+        let g = graph(
+            3,
+            &[
+                (0, 1, false, quiet()),
+                (1, 2, true, binds()),
+                (0, 0, true, quiet()),
+                (2, 2, true, quiet()),
+                (1, 1, false, missed),
+            ],
+        );
+        assert_eq!(
+            failure(&g, &[0, 2]),
+            expect(Failure::MissedBind, &["0->1", "1->1"], &[])
+        );
     }
 
     #[test]

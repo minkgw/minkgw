@@ -8,7 +8,7 @@ use std::time::Instant;
 use super::verdict::{Counterexample, Failure, check_progress};
 use super::world::{
     Budget, Effects, Exploration, Harness, Inconclusive, Key, ReleaseDelay, Scenario, Sockets,
-    Step, Transition, explore, successors,
+    Step, Transition, explore, show, successors,
 };
 use super::{AppliedConfig, Mutation};
 use crate::listener_manager::Transport::{Tcp, Udp};
@@ -77,14 +77,22 @@ fn describe(exploration: &Exploration, found: &Counterexample) -> String {
     found.describe(&exploration.graph, |n| &exploration.keys[n])
 }
 
-/// Explore the scenario, report it and require progress from every state. Also
-/// require each tick to bind every wanted socket that is free, which is what
-/// makes recovery happen on the first tick after a release.
-fn assert_recovers(scenario: &Scenario) -> Exploration {
+/// A finished search with its report line and, if it failed, the replayable
+/// counterexample.
+struct Checked {
+    exploration: Exploration,
+    report: String,
+    failure: Option<String>,
+}
+
+/// Explore the scenario and require progress from every state.
+fn check(scenario: &Scenario) -> Checked {
     let started = Instant::now();
     let exploration = explored(scenario);
-    let verdict = progress(&exploration);
-    println!(
+    let failure = progress(&exploration)
+        .err()
+        .map(|found| describe(&exploration, &found));
+    let report = format!(
         "dp_model scenario=\"{}\" sockets={} {:?} {:?} states={} edges={} runtime={:.2?} verdict={}",
         scenario.name,
         scenario.sockets.len(),
@@ -93,18 +101,23 @@ fn assert_recovers(scenario: &Scenario) -> Exploration {
         exploration.keys.len(),
         exploration.edge_count(),
         started.elapsed(),
-        if verdict.is_ok() { "PASS" } else { "FAIL" },
+        if failure.is_none() { "PASS" } else { "FAIL" },
     );
-    if let Err(found) = verdict {
-        panic!("{}: {}", scenario.name, describe(&exploration, &found));
+    Checked {
+        exploration,
+        report,
+        failure,
     }
-    for (from, step, effects, _) in exploration.edges() {
-        assert!(
-            effects.missed.is_empty(),
-            "{step} left free sockets unbound: {effects:?} in {from:?}"
-        );
+}
+
+/// Check the scenario, print its report and fail with the counterexample.
+fn assert_recovers(scenario: &Scenario) -> Exploration {
+    let checked = check(scenario);
+    println!("{}", checked.report);
+    if let Some(failure) = checked.failure {
+        panic!("{}: {failure}", scenario.name);
     }
-    exploration
+    checked.exploration
 }
 
 /// A state as §2.1 counts it: wanted sockets, handles and which are dead,
@@ -280,6 +293,51 @@ fn unsafe_socket_operations_are_reported_with_their_trace() {
         assert_eq!(exploration.steps_of(&found.path), path, "{mutation:?}");
         let text = describe(&exploration, &found);
         assert!(text.contains(&format!("tick -- {violation}")), "{text}");
+    }
+}
+
+/// Recovering one tick late still ends in a healthy cycle, so only the tick
+/// that left the free port unbound shows the fault.
+#[test]
+fn recovery_one_tick_late_fails_with_a_replayable_trace() {
+    let bind_fails = Step::Tick {
+        failing: [TCP].into(),
+    };
+    let injected = vec![Step::publish(&[TCP]), bind_fails, Step::tick()];
+    let released = vec![
+        Step::publish(&[]),
+        Step::tick(),
+        Step::publish(&[UDP]),
+        Step::tick(),
+        Step::tick(),
+    ];
+    for (scenario, path, port) in [
+        (two_sockets(), injected, TCP),
+        (live_udp_session(1), released, UDP),
+    ] {
+        Mutation::DeferRetry.during(|| {
+            let checked = check(&scenario);
+            assert!(
+                checked.report.ends_with("verdict=FAIL"),
+                "{}",
+                checked.report
+            );
+            let failure = checked.failure.expect("a failed verdict has a trace");
+            assert!(failure.starts_with("COUNTEREXAMPLE MissedBind: "));
+            let miss = format!("    tick -- left free {} unbound\n", show([&port]));
+            assert!(failure.ends_with(&miss), "{failure}");
+
+            let found = progress(&checked.exploration).unwrap_err();
+            assert_eq!(checked.exploration.steps_of(&found.path), path);
+            let late = found.node(&checked.exploration.graph);
+            let mut harness =
+                Harness::replay(&scenario, &path, &checked.exploration.keys[late]).unwrap();
+            assert_eq!(harness.apply(&Step::tick()).unwrap().bound, [port].into());
+            let healthy = harness.key();
+            assert!(healthy.is_good());
+            assert_eq!(harness.apply(&Step::tick()).unwrap(), Effects::default());
+            assert_eq!(harness.key(), healthy, "the final cycle is healthy");
+        });
     }
 }
 
