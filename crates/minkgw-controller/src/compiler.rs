@@ -2384,8 +2384,10 @@ fn compile_http_rule(
 ///
 /// Order-sensitive for precedence-ordered route collections (`routes` and
 /// `tls_passthrough_routes`) so creationTimestamp/tie-break flips always publish
-/// an updated config, while remaining order-independent (wrapping-add) for
-/// unordered collections (`backends`, `listeners`, `tcp_proxy_routes`,
+/// an updated config. So are the HTTPS listeners on one port of a Gateway, where
+/// the first of two with the same hostname provides the certificate. It remains
+/// order-independent (wrapping-add) for unordered collections (`backends`, all
+/// other `listeners`, `tcp_proxy_routes`,
 /// `udp_proxy_routes`, `tls_passthrough_listener_hostnames`,
 /// `gateway_backend_tls`).
 pub(crate) fn config_fingerprint(config: &CompiledConfig) -> u64 {
@@ -2418,8 +2420,20 @@ pub(crate) fn config_fingerprint(config: &CompiledConfig) -> u64 {
     for b in &config.backends {
         fp = fp.wrapping_add(hash_msg(b));
     }
+    let mut https_ports: BTreeMap<_, DefaultHasher> = BTreeMap::new();
     for l in &config.listeners {
-        fp = fp.wrapping_add(hash_msg(l));
+        if l.protocol == "HTTPS" {
+            l.encode_to_vec().hash(
+                https_ports
+                    .entry((&l.gateway_namespace, &l.gateway_name, l.port))
+                    .or_default(),
+            );
+        } else {
+            fp = fp.wrapping_add(hash_msg(l));
+        }
+    }
+    for port in https_ports.values() {
+        fp = fp.wrapping_add(port.finish());
     }
     fp = fp.wrapping_add(hash_ordered_msgs(
         b"tls_passthrough_routes",
@@ -2530,7 +2544,7 @@ pub async fn compilation_loop_until<F>(
             }
         };
 
-        // Order-independent fingerprint for change detection. No clone needed —
+        // Fingerprint for change detection. No clone needed —
         // wrapping-add of per-element hashes is immune to DashMap iteration order.
         let fp = config_fingerprint(&config);
         for gw_key in &snapshot_withheld {
@@ -9116,6 +9130,30 @@ mod tests {
                 })
                 .collect();
             assert_eq!(sent, expected, "created {created:?}");
+
+            // Another certificate is served once their order changes, so data
+            // planes must be sent the config. Other ports do not matter.
+            let fingerprints = |config: &CompiledConfig| {
+                let slice = scope_config(config, "default", "mtls-gw");
+                [config_fingerprint(config), slice.fingerprint]
+            };
+            let (siblings, others): (Vec<_>, Vec<_>) = config
+                .listeners
+                .iter()
+                .cloned()
+                .partition(|l| l.port == 9443);
+            let with_listeners = |listeners: Vec<Listener>| CompiledConfig {
+                listeners,
+                ..config.clone()
+            };
+            let moved = with_listeners([siblings.clone(), others.clone()].concat());
+            assert_ne!(moved.listeners, config.listeners);
+            assert_eq!(fingerprints(&moved), fingerprints(&config));
+            let reversed: Vec<_> = siblings.into_iter().rev().collect();
+            let reordered = with_listeners([others, reversed].concat());
+            for (before, after) in fingerprints(&config).iter().zip(fingerprints(&reordered)) {
+                assert_ne!(*before, after, "created {created:?}");
+            }
         }
     }
 
