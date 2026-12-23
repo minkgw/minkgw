@@ -2578,11 +2578,11 @@ mod tests {
                 ..Default::default()
             },
         );
-        store.gateway_tls.insert(
-            gw_key.clone(),
+        store.set_gateway_tls(
+            &gw_key,
             crate::store::GatewayTlsState {
                 frontend_default: None,
-                frontend_per_port: HashMap::new(),
+                frontend_per_port: Default::default(),
                 backend_client_cert_ref: Some(NamespacedName {
                     namespace: "apps".into(),
                     name: "cli".into(),
@@ -2642,7 +2642,6 @@ mod tests {
             .unwrap();
         assert!(!store.gateway_classes.contains_key("mip2-corrupt"));
         assert!(!store.gateways.contains_key(&gw_key));
-        assert!(!store.gateway_tls.contains_key(&gw_key));
         assert!(
             requested_paths
                 .lock()

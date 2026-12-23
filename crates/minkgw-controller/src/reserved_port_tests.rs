@@ -377,7 +377,7 @@ fn port_unavailable_is_reported_ahead_of_other_listener_errors() {
     .expect("spec.tls deserializes");
     let seen = observe(&store, &gw, None);
     assert!(matches!(
-        store.gateway_tls.get(&key("gw")).unwrap().frontend_default,
+        store.gateway_tls_state(&key("gw")).frontend_default,
         Some(ClientValidationOutcome::Invalid { .. })
     ));
     assert_eq!(seen.gateway["no-ca"]["Accepted"].1, "NoValidCACertificate");

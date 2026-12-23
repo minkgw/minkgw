@@ -235,11 +235,14 @@ async fn handshake(
 }
 
 /// One request for `host`; the response, or how the connection failed.
-async fn request(tls: &mut TlsStream<TcpStream>, host: &str) -> std::io::Result<String> {
+async fn request(
+    stream: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin),
+    host: &str,
+) -> std::io::Result<String> {
     let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-    tls.write_all(request.as_bytes()).await?;
+    stream.write_all(request.as_bytes()).await?;
     let mut response = Vec::new();
-    tls.read_to_end(&mut response).await?;
+    stream.read_to_end(&mut response).await?;
     Ok(String::from_utf8_lossy(&response).into_owned())
 }
 
@@ -309,7 +312,7 @@ impl Proxy {
             frontend_tls: Arc::clone(&tls),
         });
 
-        let (http, _) = mpsc::channel(1);
+        let (http, http_queue) = mpsc::channel(16);
         let (https, handed_off) = mpsc::channel(16);
         let listener_manager = ListenerManager::start(&state, Handoffs { http, https });
 
@@ -319,10 +322,16 @@ impl Proxy {
             Arc::new(Outliers::new(OutlierConfig::default())),
             Upstream::new(Executor::default()),
         ));
-        let service =
-            PortTlsAcceptor::new(tls, HttpServer::auto(Executor::default()).service(proxy));
+        let http_service = HttpServer::auto(Executor::default()).service(proxy);
+        let service = PortTlsAcceptor::new(tls, http_service.clone());
         let (acceptor, queue) = mpsc::channel(16);
         let shutdown = rama::graceful::Shutdown::new(std::future::pending::<()>());
+        tokio::spawn(handoff_loop(
+            http_queue,
+            http_service,
+            Executor::default(),
+            shutdown.guard(),
+        ));
         tokio::spawn(handoff_loop(
             queue,
             service,
@@ -384,6 +393,14 @@ impl Proxy {
         .await
         .expect("handshake decided in time");
         tls
+    }
+
+    /// A request without TLS on a new connection to `port`.
+    async fn get_plain(&self, port: u16, host: &str) -> std::io::Result<String> {
+        let mut tcp = self.connect(port).await;
+        tokio::time::timeout(IN_TIME, request(&mut tcp, host))
+            .await
+            .expect("request decided in time")
     }
 
     /// A request on a new connection to `port`.
@@ -576,7 +593,7 @@ fn malformed(pair: &Issued) -> [(&'static str, Issued); 3] {
 /// MIP-0004 "HTTPS rotation trace", data plane side: `a.example.com` loses its
 /// certificate, marked by the controller or malformed on the wire, while
 /// `*.example.com` on the same port rotates its own. A is denied even to a
-/// client that trusts every certificate on the pod, B and the HTTP port are not
+/// client that trusts every certificate on the pod, B and plain HTTP are not
 /// disturbed, and A recovers.
 #[tokio::test]
 async fn hostname_with_an_unusable_certificate_is_denied_until_repaired() {
@@ -628,10 +645,13 @@ async fn hostname_with_an_unusable_certificate_is_denied_until_repaired() {
                 proxy.get(port, &trusting_rotated, "b.example.com").await,
                 fault,
             );
-            proxy.connect(http_port).await;
+            assert_ok(proxy.get_plain(http_port, "plain.test").await, fault);
+            assert_eq!(hits.load(Ordering::SeqCst), before + 2, "{fault}: B, HTTP");
 
             proxy.install(slice(listener_a(Some(&a)), &b, a_first));
             assert_ok(proxy.get(port, &trusting_a, "a.example.com").await, fault);
+            assert_ok(proxy.get_plain(http_port, "plain.test").await, fault);
+            assert_eq!(hits.load(Ordering::SeqCst), before + 4, "{fault}: A, HTTP");
         }
     }
 }

@@ -244,11 +244,10 @@ fn drop_reserved_ports(listeners: &mut Vec<crate::store::ListenerState>) {
 /// data plane then accepts no client certificate.
 fn client_validation_for_port(
     store: &ConfigStore,
-    gw: &NamespacedName,
+    gw: &GatewayState,
     port: u16,
 ) -> Option<ClientValidation> {
-    let tls = store.gateway_tls.get(gw)?;
-    let refs = match tls.frontend_validation_for_port(port)? {
+    let refs = match gw.tls.frontend_validation_for_port(port)? {
         crate::store::ClientValidationOutcome::Invalid { mode, .. } => {
             return Some(ClientValidation {
                 ca_cert_pems: Vec::new(),
@@ -368,25 +367,27 @@ impl<'a> ListenerCerts<'a> {
 /// Backend client certificates (`spec.tls.backend.clientCertificateRef`), one
 /// per Gateway that may reference its Secret now and whose Secret is present
 /// with `tls.crt`/`tls.key`.
-fn compile_gateway_backend_tls(store: &ConfigStore) -> Vec<GatewayBackendTls> {
-    let mut out: Vec<GatewayBackendTls> = store
-        .gateway_tls
+fn compile_gateway_backend_tls(
+    store: &ConfigStore,
+    gateways: &[(NamespacedName, GatewayState)],
+) -> Vec<GatewayBackendTls> {
+    let mut out: Vec<GatewayBackendTls> = gateways
         .iter()
-        .filter_map(|entry| {
-            if entry.value().backend_client_cert_blocked {
+        .filter_map(|(key, gw)| {
+            if gw.tls.backend_client_cert_blocked {
                 return Some(GatewayBackendTls {
-                    gateway_namespace: entry.key().namespace.clone(),
-                    gateway_name: entry.key().name.clone(),
+                    gateway_namespace: key.namespace.clone(),
+                    gateway_name: key.name.clone(),
                     cert_pem: String::new(),
                     key_pem: String::new(),
                     cert_blocked: true,
                 });
             }
-            let secret_key = entry.value().backend_client_cert_ref.as_ref()?;
+            let secret_key = gw.tls.backend_client_cert_ref.as_ref()?;
             // The resolved reference can predate a ReferenceGrant's removal.
             if !crate::reconcilers::is_reference_allowed(
                 &store.reference_grants,
-                &entry.key().namespace,
+                &key.namespace,
                 "Gateway",
                 &secret_key.namespace,
                 "Secret",
@@ -398,8 +399,8 @@ fn compile_gateway_backend_tls(store: &ConfigStore) -> Vec<GatewayBackendTls> {
             let cert_pem = secret.data.get("tls.crt")?.clone();
             let key_pem = secret.data.get("tls.key")?.clone();
             Some(GatewayBackendTls {
-                gateway_namespace: entry.key().namespace.clone(),
-                gateway_name: entry.key().name.clone(),
+                gateway_namespace: key.namespace.clone(),
+                gateway_name: key.name.clone(),
                 cert_pem,
                 key_pem,
                 cert_blocked: false,
@@ -448,20 +449,61 @@ pub fn compile_config(store: &ConfigStore) -> CompiledConfig {
 pub fn compile_config_with_withheld(
     store: &ConfigStore,
 ) -> (CompiledConfig, std::collections::HashSet<NamespacedName>) {
+    compile_parents(store, Parents::snapshot(store, || {}))
+}
+
+/// The Gateways and ListenerSets one compilation works on, copied out of the
+/// store so that no shard stays locked while it runs.
+struct Parents {
+    gateways: Vec<(NamespacedName, GatewayState)>,
+    listener_sets: Vec<(NamespacedName, crate::store::ListenerSetState)>,
+}
+
+impl Parents {
+    /// A ListenerSet's listeners take their client validation from the
+    /// Gateway, so both are read again if a Gateway's `spec.tls` changed before
+    /// the ListenerSets were read. `between` runs after the Gateways are read
+    /// and before the ListenerSets are, where tests change the store.
+    fn snapshot(store: &ConfigStore, mut between: impl FnMut()) -> Self {
+        loop {
+            let gateways: Vec<(NamespacedName, GatewayState)> = store
+                .gateways
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect();
+            between();
+            let listener_sets = store
+                .listener_sets
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect();
+            let current = gateways
+                .iter()
+                .all(|(key, gw)| store.gateways.get(key).is_none_or(|now| now.tls == gw.tls));
+            if current {
+                return Self {
+                    gateways,
+                    listener_sets,
+                };
+            }
+        }
+    }
+}
+
+fn compile_parents(
+    store: &ConfigStore,
+    parents: Parents,
+) -> (CompiledConfig, std::collections::HashSet<NamespacedName>) {
+    let Parents {
+        mut gateways,
+        mut listener_sets,
+    } = parents;
     let version: u64 = 0; // Version is set by compilation_loop after fingerprinting
     let mut routes = Vec::new();
     let mut listeners = Vec::new();
     let mut backend_keys = std::collections::HashSet::new();
     let mut backend_ns_index: HashMap<(String, u16), String> = HashMap::new();
 
-    // Snapshot DashMaps into owned collections at the start of compilation.
-    // This bounds shard lock hold time to O(n) copies instead of holding
-    // read locks across the entire compilation duration.
-    let mut gateways: Vec<(NamespacedName, GatewayState)> = store
-        .gateways
-        .iter()
-        .map(|e| (e.key().clone(), e.value().clone()))
-        .collect();
     for (_, gw) in &mut gateways {
         drop_reserved_ports(&mut gw.listeners);
     }
@@ -469,16 +511,11 @@ pub fn compile_config_with_withheld(
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    // Snapshot ListenerSets so the HTTP/gRPC compile paths can resolve
-    // parentRefs with kind=ListenerSet alongside Gateway parents.
-    let mut listener_sets: Vec<(NamespacedName, crate::store::ListenerSetState)> = store
-        .listener_sets
-        .iter()
-        .map(|e| (e.key().clone(), e.value().clone()))
-        .collect();
     for (_, ls) in &mut listener_sets {
         drop_reserved_ports(&mut ls.listeners);
     }
+    // The HTTP/gRPC compile paths resolve parentRefs with kind=ListenerSet
+    // alongside Gateway parents.
     let ls_map: HashMap<NamespacedName, crate::store::ListenerSetState> =
         listener_sets.iter().cloned().collect();
     let mut http_routes: Vec<(NamespacedName, HTTPRouteState)> = store
@@ -607,7 +644,7 @@ pub fn compile_config_with_withheld(
                     client_validations
                         .entry((gateway, listener.port))
                         .or_insert_with_key(|(gw, port)| {
-                            client_validation_for_port(store, gw, *port)
+                            client_validation_for_port(store, gw_map.get(gw)?, *port)
                         })
                         .clone()
                 } else {
@@ -1539,7 +1576,7 @@ pub fn compile_config_with_withheld(
         tcp_proxy_routes,
         udp_proxy_routes,
         tls_passthrough_listener_hostnames,
-        gateway_backend_tls: compile_gateway_backend_tls(store),
+        gateway_backend_tls: compile_gateway_backend_tls(store, &gateways),
         gateway_tls_crypto_policies,
         ..Default::default()
     };
@@ -8396,14 +8433,14 @@ mod tests {
     #[test]
     fn test_compile_listener_client_validation_default_and_per_port() {
         let store = tls_gateway_store();
-        store.gateway_tls.insert(
-            NamespacedName {
+        store.set_gateway_tls(
+            &NamespacedName {
                 namespace: "default".to_string(),
                 name: "mtls-gw".to_string(),
             },
             crate::store::GatewayTlsState {
                 frontend_default: Some(valid_refs("default-ca", "AllowValidOnly")),
-                frontend_per_port: HashMap::from([(
+                frontend_per_port: std::collections::BTreeMap::from([(
                     8443u16,
                     valid_refs("per-port-ca", "AllowInsecureFallback"),
                 )]),
@@ -8451,8 +8488,8 @@ mod tests {
     #[test]
     fn test_compile_listener_client_validation_skips_missing_config_map_and_invalid_outcome() {
         let store = tls_gateway_store();
-        store.gateway_tls.insert(
-            NamespacedName {
+        store.set_gateway_tls(
+            &NamespacedName {
                 namespace: "default".to_string(),
                 name: "mtls-gw".to_string(),
             },
@@ -8473,7 +8510,7 @@ mod tests {
                         ref_error: None,
                     },
                 )),
-                frontend_per_port: HashMap::from([(
+                frontend_per_port: std::collections::BTreeMap::from([(
                     8443u16,
                     crate::store::ClientValidationOutcome::Invalid {
                         mode: "AllowValidOnly".to_string(),
@@ -8552,10 +8589,10 @@ mod tests {
                 "app",
             ),
         );
-        store.gateway_tls.insert(
-            gw,
+        store.set_gateway_tls(
+            &gw,
             crate::store::GatewayTlsState {
-                frontend_per_port: HashMap::from([(
+                frontend_per_port: std::collections::BTreeMap::from([(
                     443u16,
                     crate::store::ClientValidationOutcome::Valid(
                         crate::store::ClientValidationRefs {
@@ -8625,9 +8662,10 @@ mod tests {
 
         // The Gateway's outcome is invalid; both listeners still say accepted.
         store
-            .gateway_tls
+            .gateways
             .get_mut(&key("default", "mtls-gw"))
             .unwrap()
+            .tls
             .frontend_per_port
             .insert(
                 443,
@@ -8855,8 +8893,55 @@ mod tests {
         assert_eq!(listeners_on_443(&store), both_on_443(false, Some(0)));
     }
 
+    /// CA counts of the HTTPS listeners on 443 that `parents` compiles to.
+    fn cas_on_443(store: &ConfigStore, parents: Parents) -> Vec<Option<usize>> {
+        let (config, _) = compile_parents(store, parents);
+        config
+            .listeners
+            .iter()
+            .filter(|l| l.port == 443)
+            .map(|l| l.client_validation.as_ref().map(|cv| cv.ca_cert_pems.len()))
+            .collect()
+    }
+
+    #[test]
+    fn test_compile_listeners_keep_the_client_validation_they_were_read_with() {
+        let gw = key("default", "mtls-gw");
+        let ca = key("default", "default-ca");
+
+        // The Gateway goes away during a compilation.
+        let store = client_validation_store(ca.clone(), "AllowValidOnly");
+        let parents = Parents::snapshot(&store, || {});
+        store.evict_gateway(&gw);
+        assert_eq!(cas_on_443(&store, parents), [Some(1); 2]);
+
+        // One edit removes its policy and its listener on the port.
+        let store = client_validation_store(ca, "AllowValidOnly");
+        let parents = Parents::snapshot(&store, || {});
+        store.gateways.get_mut(&gw).unwrap().listeners.remove(0);
+        store.set_gateway_tls(&gw, Default::default());
+        assert_eq!(cas_on_443(&store, parents), [Some(1); 2]);
+    }
+
+    #[test]
+    fn test_compile_listener_set_added_with_client_validation_is_not_sent_without_it() {
+        let gw = key("default", "mtls-gw");
+        let set = key("default", "extra");
+        let store = client_validation_store(key("default", "default-ca"), "AllowValidOnly");
+        let (_, added_set) = store.listener_sets.remove(&set).unwrap();
+        let policy = store.gateway_tls_state(&gw);
+        store.set_gateway_tls(&gw, Default::default());
+
+        // Both are stored between the reads of the Gateways and the ListenerSets.
+        let parents = Parents::snapshot(&store, || {
+            store.set_gateway_tls(&gw, policy.clone());
+            store.listener_sets.insert(set.clone(), added_set.clone());
+        });
+        assert_eq!(cas_on_443(&store, parents), [Some(1); 2]);
+    }
+
     /// The compiler can run after a ReferenceGrant is revoked but before the
-    /// Gateway reconciles, while `gateway_tls` still names the Secret.
+    /// Gateway reconciles, while its state still names the Secret.
     #[test]
     fn test_compile_gateway_backend_tls_rechecks_reference_grant() {
         use crate::gateway_types::{GatewayBackendTLS, GatewayTLS, SecretObjectReference};
@@ -8921,7 +9006,7 @@ mod tests {
         };
         let reconcile = || {
             let (state, _) = resolve_gateway_tls(Some(&spec), "default", &store);
-            store.gateway_tls.insert(gateway_key.clone(), state);
+            store.set_gateway_tls(&gateway_key, state);
         };
         let outputs = || {
             let full = compile_config(&store);
@@ -8950,9 +9035,7 @@ mod tests {
         assert!(store.evict_reference_grant(&grant_key));
         assert!(
             store
-                .gateway_tls
-                .get(&gateway_key)
-                .unwrap()
+                .gateway_tls_state(&gateway_key)
                 .backend_client_cert_ref
                 == Some(secret_key)
         );
@@ -8984,8 +9067,8 @@ mod tests {
                 None,
             ),
         );
-        store.gateway_tls.insert(
-            NamespacedName {
+        store.set_gateway_tls(
+            &NamespacedName {
                 namespace: "default".to_string(),
                 name: "mtls-gw".to_string(),
             },
@@ -8998,8 +9081,8 @@ mod tests {
             },
         );
         // A Gateway whose Secret is gone contributes nothing.
-        store.gateway_tls.insert(
-            NamespacedName {
+        store.set_gateway_tls(
+            &NamespacedName {
                 namespace: "other".to_string(),
                 name: "plain-gw".to_string(),
             },
@@ -11866,16 +11949,17 @@ mod tests {
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: vec![],
+                tls: Default::default(),
             },
         );
-        store.gateway_tls.insert(
-            NamespacedName {
+        store.set_gateway_tls(
+            &NamespacedName {
                 namespace: "infra".into(),
                 name: "gw-hardened".into(),
             },
             GatewayTlsState {
                 frontend_default: None,
-                frontend_per_port: HashMap::new(),
+                frontend_per_port: Default::default(),
                 backend_client_cert_ref: Some(NamespacedName {
                     namespace: "infra".into(),
                     name: "client-blocked".into(),
@@ -11934,6 +12018,7 @@ mod tests {
                 generation: 1,
                 allowed_listener_namespaces_from: None,
                 allowed_listener_match_labels: vec![],
+                tls: Default::default(),
             },
         );
 

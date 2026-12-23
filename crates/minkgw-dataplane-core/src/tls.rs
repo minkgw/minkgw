@@ -72,6 +72,7 @@ impl SniCertResolver {
 
     fn select(&self, sni: Option<&str>) -> Option<Arc<CertifiedKey>> {
         sni.and_then(|name| {
+            let name = name.strip_suffix('.').unwrap_or(name);
             self.exact.get(name).or_else(|| {
                 let (label, parent) = name.split_once('.')?;
                 self.wildcard.get(parent).filter(|_| !label.is_empty())
@@ -1444,13 +1445,23 @@ pub(crate) mod port_config_tests {
             .unwrap()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
-        // No SNI is sent for an IP address.
-        let name = sni.unwrap_or("127.0.0.1").to_string();
+        // No SNI is sent for an IP address. The client would drop a trailing
+        // dot, so a placeholder takes its place until the hello is written.
+        let sent = sni.unwrap_or("127.0.0.1");
+        let placeholder = sent.strip_suffix('.').map(|name| format!("{name}x"));
+        let name = placeholder.clone().unwrap_or_else(|| sent.to_string());
         let name = rustls_pki_types::ServerName::try_from(name).unwrap();
         let mut client = rustls::ClientConnection::new(Arc::new(client), name).unwrap();
         let mut acceptor = rustls::server::Acceptor::default();
         let mut hello = Vec::new();
         client.write_tls(&mut hello).unwrap();
+        if let Some(placeholder) = placeholder {
+            let at = hello
+                .windows(placeholder.len())
+                .position(|w| w == placeholder.as_bytes())
+                .unwrap();
+            hello[at + placeholder.len() - 1] = b'.';
+        }
         acceptor.read_tls(&mut hello.as_slice()).unwrap();
         let accepted = acceptor.accept().unwrap().unwrap();
         assert_eq!(accepted.client_hello().server_name(), sni);
@@ -1555,22 +1566,106 @@ pub(crate) mod port_config_tests {
             assert!(leaf(&config, Some("other.test")).is_some(), "{how}");
         }
 
-        // A denial holds against a duplicate of the same hostname.
-        for listeners in [
-            [
-                named("a.test", &marked),
-                with_pair("a.test", &good_cert, &good_key),
-            ],
-            [
-                with_pair("a.test", &good_cert, &good_key),
-                named("a.test", &marked),
-            ],
+        // A denial holds against a duplicate of the same hostname, listed
+        // before or after it, and leaves the other names alone.
+        let duplicate = with_pair("a.test", &good_cert, &good_key);
+        let sibling = with_pair("b.test", &good_cert, &good_key);
+        for (how, denying) in &denied_as {
+            let denied = named("a.test", denying);
+            for listeners in [
+                [denied.clone(), duplicate.clone(), sibling.clone()],
+                [duplicate.clone(), denied.clone(), sibling.clone()],
+            ] {
+                table
+                    .install(port_tls_from_listeners(&[443].into(), &listeners))
+                    .unwrap();
+                let config = table.config_for_port(443).unwrap();
+                assert_eq!(leaf(&config, Some("a.test")), None, "{how}");
+                assert_eq!(leaf(&config, Some("b.test")), der(&good_cert), "{how}");
+            }
+        }
+    }
+
+    /// `a.example.com.` names the same host as `a.example.com`.
+    #[test]
+    fn trailing_dot_in_sni_does_not_change_the_certificate() {
+        use crate::config_receiver::port_tls_from_listeners;
+        use minkgw_types::{Listener, TlsCertRef};
+
+        let [exact, wildcard, unnamed] = [(); 3]
+            .map(|()| ca_signed_pair("localhost", false))
+            .map(|(_, cert, key)| (cert, key));
+        let listener = |hostname: &str, pair: Option<&(String, String)>| Listener {
+            port: 443,
+            protocol: "HTTPS".to_string(),
+            hostname: hostname.to_string(),
+            tls_cert_ref: pair.map(|(cert_pem, key_pem)| TlsCertRef {
+                cert_pem: cert_pem.clone(),
+                key_pem: key_pem.clone(),
+            }),
+            tls_cert_blocked: pair.is_none(),
+            ..Default::default()
+        };
+        let (table, _) = empty_table();
+        table
+            .install(port_tls_from_listeners(
+                &[443].into(),
+                &[
+                    listener("denied.example.com", None),
+                    listener("a.example.com", Some(&exact)),
+                    listener("*.example.com", Some(&wildcard)),
+                    listener("*.denied.test", None),
+                    listener("", Some(&unnamed)),
+                ],
+            ))
+            .unwrap();
+        let config = table.config_for_port(443).unwrap();
+        for (name, expected) in [
+            ("denied.example.com", None),
+            ("a.denied.test", None),
+            ("a.example.com", der(&exact.0)),
+            ("b.example.com", der(&wildcard.0)),
+            ("other.test", der(&unnamed.0)),
         ] {
+            assert_eq!(leaf(&config, Some(name)), expected, "{name}");
+            assert_eq!(
+                leaf(&config, Some(&format!("{name}."))),
+                expected,
+                "{name}."
+            );
+        }
+    }
+
+    /// Two listeners can share a hostname with different valid certificates
+    /// while a ListenerSet that lost it to its Gateway has not reconciled. The
+    /// Gateway's listener comes first in the config and keeps serving.
+    #[test]
+    fn first_of_two_valid_certificates_for_a_hostname_is_served() {
+        use crate::config_receiver::port_tls_from_listeners;
+        use minkgw_types::{Listener, TlsCertRef};
+
+        let listeners = [(); 2].map(|()| {
+            let (_, cert_pem, key_pem) = ca_signed_pair("localhost", false);
+            Listener {
+                port: 443,
+                protocol: "HTTPS".to_string(),
+                hostname: "a.test".to_string(),
+                tls_cert_ref: Some(TlsCertRef { cert_pem, key_pem }),
+                ..Default::default()
+            }
+        });
+        let [first, second] = &listeners;
+        let (table, _) = empty_table();
+        for order in [[first, second], [second, first], [first, first]] {
             table
-                .install(port_tls_from_listeners(&[443].into(), &listeners))
+                .install(port_tls_from_listeners(
+                    &[443].into(),
+                    &order.map(Clone::clone),
+                ))
                 .unwrap();
             let config = table.config_for_port(443).unwrap();
-            assert_eq!(leaf(&config, Some("a.test")), None);
+            let expected = der(&order[0].tls_cert_ref.as_ref().unwrap().cert_pem);
+            assert_eq!(leaf(&config, Some("a.test")), expected);
         }
     }
 

@@ -1115,6 +1115,7 @@ pub(crate) fn evaluate_gateway_with_policy(
         generation,
         allowed_listener_namespaces_from,
         allowed_listener_match_labels,
+        tls: gateway_tls.clone(),
     };
 
     (gateway_state, per_listener_conditions, gc_accepted)
@@ -1451,11 +1452,6 @@ pub(crate) fn reconcile_gateway_pre(
 
     // Store the Gateway; wake the compiler and the dependents (routes bound to
     // it, its ListenerSets) only when something actually changed.
-    let tls_changed = if gateway_tls == GatewayTlsState::default() {
-        store.gateway_tls.remove(&key).is_some()
-    } else {
-        store.gateway_tls.insert(key.clone(), gateway_tls.clone()) != Some(gateway_tls.clone())
-    };
     let new_auth = crate::store::auth_backend_names(&state.listeners);
     let old_auth = store
         .gateways
@@ -1470,9 +1466,6 @@ pub(crate) fn reconcile_gateway_pre(
     }
     let state_changed = store.insert_and_notify(&store.gateways, key.clone(), state);
     store.mark_unresolved_gateways();
-    if tls_changed && !state_changed {
-        store.notify_change();
-    }
     if state_changed && old_auth != new_auth {
         let mut changed = old_auth;
         for b in new_auth {
@@ -1484,7 +1477,7 @@ pub(crate) fn reconcile_gateway_pre(
             store.publish(Event::AuthBackends(changed));
         }
     }
-    if state_changed || tls_changed {
+    if state_changed {
         store.publish(Event::Gateway(key.clone()));
     }
 
@@ -4583,16 +4576,19 @@ mlMFuOUI1YNH4Hyldg8G3cWE
     fn test_gateway_tls_state_marks_client_cert_secret_as_referenced() {
         let store = ConfigStore::new();
         assert!(!store.is_secret_referenced("default", "client"));
-        store.gateway_tls.insert(
+        store.gateways.insert(
             NamespacedName {
                 namespace: "default".to_string(),
                 name: "gw".to_string(),
             },
-            GatewayTlsState {
-                backend_client_cert_ref: Some(NamespacedName {
-                    namespace: "default".to_string(),
-                    name: "client".to_string(),
-                }),
+            GatewayState {
+                tls: GatewayTlsState {
+                    backend_client_cert_ref: Some(NamespacedName {
+                        namespace: "default".to_string(),
+                        name: "client".to_string(),
+                    }),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         );

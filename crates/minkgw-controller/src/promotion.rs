@@ -439,8 +439,7 @@ mod tests {
     use crate::gateway_types::{BackendTLSPolicy, Gateway, HTTPRoute, ListenerSet};
     use crate::reconcilers;
     use crate::store::{
-        ClientValidationOutcome, Event, GatewayClassState, GatewayState, GatewayTlsState,
-        NamespacedName,
+        ClientValidationOutcome, Event, GatewayClassState, GatewayState, NamespacedName,
     };
     use crate::test_support::{
         TestWriters, json_response, lease_json, make_gw, mark_writer_ready, mock_discovery_client,
@@ -1476,18 +1475,9 @@ mod tests {
                     namespace: ns.to_string(),
                     name: name.to_string(),
                 };
-                let tls_changed = if gateway_tls == GatewayTlsState::default() {
-                    store.gateway_tls.remove(&key).is_some()
-                } else {
-                    store.gateway_tls.insert(key.clone(), gateway_tls.clone())
-                        != Some(gateway_tls.clone())
-                };
                 let state_changed =
                     store.insert_and_notify(&store.gateways, key.clone(), state.clone());
-                if tls_changed && !state_changed {
-                    store.notify_change();
-                }
-                if state_changed || tls_changed {
+                if state_changed {
                     store.publish(Event::Gateway(key));
                 }
                 gw_sync.record_settled((Some(ns.to_string()), name.to_string()), started_tick);
@@ -1633,10 +1623,7 @@ mod tests {
             namespace: "default".into(),
             name: "gw-tls".into(),
         };
-        let tls_state = store
-            .gateway_tls
-            .get(&gw_key)
-            .expect("gateway_tls must be populated");
+        let tls_state = store.gateway_tls_state(&gw_key);
         assert_eq!(
             tls_state.backend_client_cert_ref,
             Some(NamespacedName {

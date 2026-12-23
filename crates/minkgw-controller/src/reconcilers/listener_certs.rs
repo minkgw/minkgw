@@ -275,9 +275,6 @@ mod tests {
                 &self.store,
             );
             self.store.gateways.insert(key("infra", "gw"), gw);
-            self.store
-                .gateway_tls
-                .insert(key("infra", "gw"), self.gateway_tls.clone());
             conditions
                 .into_iter()
                 .map(|(name, conditions, _)| (name, conditions))
@@ -615,10 +612,6 @@ mod tests {
                 "infra",
                 &f.store,
             ));
-            // The Gateway reconciler stores this before the listeners' state.
-            f.store
-                .gateway_tls
-                .insert(key("infra", "gw"), f.gateway_tls.clone());
         };
         let apply_ca = |f: &Fixture| {
             let config_map = serde_json::from_value(json!({
@@ -661,7 +654,6 @@ mod tests {
             }
 
             resolve(&mut f);
-            assert_eq!(https_listeners(&f), both(has_cert, 0), "{deletions:?}");
             let conditions = f.reconcile_gateway();
             assert_eq!(condition(&conditions, "https", "Accepted"), no_ca);
             assert_eq!(condition(&conditions, "https", "ResolvedRefs").0, "False");

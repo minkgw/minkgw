@@ -2765,6 +2765,7 @@ mod tests {
                     generation: 1,
                     allowed_listener_namespaces_from: None,
                     allowed_listener_match_labels: vec![],
+                    tls: Default::default(),
                 },
             );
             store.http_routes.insert(

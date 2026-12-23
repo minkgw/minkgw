@@ -28,6 +28,12 @@ pub struct ListenerCert {
     pub key_pem: String,
 }
 
+impl ListenerCert {
+    fn loads(&self) -> bool {
+        crate::tls::load_certified_key_from_pem(&self.cert_pem, &self.key_pem).is_ok()
+    }
+}
+
 impl Drop for ListenerCert {
     fn drop(&mut self) {
         use zeroize::Zeroize;
@@ -1144,8 +1150,12 @@ pub fn client_validation_from_listeners(
 }
 
 /// Frontend TLS inputs for exactly the ports in `https_ports`, whether or not
-/// their listeners have certificates. Should two listeners share a port and
-/// hostname, a blocked certificate denies it for both.
+/// their listeners have certificates.
+///
+/// Two listeners can share a port and hostname while a ListenerSet that lost
+/// the hostname has not reconciled. A blocked or malformed certificate on
+/// either then denies it. Of two valid ones the first is served: the
+/// controller lists a Gateway's own listeners, which take precedence, first.
 pub fn port_tls_from_listeners(
     https_ports: &BTreeSet<u16>,
     listeners: &[minkgw_types::Listener],
@@ -1164,13 +1174,24 @@ pub fn port_tls_from_listeners(
         let cert = port.certs.entry(listener.hostname.clone()).or_default();
         if listener.tls_cert_blocked {
             *cert = ServerCert::Blocked;
-        } else if let Some(cert_ref) = &listener.tls_cert_ref
-            && *cert != ServerCert::Blocked
-        {
-            *cert = ServerCert::Pair(ListenerCert {
+        } else if let Some(cert_ref) = &listener.tls_cert_ref {
+            let pair = ListenerCert {
                 cert_pem: cert_ref.cert_pem.clone(),
                 key_pem: cert_ref.key_pem.clone(),
-            });
+            };
+            match cert {
+                ServerCert::Missing => *cert = ServerCert::Pair(pair),
+                ServerCert::Pair(first) if *first != pair => {
+                    warn!(
+                        "listener '{}' on port {} has a different certificate than an earlier listener for hostname '{}'",
+                        listener.name, listener.port, listener.hostname
+                    );
+                    if !(first.loads() && pair.loads()) {
+                        *cert = ServerCert::Blocked;
+                    }
+                }
+                ServerCert::Pair(_) | ServerCert::Blocked => {}
+            }
             if port.fallback.is_none() || listener.hostname.is_empty() {
                 port.fallback = Some(listener.hostname.clone());
             }
