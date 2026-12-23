@@ -490,6 +490,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn reserved_ports_are_never_bound_beside_a_healthy_sibling() {
+        for transport in [Tcp, Udp] {
+            let sibling = (transport, 8000);
+            let mut s = Scenario::new(&[(transport, 8081), sibling, (transport, 9090)]);
+            s.fail(sibling, 1);
+            s.tick(&[sibling], &[]);
+            s.tick(&[sibling], &[sibling]);
+            s.tick(&[], &[sibling]);
+        }
+    }
+
+    #[test]
     fn port_zero_is_never_bound_even_on_retry() {
         let mut cfg = config(&[(Tcp, 0), (Tcp, 8000), (Udp, 0), (Udp, 8000)]);
         cfg.http_ports.insert(0);

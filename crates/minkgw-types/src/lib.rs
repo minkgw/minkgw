@@ -84,6 +84,17 @@ pub use tls_policy_schema::*;
 pub const SCHEMA_VERSION: &str = "4.0.0";
 pub const SCHEMA_MAJOR: &str = "4";
 
+/// Port of the dataplane's health and readiness endpoints.
+pub const HEALTH_PORT: u16 = 8081;
+/// Port of the dataplane's Prometheus metrics endpoint.
+pub const METRICS_PORT: u16 = 9090;
+
+/// Whether the dataplane keeps `port` for its own endpoints, so that no Gateway
+/// listener may use it. The rule covers TCP and UDP alike.
+pub const fn is_reserved_port(port: u16) -> bool {
+    matches!(port, HEALTH_PORT | METRICS_PORT)
+}
+
 /// Hostname specificity score used by `GatewayRouteHostnameIntersectionPrecedence`
 /// across the controller and dataplane:
 /// exact hostname > more-specific wildcard (`*.a.b`) > less-specific wildcard (`*.b`) > empty/`*`.

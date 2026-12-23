@@ -293,22 +293,25 @@ fn client_policy_for_port(store: &ConfigStore, gw: &NamespacedName, port: u16) -
 /// Client policies already resolved in one compilation, by Gateway and port.
 type ClientPolicies = HashMap<(NamespacedName, u16), ClientPolicy>;
 
-/// Drop the HTTPS listeners of Gateway `gw` whose client policy cannot be
-/// enforced, recording every policy looked up in `policies`.
-fn retain_enforceable_listeners(
+/// Drop the listeners of Gateway `gw` that must not reach a dataplane, whatever
+/// their stored state says: those on a reserved port, and HTTPS listeners whose
+/// client policy cannot be enforced. Every policy looked up is recorded in
+/// `policies`.
+fn retain_servable_listeners(
     store: &ConfigStore,
     gw: &NamespacedName,
     listeners: &mut Vec<crate::store::ListenerState>,
     policies: &mut ClientPolicies,
 ) {
     listeners.retain(|l| {
-        l.protocol != "HTTPS"
-            || !matches!(
-                policies
-                    .entry((gw.clone(), l.port))
-                    .or_insert_with(|| client_policy_for_port(store, gw, l.port)),
-                ClientPolicy::Unenforceable
-            )
+        !minkgw_types::is_reserved_port(l.port)
+            && (l.protocol != "HTTPS"
+                || !matches!(
+                    policies
+                        .entry((gw.clone(), l.port))
+                        .or_insert_with(|| client_policy_for_port(store, gw, l.port)),
+                    ClientPolicy::Unenforceable
+                ))
     });
 }
 
@@ -443,7 +446,7 @@ pub fn compile_config_with_withheld(
     // during compilation cannot leave its listener without one.
     let mut client_policies = ClientPolicies::new();
     for (key, gw) in &mut gateways {
-        retain_enforceable_listeners(store, key, &mut gw.listeners, &mut client_policies);
+        retain_servable_listeners(store, key, &mut gw.listeners, &mut client_policies);
     }
     let gw_map: HashMap<NamespacedName, GatewayState> = gateways
         .iter()
@@ -457,7 +460,7 @@ pub fn compile_config_with_withheld(
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
     for (_, ls) in &mut listener_sets {
-        retain_enforceable_listeners(
+        retain_servable_listeners(
             store,
             &ls.parent_gateway,
             &mut ls.listeners,
@@ -8640,6 +8643,87 @@ mod tests {
             .external_auth_filters =
             vec![crate::store::ExternalAuthFilterState::fail_closed_sentinel()];
         assert_eq!(listeners_on_443(&store), []);
+    }
+
+    /// The compiler does not rely on the reconcilers' verdict: listeners stored
+    /// as accepted by an earlier controller version are left out as well, with
+    /// their routes and SNI hostnames.
+    #[test]
+    fn test_compile_omits_accepted_listeners_on_reserved_ports() {
+        let store = empty_store();
+        let on = |name: &str, protocol: &str, port| ListenerState {
+            protocol: protocol.to_string(),
+            tls_mode: (protocol == "TLS").then(|| "Passthrough".to_string()),
+            ..make_listener_on_port(name, Some(&format!("{name}.example.com")), port)
+        };
+        let listeners = |prefix: &str| {
+            [8000, 8081, 9090]
+                .into_iter()
+                .flat_map(|port| {
+                    ["HTTP", "TLS", "TCP", "UDP"].map(|protocol| {
+                        let name = format!("{prefix}-{}-{port}", protocol.to_lowercase());
+                        on(&name, protocol, port)
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        setup_gateway_with_listeners(&store, "default", "gw", listeners("gw"));
+        store.listener_sets.insert(
+            key("default", "ls"),
+            crate::store::ListenerSetState {
+                name: "ls".to_string(),
+                namespace: "default".to_string(),
+                parent_gateway: key("default", "gw"),
+                listeners: listeners("ls"),
+                accepted: true,
+                generation: 1,
+                not_accepted_reason: None,
+                creation_timestamp: 0,
+            },
+        );
+        store.http_routes.insert(
+            key("default", "route"),
+            make_http_route(
+                "default",
+                vec![],
+                vec![
+                    make_parent_ref("default", "gw", None),
+                    ParentRefState {
+                        parent_kind: crate::store::ParentKind::ListenerSet,
+                        ..make_parent_ref("default", "ls", None)
+                    },
+                ],
+                "/",
+                "app",
+            ),
+        );
+
+        let config = compile_config(&store);
+        let mut names: Vec<_> = config.listeners.iter().map(|l| l.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "gw-http-8000",
+                "gw-tcp-8000",
+                "gw-tls-8000",
+                "gw-udp-8000",
+                "ls-http-8000",
+                "ls-tcp-8000",
+                "ls-tls-8000",
+                "ls-udp-8000",
+            ]
+        );
+        let mut hosts: Vec<_> = config.routes.iter().map(|r| r.host.as_str()).collect();
+        hosts.sort_unstable();
+        assert_eq!(
+            hosts,
+            ["gw-http-8000.example.com", "ls-http-8000.example.com"]
+        );
+        assert_eq!(
+            config.tls_passthrough_listener_hostnames,
+            ["gw-tls-8000.example.com"]
+        );
     }
 
     #[test]
