@@ -2264,8 +2264,10 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "log",
+ "minkgw-model-check",
  "minkgw-types",
  "prost",
+ "rcgen",
  "regex",
  "rustls",
  "schemars",
@@ -2337,6 +2339,10 @@ dependencies = [
  "x509-parser",
  "zeroize",
 ]
+
+[[package]]
+name = "minkgw-model-check"
+version = "0.7.1"
 
 [[package]]
 name = "minkgw-types"

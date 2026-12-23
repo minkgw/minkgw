@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/minkgw-types", "crates/minkgw-controller", "crates/minkgw-dataplane-core", "crates/minkgw-dataplane"]
+members = ["crates/minkgw-types", "crates/minkgw-model-check", "crates/minkgw-controller", "crates/minkgw-dataplane-core", "crates/minkgw-dataplane"]
 resolver = "3"
 
 [workspace.package]
