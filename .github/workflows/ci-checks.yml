@@ -79,6 +79,9 @@ jobs:
       - name: Test performance gate script
         run: python3 -W error .github/scripts/test_perf_gate.py -v
 
+      - name: Test Makefile disk guard
+        run: python3 -W error .github/scripts/test_disk_targets.py -v
+
       - name: Test docs and release metadata alignment
         run: python3 -W error .github/scripts/test_docs_and_release_drift.py -v
 
