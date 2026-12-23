@@ -270,7 +270,8 @@ fn client_validation_for_listener(
 }
 
 /// Backend client certificates (`spec.tls.backend.clientCertificateRef`), one
-/// per Gateway whose referenced Secret is present with `tls.crt`/`tls.key`.
+/// per Gateway that may reference its Secret now and whose Secret is present
+/// with `tls.crt`/`tls.key`.
 fn compile_gateway_backend_tls(store: &ConfigStore) -> Vec<GatewayBackendTls> {
     let mut out: Vec<GatewayBackendTls> = store
         .gateway_tls
@@ -286,6 +287,17 @@ fn compile_gateway_backend_tls(store: &ConfigStore) -> Vec<GatewayBackendTls> {
                 });
             }
             let secret_key = entry.value().backend_client_cert_ref.as_ref()?;
+            // The resolved reference can predate a ReferenceGrant's removal.
+            if !crate::reconcilers::is_reference_allowed(
+                &store.reference_grants,
+                &entry.key().namespace,
+                "Gateway",
+                &secret_key.namespace,
+                "Secret",
+                Some(&secret_key.name),
+            ) {
+                return None;
+            }
             let secret = store.secrets.get(secret_key)?;
             let cert_pem = secret.data.get("tls.crt")?.clone();
             let key_pem = secret.data.get("tls.key")?.clone();
@@ -8420,6 +8432,112 @@ mod tests {
             per_port.client_validation.is_none(),
             "an invalid block compiles to no validation"
         );
+    }
+
+    /// The compiler can run after a ReferenceGrant is revoked but before the
+    /// Gateway reconciles, while `gateway_tls` still names the Secret.
+    #[test]
+    fn test_compile_gateway_backend_tls_rechecks_reference_grant() {
+        use crate::gateway_types::{GatewayBackendTLS, GatewayTLS, SecretObjectReference};
+        use crate::reconcilers::gateway::{resolve_gateway_tls, tests as gateway_tests};
+        use prost::Message;
+
+        let store = tls_gateway_store();
+        let secret_key = NamespacedName {
+            namespace: "certs".to_string(),
+            name: "client-cert".to_string(),
+        };
+        store.secrets.insert(
+            secret_key.clone(),
+            SecretState {
+                data: HashMap::from([
+                    (
+                        "tls.crt".to_string(),
+                        gateway_tests::TEST_CERT_PEM.to_string(),
+                    ),
+                    (
+                        "tls.key".to_string(),
+                        gateway_tests::TEST_KEY_PEM.to_string(),
+                    ),
+                ]),
+            },
+        );
+        let grant_key = NamespacedName {
+            namespace: "certs".to_string(),
+            name: "allow-client-cert".to_string(),
+        };
+        store.reference_grants.insert(
+            grant_key.clone(),
+            ReferenceGrantState {
+                namespace: "certs".to_string(),
+                from: vec![ReferenceGrantFrom {
+                    group: "gateway.networking.k8s.io".to_string(),
+                    kind: "Gateway".to_string(),
+                    namespace: "default".to_string(),
+                }],
+                to: vec![ReferenceGrantTo {
+                    group: String::new(),
+                    kind: "Secret".to_string(),
+                    name: Some("client-cert".to_string()),
+                }],
+            },
+        );
+        let spec = GatewayTLS {
+            backend: Some(GatewayBackendTLS {
+                client_certificate_ref: Some(SecretObjectReference {
+                    group: None,
+                    kind: None,
+                    name: "client-cert".to_string(),
+                    namespace: Some("certs".to_string()),
+                }),
+            }),
+            frontend: None,
+        };
+        let gateway_key = NamespacedName {
+            namespace: "default".to_string(),
+            name: "mtls-gw".to_string(),
+        };
+        let reconcile = || {
+            let (state, _) = resolve_gateway_tls(Some(&spec), "default", &store);
+            store.gateway_tls.insert(gateway_key.clone(), state);
+        };
+        let outputs = || {
+            let full = compile_config(&store);
+            let slice = scope_config(&full, "default", "mtls-gw");
+            [full, slice]
+        };
+        // Plain `assert!`s, so a failure never prints key material.
+        let assert_absent = || {
+            for config in outputs() {
+                assert!(config.gateway_backend_tls.is_empty());
+                let bytes = config.encode_to_vec();
+                for pem in [gateway_tests::TEST_CERT_PEM, gateway_tests::TEST_KEY_PEM] {
+                    assert!(!bytes.windows(pem.len()).any(|w| w == pem.as_bytes()));
+                }
+            }
+        };
+
+        reconcile();
+        for config in outputs() {
+            assert_eq!(config.gateway_backend_tls.len(), 1);
+            let entry = &config.gateway_backend_tls[0];
+            assert!(entry.cert_pem == gateway_tests::TEST_CERT_PEM);
+            assert!(entry.key_pem == gateway_tests::TEST_KEY_PEM);
+        }
+
+        assert!(store.evict_reference_grant(&grant_key));
+        assert!(
+            store
+                .gateway_tls
+                .get(&gateway_key)
+                .unwrap()
+                .backend_client_cert_ref
+                == Some(secret_key)
+        );
+        assert_absent();
+
+        reconcile();
+        assert_absent();
     }
 
     #[test]
