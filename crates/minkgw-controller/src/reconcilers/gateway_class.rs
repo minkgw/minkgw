@@ -146,9 +146,7 @@ pub(crate) fn mirror_lkg_cache_insert(
         .and_modify(|s| {
             s.data.insert(entry_key.clone(), val.clone());
         })
-        .or_insert_with(|| SecretState {
-            data: HashMap::from([(entry_key, val)]),
-        });
+        .or_insert_with(|| SecretState::from_secret(HashMap::from([(entry_key, val)]), None));
 }
 
 pub(crate) fn mirror_lkg_cache_remove(store: &ConfigStore, lkg_ns: &str, class_name: &str) {
@@ -1874,12 +1872,10 @@ mod tests {
         };
         store.config_maps.insert(
             cm_key.clone(),
-            crate::store::SecretState {
-                data: HashMap::from([(
-                    TLS_POLICY_DATA_KEY.to_string(),
-                    "audit:\n  blockedKeyAlgorithms: [P-256]\n".to_string(),
-                )]),
-            },
+            crate::store::SecretState::from_config_map(HashMap::from([(
+                TLS_POLICY_DATA_KEY.to_string(),
+                "audit:\n  blockedKeyAlgorithms: [P-256]\n".to_string(),
+            )])),
         );
         store.config_map_rvs.insert(cm_key.clone(), "42".into());
 
@@ -1930,9 +1926,10 @@ mod tests {
             .cloned();
         store.config_maps.insert(
             cm_key.clone(),
-            crate::store::SecretState {
-                data: HashMap::from([(TLS_POLICY_DATA_KEY.to_string(), "[]\n".to_string())]),
-            },
+            crate::store::SecretState::from_config_map(HashMap::from([(
+                TLS_POLICY_DATA_KEY.to_string(),
+                "[]\n".to_string(),
+            )])),
         );
         store.config_map_rvs.insert(cm_key.clone(), "43".into());
         let invalid_gc: GatewayClass = serde_json::from_value(json!({
@@ -1983,12 +1980,10 @@ mod tests {
         // Later steps reuse the ConfigMap: restore the valid policy.
         store.config_maps.insert(
             cm_key.clone(),
-            crate::store::SecretState {
-                data: HashMap::from([(
-                    TLS_POLICY_DATA_KEY.to_string(),
-                    "audit:\n  blockedKeyAlgorithms: [P-256]\n".to_string(),
-                )]),
-            },
+            crate::store::SecretState::from_config_map(HashMap::from([(
+                TLS_POLICY_DATA_KEY.to_string(),
+                "audit:\n  blockedKeyAlgorithms: [P-256]\n".to_string(),
+            )])),
         );
         store.config_map_rvs.insert(cm_key.clone(), "42".into());
 
@@ -2312,12 +2307,10 @@ mod tests {
         };
         store.config_maps.insert(
             cm_key,
-            crate::store::SecretState {
-                data: HashMap::from([(
-                    TLS_POLICY_DATA_KEY.to_string(),
-                    "audit:\n  blockedKeyAlgorithms: [P-256]\n".to_string(),
-                )]),
-            },
+            crate::store::SecretState::from_config_map(HashMap::from([(
+                TLS_POLICY_DATA_KEY.to_string(),
+                "audit:\n  blockedKeyAlgorithms: [P-256]\n".to_string(),
+            )])),
         );
         let _ = store.take_dirty();
 
@@ -2381,12 +2374,10 @@ mod tests {
         };
         store.config_maps.insert(
             cm_key.clone(),
-            crate::store::SecretState {
-                data: HashMap::from([(
-                    TLS_POLICY_DATA_KEY.to_string(),
-                    "enforce:\n  blockedKeyAlgorithms: [P-256]\n".to_string(),
-                )]),
-            },
+            crate::store::SecretState::from_config_map(HashMap::from([(
+                TLS_POLICY_DATA_KEY.to_string(),
+                "enforce:\n  blockedKeyAlgorithms: [P-256]\n".to_string(),
+            )])),
         );
         store.config_map_rvs.insert(cm_key.clone(), "7".into());
 
@@ -2455,12 +2446,10 @@ mod tests {
 
         store.config_maps.insert(
             cm_key.clone(),
-            crate::store::SecretState {
-                data: HashMap::from([(
-                    TLS_POLICY_DATA_KEY.to_string(),
-                    "enforce:\n  unknownField: true\n".to_string(),
-                )]),
-            },
+            crate::store::SecretState::from_config_map(HashMap::from([(
+                TLS_POLICY_DATA_KEY.to_string(),
+                "enforce:\n  unknownField: true\n".to_string(),
+            )])),
         );
         let eval_retained =
             evaluate_gateway_class_with_support(&gc, &store, "minkgw-guard-ns", true).unwrap();
@@ -2497,12 +2486,10 @@ mod tests {
         };
         store.config_maps.insert(
             cm_key.clone(),
-            crate::store::SecretState {
-                data: HashMap::from([(
-                    TLS_POLICY_DATA_KEY.to_string(),
-                    "audit:\n  badField: 123\n".to_string(),
-                )]),
-            },
+            crate::store::SecretState::from_config_map(HashMap::from([(
+                TLS_POLICY_DATA_KEY.to_string(),
+                "audit:\n  badField: 123\n".to_string(),
+            )])),
         );
 
         let gc: GatewayClass = serde_json::from_value(json!({
@@ -2565,12 +2552,10 @@ mod tests {
         // Valid ConfigMap overwrites corrupt LKG -> Active and requests PersistActive.
         store.config_maps.insert(
             cm_key,
-            crate::store::SecretState {
-                data: HashMap::from([(
-                    TLS_POLICY_DATA_KEY.to_string(),
-                    "audit:\n  blockedKeyAlgorithms: [P-256]\n".to_string(),
-                )]),
-            },
+            crate::store::SecretState::from_config_map(HashMap::from([(
+                TLS_POLICY_DATA_KEY.to_string(),
+                "audit:\n  blockedKeyAlgorithms: [P-256]\n".to_string(),
+            )])),
         );
         let eval_fixed = evaluate_gateway_class_with_support(&gc, &store, lkg_ns, false).unwrap();
         assert!(eval_fixed.state.accepted);

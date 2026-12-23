@@ -573,9 +573,7 @@ mod tests {
             namespace: "default".into(),
             name: name.into(),
         };
-        let empty_data = || SecretState {
-            data: HashMap::new(),
-        };
+        let empty_data = || SecretState::from_secret(HashMap::new(), None);
 
         store.config_maps.insert(nn("live-cm"), empty_data());
         store.config_maps.insert(nn("settings"), empty_data());
@@ -937,9 +935,7 @@ mod tests {
         };
         store.secrets.insert(
             stale_key.clone(),
-            SecretState {
-                data: HashMap::new(),
-            },
+            SecretState::from_secret(HashMap::new(), None),
         );
         store.grpc_routes.insert(
             stale_key.clone(),

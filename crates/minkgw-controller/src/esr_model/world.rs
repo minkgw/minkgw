@@ -496,6 +496,41 @@ impl World {
         }
     }
 
+    /// ListenerSet certificate world: Gateway `infra/gw`, ListenerSets in
+    /// `certs` and `apps` that reference Secret `certs/tls-cert`, the grant for
+    /// the latter, and a control ListenerSet in `other` that references
+    /// `other/tls-cert`. Edits introduce each malformed pair and repair it.
+    pub(crate) fn listener_set_tls_secret() -> Self {
+        let secret = ls_tls_secret_key();
+        let mut edits: BTreeMap<_, _> = crate::test_support::malformed_server_pairs()
+            .into_iter()
+            .map(|(fault, cert, key)| {
+                (
+                    (secret.clone(), Arc::from(fault)),
+                    json!({"data": {"tls.crt": b64(&cert), "tls.key": b64(key)}}),
+                )
+            })
+            .collect();
+        edits.insert(
+            (secret.clone(), Arc::from(EDIT_SECRET_VALID_KEY)),
+            json!({"data": tls_secret_object(true)["data"]}),
+        );
+        Self {
+            kinds: vec![
+                Kind::Gateway,
+                Kind::ListenerSet,
+                Kind::ReferenceGrant,
+                Kind::Secret,
+            ],
+            templates: BTreeMap::from([(
+                secret,
+                in_namespace(tls_secret_object(true), LS_CERT_NAMESPACE),
+            )]),
+            edits,
+            actions: vec![],
+        }
+    }
+
     /// BackendTLSPolicy + CA ConfigMap world: Gateway, HTTPRoute, backend
     /// Service, BackendTLSPolicy, and same-namespace CA ConfigMap.
     pub(crate) fn backend_tls_policy() -> Self {
@@ -749,6 +784,52 @@ pub(crate) fn https_gateway_object() -> Value {
             }]
         }
     })
+}
+
+pub(crate) const LS_CERT_NAMESPACE: &str = "certs";
+
+pub(crate) fn ls_tls_secret_key() -> ObjKey {
+    (
+        "secrets".into(),
+        LS_CERT_NAMESPACE.into(),
+        "tls-cert".into(),
+    )
+}
+
+pub(crate) fn https_ls_key(namespace: &str) -> ObjKey {
+    ("listenersets".into(), namespace.into(), "ls-tls".into())
+}
+
+/// ListenerSet with one HTTPS listener whose certificate is Secret `tls-cert`,
+/// in `cert_namespace` if given.
+pub(crate) fn https_listener_set_object(
+    namespace: &str,
+    port: u16,
+    cert_namespace: Option<&str>,
+) -> Value {
+    let mut cert_ref = json!({"name": "tls-cert"});
+    if let Some(ns) = cert_namespace {
+        cert_ref["namespace"] = json!(ns);
+    }
+    json!({
+        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "ListenerSet",
+        "metadata": {"name": "ls-tls", "namespace": namespace, "generation": 1},
+        "spec": {
+            "parentRef": {"name": "gw", "namespace": "infra"},
+            "listeners": [{
+                "name": "https",
+                "port": port,
+                "protocol": "HTTPS",
+                "hostname": format!("{namespace}.example.com"),
+                "tls": {"mode": "Terminate", "certificateRefs": [cert_ref]}
+            }]
+        }
+    })
+}
+
+pub(crate) fn in_namespace(mut object: Value, namespace: &str) -> Value {
+    object["metadata"]["namespace"] = json!(namespace);
+    object
 }
 
 pub(crate) fn tls_secret_object(valid_key: bool) -> Value {
