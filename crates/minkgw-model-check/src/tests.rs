@@ -164,11 +164,55 @@ fn blocked_component_is_not_a_resting_place() {
     g.nodes[2].sleep_blocked = true;
     assert_eq!(resting_entries(&g), [1]);
 
-    // One pruned member is enough to block a whole component.
-    let mut g = graph(vec![vec![timer("a", 1)], vec![timer("b", 0)]]);
-    assert_eq!(resting_entries(&g), [0]);
-    g.nodes[1].sleep_blocked = true;
-    assert!(resting_entries(&g).is_empty());
+    // One pruned member, whichever it is, blocks a whole component.
+    for pruned in [0, 1] {
+        let mut g = graph(vec![vec![timer("a", 1)], vec![timer("b", 0)]]);
+        assert_eq!(resting_entries(&g), [0]);
+        g.nodes[pruned].sleep_blocked = true;
+        assert!(resting_entries(&g).is_empty(), "node {pruned} was pruned");
+    }
+}
+
+#[test]
+fn shortest_cycle_prefers_fewer_steps_over_edge_order() {
+    // The first edge of node 0 starts the two-step cycle, the second a
+    // three-step one.
+    let g = graph(vec![
+        vec![edge("short", 1), edge("long", 2)],
+        vec![edge("back", 0)],
+        vec![edge("on", 3)],
+        vec![edge("back", 0)],
+    ]);
+    assert_eq!(
+        g.shortest_cycle(0, &[0, 1, 2, 3], system),
+        Some(vec![(0, 0), (1, 0)])
+    );
+}
+
+#[test]
+fn equally_distant_forbidden_edges_resolve_to_the_lowest_node() {
+    let g = graph(vec![
+        vec![edge("a", 1), edge("b", 2)],
+        vec![forbidden("from 1", 0)],
+        vec![forbidden("from 2", 0)],
+    ]);
+    let paths = g.shortest_paths();
+    let comps = g.components(system);
+    assert_eq!(
+        g.forbidden_edge_at_rest(&comps, comps.component_of(0), &paths, |f| *f),
+        Some((1, 0))
+    );
+}
+
+#[test]
+fn edge_into_a_finished_component_does_not_merge_it() {
+    // Node 2 reaches node 1 only after node 1's component is complete.
+    let g = graph(vec![
+        vec![edge("a", 1), edge("b", 2)],
+        vec![],
+        vec![edge("c", 1)],
+    ]);
+    assert_eq!(g.components(system).ids().len(), 3);
 }
 
 #[test]
