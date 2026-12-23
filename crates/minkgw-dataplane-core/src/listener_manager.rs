@@ -13,6 +13,8 @@ use hashbrown::HashMap;
 use log::{info, warn};
 use tokio::task::JoinHandle;
 
+#[cfg(all(test, not(coverage)))]
+use crate::dp_model::{AppliedConfig, ManagerState, Mutation};
 use crate::l4_proxy::{
     Handoffs, L4Config, L4ConfigSlot, accept_loop, desired_l4_ports, desired_udp_ports,
 };
@@ -123,18 +125,32 @@ impl<T: ListenerTask> BoundPorts<T> {
         let label = self.transport.port_label();
         self.tasks.retain(|port, task| {
             let wanted = desired.contains(port);
+            #[cfg(all(test, not(coverage)))]
+            let wanted = wanted && !Mutation::AbortWanted.is_active();
             if !wanted {
                 task.abort();
                 info!("L4 proxy: released {label} {port}");
             }
             wanted
         });
+        #[cfg(all(test, not(coverage)))]
+        let with_removed;
+        #[cfg(all(test, not(coverage)))]
+        let desired = if Mutation::RetryRemovedPorts.is_active() {
+            with_removed = desired.iter().chain(&self.warned).copied().collect();
+            &with_removed
+        } else {
+            desired
+        };
         // A port that leaves the desired set is warned about afresh if it returns.
         self.warned.retain(|port| desired.contains(port));
 
         let mut failed = false;
         for &port in desired {
-            if self.tasks.get(&port).is_some_and(|t| !t.is_finished()) {
+            let alive = self.tasks.get(&port).is_some_and(|t| !t.is_finished());
+            #[cfg(all(test, not(coverage)))]
+            let alive = alive && !Mutation::RebindLive.is_active();
+            if alive {
                 continue;
             }
             match binder.bind(self.transport, port).await {
@@ -186,19 +202,59 @@ impl<T: ListenerTask> ListenerManager<T> {
             .last_cfg
             .as_ref()
             .is_none_or(|prev| !Arc::ptr_eq(prev, &cfg));
-        if !(cfg_changed || self.retry || self.tcp.any_dead() || self.udp.any_dead()) {
+        let retry = self.retry;
+        #[cfg(all(test, not(coverage)))]
+        let retry = retry && !Mutation::IgnoreRetry.is_active();
+        #[cfg(all(test, not(coverage)))]
+        if retry && !cfg_changed && Mutation::DeferRetry.is_active() {
+            // Forgetting the config makes the next tick run the pass.
+            self.retry = false;
+            self.last_cfg = None;
+            return;
+        }
+        if !(cfg_changed || retry || self.tcp.any_dead() || self.udp.any_dead()) {
             return;
         }
 
         let mut failed = self.udp.reconcile(&desired_udp_ports(&cfg), binder).await;
+        #[cfg(all(test, not(coverage)))]
+        if Mutation::ForgetUdpFailure.is_active() {
+            failed = false;
+        }
         failed |= self.tcp.reconcile(&desired_l4_ports(&cfg), binder).await;
         self.last_cfg = Some(cfg);
         self.retry = failed;
     }
+
+    /// Everything a later tick can depend on, for the model's state key.
+    #[cfg(all(test, not(coverage)))]
+    pub(crate) fn model_state(&self, l4_config: &L4ConfigSlot) -> ManagerState {
+        let transports = [&self.tcp, &self.udp];
+        ManagerState {
+            applied: match &self.last_cfg {
+                None => AppliedConfig::Never,
+                Some(cfg) if Arc::ptr_eq(cfg, &l4_config.load()) => AppliedConfig::Current,
+                Some(_) => AppliedConfig::Stale,
+            },
+            retry: self.retry,
+            handles: transports
+                .iter()
+                .flat_map(|t| {
+                    t.tasks
+                        .iter()
+                        .map(|(port, task)| ((t.transport, *port), task.is_finished()))
+                })
+                .collect(),
+            warned: transports
+                .iter()
+                .flat_map(|t| t.warned.iter().map(|port| (t.transport, *port)))
+                .collect(),
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::io::{Error, ErrorKind};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -209,7 +265,7 @@ mod tests {
     use super::*;
     use crate::l4_proxy::{L4RouteTarget, TlsMode, TlsPassthroughListener};
 
-    type Socket = (Transport, u16);
+    pub(crate) type Socket = (Transport, u16);
 
     /// A scripted listener task. Its socket is live until it dies or is aborted.
     struct ScriptedTask(Arc<AtomicBool>);
@@ -305,7 +361,7 @@ mod tests {
         }
     }
 
-    fn config(wanted: &[Socket]) -> L4Config {
+    pub(crate) fn config<'a>(wanted: impl IntoIterator<Item = &'a Socket>) -> L4Config {
         let mut cfg = L4Config::default();
         for (transport, port) in wanted {
             match transport {
