@@ -154,6 +154,10 @@ fn shortest_path_within_stays_inside_the_members() {
     );
     assert_eq!(g.shortest_path_within(0, 0, &[0], system), Some(vec![]));
     assert_eq!(g.shortest_path_within(0, 2, &[0, 2], system), None);
+    // Both ends must be members, even for a direct edge or an empty path.
+    assert_eq!(g.shortest_path_within(0, 1, &[1], system), None);
+    assert_eq!(g.shortest_path_within(0, 1, &[0], system), None);
+    assert_eq!(g.shortest_path_within(0, 0, &[1], system), None);
 }
 
 #[test]

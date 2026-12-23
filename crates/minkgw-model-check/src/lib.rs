@@ -232,7 +232,7 @@ impl<E> CheckGraph<E> {
     }
 
     /// A shortest path over followed edges between `members`; empty if `from`
-    /// is `to`.
+    /// is `to`, and `None` if either end is not a member.
     pub fn shortest_path_within(
         &self,
         from: usize,
@@ -240,6 +240,9 @@ impl<E> CheckGraph<E> {
         members: &[usize],
         follow: impl Fn(&CheckEdge<E>) -> bool,
     ) -> Option<Vec<EdgeRef>> {
+        if !members.contains(&from) || !members.contains(&to) {
+            return None;
+        }
         if from == to {
             return Some(Vec::new());
         }
