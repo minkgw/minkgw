@@ -52,13 +52,14 @@ DISK_MIN_FREE_GB ?= 20
 K3D_NODE := k3d-$(K3D_CLUSTER)-server-0
 
 disk-check:
-	@free=$$(df -g "$$HOME" | awk 'NR==2 {print $$4}'); \
+	@free=$$(df -Pk "$$HOME" | awk 'NR==2 {print int($$4 / 1048576)}'); \
+	if [ -z "$$free" ]; then echo "disk-check: cannot read free space for $$HOME from df"; exit 1; fi; \
 	if [ "$$free" -lt $(DISK_MIN_FREE_GB) ]; then \
 	  echo "disk-check: $$free GiB free on the host, need $(DISK_MIN_FREE_GB); run 'make disk-prune' (and 'make disk-report' to see what is using it)"; exit 1; fi
 
 disk-report:
 	@echo "host: $$(df -h "$$HOME" | awk 'NR==2 {print $$4 " free of " $$2}')"
-	@raw="$$HOME/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw"; [ -f "$$raw" ] && echo "Docker.raw: $$(du -h "$$raw" | cut -f1) on disk"
+	@raw="$$HOME/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw"; [ ! -f "$$raw" ] || echo "Docker.raw: $$(du -h "$$raw" | cut -f1) on disk"
 	@docker system df 2>/dev/null || true
 	@docker exec $(K3D_NODE) sh -c 'echo "k3d node image store: $$(du -sh /var/lib/rancher/k3s/agent/containerd 2>/dev/null | cut -f1)"' 2>/dev/null || true
 	@[ -d target ] && echo "cargo target/: $$(du -sh target | cut -f1)" || true
