@@ -1,6 +1,8 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+use minkgw_model_check::{EdgeRef, ShortestPaths};
 
 use super::api_server::{ObjKey, canonical_observable, clean_for_oracle};
 use super::explorer::{
@@ -11,31 +13,19 @@ use super::properties;
 use super::scheduler::{Harness, Sim, Step};
 use crate::store::ConfigStore;
 
-fn edge_writes_status(writes: &[(ObjKey, Option<String>)]) -> bool {
-    writes
-        .iter()
-        .any(|(_, sub)| sub.as_deref() == Some("status"))
+/// The effect that is forbidden at rest: a write to `/status`, even one that
+/// leaves the resource version unchanged, or any other change to the server.
+fn writes_status_or_mutates(writes: &[(ObjKey, Option<String>)], mutated_server: bool) -> bool {
+    mutated_server
+        || writes
+            .iter()
+            .any(|(_, sub)| sub.as_deref() == Some("status"))
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct CheckEdge {
-    pub(crate) is_system: bool,
-    pub(crate) is_timer: bool,
-    pub(crate) writes_status_or_mutates: bool,
-    pub(crate) label: String,
-    pub(crate) to: usize,
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct CheckNode {
-    pub(crate) edges: Vec<CheckEdge>,
-    pub(crate) sleep_blocked: bool,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct CheckGraph {
-    pub(crate) nodes: Vec<CheckNode>,
-}
+/// Shared graph types. An edge's effect is [`writes_status_or_mutates`].
+pub(crate) type CheckEdge = minkgw_model_check::CheckEdge<bool>;
+pub(crate) type CheckNode = minkgw_model_check::CheckNode<bool>;
+pub(crate) type CheckGraph = minkgw_model_check::CheckGraph<bool>;
 
 #[derive(Debug)]
 pub(crate) enum Outcome {
@@ -79,86 +69,7 @@ pub(crate) fn assert_converges(report: &Report) {
     }
 }
 
-/// Iterative Tarjan SCCs on an adjacency list.
-fn tarjan_sccs(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    let n = adj.len();
-    let (mut index, mut low) = (vec![usize::MAX; n], vec![0; n]);
-    let mut on_stack = vec![false; n];
-    let (mut stack, mut out, mut next) = (Vec::new(), Vec::new(), 0usize);
-    for root in 0..n {
-        if index[root] != usize::MAX {
-            continue;
-        }
-        let mut work = vec![(root, 0usize)];
-        while let Some(&mut (v, ref mut i)) = work.last_mut() {
-            if *i == 0 {
-                index[v] = next;
-                low[v] = next;
-                next += 1;
-                stack.push(v);
-                on_stack[v] = true;
-            }
-            if let Some(&w) = adj[v].get(*i) {
-                *i += 1;
-                if index[w] == usize::MAX {
-                    work.push((w, 0));
-                } else if on_stack[w] {
-                    low[v] = low[v].min(index[w]);
-                }
-            } else {
-                work.pop();
-                if let Some(&(parent, _)) = work.last() {
-                    low[parent] = low[parent].min(low[v]);
-                }
-                if low[v] == index[v] {
-                    let mut comp = Vec::new();
-                    while let Some(w) = stack.pop() {
-                        on_stack[w] = false;
-                        comp.push(w);
-                        if w == v {
-                            break;
-                        }
-                    }
-                    out.push(comp);
-                }
-            }
-        }
-    }
-    out
-}
-
-fn bfs_distances_and_parents(graph: &CheckGraph) -> (Vec<usize>, Vec<Option<(usize, String)>>) {
-    let n = graph.nodes.len();
-    let mut dist = vec![usize::MAX; n];
-    let mut parent = vec![None; n];
-    if n == 0 {
-        return (dist, parent);
-    }
-    dist[0] = 0;
-    let mut q = VecDeque::from([0usize]);
-    while let Some(v) = q.pop_front() {
-        for e in &graph.nodes[v].edges {
-            if dist[e.to] == usize::MAX {
-                dist[e.to] = dist[v] + 1;
-                parent[e.to] = Some((v, e.label.clone()));
-                q.push_back(e.to);
-            }
-        }
-    }
-    (dist, parent)
-}
-
-fn trace_steps_from_parents(parent: &[Option<(usize, String)>], mut id: usize) -> Vec<String> {
-    let mut steps = Vec::new();
-    while let Some((p, label)) = &parent[id] {
-        steps.push(label.clone());
-        id = *p;
-    }
-    steps.reverse();
-    steps
-}
-
-fn format_trace(steps: &[String]) -> String {
+fn format_trace(steps: &[&str]) -> String {
     steps
         .iter()
         .enumerate()
@@ -166,15 +77,15 @@ fn format_trace(steps: &[String]) -> String {
         .collect()
 }
 
-fn trace_from_parents(parent: &[Option<(usize, String)>], id: usize) -> String {
-    format_trace(&trace_steps_from_parents(parent, id))
+fn trace_to(graph: &CheckGraph, paths: &ShortestPaths, id: usize) -> String {
+    format_trace(&graph.labels(&paths.path_to(id)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BadWitness {
     Cycle {
         entry: usize,
-        cycle_edges: Vec<(usize, usize)>,
+        cycle_edges: Vec<EdgeRef>,
     },
     WriteEdge {
         from: usize,
@@ -182,99 +93,11 @@ pub(crate) enum BadWitness {
     },
     ObservableDrift {
         first: usize,
-        path_edges: Vec<(usize, usize)>,
+        path_edges: Vec<EdgeRef>,
     },
     Resting {
         node: usize,
     },
-}
-
-fn edge_labels(graph: &CheckGraph, edges: &[(usize, usize)]) -> Vec<String> {
-    edges
-        .iter()
-        .map(|&(u, ei)| graph.nodes[u].edges[ei].label.clone())
-        .collect()
-}
-
-fn shortest_cycle_in_comp(
-    graph: &CheckGraph,
-    start: usize,
-    members: &HashSet<usize>,
-    allow_timer: bool,
-) -> Vec<(usize, usize)> {
-    let mut prev: HashMap<usize, (usize, usize)> = HashMap::new();
-    let mut q = VecDeque::new();
-    for (ei, e) in graph.nodes[start].edges.iter().enumerate() {
-        if !e.is_system || (!allow_timer && e.is_timer) || !members.contains(&e.to) {
-            continue;
-        }
-        if e.to == start {
-            return vec![(start, ei)];
-        }
-        if let std::collections::hash_map::Entry::Vacant(slot) = prev.entry(e.to) {
-            slot.insert((start, ei));
-            q.push_back(e.to);
-        }
-    }
-    while let Some(v) = q.pop_front() {
-        for (ei, e) in graph.nodes[v].edges.iter().enumerate() {
-            if !e.is_system || (!allow_timer && e.is_timer) || !members.contains(&e.to) {
-                continue;
-            }
-            if e.to == start {
-                let mut edges = vec![(v, ei)];
-                let mut cur = v;
-                while cur != start {
-                    let &(p, pei) = &prev[&cur];
-                    edges.push((p, pei));
-                    cur = p;
-                }
-                edges.reverse();
-                return edges;
-            }
-            if let std::collections::hash_map::Entry::Vacant(slot) = prev.entry(e.to) {
-                slot.insert((v, ei));
-                q.push_back(e.to);
-            }
-        }
-    }
-    Vec::new()
-}
-
-fn shortest_path_in_comp(
-    graph: &CheckGraph,
-    from: usize,
-    to: usize,
-    members: &HashSet<usize>,
-) -> Vec<(usize, usize)> {
-    if from == to {
-        return Vec::new();
-    }
-    let mut prev: HashMap<usize, (usize, usize)> = HashMap::new();
-    let mut q = VecDeque::from([from]);
-    while let Some(v) = q.pop_front() {
-        for (ei, e) in graph.nodes[v].edges.iter().enumerate() {
-            if !e.is_system || !members.contains(&e.to) || e.to == from {
-                continue;
-            }
-            if e.to == to {
-                let mut edges = vec![(v, ei)];
-                let mut cur = v;
-                while cur != from {
-                    let &(p, pei) = &prev[&cur];
-                    edges.push((p, pei));
-                    cur = p;
-                }
-                edges.reverse();
-                return edges;
-            }
-            if let std::collections::hash_map::Entry::Vacant(slot) = prev.entry(e.to) {
-                slot.insert((v, ei));
-                q.push_back(e.to);
-            }
-        }
-    }
-    Vec::new()
 }
 
 pub(crate) fn check_abstract_graph(
@@ -293,113 +116,69 @@ pub(crate) fn check_abstract_graph_with_properties(
     mut oracle_of: impl FnMut(usize) -> String,
     mut resting_properties_of: impl FnMut(usize) -> Vec<String>,
 ) -> (usize, Outcome, Vec<BadWitness>) {
-    let n = graph.nodes.len();
-    let (dist, parent) = bfs_distances_and_parents(graph);
-
-    let sys_adj: Vec<Vec<usize>> = graph
-        .nodes
-        .iter()
-        .map(|node| {
-            node.edges
-                .iter()
-                .filter(|e| e.is_system)
-                .map(|e| e.to)
-                .collect()
-        })
-        .collect();
-    let sys_comps = tarjan_sccs(&sys_adj);
-    let mut comp_of = vec![0usize; n];
-    for (c, members) in sys_comps.iter().enumerate() {
-        for &m in members {
-            comp_of[m] = c;
-        }
-    }
-
-    let nontimer_adj: Vec<Vec<usize>> = graph
-        .nodes
-        .iter()
-        .map(|node| {
-            node.edges
-                .iter()
-                .filter(|e| e.is_system && !e.is_timer)
-                .map(|e| e.to)
-                .collect()
-        })
-        .collect();
-    let nontimer_comps = tarjan_sccs(&nontimer_adj);
+    let paths = graph.shortest_paths();
+    let is_system = |e: &CheckEdge| e.is_system;
+    let is_non_timer = |e: &CheckEdge| e.is_system && !e.is_timer;
+    let sys_comps = graph.components(is_system);
+    let nontimer_comps = graph.components(is_non_timer);
 
     let mut violations: Vec<(usize, BadWitness, String)> = Vec::new();
     let mut non_timer_bad_nodes: HashSet<usize> = HashSet::new();
 
     // Check 1A: no cycle of system steps outside a closed resting place.
-    for (c, members) in sys_comps.iter().enumerate() {
-        let leaves = members.iter().any(|&m| {
-            graph.nodes[m]
-                .edges
-                .iter()
-                .any(|e| e.is_system && comp_of[e.to] != c)
-        });
-        if leaves {
-            let has_cycle = members.len() > 1 || sys_adj[members[0]].contains(&members[0]);
-            if has_cycle {
-                let entry = *members
-                    .iter()
-                    .min_by_key(|&&m| dist[m])
-                    .expect("non-empty component");
-                let member_set: HashSet<usize> = members.iter().copied().collect();
-                let cycle_edges = shortest_cycle_in_comp(graph, entry, &member_set, true);
-                let cycle_labels = edge_labels(graph, &cycle_edges);
-                violations.push((
-                    dist[entry],
-                    BadWitness::Cycle { entry, cycle_edges },
-                    format!(
-                        "TERMINATION (cycle outside resting place): {}\n  reached by\n{}",
-                        cycle_labels.join(" -> "),
-                        trace_from_parents(&parent, entry)
-                    ),
-                ));
-            }
+    for c in sys_comps.ids() {
+        if sys_comps.is_closed(c) || !sys_comps.is_cyclic(c) {
+            continue;
         }
+        let members = sys_comps.members(c);
+        let entry = paths.closest(members).expect("non-empty component");
+        let cycle_edges = graph
+            .shortest_cycle(entry, members, is_system)
+            .expect("cyclic component");
+        violations.push((
+            paths.distance(entry),
+            BadWitness::Cycle {
+                entry,
+                cycle_edges: cycle_edges.clone(),
+            },
+            format!(
+                "TERMINATION (cycle outside resting place): {}\n  reached by\n{}",
+                graph.labels(&cycle_edges).join(" -> "),
+                trace_to(graph, &paths, entry)
+            ),
+        ));
     }
 
     // Check 1B: no non-timer cycle anywhere in the system-step graph.
-    for members in &nontimer_comps {
-        let has_cycle = members.len() > 1 || nontimer_adj[members[0]].contains(&members[0]);
-        if has_cycle {
-            for &m in members {
-                non_timer_bad_nodes.insert(m);
-            }
-            let entry = *members
-                .iter()
-                .min_by_key(|&&m| dist[m])
-                .expect("non-empty component");
-            let member_set: HashSet<usize> = members.iter().copied().collect();
-            let cycle_edges = shortest_cycle_in_comp(graph, entry, &member_set, false);
-            let cycle_labels = edge_labels(graph, &cycle_edges);
-            violations.push((
-                dist[entry],
-                BadWitness::Cycle { entry, cycle_edges },
-                format!(
-                    "TERMINATION (non-timer livelock): {}\n  reached by\n{}",
-                    cycle_labels.join(" -> "),
-                    trace_from_parents(&parent, entry)
-                ),
-            ));
+    for c in nontimer_comps.ids() {
+        if !nontimer_comps.is_cyclic(c) {
+            continue;
         }
+        let members = nontimer_comps.members(c);
+        non_timer_bad_nodes.extend(members);
+        let entry = paths.closest(members).expect("non-empty component");
+        let cycle_edges = graph
+            .shortest_cycle(entry, members, is_non_timer)
+            .expect("cyclic component");
+        violations.push((
+            paths.distance(entry),
+            BadWitness::Cycle {
+                entry,
+                cycle_edges: cycle_edges.clone(),
+            },
+            format!(
+                "TERMINATION (non-timer livelock): {}\n  reached by\n{}",
+                graph.labels(&cycle_edges).join(" -> "),
+                trace_to(graph, &paths, entry)
+            ),
+        ));
     }
 
     let mut resting = 0usize;
-    for (c, members) in sys_comps.iter().enumerate() {
-        let leaves = members.iter().any(|&m| {
-            graph.nodes[m]
-                .edges
-                .iter()
-                .any(|e| e.is_system && comp_of[e.to] != c)
-        });
-        if leaves {
-            continue;
-        }
-        if members.iter().any(|&m| graph.nodes[m].sleep_blocked) {
+    for c in sys_comps.ids() {
+        let members = sys_comps.members(c);
+        // A pruned branch gives no evidence of rest.
+        if !sys_comps.is_closed(c) || graph.any_sleep_blocked(members) {
             continue;
         }
         resting += 1;
@@ -407,30 +186,20 @@ pub(crate) fn check_abstract_graph_with_properties(
             continue;
         }
 
-        let first = *members
-            .iter()
-            .min_by_key(|&&m| dist[m])
-            .expect("non-empty component");
-        if let Some((from, edge_idx, write_label)) = members
-            .iter()
-            .filter_map(|&m| {
-                graph.nodes[m]
-                    .edges
-                    .iter()
-                    .enumerate()
-                    .find(|(_, e)| e.is_system && comp_of[e.to] == c && e.writes_status_or_mutates)
-                    .map(|(ei, e)| (m, ei, e.label.clone()))
-            })
-            .min_by_key(|&(m, _, _)| (dist[m], m))
+        let first = paths.closest(members).expect("non-empty component");
+        if let Some(write) =
+            graph.forbidden_edge_at_rest(&sys_comps, c, &paths, |forbidden| *forbidden)
         {
-            let mut steps = trace_steps_from_parents(&parent, from);
-            steps.push(write_label.clone());
+            let (from, edge_idx) = write;
+            let mut steps = paths.path_to(from);
+            steps.push(write);
             violations.push((
-                dist[from].saturating_add(1),
+                paths.distance(from).saturating_add(1),
                 BadWitness::WriteEdge { from, edge_idx },
                 format!(
-                    "WRITE LOOP: resting component attempted a status write or changed server state ({write_label}), reached by\n{}",
-                    format_trace(&steps)
+                    "WRITE LOOP: resting component attempted a status write or changed server state ({}), reached by\n{}",
+                    graph.edge(write).label,
+                    format_trace(&graph.labels(&steps))
                 ),
             ));
             continue;
@@ -440,15 +209,16 @@ pub(crate) fn check_abstract_graph_with_properties(
             .iter()
             .find(|&&m| m != first && observable_of(m) != actual)
         {
-            let member_set: HashSet<usize> = members.iter().copied().collect();
-            let path_edges = shortest_path_in_comp(graph, first, drifted, &member_set);
+            let path_edges = graph
+                .shortest_path_within(first, drifted, members, is_system)
+                .expect("strongly connected component");
             violations.push((
-                dist[first],
+                paths.distance(first),
                 BadWitness::ObservableDrift { first, path_edges },
                 format!(
                     "LIVELOCK: {} states the controller cycles through for ever, reached by\n{}",
                     members.len(),
-                    trace_from_parents(&parent, first)
+                    trace_to(graph, &paths, first)
                 ),
             ));
             continue;
@@ -456,11 +226,11 @@ pub(crate) fn check_abstract_graph_with_properties(
 
         for prop_err in resting_properties_of(first) {
             violations.push((
-                dist[first],
+                paths.distance(first),
                 BadWitness::Resting { node: first },
                 format!(
                     "{prop_err}\n  reached by\n{}",
-                    trace_from_parents(&parent, first)
+                    trace_to(graph, &paths, first)
                 ),
             ));
         }
@@ -468,11 +238,11 @@ pub(crate) fn check_abstract_graph_with_properties(
         let expected = oracle_of(first);
         if actual != expected {
             violations.push((
-                dist[first],
+                paths.distance(first),
                 BadWitness::Resting { node: first },
                 format!(
                     "NOT CONVERGED after\n{}--- the controller rests with\n{actual}--- a fresh controller on the same cluster computes\n{expected}",
-                    trace_from_parents(&parent, first)
+                    trace_to(graph, &paths, first)
                 ),
             ));
         }
@@ -504,7 +274,7 @@ fn to_check_graph(nodes: &[GraphNode]) -> CheckGraph {
                     .map(|e| CheckEdge {
                         is_system: e.step.is_system(),
                         is_timer: e.step.is_timer(),
-                        writes_status_or_mutates: e.mutated_server || edge_writes_status(&e.writes),
+                        effect: writes_status_or_mutates(&e.writes, e.mutated_server),
                         label: format!("{:?}", e.step),
                         to: e.to,
                     })
@@ -611,7 +381,7 @@ fn verify_witness_in_full_model(
             after.apply(step, h);
             let writes = std::mem::take(&mut after.cluster.last_writes);
             assert!(
-                after.cluster.rv != rv_before || edge_writes_status(&writes),
+                writes_status_or_mutates(&writes, after.cluster.rv != rv_before),
                 "write-loop edge ({step:?}) neither mutated the API server nor wrote /status in the full model"
             );
         }
@@ -825,7 +595,7 @@ mod tests {
         CheckEdge {
             is_system: true,
             is_timer: false,
-            writes_status_or_mutates: false,
+            effect: false,
             label: label.into(),
             to,
         }
@@ -835,7 +605,7 @@ mod tests {
         CheckEdge {
             is_system: true,
             is_timer: true,
-            writes_status_or_mutates: false,
+            effect: false,
             label: label.into(),
             to,
         }
@@ -994,7 +764,7 @@ mod tests {
                     edges: vec![CheckEdge {
                         is_system: true,
                         is_timer: true,
-                        writes_status_or_mutates: true,
+                        effect: true,
                         label: "Reconcile(Gateway)".into(),
                         to: 1,
                     }],
@@ -1025,7 +795,7 @@ mod tests {
                     edges: vec![CheckEdge {
                         is_system: true,
                         is_timer: true,
-                        writes_status_or_mutates: true,
+                        effect: true,
                         label: "Reconcile(Gateway)".into(),
                         to: 0,
                     }],
@@ -1065,6 +835,102 @@ mod tests {
             }
             other => panic!("expected Violations, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn checker_skips_components_with_a_sleep_blocked_node() {
+        // Node 2 looks like a diverged resting place, but its steps were pruned.
+        let mut g = CheckGraph {
+            nodes: vec![
+                CheckNode {
+                    edges: vec![sys_edge("Watch", 1), sys_edge("Bus", 2)],
+                    sleep_blocked: false,
+                },
+                CheckNode::default(),
+                CheckNode {
+                    edges: vec![timer_edge("Timer", 2)],
+                    sleep_blocked: true,
+                },
+            ],
+        };
+        let check = |g: &CheckGraph| {
+            check_abstract_graph_with_properties(
+                g,
+                |id| if id == 2 { "stale".into() } else { "ok".into() },
+                |_| "ok".into(),
+                |_| Vec::new(),
+            )
+        };
+        let (resting, outcome, witnesses) = check(&g);
+        assert_eq!(resting, 1);
+        assert!(matches!(outcome, Outcome::Converged), "got {outcome:?}");
+        assert!(witnesses.is_empty());
+
+        g.nodes[2].sleep_blocked = false;
+        let (resting, outcome, witnesses) = check(&g);
+        assert_eq!(resting, 2);
+        assert!(matches!(outcome, Outcome::Violations(v) if v[0].contains("NOT CONVERGED")));
+        assert_eq!(witnesses, vec![BadWitness::Resting { node: 2 }]);
+    }
+
+    #[test]
+    fn checker_reports_a_failing_resting_property_with_its_trace() {
+        let g = CheckGraph {
+            nodes: vec![
+                CheckNode {
+                    edges: vec![sys_edge("Watch", 1)],
+                    sleep_blocked: false,
+                },
+                CheckNode::default(),
+            ],
+        };
+        let (resting, outcome, witnesses) = check_abstract_graph_with_properties(
+            &g,
+            |_| "same".into(),
+            |_| "same".into(),
+            |id| vec![format!("PROPERTY FAILED at {id}")],
+        );
+        assert_eq!(resting, 1);
+        assert_eq!(witnesses, vec![BadWitness::Resting { node: 1 }]);
+        match outcome {
+            Outcome::Violations(v) => assert_eq!(
+                v,
+                ["PROPERTY FAILED at 1\n  reached by\n   1. Watch\n"],
+                "the property must run at rest only"
+            ),
+            other => panic!("expected Violations, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn checker_write_witness_identifies_the_second_of_two_equally_labelled_edges() {
+        let g = CheckGraph {
+            nodes: vec![CheckNode {
+                edges: vec![
+                    timer_edge("Reconcile(Gateway)", 0),
+                    CheckEdge {
+                        effect: true,
+                        ..timer_edge("Reconcile(Gateway)", 0)
+                    },
+                ],
+                sleep_blocked: false,
+            }],
+        };
+        let (resting, outcome, witnesses) = check_abstract_graph_with_properties(
+            &g,
+            |_| "same".into(),
+            |_| "same".into(),
+            |_| Vec::new(),
+        );
+        assert_eq!(resting, 1);
+        assert!(matches!(outcome, Outcome::Violations(v) if v[0].contains("WRITE LOOP")));
+        assert_eq!(
+            witnesses,
+            vec![BadWitness::WriteEdge {
+                from: 0,
+                edge_idx: 1,
+            }]
+        );
     }
 
     #[test]
