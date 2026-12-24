@@ -9,7 +9,7 @@ Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
 |---|---|
 | 4a, branch `claude/mip-0004-p4a-worker-races` | §5.1: ejection races, ejections per pool, the idle connection budget |
 | 4b | §5.2, HTTP/1: split the dial from the handshake for `TestIo`; reuse only after the upload has finished too; `is_ready()` at checkout; abandonment and the next exchange; early response with two clients; the nine reuse pairs |
-| 4c | §5.2, HTTP/2 and UDP: cancel one of two streams on a shared connection; UDP with one session slot, a reload and a dead peer |
+| 4c | §5.2, HTTP/2 and UDP: cancel one of two streams on a shared connection; UDP with one session slot, a reload and a dead peer; close HTTP/2 connections to targets that no config uses any more |
 | 4d | A time limit for the TLS handshakes of `TLSRoute` Terminate. Check whether HTTPS listeners need one as well |
 | 4e | §5.3, product change: TCP, `TLSRoute`, WebSocket and UDP sessions hold the shutdown guard; listeners and new UDP peers stop when the drain starts |
 | 4f | §5.3, evidence: the subprocess tests for each protocol alone and for all together, with normal and timed-out drain |
@@ -25,7 +25,8 @@ but 4b and 4a both change `client.rs`, and 4d and 4e both change `l4_proxy.rs`.
 | A late timer lifts the next ejection | Phase 3 notes | 4a, done |
 | Upload half of the reuse rule, `is_ready()` at checkout | Phase 3 notes | 4b |
 | No time limit on `TLSRoute` Terminate handshakes | Phase 3 notes | 4d |
-| A `dp-deep.yml` step for `minkgw-dataplane` with its first `dp_model` | Phase 1 and 2 notes | #97 (3e) adds it; otherwise 4g |
+| HTTP/2 connections to unused targets stay open, with their entry in `Upstream::h2` | Phase 3 notes | 4c |
+| A `dp-deep.yml` step for `minkgw-dataplane` with its first `dp_model` | Phase 1 and 2 notes | #97 (3e), done |
 
 The install, ACK, handshake and HTTP 500 checks of the grant section, which 2a
 deferred to "a dataplane PR", have no PR yet. They are not part of §5.

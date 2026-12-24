@@ -34,6 +34,8 @@ tokio-stream = { workspace = true }
 tonic = { workspace = true }
 rustls-pki-types = { workspace = true }
 rcgen = "0.14"
+tower = { workspace = true }
+hyper-util = { workspace = true }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }

@@ -389,6 +389,7 @@ impl World for Scenario {
     type Harness = Harness;
     type Key = Key;
     type Step = Step;
+    type Effects = Effects;
 
     fn name(&self) -> &'static str {
         self.name
@@ -459,7 +460,7 @@ impl World for Scenario {
 
 /// The sets of binds that may fail in the tick `tick`, ending with none. An
 /// external failure needs a bind that would succeed without it.
-pub(super) fn tick_choices<W: World>(
+pub(super) fn tick_choices<W: World<Effects = Effects>>(
     world: &W,
     prefix: &[W::Step],
     key: &W::Key,

@@ -53,13 +53,13 @@ use super::frontend_tls_tests::{accepted_on_443, tls_table_443};
 use super::proxy::{ProxyService, ext_authz_test_metrics};
 use super::tls::PortTlsAcceptor;
 
-type AuthFuture = Pin<
+pub(super) type AuthFuture = Pin<
     Box<
         dyn std::future::Future<Output = Result<tonic::Response<CheckResponse>, tonic::Status>>
             + Send,
     >,
 >;
-type AuthHandler = Arc<dyn Fn(tonic::Request<CheckRequest>) -> AuthFuture + Send + Sync>;
+pub(super) type AuthHandler = Arc<dyn Fn(tonic::Request<CheckRequest>) -> AuthFuture + Send + Sync>;
 
 struct MockAuthorization {
     hits: Arc<AtomicUsize>,
@@ -92,6 +92,33 @@ pub(super) async fn spawn_auth_grpc(handler: AuthHandler) -> (SocketAddr, Arc<At
             .await;
     });
     (addr, hits)
+}
+
+/// A channel to an in-memory authorization server, so that no socket is needed.
+#[cfg(not(coverage))]
+pub(super) async fn auth_in_memory(handler: AuthHandler) -> tonic::transport::Channel {
+    let (near, far) = tokio::io::duplex(1 << 16);
+    let svc = AuthorizationServer::new(MockAuthorization {
+        hits: Arc::default(),
+        handler,
+    });
+    tokio::spawn(async move {
+        let connection = tokio_stream::once(Ok::<_, std::io::Error>(far));
+        let connections = tokio_stream::StreamExt::chain(connection, tokio_stream::pending());
+        let _ = tonic::transport::Server::builder()
+            .add_service(svc)
+            .serve_with_incoming(connections)
+            .await;
+    });
+    let mut near = Some(near);
+    tonic::transport::Endpoint::from_static("http://auth")
+        .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+            let near = near.take().map(hyper_util::rt::TokioIo::new);
+            let refused = || std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+            std::future::ready(near.ok_or_else(refused))
+        }))
+        .await
+        .unwrap()
 }
 
 async fn spawn_auth_tls_grpc(

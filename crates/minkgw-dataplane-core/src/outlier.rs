@@ -364,7 +364,6 @@ mod tests {
                 .map(|address| minkgw_types::BackendEndpoint {
                     address: address.to_string(),
                     port: 80,
-                    ..Default::default()
                 })
                 .collect(),
             ..Default::default()

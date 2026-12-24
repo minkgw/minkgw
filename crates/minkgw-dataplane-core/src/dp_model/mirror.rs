@@ -513,6 +513,7 @@ impl World for Mirroring {
     type Harness = MirrorHarness;
     type Key = MirrorKey;
     type Step = MirrorStep;
+    type Effects = Effects;
 
     fn name(&self) -> &'static str {
         self.name
