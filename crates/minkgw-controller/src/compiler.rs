@@ -12724,284 +12724,31 @@ mod tests {
     /// never print key material.
     mod listener_cert_permission {
         use super::*;
-        use crate::gateway_types::{ListenerSet, ReferenceGrant};
-        use crate::reconcilers::{gateway, listener_set, reference_grant};
-        use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
+        use crate::grant_fixture::{Fixture, Owner, Pair, contains, insert_pair};
+        use crate::reconcilers::gateway;
         use prost::Message;
         use serde_json::json;
 
-        const AUTH_PORT: u16 = 9001;
-
-        #[derive(Clone, Copy, Debug, PartialEq)]
-        enum Owner {
-            Gateway,
-            ListenerSet,
-        }
-
-        impl Owner {
-            const ALL: [Owner; 2] = [Owner::Gateway, Owner::ListenerSet];
-
-            fn kind(self) -> &'static str {
-                match self {
-                    Owner::Gateway => "Gateway",
-                    Owner::ListenerSet => "ListenerSet",
-                }
-            }
-
-            fn namespace(self) -> &'static str {
-                match self {
-                    Owner::Gateway => "infra",
-                    Owner::ListenerSet => "apps",
-                }
-            }
-        }
-
-        struct Pair {
-            cert: String,
-            key: String,
-        }
-
-        /// Gateway `infra/gw`, optionally ListenerSet `apps/ls`, certificate C
-        /// in `certs` and D in the listener owner's namespace.
-        struct Fixture {
-            store: ConfigStore,
-            owner: Owner,
-            c: Pair,
-            d: Pair,
-        }
-
-        fn contains(haystack: &[u8], needle: &str) -> bool {
-            haystack
-                .windows(needle.len())
-                .any(|w| w == needle.as_bytes())
-        }
-
-        fn insert_pair(store: &ConfigStore, namespace: &str, name: &str) -> Pair {
+        fn pair() -> Pair {
             let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-            let pair = Pair {
+            Pair {
                 cert: generated.cert.pem(),
                 key: generated.signing_key.serialize_pem(),
-            };
-            store.secrets.insert(
-                key(namespace, name),
-                SecretState::from_secret(
-                    HashMap::from([
-                        ("tls.crt".to_string(), pair.cert.clone()),
-                        ("tls.key".to_string(), pair.key.clone()),
-                    ]),
-                    None,
-                ),
-            );
-            pair
+            }
         }
 
-        fn grant(kind: &str, namespace: &str, deleted: bool) -> ReferenceGrant {
-            let mut object = json!({
-                "apiVersion": "gateway.networking.k8s.io/v1",
-                "kind": "ReferenceGrant",
-                "metadata": { "name": "cert-c", "namespace": "certs" },
-                "spec": {
-                    "from": [{
-                        "group": "gateway.networking.k8s.io",
-                        "kind": kind,
-                        "namespace": namespace,
-                    }],
-                    "to": [{ "group": "", "kind": "Secret", "name": "cert-c" }],
-                },
-            });
-            if deleted {
-                object["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
-            }
-            serde_json::from_value(object).unwrap()
-        }
-
-        impl Fixture {
-            fn new(owner: Owner) -> Self {
-                let store = empty_store();
-                store.gateway_classes.insert(
-                    "minkgw".into(),
-                    GatewayClassState {
-                        accepted: true,
-                        ..Default::default()
-                    },
-                );
-                let c = insert_pair(&store, "certs", "cert-c");
-                let d = insert_pair(&store, owner.namespace(), "cert-d");
-                Self { store, owner, c, d }
-            }
-
-            fn auth_service(&self) -> ServiceKey {
-                ServiceKey {
-                    namespace: self.owner.namespace().into(),
-                    name: "auth".into(),
-                    port: AUTH_PORT,
-                }
-            }
-
-            fn grant_c_to(&self, kind: &str, namespace: &str) {
-                reference_grant::reconcile_reference_grant_inner(
-                    &grant(kind, namespace, false),
-                    &self.store,
-                )
-                .unwrap();
-            }
-
-            fn revoke_grant(&self) {
-                reference_grant::reconcile_reference_grant_inner(
-                    &grant(self.owner.kind(), self.owner.namespace(), true),
-                    &self.store,
-                )
-                .unwrap();
-                assert!(self.store.reference_grants.is_empty());
-            }
-
-            /// Reconcile the Gateway, then the ListenerSet if it owns the
-            /// listener. Returns the listener's conditions.
-            fn reconcile(&self, secondary: bool) -> Vec<Condition> {
-                let mut refs = vec![json!({ "name": "cert-c", "namespace": "certs" })];
-                if secondary {
-                    refs.push(json!({ "name": "cert-d" }));
-                }
-                let listener = json!({
-                    "name": "https",
-                    "port": 8443,
-                    "protocol": "HTTPS",
-                    "hostname": "localhost",
-                    "tls": { "mode": "Terminate", "certificateRefs": refs },
-                    "filters": { "requests": [{
-                        "type": "ExternalAuth",
-                        "externalAuth": {
-                            "protocol": "GRPC",
-                            "backendRef": { "name": "auth", "port": AUTH_PORT },
-                        },
-                    }] },
-                });
-                let gateway_listeners = match self.owner {
-                    Owner::Gateway => vec![serde_json::from_value(listener.clone()).unwrap()],
-                    Owner::ListenerSet => vec![],
-                };
-                let (gw, mut conditions, _) = gateway::evaluate_gateway(
-                    "gw",
-                    "infra",
-                    1,
-                    "minkgw",
-                    &gateway_listeners,
-                    &GatewayTlsState::default(),
-                    Some("All".into()),
-                    vec![],
-                    &self.store,
-                );
-                self.store.gateways.insert(key("infra", "gw"), gw);
-                if self.owner == Owner::ListenerSet {
-                    let ls: ListenerSet = serde_json::from_value(json!({
-                        "apiVersion": "gateway.networking.k8s.io/v1",
-                        "kind": "ListenerSet",
-                        "metadata": { "name": "ls", "namespace": "apps", "generation": 1 },
-                        "spec": {
-                            "parentRef": { "name": "gw", "namespace": "infra" },
-                            "listeners": [listener],
-                        },
-                    }))
-                    .unwrap();
-                    let (state, _, per_listener) = listener_set::evaluate_listener_set(
-                        &ls,
-                        &self.store,
-                        &std::collections::BTreeMap::new(),
-                    );
-                    self.store.listener_sets.insert(key("apps", "ls"), state);
-                    conditions = per_listener;
-                }
-                conditions.remove(0).1
-            }
-
-            fn stored_refs(&self) -> Vec<(String, String)> {
-                match self.owner {
-                    Owner::Gateway => self
-                        .store
-                        .gateways
-                        .get(&key("infra", "gw"))
-                        .unwrap()
-                        .listeners[0]
-                        .tls_cert_refs
-                        .clone(),
-                    Owner::ListenerSet => self
-                        .store
-                        .listener_sets
-                        .get(&key("apps", "ls"))
-                        .unwrap()
-                        .listeners[0]
-                        .tls_cert_refs
-                        .clone(),
-                }
-            }
-
-            /// The full config and the Gateway's scoped slice.
-            fn outputs(&self) -> [CompiledConfig; 2] {
-                let full = compile_config(&self.store);
-                let slice = scope_config(&full, "infra", "gw");
-                [full, slice]
-            }
-
-            fn assert_serves_c(&self, denies: bool) {
-                for config in self.outputs() {
-                    assert_eq!(config.listeners.len(), 1, "{:?}", self.owner);
-                    let listener = &config.listeners[0];
-                    let served = listener.tls_cert_ref.as_ref().expect("certificate C");
-                    assert!(served.cert_pem == self.c.cert && served.key_pem == self.c.key);
-                    assert_eq!(
-                        listener.external_auth_filters[0].fail_closed_invalid,
-                        denies
-                    );
-                    let bytes = config.encode_to_vec();
-                    assert!(!contains(&bytes, &self.d.cert) && !contains(&bytes, &self.d.key));
-                }
-            }
-
-            fn assert_denies_without_certificate(&self) {
-                for config in self.outputs() {
-                    assert_eq!(config.listeners.len(), 1, "{:?}", self.owner);
-                    let listener = &config.listeners[0];
-                    assert_eq!(listener.name, "https");
-                    assert_eq!(listener.external_auth_filters.len(), 1);
-                    assert!(listener.external_auth_filters[0].fail_closed_invalid);
-                    assert!(
-                        listener.tls_cert_ref.is_none(),
-                        "{:?}: listener kept a certificate it may not use",
-                        self.owner
-                    );
-                    let bytes = config.encode_to_vec();
-                    for (name, pair) in [("C", &self.c), ("D", &self.d)] {
-                        assert!(
-                            !contains(&bytes, &pair.cert),
-                            "{:?}: {name} leaked",
-                            self.owner
-                        );
-                        assert!(
-                            !contains(&bytes, &pair.key),
-                            "{:?}: key of {name} leaked",
-                            self.owner
-                        );
-                    }
-                }
-            }
-
-            fn assert_ref_not_permitted(&self, conditions: &[Condition]) {
-                let condition = |type_: &str| conditions.iter().find(|c| c.type_ == type_).unwrap();
-                assert_eq!(condition("ResolvedRefs").status, "False");
-                assert_eq!(condition("ResolvedRefs").reason, "RefNotPermitted");
-                assert_eq!(condition("Programmed").status, "False");
-                assert!(self.stored_refs().is_empty(), "{:?}", self.owner);
-            }
+        fn fixture(owner: Owner) -> Fixture {
+            Fixture::new(owner, 8443, pair(), pair())
         }
 
         fn check_revocation(owner: Owner, secondary: bool) {
-            let f = Fixture::new(owner);
-            f.store.service_port_map.insert(f.auth_service(), AUTH_PORT);
+            let f = fixture(owner);
+            f.add_auth_service(([10, 0, 0, 1], 9001).into());
             f.grant_c_to(owner.kind(), owner.namespace());
             f.reconcile(secondary);
             f.assert_serves_c(false);
 
-            f.store.service_port_map.remove(&f.auth_service());
+            f.remove_auth_service();
             f.reconcile(secondary);
             assert_eq!(f.stored_refs()[0], ("certs".into(), "cert-c".into()));
             f.assert_serves_c(true);
@@ -13021,7 +12768,12 @@ mod tests {
         #[test]
         fn one_compilation_reads_each_certificate_once() {
             let store = empty_store();
-            let first = insert_pair(&store, "infra", "cert");
+            let insert = || {
+                let pair = pair();
+                insert_pair(&store, key("infra", "cert"), &pair);
+                pair
+            };
+            let first = insert();
             let listener = ListenerState {
                 tls_cert_refs: vec![("infra".into(), "cert".into())],
                 ..make_listener_on_port("https", None, 443)
@@ -13030,7 +12782,7 @@ mod tests {
             let mut get = || certs.get("Gateway", "infra", &listener).pair().unwrap();
             assert!(get().key_pem == first.key);
 
-            let second = insert_pair(&store, "infra", "cert");
+            let second = insert();
             assert!(get().cert_pem == first.cert && get().key_pem == first.key);
             let next = ListenerCerts::new(&store).get("Gateway", "infra", &listener);
             assert!(next.pair().unwrap().key_pem == second.key);
@@ -13039,7 +12791,7 @@ mod tests {
         #[test]
         fn never_granted_certificate_is_not_compiled() {
             for owner in Owner::ALL {
-                let f = Fixture::new(owner);
+                let f = fixture(owner);
                 let conditions = f.reconcile(false);
                 f.assert_ref_not_permitted(&conditions);
                 f.assert_denies_without_certificate();
@@ -13062,7 +12814,7 @@ mod tests {
 
         #[test]
         fn grant_to_parent_gateway_does_not_authorize_listener_set() {
-            let f = Fixture::new(Owner::ListenerSet);
+            let f = fixture(Owner::ListenerSet);
             f.grant_c_to("Gateway", "infra");
             let conditions = f.reconcile(false);
             f.assert_ref_not_permitted(&conditions);
@@ -13080,7 +12832,7 @@ mod tests {
 
         #[test]
         fn tls_route_loses_certificate_when_grant_is_revoked() {
-            let f = Fixture::new(Owner::Gateway);
+            let f = fixture(Owner::Gateway);
             f.grant_c_to("Gateway", "infra");
             let listeners = [serde_json::from_value(json!({
                 "name": "tls",

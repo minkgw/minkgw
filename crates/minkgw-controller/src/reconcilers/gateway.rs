@@ -628,7 +628,7 @@ pub(crate) fn resolve_gateway_tls_with_policy(
 }
 
 /// Returns None if the GatewayClass is not accepted (Gateway should be rejected).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::too_many_arguments)] // mirrors the Gateway spec fields it evaluates
 pub(crate) fn evaluate_gateway(
     name: &str,

@@ -2296,6 +2296,7 @@ dependencies = [
  "hyper-util",
  "log",
  "mimalloc",
+ "minkgw-controller",
  "minkgw-dataplane-core",
  "minkgw-model-check",
  "minkgw-types",

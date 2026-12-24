@@ -1931,10 +1931,10 @@ impl ConfigStream for tonic::Streaming<minkgw_types::CompiledConfig> {
 }
 
 /// How this data plane introduces itself to the controller.
-pub(crate) struct NodeIdentity {
-    pub(crate) node_id: String,
-    pub(crate) gateway_namespace: String,
-    pub(crate) gateway_name: String,
+pub struct NodeIdentity {
+    pub node_id: String,
+    pub gateway_namespace: String,
+    pub gateway_name: String,
 }
 
 /// Main entry point for the gRPC config receiver loop.
@@ -1958,13 +1958,34 @@ pub async fn config_stream_loop(
         gateway_namespace,
         gateway_name,
     };
-    receive_configs(
-        async || connect(&controller_addr).await,
+    stream_configs(
+        || grpc_client_endpoint(&controller_addr),
         &controller_addr,
         &node,
         &state,
         &readiness,
         &metrics,
+    )
+    .await;
+}
+
+/// Receive the configs for `node` for ever. `endpoint` is asked for the
+/// controller before each connection, `controller_addr` is for the log.
+pub async fn stream_configs(
+    endpoint: impl Fn() -> Result<tonic::transport::Endpoint, BoxError>,
+    controller_addr: &str,
+    node: &NodeIdentity,
+    state: &Arc<ProxyState>,
+    readiness: &Readiness,
+    metrics: &crate::metrics::ProxyMetrics,
+) {
+    receive_configs(
+        async || connect(endpoint()?).await,
+        controller_addr,
+        node,
+        state,
+        readiness,
+        metrics,
     )
     .await;
 }
@@ -2119,8 +2140,7 @@ pub fn grpc_client_endpoint(
     Ok(endpoint)
 }
 
-async fn connect(controller_addr: &str) -> Result<GrpcClient, BoxError> {
-    let endpoint = grpc_client_endpoint(controller_addr)?;
+async fn connect(endpoint: tonic::transport::Endpoint) -> Result<GrpcClient, BoxError> {
     Ok(GrpcClient::connect(endpoint)
         .await?
         .max_decoding_message_size(64 * 1024 * 1024)) // 64MB — compiled config can include TLS certs

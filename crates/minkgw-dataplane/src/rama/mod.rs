@@ -12,6 +12,8 @@ mod drain_tests;
 mod ext_authz_tests;
 #[cfg(test)]
 mod frontend_tls_tests;
+#[cfg(test)]
+mod grant_tests;
 mod health;
 mod proxy;
 #[cfg(test)]

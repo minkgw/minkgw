@@ -36,7 +36,7 @@ use super::proxy::{ProxyService, ext_authz_test_metrics};
 use super::serve::handoff_loop;
 use super::tls::PortTlsAcceptor;
 
-const IN_TIME: Duration = Duration::from_secs(4);
+pub(super) const IN_TIME: Duration = Duration::from_secs(4);
 
 /// A CA and one leaf it signed for `name`, all PEM.
 pub(super) struct Issued {
@@ -65,7 +65,7 @@ pub(super) fn issue(name: &str, usage: rcgen::ExtendedKeyUsagePurpose) -> Issued
     }
 }
 
-fn server_cert(name: &str) -> Issued {
+pub(super) fn server_cert(name: &str) -> Issued {
     issue(name, rcgen::ExtendedKeyUsagePurpose::ServerAuth)
 }
 
@@ -162,7 +162,7 @@ fn config(listeners: Vec<Listener>, backend: SocketAddr) -> CompiledConfig {
 }
 
 /// Answers every request with `200` and a body of `name`; counts requests.
-async fn backend(name: &'static str) -> (SocketAddr, Arc<AtomicUsize>) {
+pub(super) async fn backend(name: &'static str) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -190,7 +190,7 @@ async fn backend(name: &'static str) -> (SocketAddr, Arc<AtomicUsize>) {
 }
 
 /// A port nothing listens on, below the range outgoing connections use.
-async fn free_port() -> u16 {
+pub(super) async fn free_port() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(21_000);
     loop {
         let port = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -204,7 +204,7 @@ async fn free_port() -> u16 {
 }
 
 /// A client that trusts `trust` and presents `identity`, if any.
-fn client(trust: &[&str], identity: Option<&Issued>) -> Arc<rustls::ClientConfig> {
+pub(super) fn client(trust: &[&str], identity: Option<&Issued>) -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     for cert in trust.iter().flat_map(|pem| certs(pem)) {
         roots.add(cert).unwrap();
@@ -224,7 +224,7 @@ fn client(trust: &[&str], identity: Option<&Issued>) -> Arc<rustls::ClientConfig
     })
 }
 
-async fn handshake(
+pub(super) async fn handshake(
     tcp: TcpStream,
     client: &Arc<rustls::ClientConfig>,
     sni: &str,
@@ -236,7 +236,7 @@ async fn handshake(
 }
 
 /// One request for `host`; the response, or how the connection failed.
-async fn request(
+pub(super) async fn request(
     stream: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin),
     host: &str,
 ) -> std::io::Result<String> {
@@ -288,10 +288,10 @@ impl Drop for ListenerManager {
 }
 
 /// The data plane under test.
-struct Proxy {
+pub(super) struct Proxy {
     /// PEM of what ports without a certificate present.
-    bootstrap_cert: String,
-    state: Arc<ProxyState>,
+    pub(super) bootstrap_cert: String,
+    pub(super) state: Arc<ProxyState>,
     /// HTTPS sockets the listener manager handed off, held here.
     handed_off: mpsc::Receiver<std::net::TcpStream>,
     /// The queue the TLS acceptor reads.
@@ -301,7 +301,7 @@ struct Proxy {
 }
 
 impl Proxy {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let (bootstrap_cert, key) = generate_self_signed_cert().unwrap();
         let tls = Arc::new(PortServerConfigs::new(
             load_certified_key_from_pem(&bootstrap_cert, &key).unwrap(),
@@ -355,7 +355,7 @@ impl Proxy {
     }
 
     /// Connect to `port` once the listener manager has bound it.
-    async fn connect(&self, port: u16) -> TcpStream {
+    pub(super) async fn connect(&self, port: u16) -> TcpStream {
         tokio::time::timeout(IN_TIME, async {
             loop {
                 if let Ok(tcp) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
@@ -378,7 +378,7 @@ impl Proxy {
 
     /// Finish the TLS handshake on `tcp`, passing its socket straight through
     /// the hand-off queue. A server that never answers fails the test.
-    async fn handshake(
+    pub(super) async fn handshake(
         &mut self,
         tcp: TcpStream,
         client: &Arc<rustls::ClientConfig>,
@@ -419,7 +419,7 @@ impl Proxy {
     }
 }
 
-fn assert_ok(response: std::io::Result<String>, what: &str) {
+pub(super) fn assert_ok(response: std::io::Result<String>, what: &str) {
     let response = response.unwrap_or_else(|e| panic!("{what}: {e}"));
     assert!(response.starts_with("HTTP/1.1 200"), "{what}: {response}");
 }
