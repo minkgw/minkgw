@@ -108,8 +108,21 @@ impl IdleDeadline {
     ) -> std::io::Result<T> {
         use std::task::Poll;
 
+        let timed_out = || {
+            Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "L4 session idle timeout",
+            )))
+        };
         let mut op = std::pin::pin!(op);
+        let mut waited = false;
         std::future::poll_fn(|cx| {
+            // This task may wake late. An operation that has become ready after
+            // the deadline must not restart the session.
+            if waited && tokio::time::Instant::now() >= self.get() {
+                return timed_out();
+            }
+            waited = true;
             if let Poll::Ready(done) = op.as_mut().poll(cx) {
                 return Poll::Ready(done);
             }
@@ -124,10 +137,7 @@ impl IdleDeadline {
                     _ => deadline,
                 };
                 if tokio::time::Instant::now() >= deadline {
-                    return Poll::Ready(Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "L4 session idle timeout",
-                    )));
+                    return timed_out();
                 }
                 timer.as_mut().reset(deadline);
             }

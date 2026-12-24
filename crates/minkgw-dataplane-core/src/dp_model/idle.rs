@@ -79,6 +79,8 @@ struct EndKey {
     window: usize,
     buffered: usize,
     received: String,
+    /// Bytes the other end has sent that this one has not received.
+    owed: usize,
     shutting_down: bool,
     shut: bool,
 }
@@ -104,7 +106,7 @@ impl IdleKey {
 
     pub(super) fn is_stalled_write(&self) -> bool {
         self.ended == Some(Err(io::ErrorKind::TimedOut))
-            && self.ends.iter().any(|end| end.window == 0)
+            && self.ends.iter().any(|end| end.window == 0 && end.owed > 0)
             && self.ends.iter().all(|end| !end.shutting_down)
     }
 }
@@ -214,6 +216,10 @@ impl IdleHarness {
                     eof_read: wire.eof_read,
                     window: wire.window,
                     buffered: wire.buffered.len(),
+                    owed: self
+                        .sent_by(end.other())
+                        .len()
+                        .saturating_sub(wire.received.len()),
                     received: String::from_utf8_lossy(&wire.received).into_owned(),
                     shutting_down: wire.shutting_down,
                     shut: wire.shut,

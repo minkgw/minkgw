@@ -90,7 +90,8 @@ How it works now:
 - `IdleDeadline` in `l4_proxy.rs` is shared by both directions. Bytes read count
   as activity, and so does each partial write. EOF, a flush and a shutdown do
   not, so a TLS client has one idle timeout to take what rustls has buffered.
-  That is one chunk, up to 16 KiB, because every chunk is flushed. A direction's timer moves only when it fires.
+  That is one chunk, up to 16 KiB, because every chunk is flushed. A direction's timer moves only when it fires. When a session
+  wakes late, the deadline wins over an operation that has become ready.
 - `request.time` in an auth check is supplied by the adapter, through
   `AuthCheckInput::time`.
 
