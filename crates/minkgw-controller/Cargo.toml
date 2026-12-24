@@ -33,6 +33,7 @@ x509-parser = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+minkgw-dataplane-core = { path = "../minkgw-dataplane-core" }
 minkgw-model-check = { path = "../minkgw-model-check" }
 tokio = { workspace = true, features = ["test-util"] }
 http = { workspace = true }

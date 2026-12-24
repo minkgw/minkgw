@@ -305,14 +305,14 @@ impl ListenerCert {
 /// Server certificates resolved in one compilation. A listener and its
 /// TLSRoute entries share a single read of the Secret, so a rotation during the
 /// compilation cannot give them different revisions.
-struct ListenerCerts<'a> {
+pub(crate) struct ListenerCerts<'a> {
     store: &'a ConfigStore,
     /// By owner kind, owner namespace and Secret.
     resolved: HashMap<(&'static str, String, NamespacedName), ListenerCert>,
 }
 
 impl<'a> ListenerCerts<'a> {
-    fn new(store: &'a ConfigStore) -> Self {
+    pub(crate) fn new(store: &'a ConfigStore) -> Self {
         Self {
             store,
             resolved: HashMap::new(),
@@ -362,6 +362,64 @@ impl<'a> ListenerCerts<'a> {
             })
             .clone()
     }
+}
+
+/// The entry of `route` on `listener`, which belongs to the `owner` kind and
+/// namespace and is served by `gateway`. None if they have no hostname in common.
+pub(crate) fn compile_tls_route_entry(
+    route: &TLSRouteState,
+    listener: &crate::store::ListenerState,
+    (owner_kind, owner_namespace): (&'static str, &str),
+    gateway: &NamespacedName,
+    section_name: Option<&str>,
+    certs: &mut ListenerCerts<'_>,
+) -> Option<TlsPassthroughRoute> {
+    // Effective hostnames strictly for THIS listener.
+    let effective_pairs = compute_effective_hostnames_with_source(
+        std::slice::from_ref(&listener.hostname),
+        &route.hostnames,
+    );
+    if effective_pairs.is_empty() {
+        return None;
+    }
+    let (sni_hostnames, route_hostnames) = effective_pairs.into_iter().unzip();
+
+    let tls_mode = listener.tls_mode.as_deref().unwrap_or("Passthrough");
+    // For Terminate mode, resolve cert data from the listener's certificateRef Secret
+    let tls_cert_blocked = tls_mode == "Terminate" && listener.tls_cert_blocked;
+    let (cert_pem, key_pem) = if tls_mode == "Terminate" && !tls_cert_blocked {
+        certs
+            .get(owner_kind, owner_namespace, listener)
+            .pair()
+            .map(|cert| (cert.cert_pem, cert.key_pem))
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    // Without a backend the SNI is still registered, so the mux rejects instead
+    // of forwarding to the HTTPS service.
+    let (backend_namespace, backend_service, backend_port) = route
+        .backend_refs
+        .first()
+        .map(|b| (b.namespace.clone(), b.name.clone(), b.port.into()))
+        .unwrap_or_default();
+
+    Some(TlsPassthroughRoute {
+        sni_hostnames,
+        route_hostnames,
+        backend_service,
+        backend_port,
+        listener_name: section_name.unwrap_or(&listener.name).to_string(),
+        listener_hostname: listener.hostname.clone().unwrap_or_default(),
+        tls_mode: tls_mode.to_string(),
+        cert_pem,
+        key_pem,
+        listener_port: listener.port.into(),
+        gateway_namespace: gateway.namespace.clone(),
+        gateway_name: gateway.name.clone(),
+        backend_namespace,
+        tls_cert_blocked,
+    })
 }
 
 /// Backend client certificates (`spec.tls.backend.clientCertificateRef`), one
@@ -1353,7 +1411,7 @@ fn compile_parents(
     // hostname intersections and emit one entry per attachment.
     let mut tls_passthrough_routes = Vec::new();
     for (_key, tr) in &tls_routes {
-        let mut seen_listeners: std::collections::HashSet<(String, String, String)> =
+        let mut seen_listeners: std::collections::HashSet<(NamespacedName, String)> =
             std::collections::HashSet::new();
         let route_ns_labels = store.cached_namespace_labels(&tr.namespace);
 
@@ -1377,92 +1435,27 @@ fn compile_parents(
                     &tr.hostnames,
                 )
             }) {
-                // Compute effective hostnames strictly for THIS listener.
-                let effective_pairs = compute_effective_hostnames_with_source(
-                    std::slice::from_ref(&listener.hostname),
-                    &tr.hostnames,
-                );
-                if effective_pairs.is_empty() {
+                let Some(entry) = compile_tls_route_entry(
+                    tr,
+                    listener,
+                    ("Gateway", &gw.namespace),
+                    &gw_key,
+                    parent_ref.section_name.as_deref(),
+                    &mut listener_certs,
+                ) else {
                     continue;
-                }
-
-                if !seen_listeners.insert((
-                    parent_ref.gateway_namespace.clone(),
-                    parent_ref.gateway_name.clone(),
-                    listener.name.clone(),
-                )) {
-                    continue;
-                }
-
-                let listener_name = parent_ref
-                    .section_name
-                    .clone()
-                    .unwrap_or_else(|| listener.name.clone());
-                let listener_hostname = listener.hostname.clone().unwrap_or_default();
-                let listener_port = listener.port as u32;
-                let tls_mode = listener
-                    .tls_mode
-                    .clone()
-                    .unwrap_or_else(|| "Passthrough".to_string());
-
-                // For Terminate mode, resolve cert data from the listener's certificateRef Secret
-                let tls_cert_blocked = tls_mode == "Terminate" && listener.tls_cert_blocked;
-                let (cert_pem, key_pem) = if tls_mode == "Terminate" && !tls_cert_blocked {
-                    listener_certs
-                        .get("Gateway", &gw.namespace, listener)
-                        .pair()
-                        .map(|cert| (cert.cert_pem, cert.key_pem))
-                        .unwrap_or_default()
-                } else {
-                    (String::new(), String::new())
                 };
-
-                let (effective_hostnames, effective_route_hostnames): (Vec<String>, Vec<String>) =
-                    effective_pairs.into_iter().unzip();
-
+                if !seen_listeners.insert((gw_key.clone(), listener.name.clone())) {
+                    continue;
+                }
                 if let Some(backend) = tr.backend_refs.first() {
                     backend_keys.insert(ServiceKey {
                         namespace: backend.namespace.clone(),
                         name: backend.name.clone(),
                         port: backend.port,
                     });
-
-                    tls_passthrough_routes.push(TlsPassthroughRoute {
-                        sni_hostnames: effective_hostnames,
-                        route_hostnames: effective_route_hostnames,
-                        backend_service: backend.name.clone(),
-                        backend_port: backend.port as u32,
-                        listener_name,
-                        listener_hostname,
-                        tls_mode,
-                        cert_pem,
-                        key_pem,
-                        listener_port,
-                        gateway_namespace: parent_ref.gateway_namespace.clone(),
-                        gateway_name: parent_ref.gateway_name.clone(),
-                        backend_namespace: backend.namespace.clone(),
-                        tls_cert_blocked,
-                    });
-                } else {
-                    // No backend but route has effective hostnames — register SNI so the
-                    // mux rejects instead of forwarding to the HTTPS service
-                    tls_passthrough_routes.push(TlsPassthroughRoute {
-                        sni_hostnames: effective_hostnames,
-                        route_hostnames: effective_route_hostnames,
-                        backend_service: String::new(),
-                        backend_port: 0,
-                        listener_name,
-                        listener_hostname,
-                        tls_mode,
-                        cert_pem,
-                        key_pem,
-                        listener_port,
-                        gateway_namespace: parent_ref.gateway_namespace.clone(),
-                        gateway_name: parent_ref.gateway_name.clone(),
-                        backend_namespace: String::new(),
-                        tls_cert_blocked,
-                    });
                 }
+                tls_passthrough_routes.push(entry);
             }
         }
     }

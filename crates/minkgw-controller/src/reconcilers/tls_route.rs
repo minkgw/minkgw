@@ -2341,4 +2341,117 @@ mod tests {
             "gw-a"
         );
     }
+
+    /// MIP-0004 section 4.2: today a TLSRoute cannot attach to a ListenerSet,
+    /// not even in the same namespace. Support for it must replace this test with
+    /// an end-to-end ListenerSet rotation trace (section 8).
+    #[test]
+    fn a_tls_route_does_not_bind_to_a_healthy_listener_set() {
+        use crate::compiler::{compile_config, scope_config};
+        use crate::reconcilers::{gateway, listener_set};
+        use serde_json::json;
+
+        let key = |namespace: &str, name: &str| NamespacedName {
+            namespace: namespace.into(),
+            name: name.into(),
+        };
+        let store = ConfigStore::new();
+        store.gateway_classes.insert(
+            "minkgw".into(),
+            crate::store::GatewayClassState {
+                accepted: true,
+                ..Default::default()
+            },
+        );
+        for namespace in ["infra", "apps"] {
+            store.secrets.insert(
+                key(namespace, "cert"),
+                crate::test_support::server_pair_secret(),
+            );
+        }
+        let service = crate::store::ServiceKey {
+            namespace: "apps".into(),
+            name: "backend".into(),
+            port: 9443,
+        };
+        store.service_port_map.insert(service, 9443);
+        let listener = |name: &str, port: u16, hostname: &str| {
+            json!({
+                "name": name, "port": port, "protocol": "TLS", "hostname": hostname,
+                "tls": { "mode": "Terminate", "certificateRefs": [{ "name": "cert" }] },
+                "allowedRoutes": { "namespaces": { "from": "All" } },
+            })
+        };
+        let (gw, _, _) = gateway::evaluate_gateway(
+            "gw",
+            "infra",
+            1,
+            "minkgw",
+            &[serde_json::from_value(listener("gw-tls", 8443, "gw.example.com")).unwrap()],
+            &crate::store::GatewayTlsState::default(),
+            Some("All".into()),
+            vec![],
+            &store,
+        );
+        store.gateways.insert(key("infra", "gw"), gw);
+        let ls = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "ListenerSet",
+            "metadata": { "name": "ls", "namespace": "apps", "generation": 1 },
+            "spec": {
+                "parentRef": { "name": "gw", "namespace": "infra" },
+                "listeners": [listener("ls-tls", 8444, "ls.example.com")],
+            },
+        }))
+        .unwrap();
+        let (ls, top, per_listener) =
+            listener_set::evaluate_listener_set(&ls, &store, &Default::default());
+        assert!(
+            top.iter()
+                .any(|c| c.type_ == "Accepted" && c.status == "True")
+        );
+        for type_ in ["Accepted", "ResolvedRefs"] {
+            let healthy = |c: &k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition| {
+                c.type_ == type_ && c.status == "True"
+            };
+            assert!(per_listener[0].1.iter().any(healthy), "{type_}");
+        }
+        store.listener_sets.insert(key("apps", "ls"), ls);
+
+        let attach = |kind: &str, namespace: &str, name: &str, hostname: &str| {
+            let route = make_tls_route(
+                "route",
+                "apps",
+                vec![ParentReference {
+                    kind: Some(kind.into()),
+                    namespace: Some(namespace.into()),
+                    name: name.into(),
+                    ..Default::default()
+                }],
+                vec![hostname.into()],
+                vec![TLSBackendRef {
+                    name: "backend".into(),
+                    port: Some(9443),
+                    ..Default::default()
+                }],
+            );
+            reconcile_tls_route_inner(&route, &store).unwrap();
+            let bound = store
+                .tls_routes
+                .get(&key("apps", "route"))
+                .map_or(0, |route| route.parent_refs.len());
+            let slice = scope_config(&compile_config(&store), "infra", "gw");
+            let listeners = slice.listeners.iter();
+            let mut names: Vec<_> = listeners.map(|l| l.name.clone()).collect();
+            names.sort_unstable();
+            assert_eq!(names, ["gw-tls", "ls-tls"], "both listeners are served");
+            (bound, slice.tls_passthrough_routes.len())
+        };
+        // The same route is valid on a listener of the Gateway.
+        assert_eq!(attach("Gateway", "infra", "gw", "gw.example.com"), (1, 1));
+        assert_eq!(
+            attach("ListenerSet", "apps", "ls", "ls.example.com"),
+            (0, 0)
+        );
+    }
 }

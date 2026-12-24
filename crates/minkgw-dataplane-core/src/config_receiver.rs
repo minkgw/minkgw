@@ -1887,7 +1887,8 @@ type GrpcClient =
     >;
 
 /// The controller's RPCs as the receiver uses them, so tests can script them.
-pub(crate) trait ConfigTransport {
+#[allow(async_fn_in_trait)] // The receiver polls its stream on its own task.
+pub trait ConfigTransport {
     type Stream: ConfigStream;
 
     async fn open_stream(
@@ -1902,7 +1903,8 @@ pub(crate) trait ConfigTransport {
 }
 
 /// The configs of one stream; `None` once the controller ends it.
-pub(crate) trait ConfigStream {
+#[allow(async_fn_in_trait)] // As for `ConfigTransport`.
+pub trait ConfigStream {
     async fn next_config(&mut self) -> Result<Option<minkgw_types::CompiledConfig>, tonic::Status>;
 }
 
@@ -1931,10 +1933,10 @@ impl ConfigStream for tonic::Streaming<minkgw_types::CompiledConfig> {
 }
 
 /// How this data plane introduces itself to the controller.
-pub(crate) struct NodeIdentity {
-    pub(crate) node_id: String,
-    pub(crate) gateway_namespace: String,
-    pub(crate) gateway_name: String,
+pub struct NodeIdentity {
+    pub node_id: String,
+    pub gateway_namespace: String,
+    pub gateway_name: String,
 }
 
 /// Main entry point for the gRPC config receiver loop.
@@ -1972,7 +1974,7 @@ pub async fn config_stream_loop(
 /// Stream configs for ever over the transports that `connect` returns.
 /// Reconnects with exponential backoff (1s to 5s cap) on error.
 /// Resets backoff on clean stream termination.
-pub(crate) async fn receive_configs<T: ConfigTransport>(
+pub async fn receive_configs<T: ConfigTransport>(
     mut connect: impl AsyncFnMut() -> Result<T, BoxError>,
     controller_addr: &str,
     node: &NodeIdentity,
@@ -7014,6 +7016,213 @@ mod tests {
                 evaluate_tls_crypto_policy_support(&unsupported),
                 TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(_)
             ));
+        }
+    }
+
+    /// MIP-0004 "TLSRoute rotation trace", at the ACK: A terminates TLS for a
+    /// TLSRoute and its pair is malformed on the wire. The config is reported all
+    /// the same, and by then A rejects and B, on HTTPS, serves its rotated
+    /// certificate. An update of B's endpoint leaves A rejecting, and a repair
+    /// brings it back. Each fault follows a healthy config and is the first one of
+    /// a cold pod. What the controller really sends, with A's pair withheld, is
+    /// replayed in the controller's `tls_route_rotation_tests.rs`.
+    #[tokio::test]
+    async fn test_a_terminate_listener_with_a_malformed_pair_rejects_at_the_ack() {
+        use crate::l4_proxy::{L4Config, MuxDecision, TlsMode, sni_mux_decision_for_port};
+        use crate::tls::{pair_loads, port_config_tests as pairs};
+        use std::collections::VecDeque;
+        use std::sync::atomic::Ordering;
+
+        /// What was installed when a report arrived.
+        struct Seen {
+            fingerprint: u64,
+            l4: Arc<L4Config>,
+            https: Arc<rustls::ServerConfig>,
+            endpoint: std::net::SocketAddr,
+            pair_loads: usize,
+            configured: bool,
+        }
+        struct Controller<'a> {
+            configs: VecDeque<CompiledConfig>,
+            state: &'a ProxyState,
+            readiness: &'a Readiness,
+            seen: Vec<Seen>,
+        }
+        struct Configs(VecDeque<CompiledConfig>);
+        impl ConfigStream for Configs {
+            async fn next_config(&mut self) -> Result<Option<CompiledConfig>, tonic::Status> {
+                Ok(self.0.pop_front())
+            }
+        }
+        impl ConfigTransport for Controller<'_> {
+            type Stream = Configs;
+
+            async fn open_stream(&mut self, _: ConfigRequest) -> Result<Configs, tonic::Status> {
+                Ok(Configs(std::mem::take(&mut self.configs)))
+            }
+
+            async fn send_report(&mut self, report: AppliedReport) -> Result<(), tonic::Status> {
+                let backend = (Arc::from("apps"), Arc::from("web"), 80);
+                let pool = &self.state.snapshot.load().namespaced_lbs[&backend];
+                self.seen.push(Seen {
+                    fingerprint: report.fingerprint,
+                    l4: self.state.l4_config.load_full(),
+                    https: self.state.frontend_tls.config_for_port(443).unwrap(),
+                    endpoint: pool.select().unwrap(),
+                    pair_loads: pair_loads(),
+                    configured: self.readiness.config_received.load(Ordering::SeqCst),
+                });
+                Ok(())
+            }
+        }
+
+        let (_, cert, key) = pairs::ca_signed_pair("a.test", false);
+        let b = pairs::ca_signed_pair("localhost", false);
+        let rotated = pairs::ca_signed_pair("localhost", false);
+        let slice = |fingerprint,
+                     (cert_pem, key_pem): (&str, &str),
+                     (_, b_cert, b_key): &(String, String, String),
+                     endpoint: &str,
+                     a_first: bool| {
+            let mut listeners = vec![
+                Listener {
+                    protocol: "TLS".to_string(),
+                    hostname: "a.test".to_string(),
+                    tls_cert_ref: None,
+                    ..https_listener("a", 8443, None)
+                },
+                Listener {
+                    hostname: "localhost".to_string(),
+                    tls_cert_ref: Some(TlsCertRef {
+                        cert_pem: b_cert.clone(),
+                        key_pem: b_key.clone(),
+                    }),
+                    ..https_listener("b", 443, None)
+                },
+            ];
+            if !a_first {
+                listeners.reverse();
+            }
+            CompiledConfig {
+                version: fingerprint,
+                fingerprint,
+                schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+                listeners,
+                tls_passthrough_routes: vec![TlsPassthroughRoute {
+                    sni_hostnames: vec!["a.test".to_string()],
+                    listener_name: "a".to_string(),
+                    listener_hostname: "a.test".to_string(),
+                    listener_port: 8443,
+                    tls_mode: "Terminate".to_string(),
+                    backend_namespace: "apps".to_string(),
+                    backend_service: "tcp".to_string(),
+                    backend_port: 9000,
+                    cert_pem: cert_pem.to_string(),
+                    key_pem: key_pem.to_string(),
+                    ..Default::default()
+                }],
+                backends: vec![BackendGroup {
+                    service_namespace: "apps".to_string(),
+                    service_name: "web".to_string(),
+                    port: 80,
+                    endpoints: vec![BackendEndpoint {
+                        address: endpoint.to_string(),
+                        port: 80,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        };
+
+        let faults = pairs::malformed_pairs(&cert, &key);
+        for (n, (fault, bad_cert, bad_key)) in (1u64..).zip(faults) {
+            for (a_first, warm) in [(true, false), (false, false), (true, true), (false, true)] {
+                let case = format!("{fault}, A first: {a_first}, warm: {warm}");
+                let (good, bad) = ((&*cert, &*key), (&*bad_cert, &*bad_key));
+                let mut configs = VecDeque::from([
+                    slice(10 * n + 2, bad, &rotated, "10.0.0.1", a_first),
+                    slice(10 * n + 3, bad, &rotated, "10.0.0.2", a_first),
+                    slice(10 * n + 4, good, &rotated, "10.0.0.2", a_first),
+                ]);
+                if warm {
+                    configs.push_front(slice(10 * n + 1, good, &b, "10.0.0.1", a_first));
+                }
+                let sent: Vec<_> = configs.iter().map(|c| c.fingerprint).collect();
+
+                let state = Arc::new(empty_proxy_state());
+                let readiness = Readiness::default();
+                let mut controller = Controller {
+                    configs,
+                    state: &state,
+                    readiness: &readiness,
+                    seen: Vec::new(),
+                };
+                let before = pair_loads();
+                stream_from_client(
+                    &mut controller,
+                    "controller",
+                    "dp",
+                    "ns",
+                    "gw",
+                    &state,
+                    &readiness,
+                    crate::metrics::shared_metrics(),
+                    &mut AppliedConfig::default(),
+                )
+                .await
+                .unwrap();
+                assert!(readiness.config_received.load(Ordering::SeqCst), "{case}");
+
+                let seen = controller.seen;
+                let reported: Vec<_> = seen.iter().map(|s| s.fingerprint).collect();
+                assert_eq!(reported, sent, "{case}: every config is acknowledged");
+                let mut loads = before;
+                for (i, seen) in seen.iter().enumerate() {
+                    let step = seen.fingerprint % 10;
+                    let case = format!("{case}, step {step}");
+                    assert_eq!(
+                        seen.configured,
+                        i > 0,
+                        "{case}: the gate opens after the ACK"
+                    );
+                    let endpoint = if step > 2 {
+                        "10.0.0.2:80"
+                    } else {
+                        "10.0.0.1:80"
+                    };
+                    assert_eq!(seen.endpoint, endpoint.parse().unwrap(), "{case}");
+
+                    // A's pair is loaded every time, B's when it changes.
+                    let b_changes = step == 1 || step == 2;
+                    let expected = 1 + usize::from(b_changes);
+                    assert_eq!(seen.pair_loads - loads, expected, "{case}");
+                    loads = seen.pair_loads;
+
+                    let [a] = seen.l4.tls_listeners.as_slice() else {
+                        panic!("{case}: one TLS listener");
+                    };
+                    assert_eq!(a.tls_mode, TlsMode::Terminate, "{case}");
+                    assert_eq!(a.routes["a.test"].service, "tcp", "{case}");
+                    let healthy = matches!(step, 1 | 4);
+                    assert_eq!(a.cert.is_some(), healthy, "{case}");
+                    match sni_mux_decision_for_port(&seen.l4, Some("a.test"), 8443) {
+                        MuxDecision::TlsTerminate { service, .. } if healthy => {
+                            assert_eq!(service, "tcp", "{case}");
+                        }
+                        MuxDecision::Reject if !healthy => {}
+                        other => panic!("{case}: {other:?}"),
+                    }
+
+                    let (ca, ..) = if step == 1 { &b } else { &rotated };
+                    let (ca, https) = (ca.clone(), Arc::clone(&seen.https));
+                    // The helper runs a runtime of its own.
+                    let served = tokio::task::spawn_blocking(move || {
+                        pairs::handshake(https, &ca, None).is_ok()
+                    });
+                    assert!(served.await.unwrap(), "{case}: B's current certificate");
+                }
+            }
         }
     }
 

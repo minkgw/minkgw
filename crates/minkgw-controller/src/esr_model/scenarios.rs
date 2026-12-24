@@ -2772,10 +2772,25 @@ fn listener_set_tls_objects() -> Vec<(super::api_server::ObjKey, Value)> {
     ]
 }
 
+/// A data plane before its first config.
+fn empty_data_plane() -> minkgw_dataplane_core::config_receiver::ProxyState {
+    let tls = minkgw_dataplane_core::tls::PortServerConfigs::with_bootstrap_cert().unwrap();
+    minkgw_dataplane_core::config_receiver::ProxyState {
+        snapshot: Default::default(),
+        lbs: Default::default(),
+        l4_config: Default::default(),
+        frontend_tls: Arc::new(tls),
+    }
+}
+
 /// Drives one Secret change at a time through the scheduler and the production
 /// ListenerSet trigger (MIP-0004 section 4.2, "ListenerSet status on Secret
 /// changes").
 struct ListenerSetTls {
+    /// Of the listeners, which all terminate TLS.
+    protocol: &'static str,
+    /// The data plane that installs every slice.
+    warm: minkgw_dataplane_core::config_receiver::ProxyState,
     h: Harness,
     sim: Sim,
 }
@@ -2783,7 +2798,7 @@ struct ListenerSetTls {
 impl ListenerSetTls {
     const OWNERS: [&'static str; 2] = ["apps", super::world::LS_CERT_NAMESPACE];
 
-    fn new(with_secret: bool) -> Self {
+    fn new(protocol: &'static str, with_secret: bool) -> Self {
         use super::world::{
             LS_CERT_NAMESPACE, https_listener_set_object, https_ls_key, in_namespace,
             ls_tls_secret_key, tls_secret_object,
@@ -2805,8 +2820,18 @@ impl ListenerSetTls {
                 in_namespace(tls_secret_object(true), LS_CERT_NAMESPACE),
             ));
         }
+        for (key, object) in &mut objects {
+            if key.0 == "listenersets" {
+                object["spec"]["listeners"][0]["protocol"] = json!(protocol);
+            }
+        }
         let sim = settled_world_in(&h, World::listener_set_tls_secret(), &objects, 10);
-        let mut this = Self { h, sim };
+        let mut this = Self {
+            protocol,
+            warm: empty_data_plane(),
+            h,
+            sim,
+        };
         this.ack_slice();
         this.sim.run_to_rest(&this.h);
         this
@@ -2839,7 +2864,7 @@ impl ListenerSetTls {
         let mut served: Vec<_> = slice
             .listeners
             .iter()
-            .filter(|l| l.protocol == "HTTPS")
+            .filter(|l| l.protocol == self.protocol)
             .map(|l| {
                 let valid = l.tls_cert_ref.as_ref().is_some_and(|c| {
                     c.cert_pem == crate::reconcilers::gateway::tests::TEST_CERT_PEM
@@ -2848,14 +2873,125 @@ impl ListenerSetTls {
                 assert_eq!(valid, l.tls_cert_ref.is_some(), "only the valid pair");
                 assert_eq!(
                     l.tls_cert_blocked,
-                    !valid && secret_exists,
-                    "a Secret without a valid pair denies the hostname, a missing one does not"
+                    self.protocol == "HTTPS" && !valid && secret_exists,
+                    "a Secret without a valid pair denies an HTTPS hostname, a missing one does not"
                 );
                 (l.hostname.clone(), valid)
             })
             .collect();
         served.sort();
+        if self.protocol == "TLS" {
+            self.replay_terminating_listeners(slice, &served);
+        }
         served
+    }
+
+    /// Give each terminating listener the entry of a matching TLSRoute, with the
+    /// compiler's own route construction, because TLSRoutes cannot attach to
+    /// ListenerSets yet. Install the slice on a cold data plane and on the one
+    /// that has installed all slices before.
+    fn replay_terminating_listeners(
+        &self,
+        mut slice: minkgw_types::CompiledConfig,
+        served: &[(String, bool)],
+    ) {
+        use crate::compiler::{ListenerCerts, compile_tls_route_entry};
+        use minkgw_dataplane_core::config_receiver::apply_config;
+        use minkgw_dataplane_core::l4_proxy::{MuxDecision, TlsMode, sni_mux_decision_for_port};
+
+        assert_eq!(slice.tls_passthrough_routes, [], "no TLSRoute is attached");
+        let store = &self.sim.store;
+        let mut certs = ListenerCerts::new(store);
+        let mut ports = BTreeMap::new();
+        for ls in store.listener_sets.iter() {
+            let [listener] = ls.listeners.as_slice() else {
+                panic!("one listener");
+            };
+            let hostname = listener.hostname.clone().unwrap();
+            let route = crate::store::TLSRouteState {
+                namespace: ls.namespace.clone(),
+                hostnames: vec![hostname.clone()],
+                parent_refs: vec![],
+                backend_refs: vec![crate::store::BackendRefState {
+                    namespace: ls.namespace.clone(),
+                    name: "tcp".into(),
+                    port: 9000,
+                    weight: 1,
+                    filters: vec![],
+                }],
+                generation: 1,
+                creation_timestamp: None,
+                resolved_reason: "ResolvedRefs".into(),
+            };
+            assert!(crate::reconcilers::tls_route::tls_listener_allows_route(
+                listener,
+                None,
+                None,
+                &route.namespace,
+                &ls.namespace,
+                None,
+                &route.hostnames,
+            ));
+            let owner = ("ListenerSet", ls.namespace.as_str());
+            let entry = compile_tls_route_entry(
+                &route,
+                listener,
+                owner,
+                &ls.parent_gateway,
+                None,
+                &mut certs,
+            )
+            .expect("the hostnames match");
+            let (_, valid) = served.iter().find(|(h, _)| *h == hostname).unwrap();
+            // Plain `assert!`s, so a failure never prints key material.
+            if *valid {
+                use crate::reconcilers::gateway::tests::{TEST_CERT_PEM, TEST_KEY_PEM};
+                assert!(entry.cert_pem == TEST_CERT_PEM && entry.key_pem == TEST_KEY_PEM);
+            } else {
+                assert!(entry.cert_pem.is_empty() && entry.key_pem.is_empty());
+            }
+            assert!(!entry.tls_cert_blocked, "{hostname}");
+            assert_eq!(entry.tls_mode, "Terminate", "{hostname}");
+            assert_eq!(entry.sni_hostnames, [hostname.as_str()]);
+            assert_eq!(entry.listener_port, u32::from(listener.port));
+            assert_eq!(
+                (
+                    entry.backend_namespace.as_str(),
+                    entry.backend_service.as_str(),
+                    entry.backend_port
+                ),
+                (ls.namespace.as_str(), "tcp", 9000)
+            );
+            ports.insert(hostname, listener.port);
+            slice.tls_passthrough_routes.push(entry);
+        }
+        assert_eq!(ports.len(), served.len());
+
+        let cold = empty_data_plane();
+        for state in [&self.warm, &cold] {
+            apply_config(slice.clone(), state).unwrap();
+            let l4 = state.l4_config.load();
+            assert_eq!(l4.tls_listeners.len(), served.len());
+            for (hostname, valid) in served {
+                let listener = l4
+                    .tls_listeners
+                    .iter()
+                    .find(|l| l.hostname == *hostname)
+                    .unwrap();
+                assert_eq!(listener.tls_mode, TlsMode::Terminate, "{hostname}");
+                assert_eq!(listener.cert.is_some(), *valid, "{hostname}");
+                assert_eq!(listener.routes[hostname].service, "tcp", "{hostname}");
+                let decision = sni_mux_decision_for_port(&l4, Some(hostname), ports[hostname]);
+                match decision {
+                    MuxDecision::TlsTerminate { service, .. } => {
+                        assert!(valid, "{hostname} is served");
+                        assert_eq!(service, "tcp");
+                    }
+                    MuxDecision::Reject => assert!(!valid, "{hostname} is rejected"),
+                    other => panic!("{hostname}: {other:?}"),
+                }
+            }
+        }
     }
 
     fn apply_all(&mut self, wanted: impl Fn(&Step) -> bool) {
@@ -2953,30 +3089,36 @@ impl ListenerSetTls {
     }
 }
 
+/// For `TLS` this is the ListenerSet component coverage of MIP-0004 section 4.2,
+/// "ListenerSet coverage in Phase 2".
 #[test]
 fn secret_fault_and_repair_update_listener_set_status() {
     use super::world::{EDIT_SECRET_VALID_KEY, ls_tls_secret_key};
-    for (fault, _, _) in crate::test_support::malformed_server_pairs() {
-        let mut t = ListenerSetTls::new(true);
-        t.assert_listeners(true);
-        t.change_secret(UserAction::edit(ls_tls_secret_key(), fault), false);
-        t.change_secret(
-            UserAction::edit(ls_tls_secret_key(), EDIT_SECRET_VALID_KEY),
-            true,
-        );
+    for protocol in ["HTTPS", "TLS"] {
+        for (fault, _, _) in crate::test_support::malformed_server_pairs() {
+            let mut t = ListenerSetTls::new(protocol, true);
+            t.assert_listeners(true);
+            t.change_secret(UserAction::edit(ls_tls_secret_key(), fault), false);
+            t.change_secret(
+                UserAction::edit(ls_tls_secret_key(), EDIT_SECRET_VALID_KEY),
+                true,
+            );
+        }
     }
 }
 
 #[test]
 fn secret_deletion_and_late_arrival_update_listener_set_status() {
     use super::world::ls_tls_secret_key;
-    let mut t = ListenerSetTls::new(true);
-    t.assert_listeners(true);
-    t.change_secret(UserAction::delete(ls_tls_secret_key()), false);
+    for protocol in ["HTTPS", "TLS"] {
+        let mut t = ListenerSetTls::new(protocol, true);
+        t.assert_listeners(true);
+        t.change_secret(UserAction::delete(ls_tls_secret_key()), false);
 
-    let mut t = ListenerSetTls::new(false);
-    t.assert_listeners(false);
-    t.change_secret(UserAction::create(ls_tls_secret_key()), true);
+        let mut t = ListenerSetTls::new(protocol, false);
+        t.assert_listeners(false);
+        t.change_secret(UserAction::create(ls_tls_secret_key()), true);
+    }
 }
 
 /// Every interleaving of a Secret change with the reconciles it causes ends in

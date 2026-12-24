@@ -25,4 +25,6 @@ pub mod store;
 pub(crate) mod test_support;
 pub mod tls;
 pub mod tls_policy;
+#[cfg(test)]
+mod tls_route_rotation_tests;
 pub mod triggers;

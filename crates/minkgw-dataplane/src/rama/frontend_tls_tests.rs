@@ -22,7 +22,7 @@ use minkgw_dataplane_core::tls::{
 };
 use minkgw_types::{
     BackendEndpoint, BackendGroup, ClientValidation, CompiledConfig, Listener, PathRule,
-    RouteConfig, TlsCertRef,
+    RouteConfig, TlsCertRef, TlsPassthroughRoute,
 };
 use rama::extensions::ExtensionsRef;
 use rama::http::server::HttpServer;
@@ -659,6 +659,159 @@ async fn hostname_with_an_unusable_certificate_is_denied_until_repaired() {
             assert_ok(proxy.get(port, &trusting_a, "a.example.com").await, &case);
             assert_ok(proxy.get_plain(http_port, "plain.test").await, &case);
             assert_eq!(hits.load(Ordering::SeqCst), before + 4, "{case}: A, HTTP");
+        }
+    }
+}
+
+/// Echoes every byte; counts connections.
+async fn tcp_backend() -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let dials = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&dials);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let (mut read, mut write) = stream.split();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+        }
+    });
+    (addr, dials)
+}
+
+/// Exchange a payload with the echo backend of a `TLSRoute`, which the listener
+/// manager serves without a hand-off. An error may come from after the
+/// handshake, so it does not show that the listener rejects.
+async fn echo_through(
+    proxy: &Proxy,
+    port: u16,
+    client: &Arc<rustls::ClientConfig>,
+    sni: &str,
+) -> std::io::Result<()> {
+    let tcp = proxy.connect(port).await;
+    tokio::time::timeout(IN_TIME, async {
+        let mut tls = handshake(tcp, client, sni).await?;
+        tls.write_all(b"payload").await?;
+        let mut echoed = [0; 7];
+        tls.read_exact(&mut echoed).await?;
+        assert_eq!(&echoed, b"payload");
+        Ok(())
+    })
+    .await
+    .expect("decided in time")
+}
+
+/// MIP-0004 "TLSRoute rotation trace", data plane side: the same as above for a
+/// `TLSRoute` listener A in `Terminate` mode on its own port. The controller
+/// sends its route without a pair, or a malformed pair arrives on the wire. A
+/// rejects without dialling its backend, also after an update of B's endpoint.
+/// The slices of a Gateway and of an attached ListenerSet have the same form.
+#[tokio::test]
+async fn terminating_tls_route_without_a_usable_certificate_rejects_until_repaired() {
+    use minkgw_dataplane_core::l4_proxy::{MuxDecision, sni_mux_decision_for_port};
+
+    let (first, first_hits) = backend("first").await;
+    let (second, second_hits) = backend("second").await;
+    let (tcp, dials) = tcp_backend().await;
+    let a = server_cert("a.example.com");
+    let (b, rotated) = (server_cert("b.example.com"), server_cert("b.example.com"));
+    let (a_port, b_port, http_port) = (free_port().await, free_port().await, free_port().await);
+    let slice = |(cert_pem, key_pem): (&str, &str), b: &Issued, web: SocketAddr, a_first: bool| {
+        let mut listeners = vec![
+            Listener {
+                name: "a".to_string(),
+                port: a_port.into(),
+                protocol: "TLS".to_string(),
+                hostname: "a.example.com".to_string(),
+                ..Default::default()
+            },
+            https(b_port, "b.example.com", Some(b), None),
+        ];
+        if !a_first {
+            listeners.reverse();
+        }
+        listeners.push(Listener {
+            name: "http".to_string(),
+            port: http_port.into(),
+            protocol: "HTTP".to_string(),
+            ..Default::default()
+        });
+        let mut config = config(listeners, web);
+        config
+            .routes
+            .retain(|r| r.listener_port != u32::from(a_port));
+        config.tls_passthrough_routes = vec![TlsPassthroughRoute {
+            sni_hostnames: vec!["a.example.com".to_string()],
+            listener_name: "a".to_string(),
+            listener_hostname: "a.example.com".to_string(),
+            listener_port: a_port.into(),
+            tls_mode: "Terminate".to_string(),
+            backend_namespace: "default".to_string(),
+            backend_service: "tcp".to_string(),
+            backend_port: 9000,
+            cert_pem: cert_pem.to_string(),
+            key_pem: key_pem.to_string(),
+            ..Default::default()
+        }];
+        config.backends.push(BackendGroup {
+            service_namespace: "default".to_string(),
+            service_name: "tcp".to_string(),
+            port: 9000,
+            endpoints: vec![BackendEndpoint {
+                address: tcp.ip().to_string(),
+                port: tcp.port().into(),
+            }],
+            backend_tls: None,
+        });
+        config
+    };
+    let decision = |proxy: &Proxy| {
+        let l4 = proxy.state.l4_config.load();
+        sni_mux_decision_for_port(&l4, Some("a.example.com"), a_port)
+    };
+
+    let trusting_a = client(&[&a.ca], None);
+    let trusting_rotated = client(&[&rotated.ca], None);
+    let mut faults = vec![("withheld", String::new(), String::new())];
+    faults.extend(malformed(&a).map(|(fault, pair)| (fault, pair.cert, pair.key)));
+    for (fault, bad_cert, bad_key) in &faults {
+        for (a_first, warm) in [(true, false), (false, false), (true, true), (false, true)] {
+            let case = format!("{fault}, A first: {a_first}, warm: {warm}");
+            let (good, bad) = ((&*a.cert, &*a.key), (&**bad_cert, &**bad_key));
+            let mut proxy = Proxy::start().await;
+            let trusting_all = client(&[&a.ca, &b.ca, &rotated.ca, &proxy.bootstrap_cert], None);
+            if warm {
+                proxy.install(slice(good, &b, first, a_first));
+                let served = echo_through(&proxy, a_port, &trusting_a, "a.example.com").await;
+                served.unwrap_or_else(|e| panic!("{case}: {e}"));
+            }
+
+            let dialled = dials.load(Ordering::SeqCst);
+            for (web, hits) in [(first, &first_hits), (second, &second_hits)] {
+                proxy.install(slice(bad, &rotated, web, a_first));
+                assert!(matches!(decision(&proxy), MuxDecision::Reject), "{case}");
+                let tcp = proxy.connect(a_port).await;
+                let rejected = handshake(tcp, &trusting_all, "a.example.com");
+                let rejected = tokio::time::timeout(IN_TIME, rejected).await;
+                let rejected = rejected.unwrap_or_else(|_| panic!("{case}: A hangs"));
+                assert!(refused_by_server(rejected), "{case}: A must reject");
+                assert_eq!(dials.load(Ordering::SeqCst), dialled, "{case}");
+
+                let before = hits.load(Ordering::SeqCst);
+                let response = proxy.get(b_port, &trusting_rotated, "b.example.com").await;
+                assert_ok(response, &case);
+                assert_ok(proxy.get_plain(http_port, "plain.test").await, &case);
+                assert_eq!(hits.load(Ordering::SeqCst), before + 2, "{case}: B, HTTP");
+            }
+
+            proxy.install(slice(good, &rotated, second, a_first));
+            let served = echo_through(&proxy, a_port, &trusting_a, "a.example.com").await;
+            served.unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(dials.load(Ordering::SeqCst), dialled + 1, "{case}");
+            let response = proxy.get(b_port, &trusting_rotated, "b.example.com").await;
+            assert_ok(response, &case);
         }
     }
 }
