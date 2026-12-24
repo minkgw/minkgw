@@ -12,7 +12,7 @@ Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
 | 4c, branch `claude/mip-0004-p4c-h2-udp`, stacked on 4b | §5.2, HTTP/2 and UDP: cancel one of two streams on a shared connection; UDP with one session slot, a reload and a dead peer; close HTTP/2 connections to targets that no config uses any more |
 | 4d, branch `claude/mip-0004-p4d-handshake-limit`, from `main` | A time limit for the TLS handshakes of `TLSRoute` Terminate. Check whether HTTPS listeners need one as well |
 | 4e, branch `claude/mip-0004-p4e-session-drain`, 4c with 4d merged | §5.3, product change: TCP, `TLSRoute`, WebSocket and UDP sessions hold the shutdown guard; listeners and new UDP peers stop when the drain starts |
-| 4f | §5.3, evidence: the subprocess tests for each protocol alone and for all together, with normal and timed-out drain |
+| 4f, branch `claude/mip-0004-p4f-drain-tests`, stacked on 4e | §5.3, evidence: the subprocess tests for each protocol alone and for all together, with normal and timed-out drain |
 | 4g | Deep tier: every order of the worker steps of 4a as a `dp_model`, and the phase-end comparison `make perf-gate PERF_BASE=<commit before Phase 4>` |
 
 4c needs the handshake split of 4b, and 4f needs 4e. The others are independent,
@@ -283,3 +283,33 @@ Open findings:
   the drain until the limit.
 
 The subprocess tests, with exit status and a shorter HTTP request, are 4f.
+
+## 4f: the drain of the real process
+
+`crates/minkgw-dataplane/tests/drain.rs` starts the dataplane binary with a config
+from a mock controller and sends it `SIGTERM`. It found no product bug.
+
+- TCP, WebSocket and UDP each run alone, and all together with an HTTP request
+  that ends first. Each case runs once to status 0 and once with one session
+  active until the limit, to status 1.
+- During the drain, `/readyz` answers 503, TCP connections are refused, datagrams
+  of new UDP clients are dropped, and every session exchanges data, also after the
+  HTTP request has ended.
+- The health and metrics ports are fixed, so the tests run one at a time, and fail
+  if something else on the machine uses 8081 or 9090.
+- Waits are for events, with a limit of 20 s. Two times must be long enough for a
+  slow machine: the UDP idle timeout (3 s) between two datagrams, and the drain
+  limit (2 s) for the steps before it. The eight tests take 17 s, nearly all of it
+  these two times.
+- Eight faults were put into the code by hand, among them status 0 after the limit
+  and new UDP clients during the drain, and each made a test fail. They are not in
+  the suite.
+
+Also here, for 4c: the test of a UDP send that finds its backend dead now injects
+the error. Before, it relied on a closed port staying unused and on the error
+arriving before the second send.
+
+Open finding, from reading the code: the handler for `SIGTERM` is installed only
+after the first config. The dataplane is process 1 in its container, for which the
+kernel ignores a `SIGTERM` without a handler. So a pod that is deleted while it
+waits for its first config probably stays until the grace period ends.
