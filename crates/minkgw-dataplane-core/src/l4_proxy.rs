@@ -831,6 +831,8 @@ pub struct Handoffs {
 /// 2. Accept the downstream TLS handshake with the listener's cert
 /// 3. Connect to the backend over TCP, and originate TLS when `backend_tls` is `Some`
 /// 4. Copy bidirectionally between the decrypted downstream stream and the backend
+///
+/// Each of the two handshakes must finish within `tls::TLS_HANDSHAKE_TIMEOUT`.
 async fn handle_tls_terminate(
     stream: tokio::net::TcpStream,
     cert: Arc<rustls::sign::CertifiedKey>,
@@ -875,12 +877,13 @@ where
     server_config.alpn_protocols = Vec::new();
 
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
-    let tls_stream = acceptor.accept(stream).await?;
+    let tls_stream = crate::tls::limit_handshake("client", acceptor.accept(stream)).await?;
     let upstream_tcp = connect.await?;
     let idle = l4_idle_timeout();
     Ok(match upstream_tls_params {
         Some((server_name, connector)) => {
-            let upstream_tls = connector.connect(server_name, upstream_tcp).await?;
+            let handshake = connector.connect(server_name, upstream_tcp);
+            let upstream_tls = crate::tls::limit_handshake("backend", handshake).await?;
             copy_bidirectional_idle(tls_stream, upstream_tls, idle).await
         }
         None => copy_bidirectional_idle(tls_stream, upstream_tcp, idle).await,

@@ -51,6 +51,9 @@ use minkgw_dataplane_core::h2::{UPSTREAM_H2_CONNECTION_WINDOW, UPSTREAM_H2_STREA
 const MAX_IDLE_TOTAL: usize = 1024;
 /// Idle HTTP/1 connections kept per target.
 const MAX_IDLE_PER_TARGET: usize = 256;
+/// How often a returning connection may make room for itself: once more after
+/// another worker took the first place. Then it is dropped.
+const MAX_EVICTIONS_PER_RETURN: usize = 2;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// hyper grows the HTTP/1 read buffer to 400 KiB per connection; 64 KiB is
 /// plenty for a response head and keeps 256 idle connections at 16 MiB.
@@ -301,16 +304,20 @@ impl Pool {
     /// Return a connection; when the pod's budget is full the oldest idle
     /// connection makes room, and a full target drops it.
     fn put(&self, target: UpstreamTarget, conn: Arc<Conn>) {
+        let mut evictions = 0;
         while !self.reserve() {
             // Nobody else's connection should go for one that is dropped below.
             if self.target_full(&target) {
                 self.event("return_dropped_target_full");
                 return;
             }
-            if self.evict_idle_older_than(IDLE_TIMEOUT) == 0 && !self.evict_oldest() {
+            if evictions == MAX_EVICTIONS_PER_RETURN
+                || (self.evict_idle_older_than(IDLE_TIMEOUT) == 0 && !self.evict_oldest())
+            {
                 self.event("return_dropped_pod_full");
                 return;
             }
+            evictions += 1;
             // Another worker may take the freed place first, hence the loop.
             #[cfg(all(test, not(coverage)))]
             minkgw_model_check::race::checkpoint("evicted");
@@ -1100,6 +1107,36 @@ mod tests {
             for target in [a, b] {
                 assert_eq!(pool.shards.get(&target).map(|s| s.len()), Some(1));
             }
+        }
+
+        /// Other workers take both places that A frees. A gives up instead of
+        /// evicting ever more connections.
+        #[test]
+        fn a_return_that_keeps_losing_its_place_is_dropped() {
+            let runtime = runtime();
+            let pool = runtime.block_on(filled(MAX_IDLE_TOTAL));
+            let returning = runtime.block_on(conn());
+            let rivals = [8082, 8083].map(|port| (port, runtime.block_on(conn())));
+            let (gates, held): (Vec<_>, Vec<_>) = rivals.iter().map(|_| gate("evicted")).unzip();
+            std::thread::scope(|s| {
+                let (handle, pool) = (runtime.handle(), &pool);
+                s.spawn(move || {
+                    let _entered = handle.enter();
+                    gates.into_iter().for_each(|gate| gate.install());
+                    pool.put(target(8081, 0, false), returning);
+                });
+                for (held, (port, conn)) in held.into_iter().zip(rivals) {
+                    held.wait();
+                    let _entered = handle.enter();
+                    pool.put(target(port, 0, false), conn);
+                    held.release();
+                }
+            });
+            assert_within_budget(&pool);
+            assert_eq!(pool.idle_total.load(Ordering::Relaxed), MAX_IDLE_TOTAL);
+            let idle = [8081, 8082, 8083]
+                .map(|port| pool.shards.get(&target(port, 0, false)).map(|s| s.len()));
+            assert_eq!(idle, [None, Some(1), Some(1)]);
         }
 
         #[test]
