@@ -26,6 +26,7 @@ rustls = { workspace = true }
 arrayvec = { workspace = true }
 
 [dev-dependencies]
+minkgw-dataplane-core = { path = "../minkgw-dataplane-core", features = ["test-support"] }
 minkgw-controller = { path = "../minkgw-controller", features = ["test-support"] }
 minkgw-model-check = { path = "../minkgw-model-check" }
 minkgw-types = { path = "../minkgw-types" }

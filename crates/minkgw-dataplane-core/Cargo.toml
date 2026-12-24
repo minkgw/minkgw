@@ -9,6 +9,10 @@ repository = "https://github.com/minkgw/minkgw"
 keywords = ["proxy", "gateway-api", "networking"]
 categories = ["network-programming"]
 
+[features]
+# Test observers for the tests of `minkgw-dataplane`.
+test-support = []
+
 [dependencies]
 minkgw-types = { path = "../minkgw-types" }
 arc-swap = { workspace = true }
