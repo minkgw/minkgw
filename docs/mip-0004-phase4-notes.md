@@ -11,7 +11,7 @@ Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
 | 4b, branch `claude/mip-0004-p4b-http1-reuse`, stacked on 4a | §5.2, HTTP/1: split the dial from the handshake for `TestIo`; reuse only after the upload has finished too; `is_ready()` at checkout; abandonment and the next exchange; early response with two clients; the nine reuse pairs |
 | 4c, branch `claude/mip-0004-p4c-h2-udp`, stacked on 4b | §5.2, HTTP/2 and UDP: cancel one of two streams on a shared connection; UDP with one session slot, a reload and a dead peer; close HTTP/2 connections to targets that no config uses any more |
 | 4d, branch `claude/mip-0004-p4d-handshake-limit`, from `main` | A time limit for the TLS handshakes of `TLSRoute` Terminate. Check whether HTTPS listeners need one as well |
-| 4e | §5.3, product change: TCP, `TLSRoute`, WebSocket and UDP sessions hold the shutdown guard; listeners and new UDP peers stop when the drain starts |
+| 4e, branch `claude/mip-0004-p4e-session-drain`, 4c with 4d merged | §5.3, product change: TCP, `TLSRoute`, WebSocket and UDP sessions hold the shutdown guard; listeners and new UDP peers stop when the drain starts |
 | 4f | §5.3, evidence: the subprocess tests for each protocol alone and for all together, with normal and timed-out drain |
 | 4g | Deep tier: every order of the worker steps of 4a as a `dp_model`, and the phase-end comparison `make perf-gate PERF_BASE=<commit before Phase 4>` |
 
@@ -227,3 +227,59 @@ Tests:
 Open finding: the TCP connect and TLS handshake to an HTTP backend
 (`Upstream::connect` in `client.rs`) have no limit of their own, only the
 timeouts of the route, if it has any.
+
+## 4e: sessions take part in the drain
+
+Product bugs found. The tests fail without the fix:
+
+1. After `SIGTERM` the process exited as soon as the HTTP requests were done.
+   TCP, `TLSRoute`, WebSocket and UDP sessions did not count, so they were cut,
+   without any HTTP traffic at once.
+2. The listener manager did not know about the drain. It went on accepting TCP
+   and UDP clients, and binding ports, until the process exited.
+
+How it works now:
+
+- `Drain` in the core has a start signal and a count of holds. Accept loops, UDP
+  loops, the listener manager and every accepted L4 connection own one. A hold is
+  taken before the task is spawned, by a task that has one.
+- `drain_listeners` in `rama/mod.rs` keeps Rama's shutdown guard until the last
+  hold is gone. So all protocols share the one limit, `MINKGW_DRAIN_SECONDS`.
+- An upgraded connection runs on the graceful executor. It is spawned while its
+  HTTP connection still has the guard.
+- At the start of the drain the TCP listeners close and nothing is bound any
+  more, whatever config arrives. The UDP socket stays open for clients that have
+  a session, and closes after the last one. A client whose backend has no address
+  has no traffic to finish, so it does not hold the drain.
+- `run` is split: `serve_gateway` has everything that holds the guard, and the
+  tests call it.
+
+What operators will notice: a pod with a session that stays open takes the full
+25 s and exits with status 1. That is always so with UDP clients at the default
+idle timeout of 60 s, unless their last datagram was 35 s before `SIGTERM`.
+
+Tests:
+
+- `drain_tests.rs` in the core: `run_l4_proxy` with real sockets. The clock is
+  paused only to skip ticks and the idle timeout, never while I/O is awaited.
+- `rama/drain_tests.rs`: TCP, WebSocket and UDP each hold the guard and work
+  during the drain, with the listener manager on its own thread; one session
+  runs into the limit.
+- Eleven faults were put into the code by hand, among them a plain spawn for
+  upgrades and a listener manager that goes on, and each made a test fail. They
+  are not in the suite.
+- Test listeners take ports below the ephemeral range, each once per process.
+  Ports that were merely free a moment ago collided between parallel tests.
+
+`make perf-gate` counts 4.45% more instructions for the idle listener manager
+(limit 5%), because each pass also polls the drain signal.
+
+Open findings:
+
+- An HTTP or HTTPS connection that was accepted but not yet picked up by the
+  stack when the drain starts is closed without an answer. This was so before.
+  `preStopSeconds` makes it rare.
+- WebSocket connections have no idle timeout. One whose client vanished holds
+  the drain until the limit.
+
+The subprocess tests, with exit status and a shorter HTTP request, are 4f.

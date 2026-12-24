@@ -2364,7 +2364,7 @@ async fn scenario_14_auth_framing_headers_cannot_smuggle_a_request_to_the_backen
 /// connection as a raw tunnel: it logs every chunk it reads as
 /// `tunnel: <bytes>` and echoes it back prefixed with `tunnel:`. Any other
 /// request is logged as `METHOD PATH` and answered with its path, keep-alive.
-async fn spawn_upgrade_backend() -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+pub(super) async fn spawn_upgrade_backend() -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

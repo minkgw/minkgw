@@ -9,7 +9,9 @@
 //! backend's replies back to the client through the listener socket, so the
 //! client sees answers from the address it sent to. A session ends after
 //! `UDP_IDLE_TIMEOUT_SECS` (default 60) without traffic in either direction,
-//! or when the upstream socket errors (ICMP port unreachable). A client whose
+//! or when the upstream socket errors (ICMP port unreachable). When the drain
+//! starts, clients without a session are ignored, and the listener socket closes
+//! once the last session has ended. A client whose
 //! chosen backend is invalid or has no endpoints gets a session that drops its
 //! datagrams, so that share of the traffic does not move to other backends.
 
@@ -24,6 +26,7 @@ use log::{debug, info, warn};
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
+use crate::drain::Drain;
 use crate::l4_proxy::{L4Backend, L4Config, L4ConfigSlot, L4RouteTarget, resolve_upstream};
 use crate::router::ServiceLbMap;
 
@@ -140,6 +143,8 @@ pub struct Sessions {
     idle: Duration,
     max: usize,
     table: HashMap<SocketAddr, Session>,
+    /// Only clients that have a session are served.
+    draining: bool,
 }
 
 impl Sessions {
@@ -149,7 +154,16 @@ impl Sessions {
             idle,
             max,
             table: HashMap::new(),
+            draining: false,
         }
+    }
+
+    /// Take no new clients from now on. A rejected client has no traffic to
+    /// finish, so it is forgotten.
+    pub fn start_draining(&mut self) {
+        self.draining = true;
+        self.table
+            .retain(|_, s| matches!(s.route, SessionRoute::Forward { .. }));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -180,6 +194,10 @@ impl Sessions {
     ) -> Result<(), String> {
         let now = self.now_ms();
         let mut session = self.table.get_mut(&peer);
+        if session.is_none() && self.draining {
+            debug!("UDP proxy: draining; dropping datagram from new client {peer} on port {port}");
+            return Ok(());
+        }
         if let Some(session) = &session {
             session.activity.last_ms.store(now, Ordering::Relaxed);
             if let SessionRoute::Forward { upstream, .. } = &session.route
@@ -236,7 +254,9 @@ impl Sessions {
                 })?;
                 let Some(addr) = resolve_upstream(cfg, lbs, backend) else {
                     let mut slots = target.backends.iter();
-                    if let Some(slot) = slots.position(|b| std::ptr::eq(b, backend)) {
+                    if let Some(slot) = slots.position(|b| std::ptr::eq(b, backend))
+                        && !self.draining
+                    {
                         let target = Arc::clone(target);
                         let route = SessionRoute::Reject { target, slot };
                         self.table.insert(peer, Session { activity, route });
@@ -337,21 +357,26 @@ async fn reply_pump(
     activity.dead.store(true, Ordering::Relaxed);
 }
 
-/// Serve one UDP listener port until aborted: forward every datagram through
+/// Serve one UDP listener port until it is aborted or drained: forward every datagram through
 /// its client's session to the backends of the UDPRoute programmed for `port`,
 /// reaping idle sessions once a second. Datagrams arriving before a route is
-/// programmed are dropped.
+/// programmed are dropped. After the start of the drain the loop goes on for the
+/// clients that have a session, and ends with the last one.
 pub async fn udp_listener_loop(
     socket: Arc<UdpSocket>,
     port: u16,
     l4_config: L4ConfigSlot,
     lbs: ServiceLbMap,
+    drain: Drain,
 ) {
+    let _hold = drain.hold();
+    let mut draining = std::pin::pin!(drain.started());
     let mut sessions = Sessions::new(udp_idle_timeout(), MAX_UDP_SESSIONS);
     let mut buf = vec![0u8; DATAGRAM_MAX];
     let mut reap = tokio::time::interval(REAP_INTERVAL);
-    loop {
+    while !(sessions.draining && sessions.is_empty()) {
         tokio::select! {
+            () = &mut draining, if !sessions.draining => sessions.start_draining(),
             _ = reap.tick() => {
                 let reaped = sessions.reap();
                 if reaped > 0 {
@@ -450,7 +475,7 @@ mod tests {
 
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let listener = socket.local_addr().unwrap();
-        let loop_task = tokio::spawn(udp_listener_loop(socket, 5300, slot, lbs));
+        let loop_task = tokio::spawn(udp_listener_loop(socket, 5300, slot, lbs, Drain::default()));
 
         assert_eq!(ask(listener, b"foo.bar.com").await, b"dns:foo.bar.com");
         // A second datagram from a new client works too (new session).

@@ -195,6 +195,6 @@ These are proxy-level features in the dataplane, independent of Gateway API spec
 | Zero-downtime config reload | Supported | `ArcSwap` for lock-free atomic config swap. In-flight requests always see a consistent snapshot. |
 | Connection pooling (upstream keepalive) | Supported | Per-target sharded upstream connection pool. |
 | Load balancing (round-robin) | Supported | Default across ready Service endpoints. |
-| Graceful shutdown | Supported | Stops accepting on SIGTERM, marks `/readyz` unready, drains in-flight requests. |
+| Graceful shutdown | Supported | Stops accepting on SIGTERM, marks `/readyz` unready, drains in-flight requests and TCP, TLS, UDP and WebSocket sessions. |
 | PodDisruptionBudget | Supported | Controller provisions a PDB per Gateway. |
 

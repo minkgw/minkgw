@@ -86,7 +86,8 @@ dataplane:
   # allowing EndpointSlice removal to propagate before accepting stops.
   # Set to 0 to omit lifecycle.preStop completely.
   preStopSeconds: 5
-  # Seconds to wait for in-flight requests after SIGTERM before exiting.
+  # Seconds to wait for in-flight requests and open TCP, TLS, UDP and
+  # WebSocket sessions after SIGTERM before exiting.
   # Pod terminationGracePeriodSeconds is sized as preStopSeconds + drainSeconds + 5.
   drainSeconds: 25
   pdb:

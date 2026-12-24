@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 
 #[cfg(all(test, not(coverage)))]
 use crate::dp_model::{AppliedConfig, ManagerState, Mutation};
+use crate::drain::Drain;
 use crate::l4_proxy::{
     Handoffs, L4Config, L4ConfigSlot, accept_loop, desired_l4_ports, desired_udp_ports,
 };
@@ -70,6 +71,7 @@ pub(crate) struct SocketBinder {
     pub(crate) l4_config: L4ConfigSlot,
     pub(crate) lbs: ServiceLbMap,
     pub(crate) handoffs: Handoffs,
+    pub(crate) drain: Drain,
 }
 
 impl ListenerBinder for SocketBinder {
@@ -84,12 +86,14 @@ impl ListenerBinder for SocketBinder {
                 self.l4_config.clone(),
                 self.lbs.clone(),
                 self.handoffs.clone(),
+                self.drain.clone(),
             )),
             Transport::Udp => tokio::spawn(udp_listener_loop(
                 Arc::new(tokio::net::UdpSocket::bind(addr).await?),
                 port,
                 self.l4_config.clone(),
                 self.lbs.clone(),
+                self.drain.clone(),
             )),
         })
     }
@@ -539,6 +543,7 @@ pub(crate) mod tests {
             l4_config: Arc::new(ArcSwap::from_pointee(cfg)),
             lbs: ServiceLbMap::default(),
             handoffs: Handoffs { http, https },
+            drain: Drain::default(),
         };
         (binder, http_rx)
     }

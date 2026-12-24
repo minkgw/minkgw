@@ -7,6 +7,8 @@ mod deadline_tests;
 #[cfg(all(test, not(coverage)))]
 mod dp_model;
 #[cfg(test)]
+mod drain_tests;
+#[cfg(test)]
 mod ext_authz_tests;
 #[cfg(test)]
 mod frontend_tls_tests;
@@ -24,12 +26,15 @@ mod tls;
 use std::sync::Arc;
 
 use log::{error, info};
+use rama::graceful::ShutdownGuard;
 use rama::http::server::HttpServer;
 use rama::rt::Executor;
 use rama::tcp::server::TcpListener;
 
 use minkgw_dataplane_core::bootstrap::{Bootstrap, fatal};
+use minkgw_dataplane_core::drain::Drain;
 use minkgw_dataplane_core::h2::{H2_CONNECTION_WINDOW, H2_STREAM_WINDOW};
+use minkgw_dataplane_core::readiness::Readiness;
 use minkgw_dataplane_core::runtime::worker_threads;
 
 use self::health::{HealthService, MetricsService};
@@ -55,42 +60,14 @@ pub fn run(boot: Bootstrap) -> ! {
     info!("rama: {threads} worker threads");
 
     let exit_code = runtime.block_on(async move {
-        let Bootstrap { snapshot, readiness, metrics, outliers, tls, http_handoff, https_handoff, .. } = boot;
-        // SIGTERM/SIGINT: stop accepting, let requests in flight finish, then
-        // exit. The graceful executor and every task it spawns hold the
-        // shutdown guard, so only the accept loops and the connections they
-        // hand out may use it; the upstream client, health, metrics and this
-        // scope run without one or the drain would never complete.
+        // SIGTERM/SIGINT: stop accepting, let requests and sessions in flight
+        // finish, then exit. Everything the drain waits for holds the shutdown
+        // guard; the upstream client, health, metrics and this scope run
+        // without one or the drain would never complete.
         let shutdown = rama::graceful::Shutdown::default();
-        let exec = Executor::graceful(shutdown.guard());
         let plain = Executor::default();
-        // An HTTP/1.1 + HTTP/2 (prior knowledge or ALPN) server with the
-        // windows every stack advertises.
-        let http_server = |exec: Executor| {
-            let mut server = HttpServer::auto(exec);
-            let h2 = server.h2_mut();
-            h2.set_initial_stream_window_size(H2_STREAM_WINDOW);
-            h2.set_initial_connection_window_size(H2_CONNECTION_WINDOW);
-            h2.set_max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS);
-            h2.set_max_header_list_size(H2_MAX_HEADER_LIST_SIZE);
-            h2.set_max_frame_size(H2_MAX_FRAME_SIZE);
-            h2.set_adaptive_window(true);
-            // hyper grows the HTTP/1 read buffer to 400 KiB per connection under
-            // load; 64 KiB keeps 256 connections at 16 MiB instead of 100.
-            if let Err(e) = server.http1_mut().try_set_max_buf_size(H1_MAX_BUF_SIZE) {
-                fatal(&format!("rama: http1 max_buf_size: {e}"));
-            }
-            server
-        };
-
-        let proxy = Arc::new(ProxyService::new(snapshot, metrics.clone(), outliers, client::Upstream::new(plain.clone())));
-
-        let http = http_server(exec.clone()).service(proxy.clone());
-        let https = PortTlsAcceptor::new(tls, http_server(exec.clone()).service(proxy));
-
-        exec.spawn_task(serve::handoff_loop(http_handoff, http, exec.clone(), shutdown.guard()));
-        exec.spawn_task(serve::handoff_loop(https_handoff, https, exec.clone(), shutdown.guard()));
-        drop(exec);
+        let (readiness, metrics) = (boot.readiness.clone(), boot.metrics.clone());
+        serve_gateway(boot, shutdown.guard());
         info!("rama: HTTP and HTTPS proxies accepting connections handed off by the listener manager");
 
         // Health and metrics on their own ports, bound here like every stack.
@@ -98,8 +75,8 @@ pub fn run(boot: Bootstrap) -> ! {
         // moment the drain starts so the Service stops sending new connections.
         let health_svc = HealthService(readiness.clone());
         let metrics_svc = MetricsService {
-            readiness: readiness.clone(),
-            metrics: metrics.clone(),
+            readiness,
+            metrics,
         };
         for (addr, what) in [("0.0.0.0:8081", "health"), ("0.0.0.0:9090", "metrics")] {
             let listener = TcpListener::bind_address(addr, plain.clone())
@@ -117,12 +94,6 @@ pub fn run(boot: Bootstrap) -> ! {
             }
             info!("rama: {what} on {addr}");
         }
-        let draining = shutdown.guard_weak();
-        plain.spawn_task(async move {
-            draining.cancelled().await;
-            readiness.start_draining();
-        });
-
         // The pod's terminationGracePeriodSeconds must exceed this.
         let drain = parse_drain_seconds(std::env::var("MINKGW_DRAIN_SECONDS").ok().as_deref());
         match shutdown.shutdown_with_limit(std::time::Duration::from_secs(drain)).await {
@@ -131,7 +102,7 @@ pub fn run(boot: Bootstrap) -> ! {
                 0
             }
             Err(e) => {
-                error!("rama: drain did not finish within {drain}s ({e}); exiting with requests in flight");
+                error!("rama: drain did not finish within {drain}s ({e}); exiting with requests or sessions open");
                 1
             }
         }
@@ -139,7 +110,61 @@ pub fn run(boot: Bootstrap) -> ! {
     std::process::exit(exit_code)
 }
 
-/// Seconds to wait for in-flight requests after SIGTERM. Override with
+/// Serve the connections that the listener manager hands off, until `guard` is
+/// cancelled. Its clones are held by the accept loops, the HTTP connections, the
+/// connections upgraded from them, and [`drain_listeners`] for TCP, TLSRoute and
+/// UDP sessions.
+fn serve_gateway(boot: Bootstrap, guard: ShutdownGuard) {
+    let exec = Executor::graceful(guard.clone());
+    // An HTTP/1.1 + HTTP/2 (prior knowledge or ALPN) server with the
+    // windows every stack advertises.
+    let http_server = |exec: Executor| {
+        let mut server = HttpServer::auto(exec);
+        let h2 = server.h2_mut();
+        h2.set_initial_stream_window_size(H2_STREAM_WINDOW);
+        h2.set_initial_connection_window_size(H2_CONNECTION_WINDOW);
+        h2.set_max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS);
+        h2.set_max_header_list_size(H2_MAX_HEADER_LIST_SIZE);
+        h2.set_max_frame_size(H2_MAX_FRAME_SIZE);
+        h2.set_adaptive_window(true);
+        // hyper grows the HTTP/1 read buffer to 400 KiB per connection under
+        // load; 64 KiB keeps 256 connections at 16 MiB instead of 100.
+        if let Err(e) = server.http1_mut().try_set_max_buf_size(H1_MAX_BUF_SIZE) {
+            fatal(&format!("rama: http1 max_buf_size: {e}"));
+        }
+        server
+    };
+
+    let upstream = client::Upstream::new(Executor::default());
+    let proxy = ProxyService::new(boot.snapshot, boot.metrics, boot.outliers, upstream);
+    let proxy = Arc::new(proxy.with_upgrades(exec.clone()));
+    let http = http_server(exec.clone()).service(proxy.clone());
+    let https = PortTlsAcceptor::new(boot.tls, http_server(exec.clone()).service(proxy));
+    exec.spawn_task(serve::handoff_loop(
+        boot.http_handoff,
+        http,
+        exec.clone(),
+        guard.clone(),
+    ));
+    exec.spawn_task(serve::handoff_loop(
+        boot.https_handoff,
+        https,
+        exec.clone(),
+        guard.clone(),
+    ));
+    tokio::spawn(drain_listeners(guard, boot.readiness, boot.drain));
+}
+
+/// Once `guard` is cancelled, report the pod as not ready, stop the listener
+/// manager and hold the guard until its sessions have ended.
+async fn drain_listeners(guard: ShutdownGuard, readiness: Arc<Readiness>, drain: Drain) {
+    guard.cancelled().await;
+    readiness.start_draining();
+    drain.start();
+    drain.finished().await;
+}
+
+/// Seconds to wait for requests and sessions in flight after SIGTERM. Override with
 /// `MINKGW_DRAIN_SECONDS`.
 const DRAIN_SECONDS: u64 = 25;
 
