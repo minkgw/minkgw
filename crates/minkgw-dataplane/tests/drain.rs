@@ -33,6 +33,10 @@ const WATCH: Duration = Duration::from_millis(200);
 /// `MINKGW_DRAIN_SECONDS` where every session ends in time, and where one does not.
 const LONG_DRAIN: Duration = Duration::from_secs(60);
 const SHORT_DRAIN: Duration = Duration::from_secs(2);
+/// How late the process may exit after the limit on a slow machine.
+const SLACK: Duration = Duration::from_secs(8);
+/// How long before the limit the last reply to an active session may be.
+const MAX_SILENCE: Duration = Duration::from_secs(1);
 /// `UDP_IDLE_TIMEOUT_SECS`: longer than any pause between two datagrams here.
 const UDP_IDLE: Duration = Duration::from_secs(3);
 const HEALTH: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 8081);
@@ -526,18 +530,28 @@ async fn drain(protocols: &[Protocol], end: End) {
                 session.close().await;
             }
             // The last reply may never come, so watch the process as well.
+            let mut last_echo = Instant::now();
             let traffic = async {
                 while active.exchange("active").await.is_ok() {
+                    last_echo = Instant::now();
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             };
-            tokio::select! {
-                () = traffic => {}
-                _ = dataplane.process.wait() => {}
-            }
-            let open = signalled.elapsed();
-            assert!(open >= limit, "the session was cut after {open:?}");
-            assert_eq!(exit_status(&mut dataplane.process).await.code(), Some(1));
+            let cut = async {
+                tokio::select! {
+                    () = traffic => {}
+                    _ = dataplane.process.wait() => {}
+                }
+                let open = signalled.elapsed();
+                assert!(open >= limit, "the session was cut after {open:?}");
+                exit_status(&mut dataplane.process).await
+            };
+            let latest = signalled + limit + SLACK;
+            let status = tokio::time::timeout_at(latest.into(), cut).await;
+            let status = status.expect("the process exits at the limit");
+            assert_eq!(status.code(), Some(1));
+            let silent = (signalled + limit).saturating_duration_since(last_echo);
+            assert!(silent < MAX_SILENCE, "no reply in the last {silent:?}");
             // Its socket is gone.
             let closed = timeout(PATIENCE, active.closed()).await;
             closed.expect("the session is closed in time");

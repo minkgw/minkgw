@@ -303,7 +303,8 @@ Product bug found. The test fails without the fix:
 How it works now: `StopSignal` in the core installs the handler before anything
 else starts, and its one watcher serves both the startup and the drain, so no
 signal is lost in between. Before the first config nothing is served, so the
-process exits at once with status 0.
+process exits at once with status 0. A request to stop also comes before a
+config that arrived at the same time, and before the first-config timeout.
 
 Tests:
 
@@ -318,7 +319,8 @@ Tests:
   if something else on the machine uses 8081 or 9090.
 - Waits are for events, with a limit of 20 s. Two times must be long enough for a
   slow machine: the UDP idle timeout (3 s) between two datagrams, and the drain
-  limit (2 s) for the steps before it. The nine tests take 17 s, nearly all of it
+  limit (2 s) for the steps before it. The process may exit up to 8 s after the
+  limit, and an active session must have had a reply in the last second before it. The nine tests take 17 s, nearly all of it
   these two times.
 - Eight faults were put into the code by hand, among them status 0 after the limit
   and new UDP clients during the drain, and each made a test fail. They are not in

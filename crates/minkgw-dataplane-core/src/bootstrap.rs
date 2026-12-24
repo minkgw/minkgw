@@ -76,6 +76,27 @@ impl StartupGate {
     }
 }
 
+/// What the startup does after a look at the gate.
+#[derive(Debug, PartialEq, Eq)]
+enum Startup {
+    Wait,
+    Serve,
+    Stop,
+}
+
+/// Decide on the gate's answer and `stop`. A request to stop comes before a config that
+/// is ready and before an error of the gate.
+fn next_step(polled: Result<bool, String>, stop: &StopSignal) -> Result<Startup, String> {
+    if stop.is_requested() {
+        return Ok(Startup::Stop);
+    }
+    Ok(if polled? {
+        Startup::Serve
+    } else {
+        Startup::Wait
+    })
+}
+
 /// Handles a network stack needs to serve one Gateway.
 pub struct Bootstrap {
     pub state: Arc<ProxyState>,
@@ -148,12 +169,16 @@ pub fn bootstrap(stop: &StopSignal) -> Result<Option<Bootstrap>, String> {
         controller_addr
     );
     let gate = StartupGate::new(Instant::now());
-    while !gate.poll(Instant::now(), &readiness, config_handle.is_finished())? {
-        if stop.is_requested() {
-            info!("asked to stop before the first config");
-            return Ok(None);
+    loop {
+        let polled = gate.poll(Instant::now(), &readiness, config_handle.is_finished());
+        match next_step(polled, stop)? {
+            Startup::Wait => std::thread::sleep(Duration::from_millis(100)),
+            Startup::Serve => break,
+            Startup::Stop => {
+                info!("asked to stop before serving");
+                return Ok(None);
+            }
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
     info!("first config received");
 
@@ -208,6 +233,20 @@ pub fn fatal(e: &str) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pending_stop_comes_before_a_ready_config_and_an_expired_deadline() {
+        let start = Instant::now();
+        let gate = StartupGate::new(start);
+        let stop = StopSignal::pending();
+        let readiness = Readiness::default();
+        let late = start + FIRST_CONFIG_TIMEOUT + Duration::from_millis(1);
+        let step = |now, readiness: &Readiness| next_step(gate.poll(now, readiness, false), &stop);
+        assert_eq!(step(start, &readiness), Ok(Startup::Stop), "waiting");
+        assert_eq!(step(late, &readiness), Ok(Startup::Stop), "expired");
+        readiness.mark_configured();
+        assert_eq!(step(start, &readiness), Ok(Startup::Stop), "configured");
+    }
 
     #[test]
     fn startup_gate_checks_the_config_then_the_deadline_then_the_receiver() {

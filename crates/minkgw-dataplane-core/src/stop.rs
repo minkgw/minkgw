@@ -38,6 +38,14 @@ impl StopSignal {
         Ok(stop)
     }
 
+    /// A process that has been asked to stop already.
+    #[cfg(test)]
+    pub(crate) fn pending() -> Self {
+        let requested = CancellationToken::new();
+        requested.cancel();
+        Self(requested)
+    }
+
     pub fn is_requested(&self) -> bool {
         self.0.is_cancelled()
     }
