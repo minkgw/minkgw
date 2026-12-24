@@ -16,6 +16,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
+use minkgw_dataplane_core::choice::Choices;
 use minkgw_dataplane_core::plan::{
     HeaderSink, ListenerResolution, Plan, RequestFacts, plan_request_with_listener,
     resolve_listener,
@@ -23,7 +24,7 @@ use minkgw_dataplane_core::plan::{
 use minkgw_dataplane_core::pool::Pool;
 use minkgw_dataplane_core::router::{
     CorsConfig, HeaderMatchEntry, HeaderMatchType, HostRoutes, ListenerBucket, MirrorTarget,
-    PathRoute, ProxySnapshot, RedirectConfig, RequestHeaders,
+    PathRoute, ProxySnapshot, RedirectConfig, RequestHeaders, WeightedBackendEntry,
 };
 use minkgw_types::proto::envoy::service::auth::v3::OkHttpResponse;
 use rama::http::Request;
@@ -862,6 +863,268 @@ async fn effects_happen_in_order_and_failed_sends_are_no_requests() {
             upload.name
         );
     }
+}
+
+/// Choices written down in advance, recorded in the effect log when they are
+/// drawn. An unexpected draw panics.
+struct Script {
+    positions: Vec<u64>,
+    rolls: Vec<f64>,
+}
+
+impl Choices for Script {
+    fn position(&mut self) -> u64 {
+        assert!(!self.positions.is_empty(), "an unexpected position");
+        let position = self.positions.remove(0);
+        effect_log::record(|| format!("position {position}"));
+        position
+    }
+
+    fn roll(&mut self) -> f64 {
+        assert!(!self.rolls.is_empty(), "an unexpected roll");
+        let roll = self.rolls.remove(0);
+        effect_log::record(|| format!("roll {roll}"));
+        roll
+    }
+}
+
+/// Split the traffic of `route` between the Services `split-0`, `split-1` and
+/// so on, which listen on the ports of `peers`.
+fn split(mut route: PathRoute, weights: &[u32], peers: &[Peer]) -> PathRoute {
+    let weighted = weights.iter().zip(peers).enumerate();
+    route.weighted_backends = weighted
+        .map(|(n, (&weight, peer))| WeightedBackendEntry {
+            service_namespace: Arc::from("default"),
+            service_name: Arc::from(format!("split-{n}")),
+            port: peer.addr.port(),
+            weight,
+            request_headers_add: Arc::default(),
+            request_headers_set: Arc::default(),
+            request_headers_remove: Arc::default(),
+            response_headers_add: Arc::default(),
+            response_headers_set: Arc::default(),
+            response_headers_remove: Arc::default(),
+            unresolved_filter: false,
+            url_rewrite: None,
+        })
+        .collect();
+    route.total_weight = weights.iter().sum();
+    route
+}
+
+/// One request to a route with two weighted backends, a usable default backend
+/// and a sampled mirror.
+struct Selection {
+    weights: [u32; 2],
+    /// The mirrored percentage.
+    mirrored: u32,
+    /// The answer of the route's authorization server, if it has one.
+    allow: Option<bool>,
+    positions: &'static [u64],
+    rolls: &'static [f64],
+}
+
+/// What a request led to: its status, the requests at the two weighted
+/// backends, the default backend and the mirror, and every draw and call.
+type Outcome = (u16, [usize; 4], Vec<String>);
+
+/// Run `case` against fresh peers. It must use up its script.
+async fn select(case: &Selection) -> Outcome {
+    let mut peers = Vec::new();
+    for _ in 0..4 {
+        peers.push(Peer::spawn(vec![Answer::Whole(OK)]).await);
+    }
+    let (auth_addr, _) = auth_server(case.allow == Some(true)).await;
+    let mut route = mirrored(primary_route(peers[2].addr), peers[3].addr);
+    route.mirror_backends[0].numerator = case.mirrored;
+    let mut route = split(route, &case.weights, &peers);
+    if case.allow.is_some() {
+        route = authorized(route, 0);
+    }
+    let proxy = proxy_with_snapshot(snapshot(
+        vec![listener(HOST, vec![route])],
+        &[
+            ("default", "split-0", peers[0].addr),
+            ("default", "split-1", peers[1].addr),
+            ("default", "primary", peers[2].addr),
+            ("default", "mirror", peers[3].addr),
+            ("auth", "authz", auth_addr),
+        ],
+    ));
+    let mut script = Script {
+        positions: case.positions.to_vec(),
+        rolls: case.rolls.to_vec(),
+    };
+    let request = Request::builder()
+        .uri(format!("http://{HOST}/"))
+        .header("host", HOST)
+        .body(rama::http::Body::empty())
+        .unwrap();
+    effect_log::take();
+    let response = proxy.handle_with_choices(request, &mut script).await;
+    let effects = effect_log::take();
+    assert!(script.positions.is_empty() && script.rolls.is_empty());
+    // Requests the dataplane has sent arrive within this time.
+    let sent = effects.iter().filter(|e| {
+        let sends = ["send", "mirror"];
+        sends.iter().any(|call| e.starts_with(call))
+    });
+    let sent = sent.count();
+    timeout(PATIENCE, async {
+        while peers.iter().map(Peer::count).sum::<usize>() < sent {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("every request arrives");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let received = [0, 1, 2, 3].map(|n| peers[n].count());
+    (response.status().as_u16(), received, effects)
+}
+
+/// §4.4 "Selection inputs": the script alone decides which backend and which
+/// mirrors get a request, when each choice is drawn, and what follows. The
+/// second run on the same worker must not depend on the first.
+#[tokio::test]
+async fn scripted_choices_replay_the_same_effects() {
+    const ASK: &str = "auth GET /";
+    const MIRROR: &str = "mirror \"\"";
+    const SEND: &str = "send GET stream";
+    let even = Selection {
+        weights: [1, 1],
+        mirrored: 50,
+        allow: None,
+        positions: &[1],
+        rolls: &[0.25],
+    };
+    let zero = Selection {
+        weights: [0, 0],
+        positions: &[],
+        rolls: &[],
+        ..even
+    };
+    for (case, status, received, effects) in [
+        (
+            Selection { ..even },
+            200,
+            [0, 1, 0, 1],
+            vec!["position 1", "roll 0.25", MIRROR, SEND],
+        ),
+        (
+            Selection {
+                positions: &[2],
+                rolls: &[0.5],
+                ..even
+            },
+            200,
+            [1, 0, 0, 0],
+            vec!["position 2", "roll 0.5", SEND],
+        ),
+        (
+            Selection {
+                allow: Some(true),
+                ..even
+            },
+            200,
+            [0, 1, 0, 1],
+            vec!["position 1", ASK, "roll 0.25", MIRROR, SEND],
+        ),
+        (
+            Selection {
+                allow: Some(true),
+                rolls: &[0.5],
+                ..even
+            },
+            200,
+            [0, 1, 0, 0],
+            vec!["position 1", ASK, "roll 0.5", SEND],
+        ),
+        (
+            // A denial takes no roll and sends nothing.
+            Selection {
+                allow: Some(false),
+                rolls: &[],
+                ..even
+            },
+            403,
+            [0; 4],
+            vec!["position 1", ASK],
+        ),
+        (
+            // A mirror of every request needs no roll.
+            Selection {
+                mirrored: 100,
+                rolls: &[],
+                ..even
+            },
+            200,
+            [0, 1, 0, 1],
+            vec!["position 1", MIRROR, SEND],
+        ),
+        (
+            Selection {
+                weights: [0, 1],
+                positions: &[0],
+                ..even
+            },
+            200,
+            [0, 1, 0, 1],
+            vec!["position 0", "roll 0.25", MIRROR, SEND],
+        ),
+        // Without a backend of positive weight, nobody gets the request.
+        (Selection { ..zero }, 500, [0; 4], vec![]),
+        (
+            Selection {
+                allow: Some(true),
+                ..zero
+            },
+            500,
+            [0; 4],
+            vec![ASK],
+        ),
+        (
+            Selection {
+                allow: Some(false),
+                ..zero
+            },
+            403,
+            [0; 4],
+            vec![ASK],
+        ),
+    ] {
+        let expected = (status, received, effects.iter().map(ToString::to_string));
+        let expected: Outcome = (expected.0, expected.1, expected.2.collect());
+        assert_eq!(select(&case).await, expected);
+        assert_eq!(select(&case).await, expected, "the second run");
+    }
+}
+
+/// In production the worker's own rotation picks the backends, and a request
+/// that no backend may get takes no turn.
+#[tokio::test]
+async fn a_worker_rotates_over_weighted_backends_and_skips_zero_weights() {
+    let mut peers = Vec::new();
+    for _ in 0..3 {
+        peers.push(Peer::spawn(vec![Answer::Whole(OK)]).await);
+    }
+    let even = split(primary_route(peers[2].addr), &[1, 1], &peers);
+    let mut zero = split(primary_route(peers[2].addr), &[0], &peers);
+    zero.path = Arc::from("/zero");
+    let gateway = serve(snapshot(
+        vec![listener(HOST, vec![zero, even])],
+        &[
+            ("default", "split-0", peers[0].addr),
+            ("default", "split-1", peers[1].addr),
+            ("default", "primary", peers[2].addr),
+        ],
+    ))
+    .await;
+    for (path, status) in [("/", "200"), ("/zero", "500")].repeat(4) {
+        let request = format!("GET {path} HTTP/1.1\r\nhost: {HOST}\r\n\r\n");
+        let response = exchange(gateway, &[request.as_bytes()]).await;
+        assert!(response.start_line.contains(status), "{path}: {response:?}");
+    }
+    assert_eq!([0, 1, 2].map(|n| peers[n].count()), [2, 2, 0]);
 }
 
 /// Nobody listens here. A pool tries it first, because it sorts by address.

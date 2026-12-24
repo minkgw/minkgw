@@ -24,6 +24,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 
+use crate::choice::{Choices, WorkerChoices};
 #[cfg(all(test, not(coverage)))]
 use crate::dp_model::Mutation;
 use crate::metrics::ProxyMetrics;
@@ -168,7 +169,7 @@ impl Report {
 
 /// A selected mirror, ready to be sent once the body is available.
 pub struct Mirror {
-    service: Arc<str>,
+    pub(crate) service: Arc<str>,
     addr: SocketAddr,
     tls: Option<(ServerName<'static>, TlsConnector)>,
     /// The request line and headers, without framing.
@@ -197,9 +198,35 @@ pub fn select_mirrors<H: RequestHeaders + ?Sized>(
     snap: &ProxySnapshot,
     metrics: &ProxyMetrics,
 ) -> Vec<Mirror> {
+    let choices = &mut WorkerChoices;
+    select_mirrors_with_choices(
+        mirrors,
+        method,
+        path_and_query,
+        host,
+        headers,
+        snap,
+        metrics,
+        choices,
+    )
+}
+
+/// [`select_mirrors`] with the rolls of `choices`, one for each mirror that is
+/// sampled partially.
+#[allow(clippy::too_many_arguments)]
+pub fn select_mirrors_with_choices<H: RequestHeaders + ?Sized>(
+    mirrors: &[MirrorTarget],
+    method: &str,
+    path_and_query: &str,
+    host: &str,
+    headers: &H,
+    snap: &ProxySnapshot,
+    metrics: &ProxyMetrics,
+    choices: &mut impl Choices,
+) -> Vec<Mirror> {
     mirrors
         .iter()
-        .filter(|target| target.should_mirror())
+        .filter(|target| target.should_mirror(choices))
         .filter_map(|target| {
             let (addr, tls) = resolve(target, snap)
                 .map_err(|why| why.record(&target.service_name, &metrics.mirror_failures_total))
