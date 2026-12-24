@@ -489,6 +489,15 @@ async fn this_receiver_pairs_with_this_controller_only() {
             }
             assert_eq!(trace.requests(), 0);
 
+            // The old controller rejects the pod meanwhile, so this one forgets it.
+            tap.switch_to(previous.addr);
+            eventually("a rejection and no record", async || {
+                tap.see(|log| !log.streams.is_empty())
+                    && controller.store.data_plane_applied.is_empty()
+            })
+            .await;
+            // Without reports, only the reconnect itself can record the fingerprint.
+            tap.reports.forget_permits(Semaphore::MAX_PERMITS);
             tap.switch_to(controller.addr);
             eventually("a reconnect", async || {
                 tap.see(|log| !log.streams.is_empty())
