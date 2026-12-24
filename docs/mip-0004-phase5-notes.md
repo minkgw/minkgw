@@ -47,7 +47,10 @@ Checks of §4.2 that Phase 2 had left out. They found no bug:
   build the route entries with the compiler's `compile_tls_route_entry`, extracted
   for this, and install each slice on a cold and a warm data plane core. For that
   the controller has `minkgw-dataplane-core` as a dev-dependency.
-- The TLSRoute rotation trace: `config_receiver.rs` checks what is installed at
-  each ACK, `frontend_tls_tests.rs` the traffic over real sockets. With a loader
-  that only decodes the PEM on the L4 path, both fail, as §4.2 asks. Without
+- The TLSRoute rotation trace: the controller's `tls_route_rotation_tests.rs`
+  breaks A's Secret while B's rotates, checks the status and both scoped slices,
+  and runs those slices through the receiver. For pairs malformed on the wire,
+  `config_receiver.rs` checks what is installed at each ACK. `frontend_tls_tests.rs`
+  checks the traffic over real sockets for both inputs. With a loader that only
+  decodes the PEM on the L4 path, the last two fail, as §4.2 asks. Without
   `Event::Secret` in the ListenerSet trigger, the component checks fail.

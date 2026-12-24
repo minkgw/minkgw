@@ -1887,7 +1887,8 @@ type GrpcClient =
     >;
 
 /// The controller's RPCs as the receiver uses them, so tests can script them.
-pub(crate) trait ConfigTransport {
+#[allow(async_fn_in_trait)] // The receiver polls its stream on its own task.
+pub trait ConfigTransport {
     type Stream: ConfigStream;
 
     async fn open_stream(
@@ -1902,7 +1903,8 @@ pub(crate) trait ConfigTransport {
 }
 
 /// The configs of one stream; `None` once the controller ends it.
-pub(crate) trait ConfigStream {
+#[allow(async_fn_in_trait)] // As for `ConfigTransport`.
+pub trait ConfigStream {
     async fn next_config(&mut self) -> Result<Option<minkgw_types::CompiledConfig>, tonic::Status>;
 }
 
@@ -1931,10 +1933,10 @@ impl ConfigStream for tonic::Streaming<minkgw_types::CompiledConfig> {
 }
 
 /// How this data plane introduces itself to the controller.
-pub(crate) struct NodeIdentity {
-    pub(crate) node_id: String,
-    pub(crate) gateway_namespace: String,
-    pub(crate) gateway_name: String,
+pub struct NodeIdentity {
+    pub node_id: String,
+    pub gateway_namespace: String,
+    pub gateway_name: String,
 }
 
 /// Main entry point for the gRPC config receiver loop.
@@ -1972,7 +1974,7 @@ pub async fn config_stream_loop(
 /// Stream configs for ever over the transports that `connect` returns.
 /// Reconnects with exponential backoff (1s to 5s cap) on error.
 /// Resets backoff on clean stream termination.
-pub(crate) async fn receive_configs<T: ConfigTransport>(
+pub async fn receive_configs<T: ConfigTransport>(
     mut connect: impl AsyncFnMut() -> Result<T, BoxError>,
     controller_addr: &str,
     node: &NodeIdentity,
@@ -7018,13 +7020,14 @@ mod tests {
     }
 
     /// MIP-0004 "TLSRoute rotation trace", at the ACK: A terminates TLS for a
-    /// TLSRoute and has lost its certificate, withheld by the controller or
-    /// malformed on the wire. The config is reported all the same, and by then A
-    /// rejects and B, on HTTPS, serves its rotated certificate. An update of B's
-    /// endpoint leaves A rejecting, and a repair brings it back. Each fault
-    /// follows a healthy config and is the first one of a cold pod.
+    /// TLSRoute and its pair is malformed on the wire. The config is reported all
+    /// the same, and by then A rejects and B, on HTTPS, serves its rotated
+    /// certificate. An update of B's endpoint leaves A rejecting, and a repair
+    /// brings it back. Each fault follows a healthy config and is the first one of
+    /// a cold pod. What the controller really sends, with A's pair withheld, is
+    /// replayed in the controller's `tls_route_rotation_tests.rs`.
     #[tokio::test]
-    async fn test_a_terminate_listener_without_a_certificate_rejects_at_the_ack() {
+    async fn test_a_terminate_listener_with_a_malformed_pair_rejects_at_the_ack() {
         use crate::l4_proxy::{L4Config, MuxDecision, TlsMode, sni_mux_decision_for_port};
         use crate::tls::{pair_loads, port_config_tests as pairs};
         use std::collections::VecDeque;
@@ -7132,10 +7135,7 @@ mod tests {
             }
         };
 
-        let withheld = [("withheld", String::new(), String::new())];
-        let faults = withheld
-            .into_iter()
-            .chain(pairs::malformed_pairs(&cert, &key));
+        let faults = pairs::malformed_pairs(&cert, &key);
         for (n, (fault, bad_cert, bad_key)) in (1u64..).zip(faults) {
             for (a_first, warm) in [(true, false), (false, false), (true, true), (false, true)] {
                 let case = format!("{fault}, A first: {a_first}, warm: {warm}");
@@ -7193,14 +7193,10 @@ mod tests {
                     };
                     assert_eq!(seen.endpoint, endpoint.parse().unwrap(), "{case}");
 
-                    // B's pair is loaded when it changes, and A's unless it is empty.
+                    // A's pair is loaded every time, B's when it changes.
                     let b_changes = step == 1 || step == 2;
-                    let a_present = matches!(step, 1 | 4) || fault != "withheld";
-                    assert_eq!(
-                        seen.pair_loads - loads,
-                        usize::from(b_changes) + usize::from(a_present),
-                        "{case}"
-                    );
+                    let expected = 1 + usize::from(b_changes);
+                    assert_eq!(seen.pair_loads - loads, expected, "{case}");
                     loads = seen.pair_loads;
 
                     let [a] = seen.l4.tls_listeners.as_slice() else {

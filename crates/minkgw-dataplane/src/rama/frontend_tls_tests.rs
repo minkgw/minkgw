@@ -682,7 +682,8 @@ async fn tcp_backend() -> (SocketAddr, Arc<AtomicUsize>) {
 }
 
 /// Exchange a payload with the echo backend of a `TLSRoute`, which the listener
-/// manager serves without a hand-off. An error means a failed handshake.
+/// manager serves without a hand-off. An error may come from after the
+/// handshake, so it does not show that the listener rejects.
 async fn echo_through(
     proxy: &Proxy,
     port: u16,
@@ -791,8 +792,11 @@ async fn terminating_tls_route_without_a_usable_certificate_rejects_until_repair
             for (web, hits) in [(first, &first_hits), (second, &second_hits)] {
                 proxy.install(slice(bad, &rotated, web, a_first));
                 assert!(matches!(decision(&proxy), MuxDecision::Reject), "{case}");
-                let rejected = echo_through(&proxy, a_port, &trusting_all, "a.example.com").await;
-                assert!(rejected.is_err(), "{case}: A served");
+                let tcp = proxy.connect(a_port).await;
+                let rejected = handshake(tcp, &trusting_all, "a.example.com");
+                let rejected = tokio::time::timeout(IN_TIME, rejected).await;
+                let rejected = rejected.unwrap_or_else(|_| panic!("{case}: A hangs"));
+                assert!(refused_by_server(rejected), "{case}: A must reject");
                 assert_eq!(dials.load(Ordering::SeqCst), dialled, "{case}");
 
                 let before = hits.load(Ordering::SeqCst);
