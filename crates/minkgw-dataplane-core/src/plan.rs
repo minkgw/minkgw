@@ -353,6 +353,8 @@ pub enum ListenerResolution<'a> {
 
 /// Resolve the listener claiming `(local_port, socket_is_tls, sni, host)`,
 /// enforcing HTTP/2 SNI-vs-Host `421 Misdirected Request` isolation first.
+/// A plaintext request to an HTTPS port is misdirected too: its connection is
+/// older than the listener and has skipped its client validation.
 pub fn resolve_listener<'a>(
     snap: &'a ProxySnapshot,
     local_port: u16,
@@ -371,6 +373,9 @@ pub fn resolve_listener<'a>(
             log::debug!("421 Misdirected: sni={sni:?} host={host} port={port}");
             return ListenerResolution::Misdirected;
         }
+    } else if snap.https_ports.contains(&port) {
+        log::debug!("421 Misdirected: plaintext request to HTTPS port {port}, host={host}");
+        return ListenerResolution::Misdirected;
     }
 
     let bucket = snap
@@ -637,7 +642,9 @@ pub fn plan_request_with_choices<H: RequestHeaders + ?Sized>(
     let select_now = pr.external_auth_filters.is_empty();
     #[cfg(all(test, not(coverage)))]
     let select_now = select_now || crate::dp_model::Mutation::MirrorBeforeAuth.is_active();
-    let (mirrors, deferred_mirrors) = if select_now {
+    let (mirrors, deferred_mirrors) = if pr.mirror_backends.is_empty() {
+        (Vec::new(), Vec::new())
+    } else if select_now {
         let selected = select_mirrors_with_choices(
             &pr.mirror_backends,
             facts.method,

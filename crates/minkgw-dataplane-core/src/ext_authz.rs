@@ -1011,6 +1011,7 @@ mod tests {
         ProxySnapshot {
             listeners_by_port: HashMap::new(),
             any_port_listeners: Vec::new(),
+            https_ports: Default::default(),
             lbs: HashMap::new(),
             namespaced_lbs,
             backend_tls,

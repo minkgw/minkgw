@@ -626,6 +626,17 @@ pub fn select_weighted_backend<'a>(
 /// Fully qualified backend Service identity `(namespace, service_name, port)`.
 pub type NamespacedBackendKey = (Arc<str>, Arc<str>, u16);
 
+/// Looks up a [`NamespacedBackendKey`] without building one, which would
+/// allocate both names for every request. Hashes like the owned key.
+#[derive(Hash)]
+struct BackendKeyRef<'a>(&'a str, &'a str, u16);
+
+impl hashbrown::Equivalent<NamespacedBackendKey> for BackendKeyRef<'_> {
+    fn equivalent(&self, (namespace, service, port): &NamespacedBackendKey) -> bool {
+        self.2 == *port && self.1 == &**service && self.0 == &**namespace
+    }
+}
+
 /// Explicit `BackendTLSPolicy` state for a backend Service/port.
 ///
 /// Absence from the map strictly means *no* `BackendTLSPolicy` targets this
@@ -724,6 +735,9 @@ pub struct ProxySnapshot {
     /// Buckets for routes compiled with listener_port=0 (no port scoping).
     /// Consulted when no port-specific bucket claims the request.
     pub any_port_listeners: Vec<ListenerBucket>,
+    /// Ports with an HTTPS listener, which must not answer requests from a
+    /// plaintext connection that an earlier config accepted.
+    pub https_ports: std::collections::BTreeSet<u16>,
     /// Legacy `(service, port)` endpoint pools used only when a route has no
     /// `service_namespace` (e.g. hand-constructed unit test fixtures).
     pub lbs: HashMap<(Arc<str>, u16), Arc<Pool>>,
@@ -758,7 +772,7 @@ impl ProxySnapshot {
         if !namespace.is_empty() {
             return self
                 .namespaced_lbs
-                .get(&(Arc::from(namespace), Arc::from(service), port))
+                .get(&BackendKeyRef(namespace, service, port))
                 .cloned();
         }
         self.lbs.get(&(Arc::from(service), port)).cloned()
@@ -834,7 +848,7 @@ pub fn lookup_backend_tls_entry<'a>(
     service: &str,
     port: u16,
 ) -> Option<&'a BackendTlsEntry> {
-    map.get(&(Arc::from(namespace), Arc::from(service), port))
+    map.get(&BackendKeyRef(namespace, service, port))
 }
 
 impl Default for ProxySnapshot {
@@ -842,6 +856,7 @@ impl Default for ProxySnapshot {
         Self {
             listeners_by_port: HashMap::new(),
             any_port_listeners: Vec::new(),
+            https_ports: Default::default(),
             lbs: HashMap::new(),
             namespaced_lbs: HashMap::new(),
             backend_tls: HashMap::new(),
@@ -4003,6 +4018,18 @@ mod tests {
             effective_port,
         );
         assert_eq!(location, "https://example.org/scheme-nil-and-port-nil");
+    }
+
+    #[test]
+    fn a_borrowed_backend_key_finds_exactly_the_owned_one() {
+        let key = |ns: &str, svc: &str, port| (Arc::from(ns), Arc::from(svc), port);
+        let map: HashMap<NamespacedBackendKey, u8> =
+            HashMap::from_iter([(key("a", "bc", 80), 1), (key("ab", "c", 80), 2)]);
+        assert_eq!(map.get(&BackendKeyRef("a", "bc", 80)), Some(&1));
+        assert_eq!(map.get(&BackendKeyRef("ab", "c", 80)), Some(&2));
+        for (ns, svc, port) in [("a", "bc", 81), ("bc", "a", 80), ("", "bc", 80)] {
+            assert_eq!(map.get(&BackendKeyRef(ns, svc, port)), None);
+        }
     }
 
     #[test]
