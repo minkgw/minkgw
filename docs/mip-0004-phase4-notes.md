@@ -243,8 +243,9 @@ Product bugs found. The tests fail without the fix:
 How it works now:
 
 - `Drain` in the core has a start signal and a count of holds. Accept loops, UDP
-  loops, the listener manager and every accepted L4 connection own one. A hold is
-  taken before the task is spawned, by a task that has one.
+  loops, the listener manager and every accepted L4 connection own one. The hold
+  of a connection is taken before its task is spawned, by the accept loop, which
+  has one. The loops take theirs on first poll, before they have any session.
 - `drain_listeners` in `rama/mod.rs` keeps Rama's shutdown guard until the last
   hold is gone. So all protocols share the one limit, `MINKGW_DRAIN_SECONDS`.
 - An upgraded connection runs on the graceful executor. It is spawned while its
@@ -310,7 +311,8 @@ from a mock controller and sends it `SIGTERM`. It found no product bug.
 
 Also here, for 4c: the test of a UDP send that finds its backend dead now injects
 the error. Before, it relied on a closed port staying unused and on the error
-arriving before the second send.
+arriving before the second send. The drain test of a dead session, from 4e, now
+closes its backend only after the session exists, and waits for the error.
 
 Open finding, from reading the code: the handler for `SIGTERM` is installed only
 after the first config. The dataplane is process 1 in its container, for which the
