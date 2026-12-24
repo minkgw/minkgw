@@ -138,8 +138,13 @@ impl Outliers {
         let lb = Arc::clone(lb);
         let addr = *addr;
         tokio::spawn(async move {
-            tokio::time::sleep_until(until).await;
+            let timer = tokio::time::sleep_until(until);
+            #[cfg(all(test, not(coverage)))]
+            let timer = crate::dp_model::held_timer((Arc::as_ptr(&lb).addr(), addr, until), timer);
+            timer.await;
             lb.readmit(&addr, until);
+            #[cfg(all(test, not(coverage)))]
+            crate::dp_model::timer_done((Arc::as_ptr(&lb).addr(), addr, until));
         });
         self.prune(Instant::now());
         Some(duration)

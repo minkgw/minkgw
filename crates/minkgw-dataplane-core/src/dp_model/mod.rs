@@ -37,6 +37,8 @@ mod startup_scenarios;
 mod verdict;
 mod world;
 
+pub(crate) use ejection::{held_timer, timer_done};
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;

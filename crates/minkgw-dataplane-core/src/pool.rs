@@ -180,10 +180,13 @@ impl Pool {
         let mut ejections = self.lock_ejections();
         let now = Instant::now();
         let current = ejections.iter().position(|(ejected, _)| ejected == addr);
+        if current.is_some_and(|i| ejections[i].1 > now) {
+            return None;
+        }
         let allowed = self.can_eject(addr);
         #[cfg(all(test, not(coverage)))]
         let allowed = allowed || Mutation::EjectUnchecked.is_active();
-        if current.is_some_and(|i| ejections[i].1 > now) || !allowed {
+        if !allowed {
             return None;
         }
         let duration = duration(now);

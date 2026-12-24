@@ -4,7 +4,7 @@
 
 use super::Mutation;
 use super::ejection::{EjectStep, Ejecting};
-use super::explore::Exploration;
+use super::explore::{Exploration, World};
 use super::run::{assert_equal_futures, assert_recovers, describe, explored, progress};
 use super::verdict::Failure;
 
@@ -17,6 +17,17 @@ fn pair() -> Ejecting {
         failures: 2,
         selections: 1,
         max_states: 5_000,
+    }
+}
+
+/// Two of three endpoints can be out at once.
+fn trio() -> Ejecting {
+    Ejecting {
+        name: "ejections of three endpoints",
+        pools: &[&[1, 2, 3]],
+        failures: 3,
+        selections: 0,
+        ..pair()
     }
 }
 
@@ -46,7 +57,7 @@ fn a_pool_keeps_a_ready_endpoint_in_every_order_of_two_workers() {
 
 #[test]
 fn faulty_ejections_are_found_with_their_trace() {
-    use EjectStep::{Fail, Go, Select, Tick, Timers};
+    use EjectStep::{Fail, Go, Readmit, Select, Tick};
     for (mutation, scenario, path, violation) in [
         (
             // The race of §5.1: both workers have seen two ready endpoints.
@@ -58,7 +69,7 @@ fn faulty_ejections_are_found_with_their_trace() {
         (
             Mutation::StaleTimerReadmits,
             pair(),
-            vec![Fail(0, 1), Fail(0, 1), Go(0), Tick, Go(0), Timers],
+            vec![Fail(0, 1), Fail(0, 1), Go(0), Tick, Go(0), Readmit(0, 1, 0)],
             "is ready: true, with Some(20s) left",
         ),
         (
@@ -70,7 +81,7 @@ fn faulty_ejections_are_found_with_their_trace() {
                 Go(0),
                 Select(0),
                 Tick,
-                Timers,
+                Readmit(0, 1, 0),
                 Go(0),
                 Go(0),
                 Go(0),
@@ -90,6 +101,32 @@ fn faulty_ejections_are_found_with_their_trace() {
         assert_eq!(found.failure, Failure::UnsafeStep, "{text}");
         assert!(text.contains(violation), "{mutation:?}: {text}");
         assert_eq!(exploration.steps_of(&found.path), path, "{mutation:?}");
+    }
+}
+
+/// Two ejections that end in the same tick are lifted one by one, in both
+/// orders, and a worker can eject the third endpoint in between.
+#[test]
+fn a_worker_runs_between_two_timers_of_one_tick() {
+    use EjectStep::{Fail, Go, Readmit, Tick};
+    let scenario = trio();
+    let exploration = assert_recovers(&scenario);
+    for (first, second) in [(1, 2), (2, 1)] {
+        let mut harness = scenario.start().unwrap();
+        let mut ready_after = |steps: &[EjectStep]| {
+            for step in steps {
+                let effects = Ejecting::apply(&mut harness, step).unwrap();
+                assert_eq!(effects.violation, None, "{step}");
+            }
+            let key = Ejecting::key(&harness);
+            assert!(exploration.keys.contains(&key), "not reached: {key}");
+            key.ready(0)
+        };
+        let eject = [Fail(0, 1), Go(0), Fail(0, 2), Go(0), Tick];
+        assert_eq!(ready_after(&eject), [3]);
+        assert_eq!(ready_after(&[Readmit(0, first, 0)]), [first, 3]);
+        assert_eq!(ready_after(&[Fail(0, 3), Go(0)]), [first]);
+        assert_eq!(ready_after(&[Readmit(0, second, 0)]), [1, 2]);
     }
 }
 

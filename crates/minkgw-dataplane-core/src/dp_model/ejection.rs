@@ -4,21 +4,26 @@
 //! Each worker is an OS thread in the production [`Outliers`] or [`Pool`] that
 //! stops at the checkpoints between a check and the update that relies on it.
 //! One step runs one worker to its next checkpoint, moves the paused clock, or
-//! runs the timers that are due. A timer that is late is thus an order as well.
-//! After each step the harness compares the pools with its own account of the
+//! lets one timer that is due readmit its endpoint. [`held_timer`] holds each
+//! timer until then, so late timers and every order of them are covered. After
+//! each step the harness compares the pools with its own account of the
 //! ejections.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::SocketAddr;
+use std::future::poll_fn;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::sync::Arc;
-use std::task::{Context, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use minkgw_model_check::race::{Progress, Stepped};
 use tokio::runtime::{Builder, Runtime};
-use tokio::time::Instant;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
+use tokio::time::{Instant, Sleep};
 
 use super::Mutation;
 use super::explore::{Inconclusive, World};
@@ -29,6 +34,53 @@ use crate::pool::Pool;
 /// The length of the first ejection. Later ones last twice as long.
 const TICK: Duration = Duration::from_secs(10);
 const LONGEST: u32 = 2;
+
+/// A timer by the allocation of the pool, the address and the end of its ejection.
+type TimerId = (usize, SocketAddr, Instant);
+
+#[derive(Debug)]
+enum TimerEvent {
+    /// The runtime knows when to wake it.
+    Registered,
+    /// It has woken up, and readmits its endpoint once this is used.
+    Due(oneshot::Sender<()>),
+    /// It has called `readmit`.
+    Done,
+}
+
+thread_local! {
+    /// The model whose runtime this thread is driving.
+    static TIMERS: RefCell<Option<UnboundedSender<(TimerId, TimerEvent)>>> =
+        const { RefCell::new(None) };
+}
+
+/// Tell the model, if there is one.
+fn report(id: TimerId, event: TimerEvent) -> bool {
+    TIMERS.with_borrow(|model| {
+        let sent = model.as_ref().map(|model| model.send((id, event)));
+        sent.is_some_and(|sent| sent.is_ok())
+    })
+}
+
+/// The timer of an ejection. In a model it reports that it is registered, and
+/// once it is due it waits until the model lets it go on.
+pub(crate) async fn held_timer(id: TimerId, timer: Sleep) {
+    let mut timer = pin!(timer);
+    let due = poll_fn(|cx| Poll::Ready(timer.as_mut().poll(cx).is_ready())).await;
+    report(id, TimerEvent::Registered);
+    if !due {
+        timer.await;
+    }
+    let (release, released) = oneshot::channel();
+    if report(id, TimerEvent::Due(release)) {
+        let _ = released.await;
+    }
+}
+
+/// Called when the timer has readmitted its endpoint.
+pub(crate) fn timer_done(id: TimerId) {
+    report(id, TimerEvent::Done);
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct Ejecting {
@@ -50,10 +102,11 @@ pub(super) enum EjectStep {
     Select(usize),
     /// This one of the busy workers goes on to its next checkpoint.
     Go(usize),
-    /// Time passes, but no timer runs yet.
+    /// Time passes. Timers become due, but readmit nothing yet.
     Tick,
-    /// The timers that are due run.
-    Timers,
+    /// A due timer of this pool and endpoint goes on. The last field counts its
+    /// waiting timers from the oldest ejection on.
+    Readmit(usize, u8, usize),
 }
 
 impl fmt::Display for EjectStep {
@@ -76,13 +129,8 @@ struct Busy {
     worker: Stepped<Outcome>,
 }
 
-/// An ejection whose timer has not run.
-#[derive(Clone, Copy, Debug)]
-struct Ejection {
-    pool: usize,
-    endpoint: u8,
-    until: Instant,
-}
+/// The pool, the endpoint and the end of an ejection.
+type Ejection = (usize, u8, Instant);
 
 pub(super) struct EjectHarness {
     // First, so that the workers end before their runtime does.
@@ -91,7 +139,12 @@ pub(super) struct EjectHarness {
     outliers: Arc<Outliers>,
     failures: usize,
     selections: usize,
-    ejections: Vec<Ejection>,
+    /// The timers that have not readmitted yet, with the release of a due one.
+    timers: BTreeMap<Ejection, Option<oneshot::Sender<()>>>,
+    events: UnboundedReceiver<(TimerId, TimerEvent)>,
+    reporter: UnboundedSender<(TimerId, TimerEvent)>,
+    /// The ends of the ejections that no timer has lifted.
+    out: BTreeMap<(usize, u8), Instant>,
     /// How many outages each endpoint had, and when the last one ends.
     outages: BTreeMap<u8, (u32, Instant)>,
     violated: bool,
@@ -101,9 +154,9 @@ pub(super) struct EjectHarness {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PoolKey {
     position: usize,
-    /// Readiness and remaining ejection of each endpoint. One that is not ready
+    /// Each endpoint with its readiness and remaining ejection. One that is not ready
     /// and has nothing left waits for its timer.
-    endpoints: Vec<(bool, Option<Duration>)>,
+    endpoints: Vec<(u8, bool, Option<Duration>)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -111,7 +164,7 @@ pub(super) struct EjectKey {
     pools: Vec<PoolKey>,
     /// Outages and the rest of the current one, by address.
     outages: Vec<(u32, Duration)>,
-    /// Pool, endpoint and remaining time of each timer.
+    /// Pool, endpoint and remaining time of each timer, older ones first.
     timers: Vec<(usize, u8, Duration)>,
     busy: Vec<(EjectStep, usize, usize)>,
     failures: usize,
@@ -124,6 +177,13 @@ impl EjectKey {
     pub(super) fn ejecting(&self) -> usize {
         let ejecting = |(op, ..): &&(EjectStep, usize, usize)| matches!(op, EjectStep::Fail(..));
         self.busy.iter().filter(ejecting).count()
+    }
+
+    /// The ready endpoints of a pool.
+    pub(super) fn ready(&self, pool: usize) -> Vec<u8> {
+        let endpoints = self.pools[pool].endpoints.iter();
+        let ready = endpoints.filter(|(_, ready, _)| *ready);
+        ready.map(|(endpoint, ..)| *endpoint).collect()
     }
 
     /// A selection found no ready endpoint in its whole scan.
@@ -146,11 +206,7 @@ impl EjectKey {
 
 impl fmt::Display for EjectKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ready: Vec<Vec<bool>> = self
-            .pools
-            .iter()
-            .map(|pool| pool.endpoints.iter().map(|(ready, _)| *ready).collect())
-            .collect();
+        let ready: Vec<_> = (0..self.pools.len()).map(|n| self.ready(n)).collect();
         write!(
             f,
             "ready {ready:?}, busy {:?}, timers {:?}",
@@ -161,6 +217,13 @@ impl fmt::Display for EjectKey {
 
 fn addr(endpoint: u8) -> SocketAddr {
     ([10, 0, 0, endpoint], 80).into()
+}
+
+fn number(addr: SocketAddr) -> u8 {
+    match addr.ip() {
+        IpAddr::V4(ip) => ip.octets()[3],
+        IpAddr::V6(_) => unreachable!("the model has no IPv6 endpoints"),
+    }
 }
 
 impl EjectHarness {
@@ -255,11 +318,13 @@ impl EjectHarness {
         if new {
             *end = now + expected;
         }
-        self.ejections.push(Ejection {
-            pool,
-            endpoint,
-            until: now + duration,
-        });
+        let until = now + duration;
+        self.out.insert((pool, endpoint), until);
+        self.timers.insert((pool, endpoint, until), None);
+        // Before time can pass.
+        let (id, event) = self.next_event();
+        assert_eq!(id, self.id((pool, endpoint, until)));
+        assert!(matches!(event, TimerEvent::Registered), "{event:?}");
         if duration != expected {
             return Err(format!("out for {duration:?} instead of {expected:?}"));
         }
@@ -271,43 +336,71 @@ impl EjectHarness {
         Instant::now()
     }
 
-    /// Move the clock without running a task.
-    fn tick(&self) {
-        let _entered = self.runtime.enter();
-        // The first poll moves the clock, then the future yields to the tasks.
-        let advance = pin!(tokio::time::advance(TICK));
-        assert!(
-            advance
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
+    fn id(&self, (pool, endpoint, until): Ejection) -> TimerId {
+        (Arc::as_ptr(&self.pools[pool]).addr(), addr(endpoint), until)
     }
 
-    fn run_timers(&mut self) {
-        // Always ready to run, so the paused clock does not move by itself.
-        self.runtime.block_on(async {
-            for _ in 0..4 {
-                tokio::task::yield_now().await;
-            }
-        });
+    /// Run the timers until one reports. The one that will is ready to run, so
+    /// the paused clock does not move by itself.
+    fn next_event(&mut self) -> (TimerId, TimerEvent) {
+        let before = self.now();
+        TIMERS.set(Some(self.reporter.clone()));
+        let event = self.runtime.block_on(self.events.recv());
+        TIMERS.set(None);
+        assert_eq!(self.now(), before, "waited for a timer that is not due");
+        event.expect("the harness has a sender")
+    }
+
+    /// Move the clock, and wait until every timer that is due is held.
+    fn tick(&mut self) {
+        {
+            let _entered = self.runtime.enter();
+            // The first poll moves the clock, then the future yields to the tasks.
+            let advance = pin!(tokio::time::advance(TICK));
+            let polled = advance.poll(&mut Context::from_waker(Waker::noop()));
+            assert!(polled.is_pending());
+        }
         let now = self.now();
-        self.ejections.retain(|e| e.until > now);
+        let due = |(timer, held): (&Ejection, &Option<_>)| timer.2 <= now && held.is_none();
+        while self.timers.iter().any(due) {
+            let (id, event) = self.next_event();
+            let TimerEvent::Due(release) = event else {
+                panic!("{event:?} of {id:?} during a tick");
+            };
+            let mut timers = self.timers.keys().copied();
+            let timer = timers.find(|timer| self.id(*timer) == id);
+            self.timers
+                .insert(timer.expect("a known timer"), Some(release));
+        }
     }
 
-    /// Compare every endpoint with the account. One whose timer is late may be
-    /// in either state.
+    fn readmit(&mut self, pool: usize, endpoint: u8, nth: usize) {
+        let mut timers = self.timers.keys().copied();
+        let own = |timer: &Ejection| (timer.0, timer.1) == (pool, endpoint);
+        let timer = timers.by_ref().filter(own).nth(nth).expect("a timer");
+        let release = self.timers.remove(&timer).flatten().expect("it is held");
+        release.send(()).expect("it waits");
+        let (id, event) = self.next_event();
+        assert_eq!(id, self.id(timer));
+        assert!(matches!(event, TimerEvent::Done), "{event:?}");
+        // A later ejection stays.
+        if self.out.get(&(pool, endpoint)) == Some(&timer.2) {
+            self.out.remove(&(pool, endpoint));
+        }
+    }
+
+    /// Compare every endpoint with the account.
     fn check(&self) -> Result<(), String> {
         let now = self.now();
         for (n, pool) in self.pools.iter().enumerate() {
             if pool.ready_count() == 0 {
                 return Err(format!("pool {n} has no ready endpoint"));
             }
+            let out = self.out.iter().filter(|((pool, _), _)| *pool == n);
+            let out: BTreeMap<_, _> = out.map(|((_, e), end)| (addr(*e), *end - now)).collect();
             for endpoint in pool.endpoints() {
-                let own = |e: &&Ejection| e.pool == n && addr(e.endpoint) == endpoint.addr;
-                let end = self.ejections.iter().filter(own).map(|e| e.until).max();
-                let ready = endpoint.ready();
-                if end.map_or(!ready, |end| end > now && ready) {
-                    let left = end.map(|end| end - now);
+                let (ready, left) = (endpoint.ready(), out.get(&endpoint.addr));
+                if ready == left.is_some() {
                     return Err(format!(
                         "{} in pool {n} is ready: {ready}, with {left:?} left",
                         endpoint.addr
@@ -347,6 +440,7 @@ impl World for Ejecting {
             .build()
             .map_err(|e| Inconclusive(e.to_string()))?;
         let pools = self.pools.iter();
+        let (reporter, events) = unbounded_channel();
         let outliers = Outliers::new(OutlierConfig {
             base_ejection: TICK,
             max_ejection: TICK * LONGEST,
@@ -360,7 +454,10 @@ impl World for Ejecting {
             outliers: Arc::new(outliers),
             failures: 0,
             selections: 0,
-            ejections: Vec::new(),
+            timers: BTreeMap::new(),
+            events,
+            reporter,
+            out: BTreeMap::new(),
             outages: BTreeMap::new(),
             violated: false,
             runtime,
@@ -382,19 +479,14 @@ impl World for Ejecting {
             endpoints: pool
                 .endpoints()
                 .iter()
-                .map(|e| (e.ready(), pool.ejected_for(&e.addr)))
+                .map(|e| (number(e.addr), e.ready(), pool.ejected_for(&e.addr)))
                 .collect(),
         });
-        let mut timers: Vec<_> = harness
-            .ejections
-            .iter()
-            .map(|e| (e.pool, e.endpoint, e.until - now))
-            .collect();
-        timers.sort_unstable();
+        let timers = harness.timers.keys();
         EjectKey {
             pools: pools.collect(),
             outages: addrs.iter().map(|a| harness.outliers.outage(a)).collect(),
-            timers,
+            timers: timers.map(|&(pool, e, end)| (pool, e, end - now)).collect(),
             busy: harness
                 .busy
                 .iter()
@@ -418,8 +510,8 @@ impl World for Ejecting {
                 harness.tick();
                 Ok(())
             }
-            EjectStep::Timers => {
-                harness.run_timers();
+            EjectStep::Readmit(pool, endpoint, nth) => {
+                harness.readmit(pool, endpoint, nth);
                 Ok(())
             }
         };
@@ -449,12 +541,21 @@ impl World for Ejecting {
             .map(|(n, _)| EjectStep::Select(n));
         let due = |(.., left): &(usize, u8, Duration)| left.is_zero();
         let tick = (!key.timers.iter().all(due)).then_some(EjectStep::Tick);
-        let timers = key.timers.iter().any(due).then_some(EjectStep::Timers);
+        let timers = key
+            .timers
+            .iter()
+            .enumerate()
+            .filter(|(_, timer)| due(timer));
+        let readmissions = timers.map(|(i, &(pool, endpoint, _))| {
+            let same = |t: &&(usize, u8, Duration)| (t.0, t.1) == (pool, endpoint);
+            let older = key.timers[..i].iter().filter(same).count();
+            EjectStep::Readmit(pool, endpoint, older)
+        });
         Ok(failures
             .chain(selections)
             .chain((0..key.busy.len()).map(EjectStep::Go))
             .chain(tick)
-            .chain(timers)
+            .chain(readmissions)
             .collect())
     }
 
@@ -463,12 +564,12 @@ impl World for Ejecting {
     }
 
     fn is_timer(step: &EjectStep) -> bool {
-        matches!(step, EjectStep::Tick | EjectStep::Timers)
+        matches!(step, EjectStep::Tick | EjectStep::Readmit(..))
     }
 
     /// Nobody is busy, and every endpoint is back.
     fn is_good(key: &EjectKey) -> bool {
         let endpoints = key.pools.iter().flat_map(|pool| &pool.endpoints);
-        key.busy.is_empty() && endpoints.into_iter().all(|(ready, _)| *ready)
+        key.busy.is_empty() && endpoints.into_iter().all(|(_, ready, _)| *ready)
     }
 }

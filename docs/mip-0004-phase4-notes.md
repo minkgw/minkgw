@@ -348,9 +348,12 @@ order, not only in the one that a test forces.
   what happens, on real threads, but only one runs at a time. The checkpoints are
   those of 4a. Each lies between a check and the update that relies on it.
 - `dp_model/ejection.rs` in the core: workers report failures and select
-  endpoints, the clock moves, and due timers run, possibly late. No pool may be
-  without a ready endpoint, no selection may fail, each ejection lasts exactly
-  its time, and one outage counts once across pools.
+  endpoints, the clock moves, and due timers run one at a time, possibly late. No
+  pool may be without a ready endpoint, no selection may fail, each ejection lasts
+  until its own timer runs, and one outage counts once across pools.
+- Each timer reports to the model when it is registered, before the clock may
+  move, and is held once it is due until its own step. So a worker can run between
+  two timers of one tick, which a test checks in both orders.
 - `rama/dp_model/budget.rs` in the adapter: workers return connections to a pool
   with 1,023 or 1,024 idle ones, with and without an expired one, while requests
   take some and the sweep runs. The places must cover the idle connections and
@@ -361,18 +364,20 @@ order, not only in the one that a test forces.
 
 | World | States | Edges |
 |---|---:|---:|
-| ejections from one pool | 131 | 269 |
-| ejections from two pools | 152 | 269 |
+| ejections from one pool | 136 | 282 |
+| ejections from two pools | 156 | 282 |
+| ejections of three endpoints | 629 | 1,455 |
 | returns to the last place | 48 | 69 |
 | returns to a full pool, without and with an expired connection | 160, 231 | 275, 422 |
-| three workers, one pool of 2 or 3 endpoints (deep) | 1,194, 3,934 | 3,562, 12,527 |
-| three workers, two pools (deep) | 4,453 | 14,061 |
+| three workers, one pool of 2 or 3 endpoints (deep) | 1,310, 4,159 | 3,988, 13,759 |
+| three workers, two pools (deep) | 4,793 | 15,617 |
 | three workers return connections, 4 variants (deep) | 2,351 to 7,920 | 6,313 to 26,543 |
 
-The deep worlds add about 13 s to the core step of `dp-deep.yml` and 32 s to the
+The deep worlds add about 25 s to the core step of `dp-deep.yml` and 32 s to the
 dataplane step on 4 cores, of the 20 minutes that the job has. Its filter picks
 them up, so the workflow did not change. Fourth operations were tried and left
-out: the search for two pools took 101 s, that for returns over 4 minutes.
+out: the search for two pools took 101 s when due timers still
+ran together, that for returns over 4 minutes.
 
 Bounds: a run between two checkpoints is one step, so orders within one, such as
 an eviction that loses its target to another worker, are not covered. Nor are
@@ -381,19 +386,19 @@ memory orderings.
 Also here: the drain test with an active session counted its silence from a time
 before any exchange. It now needs a reply first.
 
-Cumulative instructions of `main` after 4f since 96cf428, the last commit before
-Phase 4. 4g changes only test code:
+Cumulative instructions with 4g since 96cf428, the last commit before Phase 4. Some
+counts vary by about 1% between runs:
 
 | Scenario | Difference |
 |---|---:|
 | `plan_request_exact` | 0.00% |
-| `plan_request_prefix_scan` | +2.67% |
-| `plan_request_no_match` | +0.23% |
+| `plan_request_prefix_scan` | +1.60% |
+| `plan_request_no_match` | -1.88% |
 | `apply_config_cold` | +0.30% |
-| `apply_config_endpoint_update` | +0.04% |
-| `frontend_tls_select` | -0.15% |
+| `apply_config_endpoint_update` | 0.00% |
+| `frontend_tls_select` | 0.00% |
 | `listener_manager_idle_100_ticks` | +4.64% |
-| `compile_config` | -0.16% |
+| `compile_config` | +0.21% |
 
 All are within the limit of 5%. The largest is the drain signal that the listener
 manager polls in each pass since 4e. The HTTP/1 pool is not in the gate; 4a has a
