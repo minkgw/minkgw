@@ -30,8 +30,12 @@ use crate::router::{MirrorTarget, ProxySnapshot, RequestHeaders};
 
 const STEP: Duration = Duration::from_secs(5);
 /// What a queued part costs beyond its bytes, restated from the design.
-const OVERHEAD: usize = 64;
-const REASONS: [&str; 5] = ["connect", "write", "timeout", "overflow", "aborted"];
+const OVERHEAD: usize = 128;
+const REASONS: [&str; 7] = [
+    "connect", "write", "timeout", "idle", "closed", "overflow", "aborted",
+];
+/// The size of the buffer the client's parts are slices of.
+const READ_BUFFER: usize = 8192;
 
 #[derive(Clone, Debug)]
 pub(super) struct Mirroring {
@@ -230,6 +234,12 @@ pub(super) struct MirrorKey {
 }
 
 impl MirrorKey {
+    /// The target has everything the client has sent so far.
+    fn waits_for_client(&self) -> bool {
+        let caught_up = self.decoded.head && self.decoded.parts == self.sent;
+        caught_up && self.client == Client::Sending
+    }
+
     pub(super) fn is_delivered(&self) -> bool {
         self.finished && self.decoded.complete.is_some()
     }
@@ -387,13 +397,18 @@ impl MirrorHarness {
 
     fn apply(&mut self, step: MirrorStep) -> Effects {
         let before = self.key();
+        let mut buffer = None;
         match step {
             MirrorStep::Part => {
-                let part = Bytes::from_static(self.scenario.parts[self.sent].as_bytes());
+                let text = self.scenario.parts[self.sent].as_bytes();
+                let mut read = vec![0; READ_BUFFER];
+                read[..text.len()].copy_from_slice(text);
+                let part = Bytes::from(read).slice(..text.len());
                 self.sent += 1;
                 if let Some(feed) = &mut self.feed {
                     feed.data(&part);
                 }
+                buffer = Some(part);
             }
             MirrorStep::End => {
                 let mut trailers = HeaderMap::new();
@@ -416,8 +431,14 @@ impl MirrorHarness {
             MirrorStep::Respond => lock(&self.wire).responded = true,
             MirrorStep::Expire => self.runtime.block_on(tokio::time::advance(STEP)),
         }
+        // Before the mirror runs, while the part is still queued.
+        let retained = buffer.is_some_and(|part| !part.is_unique());
         self.settle();
         let mut effects = Effects::default();
+        if retained {
+            effects.violate("the queue keeps the read buffer".into());
+            self.violated = true;
+        }
         if let Some(violation) = self.violation(step, &before) {
             effects.violate(violation);
             self.violated = true;
@@ -467,6 +488,9 @@ impl MirrorHarness {
         if !now.finished && queued > limit {
             return Some(format!("{queued} bytes queued, over {limit}"));
         }
+        if now.responded && got.head && !now.finished {
+            return Some("the mirror outlives its target".into());
+        }
         // A new failure has the cause that this step supplied.
         if now.failure == before.failure {
             return None;
@@ -474,7 +498,9 @@ impl MirrorHarness {
         let justified = match now.failure {
             Some("connect") => step == MirrorStep::Refuse,
             Some("write") => step == MirrorStep::Reset || now.reset,
-            Some("timeout") => step == MirrorStep::Expire,
+            Some("timeout") => step == MirrorStep::Expire && !before.waits_for_client(),
+            Some("idle") => step == MirrorStep::Expire && before.waits_for_client(),
+            Some("closed") => now.responded,
             Some("overflow") => step == MirrorStep::Part && queued > limit,
             Some("aborted") => self.client == Client::Aborted,
             _ => false,
@@ -564,10 +590,8 @@ impl World for Mirroring {
         Self::is_system(step)
     }
 
-    /// The mirror has ended, or has sent everything it was given and waits for
-    /// a client that is still sending.
+    /// The mirror has ended, whatever the client and the target do.
     fn is_good(key: &MirrorKey) -> bool {
-        let caught_up = key.decoded.head && key.decoded.parts == key.sent;
-        key.finished || (caught_up && key.client == Client::Sending)
+        key.finished
     }
 }

@@ -11,6 +11,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -30,17 +31,54 @@ use crate::router::{BackendTlsEntry, MirrorTarget, ProxySnapshot, RequestHeaders
 
 /// Mirrors in flight per pod. Beyond that they are skipped.
 const MAX_MIRRORS: usize = 128;
-static SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(MAX_MIRRORS)));
+/// Of these, mirrors whose body still streams from the client. Slow uploads can
+/// hold no more, so requests with a complete body are always mirrored.
+const MAX_STREAMING_MIRRORS: usize = MAX_MIRRORS / 2;
+static SLOTS: LazyLock<Slots> = LazyLock::new(|| Slots::new(MAX_MIRRORS, MAX_STREAMING_MIRRORS));
+
+struct Slots {
+    all: Arc<Semaphore>,
+    streaming: Arc<Semaphore>,
+}
+
+/// Held by a running mirror.
+pub(crate) struct Slot {
+    _any: OwnedSemaphorePermit,
+    _streaming: Option<OwnedSemaphorePermit>,
+}
+
+impl Slots {
+    fn new(all: usize, streaming: usize) -> Self {
+        Self {
+            all: Arc::new(Semaphore::new(all)),
+            streaming: Arc::new(Semaphore::new(streaming)),
+        }
+    }
+
+    fn take(&self, streaming: bool) -> Option<Slot> {
+        let take = |slots: &Arc<Semaphore>| Arc::clone(slots).try_acquire_owned().ok();
+        let of_streaming = if streaming {
+            Some(take(&self.streaming)?)
+        } else {
+            None
+        };
+        Some(Slot {
+            _any: take(&self.all)?,
+            _streaming: of_streaming,
+        })
+    }
+}
 
 /// Bound on connecting (with TLS and the request head), on writing each part
-/// of the body, and on waiting for the response. Waiting for the client's next
-/// part is bounded by the primary request instead.
+/// of the body, on waiting for the client's next part, and on waiting for the
+/// response.
 const STEP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How far a mirror may fall behind a streamed body. It has to cover what the
 /// primary takes while the mirror still connects.
 const MAX_QUEUED_BYTES: usize = 1024 * 1024;
-/// Charged per queued part, so tiny parts cannot grow the queue unchecked.
-const PART_OVERHEAD: usize = 64;
+/// Charged per queued part for its allocations and its place in the queue, so
+/// tiny parts cannot grow the queue unchecked.
+const PART_OVERHEAD: usize = 128;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
@@ -53,11 +91,15 @@ pub(crate) enum Failure {
     /// The BackendTLSPolicy of the target is invalid.
     InvalidTls(String),
     NoEndpoint,
-    /// [`MAX_MIRRORS`] are in flight.
+    /// [`MAX_MIRRORS`] or [`MAX_STREAMING_MIRRORS`] are in flight.
     Busy,
     Connect(io::Error),
     Write(io::Error),
     Timeout,
+    /// The client sent no part of the body for too long.
+    Idle,
+    /// The target closed the connection before it had the whole body.
+    Closed,
     /// The target fell behind by more than [`MAX_QUEUED_BYTES`].
     Overflow,
     /// The request body ended early: the client, or the primary, gave up.
@@ -73,6 +115,8 @@ impl Failure {
             Self::Connect(_) => "connect",
             Self::Write(_) => "write",
             Self::Timeout => "timeout",
+            Self::Idle => "idle",
+            Self::Closed => "closed",
             Self::Overflow => "overflow",
             Self::Aborted => "aborted",
         }
@@ -93,12 +137,31 @@ impl fmt::Display for Failure {
         match self {
             Self::InvalidTls(why) => write!(f, "invalid BackendTLSPolicy ({why})"),
             Self::NoEndpoint => write!(f, "no ready endpoint"),
-            Self::Busy => write!(f, "{MAX_MIRRORS} mirrors in flight"),
+            Self::Busy => write!(f, "too many mirrors in flight"),
             Self::Connect(e) => write!(f, "connect failed: {e}"),
             Self::Write(e) => write!(f, "write failed: {e}"),
             Self::Timeout => write!(f, "timed out"),
+            Self::Idle => write!(f, "the client stopped sending the request body"),
+            Self::Closed => write!(f, "closed by the target before the end of the body"),
             Self::Overflow => write!(f, "too far behind the primary"),
             Self::Aborted => write!(f, "the request body ended early"),
+        }
+    }
+}
+
+/// Counts the failure of one running mirror. The feed and the task can both
+/// notice one: aborting the task does not stop a poll that is already running
+/// on another worker. Only the first is counted.
+struct Report {
+    service: Arc<str>,
+    failures: IntCounterVec,
+    reported: AtomicBool,
+}
+
+impl Report {
+    fn record(&self, why: &Failure) {
+        if !self.reported.swap(true, Ordering::Relaxed) {
+            why.record(&self.service, &self.failures);
         }
     }
 }
@@ -236,15 +299,32 @@ fn request_head<H: RequestHeaders + ?Sized>(
     head
 }
 
+/// Whether `name` (in lower case) may be sent as a trailer. RFC 9110 §6.5.1
+/// excludes fields for framing, routing, authentication and the content's
+/// format. The HTTP/1 client of the primary drops the same ones.
+pub fn is_permitted_trailer(name: &str) -> bool {
+    !matches!(
+        name,
+        "authorization"
+            | "cache-control"
+            | "content-encoding"
+            | "content-length"
+            | "content-range"
+            | "content-type"
+            | "host"
+            | "max-forwards"
+            | "set-cookie"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+    )
+}
+
 fn trailer_section(trailers: Option<&dyn RequestHeaders>) -> Vec<u8> {
     let mut section = Vec::new();
     if let Some(trailers) = trailers {
         trailers.for_each(&mut |name, value| {
-            // RFC 9110 §6.5.1: these would change how the message is read.
-            if !matches!(
-                name,
-                "content-length" | "transfer-encoding" | "host" | "trailer"
-            ) {
+            if is_permitted_trailer(name) {
                 push_field(&mut section, name, value);
             }
         });
@@ -264,7 +344,7 @@ pub fn mirror_buffered(
             Some(_) => Framing::Chunked,
             None => Framing::Length(body.len() as u64),
         };
-        if let Some(target) = mirror.dispatch(framing, metrics) {
+        if let Some(target) = mirror.dispatch(framing, false, metrics) {
             // The bytes are shared with the primary's attempts, so they do not
             // count against the queue.
             if !body.is_empty() {
@@ -290,7 +370,7 @@ pub fn mirror_stream(
                 Some(n) if mirror.trailer.is_none() => Framing::Length(n),
                 _ => Framing::Chunked,
             };
-            mirror.dispatch(framing, metrics)
+            mirror.dispatch(framing, true, metrics)
         })
         .collect();
     MirrorFeed { targets }
@@ -307,9 +387,19 @@ pub struct MirrorFeed {
 impl MirrorFeed {
     /// The primary received `chunk`.
     pub fn data(&mut self, chunk: &Bytes) {
-        if !chunk.is_empty() {
-            self.targets.retain(|target| target.push(chunk));
+        if chunk.is_empty() || self.targets.is_empty() {
+            return;
         }
+        // The chunk is a slice of the connection's read buffer, and a queued
+        // slice would keep all of that alive. Queue what is charged for.
+        let part = Bytes::copy_from_slice(chunk);
+        #[cfg(all(test, not(coverage)))]
+        let part = if Mutation::QueueReadBuffer.is_active() {
+            chunk.clone()
+        } else {
+            part
+        };
+        self.targets.retain(|target| target.push(&part));
     }
 
     /// The body is complete.
@@ -329,12 +419,11 @@ enum Part {
 
 /// The sending side of one running mirror.
 pub(crate) struct Target {
-    service: Arc<str>,
     queue: mpsc::UnboundedSender<Part>,
     /// Bytes the queue still has room for.
     pub(crate) room: Arc<Semaphore>,
     pub(crate) task: JoinHandle<()>,
-    failures: IntCounterVec,
+    report: Arc<Report>,
 }
 
 impl Target {
@@ -356,7 +445,7 @@ impl Target {
             Err(_) if Mutation::UnboundedMirrorQueue.is_active() => None,
             Err(_) => {
                 self.task.abort();
-                Failure::Overflow.record(&self.service, &self.failures);
+                self.report.record(&Failure::Overflow);
                 return false;
             }
         };
@@ -370,9 +459,14 @@ impl Target {
 }
 
 impl Mirror {
-    fn dispatch(&self, framing: Framing, metrics: &ProxyMetrics) -> Option<Target> {
+    fn dispatch(
+        &self,
+        framing: Framing,
+        streaming: bool,
+        metrics: &ProxyMetrics,
+    ) -> Option<Target> {
         let failures = &metrics.mirror_failures_total;
-        let Ok(slot) = Arc::clone(&SLOTS).try_acquire_owned() else {
+        let Some(slot) = SLOTS.take(streaming) else {
             Failure::Busy.record(&self.service, failures);
             return None;
         };
@@ -396,7 +490,7 @@ impl Mirror {
         &self,
         framing: Framing,
         connect: impl Future<Output = io::Result<S>> + Send + 'static,
-        slot: OwnedSemaphorePermit,
+        slot: impl Send + 'static,
         failures: &IntCounterVec,
     ) -> Target
     where
@@ -404,20 +498,24 @@ impl Mirror {
     {
         let head = self.framed_head(framing);
         let (queue, parts) = mpsc::unbounded_channel();
-        let (service, counted) = (Arc::clone(&self.service), failures.clone());
+        let report = Arc::new(Report {
+            service: Arc::clone(&self.service),
+            failures: failures.clone(),
+            reported: AtomicBool::new(false),
+        });
+        let task_report = Arc::clone(&report);
         let step = self.limits.step;
         let task = tokio::spawn(async move {
             let _slot = slot;
             if let Err(why) = send(connect, &head, framing, parts, step).await {
-                why.record(&service, &counted);
+                task_report.record(&why);
             }
         });
         Target {
-            service: Arc::clone(&self.service),
             queue,
             room: Arc::new(Semaphore::new(self.limits.queued_bytes)),
             task,
-            failures: failures.clone(),
+            report,
         }
     }
 
@@ -474,26 +572,41 @@ async fn send<S: AsyncRead + AsyncWrite>(
     let mut discarded = tokio::io::sink();
     let discard = tokio::io::copy(&mut reader, &mut discarded);
     tokio::pin!(discard);
-    let answered = {
+    {
         let body = send_body(&mut writer, framing, parts, step);
         tokio::pin!(body);
         tokio::select! {
             biased;
-            sent = &mut body => {
-                sent?;
-                false
-            }
-            _ = &mut discard => {
-                body.await?;
-                true
+            sent = &mut body => sent?,
+            // A target that is gone takes no more of the body.
+            closed = &mut discard => {
+                #[cfg(all(test, not(coverage)))]
+                if Mutation::MirrorOutlivesTarget.is_active() {
+                    return body.await;
+                }
+                return Err(closed.map_or_else(Failure::Write, |_| Failure::Closed));
             }
         }
-    };
-    if !answered && framing != Framing::Length(0) {
+    }
+    if framing != Framing::Length(0) {
         let _ = tokio::time::timeout(step, discard).await;
     }
     let _ = tokio::time::timeout(step, writer.shutdown()).await;
     Ok(())
+}
+
+/// The next part of the body, or None if it ended early.
+async fn next_part(
+    parts: &mut mpsc::UnboundedReceiver<Part>,
+    limit: Duration,
+) -> Result<Option<Part>, Failure> {
+    #[cfg(all(test, not(coverage)))]
+    if Mutation::MirrorWaitsForIdleClient.is_active() {
+        return Ok(parts.recv().await);
+    }
+    tokio::time::timeout(limit, parts.recv())
+        .await
+        .map_err(|_| Failure::Idle)
 }
 
 async fn send_body<W: AsyncWrite + Unpin>(
@@ -509,7 +622,7 @@ async fn send_body<W: AsyncWrite + Unpin>(
     // A body of known length is complete with its last byte. The primary may
     // stop reading there, before the end is announced.
     while left != Some(0) {
-        match parts.recv().await {
+        match next_part(&mut parts, step).await? {
             Some(Part::Data(bytes, _room)) => {
                 if let Some(n) = &mut left {
                     *n = n.checked_sub(bytes.len() as u64).ok_or(Failure::Aborted)?;
@@ -555,4 +668,129 @@ async fn write_end<W: AsyncWrite + Unpin>(writer: &mut W, trailers: &[u8]) -> io
     writer.write_all(trailers).await?;
     writer.write_all(b"\r\n").await?;
     writer.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use super::*;
+    use crate::metrics::shared_metrics;
+
+    /// A mirror to `addr` with short limits.
+    fn mirror_to(addr: SocketAddr) -> Mirror {
+        Mirror {
+            service: Arc::from("mirror-unit"),
+            addr,
+            tls: None,
+            head: b"POST / HTTP/1.1\r\n".to_vec(),
+            has_length: false,
+            trailer: None,
+            limits: Limits {
+                step: Duration::from_millis(100),
+                queued_bytes: MAX_QUEUED_BYTES,
+            },
+        }
+    }
+
+    fn failures(reason: &str) -> u64 {
+        let total = &shared_metrics().mirror_failures_total;
+        total.with_label_values(&["mirror-unit", reason]).get()
+    }
+
+    /// The HTTP/1 server hands out slices of its read buffer. A queued slice
+    /// would keep the whole buffer alive, however small it is.
+    #[tokio::test]
+    async fn a_queued_part_does_not_keep_the_read_buffer_alive() {
+        let hung = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirrors = [mirror_to(hung.local_addr().unwrap())];
+        let mut feed = mirror_stream(&mirrors, None, shared_metrics());
+        let chunk = Bytes::from(vec![b'x'; 8192]).slice(..1);
+        feed.data(&chunk);
+        assert_eq!(feed.targets.len(), 1);
+        assert!(chunk.is_unique(), "the queue holds the read buffer");
+    }
+
+    /// A target whose write blocks its worker until it is told to fail.
+    struct HeldWrite {
+        entered: std::sync::mpsc::Sender<()>,
+        fail: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl AsyncRead for HeldWrite {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for HeldWrite {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.entered.send(()).unwrap();
+            let _ = self.fail.recv();
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Aborting a task does not stop a poll that is running on another worker,
+    /// so the task can still fail after the feed has cancelled it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overflow_during_a_failing_write_is_counted_once() {
+        let opts = prometheus::Opts::new("failures", "test");
+        let failures = IntCounterVec::new(opts, &["service", "reason"]).unwrap();
+        let (entered, writing) = std::sync::mpsc::channel();
+        let (release, fail) = std::sync::mpsc::channel();
+        let mut mirror = mirror_to(([127, 0, 0, 1], 1).into());
+        mirror.limits.queued_bytes = 0;
+        let connect = async { Ok(HeldWrite { entered, fail }) };
+        let target = mirror.start(Framing::Chunked, connect, (), &failures);
+        writing.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!target.push(&Bytes::from_static(b"x")), "overflows");
+        release.send(()).unwrap();
+        let _ = target.task.await;
+        let count = |reason| failures.with_label_values(&["mirror-unit", reason]).get();
+        assert_eq!((count("overflow"), count("write")), (1, 0));
+    }
+
+    #[test]
+    fn streaming_mirrors_leave_slots_for_complete_requests() {
+        let slots = Slots::new(4, 2);
+        let streaming: Vec<_> = (0..3).map(|_| slots.take(true)).collect();
+        assert_eq!(streaming.iter().flatten().count(), 2);
+        let complete: Vec<_> = (0..3).map(|_| slots.take(false)).collect();
+        assert_eq!(complete.iter().flatten().count(), 2);
+        // Every permit of an ended mirror comes back.
+        drop((streaming, complete));
+        assert!(slots.take(true).is_some() && slots.take(false).is_some());
+        assert_eq!(slots.all.available_permits(), 4);
+        assert_eq!(slots.streaming.available_permits(), 2);
+    }
+
+    /// An open target and a client that pauses its upload for ever.
+    #[tokio::test]
+    async fn an_idle_upload_ends_its_mirror() {
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirrors = [mirror_to(target.local_addr().unwrap())];
+        let before = failures("idle");
+        let mut feed = mirror_stream(&mirrors, None, shared_metrics());
+        let _connection = target.accept().await.unwrap();
+        let task = feed.targets.remove(0);
+        let ended = tokio::time::timeout(Duration::from_secs(5), task.task).await;
+        ended.expect("the mirror ends").unwrap();
+        assert_eq!(failures("idle"), before + 1);
+    }
 }

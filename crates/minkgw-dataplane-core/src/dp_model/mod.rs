@@ -105,8 +105,14 @@ pub(crate) enum Mutation {
     SkipOverflowingPart,
     /// Queue without a limit.
     UnboundedMirrorQueue,
+    /// Queue slices that keep the connection's read buffer alive.
+    QueueReadBuffer,
     /// Let a stalled mirror hold its slot for ever.
     MirrorWaitsForever,
+    /// Let a client that pauses its upload hold a mirror's slot for ever.
+    MirrorWaitsForIdleClient,
+    /// Wait for the rest of the body although the target has closed.
+    MirrorOutlivesTarget,
     /// End the mirrored body normally although the client gave up.
     EndAbortedMirror,
     DropMirrorTrailers,

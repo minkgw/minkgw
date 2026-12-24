@@ -22,7 +22,8 @@ Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
    the pool. The retry took it and ended in 502. This is the response half of
    the reuse rule in §5.2: `Conn::response_complete`, set by `TrackedBody`.
 3. Trailers of a buffered body never reached an HTTP/1 backend. Its client
-   sends them only with `Transfer-Encoding: chunked` and a `Trailer` header.
+   sends them only with `Transfer-Encoding: chunked` and a `Trailer` header
+   that names them, so names the client did not announce are added.
 
 ## How mirrors work now
 
@@ -30,10 +31,18 @@ Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
   checkpoints that `fire_mirrors` had, but sends nothing. The adapter calls
   `mirror_buffered` or `mirror_stream` before the first attempt.
 - `MirrorFeed::data` is synchronous, so a mirror cannot make the primary wait.
-- Limits: 5 s to connect and for each write, 1 MiB queued per mirror (each part
-  costs 64 bytes extra), 128 mirrors per pod.
-- A mirror whose body streams follows the client. Waiting for the client's next
-  part has no limit of its own, so long uploads and gRPC streams hold a slot.
+- Limits: 5 s to connect, for each write and for the client's next part, 1 MiB
+  queued per mirror (each part costs 128 bytes extra), 128 mirrors per pod.
+- The feed and the task share a one-shot `Report`, so a mirror is counted once
+  even if it fails while the feed cancels it.
+- Queued parts are copies. The HTTP/1 server hands out slices of its read
+  buffer, and a queued slice would keep the whole buffer alive.
+- A mirror ends once its target closes, even if the body is not finished.
+- §4.3 asks for a bounded queue that never stalls the primary. It sets no limit
+  on idle clients and no reserve. We added both: at most 64 mirrors may stream,
+  so slow uploads cannot stop mirrors of requests with a complete body. A
+  client that keeps trickling bytes can still use up the streaming slots, and
+  streams that pause for over 5 s (idle gRPC) lose their mirror.
 - After a body, the mirror reads the response until the target closes, for up to
   5 s. Closing earlier could reset the connection and lose the end of the body.
 - Without a primary endpoint, a mirror is sent only if its body is already at
@@ -47,14 +56,14 @@ Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
   sockets. `effect_log` in `proxy.rs` records the calls to auth, mirrors and
   primary in order.
 - `dp_model/mirror.rs` runs the production feed and task between a scripted
-  client and target. `is_good` lets a mirror wait only for its client.
+  client and target. Only a finished mirror is good, so none may wait for ever.
 
 | World | States | Edges |
 |---|---:|---:|
-| chunked mirror | 155 | 238 |
-| mirror with a length | 147 | 227 |
+| chunked mirror | 172 | 219 |
+| mirror with a length | 165 | 218 |
 
-- Eight mirror faults, listed in `Mutation`, are found: seven in the mirror
+- Eleven mirror faults, listed in `Mutation`, are found: ten in the mirror
   with their exact shortest trace, and premature selection in the planner.
 - Covered by tests from before Phase 3: auth before the 421 check, namespace
   isolation and invalid backend TLS, `attempt_timeout` limits, shared request

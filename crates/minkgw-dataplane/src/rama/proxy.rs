@@ -44,7 +44,7 @@ use minkgw_dataplane_core::ext_authz::{
 };
 use minkgw_dataplane_core::metrics::{ProxyMetrics, status_label};
 use minkgw_dataplane_core::mirror::{
-    Mirror, MirrorFeed, mirror_buffered, mirror_stream, select_mirrors,
+    Mirror, MirrorFeed, is_permitted_trailer, mirror_buffered, mirror_stream, select_mirrors,
 };
 use minkgw_dataplane_core::otel::traceparent_for_callout;
 use minkgw_dataplane_core::outlier::Outliers;
@@ -1522,8 +1522,16 @@ fn frame_for_trailers(headers: &mut HeaderMap, trailers: &HeaderMap, h2_upstream
         return;
     }
     headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
-    if !headers.contains_key(TRAILER) {
-        for name in trailers.keys() {
+    // The client may have announced none of them, or only some.
+    let is_announced = |headers: &HeaderMap, name: &HeaderName| {
+        let lines = headers.get_all(TRAILER).iter();
+        lines
+            .filter_map(|line| line.to_str().ok())
+            .flat_map(|line| line.split(','))
+            .any(|announced| announced.trim().eq_ignore_ascii_case(name.as_str()))
+    };
+    for name in trailers.keys() {
+        if is_permitted_trailer(name.as_str()) && !is_announced(headers, name) {
             headers.append(TRAILER, HeaderValue::from(name.clone()));
         }
     }
@@ -1615,6 +1623,13 @@ mod tests {
             (chunked, "x-b, x-a".into())
         );
         assert_eq!(framed(None, true), (vec![], String::new()));
+        // A partial announcement is completed, whatever its case.
+        let chunked = vec!["chunked".to_string()];
+        assert_eq!(
+            framed(Some("x-a"), false),
+            (chunked.clone(), "x-a, x-b".into())
+        );
+        assert_eq!(framed(Some("X-B"), false), (chunked, "X-B, x-a".into()));
     }
 
     #[tokio::test]
