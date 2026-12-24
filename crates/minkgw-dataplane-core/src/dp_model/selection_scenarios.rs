@@ -10,6 +10,8 @@ use super::verdict::Failure;
 const HALF: (u32, u32) = (1, 2);
 const ALWAYS: (u32, u32) = (100, 100);
 const NEVER: (u32, u32) = (0, 100);
+/// A fraction that is not set, which mirrors all requests.
+const UNSET: (u32, u32) = (0, 0);
 
 /// The routes, by their index in [`routes`].
 const SPLIT: usize = 0;
@@ -28,7 +30,7 @@ fn routes() -> Vec<Rule> {
         rule(&[1, 1], &[HALF, ALWAYS], true),
         rule(&[0], &[HALF], false),
         rule(&[0, 0], &[HALF], true),
-        rule(&[0, 1], &[NEVER, ALWAYS], false),
+        rule(&[0, 1], &[NEVER, ALWAYS, UNSET], false),
         rule(&[], &[HALF, HALF], false),
     ]
 }

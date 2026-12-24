@@ -244,7 +244,8 @@ impl SelectionHarness {
                 drawn.rolls += 1;
                 self.script.rolls[drawn.rolls - 1] < share
             } else {
-                numerator > 0
+                // No denominator means that the fraction is not set: all requests.
+                numerator > 0 || denominator == 0
             };
             if selected {
                 mirrors.push(format!("mirror-{m}"));

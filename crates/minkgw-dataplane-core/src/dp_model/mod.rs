@@ -1,17 +1,18 @@
 //! Bounded model check of the dataplane's listener manager, config receiver,
-//! startup gate, request mirrors, L4 sessions and selection inputs (MIP-0004 §2
-//! to §4.1, §4.3 and §4.4).
+//! startup gate, request mirrors, L4 sessions, selection inputs and L4 selection
+//! (MIP-0004 §2 to §4.1 and §4.3 to §4.5).
 //!
 //! [`explore`] searches every order of a bounded set of events. [`world`]
 //! drives the production [`ListenerManager::tick`] with scripted sockets.
 //! [`startup`] adds the production [`receive_configs`] loop over a scripted
 //! controller, and the production [`StartupGate`]. [`mirror`] runs mirrors
 //! between a scripted client and target. [`idle`] runs an L4 session between two
-//! scripted peers. [`selection`] plans requests with scripted choices. [`verdict`]
+//! scripted peers. [`selection`] plans requests with scripted choices.
+//! [`l4_selection`] chooses TCP and UDP backends while configs change. [`verdict`]
 //! then checks that, from every reachable state, the
 //! dataplane settles in a good one once the events stop. [`scenarios`],
-//! [`startup_scenarios`], [`mirror_scenarios`], [`idle_scenarios`] and
-//! [`selection_scenarios`] hold the named worlds.
+//! [`startup_scenarios`], [`mirror_scenarios`], [`idle_scenarios`],
+//! [`selection_scenarios`] and [`l4_selection_scenarios`] hold the named worlds.
 //!
 //! [`ListenerManager::tick`]: crate::listener_manager::ListenerManager::tick
 //! [`receive_configs`]: crate::config_receiver::receive_configs
@@ -20,6 +21,8 @@
 mod explore;
 mod idle;
 mod idle_scenarios;
+mod l4_selection;
+mod l4_selection_scenarios;
 mod mirror;
 mod mirror_scenarios;
 mod run;
@@ -148,6 +151,19 @@ pub(crate) enum Mutation {
     ZeroTotalDrawsPosition,
     /// Answer them without asking the route's authorization server.
     ZeroTotalSkipsAuth,
+    /// Restart the rotation of a TCP or UDP target with each config, as before
+    /// §4.5.
+    RestartL4Rotation,
+    /// Keep the target of another listener that has the same port and backends.
+    KeepOtherListenersRotation,
+    /// Keep a target whose backends have changed.
+    KeepChangedBackends,
+    /// Let a UDP listener take over the target of an equal TCP listener.
+    ShareTcpRotation,
+    /// Look up TCP and UDP backends without their namespace, as before §4.5.
+    L4IgnoresNamespace,
+    /// Look up a qualified backend by its name if the config has no groups.
+    QualifiedNameOnlyFallback,
     /// Give each weighted backend the first position of the next one.
     InclusiveInterval,
     /// Roll for mirrors that get all requests, or none.

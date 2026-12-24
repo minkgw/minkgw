@@ -12,6 +12,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use log::{info, warn};
 
+use crate::choice::Positions;
 #[cfg(all(test, not(coverage)))]
 use crate::dp_model::Mutation;
 use crate::listener_manager::{ListenerManager, SocketBinder};
@@ -468,25 +469,39 @@ impl TlsBackendTarget {
 /// One TCPRoute/UDPRoute backendRef.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct L4Backend {
+    pub namespace: String,
     pub service: String,
     pub port: u16,
     pub weight: u32,
 }
 
+/// The Gateway listener that a TCPRoute or UDPRoute is attached to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct L4Listener {
+    pub gateway_namespace: String,
+    pub gateway_name: String,
+    pub name: String,
+}
+
 /// The backends programmed for one TCP or UDP listener port, selected per
 /// connection (TCP) or per client session (UDP) by weighted round robin.
 /// Backends with weight 0 never receive traffic.
+///
+/// A new config keeps the target, and with it the position of the rotation,
+/// while the listener, its port and the list of backends stay the same.
 #[derive(Debug)]
 pub struct L4RouteTarget {
+    pub listener: L4Listener,
     pub backends: Vec<L4Backend>,
     total_weight: u64,
     counter: std::sync::atomic::AtomicU64,
 }
 
 impl L4RouteTarget {
-    pub fn new(backends: Vec<L4Backend>) -> Self {
+    pub fn new(listener: L4Listener, backends: Vec<L4Backend>) -> Self {
         let total_weight = backends.iter().map(|b| b.weight as u64).sum();
         Self {
+            listener,
             backends,
             total_weight,
             counter: std::sync::atomic::AtomicU64::new(0),
@@ -497,18 +512,36 @@ impl L4RouteTarget {
     /// consecutive connections each backend is chosen exactly `weight` times,
     /// which keeps the conformance suite's ±5% tolerance trivially.
     pub fn select(&self) -> Option<&L4Backend> {
+        self.select_at(&mut &self.counter)
+    }
+
+    /// [`Self::select`] with the position from `positions`. Only a list with a
+    /// non-zero total draws one.
+    fn select_at(&self, positions: &mut impl Positions) -> Option<&L4Backend> {
         if self.total_weight == 0 {
+            #[cfg(all(test, not(coverage)))]
+            match Mutation::active() {
+                Some(Mutation::ForwardZeroTotal) => return self.backends.first(),
+                Some(Mutation::ZeroTotalDrawsPosition) => _ = positions.position(),
+                _ => {}
+            }
             return None;
         }
-        let n = self
-            .counter
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % self.total_weight;
+        let n = positions.position() % self.total_weight;
         let mut cumulative = 0u64;
         self.backends.iter().find(|b| {
             cumulative += b.weight as u64;
-            n < cumulative
+            let within = n < cumulative;
+            #[cfg(all(test, not(coverage)))]
+            let within = within || (Mutation::InclusiveInterval.is_active() && n == cumulative);
+            within
         })
+    }
+
+    /// The next position of the rotation, for the model's state key.
+    #[cfg(all(test, not(coverage)))]
+    pub(crate) fn position(&self) -> u64 {
+        self.counter.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -718,8 +751,9 @@ pub fn resolve_backend(lbs: &ServiceLbMap, service: &str, port: u16) -> Option<S
 }
 
 /// Resolve a backend address using full `(namespace, service, port)` identity
-/// when `cfg.namespaced_lbs` is populated, falling back to `lbs` only when
-/// `cfg.namespaced_lbs` is empty (unit tests without compiled backend groups).
+/// in `cfg`. A qualified backend without endpoints there has none. `lbs`, which
+/// ignores namespaces, serves only backends without a namespace in a config
+/// without backend groups. Compiled configs have neither.
 pub fn resolve_namespaced_backend(
     cfg: &L4Config,
     lbs: &ServiceLbMap,
@@ -727,11 +761,50 @@ pub fn resolve_namespaced_backend(
     service: &str,
     port: u16,
 ) -> Option<String> {
-    if !cfg.namespaced_lbs.is_empty() {
-        let key = (Arc::from(namespace), Arc::from(service), port);
-        return Some(cfg.namespaced_lbs.get(&key)?.select()?.to_string());
+    let unqualified = namespace.is_empty();
+    #[cfg(all(test, not(coverage)))]
+    let unqualified = unqualified || Mutation::QualifiedNameOnlyFallback.is_active();
+    if unqualified && cfg.namespaced_lbs.is_empty() {
+        return resolve_backend(lbs, service, port);
     }
-    resolve_backend(lbs, service, port)
+    let key = (Arc::from(namespace), Arc::from(service), port);
+    Some(cfg.namespaced_lbs.get(&key)?.select()?.to_string())
+}
+
+/// Choose the backend of a new TCP connection or UDP session and one of its
+/// endpoints. `target` must come from `cfg`. An error is final: the traffic of
+/// a backend without endpoints does not move to the others.
+pub(crate) fn select_upstream<'a>(
+    cfg: &L4Config,
+    lbs: &ServiceLbMap,
+    target: &'a L4RouteTarget,
+    protocol: &str,
+    port: u16,
+) -> Result<(&'a L4Backend, String), String> {
+    let backend = target
+        .select()
+        .ok_or_else(|| format!("{protocol} route on port {port} has no backend with weight > 0"))?;
+    let addr = resolve_upstream(cfg, lbs, backend).ok_or_else(|| {
+        format!(
+            "no endpoints for {protocol} backend {}/{}:{}",
+            backend.namespace, backend.service, backend.port
+        )
+    })?;
+    Ok((backend, addr))
+}
+
+/// One of the endpoints that `backend` has in `cfg`. Each call takes a position
+/// of the endpoint rotation.
+pub(crate) fn resolve_upstream(
+    cfg: &L4Config,
+    lbs: &ServiceLbMap,
+    backend: &L4Backend,
+) -> Option<String> {
+    #[cfg(all(test, not(coverage)))]
+    if Mutation::L4IgnoresNamespace.is_active() {
+        return resolve_backend(lbs, &backend.service, backend.port);
+    }
+    resolve_namespaced_backend(cfg, lbs, &backend.namespace, &backend.service, backend.port)
 }
 
 /// Sender half of a hand-off channel into one of the network stack's services. The
@@ -1021,18 +1094,10 @@ async fn handle_l4_connection(
                 drop(stream);
                 return Ok(());
             };
-            let backend = target.select().ok_or_else(|| {
-                format!("TCP route on port {port} has no backend with weight > 0")
-            })?;
-            let addr = resolve_backend(lbs, &backend.service, backend.port).ok_or_else(|| {
-                format!(
-                    "no endpoints for TCP backend {}:{}",
-                    backend.service, backend.port
-                )
-            })?;
+            let (backend, addr) = select_upstream(&cfg, lbs, target, "TCP", port)?;
             info!(
-                "L4 proxy: TCP connection from {} -> {} ({})",
-                peer, addr, backend.service
+                "L4 proxy: TCP connection from {} -> {} ({}/{})",
+                peer, addr, backend.namespace, backend.service
             );
             let upstream = connect_upstream(&addr).await?;
             proxy_streams(stream, upstream).await?;
@@ -1210,6 +1275,10 @@ pub fn sni_mux_decision_for_port(cfg: &L4Config, sni: Option<&str>, port: u16) -
 pub(crate) mod idle_tests;
 
 #[cfg(test)]
+#[path = "l4_selection_tests.rs"]
+pub(crate) mod selection_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1257,8 +1326,10 @@ mod tests {
         cfg.http_ports
             .extend([80, 8080, 9090 /* metrics: reserved */]);
         cfg.https_ports.extend([443, 8443]);
-        cfg.tcp_proxy
-            .insert(9300, Arc::new(L4RouteTarget::new(vec![])));
+        cfg.tcp_proxy.insert(
+            9300,
+            Arc::new(L4RouteTarget::new(Default::default(), vec![])),
+        );
         let ports = desired_l4_ports(&cfg);
         assert_eq!(
             ports.into_iter().collect::<Vec<_>>(),
@@ -1285,8 +1356,10 @@ mod tests {
         let mut cfg = L4Config::default();
         cfg.http_ports.insert(80);
         cfg.https_ports.insert(443);
-        cfg.tcp_proxy
-            .insert(9300, Arc::new(L4RouteTarget::new(vec![])));
+        cfg.tcp_proxy.insert(
+            9300,
+            Arc::new(L4RouteTarget::new(Default::default(), vec![])),
+        );
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "*.example.com".into(),
             routes: HashMap::new(),
@@ -1607,9 +1680,11 @@ mod tests {
 
     fn tcp_target(backends: &[(&str, u16, u32)]) -> Arc<L4RouteTarget> {
         Arc::new(L4RouteTarget::new(
+            L4Listener::default(),
             backends
                 .iter()
                 .map(|(s, p, w)| L4Backend {
+                    namespace: String::new(),
                     service: (*s).to_string(),
                     port: *p,
                     weight: *w,
@@ -1670,6 +1745,51 @@ mod tests {
         let target = tcp_target(&[("v1", 3000, 0)]);
         assert!(target.select().is_none());
         assert!(tcp_target(&[]).select().is_none());
+    }
+
+    #[test]
+    fn l4_backends_own_the_positions_of_their_interval() {
+        use crate::choice::Script;
+        for (weights, rotation) in [
+            (&[1, 1][..], &["0", "1"][..]),
+            (&[0, 1], &["1"]),
+            (&[2, 0, 1], &["0", "0", "2"]),
+        ] {
+            let backends = weights.iter().enumerate();
+            let names: Vec<_> = backends.map(|(n, w)| (n.to_string(), *w)).collect();
+            let list: Vec<_> = names.iter().map(|(n, w)| (n.as_str(), 1, *w)).collect();
+            let target = tcp_target(&list);
+            // The positions around each boundary, twice around and at the wrap.
+            let total = rotation.len() as u64;
+            for position in (0..2 * total).chain([u64::MAX]) {
+                let mut script = Script::new(&[position], &[]);
+                let selected = target.select_at(&mut script).unwrap();
+                let expected = rotation[(position % total) as usize];
+                assert_eq!(selected.service, expected, "{weights:?} at {position}");
+                script.assert_used_up();
+            }
+        }
+        // A script without positions: nothing may be drawn.
+        for weights in [&[("z", 1, 0)][..], &[("y", 1, 0), ("z", 1, 0)], &[]] {
+            let mut nothing = Script::new(&[], &[]);
+            assert_eq!(tcp_target(weights).select_at(&mut nothing), None);
+        }
+    }
+
+    #[test]
+    fn only_unqualified_backends_are_looked_up_by_name() {
+        let pool = || Arc::new(crate::pool::Pool::new(["10.0.0.1:1".parse().unwrap()]));
+        let by_name = HashMap::from([((Arc::from("db"), 1), pool())]);
+        let lbs: ServiceLbMap = Arc::new(ArcSwap::from_pointee(by_name));
+        let mut cfg = L4Config::default();
+        let found = Some("10.0.0.1:1".to_string());
+        assert_eq!(resolve_namespaced_backend(&cfg, &lbs, "a", "db", 1), None);
+        assert_eq!(resolve_namespaced_backend(&cfg, &lbs, "", "db", 1), found);
+        let key = (Arc::from("b"), Arc::from("db"), 1);
+        cfg.namespaced_lbs.insert(key, pool());
+        assert_eq!(resolve_namespaced_backend(&cfg, &lbs, "", "db", 1), None);
+        assert_eq!(resolve_namespaced_backend(&cfg, &lbs, "a", "db", 1), None);
+        assert_eq!(resolve_namespaced_backend(&cfg, &lbs, "b", "db", 1), found);
     }
 
     #[test]
