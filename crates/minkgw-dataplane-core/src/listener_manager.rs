@@ -268,7 +268,7 @@ pub(crate) mod tests {
     pub(crate) type Socket = (Transport, u16);
 
     /// A scripted listener task. Its socket is live until it dies or is aborted.
-    struct ScriptedTask(Arc<AtomicBool>);
+    pub(crate) struct ScriptedTask(Arc<AtomicBool>);
 
     impl ListenerTask for ScriptedTask {
         fn is_finished(&self) -> bool {
@@ -283,7 +283,7 @@ pub(crate) mod tests {
     /// Scripted sockets, tracked independently of the manager's handles. A
     /// second bind of a live socket fails, as it would in the OS.
     #[derive(Default)]
-    struct ScriptedBinder {
+    pub(crate) struct ScriptedBinder {
         sockets: BTreeMap<Socket, Arc<AtomicBool>>,
         /// Remaining injected bind failures per socket.
         failures: BTreeMap<Socket, usize>,
@@ -311,7 +311,7 @@ pub(crate) mod tests {
     }
 
     impl ScriptedBinder {
-        fn live(&self) -> Vec<Socket> {
+        pub(crate) fn live(&self) -> Vec<Socket> {
             self.sockets
                 .iter()
                 .filter(|(_, live)| live.load(Ordering::SeqCst))

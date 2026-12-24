@@ -1755,6 +1755,8 @@ fn publish_config(config: &minkgw_types::CompiledConfig, state: &ProxyState) -> 
             &config.listeners,
         ))
         .map_err(|e| format!("failed to install frontend TLS: {e}"))?;
+    #[cfg(test)]
+    publication_tests::after_store(publication_tests::Stored::FrontendTls);
 
     // Atomic swap — one store for all per-request maps, plus the separate LB
     // map for the L4 proxy thread. Reuse the backend TLS map already parsed
@@ -1769,9 +1771,12 @@ fn publish_config(config: &minkgw_types::CompiledConfig, state: &ProxyState) -> 
     );
     new_l4.client_identity = new_backend_client_cert.clone();
     state.lbs.store(Arc::new(new_lbs.clone()));
+    #[cfg(test)]
+    publication_tests::after_store(publication_tests::Stored::Lbs);
     state.snapshot.store(Arc::new(ProxySnapshot {
         listeners_by_port: new_listeners_by_port,
         any_port_listeners: new_any_port_listeners,
+        https_ports: new_l4.https_ports.clone(),
         lbs: new_lbs,
         namespaced_lbs: new_namespaced_lbs,
         backend_tls: new_backend_tls,
@@ -1780,7 +1785,11 @@ fn publish_config(config: &minkgw_types::CompiledConfig, state: &ProxyState) -> 
         lb_signatures: new_lb_signatures,
         namespaced_lb_signatures: new_namespaced_lb_signatures,
     }));
+    #[cfg(test)]
+    publication_tests::after_store(publication_tests::Stored::Snapshot);
     state.l4_config.store(Arc::new(new_l4));
+    #[cfg(test)]
+    publication_tests::after_store(publication_tests::Stored::L4);
 
     info!(
         "applied config v{} (schema {}): {} routes, {} backend groups, {} TLS passthrough, {} TCP proxy, {} UDP proxy",
@@ -2437,6 +2446,10 @@ fn handle_config(
     };
     true
 }
+
+#[cfg(test)]
+#[path = "publication_tests.rs"]
+mod publication_tests;
 
 #[cfg(test)]
 mod tests {
