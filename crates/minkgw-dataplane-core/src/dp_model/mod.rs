@@ -182,6 +182,9 @@ pub(crate) enum Mutation {
     SelectWithoutRescan,
     /// Count each pool's ejection during one outage as an outage of its own.
     CountEveryEjection,
+    /// Do not tell the model that a timer has readmitted its endpoint. A fault
+    /// of the harness, which must end the search as inconclusive.
+    LoseTimerDone,
 }
 
 thread_local! {

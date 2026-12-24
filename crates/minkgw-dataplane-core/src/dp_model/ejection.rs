@@ -23,7 +23,7 @@ use minkgw_model_check::race::{Progress, Stepped};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
-use tokio::time::{Instant, Sleep};
+use tokio::time::{Instant, Sleep, timeout};
 
 use super::Mutation;
 use super::explore::{Inconclusive, World};
@@ -34,6 +34,9 @@ use crate::pool::Pool;
 /// The length of the first ejection. Later ones last twice as long.
 const TICK: Duration = Duration::from_secs(10);
 const LONGEST: u32 = 2;
+/// How long to wait for a report. Shorter than a tick, so that the paused clock
+/// reaches this limit before it reaches any other timer.
+const REPORT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A timer by the allocation of the pool, the address and the end of its ejection.
 type TimerId = (usize, SocketAddr, Instant);
@@ -79,7 +82,9 @@ pub(crate) async fn held_timer(id: TimerId, timer: Sleep) {
 
 /// Called when the timer has readmitted its endpoint.
 pub(crate) fn timer_done(id: TimerId) {
-    report(id, TimerEvent::Done);
+    if !Mutation::LoseTimerDone.is_active() {
+        report(id, TimerEvent::Done);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +124,25 @@ impl fmt::Display for EjectStep {
 enum Outcome {
     Ejected(Option<Duration>),
     Selected(Option<SocketAddr>),
+}
+
+/// Why a step did not go as expected.
+enum Failed {
+    /// Production code did something that it must not do.
+    Violation(String),
+    Inconclusive(Inconclusive),
+}
+
+impl From<String> for Failed {
+    fn from(violation: String) -> Self {
+        Self::Violation(violation)
+    }
+}
+
+impl From<Inconclusive> for Failed {
+    fn from(inconclusive: Inconclusive) -> Self {
+        Self::Inconclusive(inconclusive)
+    }
 }
 
 struct Busy {
@@ -227,7 +251,7 @@ fn number(addr: SocketAddr) -> u8 {
 }
 
 impl EjectHarness {
-    fn begin(&mut self, operation: EjectStep) -> Result<(), String> {
+    fn begin(&mut self, operation: EjectStep) -> Result<(), Failed> {
         let handle = self.runtime.handle().clone();
         let mutation = Mutation::active();
         let (EjectStep::Fail(pool, _) | EjectStep::Select(pool)) = operation else {
@@ -278,7 +302,7 @@ impl EjectHarness {
         }
     }
 
-    fn go(&mut self, index: usize) -> Result<(), String> {
+    fn go(&mut self, index: usize) -> Result<(), Failed> {
         // An operation decides in its last step, during which nothing else runs.
         let allowed = self.may_eject(index);
         let outcome = match self.busy[index].worker.step() {
@@ -291,7 +315,7 @@ impl EjectHarness {
         match (self.busy.remove(index).operation, outcome) {
             (EjectStep::Fail(pool, endpoint), Outcome::Ejected(ejected)) => {
                 if ejected.is_some() != allowed {
-                    return Err(format!("{ejected:?}, but ejection allowed: {allowed}"));
+                    return Err(format!("{ejected:?}, but ejection allowed: {allowed}").into());
                 }
                 if let Some(duration) = ejected {
                     self.eject(pool, endpoint, duration)?;
@@ -299,7 +323,7 @@ impl EjectHarness {
             }
             (EjectStep::Select(pool), Outcome::Selected(selected)) => {
                 if !selected.is_some_and(|addr| self.pools[pool].ready(&addr)) {
-                    return Err(format!("selected {selected:?}"));
+                    return Err(format!("selected {selected:?}").into());
                 }
             }
             (operation, outcome) => unreachable!("{operation} ended with {outcome:?}"),
@@ -309,7 +333,7 @@ impl EjectHarness {
 
     /// Account for an ejection. The n-th outage of an address lasts n ticks, up
     /// to the cap, and other pools that eject it meanwhile do not add to it.
-    fn eject(&mut self, pool: usize, endpoint: u8, duration: Duration) -> Result<(), String> {
+    fn eject(&mut self, pool: usize, endpoint: u8, duration: Duration) -> Result<(), Failed> {
         let now = self.now();
         let (count, end) = self.outages.entry(endpoint).or_insert((0, now));
         let new = *end <= now;
@@ -322,11 +346,11 @@ impl EjectHarness {
         self.out.insert((pool, endpoint), until);
         self.timers.insert((pool, endpoint, until), None);
         // Before time can pass.
-        let (id, event) = self.next_event();
+        let (id, event) = self.next_event()?;
         assert_eq!(id, self.id((pool, endpoint, until)));
         assert!(matches!(event, TimerEvent::Registered), "{event:?}");
         if duration != expected {
-            return Err(format!("out for {duration:?} instead of {expected:?}"));
+            return Err(format!("out for {duration:?} instead of {expected:?}").into());
         }
         Ok(())
     }
@@ -341,18 +365,23 @@ impl EjectHarness {
     }
 
     /// Run the timers until one reports. The one that will is ready to run, so
-    /// the paused clock does not move by itself.
-    fn next_event(&mut self) -> (TimerId, TimerEvent) {
+    /// the paused clock does not move by itself unless the report is lost.
+    fn next_event(&mut self) -> Result<(TimerId, TimerEvent), Inconclusive> {
         let before = self.now();
         TIMERS.set(Some(self.reporter.clone()));
-        let event = self.runtime.block_on(self.events.recv());
+        let events = &mut self.events;
+        let event = self
+            .runtime
+            .block_on(async { timeout(REPORT_TIMEOUT, events.recv()).await });
         TIMERS.set(None);
+        let event = event
+            .map_err(|_| Inconclusive(format!("no timer reported within {REPORT_TIMEOUT:?}")))?;
         assert_eq!(self.now(), before, "waited for a timer that is not due");
-        event.expect("the harness has a sender")
+        Ok(event.expect("the harness has a sender"))
     }
 
     /// Move the clock, and wait until every timer that is due is held.
-    fn tick(&mut self) {
+    fn tick(&mut self) -> Result<(), Inconclusive> {
         {
             let _entered = self.runtime.enter();
             // The first poll moves the clock, then the future yields to the tasks.
@@ -363,7 +392,7 @@ impl EjectHarness {
         let now = self.now();
         let due = |(timer, held): (&Ejection, &Option<_>)| timer.2 <= now && held.is_none();
         while self.timers.iter().any(due) {
-            let (id, event) = self.next_event();
+            let (id, event) = self.next_event()?;
             let TimerEvent::Due(release) = event else {
                 panic!("{event:?} of {id:?} during a tick");
             };
@@ -372,21 +401,23 @@ impl EjectHarness {
             self.timers
                 .insert(timer.expect("a known timer"), Some(release));
         }
+        Ok(())
     }
 
-    fn readmit(&mut self, pool: usize, endpoint: u8, nth: usize) {
+    fn readmit(&mut self, pool: usize, endpoint: u8, nth: usize) -> Result<(), Inconclusive> {
         let mut timers = self.timers.keys().copied();
         let own = |timer: &Ejection| (timer.0, timer.1) == (pool, endpoint);
         let timer = timers.by_ref().filter(own).nth(nth).expect("a timer");
         let release = self.timers.remove(&timer).flatten().expect("it is held");
         release.send(()).expect("it waits");
-        let (id, event) = self.next_event();
+        let (id, event) = self.next_event()?;
         assert_eq!(id, self.id(timer));
         assert!(matches!(event, TimerEvent::Done), "{event:?}");
         // A later ejection stays.
         if self.out.get(&(pool, endpoint)) == Some(&timer.2) {
             self.out.remove(&(pool, endpoint));
         }
+        Ok(())
     }
 
     /// Compare every endpoint with the account.
@@ -506,19 +537,19 @@ impl World for Ejecting {
         let done = match *step {
             EjectStep::Fail(..) | EjectStep::Select(_) => harness.begin(*step),
             EjectStep::Go(index) => harness.go(index),
-            EjectStep::Tick => {
-                harness.tick();
-                Ok(())
-            }
+            EjectStep::Tick => harness.tick().map_err(Failed::from),
             EjectStep::Readmit(pool, endpoint, nth) => {
-                harness.readmit(pool, endpoint, nth);
-                Ok(())
+                harness.readmit(pool, endpoint, nth).map_err(Failed::from)
             }
         };
         let mut effects = Effects::default();
-        if let Err(violation) = done.and_then(|()| harness.check()) {
-            effects.violate(violation);
-            harness.violated = true;
+        match done.and_then(|()| Ok(harness.check()?)) {
+            Ok(()) => {}
+            Err(Failed::Violation(violation)) => {
+                effects.violate(violation);
+                harness.violated = true;
+            }
+            Err(Failed::Inconclusive(inconclusive)) => return Err(inconclusive),
         }
         Ok(effects)
     }

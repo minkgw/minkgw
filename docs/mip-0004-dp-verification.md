@@ -2,10 +2,10 @@
 
 - **MIP:** 0004
 - **Title:** Verification of the Dataplane
-- **Status:** Draft
+- **Status:** Implemented
 - **Created:** 2026-12-20
 - **Affected Components:** `minkgw-dataplane-core`, `minkgw-dataplane`, `minkgw-controller`, `minkgw-types`, proposed test library `minkgw-model-check`, CI
-- **Schema Impact:** Phase 2 proposes config stream schema `5.0.0` for strict handling of empty client CA lists and malformed HTTPS certificates. Reuse the existing protobuf fields. CRDs and Helm values stay unchanged.
+- **Schema Impact:** Phase 2 raised the config stream schema to `5.0.0` for strict handling of empty client CA lists and malformed HTTPS certificates. Reuse the existing protobuf fields. CRDs and Helm values stay unchanged.
 
 ---
 
@@ -598,6 +598,37 @@ The HTTP/1 idle pool is not covered: it is private to the `minkgw-dataplane` bin
 ### TLSRoute parents on ListenerSets
 
 **Open controller follow-up.** [`bind_to_parents_tls`](../crates/minkgw-controller/src/reconcilers/tls_route.rs) accepts only Gateway parents and the [TLSRoute compiler](../crates/minkgw-controller/src/compiler.rs) searches only Gateway listeners. Extend both to resolve a ListenerSet parent, check attachment in its namespace and scope emitted routes to the owning Gateway. When support lands, replace the no-binding expectation in Section 4.2 with a required end-to-end ListenerSet rotation trace in the same change.
+
+## 9. Follow-ups and known limits
+
+Phases 1 to 4 are implemented. Phase 5 was skipped, because no property needed private Rama state ([notes](mip-0004-phase5-notes.md)). The items below come from the phase notes and were checked against the code when the MIP was closed. The cluster conformance suite was not part of that check.
+
+**Follow-ups**
+
+| Item | From |
+|---|---|
+| A TLSRoute cannot attach to a ListenerSet ([above](#tlsroute-parents-on-listenersets)). The test of this limitation and the ListenerSet component checks for terminating TLS listeners, both in Section 4.2, are missing too | Phase 2 |
+| The certificate grant checks of Section 4.2 stop at the compiled config. No test replays those slices on a dataplane to check the install, the ACK, the bootstrap certificate on a handshake and the HTTP 500 without calls to auth or the backend | Phase 2 |
+| The mixed-version tests check the version rule on each side. They do not run the old receiver binary | Phase 2 |
+| WebSocket connections have no idle timeout. One whose client vanished stays open and holds the drain until its limit | Phase 4 |
+| The TCP connect and TLS handshake to an HTTP backend have no limit of their own, only the timeouts of the route, if it has any | Phase 4 |
+
+**Known limits**
+
+| Limit | From |
+|---|---|
+| A first report that is answered only after the startup deadline ends the process, although the controller counted the report (accepted in Section 4.1) | Phase 2 |
+| The dataplane refuses a config with an `enforce` TLS policy, or with a TLSRoute or backend client certificate that such a policy blocks. Support belongs to [MIP-0002](mip-0002-ca.md) | Phase 2 |
+| All HTTP routes of a worker share one position for weighted backends, so requests that alternate between two routes can always get the same backend of each | Phase 3 |
+| At most 128 mirrors run per pod, 64 of them streaming. A mirror whose client pauses for 5 s is cancelled, and a streamed request without a primary endpoint is not mirrored | Phase 3 |
+| A TLS connection keeps the client validation of its handshake when the policy changes later | Phase 3 |
+| The run of 5xx responses is shared by all Services with the same endpoint address | Phase 4 |
+| Two returns to an HTTP/1 target with one place left can both evict an idle connection, and one is then dropped. The budget holds | Phase 4 |
+| A client that keeps sending to a UDP backend that vanished without an ICMP error keeps its session | Phase 4 |
+| A connection that was accepted but not yet picked up by the HTTP stack when the drain starts is closed without an answer. `preStopSeconds` makes it rare | Phase 4 |
+| A pod with a session that stays open, or with recent UDP clients at the default idle timeout, drains for the full 25 s and exits with status 1 | Phase 4 |
+| The models cover only their bounds. The request model has HTTP/1 GETs without a body, the startup model has no handshakes or requests, and the worker models treat the code between two checkpoints as one step and leave out memory orderings | Phases 2 to 4 |
+| The drain tests do not run the dataplane as process 1, which needs a PID namespace | Phase 4 |
 
 [h1]: https://github.com/plabayo/rama/blob/e588bafbf58afe5cf2ef8a26735bec563e518344/rama-http-core/src/client/conn/http1.rs
 [h2]: https://github.com/plabayo/rama/blob/e588bafbf58afe5cf2ef8a26735bec563e518344/rama-http-core/src/client/conn/http2.rs

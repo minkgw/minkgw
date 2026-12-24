@@ -4,7 +4,7 @@
 
 use super::Mutation;
 use super::ejection::{EjectStep, Ejecting};
-use super::explore::{Exploration, World};
+use super::explore::{Exploration, World, explore};
 use super::run::{assert_equal_futures, assert_recovers, describe, explored, progress};
 use super::verdict::Failure;
 
@@ -102,6 +102,16 @@ fn faulty_ejections_are_found_with_their_trace() {
         assert!(text.contains(violation), "{mutation:?}: {text}");
         assert_eq!(exploration.steps_of(&found.path), path, "{mutation:?}");
     }
+}
+
+/// A lost report must not hang the search or count as a violation.
+#[test]
+fn a_lost_timer_report_is_inconclusive() {
+    let Err(lost) = Mutation::LoseTimerDone.during(|| explore(&pair())) else {
+        panic!("the search went on without the report");
+    };
+    let text = lost.to_string();
+    assert_eq!(text, "INCONCLUSIVE: no timer reported within 1s");
 }
 
 /// Two ejections that end in the same tick are lifted one by one, in both
