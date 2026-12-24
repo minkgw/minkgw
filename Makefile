@@ -18,9 +18,11 @@ IMPORT_IMAGE = @echo "$(1): built into the cluster's containerd, no import neede
 else ifeq ($(PLATFORM),machine)
 DOCKER      := container machine run -n $(MACHINE) -w $(CURDIR) --user root docker
 IMPORT_IMAGE = @echo "$(1): built into the cluster's containerd, no import needed"
-else
+else ifeq ($(PLATFORM),k3d)
 DOCKER      := docker
 IMPORT_IMAGE = $(MISE) k3d image import $(1) -c $(K3D_CLUSTER)
+else
+$(error unknown PLATFORM '$(PLATFORM)': use k3d, colima or machine)
 endif
 K3D_CLUSTER ?= minkgw-local
 # k3s (Kubernetes) version for the local cluster. Gateway API v1.7 CRDs need
@@ -165,7 +167,7 @@ deploy:
 	@set -eu; \
 	kubeconfig=$$($(MISE) k3d kubeconfig write $(K3D_CLUSTER)); \
 	test -s "$$kubeconfig" || { echo "deploy: no kubeconfig for k3d cluster $(K3D_CLUSTER)"; exit 1; }; \
-	KUBECONFIG="$$kubeconfig" $(MAKE) --no-print-directory deploy-cluster
+	$(MAKE) --no-print-directory deploy-cluster KUBECONFIG="$$kubeconfig"
 else
 deploy: deploy-cluster
 endif

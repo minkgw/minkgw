@@ -52,6 +52,21 @@ class DeployTargetTests(unittest.TestCase):
         for call in calls:
             self.assertTrue(call.startswith(f"{self.local} "), call)
 
+    def test_a_kubeconfig_on_the_command_line_does_not_override_the_pin(self):
+        result, calls = self.deploy(f"KUBECONFIG={AMBIENT}")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(calls)
+        for call in calls:
+            self.assertTrue(call.startswith(f"{self.local} "), call)
+
+    def test_unknown_platform_makes_no_cluster_calls(self):
+        for platform in ("k3D", "", "k3d colima"):
+            with self.subTest(platform=platform):
+                result, calls = self.deploy(f"PLATFORM={platform}")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("unknown PLATFORM", result.stderr)
+                self.assertEqual(calls, [])
+
     def test_stops_when_the_kubeconfig_cannot_be_written(self):
         result, calls = self.deploy(kubeconfig_write="exit 1")
         self.assertNotEqual(result.returncode, 0)
