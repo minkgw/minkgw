@@ -1517,6 +1517,21 @@ mod tests {
     }
 
     #[test]
+    fn test_tcp_target_invalid_backend_keeps_its_share_without_an_address() {
+        let target = tcp_target(&[("", 0, 80), ("ok", 3000, 20)]);
+        let pool = |addr: &str| Arc::new(crate::pool::Pool::new([addr.parse().unwrap()]));
+        let lbs: ServiceLbMap = Arc::new(ArcSwap::from_pointee(HashMap::from([(
+            (Arc::from("ok"), 3000),
+            pool("10.0.0.1:3000"),
+        )])));
+        let rejected = (0..100)
+            .map(|_| target.select().unwrap())
+            .filter(|b| resolve_backend(&lbs, &b.service, b.port).is_none())
+            .count();
+        assert_eq!(rejected, 80);
+    }
+
+    #[test]
     fn test_tcp_target_all_zero_weights_selects_nothing() {
         let target = tcp_target(&[("v1", 3000, 0)]);
         assert!(target.select().is_none());

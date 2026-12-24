@@ -722,16 +722,15 @@ fn compile_parents(
     // host, so a route's listener must be authoritatively known at compile time.
     //
     // NOTE: Routes with unresolved backend refs (resolved_refs=false) are still
-    // compiled. The invalid backends are simply omitted from the BackendGroup
-    // by resolve_backend_refs, so the data plane returns HTTP 500 naturally
-    // when no endpoints exist.
+    // compiled. An invalid backend keeps its weight with an empty target, so the
+    // data plane answers its share of the requests with HTTP 500.
     for (_, hr) in &http_routes {
         let route_has_fail_closed_auth = hr.rules.iter().any(rule_has_fail_closed_auth);
         // Track backend keys and cross-namespace namespace mapping ONCE per
         // HTTPRoute, regardless of how many listeners it binds to. Otherwise
         // we would insert the same keys repeatedly.
         for rule in &hr.rules {
-            for backend_ref in &rule.backend_refs {
+            for backend_ref in rule.backend_refs.iter().filter(|b| !b.name.is_empty()) {
                 let is_cross_ns = backend_ref.namespace != hr.namespace;
                 let grant_ok = !is_cross_ns
                     || crate::reconcilers::is_reference_allowed(
@@ -1645,7 +1644,7 @@ fn compile_l4_routes(
     }
     let mut candidates: Vec<Candidate> = Vec::new();
     for (key, tr) in routes {
-        for backend in &tr.backend_refs {
+        for backend in tr.backend_refs.iter().filter(|b| !b.name.is_empty()) {
             backend_keys.insert(ServiceKey {
                 namespace: backend.namespace.clone(),
                 name: backend.name.clone(),
@@ -1691,7 +1690,7 @@ fn compile_l4_routes(
     candidates.dedup_by(|later, earlier| later.listener_key == earlier.listener_key);
     candidates
         .into_iter()
-        .filter(|c| !c.route.backend_refs.is_empty())
+        .filter(|c| c.route.backend_refs.iter().any(|b| !b.name.is_empty()))
         .map(|c| {
             let first = &c.route.backend_refs[0];
             L4ProxyRoute {
@@ -2168,6 +2167,22 @@ fn compile_http_rule(
                         response_headers: None,
                         unresolved_filter: true,
                         url_rewrite: None,
+                    }
+                } else if b.name.is_empty()
+                    || (b.namespace != route_namespace
+                        && !crate::reconcilers::is_reference_allowed(
+                            &store.reference_grants,
+                            route_namespace,
+                            "HTTPRoute",
+                            &b.namespace,
+                            "Service",
+                            Some(&b.name),
+                        ))
+                {
+                    // Invalid backend: no target, but it keeps its weight.
+                    WeightedBackend {
+                        weight: b.weight,
+                        ..Default::default()
                     }
                 } else {
                     WeightedBackend {
@@ -7171,6 +7186,136 @@ mod tests {
         assert_eq!(route.weighted_backends[1].weight, 30);
         assert_eq!(route.weighted_backends[2].service_name, "grpc-v3");
         assert_eq!(route.weighted_backends[2].weight, 0);
+    }
+
+    fn backend(namespace: &str, name: &str, port: u16, weight: u32) -> BackendRefState {
+        BackendRefState {
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+            port,
+            weight,
+            filters: vec![],
+        }
+    }
+
+    #[test]
+    fn test_compile_http_route_invalid_backends_keep_their_weight() {
+        let store = empty_store();
+        let parent = setup_default_gateway(&store);
+        let mut route = make_http_route("default", vec![], vec![parent], "/", "ok");
+        route.rules[0].backend_refs = vec![
+            // Placeholder for an unsupported kind or a missing ReferenceGrant.
+            backend("", "", 0, 30),
+            backend("default", "ok", 8080, 50),
+            // The ReferenceGrant was revoked after the route was reconciled.
+            backend("other-ns", "revoked", 8080, 20),
+        ];
+        // A rule whose only backend is invalid still matches, without a target.
+        let mut only_invalid = route.rules[0].clone();
+        only_invalid.matches[0].path = Some(("/invalid".to_string(), "Prefix".to_string()));
+        only_invalid.backend_refs = vec![backend("", "", 0, 1)];
+        route.rules.push(only_invalid);
+        store.http_routes.insert(
+            NamespacedName {
+                namespace: "default".to_string(),
+                name: "split".to_string(),
+            },
+            route,
+        );
+
+        let config = compile_config(&store);
+        assert_eq!(config.routes.len(), 2);
+        let compiled = |path: &str| {
+            config
+                .routes
+                .iter()
+                .find(|r| r.paths[0].path == path)
+                .unwrap()
+        };
+        let split: Vec<_> = compiled("/")
+            .weighted_backends
+            .iter()
+            .map(|w| {
+                (
+                    w.service_namespace.as_str(),
+                    w.service_name.as_str(),
+                    w.port,
+                    w.weight,
+                )
+            })
+            .collect();
+        assert_eq!(
+            split,
+            [
+                ("", "", 0, 30),
+                ("default", "ok", 8080, 50),
+                ("", "", 0, 20)
+            ]
+        );
+        assert!(compiled("/invalid").service_name.is_empty());
+        let groups: Vec<_> = config
+            .backends
+            .iter()
+            .map(|b| b.service_name.as_str())
+            .collect();
+        assert_eq!(groups, ["ok"], "invalid backends have no BackendGroup");
+    }
+
+    #[test]
+    fn test_compile_l4_routes_invalid_backends_keep_their_weight() {
+        for protocol in ["TCP", "UDP"] {
+            let store = empty_store();
+            setup_gateway_with_listeners(
+                &store,
+                "default",
+                "gw",
+                vec![ListenerState {
+                    protocol: protocol.to_string(),
+                    ..make_listener_on_port("l4", None, 5432)
+                }],
+            );
+            let routes = if protocol == "TCP" {
+                &store.tcp_routes
+            } else {
+                &store.udp_routes
+            };
+            let key = NamespacedName {
+                namespace: "default".to_string(),
+                name: "split".to_string(),
+            };
+            let mut state = L4RouteState {
+                namespace: "default".to_string(),
+                parent_refs: vec![make_parent_ref("default", "gw", None)],
+                backend_refs: vec![backend("", "", 0, 80), backend("default", "ok", 5432, 20)],
+                generation: 1,
+                creation_timestamp: None,
+                resolved_refs_reason: Some("RefNotPermitted".to_string()),
+            };
+            routes.insert(key.clone(), state.clone());
+
+            let config = compile_config(&store);
+            let compiled = if protocol == "TCP" {
+                &config.tcp_proxy_routes
+            } else {
+                &config.udp_proxy_routes
+            };
+            assert_eq!(compiled.len(), 1);
+            let split: Vec<_> = compiled[0]
+                .backends
+                .iter()
+                .map(|b| (b.service_name.as_str(), b.weight))
+                .collect();
+            assert_eq!(split, [("", 80), ("ok", 20)], "{protocol}");
+            assert_eq!(config.backends.len(), 1);
+            assert_eq!(config.backends[0].service_name, "ok");
+
+            // Without any valid backend the listener has no route to serve.
+            state.backend_refs.pop();
+            routes.insert(key, state);
+            let config = compile_config(&store);
+            assert!(config.tcp_proxy_routes.is_empty() && config.udp_proxy_routes.is_empty());
+            assert!(config.backends.is_empty());
+        }
     }
 
     #[test]

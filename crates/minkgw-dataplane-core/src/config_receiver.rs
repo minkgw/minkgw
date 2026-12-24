@@ -1576,7 +1576,9 @@ pub fn validate_config(config: &minkgw_types::CompiledConfig) -> Result<Vec<Stri
 
         // Validate weighted_backends entries.
         for (j, wb) in route.weighted_backends.iter().enumerate() {
-            if wb.unresolved_filter {
+            // An empty target without a port is an invalid backendRef: its share
+            // of the requests is answered with an error.
+            if wb.unresolved_filter || (wb.service_name.is_empty() && wb.port == 0) {
                 continue;
             }
             if wb.service_name.is_empty() {
@@ -6527,6 +6529,48 @@ mod tests {
             "weighted backend with empty service should be rejected"
         );
         assert!(result.unwrap_err().contains("weighted_backends"));
+    }
+
+    #[test]
+    fn test_invalid_weighted_backend_placeholder_is_valid_and_keeps_its_weight() {
+        let route = RouteConfig {
+            host: "app.example.com".into(),
+            paths: vec![PathRule {
+                path: "/".into(),
+                match_type: "Prefix".into(),
+            }],
+            weighted_backends: vec![
+                WeightedBackend {
+                    weight: 30,
+                    ..Default::default()
+                },
+                WeightedBackend {
+                    service_name: "ok".into(),
+                    port: 8080,
+                    weight: 70,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (map, _, _) = build_route_map_from_proto(std::slice::from_ref(&route));
+        let config = CompiledConfig {
+            routes: vec![route],
+            ..Default::default()
+        };
+        assert_eq!(validate_config(&config), Ok(vec![]));
+
+        let headers = http::HeaderMap::new();
+        let matched = map["app.example.com"]
+            .match_request("/", "GET", &headers, None)
+            .unwrap();
+        assert_eq!(matched.total_weight, 100);
+        let split: Vec<_> = matched
+            .weighted_backends
+            .iter()
+            .map(|b| (b.service_name.as_ref(), b.weight))
+            .collect();
+        assert_eq!(split, [("", 30), ("ok", 70)]);
     }
 
     #[test]

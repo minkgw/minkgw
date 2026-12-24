@@ -241,6 +241,7 @@ pub fn reconcile_l4_route_inner<K: L4Route>(
             {
                 all_resolved = false;
                 resolved_refs_reason.get_or_insert_with(|| "RefNotPermitted".to_string());
+                backend_refs.push(BackendRefState::invalid(weight));
                 continue;
             }
 
@@ -1166,7 +1167,9 @@ mod tests {
             stored.resolved_refs_reason.as_deref(),
             Some("RefNotPermitted")
         );
-        assert!(stored.backend_refs.is_empty());
+        assert_eq!(stored.backend_refs.len(), 1);
+        assert!(stored.backend_refs[0].name.is_empty());
+        assert_eq!(stored.backend_refs[0].weight, 1);
     }
 
     async fn assert_l4_status_lifecycle<K: L4Route>(protocol: &str) {
