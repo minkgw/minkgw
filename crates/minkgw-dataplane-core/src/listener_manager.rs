@@ -508,9 +508,9 @@ pub(crate) mod tests {
         cfg.https_ports.insert(0);
         cfg.tls_ports.insert(0);
         cfg.tcp_proxy
-            .insert(0, Arc::new(L4RouteTarget::new(vec![])));
+            .insert(0, Arc::new(L4RouteTarget::new(Default::default(), vec![])));
         cfg.udp_proxy
-            .insert(0, Arc::new(L4RouteTarget::new(vec![])));
+            .insert(0, Arc::new(L4RouteTarget::new(Default::default(), vec![])));
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: String::new(),
             routes: HashMap::new(),

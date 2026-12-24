@@ -10,10 +10,10 @@ Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
 | 3a, branch `claude/mip-0004-p3a-mirrors`, stacked on 2g (#90) | §4.3: mirror payloads, retry while a response is in flight, effect order |
 | 3b, branch `claude/mip-0004-p3b-deadlines`, after 3a (#92) | §4.4 clocks: one Tokio clock for request, attempt, auth, idle and L4 deadlines |
 | 3c, branch `claude/mip-0004-p3c-selection-inputs`, stacked on 3b (#93) | §4.4 selection inputs: choice provider, replay of scripted choices, zero-total weights |
-| 3d | §4.5: namespaced TCP and UDP backends, weighted position across applies |
+| 3d, branch `claude/mip-0004-p3d-l4-selection`, stacked on 3c | §4.5: namespaced TCP and UDP backends, weighted position across applies |
 | 3e | The bounded request world of §7: two snapshots and requests, reload during auth, one retry, one cancellation. Needs the inputs of 3b and 3c |
 
-3b, 3c and 3d are independent of each other.
+3b and 3c are independent of each other. 3d uses the choices of 3c.
 
 ## Product bugs found in 3a
 
@@ -151,6 +151,53 @@ Open findings:
   without a `ReferenceGrant`, and their weight with them. The `GRPCRoute` one
   keeps the weight, so that this share of the requests fails as Gateway API
   requires.
+
+## 3d: L4 selection
+
+Product bugs found:
+
+1. TCP connections and UDP sessions looked up their backend by Service name and
+   port alone. With `a/db` and `b/db` on one Gateway, the last backend group
+   won, and a backend without endpoints got those of its namesake.
+2. Every applied config restarted the rotation of all TCP and UDP targets.
+3. `resolve_namespaced_backend` fell back to the name-only map whenever a config
+   had no backend groups. That map belongs to the newest config, so a connection
+   of an older one, `TLSRoute` included, could reach a namesake.
+
+How it works now:
+
+- `select_upstream` in `l4_proxy.rs` chooses backend and endpoint for both
+  transports, from the `L4Config` that supplied the target. It uses the
+  name-only map only for a backend without a namespace in a config without
+  backend groups, which no compiled config has.
+- `l4_targets` takes the targets of the previous config of the same transport
+  and keeps the `Arc` if port, `L4Listener` and backends are equal. A listener
+  that loses its route for one config starts again at zero.
+- `Choices` of 3c is split: `Positions` supplies the position, `Choices` adds
+  the roll. The counter of a target is a `Positions`, and so are the scripts.
+- A backend without endpoints still takes its position, so its share of the
+  connections fails. A UDP client without a session chooses again with each
+  datagram, so it reaches another backend later. 3f fixes that.
+
+Tests:
+
+- `l4_selection_tests.rs`: the cases of §4.5 over real sockets and the production
+  accept and datagram loops, for both transports.
+- `dp_model/l4_selection.rs`: every order of publications of six configs, of
+  arrivals, and of choices. A connection takes its config first and chooses
+  later. The key holds the production allocations and counters next to the
+  harness's own account. Nine faults are found with their exact trace.
+
+  | World | States | Edges |
+  |---|---:|---:|
+  | two publications, three connections | 4,874 | 16,056 |
+  | three publications, four connections (deep) | 104,724 | 474,726 |
+
+Overlap with `claude/mip-0004-p3f-invalid-backend-weight`: its placeholder for
+an invalid backend never resolves here and keeps its share. Its rejected UDP
+sessions conflict with 3d in `Sessions::forward`. The merge must look up their
+backend with `resolve_namespaced_backend` and the current `L4Config`, both for
+the retry and for the first choice, not with the name-only `resolve_backend`.
 
 ## Left for Phase 4
 

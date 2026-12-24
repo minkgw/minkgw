@@ -1280,14 +1280,16 @@ pub fn parse_client_cert_key(cert_pem: &str, key_pem: &str) -> Result<ClientIden
 /// Supports both Passthrough and Terminate TLS modes.
 pub fn build_l4_config_from_proto(config: &minkgw_types::CompiledConfig) -> L4Config {
     let namespaced_lbs = build_namespaced_lb_map_from_proto(&config.backends);
-    build_l4_config_from_proto_with_lbs(config, namespaced_lbs)
+    build_l4_config_from_proto_with_reuse(config, namespaced_lbs, &L4Config::default())
 }
 
 /// Like [`build_l4_config_from_proto`], reusing a pre-built namespaced pool map
-/// (e.g. from [`apply_config`]) instead of rebuilding pools from scratch.
-pub fn build_l4_config_from_proto_with_lbs(
+/// (e.g. from [`apply_config`]) instead of rebuilding pools from scratch, and
+/// the TCP and UDP targets of `previous` that have not changed.
+pub fn build_l4_config_from_proto_with_reuse(
     config: &minkgw_types::CompiledConfig,
     namespaced_lbs: HashMap<crate::router::NamespacedBackendKey, Arc<Pool>>,
+    previous: &L4Config,
 ) -> L4Config {
     use crate::l4_proxy::{TlsBackendTarget, TlsMode, TlsPassthroughListener};
     use crate::tls::load_certified_key_from_pem;
@@ -1421,8 +1423,15 @@ pub fn build_l4_config_from_proto_with_lbs(
             .then_with(|| a.hostname.cmp(&b.hostname))
     });
 
-    l4.tcp_proxy = l4_targets(&config.tcp_proxy_routes);
-    l4.udp_proxy = l4_targets(&config.udp_proxy_routes);
+    l4.tcp_proxy = l4_targets(&config.tcp_proxy_routes, &previous.tcp_proxy);
+    let previous_udp = &previous.udp_proxy;
+    #[cfg(all(test, not(coverage)))]
+    let previous_udp = if Mutation::ShareTcpRotation.is_active() {
+        &l4.tcp_proxy
+    } else {
+        previous_udp
+    };
+    l4.udp_proxy = l4_targets(&config.udp_proxy_routes, previous_udp);
     l4.backend_tls = build_backend_tls_map_from_proto(&config.backends);
     l4.namespaced_lbs = namespaced_lbs;
 
@@ -1458,27 +1467,49 @@ pub fn build_l4_config_from_proto_with_lbs(
     l4
 }
 
-/// Listener port -> weighted backends for the TCPRoute or UDPRoute list.
+/// Listener port -> weighted backends for the TCPRoute or UDPRoute list. A
+/// target in `previous`, which has the same transport, is kept if it has the
+/// same listener, port and backends, so that its rotation goes on.
 fn l4_targets(
     routes: &[minkgw_types::L4ProxyRoute],
+    previous: &HashMap<u16, Arc<crate::l4_proxy::L4RouteTarget>>,
 ) -> HashMap<u16, Arc<crate::l4_proxy::L4RouteTarget>> {
-    use crate::l4_proxy::{L4Backend, L4RouteTarget};
+    use crate::l4_proxy::{L4Backend, L4Listener, L4RouteTarget};
     routes
         .iter()
         .map(|route| {
+            let listener = L4Listener {
+                gateway_namespace: route.gateway_namespace.clone(),
+                gateway_name: route.gateway_name.clone(),
+                name: route.listener_name.clone(),
+            };
             let backends: Vec<L4Backend> = route
                 .backends
                 .iter()
                 .map(|b| L4Backend {
+                    namespace: b.service_namespace.clone(),
                     service: b.service_name.clone(),
                     port: b.port as u16,
                     weight: b.weight,
                 })
                 .collect();
-            (
-                route.listener_port as u16,
-                Arc::new(L4RouteTarget::new(backends)),
-            )
+            let port = route.listener_port as u16;
+            let kept = previous.get(&port).filter(|target| {
+                let same_listener = target.listener == listener;
+                let same_backends = target.backends == backends;
+                #[cfg(all(test, not(coverage)))]
+                match Mutation::active() {
+                    Some(Mutation::RestartL4Rotation) => return false,
+                    Some(Mutation::KeepOtherListenersRotation) => return same_backends,
+                    Some(Mutation::KeepChangedBackends) => return same_listener,
+                    _ => {}
+                }
+                same_listener && same_backends
+            });
+            let target = kept
+                .cloned()
+                .unwrap_or_else(|| Arc::new(L4RouteTarget::new(listener, backends)));
+            (port, target)
         })
         .collect()
 }
@@ -1706,7 +1737,11 @@ fn publish_config(config: &minkgw_types::CompiledConfig, state: &ProxyState) -> 
             &current_snap.namespaced_lbs,
             &current_snap.namespaced_lb_signatures,
         );
-    let mut new_l4 = build_l4_config_from_proto_with_lbs(config, new_namespaced_lbs.clone());
+    let mut new_l4 = build_l4_config_from_proto_with_reuse(
+        config,
+        new_namespaced_lbs.clone(),
+        &state.l4_config.load(),
+    );
 
     // Frontend TLS goes first: a withdrawn port must stop completing
     // handshakes, and a new policy must be in force, before anything else of
