@@ -9,7 +9,7 @@ Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
 |---|---|
 | 3a, branch `claude/mip-0004-p3a-mirrors`, stacked on 2g (#90) | §4.3: mirror payloads, retry while a response is in flight, effect order |
 | 3b, branch `claude/mip-0004-p3b-deadlines`, after 3a (#92) | §4.4 clocks: one Tokio clock for request, attempt, auth, idle and L4 deadlines |
-| 3c | §4.4 selection inputs: choice provider, replay of scripted choices, zero-total weights |
+| 3c, branch `claude/mip-0004-p3c-selection-inputs`, stacked on 3b (#93) | §4.4 selection inputs: choice provider, replay of scripted choices, zero-total weights |
 | 3d | §4.5: namespaced TCP and UDP backends, weighted position across applies |
 | 3e | The bounded request world of §7: two snapshots and requests, reload during auth, one retry, one cancellation. Needs the inputs of 3b and 3c |
 
@@ -113,6 +113,44 @@ Tests:
   over an in-memory backend connection, in steps of one millisecond.
 - Auth deadlines, channel age, ejections, idle connections and UDP sessions have
   paused-clock tests next to their code.
+
+## 3c: selection inputs and zero weights
+
+Product bug found: a rule whose weights are all zero sent every request to its
+first backend. Now HTTP requests get 500 and gRPC requests `UNAVAILABLE`, like
+those of a route without a valid backend, after route auth allows them. §4.4
+names only the 500; gRPC keeps its own convention. These requests are not
+mirrored.
+
+How it works now:
+
+- `choice.rs` in the core: `Choices` supplies rotation positions and mirror
+  rolls. `WorkerChoices` is the production one. The adapter's `handle` passes
+  one through `plan_request_with_choices`, `forward_inner` and
+  `select_mirrors_with_choices`. The old functions without choices are wrappers.
+- `select_weighted_backend` returns `Unweighted`, `NoTraffic` or `Backend`, so
+  a list of zeros cannot be taken for an empty one.
+- Draws happen in this order: position, route auth, rolls. A request that the
+  dataplane answers itself draws nothing.
+
+Tests:
+
+- `request_effects_tests.rs`: scripted requests through the whole handler, each
+  run twice on one worker. Draws are in the effect log, between auth and sends.
+- `dp_model/selection.rs`: every order of requests to six routes and of the
+  answers of their auth, with the script's cursors in the key: 109 states and
+  424 edges with three requests. Seven faults are found with their exact trace.
+  The mirrors after an allow are selected by the harness, as the adapter does.
+
+Open findings:
+
+- All routes of a worker share one position. Requests that alternate between
+  two routes with weights `[1, 1]` therefore always get the same backend of
+  each. §4.4 specifies the worker's counter, so 3c keeps it.
+- The `HTTPRoute` reconciler drops `backendRefs` with an unsupported kind or
+  without a `ReferenceGrant`, and their weight with them. The `GRPCRoute` one
+  keeps the weight, so that this share of the requests fails as Gateway API
+  requires.
 
 ## Left for Phase 4
 

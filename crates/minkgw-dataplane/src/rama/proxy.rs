@@ -38,6 +38,7 @@ use rama::tls::SecureTransport;
 use rama::tls::client::{ServerVerifyMode, TlsClientAuth, TlsServerName, TlsServerVerify};
 use rama::tls::rustls::client::RustlsServerCertVerifier;
 
+use minkgw_dataplane_core::choice::{Choices, WorkerChoices};
 use minkgw_dataplane_core::clock;
 use minkgw_dataplane_core::ext_authz::{
     AuthCheckInput, AuthDecision, AuthPhase, ExtAuthzClient, ExternalAuthFilter, HeaderMutationOp,
@@ -45,13 +46,14 @@ use minkgw_dataplane_core::ext_authz::{
 };
 use minkgw_dataplane_core::metrics::{ProxyMetrics, status_label};
 use minkgw_dataplane_core::mirror::{
-    Mirror, MirrorFeed, is_permitted_trailer, mirror_buffered, mirror_stream, select_mirrors,
+    Mirror, MirrorFeed, is_permitted_trailer, mirror_buffered, mirror_stream,
+    select_mirrors_with_choices,
 };
 use minkgw_dataplane_core::otel::traceparent_for_callout;
 use minkgw_dataplane_core::outlier::Outliers;
 use minkgw_dataplane_core::plan::{
     Forward, HeaderSink, ListenerResolution, Plan, Reply, RequestFacts,
-    apply_cors_response_headers, plan_request_with_listener, resolve_listener,
+    apply_cors_response_headers, plan_request_with_choices, resolve_listener,
 };
 use minkgw_dataplane_core::router::{
     DEFAULT_MAX_REQUEST_BODY_BYTES, ProxySnapshot, RequestHeaders, SnapshotSlot,
@@ -427,7 +429,17 @@ impl ProxyService {
         Ok(())
     }
 
-    pub(super) async fn handle(&self, mut req: Request) -> Response {
+    pub(super) async fn handle(&self, req: Request) -> Response {
+        self.handle_with_choices(req, &mut WorkerChoices).await
+    }
+
+    /// Serve one request with the backend and the mirrors that `choices` pick,
+    /// both in the plan and after post-routing auth.
+    pub(super) async fn handle_with_choices(
+        &self,
+        mut req: Request,
+        choices: &mut (impl Choices + Send),
+    ) -> Response {
         let start = Instant::now();
 
         let socket = req
@@ -605,7 +617,7 @@ impl ProxyService {
                 sni: ctx.sni.as_deref(),
                 peer_ip,
             };
-            plan_request_with_listener(&snap, bucket, facts, &self.metrics).await
+            plan_request_with_choices(&snap, bucket, facts, &self.metrics, choices)
         };
 
         let (plan, logged) = match route_plan {
@@ -679,6 +691,7 @@ impl ProxyService {
                 buffered_body,
                 auth_response_headers,
                 Some((Arc::clone(&snap), ctx)),
+                choices,
             )
             .await;
         let status = response.status().as_u16();
@@ -699,8 +712,17 @@ impl ProxyService {
         peer_ip: Option<IpAddr>,
         authority: Option<String>,
     ) -> Response {
-        self.forward_with_context(req, plan, peer_ip, authority, None, Vec::new(), None)
-            .await
+        self.forward_with_context(
+            req,
+            plan,
+            peer_ip,
+            authority,
+            None,
+            Vec::new(),
+            None,
+            &mut WorkerChoices,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -713,6 +735,7 @@ impl ProxyService {
         buffered_body: Option<BufferedBody>,
         mut auth_response_headers: Vec<HeaderMutationOp>,
         auth_ctx: Option<(Arc<ProxySnapshot>, AuthConnContext)>,
+        choices: &mut (impl Choices + Send),
     ) -> Response {
         match self
             .forward_inner(
@@ -723,6 +746,7 @@ impl ProxyService {
                 buffered_body,
                 &mut auth_response_headers,
                 auth_ctx,
+                choices,
             )
             .await
         {
@@ -755,6 +779,7 @@ impl ProxyService {
         mut buffered_body: Option<BufferedBody>,
         auth_response_headers: &mut Vec<HeaderMutationOp>,
         auth_ctx: Option<(Arc<ProxySnapshot>, AuthConnContext)>,
+        choices: &mut (impl Choices + Send),
     ) -> Result<Response, Reply> {
         // Seed incoming HTTP/2 `:authority` into `Host` before post-routing auth runs so
         // `OVERWRITE_IF_EXISTS`, `ADD_IF_ABSENT`, removals, and mirrors share one host view.
@@ -802,7 +827,7 @@ impl ProxyService {
                             .filter(|h| !h.is_empty())
                     })
                     .unwrap_or(&ctx.raw_host);
-                deferred_mirrors = select_mirrors(
+                deferred_mirrors = select_mirrors_with_choices(
                     &plan.deferred_mirrors,
                     &ctx.method,
                     &ctx.target,
@@ -810,6 +835,7 @@ impl ProxyService {
                     &Headers(req.headers()),
                     snap,
                     &self.metrics,
+                    choices,
                 );
                 mirrors = &deferred_mirrors;
             }
@@ -1566,7 +1592,7 @@ pub(super) mod effect_log {
         static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     }
 
-    pub(super) fn record(effect: impl FnOnce() -> String) {
+    pub(in super::super) fn record(effect: impl FnOnce() -> String) {
         LOG.with_borrow_mut(|log| log.push(effect()));
     }
 

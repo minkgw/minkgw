@@ -8,6 +8,9 @@ use arc_swap::ArcSwap;
 #[cfg(test)]
 use log::warn;
 
+use crate::choice::Choices;
+#[cfg(all(test, not(coverage)))]
+use crate::dp_model::Mutation;
 use crate::pool::Pool;
 use crate::stack::StackCache;
 use crate::types::*;
@@ -220,15 +223,19 @@ impl MirrorTarget {
         roll * (self.denominator as f64) < (self.numerator as f64)
     }
 
-    /// Sample using the thread-local RNG, avoiding RNG calls for 0% and 100%.
-    pub fn should_mirror(&self) -> bool {
+    /// Sample with a roll of `choices`, which 0% and 100% do not need.
+    pub fn should_mirror(&self, choices: &mut impl Choices) -> bool {
+        #[cfg(all(test, not(coverage)))]
+        if Mutation::RollForCertainMirror.is_active() {
+            return self.should_mirror_with_roll(choices.roll());
+        }
         if self.denominator == 0 || self.numerator >= self.denominator {
             return true;
         }
         if self.numerator == 0 {
             return false;
         }
-        self.should_mirror_with_roll(rand::random::<f64>())
+        self.should_mirror_with_roll(choices.roll())
     }
 }
 
@@ -561,51 +568,54 @@ impl HostRoutes {
 // Weighted backend selection (deterministic round-robin by weight)
 // ---------------------------------------------------------------------------
 
-thread_local! {
-    // Per-thread round-robin position for weighted backend selection. Each
-    // worker walks its own counter, so the proportional distribution
-    // holds per thread without a globally shared atomic that every worker
-    // would bounce between cores on every request.
-    static WEIGHT_COUNTER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+/// What the weighted backends of a route say about one request.
+#[derive(Clone, Copy)]
+pub enum WeightedSelection<'a> {
+    /// The route lists none, so its ordinary backend gets the request.
+    Unweighted,
+    /// All of them have weight 0, so no backend may get the request.
+    NoTraffic,
+    Backend(&'a WeightedBackendEntry),
 }
 
-/// Reset the current thread's weighted-backend counter (tests only).
-#[cfg(test)]
-pub fn reset_weight_counter() {
-    WEIGHT_COUNTER.with(|c| c.set(0));
-}
-
-/// Select a backend from weighted list using deterministic round-robin.
+/// Select a backend from a weighted list using deterministic round-robin.
 /// Distributes proportionally: weights [3, 2, 1] over 6 calls = 3 to A, 2 to B, 1 to C.
-/// Returns a reference to the selected WeightedBackendEntry.
-pub fn select_weighted_backend(
-    backends: &[WeightedBackendEntry],
+/// Only a list with a non-zero total draws a position from `choices`.
+pub fn select_weighted_backend<'a>(
+    backends: &'a [WeightedBackendEntry],
     precomputed_total: u32,
-) -> Option<&WeightedBackendEntry> {
-    if backends.is_empty() {
-        return None;
-    }
+    choices: &mut impl Choices,
+) -> WeightedSelection<'a> {
+    let Some(last) = backends.last() else {
+        return WeightedSelection::Unweighted;
+    };
     let total = if precomputed_total > 0 {
         precomputed_total
     } else {
         backends.iter().map(|b| b.weight).sum()
     };
     if total == 0 {
-        return backends.first();
+        #[cfg(all(test, not(coverage)))]
+        match Mutation::active() {
+            Some(Mutation::ForwardZeroTotal) => return WeightedSelection::Backend(&backends[0]),
+            Some(Mutation::ZeroTotalUsesRoute) => return WeightedSelection::Unweighted,
+            Some(Mutation::ZeroTotalDrawsPosition) => _ = choices.position(),
+            _ => {}
+        }
+        return WeightedSelection::NoTraffic;
     }
-    let idx = WEIGHT_COUNTER.with(|c| {
-        let v = c.get();
-        c.set(v.wrapping_add(1));
-        v
-    }) % total as u64;
+    let idx = choices.position() % u64::from(total);
     let mut cumulative = 0u64;
     for backend in backends {
-        cumulative += backend.weight as u64;
-        if idx < cumulative {
-            return Some(backend);
+        cumulative += u64::from(backend.weight);
+        let within = idx < cumulative;
+        #[cfg(all(test, not(coverage)))]
+        let within = within || (Mutation::InclusiveInterval.is_active() && idx == cumulative);
+        if within {
+            return WeightedSelection::Backend(backend);
         }
     }
-    backends.last()
+    WeightedSelection::Backend(last)
 }
 
 // ---------------------------------------------------------------------------
@@ -1386,11 +1396,38 @@ pub mod test_support {
             route_hostname_specificity: 0,
         }
     }
+
+    pub fn weighted_backend(name: &str, port: u16, weight: u32) -> WeightedBackendEntry {
+        WeightedBackendEntry {
+            service_namespace: Arc::from(""),
+            service_name: Arc::from(name),
+            port,
+            weight,
+            request_headers_add: Arc::new(Vec::new()),
+            request_headers_set: Arc::new(Vec::new()),
+            request_headers_remove: Arc::new(Vec::new()),
+            response_headers_add: Arc::new(Vec::new()),
+            response_headers_set: Arc::new(Vec::new()),
+            response_headers_remove: Arc::new(Vec::new()),
+            unresolved_filter: false,
+            url_rewrite: None,
+        }
+    }
+
+    /// `svc-0`, `svc-1` and so on, with these weights.
+    pub fn weighted_backends(weights: &[u32]) -> Vec<WeightedBackendEntry> {
+        let named = weights.iter().enumerate();
+        named
+            .map(|(n, weight)| weighted_backend(&format!("svc-{n}"), 8080, *weight))
+            .collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::{weighted_backend, weighted_backends};
     use super::*;
+    use crate::choice::Script;
 
     /// Stand-in for a stack's request/response header object in tests that
     /// apply parsed header mutations the way an adapter does.
@@ -2208,37 +2245,81 @@ mod tests {
     // Extended HTTPRoute: Weighted backend selection tests
     // -----------------------------------------------------------------------
 
-    fn make_weighted_backend(name: &str, port: u16, weight: u32) -> WeightedBackendEntry {
-        WeightedBackendEntry {
-            service_namespace: Arc::from(""),
-            service_name: Arc::from(name),
-            port,
-            weight,
-            request_headers_add: Arc::new(Vec::new()),
-            request_headers_set: Arc::new(Vec::new()),
-            request_headers_remove: Arc::new(Vec::new()),
-            response_headers_add: Arc::new(Vec::new()),
-            response_headers_set: Arc::new(Vec::new()),
-            response_headers_remove: Arc::new(Vec::new()),
-            unresolved_filter: false,
-            url_rewrite: None,
+    /// The backend at `position`, which must be the only choice drawn.
+    fn selected(
+        backends: &[WeightedBackendEntry],
+        precomputed_total: u32,
+        position: u64,
+    ) -> Option<&WeightedBackendEntry> {
+        let mut script = Script::new(&[position], &[]);
+        let selection = select_weighted_backend(backends, precomputed_total, &mut script);
+        let WeightedSelection::Backend(backend) = selection else {
+            return None;
+        };
+        script.assert_used_up();
+        Some(backend)
+    }
+
+    /// Each backend owns as many positions as its weight, in list order.
+    #[test]
+    fn weighted_backends_own_the_positions_of_their_interval() {
+        for weights in [
+            &[1][..],
+            &[1, 1],
+            &[0, 1],
+            &[1, 0],
+            &[3, 0, 2],
+            &[0, 0, 1, 0],
+            &[70, 30, 0],
+        ] {
+            let backends = weighted_backends(weights);
+            let total: u32 = weights.iter().sum();
+            let owners: Vec<usize> = (0..weights.len())
+                .flat_map(|n| std::iter::repeat_n(n, weights[n] as usize))
+                .collect();
+            let around_the_wrap = [u64::MAX - 1, u64::MAX];
+            for position in (0..2 * u64::from(total)).chain(around_the_wrap) {
+                let owner = owners[(position % u64::from(total)) as usize];
+                for precomputed in [0, total] {
+                    let backend = selected(&backends, precomputed, position).unwrap();
+                    assert_eq!(
+                        backend.service_name.as_ref(),
+                        format!("svc-{owner}"),
+                        "{weights:?} at {position}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An empty list leaves the request to the route's own backend. A list of
+    /// zeros does not. Neither draws a position.
+    #[test]
+    fn zero_weights_are_told_apart_from_no_weights() {
+        let mut nothing = Script::default();
+        assert!(matches!(
+            select_weighted_backend(&[], 0, &mut nothing),
+            WeightedSelection::Unweighted
+        ));
+        for weights in [&[0][..], &[0, 0]] {
+            assert!(matches!(
+                select_weighted_backend(&weighted_backends(weights), 0, &mut nothing),
+                WeightedSelection::NoTraffic
+            ));
         }
     }
 
     #[test]
     fn weighted_backend_distributes_proportionally() {
-        // Reset the global counter for deterministic testing
-        reset_weight_counter();
-
         let backends = vec![
-            make_weighted_backend("svc-a", 80, 3),
-            make_weighted_backend("svc-b", 80, 2),
-            make_weighted_backend("svc-c", 80, 1),
+            weighted_backend("svc-a", 80, 3),
+            weighted_backend("svc-b", 80, 2),
+            weighted_backend("svc-c", 80, 1),
         ];
 
         let mut counts: HashMap<&str, u32> = HashMap::new();
-        for _ in 0..6 {
-            let selected = select_weighted_backend(&backends, 0).unwrap();
+        for n in 0..6 {
+            let selected = selected(&backends, 0, n).expect("a backend");
             *counts.entry(selected.service_name.as_ref()).or_default() += 1;
         }
 
@@ -2249,9 +2330,8 @@ mod tests {
 
     #[test]
     fn weighted_backend_single_backend() {
-        reset_weight_counter();
-        let backends = vec![make_weighted_backend("only-svc", 8080, 1)];
-        let selected = select_weighted_backend(&backends, 0).unwrap();
+        let backends = vec![weighted_backend("only-svc", 8080, 1)];
+        let selected = selected(&backends, 0, 0).expect("a backend");
         assert_eq!(selected.service_name.as_ref(), "only-svc");
         assert_eq!(selected.port, 8080);
     }
@@ -2259,12 +2339,12 @@ mod tests {
     #[test]
     fn weighted_backend_equal_weights() {
         let backends = vec![
-            make_weighted_backend("svc-a", 80, 1),
-            make_weighted_backend("svc-b", 80, 1),
+            weighted_backend("svc-a", 80, 1),
+            weighted_backend("svc-b", 80, 1),
         ];
         let mut counts: HashMap<&str, u32> = HashMap::new();
-        for _ in 0..4 {
-            let selected = select_weighted_backend(&backends, 0).unwrap();
+        for n in 0..4 {
+            let selected = selected(&backends, 0, n).expect("a backend");
             *counts.entry(selected.service_name.as_ref()).or_default() += 1;
         }
         assert_eq!(
@@ -2278,15 +2358,15 @@ mod tests {
         // Conformance: GRPCRouteWeight has v1(70), v2(30), v3(0).
         // v3 with weight=0 should NEVER receive traffic.
         let backends = vec![
-            make_weighted_backend("svc-a", 80, 70),
-            make_weighted_backend("svc-b", 80, 30),
-            make_weighted_backend("svc-c", 80, 0),
+            weighted_backend("svc-a", 80, 70),
+            weighted_backend("svc-b", 80, 30),
+            weighted_backend("svc-c", 80, 0),
         ];
 
         let mut counts: HashMap<&str, u32> = HashMap::new();
         // Run enough iterations to cover multiple full cycles
-        for _ in 0..1000 {
-            let selected = select_weighted_backend(&backends, 0).unwrap();
+        for n in 0..1000 {
+            let selected = selected(&backends, 0, n).expect("a backend");
             *counts.entry(selected.service_name.as_ref()).or_default() += 1;
         }
 
@@ -2387,14 +2467,14 @@ mod tests {
             assert!(!zero.should_mirror_with_roll(0.0));
             assert!(!zero.should_mirror_with_roll(0.5));
             assert!(!zero.should_mirror_with_roll(0.999999));
-            assert!(!zero.should_mirror());
+            assert!(!zero.should_mirror(&mut Script::default()));
         }
 
         // Omitted (100/100) and proto default fallback (0/0) always mirror.
         for always in [mk(100, 100), mk(0, 0), mk(150, 100)] {
             assert!(always.should_mirror_with_roll(0.0));
             assert!(always.should_mirror_with_roll(0.999999));
-            assert!(always.should_mirror());
+            assert!(always.should_mirror(&mut Script::default()));
         }
 
         // Percentage 20/100 mirrors for roll < 0.2.

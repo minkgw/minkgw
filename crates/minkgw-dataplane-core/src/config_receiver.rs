@@ -4935,6 +4935,33 @@ mod tests {
         assert_eq!(route.weighted_backends[2].weight, 0);
     }
 
+    /// An applied list of zero weights stays distinct from an empty one, whose
+    /// requests go to the route's own Service.
+    #[test]
+    fn test_build_route_map_keeps_zero_weights() {
+        for weights in [&[][..], &[0], &[0, 0]] {
+            let backend = |weight: &u32| WeightedBackend {
+                service_name: "svc".to_string(),
+                port: 8080,
+                weight: *weight,
+                ..Default::default()
+            };
+            let (_, wildcard, _) = build_routes(vec![RouteConfig {
+                host: "*".to_string(),
+                service_name: "svc".to_string(),
+                port: 8080,
+                weighted_backends: weights.iter().map(backend).collect(),
+                ..Default::default()
+            }]);
+            let routes = wildcard.expect("a wildcard route");
+            let headers = http::HeaderMap::new();
+            let route = routes.match_request("/", "GET", &headers, None).unwrap();
+            let applied: Vec<u32> = route.weighted_backends.iter().map(|b| b.weight).collect();
+            assert_eq!(applied, weights);
+            assert_eq!(route.total_weight, 0);
+        }
+    }
+
     // -------------------------------------------------------------------
     // HTTPRouteServiceTypes
     // Ref: conformance/tests/httproute-service-types.yaml + .go
@@ -7552,7 +7579,7 @@ mod tests {
             (0, 100),
             "explicit 0% must stay 0/100"
         );
-        assert!(!pr.mirror_backends[0].should_mirror());
+        assert!(!pr.mirror_backends[0].should_mirror(&mut crate::choice::Script::default()));
         assert_eq!(
             (
                 pr.mirror_backends[1].numerator,
@@ -7569,7 +7596,7 @@ mod tests {
             (100, 100),
             "proto default denominator 0 must fall back to 100/100"
         );
-        assert!(pr.mirror_backends[2].should_mirror());
+        assert!(pr.mirror_backends[2].should_mirror(&mut crate::choice::Script::default()));
     }
 
     #[test]

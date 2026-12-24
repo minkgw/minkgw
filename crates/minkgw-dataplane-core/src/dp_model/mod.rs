@@ -1,16 +1,17 @@
 //! Bounded model check of the dataplane's listener manager, config receiver,
-//! startup gate, request mirrors and L4 sessions (MIP-0004 §2 to §4.1, §4.3 and
-//! §4.4).
+//! startup gate, request mirrors, L4 sessions and selection inputs (MIP-0004 §2
+//! to §4.1, §4.3 and §4.4).
 //!
 //! [`explore`] searches every order of a bounded set of events. [`world`]
 //! drives the production [`ListenerManager::tick`] with scripted sockets.
 //! [`startup`] adds the production [`receive_configs`] loop over a scripted
 //! controller, and the production [`StartupGate`]. [`mirror`] runs mirrors
 //! between a scripted client and target. [`idle`] runs an L4 session between two
-//! scripted peers. [`verdict`] then checks that, from every reachable state, the
+//! scripted peers. [`selection`] plans requests with scripted choices. [`verdict`]
+//! then checks that, from every reachable state, the
 //! dataplane settles in a good one once the events stop. [`scenarios`],
-//! [`startup_scenarios`], [`mirror_scenarios`] and [`idle_scenarios`] hold the
-//! named worlds.
+//! [`startup_scenarios`], [`mirror_scenarios`], [`idle_scenarios`] and
+//! [`selection_scenarios`] hold the named worlds.
 //!
 //! [`ListenerManager::tick`]: crate::listener_manager::ListenerManager::tick
 //! [`receive_configs`]: crate::config_receiver::receive_configs
@@ -23,6 +24,8 @@ mod mirror;
 mod mirror_scenarios;
 mod run;
 mod scenarios;
+mod selection;
+mod selection_scenarios;
 mod startup;
 mod startup_scenarios;
 mod verdict;
@@ -136,6 +139,19 @@ pub(crate) enum Mutation {
     FreshShutdownBudget,
     /// Report a shutdown that timed out as a clean end.
     SwallowShutdownTimeout,
+    /// Send the requests of a route whose weights are all zero to its first
+    /// backend, as before §4.4.
+    ForwardZeroTotal,
+    /// Send them to the route's ordinary backend, as if it had no weights.
+    ZeroTotalUsesRoute,
+    /// Take a position of the rotation for them.
+    ZeroTotalDrawsPosition,
+    /// Answer them without asking the route's authorization server.
+    ZeroTotalSkipsAuth,
+    /// Give each weighted backend the first position of the next one.
+    InclusiveInterval,
+    /// Roll for mirrors that get all requests, or none.
+    RollForCertainMirror,
 }
 
 thread_local! {
