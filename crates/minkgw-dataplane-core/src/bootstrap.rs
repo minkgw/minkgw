@@ -16,6 +16,7 @@ use log::{error, info};
 use crate::config_receiver::{ProxyState, config_stream_loop};
 #[cfg(all(test, not(coverage)))]
 use crate::dp_model::Mutation;
+use crate::drain::Drain;
 use crate::l4_proxy::{self, Handoffs, L4Config, L4ConfigSlot};
 use crate::metrics::ProxyMetrics;
 use crate::outlier::{OutlierConfig, Outliers};
@@ -90,6 +91,9 @@ pub struct Bootstrap {
     pub http_handoff: tokio::sync::mpsc::Receiver<std::net::TcpStream>,
     /// HTTPS connections the SNI mux decided to terminate here.
     pub https_handoff: tokio::sync::mpsc::Receiver<std::net::TcpStream>,
+    /// Ends the listeners, and tells when the TCP, TLSRoute and UDP sessions are
+    /// over. The stack starts it at shutdown.
+    pub drain: Drain,
 }
 
 /// Read the environment, load the first config and start the background
@@ -153,7 +157,9 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
     let (http_tx, http_handoff) = tokio::sync::mpsc::channel::<std::net::TcpStream>(HANDOFF_QUEUE);
     let (https_tx, https_handoff) =
         tokio::sync::mpsc::channel::<std::net::TcpStream>(HANDOFF_QUEUE);
+    let drain = Drain::default();
     {
+        let drain = drain.clone();
         let l4_cfg = l4_config.clone();
         let l4_lbs = lbs.clone();
         let handoffs = Handoffs {
@@ -165,7 +171,7 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
                 .enable_all()
                 .build()
                 .expect("listener manager runtime")
-                .block_on(l4_proxy::run_l4_proxy(l4_cfg, l4_lbs, handoffs));
+                .block_on(l4_proxy::run_l4_proxy(l4_cfg, l4_lbs, handoffs, drain));
         });
     }
 
@@ -182,6 +188,7 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
         tls,
         http_handoff,
         https_handoff,
+        drain,
     })
 }
 

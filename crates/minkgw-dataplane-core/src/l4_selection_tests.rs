@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::config_receiver::{ProxyState, apply_config};
+use crate::drain::Drain;
 use crate::tls::PortServerConfigs;
 use crate::udp_proxy::{Sessions, udp_listener_loop};
 use minkgw_types::{
@@ -181,7 +182,7 @@ impl Front {
                     http: tokio::sync::mpsc::channel(1).0,
                     https: tokio::sync::mpsc::channel(1).0,
                 };
-                let serve = accept_loop(listener, PORT, slot, lbs, handoffs);
+                let serve = accept_loop(listener, PORT, slot, lbs, handoffs, Drain::default());
                 (addr, tokio::spawn(serve))
             }
             L4::Udp => {
@@ -189,7 +190,7 @@ impl Front {
                 let addr = socket.local_addr().unwrap();
                 (
                     addr,
-                    tokio::spawn(udp_listener_loop(socket, PORT, slot, lbs)),
+                    tokio::spawn(udp_listener_loop(socket, PORT, slot, lbs, Drain::default())),
                 )
             }
         };

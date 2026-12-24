@@ -186,7 +186,7 @@ The dataplane `main()` starts by spawning the config receiver thread, then block
 
 Once the first config arrives:
 
-1. The listener manager (`l4_proxy::run_l4_proxy`) spawns on its own OS thread. It binds every listener port in the compiled config (HTTP, HTTPS, TLS, TCP as TCP sockets; UDP as UDP sockets) and follows config changes: a new listener port is bound within a second, a removed one released.
+1. The listener manager (`l4_proxy::run_l4_proxy`) spawns on its own OS thread. It binds every listener port in the compiled config (HTTP, HTTPS, TLS, TCP as TCP sockets; UDP as UDP sockets) and follows config changes: a new listener port is bound within a second, a removed one released. When the pod drains, it closes the TCP listeners, binds nothing more, and returns once the last TCP, TLSRoute and UDP session has ended (`drain::Drain`).
 2. The Rama HTTP and HTTPS services have no sockets of their own: they accept connections the listener manager hands over in-process (`serve::handoff_loop` reads an mpsc channel of accepted `std::net::TcpStream`s and serves each with `SocketInfo` carrying the real peer and listener port). HTTP ports go straight to the HTTP service (h2c enabled for gRPC); HTTPS/TLS ports go through the SNI decision first.
 3. UDP ports are served by `udp_proxy.rs` (per-client sessions to UDPRoute backends).
 4. Health check endpoint binds `0.0.0.0:8081`

@@ -34,6 +34,7 @@ use rama::net::address::{Authority, Host};
 use rama::net::client::{ConnectionError, ConnectionErrorDomain};
 use rama::net::stream::SocketInfo;
 use rama::net::uri::Uri;
+use rama::rt::Executor;
 use rama::tls::SecureTransport;
 use rama::tls::client::{ServerVerifyMode, TlsClientAuth, TlsServerName, TlsServerVerify};
 use rama::tls::rustls::client::RustlsServerCertVerifier;
@@ -121,6 +122,8 @@ pub struct ProxyService {
     outliers: Arc<Outliers>,
     client: Upstream,
     ext_authz: Arc<ExtAuthzClient>,
+    /// Runs upgraded connections, which outlive the HTTP connection.
+    upgrades: Executor,
 }
 
 impl ProxyService {
@@ -136,7 +139,15 @@ impl ProxyService {
             outliers,
             client,
             ext_authz: Arc::new(ExtAuthzClient::new()),
+            upgrades: Executor::default(),
         }
+    }
+
+    /// Run upgraded connections on `exec`. If it is graceful, so is this
+    /// service: the drain waits until both are gone.
+    pub fn with_upgrades(mut self, exec: Executor) -> Self {
+        self.upgrades = exec;
+        self
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -891,7 +902,8 @@ impl ProxyService {
         // An HTTP/1 upgrade (WebSocket): once the backend answers 101 the two
         // upgraded byte streams are joined. The downstream half is only
         // available after the 101 has been written, so it is taken as a future
-        // now and awaited in a spawned task.
+        // now and awaited in a task of its own. That task is spawned while the
+        // HTTP connection still holds the shutdown guard.
         let is_upgrade = req.version() <= Version::HTTP_11
             && req
                 .headers()
@@ -1149,7 +1161,7 @@ impl ProxyService {
         {
             let upstream = handle_upgrade(&response);
             let service = plan.service_name.clone();
-            tokio::spawn(async move {
+            self.upgrades.spawn_task(async move {
                 match tokio::join!(downstream, upstream) {
                     (Ok(mut down), Ok(mut up)) => {
                         if let Err(e) = tokio::io::copy_bidirectional(&mut down, &mut up).await {

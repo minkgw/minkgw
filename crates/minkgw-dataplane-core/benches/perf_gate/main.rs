@@ -14,6 +14,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use http::{HeaderMap, HeaderValue};
 use minkgw_dataplane_core::config_receiver::{ProxyState, apply_config};
+use minkgw_dataplane_core::drain::Drain;
 use minkgw_dataplane_core::l4_proxy::{Handoffs, L4Config, run_l4_proxy};
 use minkgw_dataplane_core::metrics::ProxyMetrics;
 use minkgw_dataplane_core::plan::{Plan, RequestFacts, plan_request};
@@ -383,6 +384,7 @@ fn listener_manager_idle() {
         Arc::new(ArcSwap::from_pointee(l4)),
         Arc::default(),
         Handoffs { http, https },
+        Drain::default(),
     ));
     let sleep = |passes| {
         runtime.block_on(async { tokio::time::sleep(Duration::from_secs(passes)).await });

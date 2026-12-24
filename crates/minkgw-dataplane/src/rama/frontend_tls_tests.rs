@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::client::TlsStream;
 
 use minkgw_dataplane_core::config_receiver::{ProxyState, apply_config, port_tls_from_listeners};
+use minkgw_dataplane_core::drain::Drain;
 use minkgw_dataplane_core::l4_proxy::{Handoffs, run_l4_proxy};
 use minkgw_dataplane_core::outlier::{OutlierConfig, Outliers};
 use minkgw_dataplane_core::tls::{
@@ -263,7 +264,7 @@ impl ListenerManager {
                 .unwrap()
                 .block_on(async {
                     tokio::select! {
-                        () = run_l4_proxy(l4, lbs, handoffs) => {}
+                        () = run_l4_proxy(l4, lbs, handoffs, Drain::default()) => {}
                         _ = stopped => {}
                     }
                 });

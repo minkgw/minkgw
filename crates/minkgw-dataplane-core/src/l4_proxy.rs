@@ -15,6 +15,7 @@ use log::{info, warn};
 use crate::choice::Positions;
 #[cfg(all(test, not(coverage)))]
 use crate::dp_model::Mutation;
+use crate::drain::Drain;
 use crate::listener_manager::{ListenerManager, SocketBinder};
 use crate::router::ServiceLbMap;
 
@@ -996,16 +997,25 @@ pub fn desired_udp_ports(cfg: &L4Config) -> std::collections::BTreeSet<u16> {
     desired
 }
 
-/// Accept loop for one listener port. Runs until aborted.
+/// Accept loop for one listener port. Runs until the drain starts or it is
+/// aborted; the connections it accepted go on and hold the drain.
 pub(crate) async fn accept_loop(
     listener: tokio::net::TcpListener,
     port: u16,
     l4_config: L4ConfigSlot,
     lbs: ServiceLbMap,
     handoffs: Handoffs,
+    drain: Drain,
 ) {
+    let _hold = drain.hold();
+    let mut draining = std::pin::pin!(drain.started());
     loop {
-        let (stream, peer) = match listener.accept().await {
+        let accepted = tokio::select! {
+            biased;
+            () = &mut draining => return,
+            accepted = listener.accept() => accepted,
+        };
+        let (stream, peer) = match accepted {
             Ok(s) => s,
             Err(e) => {
                 warn!("L4 proxy: accept error on port {}: {}", port, e);
@@ -1028,7 +1038,9 @@ pub(crate) async fn accept_loop(
         let cfg = l4_config.clone();
         let lb = lbs.clone();
         let handoffs = handoffs.clone();
+        let hold = drain.hold();
         tokio::spawn(async move {
+            let _hold = hold;
             let connection = handle_l4_connection(stream, peer, port, &cfg, &lb, &handoffs);
             serve_connection(permit, peer, port, connection).await;
         });
@@ -1062,17 +1074,39 @@ async fn serve_connection(
 /// - HTTP-only port: hand the socket to the stack's HTTP service untouched
 /// - otherwise: peek the ClientHello, decide per SNI - TLS passthrough,
 ///   TLSRoute terminate, HTTPS hand-off to the stack, or reject
-pub async fn run_l4_proxy(l4_config: L4ConfigSlot, lbs: ServiceLbMap, handoffs: Handoffs) {
+///
+/// Once `drain` starts, nothing is bound any more and every TCP listener is
+/// closed. Returns when the last session has ended: the sessions are tasks on
+/// the caller's runtime, which has to live as long as they do.
+pub async fn run_l4_proxy(
+    l4_config: L4ConfigSlot,
+    lbs: ServiceLbMap,
+    handoffs: Handoffs,
+    drain: Drain,
+) {
+    let hold = drain.hold();
     let mut manager = ListenerManager::new();
     let mut binder = SocketBinder {
         l4_config: l4_config.clone(),
         lbs,
         handoffs,
+        drain: drain.clone(),
     };
-    loop {
-        manager.tick(&l4_config, &mut binder).await;
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let passes = async {
+        loop {
+            manager.tick(&l4_config, &mut binder).await;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    };
+    tokio::select! {
+        // Checked before every pass, so none runs after the start of the drain.
+        biased;
+        () = drain.started() => {}
+        () = passes => {}
     }
+    info!("L4 proxy: drain started, no longer accepting connections and UDP clients");
+    drop(hold);
+    drain.finished().await;
 }
 
 /// Handle a single L4 connection.
