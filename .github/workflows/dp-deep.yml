@@ -2,7 +2,8 @@
 # Runs the `#[ignore]` scenarios under `dp_model::` with release optimizations.
 # Advisory: no pull request waits for it. Each search prints its scenario,
 # bounds, states, edges, runtime and verdict, which the job summary repeats
-# under the commit.
+# under the commit. A second job runs the previous release's data plane and
+# controller against this one's (§4.2).
 name: dp-deep
 
 on:
@@ -71,3 +72,22 @@ jobs:
             ' dp-deep.log
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  mixed-versions:
+    name: Mixed versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      - name: Run the mixed-version tests
+        run: scripts/ci/mixed-versions.sh

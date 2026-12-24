@@ -141,20 +141,30 @@ struct PortConfig {
     port: Option<u16>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The config of each handshake that ran on this thread.
+    pub(super) static SELECTED: std::cell::RefCell<Vec<Arc<ServerConfig>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl DynamicConfigProvider for PortConfig {
     async fn get_config(
         &self,
         _client_hello: rustls::server::ClientHello<'_>,
     ) -> Result<Arc<ServerConfig>, BoxError> {
-        self.port
-            .and_then(|port| self.tls.config_for_port(port))
-            .ok_or_else(|| {
-                debug!(
-                    "rama: refusing TLS handshake: local port {:?} is not an active HTTPS port",
-                    self.port
-                );
-                BoxError::from("local port is not an active HTTPS port")
-            })
+        let config = self.port.and_then(|port| self.tls.config_for_port(port));
+        #[cfg(test)]
+        if let Some(config) = &config {
+            SELECTED.with_borrow_mut(|selected| selected.push(Arc::clone(config)));
+        }
+        config.ok_or_else(|| {
+            debug!(
+                "rama: refusing TLS handshake: local port {:?} is not an active HTTPS port",
+                self.port
+            );
+            BoxError::from("local port is not an active HTTPS port")
+        })
     }
 }
 

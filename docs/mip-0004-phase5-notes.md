@@ -63,8 +63,9 @@ Checks of §4.2 that Phase 2 had left out. They found no bug:
   cores and merges the results in the order of the states, so the graph does not
   depend on the threads. The startup world parses its bootstrap certificate once
   and formats only what differs, and the L4 session world yields 4 times per
-  event instead of 16 (one is enough). On a single core the suites take about
-  45 s.
+  event instead of 16. Four is an empirical budget and not a proven bound: with
+  one yield, the current scenarios gave the same graphs. On a single core the
+  suites take about 45 s.
 - **Grant slices on a data plane (§4.2).** `grant_tests.rs` in `minkgw-dataplane`
   reconciles and compiles the never granted, revoked and revoked with a secondary
   cases for both listener owners, and streams each slice from the controller's
@@ -75,3 +76,19 @@ Checks of §4.2 that Phase 2 had left out. They found no bug:
   `minkgw-dataplane` has the controller as a dev-dependency. No bug was found.
   Without the grant check of the compiler, or with its last reference in place of
   the first, the tests fail.
+- **Mixed versions (§4.2).** `scripts/ci/mixed-versions.sh` builds the data plane
+  and the config server of `6f2ac56` (schema 4.0.0) and runs the CA-only trace of
+  `mixed_version_tests.rs` with them, on the first connection and on a reconnect.
+  This controller rejects the old pod, cold and warm, without a delivery, a report
+  or a credited fingerprint, and the warm pod still refuses anonymous clients. The
+  new receiver has the reject-all verifier installed when its report arrives, and
+  the old controller rejects it. Without the version check, both tests of the old
+  pod fail. The build takes about 2 minutes and the tests 12 s, so they run in a
+  job of their own in the nightly `dp-deep` workflow and are ignored elsewhere.
+- **X.509 v1 and critical policy leaves (§4.2).** `legacy_leaf_tests.rs` signs both
+  leaves with a CA and requires `ResolvedRefs=True`, the same leaf on the wire and
+  one backend request. webpki rejects both leaves, so the client is
+  `openssl s_client` with CA and hostname verification, and the test also checks
+  that it refuses another CA or name. The nightly mixed-version job first requires
+  the same from the previous release with the same leaf and client. No bug was
+  found.

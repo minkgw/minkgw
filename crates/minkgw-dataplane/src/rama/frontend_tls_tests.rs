@@ -287,6 +287,42 @@ impl Drop for ListenerManager {
     }
 }
 
+/// The TLS error in `error` or one of its causes.
+pub(super) fn tls_error(error: &(dyn std::error::Error + 'static)) -> Option<rustls::Error> {
+    if let Some(tls) = error.downcast_ref::<rustls::Error>() {
+        return Some(tls.clone());
+    }
+    // The source of an I/O error skips the error it wraps.
+    let wrapped = error.downcast_ref::<std::io::Error>();
+    match wrapped.and_then(std::io::Error::get_ref) {
+        Some(inner) => tls_error(inner),
+        None => error.source().and_then(tls_error),
+    }
+}
+
+/// Passes on why `inner` refused a TLS connection.
+#[derive(Clone)]
+struct ReportRefusals<S> {
+    inner: S,
+    refusals: mpsc::UnboundedSender<rustls::Error>,
+}
+
+impl<S> rama::Service<rama::tcp::TcpStream> for ReportRefusals<S>
+where
+    S: rama::Service<rama::tcp::TcpStream, Error = rama::error::BoxError>,
+{
+    type Output = S::Output;
+    type Error = S::Error;
+
+    async fn serve(&self, stream: rama::tcp::TcpStream) -> Result<S::Output, S::Error> {
+        self.inner.serve(stream).await.inspect_err(|e| {
+            if let Some(refusal) = tls_error(e.as_ref()) {
+                let _ = self.refusals.send(refusal);
+            }
+        })
+    }
+}
+
 /// The data plane under test.
 pub(super) struct Proxy {
     /// PEM of what ports without a certificate present.
@@ -296,12 +332,29 @@ pub(super) struct Proxy {
     handed_off: mpsc::Receiver<std::net::TcpStream>,
     /// The queue the TLS acceptor reads.
     acceptor: mpsc::Sender<std::net::TcpStream>,
+    /// Why the TLS acceptor refused connections.
+    refusals: mpsc::UnboundedReceiver<rustls::Error>,
     _shutdown: rama::graceful::Shutdown,
-    _listener_manager: ListenerManager,
+    /// For the listener manager, until it starts.
+    handoffs: Option<Handoffs>,
+    listener_manager: Option<ListenerManager>,
 }
 
 impl Proxy {
     pub(super) async fn start() -> Self {
+        let mut proxy = Self::without_listeners();
+        proxy.start_listeners();
+        proxy
+    }
+
+    /// Start the listener manager, which is possible only once.
+    pub(super) fn start_listeners(&mut self) {
+        let handoffs = self.handoffs.take().expect("not started before");
+        self.listener_manager = Some(ListenerManager::start(&self.state, handoffs));
+    }
+
+    /// Everything but the listener manager, so no port can be bound yet.
+    pub(super) fn without_listeners() -> Self {
         let (bootstrap_cert, key) = generate_self_signed_cert().unwrap();
         let tls = Arc::new(PortServerConfigs::new(
             load_certified_key_from_pem(&bootstrap_cert, &key).unwrap(),
@@ -315,7 +368,6 @@ impl Proxy {
 
         let (http, http_queue) = mpsc::channel(16);
         let (https, handed_off) = mpsc::channel(16);
-        let listener_manager = ListenerManager::start(&state, Handoffs { http, https });
 
         let proxy = Arc::new(ProxyService::new(
             state.snapshot.clone(),
@@ -324,7 +376,11 @@ impl Proxy {
             Upstream::new(Executor::default()),
         ));
         let http_service = HttpServer::auto(Executor::default()).service(proxy);
-        let service = PortTlsAcceptor::new(tls, http_service.clone());
+        let (refused, refusals) = mpsc::unbounded_channel();
+        let service = ReportRefusals {
+            inner: PortTlsAcceptor::new(tls, http_service.clone()),
+            refusals: refused,
+        };
         let (acceptor, queue) = mpsc::channel(16);
         let shutdown = rama::graceful::Shutdown::new(std::future::pending::<()>());
         tokio::spawn(handoff_loop(
@@ -344,8 +400,10 @@ impl Proxy {
             state,
             handed_off,
             acceptor,
+            refusals,
             _shutdown: shutdown,
-            _listener_manager: listener_manager,
+            handoffs: Some(Handoffs { http, https }),
+            listener_manager: None,
         }
     }
 
@@ -384,16 +442,26 @@ impl Proxy {
         client: &Arc<rustls::ClientConfig>,
         sni: &str,
     ) -> std::io::Result<TlsStream<TcpStream>> {
-        let pass = async {
-            let socket = self.next_handoff().await;
-            self.acceptor.send(socket).await.unwrap();
-        };
         let (tls, ()) = tokio::time::timeout(IN_TIME, async {
-            tokio::join!(handshake(tcp, client, sni), pass)
+            tokio::join!(handshake(tcp, client, sni), self.pass_next())
         })
         .await
         .expect("handshake decided in time");
         tls
+    }
+
+    /// Why the TLS acceptor refused the next connection that it refuses.
+    pub(super) async fn next_refusal(&mut self) -> rustls::Error {
+        tokio::time::timeout(IN_TIME, self.refusals.recv())
+            .await
+            .expect("a refusal in time")
+            .expect("TLS acceptor running")
+    }
+
+    /// Pass the next accepted HTTPS socket on to the TLS acceptor.
+    pub(super) async fn pass_next(&mut self) {
+        let socket = self.next_handoff().await;
+        self.acceptor.send(socket).await.unwrap();
     }
 
     /// A request without TLS on a new connection to `port`.

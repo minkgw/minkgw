@@ -15,9 +15,9 @@ use crate::compiler::{compile_config, scope_config};
 use crate::gateway_types::{ListenerSet, ReferenceGrant};
 use crate::reconcilers::{gateway, listener_set, reference_grant};
 use crate::store::{
-    BackendRefState, ConfigStore, GatewayClassState, GatewayTlsState, HTTPRouteMatchState,
-    HTTPRouteRuleState, HTTPRouteState, NamespacedName, ParentKind, ParentRefState, SecretState,
-    ServiceKey,
+    BackendRefState, ClientValidationOutcome, ClientValidationRefs, ConfigStore, GatewayClassState,
+    GatewayTlsState, HTTPRouteMatchState, HTTPRouteRuleState, HTTPRouteState, NamespacedName,
+    ParentKind, ParentRefState, SecretState, ServiceKey,
 };
 
 const APP_PORT: u16 = 8080;
@@ -30,6 +30,7 @@ fn key(namespace: &str, name: &str) -> NamespacedName {
 }
 
 const AUTH_PORT: u16 = 9001;
+const CLIENT_CA: &str = "client-ca";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Owner {
@@ -196,6 +197,32 @@ impl Fixture {
             .http_routes
             .insert(key(namespace, "route"), route);
         self.add_service(service, endpoint);
+    }
+
+    /// Accept only clients with a certificate signed by `ca`, a ConfigMap of
+    /// the Gateway. The Gateway must have reconciled.
+    pub fn validate_clients(&self, ca: &str) {
+        let data = HashMap::from([("ca.crt".to_string(), ca.to_string())]);
+        self.store
+            .config_maps
+            .insert(key("infra", CLIENT_CA), SecretState::from_config_map(data));
+        self.store
+            .gateways
+            .get_mut(&key("infra", "gw"))
+            .unwrap()
+            .tls = GatewayTlsState {
+            frontend_default: Some(ClientValidationOutcome::Valid(ClientValidationRefs {
+                ca_config_maps: vec![key("infra", CLIENT_CA)],
+                mode: "AllowValidOnly".into(),
+                ref_error: None,
+            })),
+            ..Default::default()
+        };
+    }
+
+    /// Evict the ConfigMap with the client CA. The Gateway does not reconcile.
+    pub fn evict_client_ca(&self) {
+        self.store.config_maps.remove(&key("infra", CLIENT_CA));
     }
 
     /// Create the auth Service of the listener's filter.

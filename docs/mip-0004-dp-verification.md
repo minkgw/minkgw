@@ -607,8 +607,6 @@ The product changes of Phases 1 to 4 have landed. Phase 5 was skipped, because n
 
 | Item | From |
 |---|---|
-| Run the mixed-version traces of Section 4.2 against the old receiver binary. Today the tests check only the version rule on each side | Phase 2 |
-| Test handshakes and backend requests with an X.509 v1 leaf and one with a critical `certificatePolicies` extension, before and after the upgrade, as Section 4.2 asks. Today only the shared pair validation is tested with them | Phase 2 |
 | Add protocol replays to the deep tier, as Section 7 asks. It runs only the `dp_model` worlds, and the replays run in the normal tests | Phase 4 |
 
 **Follow-ups**

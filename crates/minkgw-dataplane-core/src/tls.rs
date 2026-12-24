@@ -342,6 +342,62 @@ struct RejectAllClientCerts {
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
+impl RejectAllClientCerts {
+    fn verifier(
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> Arc<dyn rustls::server::danger::ClientCertVerifier> {
+        let verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> =
+            Arc::new(Self { provider });
+        #[cfg(any(test, feature = "test-support"))]
+        reject_all_observer::created(&verifier);
+        verifier
+    }
+}
+
+/// Shows tests which `ServerConfig`s were built with [`RejectAllClientCerts`]:
+/// other strict verifiers refuse clients with the same errors (MIP-0004 §4.2).
+#[cfg(any(test, feature = "test-support"))]
+pub mod reject_all_observer {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    use rustls::ServerConfig;
+    use rustls::server::danger::ClientCertVerifier;
+
+    thread_local! {
+        /// The verifier that this thread created last.
+        static VERIFIER: RefCell<Option<Arc<dyn ClientCertVerifier>>> = const { RefCell::new(None) };
+        static CONFIGS: RefCell<Vec<(u16, Arc<ServerConfig>)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn created(verifier: &Arc<dyn ClientCertVerifier>) {
+        VERIFIER.set(Some(Arc::clone(verifier)));
+    }
+
+    /// `config` for `port` was built with `verifier`.
+    pub(super) fn built(
+        port: u16,
+        verifier: &Arc<dyn ClientCertVerifier>,
+        config: &Arc<ServerConfig>,
+    ) {
+        let rejects_all = VERIFIER.with_borrow(|last| {
+            last.as_ref()
+                .is_some_and(|last| Arc::ptr_eq(last, verifier))
+        });
+        if rejects_all {
+            CONFIGS.with_borrow_mut(|configs| configs.push((port, Arc::clone(config))));
+        }
+    }
+
+    /// The configs that this thread has built for `port` with the verifier.
+    pub fn configs_for_port(port: u16) -> Vec<Arc<ServerConfig>> {
+        CONFIGS.with_borrow(|configs| {
+            let of_port = configs.iter().filter(|(built_for, _)| *built_for == port);
+            of_port.map(|(_, config)| Arc::clone(config)).collect()
+        })
+    }
+}
+
 impl rustls::server::danger::ClientCertVerifier for RejectAllClientCerts {
     fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
         &[]
@@ -424,7 +480,7 @@ pub fn build_client_cert_verifier(
             "port {}: client certificate validation has no usable CA certificate; no client certificate will validate",
             spec.port
         );
-        Arc::new(RejectAllClientCerts { provider })
+        RejectAllClientCerts::verifier(provider)
     } else {
         match rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
@@ -438,7 +494,7 @@ pub fn build_client_cert_verifier(
                     "port {}: failed to build client certificate verifier ({e}); rejecting all client certificates",
                     spec.port
                 );
-                Arc::new(RejectAllClientCerts { provider })
+                RejectAllClientCerts::verifier(provider)
             }
         }
     };
@@ -508,10 +564,18 @@ fn build_port_config(
         listeners.clone(),
     ));
     let config = match &tls.client_validation {
-        Some(spec) => build_client_auth_tls_config(resolver, build_client_cert_verifier(spec)),
-        None => build_https_tls_config(resolver),
-    }?;
-    Ok((Arc::new(config), expiry))
+        Some(spec) => {
+            let verifier = build_client_cert_verifier(spec);
+            #[cfg(any(test, feature = "test-support"))]
+            let observed = Arc::clone(&verifier);
+            let config = Arc::new(build_client_auth_tls_config(resolver, verifier)?);
+            #[cfg(any(test, feature = "test-support"))]
+            reject_all_observer::built(port, &observed, &config);
+            config
+        }
+        None => Arc::new(build_https_tls_config(resolver)?),
+    };
+    Ok((config, expiry))
 }
 
 /// The frontend TLS table: one `ServerConfig` for every active HTTPS port, and
