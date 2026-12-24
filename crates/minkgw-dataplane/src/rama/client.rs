@@ -1472,64 +1472,73 @@ mod tests {
         use rama::http::body::util::BodyExt;
         use tokio::io::AsyncWriteExt;
         for answered in [false, true] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel();
-            let backend = tokio::spawn(async move {
-                let (mut first, _) = listener.accept().await.unwrap();
-                seen.send(read_until(&mut first, "\r\n\r\n").await).unwrap();
+            let case = async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel();
+                let backend = tokio::spawn(async move {
+                    let (mut first, _) = listener.accept().await.unwrap();
+                    seen.send(read_until(&mut first, "\r\n\r\n").await).unwrap();
+                    if answered {
+                        let part = b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nfirst";
+                        first.write_all(part).await.unwrap();
+                    }
+                    let (mut second, _) = listener.accept().await.unwrap();
+                    seen.send(read_until(&mut second, "\r\n\r\n").await)
+                        .unwrap();
+                    let whole = b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nsecond";
+                    second.write_all(whole).await.unwrap();
+                    // The abandoned connection closes without another request.
+                    let mut rest = Vec::new();
+                    let _ = tokio::io::AsyncReadExt::read_to_end(&mut first, &mut rest).await;
+                    assert!(rest.is_empty(), "{rest:?}");
+                    second
+                });
+                let upstream = Upstream::new(Executor::default());
+                let request = |path: &str| {
+                    let mut request = get(addr);
+                    *request.uri_mut() = format!("http://{addr}{path}").parse().unwrap();
+                    request
+                };
+                let pool = upstream.pool_probe();
                 if answered {
-                    let part = b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nfirst";
-                    first.write_all(part).await.unwrap();
+                    let response = upstream.send(request("/1"), plain(addr)).await.unwrap();
+                    let mut body = response.into_body();
+                    // The part may arrive in several frames.
+                    let mut part = Vec::new();
+                    while part.len() < 5 {
+                        let frame = body.frame().await.unwrap().unwrap();
+                        part.extend_from_slice(&frame.into_data().unwrap());
+                    }
+                    assert_eq!(part, b"first");
+                    assert!(requests.recv().await.unwrap().starts_with("GET /1 "));
+                    drop(body);
+                } else {
+                    tokio::select! {
+                        _ = upstream.send(request("/1"), plain(addr)) => panic!("no answer was sent"),
+                        seen = requests.recv() => assert!(seen.unwrap().starts_with("GET /1 ")),
+                    }
                 }
-                let (mut second, _) = listener.accept().await.unwrap();
-                seen.send(read_until(&mut second, "\r\n\r\n").await)
-                    .unwrap();
-                let whole = b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nsecond";
-                second.write_all(whole).await.unwrap();
-                // The abandoned connection closes without another request.
-                let mut rest = Vec::new();
-                let _ = tokio::io::AsyncReadExt::read_to_end(&mut first, &mut rest).await;
-                assert!(rest.is_empty(), "{rest:?}");
-                second
-            });
-            let upstream = Upstream::new(Executor::default());
-            let request = |path: &str| {
-                let mut request = get(addr);
-                *request.uri_mut() = format!("http://{addr}{path}").parse().unwrap();
-                request
-            };
-            let pool = upstream.pool_probe();
-            if answered {
-                let response = upstream.send(request("/1"), plain(addr)).await.unwrap();
-                let mut body = response.into_body();
-                assert_eq!(
-                    body.frame().await.unwrap().unwrap().into_data().unwrap(),
-                    "first"
-                );
-                assert!(requests.recv().await.unwrap().starts_with("GET /1 "));
-                drop(body);
-            } else {
-                tokio::select! {
-                    _ = upstream.send(request("/1"), plain(addr)) => panic!("no answer was sent"),
-                    seen = requests.recv() => assert!(seen.unwrap().starts_with("GET /1 ")),
-                }
-            }
-            assert_eq!(pool.idle(), 0);
-            assert!(pool.0.shards.is_empty(), "no entry for the abandoned one");
+                assert_eq!(pool.idle(), 0);
+                assert!(pool.0.shards.is_empty(), "no entry for the abandoned one");
 
-            let response = upstream.send(request("/2"), plain(addr)).await.unwrap();
-            assert_eq!(response.status(), 200);
-            assert_eq!(
-                response.into_body().collect().await.unwrap().to_bytes(),
-                "second"
-            );
-            assert_eq!(pool.events("dial"), 2);
-            let ended = tokio::time::timeout(Duration::from_secs(10), backend).await;
-            let _second = ended.expect("the abandoned connection closes").unwrap();
-            assert!(requests.recv().await.unwrap().starts_with("GET /2 "));
-            assert!(requests.recv().await.is_none(), "one follow-up request");
-            assert_eq!(pool.idle(), 1);
+                let response = upstream.send(request("/2"), plain(addr)).await.unwrap();
+                assert_eq!(response.status(), 200);
+                assert_eq!(
+                    response.into_body().collect().await.unwrap().to_bytes(),
+                    "second"
+                );
+                assert_eq!(pool.events("dial"), 2);
+                // Ends only once the abandoned connection has closed.
+                let _second = backend.await.unwrap();
+                assert!(requests.recv().await.unwrap().starts_with("GET /2 "));
+                assert!(requests.recv().await.is_none(), "one follow-up request");
+                assert_eq!(pool.idle(), 1);
+            };
+            let limit = tokio::time::timeout(Duration::from_secs(10), case);
+            limit
+                .await
+                .unwrap_or_else(|_| panic!("answered: {answered}: no end in time"));
         }
     }
 
