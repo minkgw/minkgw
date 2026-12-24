@@ -14,11 +14,12 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hashbrown::HashMap;
 use log::{debug, info, warn};
 use tokio::net::UdpSocket;
+use tokio::time::Instant;
 
 use crate::l4_proxy::{L4ConfigSlot, L4RouteTarget, resolve_backend};
 use crate::router::ServiceLbMap;
@@ -413,10 +414,11 @@ mod tests {
         assert_eq!(sessions.len(), 30);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn idle_sessions_are_reaped_and_the_limit_is_enforced() {
-        let backend = echo_backend("b").await;
-        let lbs = lbs_for(&[("b", 1, backend)]);
+        // A silent backend, so that only the test counts as activity.
+        let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let lbs = lbs_for(&[("b", 1, backend.local_addr().unwrap())]);
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let target = target(&[("b", 1, 1)]);
         let mut sessions = Sessions::new(Duration::from_millis(50), 1);
@@ -434,7 +436,16 @@ mod tests {
         assert!(err.contains("session limit"), "{err}");
         assert_eq!(sessions.reap(), 0, "fresh session is not idle");
 
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // The next datagram restarts the timeout.
+        tokio::time::advance(Duration::from_millis(49)).await;
+        assert_eq!(sessions.reap(), 0);
+        sessions
+            .forward(&socket, 1, first, b"a", &target, &lbs)
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_millis(49)).await;
+        assert_eq!(sessions.reap(), 0);
+        tokio::time::advance(Duration::from_millis(1)).await;
         assert_eq!(sessions.reap(), 1);
         assert_eq!(sessions.len(), 0);
         sessions
@@ -442,6 +453,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sessions.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_keeps_the_session_alive() {
+        let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let lbs = lbs_for(&[("b", 1, backend.local_addr().unwrap())]);
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = client.local_addr().unwrap();
+        let mut sessions = Sessions::new(Duration::from_millis(50), 1);
+        sessions
+            .forward(&socket, 1, peer, b"a", &target(&[("b", 1, 1)]), &lbs)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 8];
+        let (_, session) = backend.recv_from(&mut buf).await.unwrap();
+        tokio::time::advance(Duration::from_millis(49)).await;
+        backend.send_to(b"b", session).await.unwrap();
+        // The session records the reply before it forwards it.
+        client.recv_from(&mut buf).await.unwrap();
+        tokio::time::advance(Duration::from_millis(49)).await;
+        assert_eq!(sessions.reap(), 0);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(sessions.reap(), 1);
     }
 
     #[tokio::test]

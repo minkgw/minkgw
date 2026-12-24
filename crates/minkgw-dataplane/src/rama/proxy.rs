@@ -10,7 +10,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use log::{info, warn};
@@ -37,6 +37,7 @@ use rama::tls::SecureTransport;
 use rama::tls::client::{ServerVerifyMode, TlsClientAuth, TlsServerName, TlsServerVerify};
 use rama::tls::rustls::client::RustlsServerCertVerifier;
 
+use minkgw_dataplane_core::clock;
 use minkgw_dataplane_core::ext_authz::{
     AuthCheckInput, AuthDecision, AuthPhase, ExtAuthzClient, ExternalAuthFilter, HeaderMutationOp,
     apply_header_mutation_ops, record_body_too_large,
@@ -397,6 +398,7 @@ impl ProxyService {
                     sni: ctx.sni.as_deref(),
                     client_cert: ctx.client_cert.as_deref(),
                     traceparent: tp.as_deref(),
+                    time: wall_now(),
                 };
                 self.ext_authz
                     .check_with_deadline(
@@ -619,7 +621,7 @@ impl ProxyService {
                 cors,
                 reply,
             } => {
-                let overall_deadline = request_timeout.map(|d| Instant::now() + d);
+                let overall_deadline = request_timeout.map(|d| clock::now() + d);
                 if !external_auth_filters.is_empty()
                     && let Err(deny) = self
                         .run_ext_authz_chain(
@@ -764,7 +766,7 @@ impl ProxyService {
 
         // Overall deadline covering post-routing ExternalAuth, body buffering,
         // and all upstream retry attempts (HTTPRoute `timeouts.request`).
-        let overall_deadline = plan.request_timeout.map(|d| Instant::now() + d);
+        let overall_deadline = plan.request_timeout.map(|d| clock::now() + d);
 
         let deferred_mirrors: Vec<Mirror>;
         let mut mirrors = plan.mirrors.as_slice();
@@ -953,7 +955,7 @@ impl ProxyService {
         };
 
         let (mut response, response_deadline) = loop {
-            let now = Instant::now();
+            let now = clock::now();
             let attempt_deadline = match minkgw_dataplane_core::plan::attempt_timeout(
                 overall_deadline,
                 plan.backend_request_timeout,
@@ -1109,7 +1111,7 @@ impl ProxyService {
         if let Some(dl) = response_deadline
             && !response.body().is_end_stream()
         {
-            let remaining = dl.saturating_duration_since(Instant::now());
+            let remaining = dl.saturating_duration_since(clock::now());
             response = response.map(|body| {
                 Body::new(rama::http::layer::timeout::DeadlineBody::new(
                     remaining, body,
@@ -1525,6 +1527,22 @@ fn frame_for_trailers(headers: &mut HeaderMap, trailers: &HeaderMap, h2_upstream
             headers.append(TRAILER, HeaderValue::from(name.clone()));
         }
     }
+}
+
+/// The wall clock, for timestamps that leave the pod.
+fn wall_now() -> SystemTime {
+    #[cfg(test)]
+    if let Some(now) = WALL_NOW.get() {
+        return now;
+    }
+    clock::wall_now()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A scripted wall clock for the test on this thread.
+    pub(super) static WALL_NOW: std::cell::Cell<Option<SystemTime>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The order in which a request reaches the authorization server, the mirrors

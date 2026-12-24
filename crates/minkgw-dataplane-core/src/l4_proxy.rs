@@ -12,6 +12,8 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use log::{info, warn};
 
+#[cfg(all(test, not(coverage)))]
+use crate::dp_model::Mutation;
 use crate::listener_manager::{ListenerManager, SocketBinder};
 use crate::router::ServiceLbMap;
 
@@ -63,52 +65,145 @@ fn l4_idle_timeout() -> std::time::Duration {
     })
 }
 
-/// Copy one direction of a proxied session, tracking activity in `last_activity`
-/// (milliseconds since `start`). Returns when the reader hits EOF (after
-/// shutting down the writer) or when the whole session has been idle for `idle`.
-async fn pump<R, W>(
-    reader: &mut R,
-    writer: &mut W,
+/// Longer idle timeouts count as this one, so that deadlines cannot overflow.
+const MAX_L4_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 365 * 86_400);
+
+/// The idle deadline that both directions of a session share, on Tokio's clock.
+struct IdleDeadline {
     idle: std::time::Duration,
-    start: std::time::Instant,
-    last_activity: &std::sync::atomic::AtomicU64,
-) -> std::io::Result<u64>
+    start: tokio::time::Instant,
+    /// When bytes last moved in either direction, in milliseconds since `start`.
+    last_activity: std::sync::atomic::AtomicU64,
+}
+
+impl IdleDeadline {
+    fn new(idle: std::time::Duration) -> Self {
+        Self {
+            idle: idle.min(MAX_L4_IDLE_TIMEOUT),
+            start: tokio::time::Instant::now(),
+            last_activity: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn touch(&self) {
+        let now = tokio::time::Instant::now().saturating_duration_since(self.start);
+        self.last_activity
+            .store(now.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn get(&self) -> tokio::time::Instant {
+        let last = self
+            .last_activity
+            .load(std::sync::atomic::Ordering::Relaxed);
+        self.start + std::time::Duration::from_millis(last) + self.idle
+    }
+
+    /// Run `op` until the session has been idle for too long. `timer` may still
+    /// be set to an older deadline: it moves only when it fires, not with every
+    /// read and write.
+    async fn bound<T>(
+        &self,
+        mut timer: std::pin::Pin<&mut tokio::time::Sleep>,
+        op: impl Future<Output = std::io::Result<T>>,
+    ) -> std::io::Result<T> {
+        use std::task::Poll;
+
+        let mut op = std::pin::pin!(op);
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(done) = op.as_mut().poll(cx) {
+                return Poll::Ready(done);
+            }
+            while timer.as_mut().poll(cx).is_ready() {
+                let deadline = self.get();
+                #[cfg(all(test, not(coverage)))]
+                let deadline = match Mutation::active() {
+                    Some(Mutation::TrustStaleTimer) => timer.deadline(),
+                    Some(Mutation::RestartIdleTimer) if deadline > timer.deadline() => {
+                        tokio::time::Instant::now() + self.idle
+                    }
+                    _ => deadline,
+                };
+                if tokio::time::Instant::now() >= deadline {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "L4 session idle timeout",
+                    )));
+                }
+                timer.as_mut().reset(deadline);
+            }
+            #[cfg(all(test, not(coverage)))]
+            crate::dp_model::record_idle_deadlines(self.get(), timer.deadline());
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+/// Copy one direction of a proxied session. Returns when the reader hits EOF
+/// and the writer has been shut down, or with `TimedOut` when neither direction
+/// has carried bytes for the idle timeout, whatever this one is waiting for.
+async fn pump<R, W>(reader: &mut R, writer: &mut W, deadline: &IdleDeadline) -> std::io::Result<u64>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    use std::sync::atomic::Ordering;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    let mut timer = std::pin::pin!(tokio::time::sleep_until(deadline.get()));
     let mut buf = vec![0u8; L4_COPY_BUF];
     let mut total: u64 = 0;
     loop {
-        match tokio::time::timeout(idle, reader.read(&mut buf)).await {
-            Err(_elapsed) => {
-                // This direction is quiet; only give up if the other one is too.
-                let since_last = start
-                    .elapsed()
-                    .saturating_sub(std::time::Duration::from_millis(
-                        last_activity.load(Ordering::Relaxed),
-                    ));
-                if since_last >= idle {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "L4 session idle timeout",
-                    ));
+        let n = deadline
+            .bound(timer.as_mut(), reader.read(&mut buf))
+            .await?;
+        if n == 0 {
+            break;
+        }
+        deadline.touch();
+        let mut rest = &buf[..n];
+        while !rest.is_empty() {
+            let written = deadline.bound(timer.as_mut(), writer.write(rest)).await?;
+            if written == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            #[cfg(all(test, not(coverage)))]
+            if written < rest.len() {
+                match Mutation::active() {
+                    Some(Mutation::ResendWrittenPrefix) => continue,
+                    Some(Mutation::IgnorePartialWrites) => {
+                        rest = &rest[written..];
+                        continue;
+                    }
+                    _ => {}
                 }
             }
-            Ok(Ok(0)) => {
-                let _ = writer.shutdown().await;
-                return Ok(total);
-            }
-            Ok(Ok(n)) => {
-                writer.write_all(&buf[..n]).await?;
-                total += n as u64;
-                last_activity.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
-            }
-            Ok(Err(e)) => return Err(e),
+            deadline.touch();
+            rest = &rest[written..];
         }
+        // A TLS stream accepts bytes that it cannot send yet. Only a flush
+        // sends them once the peer reads again.
+        #[cfg(all(test, not(coverage)))]
+        if Mutation::SkipFlush.is_active() {
+            continue;
+        }
+        deadline.bound(timer.as_mut(), writer.flush()).await?;
+        total += n as u64;
+    }
+    #[cfg(all(test, not(coverage)))]
+    match Mutation::active() {
+        Some(Mutation::UnboundedShutdown) => {
+            let _ = writer.shutdown().await;
+            return Ok(total);
+        }
+        Some(Mutation::FreshShutdownBudget) => deadline.touch(),
+        _ => {}
+    }
+    match deadline.bound(timer.as_mut(), writer.shutdown()).await {
+        #[cfg(all(test, not(coverage)))]
+        Err(_) if Mutation::SwallowShutdownTimeout.is_active() => Ok(total),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err(e),
+        // The peer may be gone already; all its bytes were written.
+        _ => Ok(total),
     }
 }
 
@@ -124,13 +219,12 @@ where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let start = std::time::Instant::now();
-    let last_activity = std::sync::atomic::AtomicU64::new(0);
+    let deadline = IdleDeadline::new(idle);
     let (mut ra, mut wa) = tokio::io::split(a);
     let (mut rb, mut wb) = tokio::io::split(b);
     tokio::try_join!(
-        pump(&mut ra, &mut wb, idle, start, &last_activity),
-        pump(&mut rb, &mut wa, idle, start, &last_activity),
+        pump(&mut ra, &mut wb, &deadline),
+        pump(&mut rb, &mut wa, &deadline),
     )
 }
 
@@ -141,8 +235,13 @@ where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    end_session(copy_bidirectional_idle(client, upstream, l4_idle_timeout()).await)
+}
+
+/// Tell a normal end of a session from a proxy error.
+fn end_session(ended: std::io::Result<(u64, u64)>) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::ErrorKind;
-    match copy_bidirectional_idle(client, upstream, l4_idle_timeout()).await {
+    match ended {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == ErrorKind::TimedOut => {
             log::debug!(
@@ -655,6 +754,22 @@ async fn handle_tls_terminate(
     backend_addr: &str,
     backend_tls: Option<(String, Arc<rustls::ClientConfig>)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    end_session(terminate_tls(stream, cert, connect_upstream(backend_addr), backend_tls).await?)
+}
+
+/// [`handle_tls_terminate`] over any transport. `connect` runs once the client
+/// has completed its handshake. Errors before the first copied byte are the
+/// outer ones; the inner result is how the session ended.
+async fn terminate_tls<C, U>(
+    stream: C,
+    cert: Arc<rustls::sign::CertifiedKey>,
+    connect: impl std::future::Future<Output = std::io::Result<U>>,
+    backend_tls: Option<(String, Arc<rustls::ClientConfig>)>,
+) -> Result<std::io::Result<(u64, u64)>, Box<dyn std::error::Error>>
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     use tokio_rustls::{TlsAcceptor, TlsConnector};
 
     let upstream_tls_params = match backend_tls {
@@ -678,17 +793,15 @@ async fn handle_tls_terminate(
 
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
     let tls_stream = acceptor.accept(stream).await?;
-    let upstream_tcp = connect_upstream(backend_addr).await?;
-    match upstream_tls_params {
+    let upstream_tcp = connect.await?;
+    let idle = l4_idle_timeout();
+    Ok(match upstream_tls_params {
         Some((server_name, connector)) => {
             let upstream_tls = connector.connect(server_name, upstream_tcp).await?;
-            proxy_streams(tls_stream, upstream_tls).await?;
+            copy_bidirectional_idle(tls_stream, upstream_tls, idle).await
         }
-        None => {
-            proxy_streams(tls_stream, upstream_tcp).await?;
-        }
-    }
-    Ok(())
+        None => copy_bidirectional_idle(tls_stream, upstream_tcp, idle).await,
+    })
 }
 
 /// A simple cert resolver that always returns the same cert.
@@ -830,14 +943,21 @@ pub(crate) async fn accept_loop(
         let lb = lbs.clone();
         let handoffs = handoffs.clone();
         tokio::spawn(async move {
-            let _permit = permit; // held for connection duration
-            if let Err(e) = handle_l4_connection(stream, peer, port, &cfg, &lb, &handoffs).await {
-                warn!(
-                    "L4 proxy: connection from {} on port {} failed: {}",
-                    peer, port, e
-                );
-            }
+            let connection = handle_l4_connection(stream, peer, port, &cfg, &lb, &handoffs);
+            serve_connection(permit, peer, port, connection).await;
         });
+    }
+}
+
+/// Run one connection, which counts against the limit until it has ended.
+async fn serve_connection(
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    peer: std::net::SocketAddr,
+    port: u16,
+    connection: impl std::future::Future<Output = Result<(), Box<dyn std::error::Error>>>,
+) {
+    if let Err(e) = connection.await {
+        warn!("L4 proxy: connection from {peer} on port {port} failed: {e}");
     }
 }
 
@@ -1074,6 +1194,10 @@ pub fn sni_mux_decision_for_port(cfg: &L4Config, sni: Option<&str>, port: u16) -
         .filter(|l| l.listener_port == port || l.listener_port == 0);
     sni_mux_decision_over(on_port, sni)
 }
+
+#[cfg(test)]
+#[path = "l4_idle_tests.rs"]
+pub(crate) mod idle_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2862,7 +2986,7 @@ mod tests {
 
     // --- Idle-aware bidirectional copy (B2) ---
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn copy_bidirectional_idle_times_out_only_when_both_directions_idle() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (client, client_far) = tokio::io::duplex(1024);
@@ -2937,7 +3061,7 @@ mod tests {
 
     /// Mint a CA and leaf cert signed by that CA for the given DNS names (and optional URI SANs).
     /// Returns `(ca_der, ca_pem, leaf_cert_pem, leaf_key_pem)`.
-    fn mint_ca_and_leaf(
+    pub(super) fn mint_ca_and_leaf(
         dns_names: &[&str],
         uri_sans: &[&str],
     ) -> (Vec<u8>, String, String, String) {

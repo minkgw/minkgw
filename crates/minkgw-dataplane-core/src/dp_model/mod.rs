@@ -1,20 +1,24 @@
 //! Bounded model check of the dataplane's listener manager, config receiver,
-//! startup gate and request mirrors (MIP-0004 §2 to §4.1 and §4.3).
+//! startup gate, request mirrors and L4 sessions (MIP-0004 §2 to §4.1, §4.3 and
+//! §4.4).
 //!
 //! [`explore`] searches every order of a bounded set of events. [`world`]
 //! drives the production [`ListenerManager::tick`] with scripted sockets.
 //! [`startup`] adds the production [`receive_configs`] loop over a scripted
 //! controller, and the production [`StartupGate`]. [`mirror`] runs mirrors
-//! between a scripted client and target. [`verdict`] then checks that,
-//! from every reachable state, the listeners settle on the wanted sockets once
-//! the events stop. [`scenarios`], [`startup_scenarios`] and
-//! [`mirror_scenarios`] hold the named worlds.
+//! between a scripted client and target. [`idle`] runs an L4 session between two
+//! scripted peers. [`verdict`] then checks that, from every reachable state, the
+//! dataplane settles in a good one once the events stop. [`scenarios`],
+//! [`startup_scenarios`], [`mirror_scenarios`] and [`idle_scenarios`] hold the
+//! named worlds.
 //!
 //! [`ListenerManager::tick`]: crate::listener_manager::ListenerManager::tick
 //! [`receive_configs`]: crate::config_receiver::receive_configs
 //! [`StartupGate`]: crate::bootstrap::StartupGate
 
 mod explore;
+mod idle;
+mod idle_scenarios;
 mod mirror;
 mod mirror_scenarios;
 mod run;
@@ -26,6 +30,9 @@ mod world;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::SystemTime;
+
+use tokio::time::Instant;
 
 use crate::config_receiver::AppliedConfig as Identity;
 use crate::listener_manager::tests::Socket;
@@ -105,18 +112,37 @@ pub(crate) enum Mutation {
     DropMirrorTrailers,
     /// Do not count mirrors that failed.
     HideMirrorFailure,
+    /// Close an L4 session when the timer of one direction fires, without
+    /// looking at the activity of the other.
+    TrustStaleTimer,
+    /// Give a direction a whole new idle timeout whenever its timer fires too
+    /// early, as before §4.4.
+    RestartIdleTimer,
+    /// Write a chunk from its start again after a partial write.
+    ResendWrittenPrefix,
+    /// Count a write as activity only once the whole chunk is written.
+    IgnorePartialWrites,
+    /// Leave bytes in a TLS stream that could not send them, as before §4.4.
+    SkipFlush,
+    /// Wait for the shutdown after EOF without a limit, as before §4.4.
+    UnboundedShutdown,
+    /// Count the start of a shutdown as activity.
+    FreshShutdownBudget,
+    /// Report a shutdown that timed out as a clean end.
+    SwallowShutdownTimeout,
 }
 
 thread_local! {
     static ACTIVE: Cell<Option<Mutation>> = const { Cell::new(None) };
-    static UNIX_NOW: Cell<Option<u64>> = const { Cell::new(None) };
+    static WALL_NOW: Cell<Option<SystemTime>> = const { Cell::new(None) };
     static BACKOFF: Cell<u64> = const { Cell::new(0) };
     static IDENTITY: RefCell<Identity> = RefCell::default();
+    static IDLE_DEADLINES: Cell<Option<[Instant; 2]>> = const { Cell::new(None) };
 }
 
-/// The scripted wall clock in Unix seconds, if a model runs on this thread.
-pub(crate) fn unix_now() -> Option<u64> {
-    UNIX_NOW.get()
+/// The scripted wall clock, if a model runs on this thread.
+pub(crate) fn wall_now() -> Option<SystemTime> {
+    WALL_NOW.get()
 }
 
 /// Called by the receiver before each connection with the delay after a failed
@@ -130,9 +156,23 @@ pub(crate) fn record_identity(applied: &Identity) {
     IDENTITY.with_borrow_mut(|identity| identity.clone_from(applied));
 }
 
+/// Called by an L4 session when it starts to wait, with its deadline and its
+/// timer, for the model's state key.
+pub(crate) fn record_idle_deadlines(deadline: Instant, timer: Instant) {
+    IDLE_DEADLINES.set(Some([deadline, timer]));
+}
+
+fn idle_deadlines() -> [Instant; 2] {
+    IDLE_DEADLINES.get().expect("a session has started")
+}
+
 impl Mutation {
+    pub(crate) fn active() -> Option<Self> {
+        ACTIVE.get()
+    }
+
     pub(crate) fn is_active(self) -> bool {
-        ACTIVE.get() == Some(self)
+        Self::active() == Some(self)
     }
 
     /// Run `f` with this fault active on the current thread.

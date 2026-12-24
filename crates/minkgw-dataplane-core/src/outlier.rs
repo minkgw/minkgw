@@ -17,10 +17,11 @@
 //! ejected again on its next failure.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use dashmap::DashMap;
 use std::net::SocketAddr;
+use tokio::time::Instant;
 
 use crate::pool::Pool;
 
@@ -155,7 +156,7 @@ impl Outliers {
         let lb = Arc::clone(lb);
         let addr = *addr;
         tokio::spawn(async move {
-            tokio::time::sleep(duration).await;
+            tokio::time::sleep_until(now + duration).await;
             // A pool rebuilt meanwhile no longer holds this Arc; re-enabling the
             // old one is harmless and the new one started fully enabled.
             lb.set_enabled(&addr, true);
@@ -196,7 +197,7 @@ mod tests {
         })
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_connect_failure_ejects_at_once_and_the_endpoint_comes_back() {
         let lb = pool(&["10.0.0.1:80", "10.0.0.2:80"]);
         let outliers = quick();
@@ -219,7 +220,7 @@ mod tests {
         assert!(outliers.ejected_for(&bad).is_none());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn repeated_ejections_grow_to_the_cap_and_decay_after_good_behaviour() {
         let lb = pool(&["10.0.0.1:80", "10.0.0.2:80"]);
         let outliers = quick();
@@ -246,6 +247,33 @@ mod tests {
             outliers.connect_failed(&lb, &bad),
             Some(Duration::from_millis(50))
         );
+    }
+
+    /// The record and the timer that ends the ejection use the same clock.
+    #[tokio::test(start_paused = true)]
+    async fn an_ejection_ends_exactly_when_its_record_says() {
+        let lb = pool(&["10.0.0.1:80", "10.0.0.2:80"]);
+        let outliers = quick();
+        let bad = addr("10.0.0.1:80");
+        let ms = Duration::from_millis;
+        assert_eq!(outliers.connect_failed(&lb, &bad), Some(ms(50)));
+        tokio::time::sleep(ms(49)).await;
+        assert_eq!(outliers.ejected_for(&bad), Some(ms(1)));
+        assert!(!ready(&lb, "10.0.0.1:80"));
+        assert!(outliers.connect_failed(&lb, &bad).is_none());
+        tokio::time::sleep(ms(1)).await;
+        // The timer of the ejection is due at the same instant.
+        tokio::task::yield_now().await;
+        assert_eq!(outliers.ejected_for(&bad), None);
+        assert!(ready(&lb, "10.0.0.1:80"));
+        assert_eq!(outliers.connect_failed(&lb, &bad), Some(ms(100)));
+        // The count resets once the endpoint has behaved for the cap, 120 ms.
+        tokio::time::sleep(ms(100 + 119)).await;
+        assert!(outliers.responded(&lb, &bad, 200).is_none());
+        assert_eq!(outliers.connect_failed(&lb, &bad), Some(ms(120)));
+        tokio::time::sleep(ms(120 + 120)).await;
+        assert!(outliers.responded(&lb, &bad, 200).is_none());
+        assert_eq!(outliers.connect_failed(&lb, &bad), Some(ms(50)));
     }
 
     #[tokio::test]

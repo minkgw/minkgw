@@ -9,7 +9,7 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -35,7 +35,7 @@ use super::ext_authz_tests::{
     base_route, denied_response, envoy_hv, grpc_filter, ok_response, proxy_with_snapshot,
     spawn_auth_grpc,
 };
-use super::proxy::{Headers, HeadersMut, effect_log, ext_authz_test_metrics};
+use super::proxy::{Headers, HeadersMut, WALL_NOW, effect_log, ext_authz_test_metrics};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 const HOST: &str = "app.example.com";
@@ -256,7 +256,7 @@ fn authorized(mut route: PathRoute, forward_body_max_size: u32) -> PathRoute {
     route
 }
 
-fn listener(hostname: &str, rules: Vec<PathRoute>) -> ListenerBucket {
+pub(super) fn listener(hostname: &str, rules: Vec<PathRoute>) -> ListenerBucket {
     let routes = HostRoutes {
         exact_map: std::iter::empty().collect(),
         rules,
@@ -276,7 +276,7 @@ fn listener(hostname: &str, rules: Vec<PathRoute>) -> ListenerBucket {
     bucket
 }
 
-fn snapshot(
+pub(super) fn snapshot(
     listeners: Vec<ListenerBucket>,
     services: &[(&str, &str, SocketAddr)],
 ) -> ProxySnapshot {
@@ -642,6 +642,42 @@ async fn retries_replay_the_payload_and_mirror_it_once() {
             }
         }
     }
+}
+
+/// The check tells the authorization server when it was made.
+#[tokio::test]
+async fn an_auth_check_carries_the_wall_clock_time() {
+    let seen: Arc<Mutex<Vec<_>>> = Arc::default();
+    let log = Arc::clone(&seen);
+    let (auth, _) = spawn_auth_grpc(Arc::new(move |request| {
+        let attributes = request.into_inner().attributes.unwrap();
+        let time = attributes.request.unwrap().time.unwrap();
+        log.lock().unwrap().push((time.seconds, time.nanos));
+        Box::pin(async { Ok(tonic::Response::new(ok_response(OkHttpResponse::default()))) })
+    }))
+    .await;
+    let primary = Peer::spawn(vec![Answer::Whole(OK)]).await;
+    let gateway = serve(snapshot(
+        vec![listener(
+            HOST,
+            vec![authorized(primary_route(primary.addr), 0)],
+        )],
+        &[
+            ("default", "primary", primary.addr),
+            ("auth", "authz", auth),
+        ],
+    ))
+    .await;
+    let epoch = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let get = format!("GET / HTTP/1.1\r\nhost: {HOST}\r\n\r\n");
+    for elapsed in [Duration::ZERO, Duration::from_millis(5_250)] {
+        WALL_NOW.set(Some(epoch + elapsed));
+        let response = exchange(gateway, &[get.as_bytes()]).await;
+        assert!(response.start_line.contains("200"), "{response:?}");
+    }
+    WALL_NOW.set(None);
+    let expected = [(1_700_000_000, 0), (1_700_000_005, 250_000_000)];
+    assert_eq!(*seen.lock().unwrap(), expected);
 }
 
 /// §4.3 "Retry while a response body is in flight": the only endpoint answers

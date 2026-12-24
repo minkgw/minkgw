@@ -12,6 +12,7 @@
 //! the [`pool::Pool`] picked. Nothing in this crate names a proxy framework.
 
 pub mod bootstrap;
+pub mod clock;
 pub mod config_receiver;
 #[cfg(all(test, not(coverage)))]
 mod dp_model;
