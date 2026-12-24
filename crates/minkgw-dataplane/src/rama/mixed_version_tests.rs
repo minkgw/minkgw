@@ -16,6 +16,7 @@ use minkgw_controller::store::ConfigStore;
 use minkgw_dataplane_core::bootstrap::StartupGate;
 use minkgw_dataplane_core::config_receiver::stream_configs;
 use minkgw_dataplane_core::readiness::Readiness;
+use minkgw_dataplane_core::tls::reject_all_observer;
 use minkgw_types::proto::minkgw::config::v1::config_distribution_client::ConfigDistributionClient;
 use minkgw_types::proto::minkgw::config::v1::config_distribution_server::{
     ConfigDistribution, ConfigDistributionServer,
@@ -33,6 +34,7 @@ use super::frontend_tls_tests::{
 };
 use super::grant_tests::{HOST, NODE, allow_all, node};
 use super::proxy::ext_authz_test_metrics;
+use super::tls::SELECTED;
 
 /// How long a process may take to start or to reconnect.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -492,6 +494,10 @@ async fn this_receiver_pairs_with_this_controller_only() {
             };
             assert!(!recorded());
             let installed = state.frontend_tls.config_for_port(trace.port).unwrap();
+            // Not any strict verifier, but the config built to reject everyone.
+            let built = reject_all_observer::configs_for_port(trace.port);
+            assert_eq!(built.len(), 1, "configs that reject every client");
+            assert!(Arc::ptr_eq(&built[0], &installed));
             for authenticated in order {
                 let refusal = refusal(&installed, trace.client(authenticated)).await;
                 assert_eq!(refusal, expected_refusal(authenticated));
@@ -519,6 +525,9 @@ async fn this_receiver_pairs_with_this_controller_only() {
                 assert!(answer.is_err(), "authenticated: {authenticated}");
                 let refusal = proxy.next_refusal().await;
                 assert_eq!(refusal, expected_refusal(authenticated));
+                let selected = SELECTED.take();
+                assert_eq!(selected.len(), 1, "one handshake");
+                assert!(Arc::ptr_eq(&selected[0], &installed));
             }
             assert_eq!(trace.requests(), 0);
 
