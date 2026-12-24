@@ -35,6 +35,7 @@ tokio-stream = { workspace = true }
 tonic = { workspace = true }
 rustls-pki-types = { workspace = true }
 rcgen = "0.14"
+pem = "3"
 tower = { workspace = true }
 hyper-util = { workspace = true }
 

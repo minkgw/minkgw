@@ -16,6 +16,8 @@ mod frontend_tls_tests;
 mod grant_tests;
 mod health;
 #[cfg(test)]
+mod legacy_leaf_tests;
+#[cfg(test)]
 mod mixed_version_tests;
 mod proxy;
 #[cfg(test)]

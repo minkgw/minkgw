@@ -81,3 +81,10 @@ Checks of §4.2 that Phase 2 had left out. They found no bug:
   the old controller rejects it. Without the version check, both tests of the old
   pod fail. The build takes about 2 minutes and the tests 12 s, so they run in a
   job of their own in the nightly `dp-deep` workflow and are ignored elsewhere.
+- **X.509 v1 and critical policy leaves (§4.2).** `legacy_leaf_tests.rs` signs both
+  leaves with a CA and requires `ResolvedRefs=True`, the same leaf on the wire and
+  one backend request. webpki rejects both leaves, so the client is
+  `openssl s_client` with CA and hostname verification, and the test also checks
+  that it refuses another CA or name. The nightly mixed-version job first requires
+  the same from the previous release with the same leaf and client. No bug was
+  found.

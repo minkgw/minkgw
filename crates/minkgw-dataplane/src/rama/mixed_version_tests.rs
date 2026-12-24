@@ -4,7 +4,7 @@
 //! are ignored otherwise.
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,7 +39,7 @@ const PREVIOUS_SCHEMA: &str = "4.0.0";
 /// The readiness port of every data plane process.
 const HEALTH_PORT: u16 = 8081;
 
-async fn eventually(what: &str, mut done: impl AsyncFnMut() -> bool) {
+pub(super) async fn eventually(what: &str, mut done: impl AsyncFnMut() -> bool) {
     tokio::time::timeout(PATIENCE, async {
         while !done().await {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -65,7 +65,7 @@ fn previous(variable: &str, configure: impl FnOnce(&mut Command)) -> Child {
 
 /// The previous controller with a listener for C.
 pub(super) struct PreviousController {
-    addr: SocketAddr,
+    pub(super) addr: SocketAddr,
     _process: Child,
     pems: PathBuf,
 }
@@ -106,7 +106,7 @@ impl PreviousController {
 
 impl Drop for PreviousController {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all::<&Path>(&self.pems);
+        let _ = std::fs::remove_dir_all(&self.pems);
     }
 }
 
