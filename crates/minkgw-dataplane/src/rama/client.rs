@@ -51,6 +51,9 @@ use minkgw_dataplane_core::h2::{UPSTREAM_H2_CONNECTION_WINDOW, UPSTREAM_H2_STREA
 const MAX_IDLE_TOTAL: usize = 1024;
 /// Idle HTTP/1 connections kept per target.
 const MAX_IDLE_PER_TARGET: usize = 256;
+/// How often a returning connection may make room for itself: once more after
+/// another worker took the first place. Then it is dropped.
+const MAX_EVICTIONS_PER_RETURN: usize = 2;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// hyper grows the HTTP/1 read buffer to 400 KiB per connection; 64 KiB is
 /// plenty for a response head and keeps 256 idle connections at 16 MiB.
@@ -301,16 +304,20 @@ impl Pool {
     /// Return a connection; when the pod's budget is full the oldest idle
     /// connection makes room, and a full target drops it.
     fn put(&self, target: UpstreamTarget, conn: Arc<Conn>) {
+        let mut evictions = 0;
         while !self.reserve() {
             // Nobody else's connection should go for one that is dropped below.
             if self.target_full(&target) {
                 self.event("return_dropped_target_full");
                 return;
             }
-            if self.evict_idle_older_than(IDLE_TIMEOUT) == 0 && !self.evict_oldest() {
+            if evictions == MAX_EVICTIONS_PER_RETURN
+                || (self.evict_idle_older_than(IDLE_TIMEOUT) == 0 && !self.evict_oldest())
+            {
                 self.event("return_dropped_pod_full");
                 return;
             }
+            evictions += 1;
             // Another worker may take the freed place first, hence the loop.
             #[cfg(all(test, not(coverage)))]
             minkgw_model_check::race::checkpoint("evicted");
@@ -1102,6 +1109,36 @@ mod tests {
             }
         }
 
+        /// Other workers take both places that A frees. A gives up instead of
+        /// evicting ever more connections.
+        #[test]
+        fn a_return_that_keeps_losing_its_place_is_dropped() {
+            let runtime = runtime();
+            let pool = runtime.block_on(filled(MAX_IDLE_TOTAL));
+            let returning = runtime.block_on(conn());
+            let rivals = [8082, 8083].map(|port| (port, runtime.block_on(conn())));
+            let (gates, held): (Vec<_>, Vec<_>) = rivals.iter().map(|_| gate("evicted")).unzip();
+            std::thread::scope(|s| {
+                let (handle, pool) = (runtime.handle(), &pool);
+                s.spawn(move || {
+                    let _entered = handle.enter();
+                    gates.into_iter().for_each(|gate| gate.install());
+                    pool.put(target(8081, 0, false), returning);
+                });
+                for (held, (port, conn)) in held.into_iter().zip(rivals) {
+                    held.wait();
+                    let _entered = handle.enter();
+                    pool.put(target(port, 0, false), conn);
+                    held.release();
+                }
+            });
+            assert_within_budget(&pool);
+            assert_eq!(pool.idle_total.load(Ordering::Relaxed), MAX_IDLE_TOTAL);
+            let idle = [8081, 8082, 8083]
+                .map(|port| pool.shards.get(&target(port, 0, false)).map(|s| s.len()));
+            assert_eq!(idle, [None, Some(1), Some(1)]);
+        }
+
         #[test]
         fn a_place_freed_by_the_sweep_can_be_taken_by_another_worker() {
             let runtime = runtime();
@@ -1435,64 +1472,73 @@ mod tests {
         use rama::http::body::util::BodyExt;
         use tokio::io::AsyncWriteExt;
         for answered in [false, true] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel();
-            let backend = tokio::spawn(async move {
-                let (mut first, _) = listener.accept().await.unwrap();
-                seen.send(read_until(&mut first, "\r\n\r\n").await).unwrap();
+            let case = async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel();
+                let backend = tokio::spawn(async move {
+                    let (mut first, _) = listener.accept().await.unwrap();
+                    seen.send(read_until(&mut first, "\r\n\r\n").await).unwrap();
+                    if answered {
+                        let part = b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nfirst";
+                        first.write_all(part).await.unwrap();
+                    }
+                    let (mut second, _) = listener.accept().await.unwrap();
+                    seen.send(read_until(&mut second, "\r\n\r\n").await)
+                        .unwrap();
+                    let whole = b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nsecond";
+                    second.write_all(whole).await.unwrap();
+                    // The abandoned connection closes without another request.
+                    let mut rest = Vec::new();
+                    let _ = tokio::io::AsyncReadExt::read_to_end(&mut first, &mut rest).await;
+                    assert!(rest.is_empty(), "{rest:?}");
+                    second
+                });
+                let upstream = Upstream::new(Executor::default());
+                let request = |path: &str| {
+                    let mut request = get(addr);
+                    *request.uri_mut() = format!("http://{addr}{path}").parse().unwrap();
+                    request
+                };
+                let pool = upstream.pool_probe();
                 if answered {
-                    let part = b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nfirst";
-                    first.write_all(part).await.unwrap();
+                    let response = upstream.send(request("/1"), plain(addr)).await.unwrap();
+                    let mut body = response.into_body();
+                    // The part may arrive in several frames.
+                    let mut part = Vec::new();
+                    while part.len() < 5 {
+                        let frame = body.frame().await.unwrap().unwrap();
+                        part.extend_from_slice(&frame.into_data().unwrap());
+                    }
+                    assert_eq!(part, b"first");
+                    assert!(requests.recv().await.unwrap().starts_with("GET /1 "));
+                    drop(body);
+                } else {
+                    tokio::select! {
+                        _ = upstream.send(request("/1"), plain(addr)) => panic!("no answer was sent"),
+                        seen = requests.recv() => assert!(seen.unwrap().starts_with("GET /1 ")),
+                    }
                 }
-                let (mut second, _) = listener.accept().await.unwrap();
-                seen.send(read_until(&mut second, "\r\n\r\n").await)
-                    .unwrap();
-                let whole = b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nsecond";
-                second.write_all(whole).await.unwrap();
-                // The abandoned connection closes without another request.
-                let mut rest = Vec::new();
-                let _ = tokio::io::AsyncReadExt::read_to_end(&mut first, &mut rest).await;
-                assert!(rest.is_empty(), "{rest:?}");
-                second
-            });
-            let upstream = Upstream::new(Executor::default());
-            let request = |path: &str| {
-                let mut request = get(addr);
-                *request.uri_mut() = format!("http://{addr}{path}").parse().unwrap();
-                request
-            };
-            let pool = upstream.pool_probe();
-            if answered {
-                let response = upstream.send(request("/1"), plain(addr)).await.unwrap();
-                let mut body = response.into_body();
-                assert_eq!(
-                    body.frame().await.unwrap().unwrap().into_data().unwrap(),
-                    "first"
-                );
-                assert!(requests.recv().await.unwrap().starts_with("GET /1 "));
-                drop(body);
-            } else {
-                tokio::select! {
-                    _ = upstream.send(request("/1"), plain(addr)) => panic!("no answer was sent"),
-                    seen = requests.recv() => assert!(seen.unwrap().starts_with("GET /1 ")),
-                }
-            }
-            assert_eq!(pool.idle(), 0);
-            assert!(pool.0.shards.is_empty(), "no entry for the abandoned one");
+                assert_eq!(pool.idle(), 0);
+                assert!(pool.0.shards.is_empty(), "no entry for the abandoned one");
 
-            let response = upstream.send(request("/2"), plain(addr)).await.unwrap();
-            assert_eq!(response.status(), 200);
-            assert_eq!(
-                response.into_body().collect().await.unwrap().to_bytes(),
-                "second"
-            );
-            assert_eq!(pool.events("dial"), 2);
-            let ended = tokio::time::timeout(Duration::from_secs(10), backend).await;
-            let _second = ended.expect("the abandoned connection closes").unwrap();
-            assert!(requests.recv().await.unwrap().starts_with("GET /2 "));
-            assert!(requests.recv().await.is_none(), "one follow-up request");
-            assert_eq!(pool.idle(), 1);
+                let response = upstream.send(request("/2"), plain(addr)).await.unwrap();
+                assert_eq!(response.status(), 200);
+                assert_eq!(
+                    response.into_body().collect().await.unwrap().to_bytes(),
+                    "second"
+                );
+                assert_eq!(pool.events("dial"), 2);
+                // Ends only once the abandoned connection has closed.
+                let _second = backend.await.unwrap();
+                assert!(requests.recv().await.unwrap().starts_with("GET /2 "));
+                assert!(requests.recv().await.is_none(), "one follow-up request");
+                assert_eq!(pool.idle(), 1);
+            };
+            let limit = tokio::time::timeout(Duration::from_secs(10), case);
+            limit
+                .await
+                .unwrap_or_else(|_| panic!("answered: {answered}: no end in time"));
         }
     }
 
