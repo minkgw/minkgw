@@ -91,8 +91,11 @@ async fn readyz(status: &str) -> bool {
     response.starts_with(&format!("HTTP/1.1 {status} "))
 }
 
-/// Streams one config and then nothing more.
-struct Controller(CompiledConfig);
+/// Streams one config, if it has any, and then nothing more.
+struct Controller {
+    config: Option<CompiledConfig>,
+    asked: Arc<Notify>,
+}
 
 #[tonic::async_trait]
 impl ConfigDistribution for Controller {
@@ -103,7 +106,9 @@ impl ConfigDistribution for Controller {
         &self,
         _: tonic::Request<ConfigRequest>,
     ) -> Result<tonic::Response<Self::StreamConfigStream>, tonic::Status> {
-        let configs = tokio_stream::once(Ok(self.0.clone())).chain(tokio_stream::pending());
+        self.asked.notify_one();
+        let config = self.config.clone().map(Ok);
+        let configs = tokio_stream::iter(config).chain(tokio_stream::pending());
         Ok(tonic::Response::new(Box::pin(configs)))
     }
 
@@ -237,6 +242,57 @@ fn config([http, tcp, udp]: [u16; 3], backends: [SocketAddr; 3]) -> CompiledConf
     }
 }
 
+/// Start the process with a controller that has `config`. The second value tells
+/// when the process has asked for it.
+async fn spawn(config: Option<CompiledConfig>, drain: Duration) -> (Child, Arc<Notify>) {
+    let controller = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let controller_addr = controller.local_addr().unwrap();
+    let asked = Arc::new(Notify::new());
+    let service = ConfigDistributionServer::new(Controller {
+        config,
+        asked: Arc::clone(&asked),
+    });
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(controller)),
+    );
+
+    let mut process = Command::new(env!("CARGO_BIN_EXE_minkgw-dataplane"))
+        .env("CONTROLLER_ADDR", controller_addr.to_string())
+        .env("GRPC_TLS_INSECURE", "true")
+        .env_remove("GRPC_TLS_CA")
+        .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .env("GATEWAY_NAMESPACE", "ns")
+        .env("GATEWAY_NAME", "gw")
+        .env("MINKGW_DRAIN_SECONDS", drain.as_secs().to_string())
+        .env("UDP_IDLE_TIMEOUT_SECS", UDP_IDLE.as_secs().to_string())
+        .env("RUST_LOG", "info")
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    // Through the test's own output, which is shown only on failure.
+    let mut log = BufReader::new(process.stderr.take().unwrap()).lines();
+    tokio::spawn(async move {
+        while let Ok(Some(line)) = log.next_line().await {
+            eprintln!("dataplane: {line}");
+        }
+    });
+    (process, asked)
+}
+
+async fn sigterm(process: &Child) {
+    let kill = format!("kill -TERM {}", process.id().expect("still running"));
+    let status = Command::new("sh").args(["-c", &kill]).status().await;
+    assert!(status.unwrap().success());
+}
+
+async fn exit_status(process: &mut Child) -> ExitStatus {
+    let status = timeout(PATIENCE, process.wait()).await;
+    status.expect("the process exits in time").unwrap()
+}
+
 struct Dataplane {
     process: Child,
     http: SocketAddr,
@@ -259,37 +315,7 @@ impl Dataplane {
         tokio::spawn(Arc::clone(&backend).serve_udp(udp));
 
         let ports = [(); 3].map(|()| free_port());
-        let controller = TcpListener::bind(local).await.unwrap();
-        let controller_addr = controller.local_addr().unwrap();
-        let service = ConfigDistributionServer::new(Controller(config(ports, backends)));
-        tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(service)
-                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(controller)),
-        );
-
-        let mut process = Command::new(env!("CARGO_BIN_EXE_minkgw-dataplane"))
-            .env("CONTROLLER_ADDR", controller_addr.to_string())
-            .env("GRPC_TLS_INSECURE", "true")
-            .env_remove("GRPC_TLS_CA")
-            .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
-            .env("GATEWAY_NAMESPACE", "ns")
-            .env("GATEWAY_NAME", "gw")
-            .env("MINKGW_DRAIN_SECONDS", drain.as_secs().to_string())
-            .env("UDP_IDLE_TIMEOUT_SECS", UDP_IDLE.as_secs().to_string())
-            .env("RUST_LOG", "info")
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        // Through the test's own output, which is shown only on failure.
-        let mut log = BufReader::new(process.stderr.take().unwrap()).lines();
-        tokio::spawn(async move {
-            while let Ok(Some(line)) = log.next_line().await {
-                eprintln!("dataplane: {line}");
-            }
-        });
-
+        let (mut process, _) = spawn(Some(config(ports, backends)), drain).await;
         let [http, tcp, udp] = ports.map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
         eventually("the dataplane is ready", async || {
             let exited = process.try_wait().unwrap();
@@ -333,17 +359,6 @@ impl Dataplane {
                 Session::Datagrams(socket)
             }
         }
-    }
-
-    async fn sigterm(&self) {
-        let kill = format!("kill -TERM {}", self.process.id().expect("still running"));
-        let status = Command::new("sh").args(["-c", &kill]).status().await;
-        assert!(status.unwrap().success());
-    }
-
-    async fn exit_status(&mut self) -> ExitStatus {
-        let status = timeout(PATIENCE, self.process.wait()).await;
-        status.expect("the process exits in time").unwrap()
     }
 
     /// Wait until the drain has started: not ready, and no new connections.
@@ -459,7 +474,7 @@ async fn drain(protocols: &[Protocol], end: End) {
     }
 
     let signalled = Instant::now();
-    dataplane.sigterm().await;
+    sigterm(&dataplane.process).await;
     dataplane.refuses_new_connections().await;
     for (protocol, session) in &mut sessions {
         session.echo("during").await;
@@ -496,7 +511,7 @@ async fn drain(protocols: &[Protocol], end: End) {
             for (_, session) in sessions {
                 session.close().await;
             }
-            assert_eq!(dataplane.exit_status().await.code(), Some(0));
+            assert_eq!(exit_status(&mut dataplane.process).await.code(), Some(0));
             if protocols.contains(&Protocol::Udp) {
                 // The dataplane counts whole milliseconds.
                 let idle = last_exchange.elapsed() + Duration::from_millis(1);
@@ -522,7 +537,7 @@ async fn drain(protocols: &[Protocol], end: End) {
             }
             let open = signalled.elapsed();
             assert!(open >= limit, "the session was cut after {open:?}");
-            assert_eq!(dataplane.exit_status().await.code(), Some(1));
+            assert_eq!(exit_status(&mut dataplane.process).await.code(), Some(1));
             // Its socket is gone.
             let closed = timeout(PATIENCE, active.closed()).await;
             closed.expect("the session is closed in time");
@@ -570,4 +585,16 @@ async fn an_active_udp_session_is_cut_at_the_limit_with_status_1() {
 #[tokio::test]
 async fn one_active_session_of_all_is_cut_at_the_limit_with_status_1() {
     drain(&[Tcp, WebSocket, Udp], End::TimedOut(WebSocket)).await;
+}
+
+/// Nothing is served yet, so there is nothing to drain.
+#[tokio::test]
+async fn a_process_without_a_config_exits_with_0() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let (mut process, asked) = spawn(None, LONG_DRAIN).await;
+    let asked = timeout(PATIENCE, asked.notified()).await;
+    asked.expect("the process asks for a config");
+    sigterm(&process).await;
+    let status = exit_status(&mut process).await;
+    assert_eq!(status.code(), Some(0), "{status}");
 }

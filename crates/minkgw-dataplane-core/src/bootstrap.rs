@@ -23,6 +23,7 @@ use crate::outlier::{OutlierConfig, Outliers};
 use crate::readiness::Readiness;
 use crate::router;
 use crate::router::{ProxySnapshot, ServiceLbMap, SnapshotSlot};
+use crate::stop::StopSignal;
 use crate::tls::PortServerConfigs;
 
 /// Bound on accepted connections not yet picked up by the network stack (one
@@ -97,8 +98,10 @@ pub struct Bootstrap {
 }
 
 /// Read the environment, load the first config and start the background
-/// tasks. Errors are fatal for the process: the caller logs and exits.
-pub fn bootstrap() -> Result<Bootstrap, String> {
+/// tasks. Returns `None` if the process was asked to stop before the first config:
+/// nothing is served yet, so there is nothing to drain. Errors are fatal for the
+/// process: the caller logs and exits.
+pub fn bootstrap(stop: &StopSignal) -> Result<Option<Bootstrap>, String> {
     router::set_access_log(router::access_log_from_env_value(
         std::env::var("MINKGW_ACCESS_LOG").ok().as_deref(),
     ));
@@ -146,6 +149,10 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
     );
     let gate = StartupGate::new(Instant::now());
     while !gate.poll(Instant::now(), &readiness, config_handle.is_finished())? {
+        if stop.is_requested() {
+            info!("asked to stop before the first config");
+            return Ok(None);
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
     info!("first config received");
@@ -177,7 +184,7 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
 
     let outliers = Arc::new(Outliers::new(OutlierConfig::default()));
 
-    Ok(Bootstrap {
+    Ok(Some(Bootstrap {
         state,
         snapshot,
         lbs,
@@ -189,7 +196,7 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
         http_handoff,
         https_handoff,
         drain,
-    })
+    }))
 }
 
 /// Log a fatal bootstrap error the way the process always has.

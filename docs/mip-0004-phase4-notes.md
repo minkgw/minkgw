@@ -291,7 +291,22 @@ The subprocess tests, with exit status and a shorter HTTP request, are 4f.
 ## 4f: the drain of the real process
 
 `crates/minkgw-dataplane/tests/drain.rs` starts the dataplane binary with a config
-from a mock controller and sends it `SIGTERM`. It found no product bug.
+from a mock controller and sends it `SIGTERM`.
+
+Product bug found. The test fails without the fix:
+
+- The handler for `SIGTERM` was installed only after the first config. The
+  dataplane is process 1 in its container, for which the kernel ignores a signal
+  without a handler. So a pod that was deleted before its first config stayed until
+  the first-config timeout or the end of the grace period.
+
+How it works now: `StopSignal` in the core installs the handler before anything
+else starts, and its one watcher serves both the startup and the drain, so no
+signal is lost in between. Before the first config nothing is served, so the
+process exits at once with status 0.
+
+Tests:
+
 
 - TCP, WebSocket and UDP each run alone, and all together with an HTTP request
   that ends first. Each case runs once to status 0 and once with one session
@@ -303,7 +318,7 @@ from a mock controller and sends it `SIGTERM`. It found no product bug.
   if something else on the machine uses 8081 or 9090.
 - Waits are for events, with a limit of 20 s. Two times must be long enough for a
   slow machine: the UDP idle timeout (3 s) between two datagrams, and the drain
-  limit (2 s) for the steps before it. The eight tests take 17 s, nearly all of it
+  limit (2 s) for the steps before it. The nine tests take 17 s, nearly all of it
   these two times.
 - Eight faults were put into the code by hand, among them status 0 after the limit
   and new UDP clients during the drain, and each made a test fail. They are not in
@@ -314,7 +329,7 @@ the error. Before, it relied on a closed port staying unused and on the error
 arriving before the second send. The drain test of a dead session, from 4e, now
 closes its backend only after the session exists, and waits for the error.
 
-Open finding, from reading the code: the handler for `SIGTERM` is installed only
-after the first config. The dataplane is process 1 in its container, for which the
-kernel ignores a `SIGTERM` without a handler. So a pod that is deleted while it
-waits for its first config probably stays until the grace period ends.
+The subprocess test does not run the dataplane as process 1, which needs a PID
+namespace and so privileges. Without the fix it sees death by signal instead of
+status 0. Checked once by hand with `unshare --pid`: without the fix the process
+still ran 5 s after `SIGTERM`, with it the process exits at once.

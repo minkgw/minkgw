@@ -36,6 +36,7 @@ use minkgw_dataplane_core::drain::Drain;
 use minkgw_dataplane_core::h2::{H2_CONNECTION_WINDOW, H2_STREAM_WINDOW};
 use minkgw_dataplane_core::readiness::Readiness;
 use minkgw_dataplane_core::runtime::worker_threads;
+use minkgw_dataplane_core::stop::StopSignal;
 
 use self::health::{HealthService, MetricsService};
 use self::proxy::ProxyService;
@@ -49,8 +50,8 @@ const H2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
 const H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
 const H1_MAX_BUF_SIZE: usize = 64 * 1024;
 
-/// Serve forever on Rama.
-pub fn run(boot: Bootstrap) -> ! {
+/// Serve on Rama until `stop` is requested, then drain and exit.
+pub fn run(boot: Bootstrap, stop: StopSignal) -> ! {
     let threads = worker_threads();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
@@ -64,7 +65,7 @@ pub fn run(boot: Bootstrap) -> ! {
         // finish, then exit. Everything the drain waits for holds the shutdown
         // guard; the upstream client, health, metrics and this scope run
         // without one or the drain would never complete.
-        let shutdown = rama::graceful::Shutdown::default();
+        let shutdown = rama::graceful::Shutdown::new(stop.requested());
         let plain = Executor::default();
         let (readiness, metrics) = (boot.readiness.clone(), boot.metrics.clone());
         serve_gateway(boot, shutdown.guard());
