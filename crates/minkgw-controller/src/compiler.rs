@@ -2297,10 +2297,14 @@ fn compile_http_rule(
         }
 
         // When there are multiple weighted backends, emit a single RouteConfig
-        // using the first backend as primary. The data plane uses weighted_backends
-        // for traffic splitting.
-        if !weighted_backends.is_empty() {
-            let primary = &weighted_backends[0];
+        // using the first valid backend as primary. The data plane uses
+        // weighted_backends for traffic splitting, but the primary's appProtocol
+        // for the transport of the whole rule.
+        if let Some(first) = weighted_backends.first() {
+            let primary = weighted_backends
+                .iter()
+                .find(|b| !b.service_name.is_empty())
+                .unwrap_or(first);
             result.push(RouteConfig {
                 host: default_host.to_string(),
                 paths: paths.clone(),
@@ -7323,6 +7327,58 @@ mod tests {
             .map(|b| b.service_name.as_str())
             .collect();
         assert_eq!(groups, ["ok"], "invalid backends have no BackendGroup");
+    }
+
+    #[test]
+    fn test_compile_http_route_transport_ignores_invalid_backends() {
+        let store = empty_store();
+        let parent = setup_default_gateway(&store);
+        for (name, app_protocol) in [("tls", "HTTPS"), ("h2c", "kubernetes.io/h2c")] {
+            store.service_app_protocols.insert(
+                ServiceKey {
+                    namespace: "default".to_string(),
+                    name: name.to_string(),
+                    port: 8080,
+                },
+                app_protocol.to_string(),
+            );
+            let valid = backend("default", name, 8080, 3);
+            for invalid in [
+                backend("", "", 0, 1),
+                backend("other-ns", "revoked", 8080, 1),
+            ] {
+                for refs in [
+                    [valid.clone(), invalid.clone()],
+                    [invalid.clone(), valid.clone()],
+                ] {
+                    let mut route =
+                        make_http_route("default", vec![], vec![parent.clone()], "/", name);
+                    let invalid_at = usize::from(refs[0] == valid);
+                    route.rules[0].backend_refs = refs.to_vec();
+                    store.http_routes.insert(
+                        NamespacedName {
+                            namespace: "default".to_string(),
+                            name: "split".to_string(),
+                        },
+                        route,
+                    );
+
+                    let config = compile_config(&store);
+                    assert_eq!(config.routes.len(), 1);
+                    let route = &config.routes[0];
+                    let rejected = &route.weighted_backends[invalid_at];
+                    assert_eq!((rejected.service_name.as_str(), rejected.weight), ("", 1));
+                    let healthy = &route.weighted_backends[1 - invalid_at];
+                    assert_eq!((healthy.service_name.as_str(), healthy.weight), (name, 3));
+                    let sni = route.upstream_tls.as_ref().map(|t| t.sni.as_str());
+                    if name == "tls" {
+                        assert_eq!((route.protocol.as_str(), sni), ("HTTP", Some("tls")));
+                    } else {
+                        assert_eq!((route.protocol.as_str(), sni), ("H2C", None));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

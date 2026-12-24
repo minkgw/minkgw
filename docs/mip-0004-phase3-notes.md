@@ -173,7 +173,7 @@ How it works now:
   the roll. The counter of a target is a `Positions`, and so are the scripts.
 - A backend without endpoints still takes its position, so its share of the
   connections fails. A UDP client keeps such a backend: its session drops the
-  datagrams until the backend has an endpoint or the target changes (3f).
+  datagrams until the backend has an endpoint or the target changes.
 
 Tests:
 
