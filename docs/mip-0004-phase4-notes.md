@@ -8,7 +8,7 @@ Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
 | PR | Content |
 |---|---|
 | 4a, branch `claude/mip-0004-p4a-worker-races` | §5.1: ejection races, ejections per pool, the idle connection budget |
-| 4b | §5.2, HTTP/1: split the dial from the handshake for `TestIo`; reuse only after the upload has finished too; `is_ready()` at checkout; abandonment and the next exchange; early response with two clients; the nine reuse pairs |
+| 4b, branch `claude/mip-0004-p4b-http1-reuse`, stacked on 4a | §5.2, HTTP/1: split the dial from the handshake for `TestIo`; reuse only after the upload has finished too; `is_ready()` at checkout; abandonment and the next exchange; early response with two clients; the nine reuse pairs |
 | 4c | §5.2, HTTP/2 and UDP: cancel one of two streams on a shared connection; UDP with one session slot, a reload and a dead peer; close HTTP/2 connections to targets that no config uses any more |
 | 4d | A time limit for the TLS handshakes of `TLSRoute` Terminate. Check whether HTTPS listeners need one as well |
 | 4e | §5.3, product change: TCP, `TLSRoute`, WebSocket and UDP sessions hold the shutdown guard; listeners and new UDP peers stop when the drain starts |
@@ -23,7 +23,7 @@ but 4b and 4a both change `client.rs`, and 4d and 4e both change `l4_proxy.rs`.
 | Item | From | PR |
 |---|---|---|
 | A late timer lifts the next ejection | Phase 3 notes | 4a, done |
-| Upload half of the reuse rule, `is_ready()` at checkout | Phase 3 notes | 4b |
+| Upload half of the reuse rule, `is_ready()` at checkout | Phase 3 notes | 4b, done |
 | No time limit on `TLSRoute` Terminate handshakes | Phase 3 notes | 4d |
 | HTTP/2 connections to unused targets stay open, with their entry in `Upstream::h2` | Phase 3 notes | 4c |
 | A `dp-deep.yml` step for `minkgw-dataplane` with its first `dp_model` | Phase 1 and 2 notes | #97 (3e), done |
@@ -92,9 +92,57 @@ Loom test was added, because the pool uses a mutex and the budget is one atomic.
 Open findings:
 
 - A return to a target that already has 256 idle connections still evicts another
-  target's connection first if the budget is full. This was so before 4a.
+  target's connection first if the budget is full. This was so before 4a. Fixed
+  in 4b.
 - The run of 5xx responses is shared by address, so responses to one Service count
   towards, or clear, the run of another Service with the same endpoint.
+
+## 4b: reuse of HTTP/1 connections
+
+Product bugs found. Each has a test that failed before the fix or fails without it:
+
+1. A backend that answered before the upload had ended got its connection pooled
+   with the upload still running. The next request to that backend took it and
+   waited for the first client.
+2. A return to a full target evicted another target's connection when the budget
+   was full, and was then dropped itself.
+
+How it works now:
+
+- `Exchange` in `client.rs` has one flag for each body, set by `TrackedBody`. A
+  lease starts as not reusable. It becomes reusable with an HTTP/1 response that
+  is no upgrade, and returns its connection only if both flags are set by then.
+- A request body of known length is also complete after that many bytes. §5.2
+  does not list this case. The HTTP/1 client drops such a body without polling it
+  again, and over HTTP/2 the end of the client's stream may come in a later
+  frame. Without the rule, those uploads would never reuse a connection. The
+  length is read once, at the start: the hint of a limited body can reach zero
+  before the body ends.
+- `take` drops an idle connection that is locked or not ready, and counts it as
+  `idle_not_ready`.
+- `put` checks the target before it evicts. Two workers that return to the same
+  target when it has one place left can still both evict. One of the two
+  connections is then dropped, and the budget holds.
+- `handshake` is separate from the dial and takes any stream. The pool tests use
+  it over `TestIo`, so they run the production builder and driver.
+
+Tests:
+
+- `reuse_tests.rs`: the nine pairs and the early response with two clients,
+  through the real server, the proxy and loopback sockets. The nine pairs passed
+  before the fix. A probe around each body shows that the last data frame of a
+  known length and the trailers are not followed by another poll.
+- `client.rs`: abandonment and the next exchange over loopback; release of the
+  lease, upgrade and checkout over `TestIo`.
+- Ten faults were put into `client.rs` by hand, among them a tracker that waits
+  for `None`, and each made at least one test fail. They are not in the suite.
+
+Does the check at checkout cost reuse? In a throwaway release benchmark on 4
+workers, 40,000 GETs from 1, 4, 16 and 64 clients dialled once per client, and
+no connection was found not ready. That is one machine with a loopback backend.
+
+The drain row of §5.2 is left to 4e and 4f. `serve.rs` already tests that an idle
+keep-alive connection does not hold up the drain.
 
 ## 4d: a time limit for TLS handshakes
 

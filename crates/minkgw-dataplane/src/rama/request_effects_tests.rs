@@ -27,8 +27,8 @@ use minkgw_dataplane_core::router::{
     PathRoute, ProxySnapshot, RedirectConfig, RequestHeaders, WeightedBackendEntry,
 };
 use minkgw_types::proto::envoy::service::auth::v3::OkHttpResponse;
-use rama::http::Request;
 use rama::http::server::HttpServer;
+use rama::http::{Request, Response};
 use rama::rt::Executor;
 use rama::service::service_fn;
 
@@ -43,15 +43,15 @@ const HOST: &str = "app.example.com";
 
 /// One HTTP/1.1 message as its framing delimits it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Message {
-    start_line: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-    trailers: Vec<(String, String)>,
+pub(super) struct Message {
+    pub(super) start_line: String,
+    pub(super) headers: Vec<(String, String)>,
+    pub(super) body: Vec<u8>,
+    pub(super) trailers: Vec<(String, String)>,
 }
 
 impl Message {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(super) fn header(&self, name: &str) -> Option<&str> {
         let mut values = self.headers.iter().filter(|(n, _)| n == name);
         let value = values.next().map(|(_, v)| v.as_str());
         assert!(values.next().is_none(), "duplicate {name}: {self:?}");
@@ -59,7 +59,7 @@ impl Message {
     }
 
     /// The method and target of a request.
-    fn target(&self) -> &str {
+    pub(super) fn target(&self) -> &str {
         self.start_line.strip_suffix(" HTTP/1.1").unwrap()
     }
 }
@@ -125,7 +125,10 @@ fn decode(raw: &[u8]) -> Option<(Message, usize)> {
 }
 
 /// Read one message. An early close reports what had arrived.
-async fn read_message(stream: &mut TcpStream, raw: &mut Vec<u8>) -> Result<Message, String> {
+pub(super) async fn read_message(
+    stream: &mut TcpStream,
+    raw: &mut Vec<u8>,
+) -> Result<Message, String> {
     loop {
         if let Some((message, len)) = decode(raw) {
             raw.drain(..len);
@@ -146,7 +149,7 @@ async fn read_message(stream: &mut TcpStream, raw: &mut Vec<u8>) -> Result<Messa
 
 /// What a peer does with its n-th request.
 #[derive(Clone)]
-enum Answer {
+pub(super) enum Answer {
     Whole(&'static str),
     /// Send this much of a response and keep the connection open.
     Hold(String),
@@ -157,15 +160,15 @@ enum Answer {
 const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 7\r\n\r\nprimary";
 const UNAVAILABLE: &str = "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 4\r\n\r\nbusy";
 
-struct Peer {
-    addr: SocketAddr,
+pub(super) struct Peer {
+    pub(super) addr: SocketAddr,
     /// Every request, or how its connection ended early.
     seen: Arc<Mutex<Vec<Result<Message, String>>>>,
 }
 
 impl Peer {
     /// Answers its n-th request with the n-th answer, then repeats the last.
-    async fn spawn(answers: Vec<Answer>) -> Self {
+    pub(super) async fn spawn(answers: Vec<Answer>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let seen: Arc<Mutex<Vec<_>>> = Arc::default();
@@ -217,7 +220,7 @@ impl Peer {
     }
 
     /// Exactly `n` requests, all complete.
-    async fn requests(&self, n: usize) -> Vec<Message> {
+    pub(super) async fn requests(&self, n: usize) -> Vec<Message> {
         timeout(PATIENCE, async {
             while self.count() < n {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -298,13 +301,26 @@ pub(super) fn snapshot(
 /// Serve `snap` on a loopback socket through the real HTTP server.
 async fn serve(snap: ProxySnapshot) -> SocketAddr {
     let proxy = Arc::new(proxy_with_snapshot(snap));
+    serve_with(move |request| {
+        let proxy = Arc::clone(&proxy);
+        async move { proxy.handle(request).await }
+    })
+    .await
+}
+
+/// Serve `handler` on a loopback socket through the real HTTP server.
+pub(super) async fn serve_with<F, R>(handler: F) -> SocketAddr
+where
+    F: Fn(Request) -> R + Clone + Send + Sync + 'static,
+    R: Future<Output = Response> + Send + 'static,
+{
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let server =
             HttpServer::auto(Executor::default()).service(service_fn(move |request: Request| {
-                let proxy = Arc::clone(&proxy);
-                async move { Ok::<_, std::convert::Infallible>(proxy.handle(request).await) }
+                let response = handler(request);
+                async move { Ok::<_, std::convert::Infallible>(response.await) }
             }));
         while let Ok((stream, _)) = listener.accept().await {
             let server = server.clone();
