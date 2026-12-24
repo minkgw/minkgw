@@ -35,12 +35,12 @@ pub const HANDOFF_QUEUE: usize = 4096;
 const FIRST_CONFIG_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Keeps the listener manager from starting before the first config.
-pub(crate) struct StartupGate {
+pub struct StartupGate {
     deadline: Instant,
 }
 
 impl StartupGate {
-    pub(crate) fn new(now: Instant) -> Self {
+    pub fn new(now: Instant) -> Self {
         Self {
             deadline: now + FIRST_CONFIG_TIMEOUT,
         }
@@ -48,7 +48,7 @@ impl StartupGate {
 
     /// Whether the listener manager may start. An error means that no first
     /// config will come and the process must exit.
-    pub(crate) fn poll(
+    pub fn poll(
         &self,
         now: Instant,
         readiness: &Readiness,
