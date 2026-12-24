@@ -7,6 +7,7 @@
 //! - `SniCertResolver` — SNI certificate selection for one port
 //! - Client certificate verifiers for `spec.tls.frontend`
 //! - The self-signed bootstrap certificate for ports without one
+//! - `limit_handshake`, the time limit of the handshakes on listener ports
 
 use arc_swap::ArcSwap;
 use log::{error, info, warn};
@@ -21,6 +22,27 @@ use std::fmt;
 use std::sync::{Arc, LazyLock};
 
 use crate::config_receiver::{ClientValidationMode, PortClientValidation, PortTls, ServerCert};
+
+/// Time for a whole TLS handshake, however many bytes trickle in. A peer that
+/// stalls would otherwise hold its socket, and in a TLSRoute Terminate session
+/// one of the limited L4 connections, for as long as it likes.
+pub const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Run `handshake` with `peer` for at most [`TLS_HANDSHAKE_TIMEOUT`].
+pub async fn limit_handshake<T, E: From<std::io::Error>>(
+    peer: &str,
+    handshake: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake)
+        .await
+        .unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("TLS handshake with {peer} timed out after {TLS_HANDSHAKE_TIMEOUT:?}"),
+            )
+            .into())
+        })
+}
 
 // ---------------------------------------------------------------------------
 // SniCertResolver

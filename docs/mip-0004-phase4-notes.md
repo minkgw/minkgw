@@ -10,7 +10,7 @@ Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
 | 4a, branch `claude/mip-0004-p4a-worker-races` | §5.1: ejection races, ejections per pool, the idle connection budget |
 | 4b, branch `claude/mip-0004-p4b-http1-reuse`, stacked on 4a | §5.2, HTTP/1: split the dial from the handshake for `TestIo`; reuse only after the upload has finished too; `is_ready()` at checkout; abandonment and the next exchange; early response with two clients; the nine reuse pairs |
 | 4c, branch `claude/mip-0004-p4c-h2-udp`, stacked on 4b | §5.2, HTTP/2 and UDP: cancel one of two streams on a shared connection; UDP with one session slot, a reload and a dead peer; close HTTP/2 connections to targets that no config uses any more |
-| 4d | A time limit for the TLS handshakes of `TLSRoute` Terminate. Check whether HTTPS listeners need one as well |
+| 4d, branch `claude/mip-0004-p4d-handshake-limit`, from `main` | A time limit for the TLS handshakes of `TLSRoute` Terminate. Check whether HTTPS listeners need one as well |
 | 4e | §5.3, product change: TCP, `TLSRoute`, WebSocket and UDP sessions hold the shutdown guard; listeners and new UDP peers stop when the drain starts |
 | 4f | §5.3, evidence: the subprocess tests for each protocol alone and for all together, with normal and timed-out drain |
 | 4g | Deep tier: every order of the worker steps of 4a as a `dp_model`, and the phase-end comparison `make perf-gate PERF_BASE=<commit before Phase 4>` |
@@ -24,7 +24,7 @@ but 4b and 4a both change `client.rs`, and 4d and 4e both change `l4_proxy.rs`.
 |---|---|---|
 | A late timer lifts the next ejection | Phase 3 notes | 4a, done |
 | Upload half of the reuse rule, `is_ready()` at checkout | Phase 3 notes | 4b, done |
-| No time limit on `TLSRoute` Terminate handshakes | Phase 3 notes | 4d |
+| No time limit on `TLSRoute` Terminate handshakes | Phase 3 notes | 4d, done |
 | HTTP/2 connections to unused targets stay open, with their entry in `Upstream::h2` | Phase 3 notes | 4c, done |
 | A `dp-deep.yml` step for `minkgw-dataplane` with its first `dp_model` | Phase 1 and 2 notes | #97 (3e), done |
 
@@ -187,3 +187,43 @@ Tests:
 
 Open finding: a client that keeps sending to a UDP backend that vanished without
 an ICMP error keeps its session, because its own datagrams count as activity.
+
+## 4d: a time limit for TLS handshakes
+
+Branch `claude/mip-0004-p4d-handshake-limit`, from `main`, independent of 4a to
+4c. Their branches have the PR plan and their own sections of this file.
+
+Product bugs found. Each has a test that failed before the fix:
+
+1. A client of a `TLSRoute` listener in `Terminate` mode that stopped during the
+   handshake kept its connection open, and with it one of the 10,000 places for
+   L4 connections.
+2. HTTPS listeners had no limit either. Their connections leave the L4 limit at
+   the hand-off, but each one held the shutdown guard, so one stalled client
+   made the drain run into its limit.
+3. The same for a `TLSRoute` backend with a `BackendTLSPolicy` that accepts the
+   connection and never answers the handshake.
+
+How it works now:
+
+- `limit_handshake` in the core's `tls.rs` gives a handshake 10 s in total
+  (`TLS_HANDSHAKE_TIMEOUT`). Bytes that trickle in do not extend it. 10 s is a
+  judgement, not a measurement, and is not configurable.
+- The listener manager waits up to 5 s for the ClientHello before that, so a
+  client can hold a socket for 15 s. TLS passthrough has only this first limit,
+  because the dataplane takes no part in the handshake.
+- Rama's acceptor serves the connection in the same future as the handshake.
+  `PortTlsAcceptor` gives it an inner service that returns the stream, and
+  serves the requests after the limit has ended.
+
+Tests:
+
+- `l4_idle_tests.rs`, on the paused clock with scripted peers: a client that
+  stops after its ClientHello, one that trickles it, and a silent backend. Each
+  session is open 1 ms before the limit, and has ended and freed its place at it.
+- `rama/tls.rs`, over loopback: a silent client, one that stops after its
+  ClientHello, and a connection that outlives the limit after its handshake.
+
+Open finding: the TCP connect and TLS handshake to an HTTP backend
+(`Upstream::connect` in `client.rs`) have no limit of their own, only the
+timeouts of the route, if it has any.
