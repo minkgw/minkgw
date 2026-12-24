@@ -252,3 +252,42 @@ Phase 3 still owes:
   address could leave an endpoint disabled in another pool.
 - The TLS handshakes of `TLSRoute` Terminate have no time limit.
 - The upload half of the §5.2 reuse rule, and `is_ready()` at checkout.
+
+## 3g: readers between stores, and planning cost
+
+Branch `claude/mip-0004-p3g-plan-perf`, from `main` after 3f (#96).
+
+Product bug found: a plaintext connection that was accepted while its port had
+an HTTP listener was served by the routes of an HTTPS listener that replaced it,
+without the client certificate which that listener may require. New connections
+could still do this between the stores of the snapshot and of the L4 config. The
+snapshot now lists its HTTPS ports, and `resolve_listener` answers 421.
+
+- `publication_tests.rs` is the publication scenario of §4.2. A hook after each
+  store of `publish_config` runs one reader of each kind through production
+  code: TLS handshake, HTTP plan, TCP selection, listener manager pass and the
+  name-only pool map. Each records which config it got. Snapshots and L4 configs
+  loaded at earlier points are used again at every later one.
+- The stores become visible in the order frontend TLS, name-only pools, HTTP
+  snapshot, L4 config. The test makes no claim of an atomic cutover.
+- Not changed: a TLS connection keeps the client validation of its handshake,
+  so one that is older than a new or stricter policy goes on being served. §4.2
+  excludes prior handshakes from its assertion.
+
+`plan_request_exact` had grown because mirror selection ran for routes without
+mirrors and the compiler stopped inlining the exact host lookup. Routes without
+mirrors now skip the selection, and pool and TLS policy lookups borrow their key
+instead of allocating both names.
+
+Cumulative instructions since 5b3f221, without 3e:
+
+| Scenario | `main` after 3f | With 3g |
+|---|---:|---:|
+| `plan_request_exact` | +5.82% | -32.23% |
+| `plan_request_prefix_scan` | -0.78% | -15.84% |
+| `plan_request_no_match` | +1.70% | +1.14% |
+| `apply_config_cold` | -0.04% | -0.03% |
+| `apply_config_endpoint_update` | +0.08% | -0.08% |
+| `frontend_tls_select` | +0.23% | 0.00% |
+| `listener_manager_idle_100_ticks` | +0.49% | +0.49% |
+| `compile_config` | -0.17% | +0.11% |
