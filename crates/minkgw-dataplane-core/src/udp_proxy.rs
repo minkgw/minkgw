@@ -10,7 +10,7 @@
 //! client sees answers from the address it sent to. A session ends after
 //! `UDP_IDLE_TIMEOUT_SECS` (default 60) without traffic in either direction,
 //! or when the upstream socket errors (ICMP port unreachable). When the drain
-//! starts, clients without a session are ignored, and the listener socket closes
+//! starts, clients without a working session are ignored, and the listener socket closes
 //! once the last session has ended. A client whose
 //! chosen backend is invalid or has no endpoints gets a session that drops its
 //! datagrams, so that share of the traffic does not move to other backends.
@@ -158,7 +158,7 @@ impl Sessions {
         }
     }
 
-    /// Take no new clients from now on. A rejected client has no traffic to
+    /// Open no session from now on, not even to replace a dead one. A rejected client has no traffic to
     /// finish, so it is forgotten.
     pub fn start_draining(&mut self) {
         self.draining = true;
@@ -194,10 +194,6 @@ impl Sessions {
     ) -> Result<(), String> {
         let now = self.now_ms();
         let mut session = self.table.get_mut(&peer);
-        if session.is_none() && self.draining {
-            debug!("UDP proxy: draining; dropping datagram from new client {peer} on port {port}");
-            return Ok(());
-        }
         if let Some(session) = &session {
             session.activity.last_ms.store(now, Ordering::Relaxed);
             if let SessionRoute::Forward { upstream, .. } = &session.route
@@ -214,6 +210,13 @@ impl Sessions {
                     Err(e) => return Err(format!("send to backend for {peer} failed: {e}")),
                 }
             }
+        }
+
+        // A new client, or one whose backend is gone.
+        if self.draining {
+            self.table.remove(&peer);
+            debug!("UDP proxy: draining; dropping datagram from {peer} on port {port}");
+            return Ok(());
         }
 
         let target = cfg
@@ -254,9 +257,7 @@ impl Sessions {
                 })?;
                 let Some(addr) = resolve_upstream(cfg, lbs, backend) else {
                     let mut slots = target.backends.iter();
-                    if let Some(slot) = slots.position(|b| std::ptr::eq(b, backend))
-                        && !self.draining
-                    {
+                    if let Some(slot) = slots.position(|b| std::ptr::eq(b, backend)) {
                         let target = Arc::clone(target);
                         let route = SessionRoute::Reject { target, slot };
                         self.table.insert(peer, Session { activity, route });
@@ -376,6 +377,8 @@ pub async fn udp_listener_loop(
     let mut reap = tokio::time::interval(REAP_INTERVAL);
     while !(sessions.draining && sessions.is_empty()) {
         tokio::select! {
+            // A datagram that is ready too must find the drain started.
+            biased;
             () = &mut draining, if !sessions.draining => sessions.start_draining(),
             _ = reap.tick() => {
                 let reaped = sessions.reap();
@@ -385,6 +388,10 @@ pub async fn udp_listener_loop(
             }
             received = socket.recv_from(&mut buf) => match received {
                 Ok((n, peer)) => {
+                    // The drain may have started since it was polled above.
+                    if !sessions.draining && drain.is_started() {
+                        sessions.start_draining();
+                    }
                     let cfg = l4_config.load_full();
                     if !cfg.udp_proxy.contains_key(&port) {
                         debug!("UDP proxy: UDP listener on port {port} has no UDPRoute yet; dropping datagram from {peer}");
@@ -767,6 +774,72 @@ mod tests {
         sent.expect("sent to the backend's new endpoint");
         assert_eq!(receive(&backend).await.0, b"2");
         assert_eq!(sessions.len(), 1);
+    }
+
+    /// A backend whose sends the test sees without waiting: on loopback, a
+    /// datagram has arrived once its send returns.
+    fn silent_backend() -> (std::net::UdpSocket, SocketAddr) {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let addr = socket.local_addr().unwrap();
+        (socket, addr)
+    }
+
+    fn assert_received_nothing(backend: &std::net::UdpSocket) {
+        let received = backend.recv(&mut [0; 16]).map_err(|e| e.kind());
+        assert_eq!(received, Err(io::ErrorKind::WouldBlock));
+    }
+
+    /// When both are ready, the start of the drain comes before the datagram.
+    #[tokio::test]
+    async fn a_client_that_arrives_with_the_drain_gets_no_session() {
+        let (backend, addr) = silent_backend();
+        let lbs = lbs_for(&[("b", 1, addr)]);
+        let slot: L4ConfigSlot = Arc::new(ArcSwap::from_pointee(routed(1, &[("b", 1, 1)])));
+        // `select!` picks at random without `biased`, so once proves little.
+        for _ in 0..32 {
+            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let listener = socket.local_addr().unwrap();
+            client.send_to(b"x", listener).await.unwrap();
+            socket.readable().await.unwrap();
+            let drain = Drain::default();
+            drain.start();
+            let serve = udp_listener_loop(socket, 1, slot.clone(), lbs.clone(), drain);
+            let ended = tokio::time::timeout(Duration::from_secs(5), serve).await;
+            ended.expect("no session holds the drain");
+            assert_received_nothing(&backend);
+        }
+    }
+
+    /// A drain waits for sessions that work. A client whose backend is gone
+    /// does not get another one, however the proxy learns of it.
+    #[tokio::test]
+    async fn a_dead_session_is_not_replaced_during_the_drain() {
+        for pump_has_seen_it in [true, false] {
+            let (closed, to_closed) = silent_backend();
+            drop(closed);
+            let (backend, addr) = silent_backend();
+            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let peer: SocketAddr = "127.0.0.1:40007".parse().unwrap();
+            let mut sessions = Sessions::new(Duration::from_secs(60), 10);
+            let cfg = routed(1, &[("b", 1, 1)]);
+            let lbs = lbs_for(&[("b", 1, to_closed)]);
+            let sent = sessions.forward(&socket, 1, peer, b"1", &cfg, &lbs).await;
+            sent.unwrap();
+            if pump_has_seen_it {
+                let dead = &sessions.table[&peer].activity.dead;
+                dead.store(true, Ordering::Relaxed);
+            }
+            sessions.start_draining();
+            assert_eq!(sessions.len(), 1, "it has not been reaped");
+
+            let lbs = lbs_for(&[("b", 1, addr)]);
+            let sent = sessions.forward(&socket, 1, peer, b"2", &cfg, &lbs).await;
+            sent.unwrap();
+            assert!(sessions.is_empty(), "pump has seen it: {pump_has_seen_it}");
+            assert_received_nothing(&backend);
+        }
     }
 
     /// An error that concerns one datagram does not end the session.

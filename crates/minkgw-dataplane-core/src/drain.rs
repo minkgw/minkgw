@@ -27,6 +27,10 @@ impl Drain {
         self.holds.close();
     }
 
+    pub(crate) fn is_started(&self) -> bool {
+        self.signal.is_cancelled()
+    }
+
     /// Wait for the start of the drain.
     pub(crate) async fn started(&self) {
         self.signal.cancelled().await;

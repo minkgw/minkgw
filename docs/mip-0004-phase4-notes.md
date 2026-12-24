@@ -251,7 +251,8 @@ How it works now:
   HTTP connection still has the guard.
 - At the start of the drain the TCP listeners close and nothing is bound any
   more, whatever config arrives. The UDP socket stays open for clients that have
-  a session, and closes after the last one. A client whose backend has no address
+  a working session, and closes after the last one. A dead session is not
+  replaced during the drain. A client whose backend has no address
   has no traffic to finish, so it does not hold the drain.
 - `run` is split: `serve_gateway` has everything that holds the guard, and the
   tests call it.
@@ -273,7 +274,7 @@ Tests:
 - Test listeners take ports below the ephemeral range, each once per process.
   Ports that were merely free a moment ago collided between parallel tests.
 
-`make perf-gate` counts 4.45% more instructions for the idle listener manager
+`make perf-gate` counts about 4.6% more instructions for the idle listener manager
 (limit 5%), because each pass also polls the drain signal.
 
 Open findings:
