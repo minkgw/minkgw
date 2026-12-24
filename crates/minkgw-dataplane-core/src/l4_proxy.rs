@@ -784,23 +784,27 @@ pub(crate) fn select_upstream<'a>(
     let backend = target
         .select()
         .ok_or_else(|| format!("{protocol} route on port {port} has no backend with weight > 0"))?;
-    let L4Backend {
-        namespace,
-        service,
-        port: backend_port,
-        ..
-    } = backend;
-    let addr = resolve_namespaced_backend(cfg, lbs, namespace, service, *backend_port);
-    #[cfg(all(test, not(coverage)))]
-    let addr = if Mutation::L4IgnoresNamespace.is_active() {
-        resolve_backend(lbs, service, *backend_port)
-    } else {
-        addr
-    };
-    let addr = addr.ok_or_else(|| {
-        format!("no endpoints for {protocol} backend {namespace}/{service}:{backend_port}")
+    let addr = resolve_upstream(cfg, lbs, backend).ok_or_else(|| {
+        format!(
+            "no endpoints for {protocol} backend {}/{}:{}",
+            backend.namespace, backend.service, backend.port
+        )
     })?;
     Ok((backend, addr))
+}
+
+/// One of the endpoints that `backend` has in `cfg`. Each call takes a position
+/// of the endpoint rotation.
+pub(crate) fn resolve_upstream(
+    cfg: &L4Config,
+    lbs: &ServiceLbMap,
+    backend: &L4Backend,
+) -> Option<String> {
+    #[cfg(all(test, not(coverage)))]
+    if Mutation::L4IgnoresNamespace.is_active() {
+        return resolve_backend(lbs, &backend.service, backend.port);
+    }
+    resolve_namespaced_backend(cfg, lbs, &backend.namespace, &backend.service, backend.port)
 }
 
 /// Sender half of a hand-off channel into one of the network stack's services. The
@@ -1719,6 +1723,21 @@ mod tests {
         assert_eq!(counts.get("v1"), Some(&350));
         assert_eq!(counts.get("v2"), Some(&150));
         assert_eq!(counts.get("v3"), None, "weight 0 must never be selected");
+    }
+
+    #[test]
+    fn test_tcp_target_invalid_backend_keeps_its_share_without_an_address() {
+        let target = tcp_target(&[("", 0, 80), ("ok", 3000, 20)]);
+        let pool = |addr: &str| Arc::new(crate::pool::Pool::new([addr.parse().unwrap()]));
+        let lbs: ServiceLbMap = Arc::new(ArcSwap::from_pointee(HashMap::from([(
+            (Arc::from("ok"), 3000),
+            pool("10.0.0.1:3000"),
+        )])));
+        let rejected = (0..100)
+            .map(|_| target.select().unwrap())
+            .filter(|b| resolve_backend(&lbs, &b.service, b.port).is_none())
+            .count();
+        assert_eq!(rejected, 80);
     }
 
     #[test]

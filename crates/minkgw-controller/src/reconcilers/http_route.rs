@@ -650,6 +650,9 @@ fn convert_filters(
 /// Resolve backend refs for a single rule. Cross-namespace refs are checked
 /// against ReferenceGrants via `super::is_reference_allowed`.
 ///
+/// A ref with an unsupported kind or without a grant is returned as
+/// [`BackendRefState::invalid`], which keeps its weight.
+///
 /// Returns (backends, resolved, reject_reason) where resolved is false if any
 /// ref is invalid, and reject_reason is the most specific Gateway API reason.
 fn resolve_backend_refs(
@@ -662,18 +665,19 @@ fn resolve_backend_refs(
     let mut reason = "ResolvedRefs";
 
     for bref in backend_refs {
+        let weight = bref.weight.unwrap_or(1);
         // Validate group and kind: only core group ("" or unset) + Service kind supported
         let group = bref.group.as_deref().unwrap_or("");
         let kind = bref.kind.as_deref().unwrap_or("Service");
         if !group.is_empty() || kind != "Service" {
             all_resolved = false;
             reason = "InvalidKind";
+            backends.push(BackendRefState::invalid(weight));
             continue;
         }
 
         let ns = bref.namespace.as_deref().unwrap_or(route_namespace);
         let port = bref.port.unwrap_or(0);
-        let weight = bref.weight.unwrap_or(1);
 
         // Cross-namespace reference check
         if ns != route_namespace
@@ -690,6 +694,7 @@ fn resolve_backend_refs(
             if reason == "ResolvedRefs" {
                 reason = "RefNotPermitted";
             }
+            backends.push(BackendRefState::invalid(weight));
             continue;
         }
 
@@ -1724,7 +1729,59 @@ mod tests {
             !all_resolved,
             "cross-namespace ref without grant should not be resolved"
         );
-        assert!(backends.is_empty());
+        assert_eq!(
+            backends.len(),
+            1,
+            "an invalid ref keeps its share of traffic"
+        );
+        assert!(backends[0].name.is_empty());
+    }
+
+    #[test]
+    fn test_httproute_resolve_invalid_backends_keep_their_weight() {
+        let store = ConfigStore::new();
+        let backend = |name: &str, weight: Option<u32>| HTTPBackendRef {
+            name: name.to_string(),
+            namespace: None,
+            port: Some(8080),
+            weight,
+            group: None,
+            kind: None,
+            filters: vec![],
+        };
+        let refs = vec![
+            HTTPBackendRef {
+                kind: Some("NonExistent".to_string()),
+                ..backend("unknown-kind", Some(30))
+            },
+            HTTPBackendRef {
+                group: Some("example.com".to_string()),
+                ..backend("unknown-group", None)
+            },
+            HTTPBackendRef {
+                namespace: Some("other-ns".to_string()),
+                ..backend("no-grant", Some(20))
+            },
+            backend("missing-svc", Some(50)),
+        ];
+
+        let (backends, all_resolved, reason) = resolve_backend_refs(&refs, "default", &store);
+        assert!(!all_resolved);
+        assert_eq!(reason, "InvalidKind");
+        let stored: Vec<_> = backends
+            .iter()
+            .map(|b| (b.namespace.as_str(), b.name.as_str(), b.port, b.weight))
+            .collect();
+        assert_eq!(
+            stored,
+            [
+                ("", "", 0, 30),
+                ("", "", 0, 1),
+                ("", "", 0, 20),
+                // The Service may appear later: its endpoints then take the share.
+                ("default", "missing-svc", 8080, 50),
+            ]
+        );
     }
 
     #[test]
@@ -2978,10 +3035,12 @@ mod tests {
             reason, "RefNotPermitted",
             "reason must be RefNotPermitted per conformance"
         );
-        assert!(
-            backends.is_empty(),
-            "cross-namespace ref without grant should be skipped"
+        assert_eq!(
+            backends.len(),
+            1,
+            "an invalid ref keeps its share of traffic"
         );
+        assert!(backends[0].name.is_empty());
     }
 
     #[tokio::test]
@@ -3861,8 +3920,8 @@ mod tests {
     // --- Additional edge case tests for completeness ---
 
     #[test]
-    fn test_conformance_backend_ref_invalid_kind_skips_backend() {
-        // Verify that backends with invalid kind are NOT added to the backends list
+    fn test_conformance_backend_ref_invalid_kind_keeps_placeholder() {
+        // A backend with an invalid kind is stored as a placeholder without a target.
         let store = ConfigStore::new();
         let refs = vec![HTTPBackendRef {
             name: "some-backend".to_string(),
@@ -3877,10 +3936,12 @@ mod tests {
         let (backends, resolved, reason) = resolve_backend_refs(&refs, "default", &store);
         assert!(!resolved);
         assert_eq!(reason, "InvalidKind");
-        assert!(
-            backends.is_empty(),
-            "invalid kind backend should be skipped (not added to list)"
+        assert_eq!(
+            backends.len(),
+            1,
+            "an invalid ref keeps its share of traffic"
         );
+        assert!(backends[0].name.is_empty());
     }
 
     #[test]
@@ -3923,9 +3984,10 @@ mod tests {
         let (backends, resolved, reason) = resolve_backend_refs(&refs, "default", &store);
         assert!(!resolved, "having any invalid backend means not resolved");
         assert_eq!(reason, "InvalidKind");
-        // Valid backend is still in the list
-        assert_eq!(backends.len(), 1);
+        // The invalid backend keeps its half of the traffic.
+        assert_eq!(backends.len(), 2);
         assert_eq!(backends[0].name, "valid-svc");
+        assert_eq!(backends[1], BackendRefState::invalid(1));
     }
 
     #[test]

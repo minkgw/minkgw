@@ -1341,6 +1341,89 @@ mod tests {
         );
     }
 
+    /// HTTPRoute `backendRefs`: "the proportion of requests that would otherwise
+    /// have been routed to an invalid backend MUST receive a 500 status code".
+    #[tokio::test]
+    async fn invalid_weighted_backend_answers_its_share_with_500() {
+        use crate::config_receiver::{ProxyState, apply_config};
+        use minkgw_types::{
+            CompiledConfig, PathRule, RouteConfig, UpstreamTlsConfig, WeightedBackend,
+        };
+
+        let invalid = WeightedBackend {
+            weight: 1,
+            ..Default::default()
+        };
+        let valid = WeightedBackend {
+            service_namespace: "default".into(),
+            service_name: "ok".into(),
+            port: 8080,
+            weight: 3,
+            ..Default::default()
+        };
+        for weighted_backends in [vec![invalid.clone(), valid.clone()], vec![valid, invalid]] {
+            for (protocol, expected, tls) in [
+                ("HTTP", BackendProtocol::Http, true),
+                ("H2C", BackendProtocol::H2c, false),
+            ] {
+                let weighted_backends = weighted_backends.clone();
+                let state = ProxyState {
+                    snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
+                    lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
+                    frontend_tls: Arc::new(
+                        crate::tls::PortServerConfigs::with_bootstrap_cert().unwrap(),
+                    ),
+                    l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(
+                        crate::l4_proxy::L4Config::default(),
+                    )),
+                };
+                let config = CompiledConfig {
+                    schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+                    version: 1,
+                    routes: vec![RouteConfig {
+                        host: "app.example.com".into(),
+                        paths: vec![PathRule {
+                            path: "/".into(),
+                            match_type: "Prefix".into(),
+                        }],
+                        protocol: protocol.into(),
+                        service_namespace: "default".into(),
+                        service_name: "ok".into(),
+                        port: 8080,
+                        upstream_tls: tls.then(|| UpstreamTlsConfig {
+                            enabled: true,
+                            verify_cert: true,
+                            sni: "ok".into(),
+                        }),
+                        listener_port: 80,
+                        weighted_backends,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                apply_config(config, &state).unwrap();
+                let snap = state.snapshot.load();
+
+                let headers = HeaderMap::new();
+                let (mut failed, mut forwarded) = (0, 0);
+                for _ in 0..40 {
+                    match plan_request(&snap, request_facts(&headers, "/", false), metrics()).await
+                    {
+                        Plan::Respond(reply) | Plan::PostAuthRespond { reply, .. } => {
+                            assert_eq!(reply.status, 500);
+                            failed += 1;
+                        }
+                        Plan::Forward(fwd) => {
+                            assert_eq!((fwd.upstream_tls, fwd.protocol), (tls, expected));
+                            forwarded += 1;
+                        }
+                    }
+                }
+                assert_eq!((failed, forwarded), (10, 30));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn invalid_backend_tls_policy_returns_502_without_plaintext_fallback() {
         let mut snap = catch_all_snapshot("app.example.com", "backend");

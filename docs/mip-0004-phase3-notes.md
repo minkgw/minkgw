@@ -142,15 +142,11 @@ Tests:
   424 edges with three requests. Seven faults are found with their exact trace.
   The mirrors after an allow are selected by the harness, as the adapter does.
 
-Open findings:
+Open finding:
 
 - All routes of a worker share one position. Requests that alternate between
   two routes with weights `[1, 1]` therefore always get the same backend of
   each. §4.4 specifies the worker's counter, so 3c keeps it.
-- The `HTTPRoute` reconciler drops `backendRefs` with an unsupported kind or
-  without a `ReferenceGrant`, and their weight with them. The `GRPCRoute` one
-  keeps the weight, so that this share of the requests fails as Gateway API
-  requires.
 
 ## 3d: L4 selection
 
@@ -176,8 +172,10 @@ How it works now:
 - `Choices` of 3c is split: `Positions` supplies the position, `Choices` adds
   the roll. The counter of a target is a `Positions`, and so are the scripts.
 - A backend without endpoints still takes its position, so its share of the
-  connections fails. A UDP client without a session chooses again with each
-  datagram, so it reaches another backend later. 3f fixes that.
+  connections fails. A UDP client keeps such a backend: its session drops the
+  datagrams until the backend has an endpoint. When the list changes, the client
+  stays with its backend, else goes to a new one of the same weight, else
+  chooses again: `counterpart` in `udp_proxy.rs`.
 
 Tests:
 
@@ -192,12 +190,6 @@ Tests:
   |---|---:|---:|
   | two publications, three connections | 4,874 | 16,056 |
   | three publications, four connections (deep) | 104,724 | 474,726 |
-
-Overlap with `claude/mip-0004-p3f-invalid-backend-weight`: its placeholder for
-an invalid backend never resolves here and keeps its share. Its rejected UDP
-sessions conflict with 3d in `Sessions::forward`. The merge must look up their
-backend with `resolve_namespaced_backend` and the current `L4Config`, both for
-the retry and for the first choice, not with the name-only `resolve_backend`.
 
 ## Left for Phase 4
 
