@@ -15,6 +15,8 @@ pub struct ProxyMetrics {
     pub tls_cert_expiry_seconds: Gauge,
     pub upstream_connect_errors_total: IntCounterVec,
     pub upstream_ejections_total: IntCounterVec,
+    /// Mirrored requests that were not sent completely, by reason.
+    pub mirror_failures_total: IntCounterVec,
     pub config_last_update_timestamp: Gauge,
     pub grpc_stream_connected: Gauge,
     pub grpc_disconnected_seconds: Gauge,
@@ -79,6 +81,12 @@ impl ProxyMetrics {
                 &["service"]
             )
             .expect("proxy_upstream_ejections_total metric registration failed (duplicate?)"),
+            mirror_failures_total: register_int_counter_vec!(
+                "proxy_mirror_failures_total",
+                "Mirrored requests not sent completely, by mirror service and reason",
+                &["service", "reason"]
+            )
+            .expect("proxy_mirror_failures_total metric registration failed (duplicate?)"),
             config_last_update_timestamp: register_gauge!(
                 "config_last_update_timestamp",
                 "Unix timestamp of the last config update received from controller"

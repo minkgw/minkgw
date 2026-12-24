@@ -270,6 +270,7 @@ Both the dataplane pods (port `9090`) and controller pods (port `8082`) carry `p
 | `proxy_tls_cert_expiry_seconds` | Gauge | -- | TLS certificate expiry as unix timestamp |
 | `proxy_upstream_connect_errors_total` | Counter | `service` | Upstream connection failures per service |
 | `proxy_upstream_ejections_total` | Counter | `service` | Endpoints passively ejected after failures |
+| `proxy_mirror_failures_total` | Counter | `service`, `reason` | Mirrored requests not sent completely, by mirror Service. Reasons: `invalid_tls`, `no_endpoint`, `busy` (128 in flight, or 64 with a streaming body), `connect`, `write`, `timeout`, `idle` (client paused its upload for 5 s), `closed` (target closed before the end of the body), `overflow` (over 1 MiB behind the primary), `aborted` (request body ended early) |
 | `config_last_update_timestamp` | Gauge | -- | Unix timestamp of the last config update from the controller |
 | `grpc_stream_connected` | Gauge | -- | 1 if the gRPC stream to the controller is connected, 0 if disconnected |
 | `proxy_grpc_disconnected_seconds` | Gauge | -- | Seconds elapsed since the gRPC config stream disconnected (`0` while connected) |

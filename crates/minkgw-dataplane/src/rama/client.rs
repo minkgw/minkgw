@@ -13,8 +13,10 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -22,11 +24,11 @@ use log::debug;
 use prometheus::{IntCounter, IntCounterVec, Opts};
 use rama::error::BoxError;
 use rama::extensions::ExtensionsRef;
-use rama::http::body::GuardedBody;
+use rama::http::body::{Frame, GuardedBody, SizeHint};
 use rama::http::core::client::conn::{http1, http2};
 use rama::http::io::upgrade::OnUpgrade;
 use rama::http::layer::version_adapter::adapt_request_version;
-use rama::http::{Body, Request, Response, Version};
+use rama::http::{Body, Request, Response, StreamingBody, Version};
 use rama::net::Protocol;
 use rama::net::address::HostWithPort;
 use rama::net::client::{ConnectRequest, ConnectorService, EstablishedClientConnection};
@@ -104,6 +106,9 @@ struct Conn {
     /// Set by the connection driver when the connection ends and by a send
     /// that failed; a broken connection is never handed out again.
     broken: Arc<AtomicBool>,
+    /// The last response was received to its end. Until then an HTTP/1
+    /// connection still carries it, so another request must not get it.
+    response_complete: AtomicBool,
 }
 
 impl Conn {
@@ -256,7 +261,8 @@ impl Pool {
 }
 
 /// A connection on loan for one request. Returns to the pool on drop, which
-/// the response body's guard delays until the body has been consumed.
+/// the response body's guard delays until the body has been consumed. If the
+/// body was abandoned instead, the connection is not reused.
 struct Lease {
     conn: Arc<Conn>,
     target: UpstreamTarget,
@@ -268,11 +274,59 @@ impl Drop for Lease {
     fn drop(&mut self) {
         if !self.reusable.load(Ordering::Relaxed) {
             self.pool.event("return_skipped_not_reusable");
+        } else if !self.conn.response_complete.load(Ordering::Relaxed) {
+            self.pool.event("return_skipped_incomplete");
         } else if self.conn.broken() {
             self.pool.event("return_skipped_broken");
         } else {
             self.pool.put(self.target, Arc::clone(&self.conn));
         }
+    }
+}
+
+/// Marks the connection's response as complete once `inner` has ended. The
+/// server may drop a body right after its last frame, without polling it for
+/// the end.
+struct TrackedBody<B> {
+    inner: B,
+    conn: Arc<Conn>,
+}
+
+impl<B: StreamingBody> TrackedBody<B> {
+    fn new(inner: B, conn: Arc<Conn>) -> Self {
+        if inner.is_end_stream() {
+            conn.response_complete.store(true, Ordering::Relaxed);
+        }
+        Self { inner, conn }
+    }
+}
+
+impl<B: StreamingBody + Unpin> StreamingBody for TrackedBody<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<B::Data>, B::Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        let complete = match &polled {
+            Poll::Ready(None) => true,
+            Poll::Ready(Some(Ok(frame))) => frame.is_trailers() || self.inner.is_end_stream(),
+            Poll::Ready(Some(Err(_))) | Poll::Pending => false,
+        };
+        if complete {
+            self.conn.response_complete.store(true, Ordering::Relaxed);
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
     }
 }
 
@@ -357,6 +411,7 @@ impl Upstream {
                 sender: Sender::H2(sender),
                 version: Version::HTTP_2,
                 broken,
+                response_complete: AtomicBool::new(false),
             }))
         } else {
             let mut builder = http1::Builder::new();
@@ -379,6 +434,7 @@ impl Upstream {
                 sender: Sender::H1(tokio::sync::Mutex::new(sender)),
                 version: Version::HTTP_11,
                 broken,
+                response_complete: AtomicBool::new(false),
             }))
         }
     }
@@ -437,6 +493,7 @@ impl Upstream {
             Some(c) => c,
             None => self.connect(req, target).await?,
         };
+        conn.response_complete.store(false, Ordering::Relaxed);
         Ok(Lease {
             conn,
             target,
@@ -486,7 +543,8 @@ impl Upstream {
         if resp.extensions().contains::<OnUpgrade>() {
             lease.reusable.store(false, Ordering::Relaxed);
         }
-        Ok(resp.map(|body| Body::new(GuardedBody::new(body, lease))))
+        let conn = Arc::clone(conn);
+        Ok(resp.map(|body| Body::new(GuardedBody::new(TrackedBody::new(body, conn), lease))))
     }
 }
 
@@ -560,6 +618,7 @@ mod tests {
             sender: Sender::H1(tokio::sync::Mutex::new(sender)),
             version: Version::HTTP_11,
             broken: Arc::new(AtomicBool::new(false)),
+            response_complete: AtomicBool::new(true),
         })
     }
 
@@ -722,6 +781,19 @@ mod tests {
             pool.idle_total.load(Ordering::Relaxed),
             1,
             "a broken connection is not pooled"
+        );
+        let abandoned = conn().await;
+        abandoned.response_complete.store(false, Ordering::Relaxed);
+        drop(Lease {
+            conn: abandoned,
+            target: a,
+            pool: Arc::clone(&pool),
+            reusable: AtomicBool::new(true),
+        });
+        assert_eq!(
+            pool.idle_total.load(Ordering::Relaxed),
+            1,
+            "a connection whose response was abandoned is not pooled"
         );
     }
 

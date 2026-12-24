@@ -228,7 +228,9 @@ We considered `RwLock` and rejected it because worker threads would contend on t
 
 ### Mirror Requests
 
-Mirror backends are fire-and-forget. The router spawns a tokio task per mirror that sends a minimal HTTP/1.1 request to the mirror backend. Concurrency is bounded by a semaphore (128 permits); if the semaphore is full, the mirror is silently skipped. This is per the Gateway API spec — mirrors are best-effort and must not affect latency on the primary request path.
+Mirror responses are ignored. `mirror::select_mirrors` samples and resolves the targets in the planner, or after post-routing `ExternalAuth` allows, and `proxy.rs` hands each one the request body before the first primary attempt. Retries of the primary do not repeat it. A tokio task per mirror sends an HTTP/1.1 request with the body and trailers of the primary: buffered bodies are shared, streaming ones are copied through a queue of 1 MiB per mirror.
+
+Mirrors are best-effort and never delay the primary. A mirror is cancelled when its queue is full, when connecting, writing one part or waiting for the client's next part takes over 5 s, or when the target closes or the request body ends before the whole body is sent; the target then sees a truncated request, not a short one that looks complete. At most 128 mirrors run per pod, 64 of them with a streaming body, and more are skipped. Each skipped or incomplete mirror counts in `proxy_mirror_failures_total`.
 
 ## TLS Architecture
 

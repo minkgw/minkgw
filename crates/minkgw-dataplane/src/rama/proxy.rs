@@ -7,7 +7,9 @@
 
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -16,8 +18,10 @@ use rama::Service;
 use rama::error::BoxError;
 use rama::extensions::ExtensionsRef;
 use rama::http::body::util::{BodyExt, Full};
+use rama::http::body::{Frame, SizeHint};
 use rama::http::header::{
-    CONNECTION, CONTENT_LENGTH, HOST, TE, TRANSFER_ENCODING, UPGRADE, X_FORWARDED_FOR, X_REAL_IP,
+    CONNECTION, CONTENT_LENGTH, HOST, TE, TRAILER, TRANSFER_ENCODING, UPGRADE, X_FORWARDED_FOR,
+    X_REAL_IP,
 };
 use rama::http::io::upgrade::handle_upgrade;
 use rama::http::{
@@ -38,6 +42,9 @@ use minkgw_dataplane_core::ext_authz::{
     apply_header_mutation_ops, record_body_too_large,
 };
 use minkgw_dataplane_core::metrics::{ProxyMetrics, status_label};
+use minkgw_dataplane_core::mirror::{
+    Mirror, MirrorFeed, is_permitted_trailer, mirror_buffered, mirror_stream, select_mirrors,
+};
 use minkgw_dataplane_core::otel::traceparent_for_callout;
 use minkgw_dataplane_core::outlier::Outliers;
 use minkgw_dataplane_core::plan::{
@@ -59,7 +66,7 @@ use super::tls::{client_auth_for, upstream_tls_for};
 const RETRY_BUFFER_MAX: u64 = 64 * 1024;
 
 /// Read view of Rama's header map for the core.
-struct Headers<'a>(&'a HeaderMap);
+pub(super) struct Headers<'a>(pub(super) &'a HeaderMap);
 
 impl RequestHeaders for Headers<'_> {
     fn get(&self, name: &str) -> Option<&[u8]> {
@@ -73,7 +80,7 @@ impl RequestHeaders for Headers<'_> {
 }
 
 /// Write view of Rama's header map for the core's mutations.
-struct HeadersMut<'a>(&'a mut HeaderMap);
+pub(super) struct HeadersMut<'a>(pub(super) &'a mut HeaderMap);
 
 fn rama_name(name: &http::HeaderName) -> Option<HeaderName> {
     HeaderName::from_bytes(name.as_str().as_bytes()).ok()
@@ -174,16 +181,65 @@ struct BufferedBody {
 }
 
 impl BufferedBody {
-    fn has_trailers(&self) -> bool {
-        self.trailers.as_ref().is_some_and(|t| !t.is_empty())
+    const EMPTY: Self = Self {
+        bytes: Bytes::new(),
+        trailers: None,
+    };
+
+    fn trailers(&self) -> Option<&HeaderMap> {
+        self.trailers.as_ref().filter(|t| !t.is_empty())
     }
 
     fn to_body(&self) -> Body {
         let body = Body::new(Full::new(self.bytes.clone()));
-        match &self.trailers {
-            Some(trailers) if !trailers.is_empty() => body.with_trailer_headers(trailers.clone()),
-            _ => body,
+        match self.trailers() {
+            Some(trailers) => body.with_trailer_headers(trailers.clone()),
+            None => body,
         }
+    }
+}
+
+/// The request body on its way to the primary, copied to the mirrors.
+struct MirroredBody {
+    inner: Body,
+    feed: MirrorFeed,
+}
+
+impl StreamingBody for MirroredBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx).map_err(Into::into);
+        match &polled {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    self.feed.data(data);
+                    // The client may not poll again after the last data.
+                    if self.inner.is_end_stream() {
+                        self.feed.end(None);
+                    }
+                } else if let Some(trailers) = frame.trailers_ref() {
+                    self.feed.end(Some(&Headers(trailers)));
+                }
+            }
+            Poll::Ready(None) => self.feed.end(None),
+            // The mirrors must not take the body for complete.
+            Poll::Ready(Some(Err(_))) => self.feed = MirrorFeed::default(),
+            Poll::Pending => {}
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
     }
 }
 
@@ -318,6 +374,8 @@ impl ProxyService {
                 .await?;
             }
 
+            #[cfg(test)]
+            effect_log::record(|| format!("auth {} {}", ctx.method, ctx.target));
             let tp = traceparent_for_callout(span, &Headers(req.headers()));
             let decision = {
                 let hdr_view = Headers(req.headers());
@@ -708,6 +766,9 @@ impl ProxyService {
         // and all upstream retry attempts (HTTPRoute `timeouts.request`).
         let overall_deadline = plan.request_timeout.map(|d| Instant::now() + d);
 
+        let deferred_mirrors: Vec<Mirror>;
+        let mut mirrors = plan.mirrors.as_slice();
+
         // Execute GEP-1494 post-routing ExternalAuth filters before endpoint check,
         // deferred traffic mirrors, or forwarding header preparation.
         if !plan.external_auth_filters.is_empty()
@@ -738,15 +799,27 @@ impl ProxyService {
                             .filter(|h| !h.is_empty())
                     })
                     .unwrap_or(&ctx.raw_host);
-                minkgw_dataplane_core::plan::fire_mirrors(
+                deferred_mirrors = select_mirrors(
                     &plan.deferred_mirrors,
                     &ctx.method,
                     &ctx.target,
                     mirror_host,
                     &Headers(req.headers()),
                     snap,
+                    &self.metrics,
                 );
+                mirrors = &deferred_mirrors;
             }
+        }
+        // Mirrors whose body is at hand do not depend on the primary having an
+        // endpoint. The others get theirs when it is buffered or streamed.
+        let ready = match &buffered_body {
+            Some(body) => Some(body),
+            None if req.body().is_end_stream() => Some(&BufferedBody::EMPTY),
+            None => None,
+        };
+        if let Some(body) = ready {
+            self.mirror(std::mem::take(&mut mirrors), body);
         }
         let Some(pool) = plan.pool.as_ref() else {
             if plan.protocol == BackendProtocol::Grpc {
@@ -823,9 +896,8 @@ impl ProxyService {
             {
                 return Ok(status_response(StatusCode::PAYLOAD_TOO_LARGE));
             }
-            if buf.has_trailers() {
-                headers.remove(TRANSFER_ENCODING);
-                headers.remove(CONTENT_LENGTH);
+            if let Some(trailers) = buf.trailers() {
+                frame_for_trailers(&mut headers, trailers, h2_upstream);
             } else if headers.remove(TRANSFER_ENCODING).is_some()
                 && let Ok(len_val) = HeaderValue::from_str(&buf.bytes.len().to_string())
             {
@@ -853,16 +925,23 @@ impl ProxyService {
                     Ok(collected) => {
                         let trailers = collected.trailers().cloned();
                         let bytes = collected.to_bytes();
-                        if trailers.as_ref().is_some_and(|t| !t.is_empty()) {
-                            headers.remove(TRANSFER_ENCODING);
-                            headers.remove(CONTENT_LENGTH);
+                        let body = BufferedBody { bytes, trailers };
+                        if let Some(trailers) = body.trailers() {
+                            frame_for_trailers(&mut headers, trailers, h2_upstream);
                         }
-                        buffered = Some(BufferedBody { bytes, trailers });
+                        self.mirror(mirrors, &body);
+                        buffered = Some(body);
                     }
                     Err(_) => return Ok(status_response(StatusCode::BAD_REQUEST)),
                 }
-            } else {
+            } else if mirrors.is_empty() {
                 streaming = Some(body);
+            } else {
+                #[cfg(test)]
+                effect_log::record(|| "mirror stream".into());
+                let length = StreamingBody::size_hint(&body).exact();
+                let feed = mirror_stream(mirrors, length, &self.metrics);
+                streaming = Some(Body::new(MirroredBody { inner: body, feed }));
             }
         }
         let retrying = buffered.is_some() && plan.max_retries > 0;
@@ -915,6 +994,12 @@ impl ProxyService {
                     std::mem::take(&mut incoming.uri),
                 )
             };
+            #[cfg(test)]
+            effect_log::record(|| {
+                let body = buffered.as_ref().map(effect_log::payload);
+                let body = body.unwrap_or_else(|| "stream".into());
+                format!("send {} {body}", incoming.method)
+            });
             let (upstream, target) =
                 self.upstream_request(&incoming, attempt_uri, attempt_headers, plan, backend, body);
             match self.attempt(upstream, target, attempt_deadline).await {
@@ -1038,6 +1123,18 @@ impl ProxyService {
             apply_cors_response_headers(&mut sink, origin, cors, *has_credentials);
         }
         Ok(response)
+    }
+
+    /// Send `mirrors` a request whose body is complete, once for all of the
+    /// primary's attempts.
+    fn mirror(&self, mirrors: &[Mirror], body: &BufferedBody) {
+        #[cfg(test)]
+        for _ in mirrors {
+            effect_log::record(|| format!("mirror {}", effect_log::payload(body)));
+        }
+        let trailers = body.trailers().map(Headers);
+        let trailers = trailers.as_ref().map(|t| t as &dyn RequestHeaders);
+        mirror_buffered(mirrors, &body.bytes, trailers, &self.metrics);
     }
 
     async fn attempt(
@@ -1413,6 +1510,60 @@ fn strip_hop_by_hop_headers(
     }
 }
 
+/// Frame a buffered request so that its trailers are sent. The HTTP/1 client
+/// sends them only in a chunked body, and only those that `Trailer` names.
+/// HTTP/2 needs neither header.
+fn frame_for_trailers(headers: &mut HeaderMap, trailers: &HeaderMap, h2_upstream: bool) {
+    headers.remove(CONTENT_LENGTH);
+    headers.remove(TRANSFER_ENCODING);
+    if h2_upstream {
+        return;
+    }
+    headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+    // The client may have announced none of them, or only some.
+    let is_announced = |headers: &HeaderMap, name: &HeaderName| {
+        let lines = headers.get_all(TRAILER).iter();
+        lines
+            .filter_map(|line| line.to_str().ok())
+            .flat_map(|line| line.split(','))
+            .any(|announced| announced.trim().eq_ignore_ascii_case(name.as_str()))
+    };
+    for name in trailers.keys() {
+        if is_permitted_trailer(name.as_str()) && !is_announced(headers, name) {
+            headers.append(TRAILER, HeaderValue::from(name.clone()));
+        }
+    }
+}
+
+/// The order in which a request reaches the authorization server, the mirrors
+/// and the primary, recorded where each call is made. One log per test, on the
+/// thread of its runtime.
+#[cfg(test)]
+pub(super) mod effect_log {
+    use super::{BufferedBody, HeaderValue};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record(effect: impl FnOnce() -> String) {
+        LOG.with_borrow_mut(|log| log.push(effect()));
+    }
+
+    pub(super) fn payload(body: &BufferedBody) -> String {
+        let trailers = body.trailers().into_iter().flat_map(|t| t.iter());
+        trailers.fold(
+            format!("{:?}", String::from_utf8_lossy(&body.bytes)),
+            |out, (name, value): (_, &HeaderValue)| format!("{out} {name}={value:?}"),
+        )
+    }
+
+    pub(in super::super) fn take() -> Vec<String> {
+        LOG.take()
+    }
+}
+
 #[cfg(test)]
 pub(super) fn ext_authz_test_metrics() -> Arc<ProxyMetrics> {
     tests::test_metrics()
@@ -1421,6 +1572,47 @@ pub(super) fn ext_authz_test_metrics() -> Arc<ProxyMetrics> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An HTTP/2 client need not announce its trailers, but the HTTP/1 client
+    /// sends only announced ones.
+    #[test]
+    fn buffered_trailers_are_framed_for_the_protocol_of_the_backend() {
+        let trailers = [("x-a", "1"), ("x-b", "2")].map(|(name, value)| {
+            let name = HeaderName::from_static(name);
+            (name, HeaderValue::from_static(value))
+        });
+        let trailers: HeaderMap = trailers.into_iter().collect();
+        let framed = |announced: Option<&'static str>, h2| {
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_LENGTH, HeaderValue::from_static("5"));
+            if let Some(names) = announced {
+                headers.insert(TRAILER, HeaderValue::from_static(names));
+            }
+            frame_for_trailers(&mut headers, &trailers, h2);
+            assert!(!headers.contains_key(CONTENT_LENGTH));
+            let all = |name| {
+                let values = headers.get_all(name).iter();
+                values
+                    .map(|v| v.to_str().unwrap().to_string())
+                    .collect::<Vec<_>>()
+            };
+            (all(TRANSFER_ENCODING), all(TRAILER).join(", "))
+        };
+        let chunked = vec!["chunked".to_string()];
+        assert_eq!(framed(None, false), (chunked.clone(), "x-a, x-b".into()));
+        assert_eq!(
+            framed(Some("x-b, x-a"), false),
+            (chunked, "x-b, x-a".into())
+        );
+        assert_eq!(framed(None, true), (vec![], String::new()));
+        // A partial announcement is completed, whatever its case.
+        let chunked = vec!["chunked".to_string()];
+        assert_eq!(
+            framed(Some("x-a"), false),
+            (chunked.clone(), "x-a, x-b".into())
+        );
+        assert_eq!(framed(Some("X-B"), false), (chunked, "X-B, x-a".into()));
+    }
 
     #[tokio::test]
     async fn a_body_over_the_route_limit_is_classified_as_too_large_wherever_it_sits_in_the_chain()
@@ -1554,6 +1746,7 @@ mod tests {
             metrics: route_metrics,
             trace: None,
             external_auth_filters: Arc::new(Vec::new()),
+            mirrors: Vec::new(),
             deferred_mirrors: Vec::new(),
         };
         (proxy, plan)
@@ -2768,6 +2961,7 @@ mod tests {
             metrics: Arc::clone(&route_metrics),
             trace: None,
             external_auth_filters: Arc::new(Vec::new()),
+            mirrors: Vec::new(),
             deferred_mirrors: Vec::new(),
         };
         for i in 0..10 {
@@ -2818,6 +3012,7 @@ mod tests {
                 metrics: Arc::clone(&route_metrics),
                 trace: None,
                 external_auth_filters: Arc::new(Vec::new()),
+                mirrors: Vec::new(),
                 deferred_mirrors: Vec::new(),
             };
             plan_reset.metrics = Arc::clone(&route_metrics);
@@ -3047,6 +3242,7 @@ mod tests {
             metrics: Arc::clone(&route_metrics),
             trace: None,
             external_auth_filters: Arc::new(Vec::new()),
+            mirrors: Vec::new(),
             deferred_mirrors: Vec::new(),
         };
         let post_refused = Request::builder()
@@ -3126,6 +3322,7 @@ mod tests {
             metrics: Arc::clone(&route_metrics),
             trace: None,
             external_auth_filters: Arc::new(Vec::new()),
+            mirrors: Vec::new(),
             deferred_mirrors: Vec::new(),
         };
         let post_reset = Request::builder()

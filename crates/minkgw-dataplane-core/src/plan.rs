@@ -16,13 +16,14 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::ext_authz::ExternalAuthFilter;
 use crate::metrics::{ProxyMetrics, RouteMetrics};
+use crate::mirror::{Mirror, select_mirrors};
 use crate::pool::Pool;
 use crate::router::{
     BackendTlsEntry, BackendTlsInfo, ClientIdentity, CorsConfig, DEFAULT_MAX_REQUEST_BODY_BYTES,
     ListenerBucket, MirrorTarget, PathRoute, ProxySnapshot, RequestHeaders,
     cors_allow_origin_value, cors_headers_value, cors_methods_value, cors_origin_matches,
     detect_misdirected_request, header_str, listener_scheme_and_port, select_listener_bucket,
-    select_weighted_backend, spawn_mirror_request,
+    select_weighted_backend,
 };
 use crate::types::BackendProtocol;
 
@@ -285,7 +286,9 @@ pub struct Forward {
     /// Post-routing `HTTPRouteRule` `ExternalAuth` filters executed before
     /// upstream dispatch (GEP-1494).
     pub external_auth_filters: Arc<Vec<ExternalAuthFilter>>,
-    /// Traffic mirrors deferred until post-routing `ExternalAuth` allows.
+    /// Mirrors selected for this request, to be sent with its body.
+    pub mirrors: Vec<Mirror>,
+    /// Mirrors to select once post-routing `ExternalAuth` allows.
     pub deferred_mirrors: Vec<MirrorTarget>,
 }
 
@@ -398,45 +401,6 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
         ListenerResolution::Unmatched => None,
     };
     plan_request_with_listener(snap, bucket, facts, metrics).await
-}
-
-/// Fire-and-forget traffic mirrors matching the route's sampling rules.
-pub fn fire_mirrors<H: RequestHeaders + ?Sized>(
-    mirrors: &[MirrorTarget],
-    method: &str,
-    path_and_query: &str,
-    host: &str,
-    headers: &H,
-    snap: &ProxySnapshot,
-) {
-    for mirror in mirrors {
-        if !mirror.should_mirror() {
-            continue;
-        }
-        let mut mirror_headers: Vec<(String, String)> = Vec::new();
-        headers.for_each(&mut |name, value| {
-            if name.starts_with("content-")
-                || name.starts_with("x-")
-                || name == "accept"
-                || name == "user-agent"
-            {
-                mirror_headers.push((
-                    name.to_string(),
-                    std::str::from_utf8(value).unwrap_or("").to_string(),
-                ));
-            }
-        });
-        spawn_mirror_request(
-            &mirror.service_namespace,
-            &mirror.service_name,
-            mirror.port,
-            method,
-            path_and_query,
-            host,
-            &mirror_headers,
-            snap,
-        );
-    }
 }
 
 fn respond_after_auth(
@@ -643,19 +607,23 @@ pub async fn plan_request_with_listener<H: RequestHeaders + ?Sized>(
 
     let has_timeout = pr.request_timeout.is_some() || pr.backend_request_timeout.is_some();
 
-    // Fire-and-forget mirrors: defer until post-routing ExternalAuth allows when present.
-    let deferred_mirrors = if pr.external_auth_filters.is_empty() {
-        fire_mirrors(
+    // With post-routing auth, no mirror is selected before the allow.
+    let select_now = pr.external_auth_filters.is_empty();
+    #[cfg(all(test, not(coverage)))]
+    let select_now = select_now || crate::dp_model::Mutation::MirrorBeforeAuth.is_active();
+    let (mirrors, deferred_mirrors) = if select_now {
+        let selected = select_mirrors(
             &pr.mirror_backends,
             facts.method,
             facts.path_and_query,
             host,
             facts.headers,
             snap,
+            metrics,
         );
-        Vec::new()
+        (selected, Vec::new())
     } else {
-        pr.mirror_backends.clone()
+        (Vec::new(), pr.mirror_backends.clone())
     };
 
     let trace = crate::otel::start_span(
@@ -703,6 +671,7 @@ pub async fn plan_request_with_listener<H: RequestHeaders + ?Sized>(
         metrics: route_metrics,
         trace,
         external_auth_filters: Arc::clone(&pr.external_auth_filters),
+        mirrors,
         deferred_mirrors,
     }))
 }
@@ -908,6 +877,7 @@ pub fn apply_cors_response_headers<H: HeaderSink>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mirror::{mirror_buffered, mirror_stream};
     use crate::router::HostRoutes;
     use crate::types::PathMatchType;
     use hashbrown::HashMap;
@@ -1179,11 +1149,12 @@ mod tests {
         );
 
         let headers = HeaderMap::new();
-        let Plan::Forward(_) =
+        let Plan::Forward(plan) =
             plan_request(&snap, request_facts(&headers, "/mirror", false), metrics()).await
         else {
             panic!("expected Forward");
         };
+        mirror_buffered(&plan.mirrors, &Bytes::new(), None, metrics());
 
         // 100/100 mirror must connect promptly.
         tokio::time::timeout(Duration::from_secs(2), full_listener.accept())
@@ -1670,6 +1641,7 @@ mod tests {
             panic!("primary request must proceed even when a mirror has invalid TLS policy");
         };
         assert_eq!(fwd.service_name.as_ref(), "primary");
+        mirror_buffered(&fwd.mirrors, &Bytes::new(), None, metrics());
 
         // 1. Valid TLS mirror completes verified TLS handshake and delivers the HTTP/1.1 request over TLS.
         let (tcp, _) = tokio::time::timeout(Duration::from_secs(2), valid_tls_listener.accept())
@@ -1727,7 +1699,7 @@ mod tests {
 
     #[tokio::test]
     async fn mirror_request_deadline_cancels_stalled_tls_handshake_and_releases_permit() {
-        use crate::router::{BackendTlsEntry, BackendTlsInfo, spawn_mirror_request_with_timeout};
+        use crate::router::{BackendTlsEntry, BackendTlsInfo};
         use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
         use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
@@ -1764,19 +1736,25 @@ mod tests {
             })),
         );
 
-        let svc: Arc<str> = Arc::from("mirror-stall");
-        let handle = spawn_mirror_request_with_timeout(
-            "ns-stall",
-            &svc,
-            stalled_addr.port(),
+        let target = MirrorTarget {
+            service_namespace: Arc::from("ns-stall"),
+            service_name: Arc::from("mirror-stall"),
+            port: stalled_addr.port(),
+            numerator: 100,
+            denominator: 100,
+        };
+        let mut mirrors = select_mirrors(
+            &[target],
             "GET",
             "/stalled",
             "app.example.com",
-            &[],
+            &HeaderMap::new(),
             &snap,
-            Duration::from_millis(80),
-        )
-        .expect("mirror task should spawn and acquire semaphore permit");
+            metrics(),
+        );
+        mirrors[0].limits.step = Duration::from_millis(80);
+        let mut feed = mirror_stream(&mirrors, Some(0), metrics());
+        let handle = feed.targets.remove(0).task;
 
         // Server accepts TCP and intentionally stalls without replying with ServerHello.
         let (mut server_stream, _) =
@@ -1811,7 +1789,7 @@ mod tests {
         );
 
         // Awaiting the spawned task deterministically proves the task exited cleanly
-        // and dropped its OwnedSemaphorePermit back to MIRROR_SEMAPHORE.
+        // and released its slot.
         tokio::time::timeout(Duration::from_secs(1), handle)
             .await
             .expect("stalled mirror task must exit promptly after deadline")
@@ -3817,8 +3795,29 @@ mod tests {
         }
     }
 
+    /// The planner must not select a mirror that auth may still deny.
+    #[cfg(not(coverage))]
+    #[tokio::test]
+    async fn selecting_mirrors_before_auth_is_detected() {
+        let mutation = crate::dp_model::Mutation::MirrorBeforeAuth;
+        for (premature, expected) in [(false, (0, 1)), (true, (1, 0))] {
+            let _active = premature.then(|| mutation.activate());
+            let plan = plan_with_auth_and_mirror().await;
+            assert_eq!((plan.mirrors.len(), plan.deferred_mirrors.len()), expected);
+        }
+    }
+
     #[tokio::test]
     async fn post_routing_external_auth_defers_mirrors_in_forward_plan() {
+        let plan = plan_with_auth_and_mirror().await;
+        assert_eq!(plan.external_auth_filters.len(), 1);
+        assert!(plan.mirrors.is_empty());
+        assert_eq!(plan.deferred_mirrors.len(), 1);
+        assert_eq!(plan.deferred_mirrors[0].service_name.as_ref(), "mirror-svc");
+    }
+
+    /// The plan for a request whose route has an auth filter and a mirror.
+    async fn plan_with_auth_and_mirror() -> Box<Forward> {
         let auth_filter = Arc::new(vec![ExternalAuthFilter {
             protocol: Arc::from("GRPC"),
             service_namespace: Arc::from("auth"),
@@ -3859,14 +3858,14 @@ mod tests {
 
         let mut snap = ProxySnapshot::default();
         snap.listeners_by_port.insert(80, vec![bucket]);
+        snap.namespaced_lbs.insert(
+            (Arc::from("default"), Arc::from("mirror-svc"), 8080),
+            Arc::new(Pool::new(["10.0.0.9:8080".parse().unwrap()])),
+        );
 
         let hdrs = HeaderMap::new();
         match plan_request(&snap, request_facts(&hdrs, "/mirror", false), metrics()).await {
-            Plan::Forward(fwd) => {
-                assert_eq!(fwd.external_auth_filters.len(), 1);
-                assert_eq!(fwd.deferred_mirrors.len(), 1);
-                assert_eq!(fwd.deferred_mirrors[0].service_name.as_ref(), "mirror-svc");
-            }
+            Plan::Forward(fwd) => fwd,
             _ => panic!("expected Plan::Forward with deferred_mirrors"),
         }
     }

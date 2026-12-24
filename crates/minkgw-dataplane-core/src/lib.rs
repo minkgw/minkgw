@@ -20,6 +20,7 @@ pub mod h2;
 pub mod l4_proxy;
 mod listener_manager;
 pub mod metrics;
+pub mod mirror;
 pub mod otel;
 pub mod outlier;
 pub mod plan;

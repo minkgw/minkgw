@@ -8,6 +8,8 @@ mod ext_authz_tests;
 mod frontend_tls_tests;
 mod health;
 mod proxy;
+#[cfg(test)]
+mod request_effects_tests;
 mod serve;
 mod tls;
 
