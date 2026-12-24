@@ -2812,6 +2812,7 @@ impl RouteState for HTTPRouteState {
         let mut out: Vec<NamespacedName> = self
             .backend_refs()
             .into_iter()
+            .filter(|b| !b.name.is_empty())
             .map(|b| NamespacedName {
                 namespace: b.namespace.clone(),
                 name: b.name.clone(),
@@ -3291,6 +3292,21 @@ pub struct BackendRefState {
     pub weight: u32,
     /// Per-backend filters (e.g., RequestHeaderModifier at the backendRef level).
     pub filters: Vec<HTTPFilterState>,
+}
+
+impl BackendRefState {
+    /// Stands in for a backendRef with an unsupported kind or without a
+    /// ReferenceGrant. It has no target but keeps its weight, so its share of
+    /// the traffic fails instead of moving to the other backends.
+    pub fn invalid(weight: u32) -> Self {
+        Self {
+            namespace: String::new(),
+            name: String::new(),
+            port: 0,
+            weight,
+            filters: vec![],
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -9,7 +9,9 @@
 //! backend's replies back to the client through the listener socket, so the
 //! client sees answers from the address it sent to. A session ends after
 //! `UDP_IDLE_TIMEOUT_SECS` (default 60) without traffic in either direction,
-//! or when the upstream socket errors (ICMP port unreachable).
+//! or when the upstream socket errors (ICMP port unreachable). A client whose
+//! chosen backend is invalid or has no endpoints gets a session that drops its
+//! datagrams, so that share of the traffic does not move to other backends.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -21,7 +23,7 @@ use log::{debug, info, warn};
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
-use crate::l4_proxy::{L4Config, L4ConfigSlot, select_upstream};
+use crate::l4_proxy::{L4Backend, L4Config, L4ConfigSlot, L4RouteTarget, resolve_upstream};
 use crate::router::ServiceLbMap;
 
 /// Default idle timeout for a UDP session. Far shorter than the TCP default:
@@ -64,14 +66,60 @@ struct Activity {
 }
 
 struct Session {
-    upstream: Arc<UdpSocket>,
     activity: Arc<Activity>,
-    reply_pump: tokio::task::JoinHandle<()>,
+    route: SessionRoute,
+}
+
+enum SessionRoute {
+    Forward {
+        upstream: Arc<UdpSocket>,
+        reply_pump: tokio::task::JoinHandle<()>,
+    },
+    /// Drops the client's datagrams while the backend at `slot` of `target` has
+    /// no address. A new target moves the client as [`counterpart`] says.
+    Reject {
+        target: Arc<L4RouteTarget>,
+        slot: usize,
+    },
+}
+
+/// Where a client that was rejected at `slot` of `old` belongs in `new`.
+///
+/// It stays with its backend, wherever that is in the new list. If the backend
+/// is gone, the client goes to a new one of the same weight, which took over
+/// that share: a repaired ref or a replacement. Every backend has at most one
+/// counterpart, so no share is lost or counted twice, and equal entries, such as
+/// invalid refs, are interchangeable. Without a counterpart, or on another
+/// listener, the client has to choose again.
+fn counterpart(old: &Arc<L4RouteTarget>, slot: usize, new: &Arc<L4RouteTarget>) -> Option<usize> {
+    if Arc::ptr_eq(old, new) {
+        return Some(slot);
+    }
+    if old.listener != new.listener {
+        return None;
+    }
+    let mut free: Vec<bool> = vec![true; new.backends.len()];
+    let mut found: Vec<Option<usize>> = vec![None; old.backends.len()];
+    let passes: [fn(&L4Backend, &L4Backend) -> bool; 2] =
+        [|a, b| a == b, |a, b| a.weight == b.weight];
+    for matches in passes {
+        for (backend, found) in old.backends.iter().zip(&mut found) {
+            if found.is_none() {
+                *found = (0..free.len()).find(|&i| free[i] && matches(backend, &new.backends[i]));
+                if let Some(i) = *found {
+                    free[i] = false;
+                }
+            }
+        }
+    }
+    found[slot]
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.reply_pump.abort();
+        if let SessionRoute::Forward { reply_pump, .. } = &self.route {
+            reply_pump.abort();
+        }
     }
 }
 
@@ -108,7 +156,8 @@ impl Sessions {
     /// Forward one client datagram to its session's backend, opening the
     /// session (weighted backend choice, connected upstream socket, reply pump)
     /// for a peer that has none. A new session takes its backend and endpoint
-    /// from the route for `port` in `cfg`.
+    /// from the route for `port` in `cfg`. The first datagram dropped for want
+    /// of a backend address is an error; later ones of that session are silent.
     pub async fn forward(
         &mut self,
         listener: &Arc<UdpSocket>,
@@ -119,13 +168,13 @@ impl Sessions {
         lbs: &ServiceLbMap,
     ) -> Result<(), String> {
         let now = self.now_ms();
-        if let Some(session) = self.table.get(&peer) {
-            if session.activity.dead.load(Ordering::Relaxed) {
-                self.table.remove(&peer);
-            } else {
-                session.activity.last_ms.store(now, Ordering::Relaxed);
-                return session
-                    .upstream
+        let mut session = self.table.get_mut(&peer);
+        if let Some(session) = &session {
+            session.activity.last_ms.store(now, Ordering::Relaxed);
+            if let SessionRoute::Forward { upstream, .. } = &session.route
+                && !session.activity.dead.load(Ordering::Relaxed)
+            {
+                return upstream
                     .send(payload)
                     .await
                     .map(drop)
@@ -133,17 +182,57 @@ impl Sessions {
             }
         }
 
+        let target = cfg
+            .udp_proxy
+            .get(&port)
+            .ok_or_else(|| format!("UDP listener on port {port} has no UDPRoute"))?;
+        // The backend of a rejected client and the address it has by now.
+        let mut recovered = None;
+        if let Some(session) = &mut session
+            && let SessionRoute::Reject { target: old, slot } = &session.route
+            && let Some(slot) = counterpart(old, *slot, target)
+        {
+            let backend = &target.backends[slot];
+            let Some(addr) = resolve_upstream(cfg, lbs, backend) else {
+                let target = Arc::clone(target);
+                session.route = SessionRoute::Reject { target, slot };
+                return Ok(());
+            };
+            recovered = Some((backend, addr));
+        }
+        self.table.remove(&peer);
+
         if self.table.len() >= self.max {
             return Err(format!(
                 "UDP session limit ({}) reached on port {port}; dropping datagram from {peer}",
                 self.max
             ));
         }
-        let target = cfg
-            .udp_proxy
-            .get(&port)
-            .ok_or_else(|| format!("UDP listener on port {port} has no UDPRoute"))?;
-        let (backend, addr) = select_upstream(cfg, lbs, target, "UDP", port)?;
+        let activity = Arc::new(Activity {
+            last_ms: AtomicU64::new(now),
+            dead: AtomicBool::new(false),
+        });
+        let (backend, addr) = match recovered {
+            Some(recovered) => recovered,
+            None => {
+                let backend = target.select().ok_or_else(|| {
+                    format!("UDP route on port {port} has no backend with weight > 0")
+                })?;
+                let Some(addr) = resolve_upstream(cfg, lbs, backend) else {
+                    let mut slots = target.backends.iter();
+                    if let Some(slot) = slots.position(|b| std::ptr::eq(b, backend)) {
+                        let target = Arc::clone(target);
+                        let route = SessionRoute::Reject { target, slot };
+                        self.table.insert(peer, Session { activity, route });
+                    }
+                    return Err(format!(
+                        "no endpoints for UDP backend {}/{}:{}; dropping datagrams from {peer}",
+                        backend.namespace, backend.service, backend.port
+                    ));
+                };
+                (backend, addr)
+            }
+        };
         let addr: SocketAddr = addr
             .parse()
             .map_err(|e| format!("bad backend address {addr} for {}: {e}", backend.service))?;
@@ -164,10 +253,6 @@ impl Sessions {
             .await
             .map_err(|e| format!("send to backend {addr} for {peer} failed: {e}"))?;
         let upstream = Arc::new(upstream);
-        let activity = Arc::new(Activity {
-            last_ms: AtomicU64::new(now),
-            dead: AtomicBool::new(false),
-        });
         let reply_pump = tokio::spawn(reply_pump(
             Arc::clone(&upstream),
             Arc::clone(listener),
@@ -182,9 +267,11 @@ impl Sessions {
         self.table.insert(
             peer,
             Session {
-                upstream,
                 activity,
-                reply_pump,
+                route: SessionRoute::Forward {
+                    upstream,
+                    reply_pump,
+                },
             },
         );
         Ok(())
@@ -278,7 +365,6 @@ pub async fn udp_listener_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::l4_proxy::{L4Backend, L4RouteTarget};
     use crate::pool::Pool;
     use arc_swap::ArcSwap;
 
@@ -502,8 +588,251 @@ mod tests {
         assert_eq!(sessions.reap(), 1);
     }
 
+    fn peers(n: u16) -> Vec<SocketAddr> {
+        (0..n)
+            .map(|i| SocketAddr::from(([127, 0, 0, 1], 41_000 + i)))
+            .collect()
+    }
+
+    /// How many datagrams arrive until the backend is quiet.
+    async fn delivered(backend: &UdpSocket) -> usize {
+        let mut buf = [0u8; 8];
+        let mut n = 0;
+        while tokio::time::timeout(Duration::from_millis(200), backend.recv(&mut buf))
+            .await
+            .is_ok()
+        {
+            n += 1;
+        }
+        n
+    }
+
+    /// UDPRoute `backendRefs`: "if an invalid backend is requested to have 80%
+    /// of the packets, then 80% of packets must be dropped instead".
     #[tokio::test]
-    async fn no_backend_with_weight_and_no_endpoints_are_errors_not_sessions() {
+    async fn clients_of_an_invalid_backend_stay_rejected_until_it_is_fixed() {
+        let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = backend.local_addr().unwrap();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let mut sessions = Sessions::new(Duration::from_millis(500), 50);
+        let peers = peers(50);
+
+        // One placeholder for a rejected ref and one Service without endpoints.
+        let split = routed(1, &[("", 0, 3), ("late", 1, 1), ("ok", 1, 1)]);
+        let lbs = lbs_for(&[("ok", 1, addr)]);
+        for _ in 0..5 {
+            for peer in &peers {
+                let _ = sessions
+                    .forward(&socket, 1, *peer, b"x", &split, &lbs)
+                    .await;
+            }
+        }
+        assert_eq!(delivered(&backend).await, 50, "20% of 250 datagrams");
+        assert_eq!(sessions.len(), 50, "rejected clients count as sessions");
+        let extra = SocketAddr::from(([127, 0, 0, 1], 42_000));
+        let err = sessions
+            .forward(&socket, 1, extra, b"x", &split, &lbs)
+            .await
+            .unwrap_err();
+        assert!(err.contains("session limit"), "{err}");
+
+        // The Service gets an endpoint: its clients are served at once.
+        let lbs = lbs_for(&[("ok", 1, addr), ("late", 1, addr)]);
+        for peer in &peers {
+            let _ = sessions
+                .forward(&socket, 1, *peer, b"x", &split, &lbs)
+                .await;
+        }
+        assert_eq!(delivered(&backend).await, 20);
+
+        // The invalid ref is gone from the route: every client is served.
+        let fixed = routed(1, &[("ok", 1, 1), ("late", 1, 1)]);
+        for peer in &peers {
+            sessions
+                .forward(&socket, 1, *peer, b"x", &fixed, &lbs)
+                .await
+                .unwrap();
+        }
+        assert_eq!(delivered(&backend).await, 50);
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(sessions.reap(), 50);
+    }
+
+    #[tokio::test]
+    async fn repairing_one_of_two_invalid_backends_frees_its_share_of_the_clients() {
+        let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let lbs = lbs_for(&[("a", 1, backend.local_addr().unwrap())]);
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let mut sessions = Sessions::new(Duration::from_secs(60), 10);
+        // Both refs lack a grant, then only the first one gets it.
+        let invalid = routed(1, &[("", 0, 1), ("", 0, 1)]);
+        let repaired = routed(1, &[("a", 1, 1), ("", 0, 1)]);
+        for (cfg, per_round) in [(invalid, 0), (repaired, 5)] {
+            for _ in 0..3 {
+                for peer in peers(10) {
+                    let _ = sessions.forward(&socket, 1, peer, b"x", &cfg, &lbs).await;
+                }
+                assert_eq!(delivered(&backend).await, per_round);
+            }
+        }
+    }
+
+    /// The rejected clients keep their place in the split. If they chose again,
+    /// all twenty would land in the interval of the healthy backend.
+    #[tokio::test]
+    async fn repairing_a_backend_keeps_the_shares_of_the_others() {
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let [to_a, to_c] = [&a, &c].map(|s| s.local_addr().unwrap());
+        let lbs = lbs_for(&[("a", 1, to_a), ("c", 1, to_c)]);
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let mut sessions = Sessions::new(Duration::from_secs(60), 100);
+        let invalid = routed(1, &[("c", 1, 80), ("", 0, 10), ("", 0, 10)]);
+        let repaired = routed(1, &[("c", 1, 80), ("a", 1, 10), ("", 0, 10)]);
+        for (cfg, to_a) in [(&invalid, 0), (&repaired, 10), (&repaired, 10)] {
+            for peer in peers(100) {
+                let _ = sessions.forward(&socket, 1, peer, b"x", cfg, &lbs).await;
+            }
+            assert_eq!((delivered(&c).await, delivered(&a).await), (80, to_a));
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_clients_follow_their_backend_when_the_list_is_reordered() {
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let [to_a, to_b] = [&a, &b].map(|s| s.local_addr().unwrap());
+        let only_a = lbs_for(&[("a", 1, to_a)]);
+        let both = lbs_for(&[("a", 1, to_a), ("b", 1, to_b)]);
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let mut sessions = Sessions::new(Duration::from_secs(60), 100);
+        let before = routed(1, &[("a", 1, 1), ("b", 1, 1)]);
+        let swapped = routed(1, &[("b", 1, 1), ("a", 1, 1)]);
+        let rounds = [
+            (&before, &only_a, 0),
+            (&swapped, &only_a, 0),
+            (&swapped, &both, 50),
+        ];
+        for (cfg, lbs, to_b) in rounds {
+            for peer in peers(100) {
+                let _ = sessions.forward(&socket, 1, peer, b"x", cfg, lbs).await;
+            }
+            assert_eq!((delivered(&a).await, delivered(&b).await), (50, to_b));
+        }
+    }
+
+    #[test]
+    fn a_rejected_client_belongs_to_its_backend_or_the_one_that_took_its_share() {
+        type List = &'static [(&'static str, u16, u32)];
+        let cases: [(&str, List, List, &[Option<usize>]); 9] = [
+            (
+                "reorder with equal placeholders",
+                &[("", 0, 1), ("a", 1, 1), ("", 0, 1)],
+                &[("a", 1, 1), ("", 0, 1), ("", 0, 1)],
+                &[Some(1), Some(0), Some(2)],
+            ),
+            (
+                "repair",
+                &[("a", 1, 1), ("", 0, 1)],
+                &[("a", 1, 1), ("b", 1, 1)],
+                &[Some(0), Some(1)],
+            ),
+            (
+                "reorder and repair",
+                &[("a", 1, 8), ("", 0, 1), ("", 0, 1)],
+                &[("", 0, 1), ("b", 1, 1), ("a", 1, 8)],
+                &[Some(2), Some(0), Some(1)],
+            ),
+            (
+                "repair of refs that differ in weight",
+                &[("", 0, 1), ("", 0, 2)],
+                &[("b", 1, 2), ("a", 1, 1)],
+                &[Some(1), Some(0)],
+            ),
+            (
+                "revoked grant",
+                &[("a", 1, 1), ("b", 1, 1)],
+                &[("", 0, 1), ("b", 1, 1)],
+                &[Some(0), Some(1)],
+            ),
+            (
+                "replacement",
+                &[("a", 1, 1), ("b", 1, 1)],
+                &[("c", 1, 1), ("a", 1, 1)],
+                &[Some(1), Some(0)],
+            ),
+            (
+                "removal",
+                &[("a", 1, 1), ("b", 1, 1), ("c", 1, 1)],
+                &[("a", 1, 1), ("c", 1, 1)],
+                &[Some(0), None, Some(1)],
+            ),
+            (
+                "addition",
+                &[("a", 1, 1), ("b", 1, 1)],
+                &[("c", 1, 1), ("b", 1, 1), ("a", 1, 1)],
+                &[Some(2), Some(1)],
+            ),
+            (
+                "another weight",
+                &[("a", 1, 1), ("b", 1, 1)],
+                &[("a", 1, 1), ("b", 1, 2)],
+                &[Some(0), None],
+            ),
+        ];
+        let target = |list: List| Arc::clone(&routed(1, list).udp_proxy[&1]);
+        for (what, old, new, expected) in cases {
+            let (old, new) = (target(old), target(new));
+            let slots = 0..old.backends.len();
+            let moved: Vec<_> = slots.map(|slot| counterpart(&old, slot, &new)).collect();
+            assert_eq!(moved, expected, "{what}");
+        }
+
+        let old = target(&[("a", 1, 1)]);
+        let mut new = L4RouteTarget::new(old.listener.clone(), old.backends.clone());
+        new.listener.name = "other".into();
+        assert_eq!(counterpart(&old, 0, &Arc::new(new)), None);
+    }
+
+    #[tokio::test]
+    async fn recovering_clients_spread_over_the_new_endpoints() {
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let mut sessions = Sessions::new(Duration::from_secs(60), 4);
+        let cfg = routed(1, &[("late", 1, 1)]);
+        let endpoints = [&first, &second].map(|s| s.local_addr().unwrap());
+        let ready = lbs_for(&[]);
+        for peer in peers(4) {
+            let sent = sessions.forward(&socket, 1, peer, b"x", &cfg, &ready).await;
+            assert!(sent.unwrap_err().contains("no endpoints"));
+        }
+        let pool = Arc::new(Pool::new(endpoints));
+        ready.store(Arc::new(HashMap::from([((Arc::from("late"), 1), pool)])));
+        for peer in peers(4) {
+            let sent = sessions.forward(&socket, 1, peer, b"x", &cfg, &ready).await;
+            sent.unwrap();
+        }
+        assert_eq!((delivered(&first).await, delivered(&second).await), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn rejected_clients_expire_when_idle() {
+        let lbs = lbs_for(&[]);
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer: SocketAddr = "127.0.0.1:40004".parse().unwrap();
+        let mut sessions = Sessions::new(Duration::from_millis(50), 1);
+        let _ = sessions
+            .forward(&socket, 1, peer, b"x", &routed(1, &[("", 0, 1)]), &lbs)
+            .await;
+        assert_eq!((sessions.len(), sessions.reap()), (1, 0));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(sessions.reap(), 1);
+    }
+
+    #[tokio::test]
+    async fn no_backend_with_weight_and_no_endpoints_are_errors() {
         let lbs = lbs_for(&[]);
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let peer: SocketAddr = "127.0.0.1:40003".parse().unwrap();
@@ -521,6 +850,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("weight > 0"), "{err}");
+        assert_eq!(sessions.len(), 0);
         let err = sessions
             .forward(
                 &socket,
@@ -533,6 +863,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("no endpoints"), "{err}");
-        assert_eq!(sessions.len(), 0);
+        assert_eq!(sessions.len(), 1, "the client stays rejected");
     }
 }
