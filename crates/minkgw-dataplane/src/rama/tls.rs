@@ -25,7 +25,9 @@ use rustls::{RootCertStore, ServerConfig};
 
 use minkgw_dataplane_core::ext_authz::url_encode_cert_der_as_pem;
 use minkgw_dataplane_core::router::{BackendTlsInfo, ClientIdentity};
-use minkgw_dataplane_core::tls::{PortServerConfigs, SanCheckingVerifier, crypto_provider};
+use minkgw_dataplane_core::tls::{
+    PortServerConfigs, SanCheckingVerifier, crypto_provider, limit_handshake,
+};
 
 /// Verified frontend leaf client certificate encoded as Envoy URL-escaped PEM.
 #[derive(Clone, Debug)]
@@ -35,7 +37,8 @@ impl rama::extensions::Extension for FrontendClientCert {}
 
 /// Terminates TLS with the `ServerConfig` the core holds for the port the
 /// connection arrived on (certificates and client validation are per port) and
-/// refuses connections to any other port. Stores the ClientHello so the
+/// refuses connections to any other port. The handshake must finish within
+/// `TLS_HANDSHAKE_TIMEOUT`. Stores the ClientHello so the
 /// request path can read the SNI.
 #[derive(Clone)]
 pub struct PortTlsAcceptor<S> {
@@ -91,6 +94,19 @@ where
     }
 }
 
+/// Ends Rama's acceptor once the handshake is done, so that the time limit
+/// covers the handshake and not the requests.
+struct Handshaken;
+
+impl Service<TlsStream<TcpStream>> for Handshaken {
+    type Output = TlsStream<TcpStream>;
+    type Error = BoxError;
+
+    async fn serve(&self, stream: TlsStream<TcpStream>) -> Result<Self::Output, Self::Error> {
+        Ok(stream)
+    }
+}
+
 impl<S> Service<TcpStream> for PortTlsAcceptor<S>
 where
     S: Service<TlsStream<TcpStream>, Error: Into<BoxError>> + Clone,
@@ -109,9 +125,11 @@ where
             port,
         };
         let tls_config = TlsServerConfig::new().with_dynamic_config(Arc::new(provider));
-        TlsAcceptorService::new(tls_config, PeerCertExtractor(self.inner.clone()), true)
-            .serve(stream)
+        let acceptor = TlsAcceptorService::new(tls_config, Handshaken, true);
+        let stream = limit_handshake("client", acceptor.serve(stream))
             .await
+            .inspect_err(|e| debug!("rama: TLS handshake failed: {e}"))?;
+        PeerCertExtractor(self.inner.clone()).serve(stream).await
     }
 }
 
@@ -235,8 +253,14 @@ pub fn upstream_identity_for(identity: &ClientIdentity) -> Arc<UpstreamIdentity>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use minkgw_dataplane_core::tls::{generate_self_signed_cert, san_matches};
+    use minkgw_dataplane_core::tls::{
+        TLS_HANDSHAKE_TIMEOUT, generate_self_signed_cert, san_matches,
+    };
     use rustls::pki_types::pem::PemObject;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::super::frontend_tls_tests::{accepted_on_443, tls_table_443};
 
     fn self_signed_der() -> (Vec<Vec<u8>>, Vec<u8>) {
         let (cert_pem, key_pem) = generate_self_signed_cert().unwrap();
@@ -312,5 +336,126 @@ mod tests {
         let view = upstream_identity_for(&id);
         assert!(view.auth.is_some());
         assert!(Arc::ptr_eq(&view, &upstream_identity_for(&id)));
+    }
+
+    /// `PortTlsAcceptor` in front of `inner`, serving a fresh connection on
+    /// port 443, and the client's end of it.
+    async fn accepting<S>(
+        cert: &(String, String),
+        inner: S,
+    ) -> (
+        tokio::net::TcpStream,
+        tokio::task::JoinHandle<Result<S::Output, BoxError>>,
+    )
+    where
+        S: Service<TlsStream<TcpStream>, Error: Into<BoxError>> + Clone,
+    {
+        let table = tls_table_443((&cert.0, &cert.1), None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let acceptor = PortTlsAcceptor::new(table, inner);
+        let served = tokio::spawn(async move { acceptor.serve(accepted_on_443(server)).await });
+        (client, served)
+    }
+
+    fn never_reached() -> impl Service<TlsStream<TcpStream>, Output = (), Error = BoxError> + Clone
+    {
+        rama::service::service_fn(|_: TlsStream<TcpStream>| async {
+            panic!("the handshake never completes")
+        })
+    }
+
+    /// A client config that trusts the certificate in `trust`, if any.
+    fn client_config(trust: Option<&str>) -> Arc<rustls::ClientConfig> {
+        let mut roots = RootCertStore::empty();
+        if let Some(pem) = trust {
+            roots
+                .add(CertificateDer::from_pem_slice(pem.as_bytes()).unwrap())
+                .unwrap();
+        }
+        let config = rustls::ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Arc::new(config)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_client_is_dropped_at_the_handshake_limit() {
+        let (_client, served) =
+            accepting(&generate_self_signed_cert().unwrap(), never_reached()).await;
+        // Nothing else has a timer, so the paused clock moves only to this
+        // limit or to the outer one.
+        let start = tokio::time::Instant::now();
+        let ended = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT * 2, served)
+            .await
+            .expect("still open after the limit");
+        assert!(ended.unwrap().is_err());
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= TLS_HANDSHAKE_TIMEOUT
+                && elapsed <= TLS_HANDSHAKE_TIMEOUT + Duration::from_millis(2),
+            "{elapsed:?}"
+        );
+    }
+
+    /// Real time until the server has answered, so that the paused clock cannot
+    /// overtake the sockets.
+    #[tokio::test]
+    async fn a_client_that_stops_after_its_client_hello_is_dropped_at_the_handshake_limit() {
+        let (mut client, served) =
+            accepting(&generate_self_signed_cert().unwrap(), never_reached()).await;
+        let mut hello = Vec::new();
+        rustls::ClientConnection::new(client_config(None), "localhost".try_into().unwrap())
+            .unwrap()
+            .write_tls(&mut hello)
+            .unwrap();
+        client.write_all(&hello).await.unwrap();
+        client.read_u8().await.expect("the server answers");
+
+        tokio::time::pause();
+        tokio::time::advance(TLS_HANDSHAKE_TIMEOUT).await;
+        let ended = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, served)
+            .await
+            .expect("still open after the limit");
+        assert!(ended.unwrap().is_err());
+    }
+
+    /// A request or a stream may take longer than the handshake may.
+    #[tokio::test]
+    async fn the_handshake_limit_ends_with_the_handshake() {
+        let (reached, mut requests) = tokio::sync::mpsc::channel(1);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let inner = rama::service::service_fn({
+            let release = Arc::clone(&release);
+            move |_stream: TlsStream<TcpStream>| {
+                let (reached, release) = (reached.clone(), Arc::clone(&release));
+                async move {
+                    reached.send(()).await.unwrap();
+                    release.notified().await;
+                    Ok::<_, BoxError>("served")
+                }
+            }
+        });
+        let pair = generate_self_signed_cert().unwrap();
+        let (client, served) = accepting(&pair, inner).await;
+        let _client = tokio_rustls::TlsConnector::from(client_config(Some(&pair.0)))
+            .connect("localhost".try_into().unwrap(), client)
+            .await
+            .unwrap();
+        requests.recv().await.unwrap();
+
+        tokio::time::pause();
+        tokio::time::advance(TLS_HANDSHAKE_TIMEOUT * 2).await;
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!served.is_finished(), "the limit cut off the connection");
+        release.notify_one();
+        assert_eq!(served.await.unwrap().unwrap(), "served");
     }
 }
