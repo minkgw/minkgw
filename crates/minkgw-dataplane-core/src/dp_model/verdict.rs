@@ -61,6 +61,9 @@ impl Counterexample {
             for &e in edges {
                 let edge = graph.edge(e);
                 out.push_str(&format!("    {}", edge.label));
+                for event in &edge.effect.receiver {
+                    out.push_str(&format!(", {event:?}"));
+                }
                 if let Some(violation) = &edge.effect.violation {
                     out.push_str(&format!(" -- {violation}"));
                 } else if !edge.effect.missed.is_empty() {

@@ -1,19 +1,30 @@
-//! Bounded model check of the dataplane's listener manager (MIP-0004 §2, §3).
+//! Bounded model check of the dataplane's listener manager, config receiver
+//! and startup gate (MIP-0004 §2 to §4.1).
 //!
-//! [`world`] drives the production [`ListenerManager::tick`] with scripted
-//! sockets and explores every order of a bounded set of events. [`verdict`]
-//! then checks that, from every reachable state, the listeners settle on the
-//! wanted sockets once the events stop. [`scenarios`] holds the named worlds.
+//! [`explore`] searches every order of a bounded set of events. [`world`]
+//! drives the production [`ListenerManager::tick`] with scripted sockets.
+//! [`startup`] adds the production [`receive_configs`] loop over a scripted
+//! controller, and the production [`StartupGate`]. [`verdict`] then checks that,
+//! from every reachable state, the listeners settle on the wanted sockets once
+//! the events stop. [`scenarios`] and [`startup_scenarios`] hold the named
+//! worlds.
 //!
 //! [`ListenerManager::tick`]: crate::listener_manager::ListenerManager::tick
+//! [`receive_configs`]: crate::config_receiver::receive_configs
+//! [`StartupGate`]: crate::bootstrap::StartupGate
 
+mod explore;
+mod run;
 mod scenarios;
+mod startup;
+mod startup_scenarios;
 mod verdict;
 mod world;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::config_receiver::AppliedConfig as Identity;
 use crate::listener_manager::tests::Socket;
 
 /// How the config the manager last applied relates to the published one. The
@@ -36,7 +47,7 @@ pub(crate) struct ManagerState {
     pub(crate) warned: BTreeSet<Socket>,
 }
 
-/// A deliberate fault in the listener manager, which the model must detect.
+/// A deliberate fault in production code, which the model must detect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mutation {
     /// Decide whether to skip a pass without looking at the retry flag, as
@@ -52,10 +63,42 @@ pub(crate) enum Mutation {
     RebindLive,
     /// Skip one tick before each retry.
     DeferRetry,
+    /// Keep the claimed and live identity when a config is refused.
+    KeepIdentityOnRefusal,
+    /// Do not track an installed config with unsupported auth as live.
+    ForgetLiveIdentity,
+    /// Report and advertise a config with unsupported auth.
+    ClaimUnsupportedAuth,
+    /// Count a heartbeat as the first config.
+    HeartbeatConfigures,
+    /// Report a config whose install failed.
+    ClaimFailedInstall,
+    /// Open the startup gate before the report is finished.
+    ConfigureBeforeReport,
+    /// Wait for the answer to a report without a limit.
+    WaitForReport,
+    /// Restart the grace period with each failed reconnect.
+    RestartGrace,
+    /// Check the startup deadline before the first config.
+    GateChecksDeadlineFirst,
+    /// Never give up on the first config.
+    GateNeverExpires,
 }
 
 thread_local! {
     static ACTIVE: Cell<Option<Mutation>> = const { Cell::new(None) };
+    static UNIX_NOW: Cell<Option<u64>> = const { Cell::new(None) };
+    static IDENTITY: RefCell<Identity> = RefCell::default();
+}
+
+/// The scripted wall clock in Unix seconds, if a model runs on this thread.
+pub(crate) fn unix_now() -> Option<u64> {
+    UNIX_NOW.get()
+}
+
+/// Called by the receiver after each config, for the model's state key.
+pub(crate) fn record_identity(applied: &Identity) {
+    IDENTITY.with_borrow_mut(|identity| identity.clone_from(applied));
 }
 
 impl Mutation {

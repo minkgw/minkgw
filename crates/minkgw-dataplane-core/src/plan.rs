@@ -363,9 +363,8 @@ pub fn resolve_listener<'a>(
             .get(&port)
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
-        let sni_norm = sni.map(|s| s.trim_end_matches('.'));
-        if detect_misdirected_request(sni_norm, host, port_buckets) {
-            log::debug!("421 Misdirected: sni={sni_norm:?} host={host} port={port}");
+        if detect_misdirected_request(sni, host, port_buckets) {
+            log::debug!("421 Misdirected: sni={sni:?} host={host} port={port}");
             return ListenerResolution::Misdirected;
         }
     }

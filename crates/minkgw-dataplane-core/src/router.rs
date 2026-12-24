@@ -1170,6 +1170,8 @@ pub fn detect_misdirected_request(
     let Some(sni) = sni else {
         return false;
     };
+    // `a.example.com.` names the same host as `a.example.com`.
+    let sni = sni.strip_suffix('.').unwrap_or(sni);
     let sni_bucket = select_listener_bucket(sni, buckets);
     let host_bucket = select_listener_bucket(host, buckets);
     match (sni_bucket, host_bucket) {
@@ -5018,6 +5020,12 @@ mod tests {
             assert_eq!(
                 got, *expect_421,
                 "SNI={sni:?} Host={host:?} expected 421={expect_421} ({reason})",
+            );
+            let dotted = format!("{sni}.");
+            assert_eq!(
+                detect_misdirected_request(Some(&dotted), host, &buckets),
+                *expect_421,
+                "SNI={dotted:?} Host={host:?} expected 421={expect_421} ({reason})",
             );
         }
     }

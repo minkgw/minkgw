@@ -165,7 +165,9 @@ def compare(
     return rows
 
 
-def render(rows: list[Row], base_name: str) -> str:
+def render(rows: list[Row], base_name: str, since: bool = False) -> str:
+    """The report. With `since`, accepted entries do not apply, so it suggests none."""
+
     def cell(value: int | None) -> str:
         return "-" if value is None else f"{value:,}"
 
@@ -182,10 +184,12 @@ def render(rows: list[Row], base_name: str) -> str:
     failed = [row.scenario for row in rows if row.failed]
     lines.append("")
     if failed:
-        lines.append(
-            f"The performance gate failed for {', '.join(failed)}. If the cost is intended, "
-            f"accept it in `{CONFIG}` in this change."
+        advice = (
+            f"Compare them with the reasons in the history of `{CONFIG}`."
+            if since
+            else f"If the cost is intended, accept it in `{CONFIG}` in this change."
         )
+        lines.append(f"The performance gate failed for {', '.join(failed)}. {advice}")
     else:
         lines.append("The performance gate passed.")
     return "\n".join(lines) + "\n"
@@ -338,7 +342,7 @@ def run_gate(base: str | None, since: str | None) -> bool:
             base_counts = measure(build(base_tree, target_dir))
     rows = compare(base_counts, head_counts, limit, accepted)
 
-    report = render(rows, sha[:12])
+    report = render(rows, sha[:12], since is not None)
     if added:
         report += f"\n{sha[:12]} has no benches in {', '.join(added)}; it was measured with this change's.\n"
     print(report)
