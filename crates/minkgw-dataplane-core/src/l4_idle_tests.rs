@@ -1,4 +1,5 @@
-//! The idle deadline of an L4 session on the paused clock (MIP-0004 §4.4).
+//! The idle deadline and the TLS handshake limit of an L4 session on the paused
+//! clock (MIP-0004 §4.4).
 //!
 //! Both ends are scripted. The driver never lets the runtime go idle, so time
 //! moves only when a test advances it.
@@ -19,6 +20,7 @@ use super::{
     DEFAULT_L4_IDLE_TIMEOUT, copy_bidirectional_idle, end_session, proxy_streams, serve_connection,
     terminate_tls,
 };
+use crate::tls::TLS_HANDSHAKE_TIMEOUT;
 
 /// One end of a session, as its peer controls and sees it.
 #[derive(Debug, Default)]
@@ -506,6 +508,8 @@ async fn stalled_writes_and_shutdowns_release_the_connection_permit() {
     }
 }
 
+const HOST: &str = "tls.example.com";
+
 type Ended = Arc<Mutex<Option<io::Result<(u64, u64)>>>>;
 
 /// A TLSRoute Terminate session between a real TLS client and a scripted
@@ -521,11 +525,11 @@ struct Terminated {
     clock: Clock,
 }
 
-async fn terminated() -> Terminated {
-    let clock = Clock::start();
-    let host = "tls.example.com";
-    let (ca, _, cert_pem, key_pem) = super::tests::mint_ca_and_leaf(&[host], &[]);
-    let cert = Arc::new(crate::tls::load_certified_key_from_pem(&cert_pem, &key_pem).unwrap());
+/// A listener certificate for `tls.example.com` and a client config that
+/// trusts it.
+fn tls_pair() -> (Arc<rustls::sign::CertifiedKey>, Arc<rustls::ClientConfig>) {
+    let (ca, _, cert_pem, key_pem) = super::tests::mint_ca_and_leaf(&[HOST], &[]);
+    let cert = crate::tls::load_certified_key_from_pem(&cert_pem, &key_pem).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca.into()).unwrap();
     let config = rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
@@ -533,6 +537,16 @@ async fn terminated() -> Terminated {
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
+    (Arc::new(cert), Arc::new(config))
+}
+
+fn server_name() -> rustls_pki_types::ServerName<'static> {
+    rustls_pki_types::ServerName::try_from(HOST).unwrap()
+}
+
+async fn terminated() -> Terminated {
+    let clock = Clock::start();
+    let (cert, config) = tls_pair();
 
     let (far, inner) = tokio::io::duplex(1 << 20);
     let gate = Gate::default();
@@ -555,9 +569,8 @@ async fn terminated() -> Terminated {
             end_session(session)
         }
     });
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    let name = rustls_pki_types::ServerName::try_from(host).unwrap();
-    let mut client = connector.connect(name, far).await.unwrap();
+    let connector = tokio_rustls::TlsConnector::from(config);
+    let mut client = connector.connect(server_name(), far).await.unwrap();
     backend.send(b"hello");
     let mut hello = [0; 5];
     client.read_exact(&mut hello).await.unwrap();
@@ -657,4 +670,109 @@ async fn a_blocked_tls_client_gets_the_rest_when_it_reads_again() {
         .expect("the bytes are stuck in the TLS stream")
         .unwrap();
     assert_eq!(&rest, b"the rest");
+}
+
+/// The session is open one millisecond before [`TLS_HANDSHAKE_TIMEOUT`] and has
+/// failed and given back its place right then. `passed` is how much of the
+/// limit is already over.
+async fn assert_handshake_limit(
+    session: JoinHandle<Result<(), String>>,
+    limit: &Semaphore,
+    clock: &mut Clock,
+    passed: Duration,
+) {
+    clock.advance(TLS_HANDSHAKE_TIMEOUT - passed - MS).await;
+    assert!(!session.is_finished(), "closed before the limit");
+    assert_eq!(limit.available_permits(), 0);
+    clock.advance(MS).await;
+    assert!(session.is_finished(), "still open at the limit");
+    assert_eq!(limit.available_permits(), 1);
+    let error = session.await.unwrap().unwrap_err();
+    assert!(error.contains("TLS handshake"), "{error}");
+}
+
+/// A TLSRoute Terminate session that holds the only place of the returned
+/// semaphore.
+fn terminate<C>(
+    client: C,
+    cert: Arc<rustls::sign::CertifiedKey>,
+    connect: impl Future<Output = io::Result<ProxyEnd>> + Send + 'static,
+    backend_tls: Option<(String, Arc<rustls::ClientConfig>)>,
+) -> (JoinHandle<Result<(), String>>, Arc<Semaphore>)
+where
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let limit = Arc::new(Semaphore::new(1));
+    let permit = Arc::clone(&limit).try_acquire_owned().unwrap();
+    let session = tokio::spawn(async move {
+        let _permit = permit;
+        let ended = terminate_tls(client, cert, connect, backend_tls).await;
+        ended.map(|_| ()).map_err(|e| e.to_string())
+    });
+    (session, limit)
+}
+
+async fn never_dialled() -> io::Result<ProxyEnd> {
+    panic!("the backend is dialled only after the client's handshake")
+}
+
+fn client_hello(config: Arc<rustls::ClientConfig>) -> Vec<u8> {
+    let mut hello = Vec::new();
+    rustls::ClientConnection::new(config, server_name())
+        .unwrap()
+        .write_tls(&mut hello)
+        .unwrap();
+    hello
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_stops_after_its_client_hello_times_out() {
+    let mut clock = Clock::start();
+    let (cert, config) = tls_pair();
+    let client = Peer::open();
+    let (session, limit) = terminate(client.proxy_end(), cert, never_dialled(), None);
+    client.send(&client_hello(config));
+    clock.settle().await;
+    assert!(
+        !client.wire().received.is_empty(),
+        "the server has answered"
+    );
+    assert_handshake_limit(session, &limit, &mut clock, Duration::ZERO).await;
+    assert!(client.is_released());
+}
+
+/// The limit is for the whole handshake: progress does not extend it.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_trickles_its_client_hello_times_out() {
+    let mut clock = Clock::start();
+    let (cert, config) = tls_pair();
+    let client = Peer::open();
+    let (session, limit) = terminate(client.proxy_end(), cert, never_dialled(), None);
+    clock.settle().await;
+    let hello = client_hello(config);
+    let seconds = TLS_HANDSHAKE_TIMEOUT.as_secs() - 1;
+    for byte in hello.iter().take(seconds as usize) {
+        client.send(&[*byte]);
+        clock.advance(secs(1)).await;
+    }
+    assert_handshake_limit(session, &limit, &mut clock, secs(seconds)).await;
+    assert!(client.is_released());
+}
+
+/// With a BackendTLSPolicy the proxy is the client of a second handshake.
+#[tokio::test(start_paused = true)]
+async fn a_backend_that_never_answers_the_tls_handshake_times_out() {
+    let mut clock = Clock::start();
+    let (cert, config) = tls_pair();
+    let (far, near) = tokio::io::duplex(1 << 20);
+    let backend = Peer::open();
+    let upstream = backend.proxy_end();
+    let backend_tls = Some((HOST.to_string(), Arc::clone(&config)));
+    let (session, limit) = terminate(near, cert, async { Ok(upstream) }, backend_tls);
+    let connector = tokio_rustls::TlsConnector::from(config);
+    let _client = connector.connect(server_name(), far).await.unwrap();
+    clock.settle().await;
+    assert!(!backend.wire().received.is_empty(), "got a ClientHello");
+    assert_handshake_limit(session, &limit, &mut clock, Duration::ZERO).await;
+    assert!(backend.is_released());
 }
