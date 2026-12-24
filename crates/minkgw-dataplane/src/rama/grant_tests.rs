@@ -23,8 +23,9 @@ use minkgw_types::proto::minkgw::config::v1::config_distribution_server::{
     ConfigDistribution, ConfigDistributionServer,
 };
 use minkgw_types::{AppliedAck, AppliedReport, CompiledConfig, ConfigRequest};
-use rustls::HandshakeKind;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, HandshakeKind, SignatureScheme};
 
 use super::ext_authz_tests::{ok_response, spawn_auth_grpc};
 use super::frontend_tls_tests::{
@@ -32,16 +33,34 @@ use super::frontend_tls_tests::{
 };
 use super::proxy::ext_authz_test_metrics;
 
-const HOST: &str = "localhost";
-const NODE: &str = "dp";
+pub(super) const HOST: &str = "localhost";
+pub(super) const NODE: &str = "dp";
 /// The gauge behind [`Ack::cert_expiry`] is shared by the whole process.
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// A data plane of the fixture's Gateway.
+pub(super) fn node() -> NodeIdentity {
+    NodeIdentity {
+        node_id: NODE.into(),
+        gateway_namespace: "infra".into(),
+        gateway_name: "gw".into(),
+    }
+}
+
+/// An authorization server that allows every request, and its calls.
+pub(super) async fn allow_all() -> (SocketAddr, Arc<AtomicUsize>) {
+    let allow = |_| {
+        let allowed = Ok(tonic::Response::new(ok_response(OkHttpResponse::default())));
+        Box::pin(std::future::ready(allowed)) as _
+    };
+    spawn_auth_grpc(Arc::new(allow)).await
+}
+
 /// What the data plane has installed when its report arrives.
-struct Ack {
+pub(super) struct Ack {
     fingerprint: u64,
     /// What the port presents for `localhost`.
-    leaf: CertificateDer<'static>,
+    pub(super) leaf: CertificateDer<'static>,
     /// Zero as long as no listener certificate is installed.
     cert_expiry: f64,
 }
@@ -52,7 +71,6 @@ struct Controller {
     state: Arc<ProxyState>,
     metrics: Arc<ProxyMetrics>,
     port: u16,
-    trust: Arc<rustls::ClientConfig>,
     acks: Arc<Mutex<Vec<Ack>>>,
 }
 
@@ -75,7 +93,7 @@ impl ConfigDistribution for Controller {
         let installed = installed.expect("the port has a TLS configuration at the ACK");
         let ack = Ack {
             fingerprint: request.get_ref().fingerprint,
-            leaf: presented(installed, &self.trust).await,
+            leaf: presented(installed).await,
             cert_expiry: self.metrics.tls_cert_expiry_seconds.get(),
         };
         self.acks.lock().unwrap().push(ack);
@@ -83,19 +101,64 @@ impl ConfigDistribution for Controller {
     }
 }
 
+/// Accepts every certificate, also the ones that webpki cannot read.
+#[derive(Debug)]
+struct AnyCertificate;
+
+impl ServerCertVerifier for AnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 /// The leaf that `server` presents in a handshake in memory.
-async fn presented(
-    server: Arc<rustls::ServerConfig>,
-    trust: &Arc<rustls::ClientConfig>,
-) -> CertificateDer<'static> {
+async fn presented(server: Arc<rustls::ServerConfig>) -> CertificateDer<'static> {
     let (near, far) = tokio::io::duplex(1 << 14);
     let name = ServerName::try_from(HOST).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let client = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCertificate))
+        .with_no_client_auth();
     let (accepted, connected) = tokio::join!(
         tokio_rustls::TlsAcceptor::from(server).accept(far),
-        tokio_rustls::TlsConnector::from(Arc::clone(trust)).connect(name, near),
+        tokio_rustls::TlsConnector::from(Arc::new(client)).connect(name, near),
     );
     accepted.expect("the port accepts a handshake");
-    leaf(&connected.expect("the client trusts every certificate"))
+    leaf(&connected.expect("the client accepts every certificate"))
 }
 
 /// The certificate of a full handshake.
@@ -107,25 +170,30 @@ fn leaf<S>(tls: &TlsStream<S>) -> CertificateDer<'static> {
 
 /// A data plane with its controller, and the backend and authorization server
 /// that the fixture's Services point to.
-struct Pod {
-    fixture: Fixture,
-    proxy: Proxy,
+pub(super) struct Pod {
+    pub(super) fixture: Fixture,
+    pub(super) proxy: Proxy,
     configs: watch::Sender<CompiledConfig>,
     version: u64,
     store: Arc<ConfigStore>,
     acks: Arc<Mutex<Vec<Ack>>>,
     /// Trusts C, D and the bootstrap certificate.
     trust: Arc<rustls::ClientConfig>,
-    auth: SocketAddr,
+    pub(super) auth: SocketAddr,
     /// Requests that reached the authorization server and the backend.
-    calls: [Arc<AtomicUsize>; 2],
+    pub(super) calls: [Arc<AtomicUsize>; 2],
 }
 
 impl Pod {
     /// Run `steps` on a cold pod that is connected to its controller.
     async fn run(owner: Owner, steps: impl AsyncFnOnce(&mut Self)) {
+        Self::run_with(owner, server_cert(HOST), steps).await;
+    }
+
+    /// The same with `c` as the certificate C.
+    pub(super) async fn run_with(owner: Owner, c: Issued, steps: impl AsyncFnOnce(&mut Self)) {
         let _alone = ONE_AT_A_TIME.lock().await;
-        let (c, d) = (server_cert(HOST), server_cert(HOST));
+        let d = server_cert(HOST);
         let proxy = Proxy::start().await;
         let trust = client(&[&c.ca, &d.ca, &proxy.bootstrap_cert], None);
         // Every handshake has to present a certificate.
@@ -140,11 +208,7 @@ impl Pod {
         let fixture = Fixture::new(owner, port, pair(c), pair(d));
         let (app, app_calls) = backend("app").await;
         fixture.route_to(app);
-        let allow = |_| {
-            let allowed = Ok(tonic::Response::new(ok_response(OkHttpResponse::default())));
-            Box::pin(std::future::ready(allowed)) as _
-        };
-        let (auth, auth_calls) = spawn_auth_grpc(Arc::new(allow)).await;
+        let (auth, auth_calls) = allow_all().await;
 
         let (configs, _) = watch::channel(CompiledConfig::default());
         let store = Arc::new(ConfigStore::new());
@@ -158,7 +222,6 @@ impl Pod {
             state: Arc::clone(&proxy.state),
             metrics: Arc::clone(&metrics),
             port,
-            trust: Arc::clone(&trust),
             acks: Arc::clone(&acks),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -169,11 +232,7 @@ impl Pod {
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         );
 
-        let node = NodeIdentity {
-            node_id: NODE.into(),
-            gateway_namespace: "infra".into(),
-            gateway_name: "gw".into(),
-        };
+        let node = node();
         let state = Arc::clone(&proxy.state);
         let readiness = Readiness::new(0);
         let endpoint = || {
@@ -200,13 +259,13 @@ impl Pod {
     }
 
     /// The full config that the controller compiles now.
-    fn compiled(&self) -> CompiledConfig {
+    pub(super) fn compiled(&self) -> CompiledConfig {
         let [full, _] = self.fixture.outputs();
         full
     }
 
     /// Publish `config` and return what is installed at the ACK of its slice.
-    async fn deliver(&mut self, config: CompiledConfig) -> Ack {
+    pub(super) async fn deliver(&mut self, config: CompiledConfig) -> Ack {
         self.version += 1;
         let fingerprint = scope_config(&config, "infra", "gw").fingerprint;
         self.configs.send_replace(CompiledConfig {
