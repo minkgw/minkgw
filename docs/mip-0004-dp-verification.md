@@ -389,7 +389,7 @@ Use one HTTP/1 endpoint, `max_retries = 1`, `retry_codes = [503]` and a deadline
 
 #### Mirror payloads
 
-Require a sampled mirror to carry the same body bytes as the primary. Today `fire_mirrors` passes headers alone and the [mirror writer](../crates/minkgw-dataplane-core/src/router.rs) can forward `Content-Length` without the payload. Keep the selection and auth checkpoints. Hand off one mirror per selected target before the first primary attempt, then let the adapter feed the body once, even on a primary retry. Share buffered bytes or copy streaming chunks through a bounded queue. A stalled mirror must never stall the primary. Cancel the mirror on overflow and record the failure.
+Require a sampled mirror to carry the same body bytes as the primary. Before Phase 3, `fire_mirrors` passed headers alone and the mirror writer could forward `Content-Length` without the payload. Keep the selection and auth checkpoints. Hand off one mirror per selected target before the first primary attempt, then let the adapter feed the body once, even on a primary retry. Share buffered bytes or copy streaming chunks through a bounded queue. A stalled mirror must never stall the primary. Cancel the mirror on overflow and record the failure.
 
 Use a healthy mirror and 100% sampling. Send a five-byte POST, then repeat with a chunked body. Test immediate selection and selection after route auth. At both peers, parse the wire framing and compare the complete decoded payload with the fixture. Check the length when present, the terminating chunk for chunked encoding and any promised trailers. Fail on a missing request or premature EOF even when dispatch was recorded. Keep the denied case at zero sends.
 
@@ -409,7 +409,7 @@ For scripted I/O, use a current-thread runtime with `start_paused = true`. Tokio
 
 #### Selection inputs
 
-The adapter builds core as a regular dependency, so it cannot use the [router's test-only `reset_weight_counter`](../crates/minkgw-dataplane-core/src/router.rs). Expose public generic variants of `plan_request_with_listener` and `fire_mirrors` in the normal core build. Keep the existing functions as wrappers. Pass one mutable choice provider from the adapter's request handler through planning and forwarding. Use it for weighted selection, immediate mirrors in the planner and deferred mirrors in `forward_inner` after route auth allows.
+The adapter builds core as a regular dependency, so it cannot use the [router's test-only `reset_weight_counter`](../crates/minkgw-dataplane-core/src/router.rs). Expose public generic variants of `plan_request_with_listener` and [`select_mirrors`](../crates/minkgw-dataplane-core/src/mirror.rs) in the normal core build. Keep the existing functions as wrappers. Pass one mutable choice provider from the adapter's request handler through planning and forwarding. Use it for weighted selection, immediate mirrors in the planner and deferred mirrors in `forward_inner` after route auth allows.
 
 The production provider returns the worker's current counter before a wrapping increment and draws random rolls on demand. Core still computes the weighted interval and calls `should_mirror_with_roll` for fractional samples. Consume no counter value for empty or zero-total lists and no roll for deterministic sampling. The adapter fixture supplies scripted positions and rolls at these same call sites. Include the script cursors in the state key and reject unexpected draws. Record dispatches before spawning mirror tasks.
 

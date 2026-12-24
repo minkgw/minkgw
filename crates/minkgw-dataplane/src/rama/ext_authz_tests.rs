@@ -77,7 +77,7 @@ impl Authorization for MockAuthorization {
     }
 }
 
-async fn spawn_auth_grpc(handler: AuthHandler) -> (SocketAddr, Arc<AtomicUsize>) {
+pub(super) async fn spawn_auth_grpc(handler: AuthHandler) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -171,7 +171,7 @@ async fn spawn_upstream_backend() -> (
 }
 
 #[allow(deprecated)]
-fn envoy_hv(key: &str, value: &str, append: Option<bool>) -> HeaderValueOption {
+pub(super) fn envoy_hv(key: &str, value: &str, append: Option<bool>) -> HeaderValueOption {
     HeaderValueOption {
         header: Some(EnvoyHeaderValue {
             key: key.to_string(),
@@ -198,7 +198,7 @@ fn envoy_hv_action(key: &str, value: &str, action: HeaderAppendAction) -> Header
     }
 }
 
-fn ok_response(ok: OkHttpResponse) -> CheckResponse {
+pub(super) fn ok_response(ok: OkHttpResponse) -> CheckResponse {
     CheckResponse {
         status: Some(RpcStatus {
             code: 0,
@@ -209,7 +209,7 @@ fn ok_response(ok: OkHttpResponse) -> CheckResponse {
     }
 }
 
-fn denied_response(
+pub(super) fn denied_response(
     rpc_code: i32,
     http_status: u16,
     headers: Vec<HeaderValueOption>,
@@ -231,7 +231,7 @@ fn denied_response(
     }
 }
 
-fn base_route(ns: &str, svc: &str, port: u16) -> PathRoute {
+pub(super) fn base_route(ns: &str, svc: &str, port: u16) -> PathRoute {
     PathRoute {
         path: Arc::from("/"),
         match_type: PathMatchType::Prefix,
@@ -268,7 +268,12 @@ fn base_route(ns: &str, svc: &str, port: u16) -> PathRoute {
     }
 }
 
-fn grpc_filter(ns: &str, name: &str, port: u16, forward_body_max_size: u32) -> ExternalAuthFilter {
+pub(super) fn grpc_filter(
+    ns: &str,
+    name: &str,
+    port: u16,
+    forward_body_max_size: u32,
+) -> ExternalAuthFilter {
     ExternalAuthFilter {
         protocol: Arc::from("GRPC"),
         service_namespace: Arc::from(ns),
@@ -281,7 +286,7 @@ fn grpc_filter(ns: &str, name: &str, port: u16, forward_body_max_size: u32) -> E
     }
 }
 
-fn proxy_with_snapshot(snap: ProxySnapshot) -> ProxyService {
+pub(super) fn proxy_with_snapshot(snap: ProxySnapshot) -> ProxyService {
     let slot = SnapshotSlot::default();
     slot.store(Arc::new(snap));
     ProxyService::new(

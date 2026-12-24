@@ -1,19 +1,22 @@
-//! Bounded model check of the dataplane's listener manager, config receiver
-//! and startup gate (MIP-0004 §2 to §4.1).
+//! Bounded model check of the dataplane's listener manager, config receiver,
+//! startup gate and request mirrors (MIP-0004 §2 to §4.1 and §4.3).
 //!
 //! [`explore`] searches every order of a bounded set of events. [`world`]
 //! drives the production [`ListenerManager::tick`] with scripted sockets.
 //! [`startup`] adds the production [`receive_configs`] loop over a scripted
-//! controller, and the production [`StartupGate`]. [`verdict`] then checks that,
+//! controller, and the production [`StartupGate`]. [`mirror`] runs mirrors
+//! between a scripted client and target. [`verdict`] then checks that,
 //! from every reachable state, the listeners settle on the wanted sockets once
-//! the events stop. [`scenarios`] and [`startup_scenarios`] hold the named
-//! worlds.
+//! the events stop. [`scenarios`], [`startup_scenarios`] and
+//! [`mirror_scenarios`] hold the named worlds.
 //!
 //! [`ListenerManager::tick`]: crate::listener_manager::ListenerManager::tick
 //! [`receive_configs`]: crate::config_receiver::receive_configs
 //! [`StartupGate`]: crate::bootstrap::StartupGate
 
 mod explore;
+mod mirror;
+mod mirror_scenarios;
 mod run;
 mod scenarios;
 mod startup;
@@ -83,6 +86,21 @@ pub(crate) enum Mutation {
     GateChecksDeadlineFirst,
     /// Never give up on the first config.
     GateNeverExpires,
+    /// Select mirrors although route auth has not allowed the request yet.
+    MirrorBeforeAuth,
+    /// Announce a body to the mirror without sending it, as before §4.3.
+    MirrorHeadersOnly,
+    /// Leave out the parts a full queue has no room for.
+    SkipOverflowingPart,
+    /// Queue without a limit.
+    UnboundedMirrorQueue,
+    /// Let a stalled mirror hold its slot for ever.
+    MirrorWaitsForever,
+    /// End the mirrored body normally although the client gave up.
+    EndAbortedMirror,
+    DropMirrorTrailers,
+    /// Do not count mirrors that failed.
+    HideMirrorFailure,
 }
 
 thread_local! {
@@ -108,14 +126,21 @@ impl Mutation {
 
     /// Run `f` with this fault active on the current thread.
     fn during<T>(self, f: impl FnOnce() -> T) -> T {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                ACTIVE.set(None);
-            }
-        }
-        ACTIVE.set(Some(self));
-        let _reset = Reset;
+        let _active = self.activate();
         f()
+    }
+
+    /// Keep this fault active on the current thread until the guard is dropped.
+    pub(crate) fn activate(self) -> Active {
+        ACTIVE.set(Some(self));
+        Active
+    }
+}
+
+pub(crate) struct Active;
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        ACTIVE.set(None);
     }
 }
