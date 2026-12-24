@@ -1,9 +1,5 @@
 # Project Instructions
 
-## Project Memory (Grimoire)
-
-Prior context lives in Grimoire under the root doc **minkgw** (formerly Portus). Use `mcp__grimoire__search` and `read_doc` before re-deriving anything from the repo, and update the relevant doc when a feature lands or a decision is locked.
-
 ## What This Project Is
 
 minkgw is a minimalist **Kubernetes Gateway API implementation** in Rust; the data plane serves traffic on the [Rama](https://github.com/plabayo/rama) network stack. It consists of:
@@ -28,116 +24,108 @@ Write **pure, clean, safe, and performant** Rust:
 - **No dead code** — remove unused imports, functions, and variables. Don't leave commented-out code.
 - **Consistent error messages** — error messages should describe what failed and include relevant context (host, port, service name, etc.).
 
-## Zero Regressions Policy
+## Testing
 
-**Every bug found and every fix made MUST have a corresponding unit test.** We do not break things that were previously working. Before merging any change:
+**Zero regressions, test-first.** Every bug fix starts with a test that reproduces it: it must fail before the fix and pass after. Every feature gets tests for the happy path, edge cases and interaction with existing features. A security hardening change that could affect routing, compilation or config application needs a test that exercises the conformance-critical path with the change active.
 
-1. **Run the full test suite** (`cargo test --workspace -- --test-threads=1 -q`) and verify zero failures.
-2. **For every bug fix**, write a test that reproduces the bug FIRST, then fix it. The test must fail before the fix and pass after.
-3. **For every new feature**, write tests that cover the happy path, edge cases, and interaction with existing features.
-4. **Before deploying to the cluster**, all unit tests must pass. Conformance tests confirm what unit tests already verified — they should never be the place where you discover regressions.
-5. **If a security hardening change could affect routing, compilation, or config application**, write a regression test that exercises the conformance-critical path with that change active.
+### Process for Every Conformance Feature
 
-## Test-Driven Development (TDD)
-
-**Always write tests before or alongside implementation.** Never submit code without tests.
-
-### The Process for Every Conformance Feature
-
-Before writing ANY implementation code:
-
-1. **Read the upstream conformance test YAML** — understand exactly what Gateway, Routes, and backends the test creates, and what request/response expectations it checks. The conformance suite IS the spec.
-2. **Think through the full pipeline impact** — trace the data from CRD → reconciler → ConfigStore → compiler → proto → config_receiver → router. Ask: "what else could this change affect?" Look for shared code paths, keying logic, wildcard handling, fallback chains.
-3. **Write unit tests at each pipeline stage FIRST** — before fixing or implementing anything. These tests should encode the conformance test's expectations at the compiler, config_receiver, router, and E2E levels.
-4. **Run the tests** — let failures pinpoint which stage has the bug or missing feature.
-5. **Fix what the tests reveal**, then re-run the full suite.
-6. **Think about regressions** — after fixing, ask: "what existing behavior depends on the code I just changed?" Write additional tests for those cases. The wildcard+port regression taught us this lesson.
-7. **Only deploy to the cluster once all unit tests pass** — conformance tests should be confirmation, not discovery. We should be confident before deploying.
-
-### Pipeline-Stage Testing
-
-For any feature or bug that touches the data pipeline, write tests at **each stage** the data flows through:
-
-1. **Compiler tests** (`compiler.rs`) — Verify that `compile_config` produces correct `RouteConfig` fields from `ConfigStore` state. Test hostname intersection, listener port resolution, filter compilation, etc.
-2. **Config receiver tests** (`config_receiver.rs`) — Verify that `build_route_map_from_proto` correctly groups, keys, and sorts routes. Test port-specific keying, wildcard handling, protocol parsing, etc.
-3. **Router tests** (`router.rs`) — Verify that `HostRoutes::match_request` correctly matches requests against compiled routes. Test path matching, header matching, method matching, fallback behavior, etc.
-4. **Conformance E2E tests** (`conformance_tests.rs`) — Full pipeline tests that populate a `ConfigStore` with the same state the reconcilers would produce from conformance test YAML, compile it, and verify matching using the inline dataplane-equivalent helpers (`match_request` / `match_request_on_port`).
+1. **Read the upstream conformance test** (Go code and YAML): the Gateway, Routes and backends it creates and the requests/responses it expects. The conformance suite IS the spec.
+2. **Trace the pipeline impact** from CRD to router. Look for shared code paths, keying logic, wildcard handling and fallback chains.
+3. **Write unit tests at each stage the data flows through, before the implementation**:
+   - **Compiler** (`crates/minkgw-controller/src/compiler.rs`): `compile_config` produces the right `RouteConfig` fields from `ConfigStore` state (hostname intersection, listener port resolution, filters).
+   - **Config receiver** (`crates/minkgw-dataplane-core/src/config_receiver.rs`): `build_route_map_from_proto` groups, keys and sorts routes (port-specific keying, wildcards, protocols).
+   - **Router** (`crates/minkgw-dataplane-core/src/router.rs`): `HostRoutes::match_request` matches paths, headers, methods and fallbacks.
+   - **Conformance E2E** (`crates/minkgw-controller/src/conformance_tests.rs`): populate a `ConfigStore` as the reconcilers would from the test YAML, compile it, and verify with the `match_request` / `match_request_on_port` helpers.
+4. **Let the failures pinpoint the stage**, fix it, then re-run the full suite.
+5. **Ask what else depends on the changed code** and test those cases too (the wildcard+port regression taught us this).
+6. **Deploy to the cluster only once all unit tests pass.** Conformance is confirmation, not discovery.
 
 ### Test Patterns
 
-- **Use existing test helpers** — `make_listener`, `make_listener_on_port`, `make_parent_ref`, `make_parent_ref_with_port`, `make_http_route`, `empty_store`, `setup_gateway_with_listeners`, etc. Add new helpers when a pattern repeats.
-- **Test positive AND negative cases** — every test should verify what matches AND what should NOT match.
-- **Name tests descriptively** — `test_compile_listener_port_matching_no_cross_contamination` is better than `test_port_matching_3`.
-- **Use `..Default::default()`** for proto/struct fields you don't care about in a test, but be aware this is also where bugs hide (missing field = silent default).
-- **Always push coverage higher** — unit tests are faster than conformance tests. Every round of work should leave more pipeline stages covered.
+- **Use the existing helpers** (`make_listener`, `make_listener_on_port`, `make_parent_ref`, `make_parent_ref_with_port`, `make_http_route`, `empty_store`, `setup_gateway_with_listeners`, ...). Add one when a pattern repeats.
+- **Test what matches AND what must not.**
+- **Name tests descriptively**: `test_compile_listener_port_matching_no_cross_contamination`, not `test_port_matching_3`.
+- **`..Default::default()`** is fine for fields a test doesn't care about, but it is also where bugs hide (missing field = silent default).
 
-### Debugging with Tests
-
-When a test failure is surprising:
-
-1. Add targeted `#[cfg(test)] eprintln!("DBG ...")` output to trace values through the pipeline.
-2. Run the single failing test with `--nocapture` to see the output.
-3. Narrow down which stage corrupts/drops the value.
-4. Fix the bug, remove all debug output, re-run the full suite.
-
-## Running Tests
+### Running Tests
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo test --workspace -- --test-threads=1 -q
+cargo clippy --workspace --all-targets -- -D warnings   # CI enforces this
 ```
 
-Run a single test with output:
+A single test with output (temporary `eprintln!("DBG ...")` traces help find the stage that drops a value; remove them afterwards):
 ```bash
 cargo test -p minkgw-controller -- test_name --nocapture
 ```
 
 ## Build & Deploy (Conformance Testing)
 
-**Disk first.** A full disk has corrupted Docker's store and the k3s datastore four times (each time the k3d cluster had to be recreated). Every image build/import target runs `make disk-check` and refuses below 20 GiB free; when it refuses, run `make disk-prune` (drops our stale image tags on the host and inside the k3d node, dangling images, BuildKit records unused for 3 days; keeps the cargo/go cache mounts and every image the chart is configured to run) and `make disk-report` to see the rest. `rm -rf target` frees ~13 GB of debug artefacts at the cost of one rebuild. Never `docker builder prune` without a filter: it deletes the cache mounts and the next build is ~30 min cold.
+**Disk first.** A full disk has repeatedly corrupted Docker's store and the k3s datastore, forcing a cluster re-create. The `make` image build/import targets run `make disk-check` (20 GiB free minimum); raw `docker build` does not, so run it yourself first. When short, run `make disk-prune` (drops our stale image tags on the host and in the k3d node, dangling images and old BuildKit records; keeps the cargo/go cache mounts and the images the chart runs) and `make disk-report` to see the rest. `rm -rf target` costs one rebuild. Never `docker builder prune` without a filter: it deletes the cache mounts and the next build is ~30 min cold.
 
-**IMPORTANT: Use `.dev` Dockerfiles for fast iteration (debug profile). `helm upgrade` works (controller defaults to RollingUpdate with leader-only Service selection and Lease handoff); uninstall+install remains the clean-slate path. Delete the lease first on a fresh install.**
+The k3d cluster is `minkgw-local` (`make k3d-up`); the helm release is `minkgw` in namespace `minkgw`. gRPC mTLS stays on (the chart generates the Secret and the controller copies it into each Gateway's namespace). The controller provisions a dataplane Deployment + Service + PDB per Gateway.
 
-The k3d cluster is `minkgw-local`. The helm release is `minkgw` in namespace `minkgw`. gRPC mTLS stays on (the chart generates the Secret; the provisioner copies it per Gateway). There is one deployment model: the controller provisions a dataplane Deployment + Service + PDB per Gateway (`make deploy` uses ClusterIP Services and one replica per Gateway).
+For fast iteration use the `.dev` Dockerfiles (debug profile); `make build` builds the release ones. Give each build a new tag so that the pods roll.
+
+Your current kube context may be another cluster, and `make k3d-up` does not switch it. Run cluster commands inside the guarded subshells below: they stop at the first failure and pin `KUBECONFIG` to `minkgw-local`.
 
 ```bash
-TAG="dev-$(date +%s)"
+(
+  set -eu
+  make disk-check
+  KUBECONFIG=$(mise exec -- k3d kubeconfig write minkgw-local)
+  export KUBECONFIG
+  test -s "$KUBECONFIG"
+  make gateway-api-crds
+  TAG="dev-$(date +%s)"
 
-# Build dev images. BuildKit cache mounts keep the cargo registry and target dir
-# between builds: a code change rebuilds only the changed crates (seconds to a few
-# minutes warm; ~30 min cold). Never pass --no-cache unless the cache is suspect.
-docker build -t minkgw/controller:$TAG -f deploy/docker/Dockerfile.controller.dev .
-docker build -t minkgw/dataplane:$TAG -f deploy/docker/Dockerfile.dataplane.dev .
+  # BuildKit cache mounts keep the cargo registry and target dir: warm rebuilds take
+  # seconds to a few minutes. Never pass --no-cache unless the cache is suspect.
+  docker build -t minkgw/controller:$TAG -f deploy/docker/Dockerfile.controller.dev .
+  docker build -t minkgw/dataplane:$TAG -f deploy/docker/Dockerfile.dataplane.dev .
+  mise exec -- k3d image import minkgw/controller:$TAG minkgw/dataplane:$TAG -c minkgw-local
 
-# Import to k3d
-mise exec -- k3d image import minkgw/controller:$TAG minkgw/dataplane:$TAG -c minkgw-local
+  mise exec -- helm upgrade --install minkgw deploy/helm --namespace minkgw --create-namespace \
+    --set controller.image.repository=minkgw/controller --set controller.image.tag=$TAG --set controller.image.pullPolicy=Never \
+    --set dataplane.image.repository=minkgw/dataplane --set dataplane.image.tag=$TAG --set dataplane.image.pullPolicy=Never \
+    --set dataplane.service.type=ClusterIP --set dataplane.replicasPerGateway=1 \
+    --wait
 
-# CRITICAL: Delete stale lease and uninstall before installing.
-# Stale leases cause controller crash-loops. helm upgrade hits stale state.
-mise exec -- kubectl delete lease minkgw-controller -n minkgw 2>/dev/null
-mise exec -- helm uninstall minkgw -n minkgw 2>/dev/null
-sleep 3
+  # Controller pod 1/1 Running with ZERO restarts (dataplanes appear per Gateway)
+  mise exec -- kubectl get pods -n minkgw
+)
+```
 
-# Fresh install (chart defaults: mTLS on, images from ghcr.io; overridden to the local build here)
-mise exec -- helm install minkgw deploy/helm --namespace minkgw --create-namespace \
-  --set controller.image.repository=minkgw/controller --set controller.image.tag=$TAG --set controller.image.pullPolicy=Never \
-  --set dataplane.image.repository=minkgw/dataplane --set dataplane.image.tag=$TAG --set dataplane.image.pullPolicy=Never \
-  --set dataplane.service.type=ClusterIP --set dataplane.replicasPerGateway=1 \
-  --wait
-
-# Verify: the controller pod 1/1 Running with ZERO restarts (dataplanes appear per Gateway)
-mise exec -- kubectl get pods -n minkgw
+For a clean slate, run this before the install:
+```bash
+(
+  set -eu
+  KUBECONFIG=$(mise exec -- k3d kubeconfig write minkgw-local)
+  export KUBECONFIG
+  test -s "$KUBECONFIG"
+  mise exec -- helm uninstall minkgw -n minkgw --ignore-not-found
+  mise exec -- kubectl delete lease minkgw-controller -n minkgw --ignore-not-found
+)
 ```
 
 Conformance runs in-cluster (Gateway addresses are per-Gateway ClusterIPs the host cannot reach):
 ```bash
-make conformance-image     # build + import the runner (rebuild after editing tests/conformance/conformance_test.go)
-make conformance-run       # all five profiles (HTTP, GRPC, TLS, TCP, UDP), ~7 min (4 min of it is the suite's fixed setup); report -> tests/conformance/conformance-report.yaml
-make conformance-run CONFORMANCE_RUN='TestConformance/(GatewayFrontendClientCertificateValidation|TCPRouteWeightedRouting)$$'
+(
+  set -eu
+  KUBECONFIG=$(mise exec -- k3d kubeconfig write minkgw-local)
+  export KUBECONFIG
+  test -s "$KUBECONFIG"
+  make conformance-image     # build + import the runner (rebuild after editing tests/conformance/conformance_test.go)
+  make conformance-run       # all five profiles (HTTP, GRPC, TLS, TCP, UDP), ~7 min (4 min of it is the suite's fixed setup); report -> tests/conformance/conformance-report.yaml
+  # To run a subset, use this in place of the line above:
+  # make conformance-run CONFORMANCE_RUN='TestConformance/(GatewayFrontendClientCertificateValidation|TCPRouteWeightedRouting)$$'
+)
 ```
 Iterate on a subset, run the full suite once at the end. Never pipe `make conformance-run` through `head`: it kills the log stream but not the Job.
 
-The suite is pinned to Gateway API **v1.7.1** (experimental CRD bundle, `make gateway-api-crds`). The Go module needs Go 1.27: prefix with `GOTOOLCHAIN=auto` if `mise exec -- go version` is older.
+The suite is pinned to Gateway API **v1.7.1** (experimental CRD bundle). Run host-side `go` commands through `mise exec --`: the module needs Go 1.27.
 
 Upstream conformance test Go code and YAML manifests are at:
 `~/go/pkg/mod/sigs.k8s.io/gateway-api/conformance@v1.7.1/tests/`
