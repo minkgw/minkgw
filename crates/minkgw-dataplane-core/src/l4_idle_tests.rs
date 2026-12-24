@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -289,6 +289,10 @@ impl Clock {
     }
 }
 
+async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+    std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+}
+
 const IDLE: Duration = Duration::from_secs(10);
 const MS: Duration = Duration::from_millis(1);
 
@@ -407,6 +411,56 @@ async fn a_shutdown_that_completes_in_time_ends_the_session_cleanly() {
     client.close();
     clock.settle().await;
     assert_eq!(session.await.unwrap().unwrap(), (0, 3));
+}
+
+/// The session's task may run late, when its deadline has passed and its peer
+/// reads again. The deadline wins, and nothing more is sent.
+#[tokio::test(start_paused = true)]
+async fn an_expired_session_does_not_resume_a_blocked_write_or_shutdown() {
+    for stalls_in_shutdown in [false, true] {
+        for other_direction_active in [false, true] {
+            let (client, backend) = (Peer::open(), Peer::open());
+            client.update(|wire| {
+                wire.finishes = false;
+                wire.window = if stalls_in_shutdown { 100 } else { 2 };
+            });
+            // Half-closed, unless the client's direction is needed below.
+            if !other_direction_active {
+                client.close();
+            }
+            backend.send(b"data");
+            backend.close();
+            let ends = (client.proxy_end(), backend.proxy_end());
+            let mut copy = pin!(copy_bidirectional_idle(ends.0, ends.1, IDLE));
+            assert!(poll_once(copy.as_mut()).await.is_pending());
+            assert_eq!(client.wire().shutting_down, stalls_in_shutdown);
+            let sent = client.received();
+            assert_eq!(sent, if stalls_in_shutdown { "data" } else { "da" });
+
+            tokio::time::advance(IDLE - MS).await;
+            if other_direction_active {
+                client.send(b"more");
+                assert!(poll_once(copy.as_mut()).await.is_pending());
+                assert_eq!(backend.received(), "more");
+                // The first timer is stale now: this wake must not end it.
+                tokio::time::advance(MS).await;
+                assert!(poll_once(copy.as_mut()).await.is_pending());
+                tokio::time::advance(IDLE - MS).await;
+            } else {
+                tokio::time::advance(MS).await;
+            }
+            client.update(|wire| {
+                wire.window = usize::MAX;
+                wire.finishes = true;
+            });
+            let Poll::Ready(ended) = poll_once(copy.as_mut()).await else {
+                panic!("still open after the deadline");
+            };
+            assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert_eq!(client.received(), sent);
+            assert!(!client.wire().shut);
+        }
+    }
 }
 
 /// `L4_IDLE_TIMEOUT_SECS` may be any number.

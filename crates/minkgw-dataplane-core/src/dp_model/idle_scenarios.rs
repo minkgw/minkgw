@@ -3,7 +3,7 @@
 //! `deep_` scenarios are ignored here and run nightly in `dp-deep.yml`.
 
 use super::Mutation;
-use super::explore::Exploration;
+use super::explore::{Exploration, World};
 use super::idle::{End, IdleStep, Idling};
 use super::run::{assert_equal_futures, assert_recovers, describe, explored, progress};
 use super::verdict::Failure;
@@ -39,6 +39,25 @@ fn assert_covers_every_end(exploration: &Exploration<Idling>) {
 fn a_session_ends_exactly_when_both_directions_have_been_idle() {
     for scenario in [plain(), terminated()] {
         assert_covers_every_end(&assert_recovers(&scenario));
+    }
+}
+
+/// A peer that merely does not read is no stalled write.
+#[test]
+fn only_undelivered_bytes_count_as_a_stalled_write() {
+    use IdleStep::{Send, Tick};
+    for scenario in [plain(), terminated()] {
+        let stalls = |steps: &[IdleStep]| {
+            let mut harness = scenario.start().unwrap();
+            for step in steps {
+                Idling::apply(&mut harness, step).unwrap();
+            }
+            let key = Idling::key(&harness);
+            assert_eq!(key.ended, Some(Err(std::io::ErrorKind::TimedOut)));
+            key.is_stalled_write()
+        };
+        assert!(!stalls(&[Tick, Tick, Tick]));
+        assert!(stalls(&[Send(End::Backend), Tick, Tick, Tick]));
     }
 }
 

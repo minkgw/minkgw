@@ -455,24 +455,50 @@ mod tests {
         assert_eq!(sessions.len(), 1);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_reply_keeps_the_session_alive() {
+    /// Receive within a real time limit.
+    async fn receive(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
+        let mut buf = [0u8; 64];
+        let received = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf));
+        let (n, from) = received.await.expect("a datagram within 2s").unwrap();
+        (buf[..n].to_vec(), from)
+    }
+
+    #[tokio::test]
+    async fn a_reply_counts_as_activity() {
         let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let lbs = lbs_for(&[("b", 1, backend.local_addr().unwrap())]);
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = client.local_addr().unwrap();
+        let mut sessions = Sessions::new(Duration::from_secs(60), 1);
+        sessions
+            .forward(&socket, 1, peer, b"a", &target(&[("b", 1, 1)]), &lbs)
+            .await
+            .unwrap();
+        let (_, session) = receive(&backend).await;
+        // A mark that only the reply can replace.
+        let last_ms = &sessions.table[&peer].activity.last_ms;
+        last_ms.store(u64::MAX, Ordering::Relaxed);
+        backend.send_to(b"b", session).await.unwrap();
+        // The session records the reply before it forwards it.
+        assert_eq!(receive(&client).await.0, b"b");
+        assert!(last_ms.load(Ordering::Relaxed) <= sessions.now_ms());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recorded_activity_restarts_the_idle_timeout() {
+        let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let lbs = lbs_for(&[("b", 1, backend.local_addr().unwrap())]);
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer: SocketAddr = "127.0.0.1:40004".parse().unwrap();
         let mut sessions = Sessions::new(Duration::from_millis(50), 1);
         sessions
             .forward(&socket, 1, peer, b"a", &target(&[("b", 1, 1)]), &lbs)
             .await
             .unwrap();
-        let mut buf = [0u8; 8];
-        let (_, session) = backend.recv_from(&mut buf).await.unwrap();
         tokio::time::advance(Duration::from_millis(49)).await;
-        backend.send_to(b"b", session).await.unwrap();
-        // The session records the reply before it forwards it.
-        client.recv_from(&mut buf).await.unwrap();
+        let last_ms = &sessions.table[&peer].activity.last_ms;
+        last_ms.store(sessions.now_ms(), Ordering::Relaxed);
         tokio::time::advance(Duration::from_millis(49)).await;
         assert_eq!(sessions.reap(), 0);
         tokio::time::advance(Duration::from_millis(1)).await;
