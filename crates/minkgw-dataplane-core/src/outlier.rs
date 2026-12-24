@@ -25,6 +25,8 @@ use dashmap::DashMap;
 use std::net::SocketAddr;
 use tokio::time::Instant;
 
+#[cfg(all(test, not(coverage)))]
+use crate::dp_model::Mutation;
 use crate::pool::Pool;
 
 /// When an endpoint is ejected and for how long.
@@ -136,8 +138,13 @@ impl Outliers {
         let lb = Arc::clone(lb);
         let addr = *addr;
         tokio::spawn(async move {
-            tokio::time::sleep_until(until).await;
+            let timer = tokio::time::sleep_until(until);
+            #[cfg(all(test, not(coverage)))]
+            let timer = crate::dp_model::held_timer((Arc::as_ptr(&lb).addr(), addr, until), timer);
+            timer.await;
             lb.readmit(&addr, until);
+            #[cfg(all(test, not(coverage)))]
+            crate::dp_model::timer_done((Arc::as_ptr(&lb).addr(), addr, until));
         });
         self.prune(Instant::now());
         Some(duration)
@@ -149,6 +156,8 @@ impl Outliers {
     fn record_ejection(&self, addr: &SocketAddr, now: Instant) -> Duration {
         let mut rec = self.endpoints.entry(*addr).or_default();
         let new_outage = rec.outage_until.is_none_or(|until| until <= now);
+        #[cfg(all(test, not(coverage)))]
+        let new_outage = new_outage || Mutation::CountEveryEjection.is_active();
         if new_outage {
             rec.ejections += 1;
         }
@@ -164,6 +173,16 @@ impl Outliers {
         rec.consecutive_5xx = 0;
         rec.last_seen = now;
         duration
+    }
+
+    /// The outages of `addr` and what is left of the current one, for the
+    /// model's state key.
+    #[cfg(all(test, not(coverage)))]
+    pub(crate) fn outage(&self, addr: &SocketAddr) -> (u32, Duration) {
+        self.endpoints.get(addr).map_or_else(Default::default, |r| {
+            let left = r.outage_until.map(|end| end - Instant::now());
+            (r.ejections, left.unwrap_or_default())
+        })
     }
 
     fn prune(&self, now: Instant) {

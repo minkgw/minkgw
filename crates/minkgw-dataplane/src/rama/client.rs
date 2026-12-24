@@ -43,7 +43,12 @@ use rama::tls::rustls::client::TlsConnector;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Instant;
 
+#[cfg(all(test, not(coverage)))]
+use super::dp_model::Mutation;
 use minkgw_dataplane_core::h2::{UPSTREAM_H2_CONNECTION_WINDOW, UPSTREAM_H2_STREAM_WINDOW};
+
+#[cfg(all(test, not(coverage)))]
+pub(super) use tests::BudgetProbe;
 
 /// Idle HTTP/1 upstream connections kept per pod across all targets. At 64 KiB of read buffer each this is 64 MiB
 /// worst case, and a full budget evicts the oldest idle connection rather
@@ -284,6 +289,10 @@ impl Pool {
     /// before a connection is inserted and given back after it is removed, so
     /// the idle connections never exceed the budget.
     fn reserve(&self) -> bool {
+        #[cfg(all(test, not(coverage)))]
+        if Mutation::ReserveAfterInsert.is_active() {
+            return self.idle_total.load(Ordering::Relaxed) < MAX_IDLE_TOTAL;
+        }
         self.idle_total
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
                 (total < MAX_IDLE_TOTAL).then_some(total + 1)
@@ -320,13 +329,34 @@ impl Pool {
             evictions += 1;
             // Another worker may take the freed place first, hence the loop.
             #[cfg(all(test, not(coverage)))]
-            minkgw_model_check::race::checkpoint("evicted");
+            {
+                minkgw_model_check::race::checkpoint("evicted");
+                if Mutation::KeepEvictedPlace.is_active() {
+                    self.idle_total.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+                if Mutation::EvictOnce.is_active() {
+                    if self.reserve() {
+                        break;
+                    }
+                    return;
+                }
+            }
         }
         #[cfg(all(test, not(coverage)))]
-        minkgw_model_check::race::checkpoint("admitted");
+        {
+            minkgw_model_check::race::checkpoint("admitted");
+            if Mutation::ReserveAfterInsert.is_active() {
+                self.idle_total.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         let mut shard = self.shards.entry(target).or_default();
         if shard.len() >= MAX_IDLE_PER_TARGET {
             drop(shard);
+            #[cfg(all(test, not(coverage)))]
+            if Mutation::LeakRejectedPlace.is_active() {
+                return;
+            }
             self.idle_total.fetch_sub(1, Ordering::Relaxed);
             self.event("return_dropped_target_full");
             return;
@@ -747,6 +777,8 @@ mod tests {
     use rama::extensions::Extensions;
     use rama::http::HeaderMap;
     use rama::http::core::h2;
+    #[cfg(not(coverage))]
+    use std::collections::BTreeMap;
     use std::sync::LazyLock;
     use tokio::io::{DuplexStream, ReadBuf};
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -854,6 +886,92 @@ mod tests {
     impl Upstream {
         pub(in super::super) fn pool_probe(&self) -> PoolProbe {
             PoolProbe(Arc::clone(&self.pool))
+        }
+    }
+
+    /// An HTTP/1 pool for the model of the idle budget. All its idle
+    /// connections are one, since nothing is sent over them.
+    #[cfg(not(coverage))]
+    #[derive(Clone)]
+    pub(in super::super) struct BudgetProbe {
+        pool: Arc<Pool>,
+        conn: Arc<Conn>,
+        started: Instant,
+    }
+
+    #[cfg(not(coverage))]
+    impl BudgetProbe {
+        pub(in super::super) const BUDGET: usize = MAX_IDLE_TOTAL;
+        pub(in super::super) const PER_TARGET: usize = MAX_IDLE_PER_TARGET;
+        pub(in super::super) const EVICTIONS: usize = MAX_EVICTIONS_PER_RETURN;
+
+        /// Full targets from port 9000 on, but for `free` places of the last.
+        /// Targets with a lower port have waited longer, and the first
+        /// `expired` connections of port 9000 too long.
+        pub(in super::super) async fn filled(free: usize, expired: usize) -> Self {
+            let pool = Pool::new();
+            let (conn, started) = (conn().await, Instant::now());
+            let targets = Self::BUDGET / Self::PER_TARGET;
+            for n in 0..targets {
+                let missing = if n + 1 == targets { free } else { 0 };
+                let idle = (0..Self::PER_TARGET - missing).map(|i| Idle {
+                    conn: Arc::clone(&conn),
+                    since: if n == 0 && i < expired {
+                        started - IDLE_TIMEOUT * 2
+                    } else {
+                        started - Duration::from_secs((targets - n) as u64)
+                    },
+                });
+                pool.shards
+                    .insert(target(9000 + n as u16, 0, false), idle.collect());
+            }
+            pool.idle_total
+                .store(Self::BUDGET - free, Ordering::Relaxed);
+            Self {
+                pool: Arc::new(pool),
+                conn,
+                started,
+            }
+        }
+
+        pub(in super::super) fn put(&self, port: u16) {
+            let conn = Arc::clone(&self.conn);
+            self.pool.put(target(port, 0, false), conn);
+        }
+
+        pub(in super::super) fn take(&self, port: u16) -> bool {
+            self.pool.take(&target(port, 0, false)).is_some()
+        }
+
+        pub(in super::super) fn sweep(&self) {
+            self.pool.evict_idle_older_than(IDLE_TIMEOUT);
+        }
+
+        /// The places taken in the budget.
+        pub(in super::super) fn reserved(&self) -> usize {
+            self.pool.idle_total.load(Ordering::Relaxed)
+        }
+
+        /// The idle connections of each target by port: those that have expired,
+        /// the other ones from the start, and those returned since.
+        pub(in super::super) fn idle(&self) -> BTreeMap<u16, [usize; 3]> {
+            let count = |shard: &VecDeque<Idle>| {
+                let mut counts = [0; 3];
+                for idle in shard {
+                    let age = self.started - idle.since;
+                    let kind = match age {
+                        Duration::ZERO => 2,
+                        age if age < IDLE_TIMEOUT => 1,
+                        _ => 0,
+                    };
+                    counts[kind] += 1;
+                }
+                counts
+            };
+            let shards = self.pool.shards.iter();
+            shards
+                .map(|shard| (shard.key().addr.port(), count(&shard)))
+                .collect()
         }
     }
 
