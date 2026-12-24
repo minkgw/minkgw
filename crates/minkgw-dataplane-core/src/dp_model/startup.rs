@@ -27,6 +27,7 @@ use minkgw_types::{
     DIGEST_DEFAULT, DIGEST_NONE, ExternalAuthConfig, GatewayTlsCryptoPolicy, Listener, PathRule,
     RouteConfig, SCHEMA_VERSION, TLS1_2, TlsCryptoRuleSet,
 };
+use rustls::sign::CertifiedKey;
 use tonic::Status;
 
 use super::explore::{Inconclusive, World};
@@ -674,15 +675,16 @@ impl Drop for StartupHarness {
 }
 
 fn proxy_state() -> ProxyState {
-    static BOOTSTRAP: OnceLock<(String, String)> = OnceLock::new();
-    let (cert, key) = BOOTSTRAP
-        .get_or_init(|| generate_self_signed_cert().expect("generating a certificate succeeds"));
-    let pair = load_certified_key_from_pem(cert, key).expect("the generated pair is valid");
+    static BOOTSTRAP: OnceLock<CertifiedKey> = OnceLock::new();
+    let pair = BOOTSTRAP.get_or_init(|| {
+        let (cert, key) = generate_self_signed_cert().expect("generating a certificate succeeds");
+        load_certified_key_from_pem(&cert, &key).expect("the generated pair is valid")
+    });
     ProxyState {
         snapshot: Arc::new(ArcSwap::from_pointee(ProxySnapshot::default())),
         lbs: Arc::default(),
         l4_config: Arc::new(ArcSwap::from_pointee(L4Config::default())),
-        frontend_tls: Arc::new(PortServerConfigs::new(pair)),
+        frontend_tls: Arc::new(PortServerConfigs::new(pair.clone())),
     }
 }
 
@@ -691,6 +693,10 @@ impl World for Startup {
     type Key = StartupKey;
     type Step = StartupStep;
     type Effects = Effects;
+
+    fn inherit_fault() -> impl Fn() + Sync {
+        super::Mutation::inherit()
+    }
 
     fn name(&self) -> &'static str {
         self.name
@@ -1231,11 +1237,19 @@ impl StartupHarness {
                 std::mem::take(&mut controller.reports),
             )
         };
-        let mut expect = |what: &str, expected: String, observed: String| {
+        // Formats only what differs. This runs after every step of every replay.
+        fn expect<T: PartialEq + fmt::Debug>(
+            effects: &mut Effects,
+            what: &str,
+            expected: T,
+            observed: T,
+        ) {
             if expected != observed {
-                effects.violate(format!("{what}: expected {expected}, observed {observed}"));
+                effects.violate(format!(
+                    "{what}: expected {expected:?}, observed {observed:?}"
+                ));
             }
-        };
+        }
 
         let claims: Vec<Claim> = requests
             .iter()
@@ -1248,12 +1262,11 @@ impl StartupHarness {
                 )
             })
             .collect();
-        let expected: Vec<&Claim> = connects.then_some(&spec.claimed).into_iter().collect();
-        expect(
-            "claims on connect",
-            format!("{expected:?}"),
-            format!("{claims:?}"),
-        );
+        let expected: Vec<Claim> = connects
+            .then_some(spec.claimed.clone())
+            .into_iter()
+            .collect();
+        expect(effects, "claims on connect", expected, claims);
 
         // At the report, the TLS policy is in force and a cold gate is shut.
         let reported: Vec<_> = seen
@@ -1274,7 +1287,7 @@ impl StartupHarness {
             .map(|configured| (spec.claimed.clone(), spec.https_ports(), configured))
             .into_iter()
             .collect();
-        expect("reports", format!("{expected:?}"), format!("{reported:?}"));
+        expect(effects, "reports", expected, reported);
 
         let expected = match spec.receiver {
             Receiver::Connecting => Waits::Accept,
@@ -1282,63 +1295,55 @@ impl StartupHarness {
             Receiver::Reporting { .. } => Waits::Answer,
             Receiver::BackingOff { .. } | Receiver::Dead => Waits::Backoff,
         };
-        expect("receiver", format!("{expected:?}"), format!("{waits:?}"));
+        expect(effects, "receiver", expected, waits);
         expect(
+            effects,
             "installed config",
-            format!("{:?}", spec.installed),
-            format!("{:?}", self.installed()),
+            spec.installed,
+            self.installed(),
         );
         expect(
+            effects,
             "HTTPS ports",
-            format!("{:?}", spec.https_ports()),
-            format!("{:?}", https_ports(&self.state)),
+            spec.https_ports(),
+            https_ports(&self.state),
         );
         let readiness = &self.readiness;
         expect(
+            effects,
             "configured",
-            spec.configured.to_string(),
-            readiness
-                .config_received
-                .load(Ordering::Acquire)
-                .to_string(),
+            spec.configured,
+            readiness.config_received.load(Ordering::Acquire),
         );
         expect(
+            effects,
             "ready",
-            spec.ready(self.now, self.grace).to_string(),
-            readiness.is_ready().to_string(),
+            spec.ready(self.now, self.grace),
+            readiness.is_ready(),
         );
         expect(
+            effects,
             "last config time",
-            spec.last_config_time.to_string(),
-            readiness
-                .last_config_time
-                .load(Ordering::Acquire)
-                .to_string(),
+            spec.last_config_time,
+            readiness.last_config_time.load(Ordering::Acquire),
         );
         let since = spec.disconnected_at.map_or(0, |at| EPOCH + at / 1_000);
         expect(
+            effects,
             "disconnected since",
-            since.to_string(),
-            readiness
-                .disconnected_since
-                .load(Ordering::Acquire)
-                .to_string(),
+            since,
+            readiness.disconnected_since.load(Ordering::Acquire),
         );
         let millis = spec.disconnected_at.map_or(0, |at| self.now - at);
         expect(
+            effects,
             "disconnected milliseconds",
-            millis.to_string(),
-            (readiness.disconnected_duration_secs() * 1_000.0)
-                .round()
-                .to_string(),
+            millis,
+            (readiness.disconnected_duration_secs() * 1_000.0).round() as u64,
         );
         // No RPC shows the live identity, only what later configs do.
         let live = IDENTITY.with_borrow(|i| (i.live_fingerprint, i.live_version));
-        expect(
-            "live identity",
-            format!("{:?}", spec.live),
-            format!("{live:?}"),
-        );
+        expect(effects, "live identity", spec.live, live);
 
         effects.receiver.extend(
             requests

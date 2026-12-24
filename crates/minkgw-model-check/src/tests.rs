@@ -310,3 +310,124 @@ fn forbidden_edge_at_rest_ignores_exits_and_environment_steps_and_prefers_the_cl
     );
     assert_eq!(g.forbidden_edge_at_rest(&comps, c, &paths, |_| false), None);
 }
+
+mod search {
+    use std::cell::Cell;
+    use std::thread::ThreadId;
+
+    use crate::search::{Inconclusive, World, assert_equal_futures, explore, explore_on};
+
+    thread_local! {
+        static FAULTY: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Counts to `target` by one or two. A faulty thread reports odd numbers.
+    #[derive(Debug)]
+    struct Counting {
+        target: u32,
+        max_states: usize,
+        /// Reaching one of these ends the search.
+        broken: &'static [u32],
+    }
+
+    const TO_NINE: Counting = Counting {
+        target: 9,
+        max_states: 10,
+        broken: &[],
+    };
+
+    impl World for Counting {
+        type Harness = (u32, ThreadId);
+        type Key = u32;
+        type Step = u32;
+        type Effects = bool;
+
+        fn inherit_fault() -> impl Fn() + Sync {
+            let faulty = FAULTY.get();
+            move || FAULTY.set(faulty)
+        }
+
+        fn name(&self) -> &'static str {
+            "counting"
+        }
+
+        fn max_states(&self) -> usize {
+            self.max_states
+        }
+
+        fn bounds(&self) -> String {
+            String::new()
+        }
+
+        fn start(&self) -> Result<Self::Harness, Inconclusive> {
+            Ok((0, std::thread::current().id()))
+        }
+
+        fn key(harness: &Self::Harness) -> u32 {
+            harness.0
+        }
+
+        fn apply(harness: &mut Self::Harness, step: &u32) -> Result<bool, Inconclusive> {
+            assert_eq!(harness.1, std::thread::current().id());
+            harness.0 += step;
+            Ok(FAULTY.get() && harness.0 % 2 == 1)
+        }
+
+        fn enabled(&self, _prefix: &[u32], key: &u32) -> Result<Vec<u32>, Inconclusive> {
+            if self.broken.contains(key) {
+                return Err(Inconclusive(format!("{key} is broken")));
+            }
+            Ok((1..=2).filter(|step| key + step <= self.target).collect())
+        }
+
+        fn is_system(_step: &u32) -> bool {
+            true
+        }
+
+        fn is_timer(_step: &u32) -> bool {
+            false
+        }
+
+        fn is_good(key: &u32) -> bool {
+            *key > 0
+        }
+    }
+
+    #[test]
+    fn the_graph_does_not_depend_on_the_number_of_threads() {
+        let one = explore_on(&TO_NINE, 1).unwrap();
+        assert_eq!(one.keys, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(one.edge_count(), 17);
+        for threads in [2, 5, 64] {
+            let many = explore_on(&TO_NINE, threads).unwrap();
+            assert_eq!(many.keys, one.keys);
+            assert_eq!(many.steps, one.steps);
+            assert!(many.edges().eq(one.edges()));
+        }
+        assert_equal_futures(&TO_NINE, 5);
+    }
+
+    #[test]
+    fn search_threads_inherit_the_fault_of_the_caller() {
+        FAULTY.set(true);
+        let found = explore(&TO_NINE).unwrap();
+        FAULTY.set(false);
+        assert!(found.edges().all(|(_, _, odd, to)| *odd == (to % 2 == 1)));
+    }
+
+    #[test]
+    fn a_search_that_fails_reports_its_first_state() {
+        let failure = |world: Counting| explore_on(&world, 4).err().unwrap().0;
+        // 3 and 4 are equally deep, and 3 is found first.
+        let broken = Counting {
+            broken: &[4, 3],
+            ..TO_NINE
+        };
+        assert_eq!(failure(broken), "3 is broken");
+        let capped = Counting {
+            max_states: 9,
+            ..TO_NINE
+        };
+        assert_eq!(failure(capped), "counting needs more than 9 states");
+    }
+}

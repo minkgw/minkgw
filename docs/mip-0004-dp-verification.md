@@ -607,10 +607,8 @@ The product changes of Phases 1 to 4 have landed. Phase 5 was skipped, because n
 
 | Item | From |
 |---|---|
-| Replay the compiled slices of the certificate grant checks in Section 4.2 on a dataplane. Check the install, the ACK, the bootstrap certificate on a handshake and the HTTP 500 without calls to auth or the backend. Today these tests stop at the compiled config | Phase 2 |
 | Run the mixed-version traces of Section 4.2 against the old receiver binary. Today the tests check only the version rule on each side | Phase 2 |
 | Test handshakes and backend requests with an X.509 v1 leaf and one with a critical `certificatePolicies` extension, before and after the upgrade, as Section 4.2 asks. Today only the shared pair validation is tested with them | Phase 2 |
-| Bring the fast `dp_model` checks of both dataplane crates under the 30 s of Section 7. They take about 70 s in debug builds on 4 cores | Phases 1 to 4 |
 | Add protocol replays to the deep tier, as Section 7 asks. It runs only the `dp_model` worlds, and the replays run in the normal tests | Phase 4 |
 
 **Follow-ups**

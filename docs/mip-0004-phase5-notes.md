@@ -54,3 +54,24 @@ Checks of §4.2 that Phase 2 had left out. They found no bug:
   checks the traffic over real sockets for both inputs. With a loader that only
   decodes the PEM on the L4 path, the last two fail, as §4.2 asks. Without
   `Event::Secret` in the ListenerSet trigger, the component checks fail.
+
+## Gaps closed after the close-out
+
+- **Fast tier under 30 s (§7).** Both suites took 65 s (45.6 s and 19.3 s, debug
+  build, 4 cores) and now take 16 to 20 s, with the same states, edges, unmerged
+  keys and fault traces. The shared search expands states of equal depth on all
+  cores and merges the results in the order of the states, so the graph does not
+  depend on the threads. The startup world parses its bootstrap certificate once
+  and formats only what differs, and the L4 session world yields 4 times per
+  event instead of 16 (one is enough). On a single core the suites take about
+  45 s.
+- **Grant slices on a data plane (§4.2).** `grant_tests.rs` in `minkgw-dataplane`
+  reconciles and compiles the never granted, revoked and revoked with a secondary
+  cases for both listener owners, and streams each slice from the controller's
+  gRPC server to the real receiver and proxy. It checks the installed certificate
+  when the report arrives, the bootstrap leaf on a full handshake, and the HTTP
+  500 without a call to auth or the backend. The fixture is shared with the
+  compiler tests (`grant_fixture.rs`, feature `test-support`), so
+  `minkgw-dataplane` has the controller as a dev-dependency. No bug was found.
+  Without the grant check of the compiler, or with its last reference in place of
+  the first, the tests fail.

@@ -187,6 +187,10 @@ impl World for Returning {
     type Step = BudgetStep;
     type Effects = Seen;
 
+    fn inherit_fault() -> impl Fn() + Sync {
+        super::Mutation::inherit()
+    }
+
     fn name(&self) -> &'static str {
         self.name
     }

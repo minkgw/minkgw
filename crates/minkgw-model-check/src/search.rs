@@ -3,11 +3,19 @@
 //! A state is identified by its key and reproduced by replaying its events
 //! against a fresh harness, so no production type has to be cloneable. Every
 //! replay is compared with the key it should reach.
+//!
+//! States of equal depth are expanded on several threads, each with its own
+//! harnesses. The results are merged in the order of the states, so the graph
+//! does not depend on the number of threads or their timing.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt::{self, Debug, Display};
 use std::hash::Hash;
+use std::num::NonZero;
+use std::panic::resume_unwind;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::available_parallelism;
 
 use crate::{CheckEdge, CheckGraph, CheckNode, EdgeRef};
 
@@ -22,13 +30,16 @@ impl Display for Inconclusive {
 }
 
 /// A named scenario: production code in a harness, and the events it may see.
-pub trait World {
+pub trait World: Sync {
+    /// Stays on the thread that started it, and may use its thread-locals.
     type Harness;
-    type Key: Clone + Debug + Display + Eq + Hash;
-    type Step: Clone + Debug + Display + PartialEq;
+    type Key: Clone + Debug + Display + Eq + Hash + Send + Sync;
+    type Step: Clone + Debug + Display + PartialEq + Send + Sync;
     /// What a step was seen to do.
-    type Effects: Clone + Debug + PartialEq;
+    type Effects: Clone + Debug + PartialEq + Send;
 
+    /// Gives a search thread the deliberate fault of the calling thread.
+    fn inherit_fault() -> impl Fn() + Sync;
     fn name(&self) -> &'static str;
     /// A search that needs more states is inconclusive.
     fn max_states(&self) -> usize;
@@ -91,6 +102,43 @@ pub fn successors<W: World>(
     world.enabled(prefix, key)?.into_iter().map(run).collect()
 }
 
+/// The successors of each `(prefix, key)` in `level`, in that order, or the
+/// error of the first one that fails.
+fn expand<W: World>(
+    world: &W,
+    level: &[(Vec<W::Step>, W::Key)],
+    threads: usize,
+) -> Result<Vec<Vec<Transition<W>>>, Inconclusive> {
+    let next = AtomicUsize::new(0);
+    let inherit_fault = W::inherit_fault();
+    let work = || {
+        inherit_fault();
+        let mut done = Vec::new();
+        loop {
+            let n = next.fetch_add(1, Ordering::Relaxed);
+            let Some((prefix, key)) = level.get(n) else {
+                return done;
+            };
+            done.push((n, successors(world, prefix, key)));
+        }
+    };
+    let mut done: Vec<_> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads.min(level.len()))
+            .map(|_| scope.spawn(work))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap_or_else(|panic| resume_unwind(panic)))
+            .collect()
+    });
+    done.sort_unstable_by_key(|&(n, _)| n);
+    done.into_iter().map(|(_, found)| found).collect()
+}
+
+fn threads() -> usize {
+    available_parallelism().map_or(1, NonZero::get)
+}
+
 /// The complete reachable graph. Node `n` is in the state `keys[n]`, and
 /// `steps[n][i]` is the event of its edge `i`.
 pub struct Exploration<W: World> {
@@ -129,49 +177,58 @@ impl<W: World> Exploration<W> {
 /// Breadth-first search of the whole scenario, without reductions. Effects are
 /// recorded on every edge, including those that lead to a known state.
 pub fn explore<W: World>(world: &W) -> Result<Exploration<W>, Inconclusive> {
+    explore_on(world, threads())
+}
+
+pub(crate) fn explore_on<W: World>(
+    world: &W,
+    threads: usize,
+) -> Result<Exploration<W>, Inconclusive> {
     let initial = W::key(&world.start()?);
     let mut ids = HashMap::from([(initial.clone(), 0)]);
     let mut out = Exploration {
         graph: CheckGraph { nodes: Vec::new() },
-        keys: vec![initial],
+        keys: vec![initial.clone()],
         steps: Vec::new(),
     };
-    let mut prefixes: Vec<Vec<W::Step>> = vec![Vec::new()];
-    let mut current = 0;
-    while current < out.keys.len() {
-        // Each node is expanded once, so its prefix is not needed again.
-        let prefix = std::mem::take(&mut prefixes[current]);
-        let mut node = CheckNode::default();
-        let mut steps = Vec::new();
-        for Transition { step, effects, to } in successors(world, &prefix, &out.keys[current])? {
-            let next = out.keys.len();
-            let to = match ids.entry(to) {
-                Entry::Occupied(known) => *known.get(),
-                Entry::Vacant(new) => {
-                    if next >= world.max_states() {
-                        return Err(Inconclusive(format!(
-                            "{} needs more than {} states",
-                            world.name(),
-                            world.max_states()
-                        )));
+    let mut level = vec![(Vec::new(), initial)];
+    while !level.is_empty() {
+        let expanded = expand(world, &level, threads)?;
+        let mut deeper = Vec::new();
+        for ((prefix, _), transitions) in level.iter().zip(expanded) {
+            let mut node = CheckNode::default();
+            let mut steps = Vec::new();
+            for Transition { step, effects, to } in transitions {
+                let next = out.keys.len();
+                let to = match ids.entry(to) {
+                    Entry::Occupied(known) => *known.get(),
+                    Entry::Vacant(new) => {
+                        if next >= world.max_states() {
+                            return Err(Inconclusive(format!(
+                                "{} needs more than {} states",
+                                world.name(),
+                                world.max_states()
+                            )));
+                        }
+                        out.keys.push(new.key().clone());
+                        let path = prefix.iter().chain([&step]).cloned().collect();
+                        deeper.push((path, new.key().clone()));
+                        *new.insert(next)
                     }
-                    out.keys.push(new.key().clone());
-                    prefixes.push(prefix.iter().chain([&step]).cloned().collect());
-                    *new.insert(next)
-                }
-            };
-            node.edges.push(CheckEdge {
-                is_system: W::is_system(&step),
-                is_timer: W::is_timer(&step),
-                effect: effects,
-                label: step.to_string(),
-                to,
-            });
-            steps.push(step);
+                };
+                node.edges.push(CheckEdge {
+                    is_system: W::is_system(&step),
+                    is_timer: W::is_timer(&step),
+                    effect: effects,
+                    label: step.to_string(),
+                    to,
+                });
+                steps.push(step);
+            }
+            out.graph.nodes.push(node);
+            out.steps.push(steps);
         }
-        out.graph.nodes.push(node);
-        out.steps.push(steps);
-        current += 1;
+        level = deeper;
     }
     Ok(out)
 }
@@ -183,25 +240,30 @@ pub fn assert_equal_futures<W: World>(world: &W, depth: usize) {
     let mut futures: HashMap<W::Key, Future<W>> = HashMap::new();
     let mut revisits = 0;
     let initial = world.start().unwrap_or_else(|e| panic!("{e}"));
-    let mut open = vec![(Vec::new(), W::key(&initial))];
-    while let Some((prefix, key)) = open.pop() {
-        let future: Future<W> = successors(world, &prefix, &key)
-            .unwrap_or_else(|e| panic!("{e}"))
-            .into_iter()
-            .map(|Transition { step, effects, to }| (step, effects, to))
-            .collect();
-        if prefix.len() < depth {
-            open.extend(future.iter().map(|(step, _, to)| {
-                let next = prefix.iter().chain([step]).cloned().collect();
-                (next, to.clone())
-            }));
+    let mut level = vec![(Vec::new(), W::key(&initial))];
+    drop(initial);
+    while !level.is_empty() {
+        let expanded = expand(world, &level, threads()).unwrap_or_else(|e| panic!("{e}"));
+        let mut deeper = Vec::new();
+        for ((prefix, key), transitions) in level.into_iter().zip(expanded) {
+            let future: Future<W> = transitions
+                .into_iter()
+                .map(|Transition { step, effects, to }| (step, effects, to))
+                .collect();
+            if prefix.len() < depth {
+                deeper.extend(future.iter().map(|(step, _, to)| {
+                    let next = prefix.iter().chain([step]).cloned().collect();
+                    (next, to.clone())
+                }));
+            }
+            if let Some(known) = futures.get(&key) {
+                assert_eq!(*known, future, "after {prefix:?}");
+                revisits += 1;
+            } else {
+                futures.insert(key, future);
+            }
         }
-        if let Some(known) = futures.get(&key) {
-            assert_eq!(*known, future, "after {prefix:?}");
-            revisits += 1;
-        } else {
-            futures.insert(key, future);
-        }
+        level = deeper;
     }
     println!(
         "{} unmerged to depth {depth}: {} keys, {revisits} revisits",

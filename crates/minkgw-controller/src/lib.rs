@@ -8,6 +8,8 @@ pub(crate) mod esr_model;
 #[cfg(all(test, not(coverage)))]
 pub(crate) mod esr_replay;
 pub mod gateway_types;
+#[cfg(any(test, feature = "test-support"))]
+pub mod grant_fixture;
 pub mod grpc_server;
 pub mod health;
 pub mod leader_election;
