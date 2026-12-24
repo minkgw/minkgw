@@ -334,9 +334,14 @@ impl Readers {
     /// Continue a connection to [`MOVED`] whose role was decided by `l4`. A
     /// client without a certificate must never reach the HTTPS listener.
     fn cross_moved_port(&self, l4: &L4Config, stored: Stored) {
+        let snapshot = self.state.snapshot.load();
+        // Control: the snapshot refuses only plaintext on the moved port.
+        if self.request(&snapshot, HTTP, false) == Some("b") {
+            let over_tls = self.request(&snapshot, MOVED, true);
+            assert_eq!(over_tls, Some("b"), "TLS on HTTPS after {stored:?}");
+        }
         match port_role(l4, MOVED) {
             PortRole::Http => {
-                let snapshot = self.state.snapshot.load();
                 let served = self.request(&snapshot, MOVED, false);
                 assert_ne!(served, Some("b"), "plaintext on HTTPS after {stored:?}");
                 let refused = matches!(

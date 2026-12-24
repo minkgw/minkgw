@@ -6,7 +6,10 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use crate::metrics::{ProxyMetrics, RouteMetrics};
 use crate::plan::protocol_label;
@@ -45,6 +48,10 @@ pub struct Pool {
     /// endpoint set iterate in the same order.
     endpoints: Vec<Endpoint>,
     next: AtomicUsize,
+    /// Current ejections with their ends. Every change of an enable flag
+    /// happens under this lock; selection takes it only if it finds no ready
+    /// endpoint without it.
+    ejections: Mutex<Vec<(SocketAddr, Instant)>>,
     /// Request metrics of the requests sent here, one per backend protocol,
     /// resolved by the first request.
     metrics: [OnceLock<Arc<RouteMetrics>>; 4],
@@ -59,6 +66,7 @@ impl Pool {
         Self {
             endpoints: addrs.into_iter().map(Endpoint::new).collect(),
             next: AtomicUsize::new(0),
+            ejections: Mutex::default(),
             metrics: Default::default(),
         }
     }
@@ -100,9 +108,26 @@ impl Pool {
             return None;
         }
         let start = self.next.fetch_add(1, Ordering::Relaxed);
+        self.first_ready(start).or_else(|| {
+            // The ready endpoint can change during the scan. Under the lock the
+            // flags stand still, and at least one endpoint is ready.
+            let _still = self.lock_ejections();
+            self.first_ready(start)
+        })
+    }
+
+    fn first_ready(&self, start: usize) -> Option<SocketAddr> {
+        let n = self.endpoints.len();
         (0..n)
             .map(|i| &self.endpoints[(start + i) % n])
-            .find(|ep| ep.ready())
+            .find(|ep| {
+                let ready = ep.ready();
+                #[cfg(all(test, not(coverage)))]
+                if !ready {
+                    minkgw_model_check::race::checkpoint("skipped");
+                }
+                ready
+            })
             .map(|ep| ep.addr)
     }
 
@@ -124,16 +149,79 @@ impl Pool {
         self.endpoint(addr).is_some()
     }
 
-    /// Passive enable flag for `addr`. Returns false when `addr` is not in
-    /// the pool.
-    pub fn set_enabled(&self, addr: &SocketAddr, enabled: bool) -> bool {
-        match self.endpoint(addr) {
-            Some(ep) => {
-                ep.enabled.store(enabled, Ordering::Relaxed);
-                true
-            }
-            None => false,
+    /// True when `addr` is in the pool and another endpoint is ready: the last
+    /// ready endpoint stays, because a failing answer is still better than "no
+    /// ready endpoints".
+    pub(crate) fn can_eject(&self, addr: &SocketAddr) -> bool {
+        self.contains(addr)
+            && self
+                .endpoints
+                .iter()
+                .any(|ep| ep.addr != *addr && ep.ready())
+    }
+
+    /// Disable `addr`, unless it is already ejected or [`Self::can_eject`]
+    /// forbids it. The check and the update are one step, so concurrent
+    /// ejections cannot empty the pool. `duration` gets the start of the
+    /// ejection and says how long it lasts. Returns that and the end, at which
+    /// the caller has to [`readmit`](Self::readmit) the endpoint.
+    pub(crate) fn eject(
+        &self,
+        addr: &SocketAddr,
+        duration: impl FnOnce(Instant) -> Duration,
+    ) -> Option<(Duration, Instant)> {
+        let endpoint = self.endpoint(addr)?;
+        let mut ejections = self.lock_ejections();
+        let now = Instant::now();
+        let current = ejections.iter().position(|(ejected, _)| ejected == addr);
+        if current.is_some_and(|i| ejections[i].1 > now) || !self.can_eject(addr) {
+            return None;
         }
+        let duration = duration(now);
+        let until = now + duration;
+        match current {
+            // It has ended, but its timer has not run yet.
+            Some(i) => ejections[i].1 = until,
+            None => ejections.push((*addr, until)),
+        }
+        endpoint.enabled.store(false, Ordering::Relaxed);
+        Some((duration, until))
+    }
+
+    /// End the ejection of `addr` that lasts `until`. Does nothing if a later
+    /// one has replaced it.
+    pub(crate) fn readmit(&self, addr: &SocketAddr, until: Instant) {
+        let mut ejections = self.lock_ejections();
+        if let Some(i) = ejections.iter().position(|e| *e == (*addr, until)) {
+            ejections.swap_remove(i);
+            if let Some(endpoint) = self.endpoint(addr) {
+                endpoint.enabled.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn lock_ejections(&self) -> MutexGuard<'_, Vec<(SocketAddr, Instant)>> {
+        self.ejections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Remaining ejection time for `addr`, if it is currently out.
+    #[cfg(test)]
+    pub(crate) fn ejected_for(&self, addr: &SocketAddr) -> Option<Duration> {
+        let ejections = self.lock_ejections();
+        let (_, until) = ejections.iter().find(|(ejected, _)| ejected == addr)?;
+        until
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+    }
+
+    /// Set the enable flag of `addr`. Returns false when it is not in the pool.
+    #[cfg(test)]
+    fn set_enabled(&self, addr: &SocketAddr, enabled: bool) -> bool {
+        self.endpoint(addr)
+            .inspect(|ep| ep.enabled.store(enabled, Ordering::Relaxed))
+            .is_some()
     }
 }
 
@@ -194,5 +282,31 @@ mod tests {
         assert!(!p.set_enabled(&addr("10.9.9.9:80"), false));
         assert!(!p.contains(&addr("10.9.9.9:80")));
         assert!(p.contains(&addr("10.0.0.1:80")));
+    }
+
+    /// The selector sees A ejected. Before it looks at B, A comes back and B
+    /// is ejected, so its scan finds nothing although one was always ready.
+    #[cfg(not(coverage))]
+    #[test]
+    fn a_selection_survives_an_ejection_that_moves_during_its_scan() {
+        use minkgw_model_check::race::gate;
+        let p = pool(&["10.0.0.1:80", "10.0.0.2:80"]);
+        let [a, b] = ["10.0.0.1:80", "10.0.0.2:80"].map(addr);
+        let minute = |_| Duration::from_secs(60);
+        let (_, until) = p.eject(&a, minute).unwrap();
+        let (gate, held) = gate("skipped");
+        let picked = std::thread::scope(|s| {
+            let selector = s.spawn(|| {
+                gate.install();
+                p.select()
+            });
+            held.wait();
+            p.readmit(&a, until);
+            assert!(p.eject(&b, minute).is_some());
+            held.release();
+            selector.join().unwrap()
+        });
+        assert_eq!(picked, Some(a));
+        assert_eq!(p.next.load(Ordering::Relaxed), 1, "one position is used");
     }
 }
