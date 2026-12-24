@@ -346,6 +346,10 @@ impl World for Selecting {
     type Step = SelectionStep;
     type Effects = Effects;
 
+    fn inherit_fault() -> impl Fn() + Sync {
+        super::Mutation::inherit()
+    }
+
     fn name(&self) -> &'static str {
         self.name
     }

@@ -515,6 +515,10 @@ impl World for Mirroring {
     type Step = MirrorStep;
     type Effects = Effects;
 
+    fn inherit_fault() -> impl Fn() + Sync {
+        super::Mutation::inherit()
+    }
+
     fn name(&self) -> &'static str {
         self.name
     }
