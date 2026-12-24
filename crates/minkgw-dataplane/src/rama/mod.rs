@@ -16,6 +16,8 @@ mod proxy;
 mod reload_tests;
 #[cfg(test)]
 mod request_effects_tests;
+#[cfg(test)]
+mod reuse_tests;
 mod serve;
 mod tls;
 

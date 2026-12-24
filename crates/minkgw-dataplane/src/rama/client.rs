@@ -22,6 +22,7 @@ use std::time::Duration;
 use dashmap::DashMap;
 use log::debug;
 use prometheus::{IntCounter, IntCounterVec, Opts};
+use rama::bytes::Buf;
 use rama::error::BoxError;
 use rama::extensions::ExtensionsRef;
 use rama::http::body::{Frame, GuardedBody, SizeHint};
@@ -39,6 +40,7 @@ use rama::tcp::client::TcpStreamConnector;
 use rama::tcp::client::service::TcpConnector;
 use rama::tls::client::TlsClientConfig;
 use rama::tls::rustls::client::TlsConnector;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Instant;
 
 use minkgw_dataplane_core::h2::{UPSTREAM_H2_CONNECTION_WINDOW, UPSTREAM_H2_STREAM_WINDOW};
@@ -107,9 +109,26 @@ struct Conn {
     /// Set by the connection driver when the connection ends and by a send
     /// that failed; a broken connection is never handed out again.
     broken: Arc<AtomicBool>,
-    /// The last response was received to its end. Until then an HTTP/1
-    /// connection still carries it, so another request must not get it.
-    response_complete: AtomicBool,
+    exchange: Arc<Exchange>,
+}
+
+/// Which bodies of an HTTP/1 connection's current exchange have been carried
+/// to their end. Until both have, another request must not get the connection.
+#[derive(Default)]
+struct Exchange {
+    request: AtomicBool,
+    response: AtomicBool,
+}
+
+impl Exchange {
+    fn begin(&self) {
+        self.request.store(false, Ordering::Release);
+        self.response.store(false, Ordering::Release);
+    }
+
+    fn complete(&self) -> bool {
+        self.request.load(Ordering::Acquire) && self.response.load(Ordering::Acquire)
+    }
 }
 
 impl Conn {
@@ -123,9 +142,22 @@ impl Conn {
             }
     }
 
+    /// Whether an HTTP/1 connection can take a request now. It cannot while its
+    /// driver is still busy with the last exchange.
+    fn ready(&self) -> bool {
+        match &self.sender {
+            Sender::H1(sender) => sender.try_lock().is_ok_and(|s| s.is_ready()),
+            Sender::H2(_) => false,
+        }
+    }
+
     fn mark_broken(&self) {
         self.broken.store(true, Ordering::Relaxed);
     }
+}
+
+fn count(events: &IntCounterVec, name: &str) {
+    events.with_label_values(&[name]).inc();
 }
 
 struct Idle {
@@ -171,10 +203,11 @@ impl Pool {
     }
 
     fn event(&self, name: &str) {
-        self.events.with_label_values(&[name]).inc();
+        count(&self.events, name);
     }
 
-    /// A healthy, unexpired idle connection for `target`, if any.
+    /// A healthy, unexpired idle connection for `target` that can take a
+    /// request without waiting, if any.
     fn take(&self, target: &UpstreamTarget) -> Option<Arc<Conn>> {
         let Some(mut shard) = self.shards.get_mut(target) else {
             self.event("miss_no_shard");
@@ -186,6 +219,8 @@ impl Pool {
                 self.event("idle_expired");
             } else if idle.conn.broken() {
                 self.event("idle_broken");
+            } else if !idle.conn.ready() {
+                self.event("idle_not_ready");
             } else {
                 self.reuse.inc();
                 return Some(idle.conn);
@@ -249,10 +284,25 @@ impl Pool {
             .is_ok()
     }
 
+    /// Whether `target` has all the unexpired idle connections it may keep.
+    fn target_full(&self, target: &UpstreamTarget) -> bool {
+        self.shards.get(target).is_some_and(|shard| {
+            shard.len() >= MAX_IDLE_PER_TARGET
+                && shard
+                    .front()
+                    .is_some_and(|oldest| oldest.since.elapsed() < IDLE_TIMEOUT)
+        })
+    }
+
     /// Return a connection; when the pod's budget is full the oldest idle
     /// connection makes room, and a full target drops it.
     fn put(&self, target: UpstreamTarget, conn: Arc<Conn>) {
         while !self.reserve() {
+            // Nobody else's connection should go for one that is dropped below.
+            if self.target_full(&target) {
+                self.event("return_dropped_target_full");
+                return;
+            }
             if self.evict_idle_older_than(IDLE_TIMEOUT) == 0 && !self.evict_oldest() {
                 self.event("return_dropped_pod_full");
                 return;
@@ -281,11 +331,13 @@ impl Pool {
 
 /// A connection on loan for one request. Returns to the pool on drop, which
 /// the response body's guard delays until the body has been consumed. If the
-/// body was abandoned instead, the connection is not reused.
+/// body was abandoned, or the request's is still being sent, the connection is
+/// not reused.
 struct Lease {
     conn: Arc<Conn>,
     target: UpstreamTarget,
     pool: Arc<Pool>,
+    /// Set once an HTTP/1 response has arrived that is not an upgrade.
     reusable: AtomicBool,
 }
 
@@ -293,7 +345,7 @@ impl Drop for Lease {
     fn drop(&mut self) {
         if !self.reusable.load(Ordering::Relaxed) {
             self.pool.event("return_skipped_not_reusable");
-        } else if !self.conn.response_complete.load(Ordering::Relaxed) {
+        } else if !self.conn.exchange.complete() {
             self.pool.event("return_skipped_incomplete");
         } else if self.conn.broken() {
             self.pool.event("return_skipped_broken");
@@ -303,20 +355,39 @@ impl Drop for Lease {
     }
 }
 
-/// Marks the connection's response as complete once `inner` has ended. The
-/// server may drop a body right after its last frame, without polling it for
-/// the end.
+/// Marks one body of an [`Exchange`] as complete once `inner` has ended. An
+/// HTTP/1 connection may drop a body right after its last frame, without
+/// polling it for the end.
 struct TrackedBody<B> {
     inner: B,
-    conn: Arc<Conn>,
+    /// What is left of a body of known length. After that many bytes the client
+    /// has sent the whole request, also if `inner` does not report its end yet:
+    /// over HTTP/2 that may take another frame.
+    remaining: Option<u64>,
+    exchange: Arc<Exchange>,
+    half: fn(&Exchange) -> &AtomicBool,
 }
 
 impl<B: StreamingBody> TrackedBody<B> {
-    fn new(inner: B, conn: Arc<Conn>) -> Self {
-        if inner.is_end_stream() {
-            conn.response_complete.store(true, Ordering::Relaxed);
+    fn new(inner: B, exchange: &Arc<Exchange>, half: fn(&Exchange) -> &AtomicBool) -> Self {
+        let tracked = Self {
+            remaining: inner.size_hint().exact(),
+            inner,
+            exchange: Arc::clone(exchange),
+            half,
+        };
+        if tracked.ended() {
+            tracked.complete();
         }
-        Self { inner, conn }
+        tracked
+    }
+
+    fn ended(&self) -> bool {
+        self.remaining == Some(0) || self.inner.is_end_stream()
+    }
+
+    fn complete(&self) {
+        (self.half)(&self.exchange).store(true, Ordering::Release);
     }
 }
 
@@ -331,11 +402,16 @@ impl<B: StreamingBody + Unpin> StreamingBody for TrackedBody<B> {
         let polled = Pin::new(&mut self.inner).poll_frame(cx);
         let complete = match &polled {
             Poll::Ready(None) => true,
-            Poll::Ready(Some(Ok(frame))) => frame.is_trailers() || self.inner.is_end_stream(),
+            Poll::Ready(Some(Ok(frame))) => {
+                if let (Some(left), Some(data)) = (&mut self.remaining, frame.data_ref()) {
+                    *left = left.saturating_sub(data.remaining() as u64);
+                }
+                frame.is_trailers() || self.ended()
+            }
             Poll::Ready(Some(Err(_))) | Poll::Pending => false,
         };
         if complete {
-            self.conn.response_complete.store(true, Ordering::Relaxed);
+            self.complete();
         }
         polled
     }
@@ -347,6 +423,64 @@ impl<B: StreamingBody + Unpin> StreamingBody for TrackedBody<B> {
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
     }
+}
+
+/// Complete the HTTP handshake over `io` and spawn the driver of the
+/// connection. `events` counts how it ends.
+async fn handshake<S>(
+    io: S,
+    h2: bool,
+    exec: &Executor,
+    events: &IntCounterVec,
+) -> Result<Arc<Conn>, BoxError>
+where
+    S: AsyncRead + AsyncWrite + ExtensionsRef + Send + Unpin + 'static,
+{
+    let broken = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&broken);
+    let events = events.clone();
+    let (sender, version) = if h2 {
+        let mut builder = http2::Builder::new(exec.clone());
+        builder.set_initial_stream_window_size(UPSTREAM_H2_STREAM_WINDOW);
+        builder.set_initial_connection_window_size(UPSTREAM_H2_CONNECTION_WINDOW);
+        builder.set_max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS);
+        builder.set_keep_alive_interval(H2_KEEPALIVE);
+        let (sender, conn) = builder.handshake(io).await?;
+        exec.spawn_task(async move {
+            match conn.await {
+                Ok(()) => count(&events, "h2_conn_ended"),
+                Err(e) => {
+                    debug!("upstream h2 connection ended: {e}");
+                    count(&events, "h2_conn_error");
+                }
+            }
+            flag.store(true, Ordering::Relaxed);
+        });
+        (Sender::H2(sender), Version::HTTP_2)
+    } else {
+        let mut builder = http1::Builder::new();
+        builder.try_set_max_buf_size(H1_CLIENT_MAX_BUF)?;
+        let (sender, conn) = builder.handshake(io).await?;
+        let conn = conn.with_upgrades();
+        exec.spawn_task(async move {
+            match conn.await {
+                Ok(()) => count(&events, "h1_conn_ended"),
+                Err(e) => {
+                    debug!("upstream h1 connection ended: {e}");
+                    count(&events, "h1_conn_error");
+                }
+            }
+            flag.store(true, Ordering::Relaxed);
+        });
+        let sender = Sender::H1(tokio::sync::Mutex::new(sender));
+        (sender, Version::HTTP_11)
+    };
+    Ok(Arc::new(Conn {
+        sender,
+        version,
+        broken,
+        exchange: Arc::default(),
+    }))
 }
 
 type Dialer = TlsConnector<TcpConnector<NoDelayConnector>>;
@@ -405,57 +539,7 @@ impl Upstream {
                 });
         self.pool.event("dial");
         let EstablishedClientConnection { conn: io, .. } = self.dialer.connect(connect_req).await?;
-        let broken = Arc::new(AtomicBool::new(false));
-
-        if target.h2 {
-            let mut builder = http2::Builder::new(self.exec.clone());
-            builder.set_initial_stream_window_size(UPSTREAM_H2_STREAM_WINDOW);
-            builder.set_initial_connection_window_size(UPSTREAM_H2_CONNECTION_WINDOW);
-            builder.set_max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS);
-            builder.set_keep_alive_interval(H2_KEEPALIVE);
-            let (sender, conn) = builder.handshake(io).await?;
-            let flag = Arc::clone(&broken);
-            let pool = Arc::clone(&self.pool);
-            self.exec.spawn_task(async move {
-                match conn.await {
-                    Ok(()) => pool.event("h2_conn_ended"),
-                    Err(e) => {
-                        debug!("upstream h2 connection ended: {e}");
-                        pool.event("h2_conn_error");
-                    }
-                }
-                flag.store(true, Ordering::Relaxed);
-            });
-            Ok(Arc::new(Conn {
-                sender: Sender::H2(sender),
-                version: Version::HTTP_2,
-                broken,
-                response_complete: AtomicBool::new(false),
-            }))
-        } else {
-            let mut builder = http1::Builder::new();
-            builder.try_set_max_buf_size(H1_CLIENT_MAX_BUF)?;
-            let (sender, conn) = builder.handshake(io).await?;
-            let conn = conn.with_upgrades();
-            let flag = Arc::clone(&broken);
-            let pool = Arc::clone(&self.pool);
-            self.exec.spawn_task(async move {
-                match conn.await {
-                    Ok(()) => pool.event("h1_conn_ended"),
-                    Err(e) => {
-                        debug!("upstream h1 connection ended: {e}");
-                        pool.event("h1_conn_error");
-                    }
-                }
-                flag.store(true, Ordering::Relaxed);
-            });
-            Ok(Arc::new(Conn {
-                sender: Sender::H1(tokio::sync::Mutex::new(sender)),
-                version: Version::HTTP_11,
-                broken,
-                response_complete: AtomicBool::new(false),
-            }))
-        }
+        handshake(io, target.h2, &self.exec, &self.pool.events).await
     }
 
     /// The next connection of `target`'s full HTTP/2 set. None while the set
@@ -512,12 +596,12 @@ impl Upstream {
             Some(c) => c,
             None => self.connect(req, target).await?,
         };
-        conn.response_complete.store(false, Ordering::Relaxed);
+        conn.exchange.begin();
         Ok(Lease {
             conn,
             target,
             pool,
-            reusable: AtomicBool::new(true),
+            reusable: AtomicBool::new(false),
         })
     }
 }
@@ -536,6 +620,14 @@ impl Upstream {
 
         let sent = match &conn.sender {
             Sender::H1(sender) => {
+                let req = if req.body().is_end_stream() {
+                    conn.exchange.request.store(true, Ordering::Release);
+                    req
+                } else {
+                    req.map(|body| {
+                        Body::new(TrackedBody::new(body, &conn.exchange, |e| &e.request))
+                    })
+                };
                 let mut sender = sender.lock().await;
                 match sender.ready().await {
                     Ok(()) => sender.send_request(req).await,
@@ -559,21 +651,24 @@ impl Upstream {
             }
         };
         // An upgraded HTTP/1 connection belongs to the two byte streams now.
-        if resp.extensions().contains::<OnUpgrade>() {
-            lease.reusable.store(false, Ordering::Relaxed);
+        if matches!(conn.sender, Sender::H1(_)) && !resp.extensions().contains::<OnUpgrade>() {
+            lease.reusable.store(true, Ordering::Relaxed);
         }
-        let conn = Arc::clone(conn);
-        Ok(resp.map(|body| Body::new(GuardedBody::new(TrackedBody::new(body, conn), lease))))
+        Ok(resp.map(|body| {
+            let body = TrackedBody::new(body, &lease.conn.exchange, |e| &e.response);
+            Body::new(GuardedBody::new(body, lease))
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rama::bytes::Bytes;
     use rama::extensions::Extensions;
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
-    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+    use rama::http::HeaderMap;
+    use std::sync::LazyLock;
+    use tokio::io::{DuplexStream, ReadBuf};
 
     /// A duplex stream with extensions: what the handshakes need from IO.
     struct TestIo(DuplexStream, Extensions);
@@ -639,18 +734,46 @@ mod tests {
         h1_conn(a).await
     }
 
+    /// The production handshake and driver over `io`, ready for a request.
     async fn h1_conn(io: DuplexStream) -> Arc<Conn> {
-        let (sender, conn) = http1::Builder::new()
-            .handshake::<_, Body>(TestIo(io, Extensions::new()))
+        static EVENTS: LazyLock<IntCounterVec> = LazyLock::new(|| Pool::new().events);
+        let io = TestIo(io, Extensions::new());
+        let conn = handshake(io, false, &Executor::default(), &EVENTS)
             .await
             .unwrap();
-        tokio::spawn(conn);
-        Arc::new(Conn {
-            sender: Sender::H1(tokio::sync::Mutex::new(sender)),
-            version: Version::HTTP_11,
-            broken: Arc::new(AtomicBool::new(false)),
-            response_complete: AtomicBool::new(true),
-        })
+        let Sender::H1(sender) = &conn.sender else {
+            unreachable!("an HTTP/1 handshake")
+        };
+        sender.lock().await.ready().await.unwrap();
+        finish(&conn);
+        conn
+    }
+
+    /// Mark both bodies of the connection's exchange as complete.
+    fn finish(conn: &Conn) {
+        conn.exchange.request.store(true, Ordering::Release);
+        conn.exchange.response.store(true, Ordering::Release);
+    }
+
+    /// What a pool holds and has decided, also once its client is in use.
+    pub(in super::super) struct PoolProbe(Arc<Pool>);
+
+    impl PoolProbe {
+        /// The idle connections. The budget must agree.
+        pub(in super::super) fn idle(&self) -> usize {
+            assert_within_budget(&self.0);
+            self.0.idle_total.load(Ordering::Relaxed)
+        }
+
+        pub(in super::super) fn events(&self, name: &str) -> u64 {
+            self.0.events.with_label_values(&[name]).get()
+        }
+    }
+
+    impl Upstream {
+        pub(in super::super) fn pool_probe(&self) -> PoolProbe {
+            PoolProbe(Arc::clone(&self.pool))
+        }
     }
 
     #[tokio::test]
@@ -961,19 +1084,342 @@ mod tests {
             1,
             "a broken connection is not pooled"
         );
-        let abandoned = conn().await;
-        abandoned.response_complete.store(false, Ordering::Relaxed);
-        drop(Lease {
-            conn: abandoned,
-            target: a,
-            pool: Arc::clone(&pool),
-            reusable: AtomicBool::new(true),
+        let halves: [fn(&Exchange) -> &AtomicBool; 2] = [|e| &e.request, |e| &e.response];
+        for unfinished in halves {
+            let abandoned = conn().await;
+            unfinished(&abandoned.exchange).store(false, Ordering::Relaxed);
+            drop(Lease {
+                conn: abandoned,
+                target: a,
+                pool: Arc::clone(&pool),
+                reusable: AtomicBool::new(true),
+            });
+            assert_eq!(
+                pool.idle_total.load(Ordering::Relaxed),
+                1,
+                "a connection with an unfinished body is not pooled"
+            );
+        }
+    }
+
+    /// A return that its full target rejects must not cost another target a
+    /// connection, but one that replaces an expired connection is kept.
+    #[tokio::test]
+    async fn a_return_to_a_full_target_evicts_nobody_else() {
+        let pool = filled(MAX_IDLE_TOTAL).await;
+        let (oldest, full) = (target(9000, 0, false), target(9001, 0, false));
+        let sizes = || [oldest, full].map(|t| pool.shards.get(&t).unwrap().len());
+        pool.put(full, conn().await);
+        assert_eq!(sizes(), [MAX_IDLE_PER_TARGET; 2]);
+        assert_within_budget(&pool);
+        let events = |name| pool.events.with_label_values(&[name]).get();
+        assert_eq!(events("evicted_oldest"), 0);
+        assert_eq!(events("return_dropped_target_full"), 1);
+
+        pool.shards
+            .get_mut(&full)
+            .unwrap()
+            .front_mut()
+            .unwrap()
+            .since -= IDLE_TIMEOUT;
+        let returned = events("returned");
+        pool.put(full, conn().await);
+        assert_eq!(sizes(), [MAX_IDLE_PER_TARGET; 2]);
+        assert_within_budget(&pool);
+        assert_eq!(events("returned"), returned + 1);
+    }
+
+    /// A pooled connection that is in use, or whose driver has not finished
+    /// the last exchange, is skipped without waiting for it.
+    #[tokio::test]
+    async fn checkout_skips_connections_that_cannot_take_a_request() {
+        let pool = Pool::new();
+        let a = target(8080, 0, false);
+        let (locked, busy, good) = (conn().await, conn().await, conn().await);
+        let (Sender::H1(in_use), Sender::H1(sender)) = (&locked.sender, &busy.sender) else {
+            unreachable!()
+        };
+        let _held = in_use.lock().await;
+        // The peer never answers, so this exchange stays open.
+        let _exchange = sender
+            .lock()
+            .await
+            .send_request(get("10.0.0.1:8080".parse().unwrap()));
+        for conn in [&locked, &busy, &good, &busy] {
+            pool.put(a, Arc::clone(conn));
+        }
+        let taken = pool.take(&a).expect("one can take a request");
+        assert!(Arc::ptr_eq(&taken, &good));
+        assert_within_budget(&pool);
+        assert!(pool.take(&a).is_none());
+        assert_within_budget(&pool);
+        let events = |name| pool.events.with_label_values(&[name]).get();
+        assert_eq!(events("idle_not_ready"), 3);
+        assert_eq!(events("reuse"), 1);
+    }
+
+    /// One poll of a scripted body.
+    enum Step {
+        Data(&'static str),
+        Trailers,
+        Error,
+        Pending,
+        End,
+    }
+
+    /// Yields its steps and never reports `is_end_stream`, like a body whose
+    /// end arrives separately.
+    struct Scripted {
+        steps: VecDeque<Step>,
+        hint: SizeHint,
+    }
+
+    impl Scripted {
+        fn new(steps: impl IntoIterator<Item = Step>, hint: SizeHint) -> Self {
+            Self {
+                steps: steps.into_iter().collect(),
+                hint,
+            }
+        }
+    }
+
+    impl StreamingBody for Scripted {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
+            Poll::Ready(match self.steps.pop_front() {
+                Some(Step::Data(data)) => {
+                    Some(Ok(Frame::data(Bytes::from_static(data.as_bytes()))))
+                }
+                Some(Step::Trailers) => Some(Ok(Frame::trailers(HeaderMap::new()))),
+                Some(Step::Error) => Some(Err(std::io::ErrorKind::ConnectionReset.into())),
+                Some(Step::Pending) => return Poll::Pending,
+                Some(Step::End) => None,
+                None => panic!("polled after the script"),
+            })
+        }
+
+        fn size_hint(&self) -> SizeHint {
+            self.hint
+        }
+    }
+
+    #[test]
+    fn a_tracked_body_is_complete_with_its_last_frame() {
+        use Step::{Data, End, Error, Pending, Trailers};
+        let mut up_to_five = SizeHint::new();
+        up_to_five.set_upper(5);
+        let five = SizeHint::with_exact(5);
+        for (name, steps, hint, complete_after) in [
+            (
+                "polled to its end",
+                vec![Data("hello"), Pending, End],
+                SizeHint::new(),
+                Some(3),
+            ),
+            (
+                "trailers",
+                vec![Data("hello"), Trailers],
+                SizeHint::new(),
+                Some(2),
+            ),
+            ("known length", vec![Data("he"), Data("llo")], five, Some(2)),
+            // A limit is no length: the body may go on.
+            ("limited", vec![Data("hello"), Pending], up_to_five, None),
+            ("error", vec![Data("he"), Error], five, None),
+            ("empty", vec![], SizeHint::with_exact(0), Some(0)),
+        ] {
+            let exchange = Arc::new(Exchange::default());
+            let polls = steps.len();
+            let mut body = TrackedBody::new(Scripted::new(steps, hint), &exchange, |e| &e.request);
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            for polled in 0..=polls {
+                let complete = exchange.request.load(Ordering::Relaxed);
+                let expected = complete_after.is_some_and(|after| polled >= after);
+                assert_eq!(complete, expected, "{name} after {polled} polls");
+                if polled < polls {
+                    let _ = Pin::new(&mut body).poll_frame(&mut cx);
+                }
+            }
+            assert!(!exchange.response.load(Ordering::Relaxed), "{name}");
+        }
+    }
+
+    /// Read from `io` until `end` has arrived.
+    async fn read_until(io: &mut (impl AsyncRead + Unpin), end: &str) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut raw = Vec::new();
+        while !raw.ends_with(end.as_bytes()) {
+            raw.push(io.read_u8().await.expect("the request goes on"));
+        }
+        String::from_utf8(raw).unwrap()
+    }
+
+    /// The lease lasts as long as the response body and ends once, and only a
+    /// complete exchange returns the connection.
+    #[tokio::test]
+    async fn the_response_body_decides_when_and_whether_its_connection_returns() {
+        use rama::http::body::util::BodyExt;
+        use tokio::io::AsyncWriteExt;
+        const HEAD: &str = "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhe";
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Then {
+            End,
+            Error,
+            Drop,
+        }
+        let addr = "10.0.0.1:8080".parse().unwrap();
+        for (then, event) in [
+            (Then::End, "returned"),
+            (Then::Error, "return_skipped_incomplete"),
+            (Then::Drop, "return_skipped_incomplete"),
+        ] {
+            let upstream = Upstream::new(Executor::default());
+            let (near, mut peer) = tokio::io::duplex(4096);
+            upstream.add_idle(addr, near).await;
+            let pool = upstream.pool_probe();
+            let released = || {
+                let names = [
+                    "returned",
+                    "return_skipped_incomplete",
+                    "return_skipped_broken",
+                ];
+                names.map(|name| pool.events(name)).iter().sum::<u64>() - 1
+            };
+            // Known length, but its end comes later, as over HTTP/2.
+            let upload = Scripted::new([Step::Data("hello")], SizeHint::with_exact(5));
+            let mut request = get(addr).map(|_| Body::new(upload));
+            *request.method_mut() = rama::http::Method::POST;
+            let (sent, ()) = tokio::join!(upstream.send(request, plain(addr)), async {
+                read_until(&mut peer, "\r\n\r\nhello").await;
+                peer.write_all(HEAD.as_bytes()).await.unwrap();
+            });
+            let mut body = sent.unwrap().into_body();
+            assert_eq!(
+                body.frame().await.unwrap().unwrap().into_data().unwrap(),
+                "he"
+            );
+            assert_eq!((pool.idle(), released()), (0, 0), "{then:?}: body pending");
+            let before = pool.events(event);
+            match then {
+                Then::End => {
+                    peer.write_all(b"llo").await.unwrap();
+                    assert_eq!(body.collect().await.unwrap().to_bytes(), "llo");
+                }
+                Then::Error => {
+                    drop(peer);
+                    assert!(body.frame().await.unwrap().is_err());
+                    drop(body);
+                }
+                Then::Drop => drop(body),
+            }
+            assert_eq!(released(), 1, "{then:?}");
+            assert_eq!(pool.events(event), before + 1, "{then:?}");
+            assert_eq!(pool.idle(), usize::from(then == Then::End), "{then:?}");
+        }
+    }
+
+    /// The byte streams own the connection after an upgrade.
+    #[tokio::test]
+    async fn an_upgraded_connection_does_not_return() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let addr = "10.0.0.1:8080".parse().unwrap();
+        let upstream = Upstream::new(Executor::default());
+        let (near, mut peer) = tokio::io::duplex(4096);
+        upstream.add_idle(addr, near).await;
+        let mut request = get(addr);
+        let headers = request.headers_mut();
+        headers.insert("connection", "upgrade".parse().unwrap());
+        headers.insert("upgrade", "echo".parse().unwrap());
+        let (sent, ()) = tokio::join!(upstream.send(request, plain(addr)), async {
+            read_until(&mut peer, "\r\n\r\n").await;
+            let answer = "HTTP/1.1 101 X\r\nconnection: upgrade\r\nupgrade: echo\r\n\r\n";
+            peer.write_all(answer.as_bytes()).await.unwrap();
         });
-        assert_eq!(
-            pool.idle_total.load(Ordering::Relaxed),
-            1,
-            "a connection whose response was abandoned is not pooled"
-        );
+        let response = sent.unwrap();
+        let upgrade = rama::http::io::upgrade::handle_upgrade(&response);
+        drop(response);
+        let pool = upstream.pool_probe();
+        assert_eq!(pool.idle(), 0);
+        assert_eq!(pool.events("return_skipped_not_reusable"), 1);
+        let mut stream = upgrade.await.unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut got = [0; 4];
+        peer.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ping");
+    }
+
+    /// §5.2 "HTTP/1 abandonment and the next exchange": the request that
+    /// follows at once, before any other task runs, gets its own connection.
+    #[tokio::test]
+    async fn an_abandoned_exchange_does_not_reach_the_next_request() {
+        use rama::http::body::util::BodyExt;
+        use tokio::io::AsyncWriteExt;
+        for answered in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel();
+            let backend = tokio::spawn(async move {
+                let (mut first, _) = listener.accept().await.unwrap();
+                seen.send(read_until(&mut first, "\r\n\r\n").await).unwrap();
+                if answered {
+                    let part = b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nfirst";
+                    first.write_all(part).await.unwrap();
+                }
+                let (mut second, _) = listener.accept().await.unwrap();
+                seen.send(read_until(&mut second, "\r\n\r\n").await)
+                    .unwrap();
+                let whole = b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nsecond";
+                second.write_all(whole).await.unwrap();
+                // The abandoned connection closes without another request.
+                let mut rest = Vec::new();
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut first, &mut rest).await;
+                assert!(rest.is_empty(), "{rest:?}");
+                second
+            });
+            let upstream = Upstream::new(Executor::default());
+            let request = |path: &str| {
+                let mut request = get(addr);
+                *request.uri_mut() = format!("http://{addr}{path}").parse().unwrap();
+                request
+            };
+            let pool = upstream.pool_probe();
+            if answered {
+                let response = upstream.send(request("/1"), plain(addr)).await.unwrap();
+                let mut body = response.into_body();
+                assert_eq!(
+                    body.frame().await.unwrap().unwrap().into_data().unwrap(),
+                    "first"
+                );
+                assert!(requests.recv().await.unwrap().starts_with("GET /1 "));
+                drop(body);
+            } else {
+                tokio::select! {
+                    _ = upstream.send(request("/1"), plain(addr)) => panic!("no answer was sent"),
+                    seen = requests.recv() => assert!(seen.unwrap().starts_with("GET /1 ")),
+                }
+            }
+            assert_eq!(pool.idle(), 0);
+            assert!(pool.0.shards.is_empty(), "no entry for the abandoned one");
+
+            let response = upstream.send(request("/2"), plain(addr)).await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                "second"
+            );
+            assert_eq!(pool.events("dial"), 2);
+            let ended = tokio::time::timeout(Duration::from_secs(10), backend).await;
+            let _second = ended.expect("the abandoned connection closes").unwrap();
+            assert!(requests.recv().await.unwrap().starts_with("GET /2 "));
+            assert!(requests.recv().await.is_none(), "one follow-up request");
+            assert_eq!(pool.idle(), 1);
+        }
     }
 
     /// A plaintext HTTP/1 server that answers every request with a 1 KiB
