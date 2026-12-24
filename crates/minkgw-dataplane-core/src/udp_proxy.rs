@@ -13,6 +13,7 @@
 //! chosen backend is invalid or has no endpoints gets a session that drops its
 //! datagrams, so that share of the traffic does not move to other backends.
 
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -115,6 +116,16 @@ fn counterpart(old: &Arc<L4RouteTarget>, slot: usize, new: &Arc<L4RouteTarget>) 
     found[slot]
 }
 
+/// Whether a send failed because of the backend, not because of the datagram.
+fn unreachable(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+    )
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         if let SessionRoute::Forward { reply_pump, .. } = &self.route {
@@ -174,11 +185,16 @@ impl Sessions {
             if let SessionRoute::Forward { upstream, .. } = &session.route
                 && !session.activity.dead.load(Ordering::Relaxed)
             {
-                return upstream
-                    .send(payload)
-                    .await
-                    .map(drop)
-                    .map_err(|e| format!("send to backend for {peer} failed: {e}"));
+                match upstream.send(payload).await {
+                    Ok(_) => return Ok(()),
+                    // Usually about an earlier datagram, and reported only once:
+                    // the reply pump will not see it. This datagram was not
+                    // sent, so it goes to a new session.
+                    Err(e) if unreachable(&e) => {
+                        debug!("UDP proxy: backend for {peer} unreachable: {e}");
+                    }
+                    Err(e) => return Err(format!("send to backend for {peer} failed: {e}")),
+                }
             }
         }
 
@@ -657,6 +673,96 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert_eq!(sessions.reap(), 50);
+    }
+
+    /// §5.2: one session slot, a reload and a backend that dies.
+    #[tokio::test]
+    async fn a_live_client_keeps_its_backend_and_a_dead_one_frees_its_slot() {
+        let [old, new] = [(); 2].map(|()| std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+        let [old, new] = [old, new].map(|s| {
+            s.set_nonblocking(true).unwrap();
+            UdpSocket::from_std(s).unwrap()
+        });
+        let [to_old, to_new] = [&old, &new].map(|s| s.local_addr().unwrap());
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let clients = [(); 2].map(|()| std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+        let [first, second] = clients.each_ref().map(|c| c.local_addr().unwrap());
+        let mut sessions = Sessions::new(Duration::from_secs(60), 1);
+
+        let (cfg, lbs) = (routed(1, &[("old", 1, 1)]), lbs_for(&[("old", 1, to_old)]));
+        let sent = sessions.forward(&socket, 1, first, b"1", &cfg, &lbs).await;
+        sent.unwrap();
+        assert_eq!(receive(&old).await.0, b"1");
+
+        // The reload replaces the backend and removes the old Service.
+        let (cfg, lbs) = (routed(1, &[("new", 1, 1)]), lbs_for(&[("new", 1, to_new)]));
+        let sent = sessions.forward(&socket, 1, first, b"2", &cfg, &lbs).await;
+        sent.unwrap();
+        assert_eq!(receive(&old).await.0, b"2", "the live client stays");
+        let sent = sessions.forward(&socket, 1, second, b"3", &cfg, &lbs).await;
+        assert!(sent.unwrap_err().contains("session limit"));
+        assert_eq!(sessions.reap(), 0);
+
+        // The old backend dies, which its next datagram finds out.
+        drop(old);
+        let sent = sessions.forward(&socket, 1, first, b"4", &cfg, &lbs).await;
+        sent.unwrap();
+        let reaped = async {
+            while sessions.reap() == 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        let reaped = tokio::time::timeout(Duration::from_secs(2), reaped).await;
+        reaped.expect("the dead session is reaped");
+        assert!(sessions.is_empty());
+        let sent = sessions.forward(&socket, 1, second, b"5", &cfg, &lbs).await;
+        sent.unwrap();
+        assert_eq!(receive(&new).await.0, b"5", "the slot and the new config");
+    }
+
+    /// The kernel reports an unreachable backend once, to whichever call comes
+    /// first. If that is the send of the client's next datagram, the reply pump
+    /// never learns of it.
+    #[tokio::test]
+    async fn a_send_that_finds_the_backend_dead_replaces_the_session() {
+        let closed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to_closed = closed.local_addr().unwrap();
+        drop(closed);
+        let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer: SocketAddr = "127.0.0.1:40005".parse().unwrap();
+        let mut sessions = Sessions::new(Duration::from_secs(60), 1);
+        let cfg = routed(1, &[("b", 1, 1)]);
+        let lbs = lbs_for(&[("b", 1, to_closed)]);
+        let sent = sessions.forward(&socket, 1, peer, b"1", &cfg, &lbs).await;
+        sent.unwrap();
+        // No other task has run since, so the pump has not seen the error.
+        let lbs = lbs_for(&[("b", 1, backend.local_addr().unwrap())]);
+        let sent = sessions.forward(&socket, 1, peer, b"2", &cfg, &lbs).await;
+        sent.expect("sent to the backend's new endpoint");
+        assert_eq!(receive(&backend).await.0, b"2");
+        assert_eq!(sessions.len(), 1);
+    }
+
+    /// An error that concerns one datagram does not end the session.
+    #[tokio::test]
+    async fn a_datagram_that_is_too_large_keeps_the_session() {
+        let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let lbs = lbs_for(&[("b", 1, backend.local_addr().unwrap())]);
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer: SocketAddr = "127.0.0.1:40006".parse().unwrap();
+        let mut sessions = Sessions::new(Duration::from_secs(60), 1);
+        let cfg = routed(1, &[("b", 1, 1)]);
+        let sent = sessions.forward(&socket, 1, peer, b"1", &cfg, &lbs).await;
+        sent.unwrap();
+        let (_, from) = receive(&backend).await;
+        let huge = vec![0; DATAGRAM_MAX];
+        let sent = sessions.forward(&socket, 1, peer, &huge, &cfg, &lbs).await;
+        assert!(sent.unwrap_err().contains("send to backend"));
+        assert_eq!(sessions.reap(), 0);
+        let sent = sessions.forward(&socket, 1, peer, b"2", &cfg, &lbs).await;
+        sent.unwrap();
+        assert_eq!(receive(&backend).await, (b"2".to_vec(), from));
     }
 
     #[tokio::test]

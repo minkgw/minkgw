@@ -65,6 +65,10 @@ const H2_KEEPALIVE: Duration = Duration::from_secs(30);
 /// every stream through one socket and one driver task; a small set spreads
 /// the load the way a pool of HTTP/1 connections does.
 const H2_CONNS_PER_TARGET: usize = 32;
+/// How long an HTTP/2 target keeps its connections without a request. This is
+/// what closes them once no config names the target any more. Longer than for
+/// HTTP/1 because every request dials until the target's set is full again.
+const H2_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// How often idle connections nobody asks for any more are evicted, so a
 /// target that stopped receiving traffic does not hold the pod's idle budget.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
@@ -329,6 +333,15 @@ impl Pool {
     }
 }
 
+/// Whether a request failed only because its HTTP/2 stream was reset, by the
+/// backend or because the upload failed. The connection and its other streams
+/// go on.
+fn only_stream_reset(e: &rama::http::core::Error) -> bool {
+    std::error::Error::source(e)
+        .and_then(|cause| cause.downcast_ref::<rama::http::core::h2::Error>())
+        .is_some_and(rama::http::core::h2::Error::is_reset)
+}
+
 /// A connection on loan for one request. Returns to the pool on drop, which
 /// the response body's guard delays until the body has been consumed. If the
 /// body was abandoned, or the request's is still being sent, the connection is
@@ -339,6 +352,58 @@ struct Lease {
     pool: Arc<Pool>,
     /// Set once an HTTP/1 response has arrived that is not an upgrade.
     reusable: AtomicBool,
+}
+
+impl Lease {
+    /// Send `req` over the leased connection. The response's body holds the
+    /// lease from then on.
+    async fn send(self, mut req: Request) -> Result<Response, BoxError> {
+        let conn = &self.conn;
+        adapt_request_version(&mut req, conn.version)?;
+
+        let sent = match &conn.sender {
+            Sender::H1(sender) => {
+                let req = if req.body().is_end_stream() {
+                    conn.exchange.request.store(true, Ordering::Release);
+                    req
+                } else {
+                    req.map(|body| {
+                        Body::new(TrackedBody::new(body, &conn.exchange, |e| &e.request))
+                    })
+                };
+                let mut sender = sender.lock().await;
+                match sender.ready().await {
+                    Ok(()) => sender.send_request(req).await,
+                    Err(e) => Err(e),
+                }
+            }
+            Sender::H2(sender) => {
+                let mut sender = sender.clone();
+                match sender.ready().await {
+                    Ok(()) => sender.send_request(req).await,
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        let resp = match sent {
+            Ok(resp) => resp,
+            Err(e) => {
+                if !only_stream_reset(&e) {
+                    conn.mark_broken();
+                }
+                self.pool.event("send_failed");
+                return Err(e.into());
+            }
+        };
+        // An upgraded HTTP/1 connection belongs to the two byte streams now.
+        if matches!(conn.sender, Sender::H1(_)) && !resp.extensions().contains::<OnUpgrade>() {
+            self.reusable.store(true, Ordering::Relaxed);
+        }
+        Ok(resp.map(|body| {
+            let body = TrackedBody::new(body, &self.conn.exchange, |e| &e.response);
+            Body::new(GuardedBody::new(body, self))
+        }))
+    }
 }
 
 impl Drop for Lease {
@@ -483,6 +548,55 @@ where
     }))
 }
 
+/// The multiplexed connections of one HTTP/2 target.
+struct H2Set {
+    conns: Vec<Arc<Conn>>,
+    /// Whether a request has asked for the target since the last sweep. A flag,
+    /// so that requests need not read the clock.
+    asked: AtomicBool,
+    /// The last sweep that found `asked` set, or the creation of the set.
+    idle_since: Instant,
+}
+
+impl H2Set {
+    fn new() -> Self {
+        Self {
+            conns: Vec::new(),
+            asked: AtomicBool::new(false),
+            idle_since: Instant::now(),
+        }
+    }
+
+    fn mark_asked(&self) {
+        if !self.asked.load(Ordering::Relaxed) {
+            self.asked.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+type H2Sets = DashMap<UpstreamTarget, H2Set>;
+
+/// Drop broken connections, and those of targets without a request for
+/// [`H2_IDLE_TIMEOUT`] unless a stream uses them. Forget empty sets. The driver
+/// closes a connection when its last sender is gone.
+fn evict_unused_h2(sets: &H2Sets, events: &IntCounterVec) {
+    sets.retain(|_, set| {
+        set.conns.retain(|conn| !conn.broken());
+        if std::mem::take(set.asked.get_mut()) {
+            set.idle_since = Instant::now();
+        } else if set.idle_since.elapsed() >= H2_IDLE_TIMEOUT {
+            let before = set.conns.len();
+            // Every stream's lease holds the connection too. No new lease can
+            // appear: `sets` locks this one.
+            set.conns.retain(|conn| Arc::strong_count(conn) > 1);
+            events
+                .with_label_values(&["h2_idle_expired"])
+                .inc_by((before - set.conns.len()) as u64);
+        }
+        !set.conns.is_empty()
+    });
+}
+
 type Dialer = TlsConnector<TcpConnector<NoDelayConnector>>;
 
 pub struct Upstream {
@@ -491,7 +605,7 @@ pub struct Upstream {
     pool: Arc<Pool>,
     /// Multiplexed HTTP/2 connections per target, used round-robin. A full
     /// set is only read; it is written when it fills or loses a connection.
-    h2: DashMap<UpstreamTarget, Vec<Arc<Conn>>>,
+    h2: Arc<H2Sets>,
     h2_next: AtomicUsize,
 }
 
@@ -500,19 +614,21 @@ impl Upstream {
         let tcp = TcpConnector::new().with_connector(NoDelayConnector);
         let dialer = TlsConnector::auto(tcp).with_base_config(TlsClientConfig::default_http());
         let pool = Arc::new(Pool::new());
-        let sweeper = Arc::clone(&pool);
+        let h2 = Arc::new(H2Sets::new());
+        let (sweeper, h2_sets) = (Arc::clone(&pool), Arc::clone(&h2));
         exec.spawn_task(async move {
             let mut tick = tokio::time::interval(SWEEP_INTERVAL);
             loop {
                 tick.tick().await;
                 sweeper.evict_idle_older_than(IDLE_TIMEOUT);
+                evict_unused_h2(&h2_sets, &sweeper.events);
             }
         });
         Self {
             dialer,
             exec,
             pool,
-            h2: DashMap::new(),
+            h2,
             h2_next: AtomicUsize::new(0),
         }
     }
@@ -547,15 +663,17 @@ impl Upstream {
     /// connections and the caller dials a replacement.
     fn h2_pick(&self, target: &UpstreamTarget) -> Option<Arc<Conn>> {
         let conn = {
-            let conns = self.h2.get(target)?;
+            let set = self.h2.get(target)?;
+            set.mark_asked();
+            let conns = &set.conns;
             if conns.len() < H2_CONNS_PER_TARGET {
                 return None;
             }
             Arc::clone(&conns[self.h2_next.fetch_add(1, Ordering::Relaxed) % conns.len()])
         };
         if conn.broken() {
-            if let Some(mut conns) = self.h2.get_mut(target) {
-                conns.retain(|c| !c.broken());
+            if let Some(mut set) = self.h2.get_mut(target) {
+                set.conns.retain(|c| !c.broken());
             }
             return None;
         }
@@ -563,9 +681,10 @@ impl Upstream {
     }
 
     fn h2_add(&self, target: UpstreamTarget, conn: &Arc<Conn>) {
-        let mut conns = self.h2.entry(target).or_default();
-        if conns.len() < H2_CONNS_PER_TARGET {
-            conns.push(Arc::clone(conn));
+        let mut set = self.h2.entry(target).or_insert_with(H2Set::new);
+        set.mark_asked();
+        if set.conns.len() < H2_CONNS_PER_TARGET {
+            set.conns.push(Arc::clone(conn));
         }
     }
 
@@ -609,55 +728,8 @@ impl Upstream {
 impl Upstream {
     /// Send `req` to `target` and return its response; the connection goes
     /// back to the pool once the response body has been consumed.
-    pub async fn send(
-        &self,
-        mut req: Request,
-        target: UpstreamTarget,
-    ) -> Result<Response, BoxError> {
-        let lease = self.lease(&req, target).await?;
-        let conn = &lease.conn;
-        adapt_request_version(&mut req, conn.version)?;
-
-        let sent = match &conn.sender {
-            Sender::H1(sender) => {
-                let req = if req.body().is_end_stream() {
-                    conn.exchange.request.store(true, Ordering::Release);
-                    req
-                } else {
-                    req.map(|body| {
-                        Body::new(TrackedBody::new(body, &conn.exchange, |e| &e.request))
-                    })
-                };
-                let mut sender = sender.lock().await;
-                match sender.ready().await {
-                    Ok(()) => sender.send_request(req).await,
-                    Err(e) => Err(e),
-                }
-            }
-            Sender::H2(sender) => {
-                let mut sender = sender.clone();
-                match sender.ready().await {
-                    Ok(()) => sender.send_request(req).await,
-                    Err(e) => Err(e),
-                }
-            }
-        };
-        let resp = match sent {
-            Ok(resp) => resp,
-            Err(e) => {
-                conn.mark_broken();
-                self.pool.event("send_failed");
-                return Err(e.into());
-            }
-        };
-        // An upgraded HTTP/1 connection belongs to the two byte streams now.
-        if matches!(conn.sender, Sender::H1(_)) && !resp.extensions().contains::<OnUpgrade>() {
-            lease.reusable.store(true, Ordering::Relaxed);
-        }
-        Ok(resp.map(|body| {
-            let body = TrackedBody::new(body, &lease.conn.exchange, |e| &e.response);
-            Body::new(GuardedBody::new(body, lease))
-        }))
+    pub async fn send(&self, req: Request, target: UpstreamTarget) -> Result<Response, BoxError> {
+        self.lease(&req, target).await?.send(req).await
     }
 }
 
@@ -667,8 +739,10 @@ mod tests {
     use rama::bytes::Bytes;
     use rama::extensions::Extensions;
     use rama::http::HeaderMap;
+    use rama::http::core::h2;
     use std::sync::LazyLock;
     use tokio::io::{DuplexStream, ReadBuf};
+    use tokio::sync::mpsc::UnboundedReceiver;
 
     /// A duplex stream with extensions: what the handshakes need from IO.
     struct TestIo(DuplexStream, Extensions);
@@ -1564,6 +1638,226 @@ mod tests {
             .unwrap_or(usize::MAX / 2)
     }
 
+    /// A request the scripted HTTP/2 peer has seen, and the way to answer it.
+    type Seen = (Request<h2::RecvStream>, h2::server::SendResponse<Bytes>);
+
+    /// An HTTP/2 connection made by the production handshake, and the requests
+    /// its peer sees. The channel closes when the connection has ended.
+    async fn h2_conn(events: &IntCounterVec) -> (Arc<Conn>, UnboundedReceiver<Seen>) {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let [near, far] = [near, far].map(|io| TestIo(io, Extensions::new()));
+        let exec = Executor::default();
+        let (conn, peer) = tokio::join!(
+            handshake(near, true, &exec, events),
+            h2::server::handshake(far)
+        );
+        let mut peer = peer.unwrap();
+        let (seen, requests) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(Ok(request)) = peer.accept().await {
+                if seen.send(request).is_err() {
+                    break;
+                }
+            }
+        });
+        (conn.unwrap(), requests)
+    }
+
+    fn h2_lease(upstream: &Upstream, conn: &Arc<Conn>) -> Lease {
+        Lease {
+            conn: Arc::clone(conn),
+            target: target(8443, 0, true),
+            pool: Arc::clone(&upstream.pool),
+            reusable: AtomicBool::new(false),
+        }
+    }
+
+    fn h2_request(path: &str, body: Body) -> Request {
+        Request::builder()
+            .method("POST")
+            .uri(format!("http://10.0.0.1:8443{path}"))
+            .version(Version::HTTP_2)
+            .body(body)
+            .unwrap()
+    }
+
+    /// Never ends, like the upload of a client that has paused.
+    fn paused_upload() -> Body {
+        Body::new(Scripted::new(
+            std::iter::once(Step::Data("part")).chain((0..64).map(|_| Step::Pending)),
+            SizeHint::new(),
+        ))
+    }
+
+    async fn soon<F: Future>(what: &str, event: F) -> F::Output {
+        let limit = tokio::time::timeout(Duration::from_secs(10), event);
+        limit.await.unwrap_or_else(|_| panic!("{what} in time"))
+    }
+
+    /// Two requests share one connection. However the first one ends, the peer
+    /// sees only its stream reset, the second gets its whole response, and the
+    /// connection serves another request.
+    #[tokio::test]
+    async fn one_stream_that_ends_early_leaves_its_connection_and_sibling_alone() {
+        use rama::http::body::util::BodyExt;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Ends {
+            CancelledBeforeHeaders,
+            CancelledDuringUpload,
+            CancelledDuringDownload,
+            ResetByPeer,
+            UploadFailed,
+        }
+        let ok = || Response::builder().status(200).body(()).unwrap();
+        for ends in [
+            Ends::CancelledBeforeHeaders,
+            Ends::CancelledDuringUpload,
+            Ends::CancelledDuringDownload,
+            Ends::ResetByPeer,
+            Ends::UploadFailed,
+        ] {
+            let upstream = Upstream::new(Executor::default());
+            let (conn, mut requests) = h2_conn(&upstream.pool.events).await;
+            // The upload fails only after the peer has seen both requests.
+            let (fail, failure) = tokio::sync::oneshot::channel::<()>();
+            let upload = match ends {
+                Ends::CancelledDuringUpload => paused_upload(),
+                Ends::UploadFailed => Body::from_stream(rama::futures::stream::once(async move {
+                    let _ = failure.await;
+                    Err::<Bytes, _>(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+                })),
+                _ => Body::empty(),
+            };
+            let send = |path, body| {
+                let lease = h2_lease(&upstream, &conn);
+                tokio::spawn(lease.send(h2_request(path, body)))
+            };
+            let first = send("/first", upload);
+            let (seen, mut first_reply) = soon("the first request", requests.recv()).await.unwrap();
+            assert_eq!(seen.uri().path_or_root().as_ref(), "/first");
+            let sibling = send("/second", Body::empty());
+            let (seen, mut second_reply) = soon("the sibling", requests.recv()).await.unwrap();
+            assert_eq!(seen.uri().path_or_root().as_ref(), "/second");
+            assert_ne!(first_reply.stream_id(), second_reply.stream_id());
+
+            let mut reason = h2::Reason::CANCEL;
+            match ends {
+                Ends::CancelledBeforeHeaders | Ends::CancelledDuringUpload => {
+                    first.abort();
+                    assert!(first.await.unwrap_err().is_cancelled());
+                }
+                Ends::CancelledDuringDownload => {
+                    let mut stream = first_reply.send_response(ok(), false).unwrap();
+                    stream.send_data("part".into(), false).unwrap();
+                    let mut body = soon("the head", first).await.unwrap().unwrap().into_body();
+                    let part = body.frame().await.unwrap().unwrap();
+                    assert_eq!(part.into_data().unwrap(), "part");
+                    drop(body);
+                    let reset = std::future::poll_fn(|cx| stream.poll_reset(cx));
+                    assert_eq!(soon("the reset", reset).await.unwrap(), reason);
+                }
+                Ends::ResetByPeer => {
+                    first_reply.send_reset(h2::Reason::INTERNAL_ERROR);
+                    assert!(soon("the error", first).await.unwrap().is_err());
+                }
+                Ends::UploadFailed => {
+                    fail.send(()).unwrap();
+                    assert!(soon("the error", first).await.unwrap().is_err());
+                    reason = h2::Reason::INTERNAL_ERROR;
+                }
+            }
+            if !matches!(ends, Ends::CancelledDuringDownload | Ends::ResetByPeer) {
+                let reset = std::future::poll_fn(|cx| first_reply.poll_reset(cx));
+                let got = soon("the reset", reset).await.unwrap();
+                assert_eq!(got, reason, "{ends:?}");
+            }
+
+            let mut stream = second_reply.send_response(ok(), false).unwrap();
+            stream.send_data("sib".into(), false).unwrap();
+            stream.send_data("ling".into(), true).unwrap();
+            let body = soon("the sibling's head", sibling).await.unwrap().unwrap();
+            let body = soon("the sibling's body", body.into_body().collect()).await;
+            assert_eq!(body.unwrap().to_bytes(), "sibling", "{ends:?}");
+
+            assert!(!conn.broken(), "{ends:?}: the connection stays in use");
+            let third = send("/third", Body::empty());
+            let (_, mut reply) = soon("a third request", requests.recv()).await.unwrap();
+            reply.send_response(ok(), true).unwrap();
+            assert_eq!(
+                soon("a third response", third)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status(),
+                200
+            );
+            assert_eq!(upstream.pool_probe().events("dial"), 0);
+        }
+    }
+
+    /// A connection that has failed is not handed out again.
+    #[tokio::test]
+    async fn an_h2_connection_that_closes_during_a_request_is_broken() {
+        let upstream = Upstream::new(Executor::default());
+        let (conn, mut requests) = h2_conn(&upstream.pool.events).await;
+        let sent = tokio::spawn(h2_lease(&upstream, &conn).send(h2_request("/", Body::empty())));
+        let seen = soon("the request", requests.recv()).await.unwrap();
+        // The next request ends the peer, which drops the connection.
+        drop(requests);
+        let _next = tokio::spawn(h2_lease(&upstream, &conn).send(h2_request("/", Body::empty())));
+        assert!(soon("the error", sent).await.unwrap().is_err());
+        assert!(conn.broken());
+        drop(seen);
+    }
+
+    /// Connections nobody asks for are closed, also if no config names their
+    /// target any more, but never under a stream.
+    #[tokio::test(start_paused = true)]
+    async fn unused_h2_connections_close_once_their_streams_have_ended() {
+        let upstream = Upstream::new(Executor::default());
+        let t = target(8443, 7, true);
+        let (idle, mut idle_peer) = h2_conn(&upstream.pool.events).await;
+        let (busy, mut busy_peer) = h2_conn(&upstream.pool.events).await;
+        upstream.h2_add(t, &idle);
+        upstream.h2_add(t, &busy);
+        let stream = tokio::spawn(h2_lease(&upstream, &busy).send(h2_request("/", Body::empty())));
+        let (_, mut reply) = busy_peer.recv().await.unwrap();
+        drop((idle, busy));
+        let held = || upstream.h2.get(&t).map_or(0, |set| set.conns.len());
+
+        let almost = H2_IDLE_TIMEOUT - Duration::from_secs(1);
+        tokio::time::sleep(almost).await;
+        assert!(upstream.h2_pick(&t).is_none(), "a filling set dials");
+        tokio::time::sleep(almost).await;
+        assert_eq!(held(), 2, "a request restarts the timeout");
+        tokio::time::sleep(SWEEP_INTERVAL * 3).await;
+        assert_eq!(held(), 1);
+        assert!(idle_peer.recv().await.is_none(), "closed");
+        assert_eq!(upstream.pool_probe().events("h2_idle_expired"), 1);
+
+        let ok = Response::builder().status(200).body(()).unwrap();
+        reply.send_response(ok, true).unwrap();
+        assert_eq!(stream.await.unwrap().unwrap().status(), 200);
+        tokio::time::sleep(SWEEP_INTERVAL * 2).await;
+        assert!(busy_peer.recv().await.is_none(), "closed after its stream");
+        assert!(upstream.h2.is_empty(), "the target is forgotten");
+    }
+
+    /// A backend that went away leaves nothing behind, without a request.
+    #[tokio::test(start_paused = true)]
+    async fn the_entry_of_a_target_goes_with_its_last_h2_connection() {
+        let upstream = Upstream::new(Executor::default());
+        let t = target(8443, 0, true);
+        let (near, far) = tokio::io::duplex(4096);
+        let near = TestIo(near, Extensions::new());
+        let events = &upstream.pool.events;
+        let conn = handshake(near, true, &upstream.exec, events).await;
+        upstream.h2_add(t, &conn.unwrap());
+        drop(far);
+        tokio::time::sleep(SWEEP_INTERVAL * 2).await;
+        assert!(upstream.h2.is_empty());
+    }
+
     #[tokio::test]
     async fn a_full_h2_set_rotates_and_replaces_a_broken_connection() {
         let upstream = Upstream::new(Executor::default());
@@ -1597,7 +1891,7 @@ mod tests {
             }
         }
         assert_eq!(
-            upstream.h2.get(&t).unwrap().len(),
+            upstream.h2.get(&t).unwrap().conns.len(),
             H2_CONNS_PER_TARGET - 1,
             "the broken connection left the set"
         );
@@ -1607,7 +1901,10 @@ mod tests {
         );
         upstream.h2_add(t, &conn().await);
         assert!(upstream.h2_pick(&t).is_some());
-        assert_eq!(upstream.h2.get(&t).unwrap().len(), H2_CONNS_PER_TARGET);
+        assert_eq!(
+            upstream.h2.get(&t).unwrap().conns.len(),
+            H2_CONNS_PER_TARGET
+        );
     }
 
     #[tokio::test]
@@ -1732,14 +2029,17 @@ mod tests {
             grpc_backend,
             false,
         );
+        let (ended, mut closed) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
             loop {
                 let Ok((sock, _)) = listener.accept().await else {
                     break;
                 };
                 let svc = tls_service.clone();
+                let ended = ended.clone();
                 tokio::spawn(async move {
                     let _ = svc.serve(rama::tcp::TcpStream::new(sock)).await;
+                    let _ = ended.send(());
                 });
             }
         });
@@ -1785,6 +2085,7 @@ mod tests {
             .expect("valid CA and matching hostname must succeed over H2+TLS");
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.version(), Version::HTTP_2);
+        drop(resp);
         {
             let seen = negotiated_alpns.lock().unwrap();
             assert_eq!(
@@ -1819,6 +2120,7 @@ mod tests {
         .await
         .expect("matching SAN must succeed");
         assert_eq!(resp.status(), 200);
+        drop(resp);
         {
             let seen = negotiated_alpns.lock().unwrap();
             assert_eq!(
@@ -1841,5 +2143,26 @@ mod tests {
             .is_err(),
             "non-matching required SAN must fail TLS verification"
         );
+
+        // 5. The two verified connections close once they have been unused.
+        for _ in 0..3 {
+            soon("a refused connection closes", closed.recv()).await;
+        }
+        assert!(closed.try_recv().is_err(), "two are open");
+        upstream
+            .h2
+            .iter_mut()
+            .for_each(|mut set| set.idle_since -= H2_IDLE_TIMEOUT);
+        evict_unused_h2(&upstream.h2, &upstream.pool.events);
+        assert!(!upstream.h2.is_empty(), "requested since the last sweep");
+        upstream
+            .h2
+            .iter_mut()
+            .for_each(|mut set| set.idle_since -= H2_IDLE_TIMEOUT);
+        evict_unused_h2(&upstream.h2, &upstream.pool.events);
+        for _ in 0..2 {
+            soon("an unused connection closes", closed.recv()).await;
+        }
+        assert!(upstream.h2.is_empty());
     }
 }
