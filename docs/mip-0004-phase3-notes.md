@@ -8,7 +8,7 @@ Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
 | PR | Content |
 |---|---|
 | 3a, branch `claude/mip-0004-p3a-mirrors`, stacked on 2g (#90) | §4.3: mirror payloads, retry while a response is in flight, effect order |
-| 3b | §4.4 clocks: one Tokio clock for request, attempt, auth, idle and L4 deadlines |
+| 3b, branch `claude/mip-0004-p3b-deadlines`, after 3a (#92) | §4.4 clocks: one Tokio clock for request, attempt, auth, idle and L4 deadlines |
 | 3c | §4.4 selection inputs: choice provider, replay of scripted choices, zero-total weights |
 | 3d | §4.5: namespaced TCP and UDP backends, weighted position across applies |
 | 3e | The bounded request world of §7: two snapshots and requests, reload during auth, one retry, one cancellation. Needs the inputs of 3b and 3c |
@@ -69,6 +69,56 @@ Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
   isolation and invalid backend TLS, `attempt_timeout` limits, shared request
   deadline. Not covered here: the group orders of TCPRoute and UDPRoute (3d).
 
+## 3b: clocks and deadlines
+
+Product bugs found:
+
+1. An L4 session waited without a limit for a blocked write, and for the
+   shutdown after EOF. It kept its connection permit all that time.
+2. A direction whose timer fired while the other one was active waited for a
+   whole new idle timeout. A half-closed session could stay open for almost two.
+3. `TLSRoute` Terminate never flushed. A TLS stream accepts a write that it
+   cannot send yet, and only the next write sent the rest.
+4. `L4_IDLE_TIMEOUT_SECS` may be any number. The absolute deadline would
+   overflow, so idle timeouts are capped at ten years.
+
+How it works now:
+
+- `clock.rs` in the core: `now()` reads Tokio's clock for every decision that a
+  Tokio timer acts on, `wall_now()` is for timestamps that leave the process.
+  Latency metrics and logs still use `std::time::Instant`.
+- `IdleDeadline` in `l4_proxy.rs` is shared by both directions. Bytes read count
+  as activity, and so does each partial write. EOF, a flush and a shutdown do
+  not, so a TLS client has one idle timeout to take what rustls has buffered.
+  That is one chunk, up to 16 KiB, because every chunk is flushed. A direction's timer moves only when it fires. When a session
+  wakes late, the deadline wins over an operation that has become ready.
+- `request.time` in an auth check is supplied by the adapter, through
+  `AuthCheckInput::time`.
+
+Tests:
+
+- `l4_idle_tests.rs`: the cases of §4.4 at one millisecond before and at the
+  deadline, with a real TLS client for Terminate and with the connection permit.
+- `dp_model/idle.rs`: every order of parts, reads, closes and ticks of a third of
+  the idle timeout. Eight faults are found with their exact trace.
+
+  | World | States | Edges |
+  |---|---:|---:|
+  | L4 session | 869 | 2574 |
+  | terminated TLS session | 869 | 2574 |
+
+  The key holds the production deadline and timer. Without them a fault that
+  only shifts a deadline is merged into a healthy state and missed.
+- `deadline_tests.rs` in the adapter: `timeouts.request` and `backendRequest`
+  over an in-memory backend connection, in steps of one millisecond.
+- Auth deadlines, channel age, ejections, idle connections and UDP sessions have
+  paused-clock tests next to their code.
+
 ## Left for Phase 4
 
+- When an ejection ends, a failure that is recorded before its timer has run
+  starts a new ejection, which that timer then lifts at once. The fix belongs to
+  the per-pool ejections of §5.1: skipping the timer while records are shared by
+  address could leave an endpoint disabled in another pool.
+- The TLS handshakes of `TLSRoute` Terminate have no time limit.
 - The upload half of the §5.2 reuse rule, and `is_ready()` at checkout.

@@ -27,6 +27,7 @@ arrayvec = { workspace = true }
 
 [dev-dependencies]
 minkgw-types = { path = "../minkgw-types" }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls = { workspace = true }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }

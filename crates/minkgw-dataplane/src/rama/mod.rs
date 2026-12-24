@@ -3,6 +3,8 @@
 
 mod client;
 #[cfg(test)]
+mod deadline_tests;
+#[cfg(test)]
 mod ext_authz_tests;
 #[cfg(test)]
 mod frontend_tls_tests;

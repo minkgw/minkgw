@@ -6,6 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
 
+use crate::clock::wall_now;
+
 /// Default stale-config grace period when disconnected from the controller (`0` = unbounded).
 pub const DEFAULT_STALE_CONFIG_GRACE_SECS: u64 = 0;
 
@@ -84,9 +86,21 @@ impl Readiness {
 
     /// Mark a config as applied now, with the stream considered connected.
     pub fn mark_configured(&self) {
-        self.last_config_time.store(unix_now(), Ordering::Release);
+        self.mark_configured_at(wall_now());
+    }
+
+    pub fn mark_configured_at(&self, now: SystemTime) {
+        self.record_config_time(now);
         self.mark_connected();
         self.config_received.store(true, Ordering::Release);
+    }
+
+    /// Remember when the controller last sent a config, and return that time in
+    /// Unix seconds.
+    pub(crate) fn record_config_time(&self, now: SystemTime) -> u64 {
+        let now = unix_secs(now);
+        self.last_config_time.store(now, Ordering::Release);
+        now
     }
 
     /// Mark the controller gRPC stream connected and reset disconnect duration tracking.
@@ -99,7 +113,7 @@ impl Readiness {
     /// Record disconnection from the controller gRPC stream without overwriting an existing
     /// disconnect timestamp across consecutive reconnect backoff failures.
     pub fn mark_disconnected(&self) {
-        self.mark_disconnected_at(self.mono_ms(), unix_now());
+        self.mark_disconnected_at(self.mono_ms(), unix_secs(wall_now()));
     }
 
     pub fn mark_disconnected_at(&self, now_ms: u64, now_unix: u64) {
@@ -168,13 +182,8 @@ impl Readiness {
     }
 }
 
-pub fn unix_now() -> u64 {
-    #[cfg(all(test, not(coverage)))]
-    if let Some(now) = crate::dp_model::unix_now() {
-        return now;
-    }
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+fn unix_secs(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
@@ -182,6 +191,7 @@ pub fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn test_parse_stale_config_grace_secs() {
@@ -221,10 +231,8 @@ mod tests {
     fn test_idle_over_120s_then_disconnect_unbounded_grace_stays_ready() {
         let r = Readiness::default();
         assert_eq!(r.stale_config_grace_secs(), 0);
-        r.mark_configured();
-        // Simulate last config received 1 hour ago (> 120s idle).
-        r.last_config_time
-            .store(unix_now().saturating_sub(3600), Ordering::Release);
+        // The last config was received 1 hour ago (> 120s idle).
+        r.mark_configured_at(UNIX_EPOCH + Duration::from_secs(1_700_000_000 - 3600));
 
         r.mark_disconnected_at(1_000, 1_700_000_000);
         assert_eq!(r.disconnected_since.load(Ordering::Acquire), 1_700_000_000);
@@ -241,11 +249,10 @@ mod tests {
     #[test]
     fn test_idle_over_120s_finite_grace_measured_from_disconnect_time() {
         let r = Readiness::new(60);
-        r.mark_configured();
         // Last config happened long ago (>120s); finite grace is anchored to disconnect,
         // not last_config_time.
-        r.last_config_time
-            .store(unix_now().saturating_sub(3600), Ordering::Release);
+        r.mark_configured_at(UNIX_EPOCH + Duration::from_secs(1_700_000_000 - 3600));
+        assert_eq!(r.last_config_time.load(Ordering::Acquire), 1_699_996_400);
 
         r.mark_disconnected_at(5_000, 1_700_000_000);
         assert!(r.is_ready_at(5_000));

@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use arc_swap::ArcSwap;
 use minkgw_types::{
@@ -31,7 +31,7 @@ use tonic::Status;
 
 use super::explore::{Inconclusive, World};
 use super::world::{Effects, Listeners, ListenersKey, ReleaseDelay, Sockets, tick_choices};
-use super::{BACKOFF, IDENTITY, UNIX_NOW};
+use super::{BACKOFF, IDENTITY, WALL_NOW};
 use crate::bootstrap::StartupGate;
 use crate::config_receiver::{
     ConfigStream, ConfigTransport, NodeIdentity, ProxyState, receive_configs,
@@ -45,6 +45,11 @@ use crate::tls::{PortServerConfigs, generate_self_signed_cert, load_certified_ke
 
 /// Unix seconds at logical time zero.
 const EPOCH: u64 = 1_700_000_000;
+
+/// The wall clock `ms` after the start of the model.
+fn wall_time(ms: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(EPOCH) + Duration::from_millis(ms)
+}
 /// The limits the MIP states, repeated here rather than read from production.
 const FIRST_CONFIG_LIMIT: u64 = 60_000;
 const REPORT_LIMIT: u64 = 5_000;
@@ -664,7 +669,7 @@ pub(super) struct StartupHarness {
 impl Drop for StartupHarness {
     fn drop(&mut self) {
         self.kill_receiver();
-        UNIX_NOW.set(None);
+        WALL_NOW.set(None);
     }
 }
 
@@ -1010,7 +1015,7 @@ impl StartupHarness {
 
     /// Poll the receiver until it suspends.
     fn run_receiver(&mut self) -> Result<(), Inconclusive> {
-        UNIX_NOW.set(Some(EPOCH + self.now / 1_000));
+        WALL_NOW.set(Some(wall_time(self.now)));
         let Some(receiver) = &mut self.receiver else {
             return Ok(());
         };
@@ -1034,7 +1039,7 @@ impl StartupHarness {
         let by = Duration::from_millis(to - self.now);
         self.runtime.block_on(tokio::time::advance(by));
         self.now = to;
-        UNIX_NOW.set(Some(EPOCH + to / 1_000));
+        WALL_NOW.set(Some(wall_time(to)));
     }
 
     /// Go to the next deadline. One millisecond earlier, nothing may happen.
