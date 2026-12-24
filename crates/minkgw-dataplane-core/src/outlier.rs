@@ -11,10 +11,12 @@
 //! decays once it has behaved for the cap's length. The last ready endpoint of
 //! a pool is never ejected: a slow answer beats none.
 //!
-//! Ejection uses the pool's own enable flag, so selection stays a single
-//! `ready()` check per candidate. A pool rebuilt because its endpoints changed
-//! starts with everything enabled; an endpoint that is still failing is simply
-//! ejected again on its next failure.
+//! An ejection belongs to one [`Pool`], which also holds its end, so selection
+//! stays a single `ready()` check per candidate. A pool rebuilt because its
+//! endpoints changed starts with everything enabled, and an endpoint that is
+//! still failing is ejected again on its next failure there. The same holds for
+//! an endpoint that several Services share. Only the failure history is kept
+//! per address: the run of 5xx responses and the number of outages.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,6 +54,10 @@ impl Default for OutlierConfig {
 struct EndpointRecord {
     consecutive_5xx: u32,
     ejections: u32,
+    /// End of the ejection that started the current outage. Another pool that
+    /// ejects the endpoint before then does not raise `ejections`.
+    outage_until: Option<Instant>,
+    /// End of the latest ejection in any pool.
     ejected_until: Option<Instant>,
     last_seen: Instant,
 }
@@ -61,6 +67,7 @@ impl Default for EndpointRecord {
         Self {
             consecutive_5xx: 0,
             ejections: 0,
+            outage_until: None,
             ejected_until: None,
             last_seen: Instant::now(),
         }
@@ -71,7 +78,7 @@ impl Default for EndpointRecord {
 const PRUNE_ABOVE: usize = 4096;
 const STALE_AFTER: Duration = Duration::from_secs(3600);
 
-/// Per-endpoint failure history for every pool the data plane talks to.
+/// Failure history by address, for every pool the data plane talks to.
 pub struct Outliers {
     config: OutlierConfig,
     endpoints: DashMap<SocketAddr, EndpointRecord>,
@@ -109,6 +116,7 @@ impl Outliers {
                     })
                 {
                     rec.ejections = 0;
+                    rec.outage_until = None;
                     rec.ejected_until = None;
                 }
                 false
@@ -117,52 +125,45 @@ impl Outliers {
         if eject { self.eject(lb, addr) } else { None }
     }
 
-    /// Remaining ejection time for `addr`, if it is currently out.
-    #[cfg(test)]
-    pub fn ejected_for(&self, addr: &SocketAddr) -> Option<Duration> {
-        let until = self.endpoints.get(addr)?.ejected_until?;
-        until
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-    }
-
     fn eject(&self, lb: &Arc<Pool>, addr: &SocketAddr) -> Option<Duration> {
-        if !lb.contains(addr) {
+        // Cheap answer for the common refusal: an endpoint without a peer.
+        if !lb.can_eject(addr) {
             return None;
         }
-        // Never empty the pool: with one endpoint left, a failing answer is
-        // still better than "no ready endpoints".
-        if lb.ready_count() <= 1 {
-            return None;
-        }
-        let now = Instant::now();
-        let duration = {
-            let mut rec = self.endpoints.entry(*addr).or_default();
-            rec.last_seen = now;
-            if rec.ejected_until.is_some_and(|until| until > now) {
-                return None;
-            }
-            rec.ejections += 1;
-            rec.consecutive_5xx = 0;
-            let duration = self
-                .config
-                .base_ejection
-                .saturating_mul(rec.ejections)
-                .min(self.config.max_ejection);
-            rec.ejected_until = Some(now + duration);
-            duration
-        };
-        lb.set_enabled(addr, false);
+        #[cfg(all(test, not(coverage)))]
+        minkgw_model_check::race::checkpoint("eject");
+        let (duration, until) = lb.eject(addr, |now| self.record_ejection(addr, now))?;
         let lb = Arc::clone(lb);
         let addr = *addr;
         tokio::spawn(async move {
-            tokio::time::sleep_until(now + duration).await;
-            // A pool rebuilt meanwhile no longer holds this Arc; re-enabling the
-            // old one is harmless and the new one started fully enabled.
-            lb.set_enabled(&addr, true);
+            tokio::time::sleep_until(until).await;
+            lb.readmit(&addr, until);
         });
-        self.prune(now);
+        self.prune(Instant::now());
         Some(duration)
+    }
+
+    /// Count an ejection of `addr` that starts `now`; returns how long it
+    /// lasts. Pools that eject the same endpoint during one outage each have
+    /// their own ejection, but the outage counts once.
+    fn record_ejection(&self, addr: &SocketAddr, now: Instant) -> Duration {
+        let mut rec = self.endpoints.entry(*addr).or_default();
+        let new_outage = rec.outage_until.is_none_or(|until| until <= now);
+        if new_outage {
+            rec.ejections += 1;
+        }
+        let duration = self
+            .config
+            .base_ejection
+            .saturating_mul(rec.ejections)
+            .min(self.config.max_ejection);
+        if new_outage {
+            rec.outage_until = Some(now + duration);
+        }
+        rec.ejected_until = Some(now + duration);
+        rec.consecutive_5xx = 0;
+        rec.last_seen = now;
+        duration
     }
 
     fn prune(&self, now: Instant) {
@@ -217,7 +218,7 @@ mod tests {
             ready(&lb, "10.0.0.1:80"),
             "re-enabled when the ejection ends"
         );
-        assert!(outliers.ejected_for(&bad).is_none());
+        assert!(lb.ejected_for(&bad).is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -258,13 +259,13 @@ mod tests {
         let ms = Duration::from_millis;
         assert_eq!(outliers.connect_failed(&lb, &bad), Some(ms(50)));
         tokio::time::sleep(ms(49)).await;
-        assert_eq!(outliers.ejected_for(&bad), Some(ms(1)));
+        assert_eq!(lb.ejected_for(&bad), Some(ms(1)));
         assert!(!ready(&lb, "10.0.0.1:80"));
         assert!(outliers.connect_failed(&lb, &bad).is_none());
         tokio::time::sleep(ms(1)).await;
         // The timer of the ejection is due at the same instant.
         tokio::task::yield_now().await;
-        assert_eq!(outliers.ejected_for(&bad), None);
+        assert_eq!(lb.ejected_for(&bad), None);
         assert!(ready(&lb, "10.0.0.1:80"));
         assert_eq!(outliers.connect_failed(&lb, &bad), Some(ms(100)));
         // The count resets once the endpoint has behaved for the cap, 120 ms.
@@ -327,5 +328,148 @@ mod tests {
         let outliers = quick();
         assert!(outliers.connect_failed(&lb, &addr("10.9.9.9:80")).is_none());
         assert!(ready(&lb, "10.0.0.1:80") && ready(&lb, "10.0.0.2:80"));
+    }
+
+    /// A failure can be recorded after an ejection has ended but before its
+    /// timer has run. It starts an ejection of its own, which the old timer
+    /// must leave alone.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_timer_does_not_lift_the_next_ejection() {
+        let ms = Duration::from_millis;
+        for endpoints in [
+            &["10.0.0.1:80", "10.0.0.2:80"][..],
+            &["10.0.0.1:80", "10.0.0.2:80", "10.0.0.3:80"],
+        ] {
+            let lb = pool(endpoints);
+            let outliers = quick();
+            let bad = addr("10.0.0.1:80");
+            assert_eq!(outliers.connect_failed(&lb, &bad), Some(ms(50)));
+            tokio::time::sleep(ms(50)).await;
+            assert!(!lb.ready(&bad), "the timer has not run yet");
+            assert_eq!(outliers.connect_failed(&lb, &bad), Some(ms(100)));
+            tokio::time::sleep(ms(99)).await;
+            assert!(!lb.ready(&bad), "the second ejection lasts its full time");
+            tokio::time::sleep(ms(2)).await;
+            assert!(lb.ready(&bad));
+        }
+    }
+
+    fn group(service: &str, endpoints: &[&str]) -> minkgw_types::BackendGroup {
+        minkgw_types::BackendGroup {
+            service_name: service.into(),
+            service_namespace: "default".into(),
+            port: 80,
+            endpoints: endpoints
+                .iter()
+                .map(|address| minkgw_types::BackendEndpoint {
+                    address: address.to_string(),
+                    port: 80,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// The addresses that one full round of selection can return.
+    fn selected(lb: &Pool) -> Vec<SocketAddr> {
+        let mut picks: Vec<_> = lb.endpoints().iter().filter_map(|_| lb.select()).collect();
+        picks.sort_unstable();
+        picks.dedup();
+        picks
+    }
+
+    /// Fail `bad` in `p`, then 20 ms later in `q`, and check that each pool
+    /// takes it back at the end of its own ejection.
+    async fn eject_in_both(outliers: &Outliers, p: &Arc<Pool>, q: &Arc<Pool>, bad: SocketAddr) {
+        let ms = Duration::from_millis;
+        let all = |lb: &Pool| lb.endpoints().iter().map(|e| e.addr).collect::<Vec<_>>();
+        let others = |lb: &Pool| {
+            let mut addrs = all(lb);
+            addrs.retain(|a| *a != bad);
+            addrs
+        };
+        assert!(!Arc::ptr_eq(p, q));
+        assert_eq!(outliers.connect_failed(p, &bad), Some(ms(50)));
+        assert_eq!(selected(p), others(p));
+        assert_eq!(selected(q), all(q), "still eligible in the other pool");
+
+        tokio::time::sleep(ms(20)).await;
+        assert_eq!(
+            outliers.connect_failed(q, &bad),
+            Some(ms(50)),
+            "its own failure ejects it there; one outage does not count twice"
+        );
+        assert_eq!(selected(q), others(q));
+
+        tokio::time::sleep(ms(31)).await;
+        assert_eq!(selected(p), all(p), "the first ejection has ended");
+        assert_eq!(selected(q), others(q), "the second one has not");
+
+        tokio::time::sleep(ms(18)).await;
+        assert!(!q.ready(&bad));
+        tokio::time::sleep(ms(2)).await;
+        assert_eq!(selected(q), all(q));
+    }
+
+    /// A pool that replaces another after an endpoint change starts with every
+    /// endpoint enabled, so a failure there has to eject again.
+    #[tokio::test(start_paused = true)]
+    async fn an_endpoint_ejected_before_a_reload_can_be_ejected_after_it() {
+        use crate::config_receiver::build_namespaced_lb_map_from_proto_with_reuse as build;
+        let outliers = quick();
+        let bad = addr("10.0.0.1:80");
+        let two = [group("web", &["10.0.0.1", "10.0.0.2"])];
+        let three = [group("web", &["10.0.0.1", "10.0.0.2", "10.0.0.3"])];
+        let (first, sigs) = build(&two, &Default::default(), &Default::default());
+        let (same, _) = build(&two, &first, &sigs);
+        let (changed, _) = build(&three, &first, &sigs);
+        let [p, reused, q] = [&first, &same, &changed].map(|m| m.values().next().unwrap());
+        eject_in_both(&outliers, p, q, bad).await;
+
+        outliers.connect_failed(p, &bad).expect("ejected again");
+        assert!(!reused.ready(&bad), "an unchanged pool keeps its ejection");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_endpoint_shared_by_two_services_is_ejected_in_each() {
+        let outliers = quick();
+        let p = pool(&["10.0.0.1:80", "10.0.0.2:80"]);
+        let q = pool(&["10.0.0.1:80", "10.0.0.3:80"]);
+        eject_in_both(&outliers, &p, &q, addr("10.0.0.1:80")).await;
+    }
+
+    /// Two workers see two ready endpoints, then each ejects its own.
+    #[cfg(not(coverage))]
+    #[test]
+    fn two_workers_cannot_eject_the_last_two_endpoints() {
+        use minkgw_model_check::race::gate;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let lb = pool(&["10.0.0.1:80", "10.0.0.2:80"]);
+        let outliers = quick();
+        // The runtime is not driven, so no endpoint comes back meanwhile.
+        let out = std::thread::scope(|s| {
+            let workers = ["10.0.0.1:80", "10.0.0.2:80"].map(|bad| {
+                let (gate, held) = gate("eject");
+                let (runtime, outliers, lb) = (runtime.handle(), &outliers, &lb);
+                let worker = s.spawn(move || {
+                    let _entered = runtime.enter();
+                    gate.install();
+                    outliers.connect_failed(lb, &addr(bad))
+                });
+                (worker, held)
+            });
+            workers.iter().for_each(|(_, held)| held.wait());
+            workers.map(|(worker, held)| {
+                held.release();
+                worker.join().unwrap()
+            })
+        });
+        assert_eq!(lb.ready_count(), 1, "one endpoint stays: {out:?}");
+        assert!(lb.select().is_some());
+        assert_eq!(out.iter().flatten().count(), 1, "one ejection: {out:?}");
     }
 }

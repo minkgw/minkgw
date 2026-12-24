@@ -136,6 +136,7 @@ struct Idle {
 /// Idle HTTP/1 connections, one shard per target.
 struct Pool {
     shards: DashMap<UpstreamTarget, VecDeque<Idle>>,
+    /// Places taken in the pod's budget, see [`Pool::reserve`].
     idle_total: AtomicUsize,
     /// `proxy_upstream_pool_events_total{event}`: every decision the pool
     /// takes, so connection churn is visible on :9090 instead of in `ss`.
@@ -237,18 +238,35 @@ impl Pool {
         true
     }
 
+    /// Take one place in the pod's budget, unless it is full. Places are taken
+    /// before a connection is inserted and given back after it is removed, so
+    /// the idle connections never exceed the budget.
+    fn reserve(&self) -> bool {
+        self.idle_total
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+                (total < MAX_IDLE_TOTAL).then_some(total + 1)
+            })
+            .is_ok()
+    }
+
     /// Return a connection; when the pod's budget is full the oldest idle
     /// connection makes room, and a full target drops it.
     fn put(&self, target: UpstreamTarget, conn: Arc<Conn>) {
-        if self.idle_total.load(Ordering::Relaxed) >= MAX_IDLE_TOTAL
-            && self.evict_idle_older_than(IDLE_TIMEOUT) == 0
-            && !self.evict_oldest()
-        {
-            self.event("return_dropped_pod_full");
-            return;
+        while !self.reserve() {
+            if self.evict_idle_older_than(IDLE_TIMEOUT) == 0 && !self.evict_oldest() {
+                self.event("return_dropped_pod_full");
+                return;
+            }
+            // Another worker may take the freed place first, hence the loop.
+            #[cfg(all(test, not(coverage)))]
+            minkgw_model_check::race::checkpoint("evicted");
         }
+        #[cfg(all(test, not(coverage)))]
+        minkgw_model_check::race::checkpoint("admitted");
         let mut shard = self.shards.entry(target).or_default();
         if shard.len() >= MAX_IDLE_PER_TARGET {
+            drop(shard);
+            self.idle_total.fetch_sub(1, Ordering::Relaxed);
             self.event("return_dropped_target_full");
             return;
         }
@@ -256,7 +274,7 @@ impl Pool {
             conn,
             since: Instant::now(),
         });
-        self.idle_total.fetch_add(1, Ordering::Relaxed);
+        drop(shard);
         self.returned.inc();
     }
 }
@@ -779,6 +797,133 @@ mod tests {
             MAX_IDLE_PER_TARGET - 1,
             "the oldest one left"
         );
+    }
+
+    /// The budget counts exactly the idle connections and is never exceeded.
+    fn assert_within_budget(pool: &Pool) {
+        let idle: usize = pool.shards.iter().map(|shard| shard.len()).sum();
+        assert_eq!(pool.idle_total.load(Ordering::Relaxed), idle);
+        assert!(idle <= MAX_IDLE_TOTAL, "{idle} idle connections");
+    }
+
+    /// `idle` connections spread over full targets, the last with the rest.
+    async fn filled(idle: usize) -> Pool {
+        let pool = Pool::new();
+        for i in 0..idle {
+            let port = 9000 + (i / MAX_IDLE_PER_TARGET) as u16;
+            pool.put(target(port, 0, false), conn().await);
+        }
+        assert_eq!(pool.idle_total.load(Ordering::Relaxed), idle);
+        pool
+    }
+
+    /// Every way out of the pool gives its place in the budget back.
+    #[tokio::test]
+    async fn the_idle_budget_follows_every_removal_and_rejection() {
+        let pool = filled(MAX_IDLE_PER_TARGET + 2).await;
+        let (full, other) = (target(9000, 0, false), target(9001, 0, false));
+        pool.put(full, conn().await);
+        assert_within_budget(&pool);
+        assert!(pool.take(&other).is_some());
+        assert_within_budget(&pool);
+        assert!(pool.evict_oldest());
+        assert_within_budget(&pool);
+        assert_eq!(
+            pool.idle_total.load(Ordering::Relaxed),
+            MAX_IDLE_PER_TARGET,
+            "one was rejected, one taken and one evicted"
+        );
+        pool.evict_idle_older_than(Duration::ZERO);
+        assert_within_budget(&pool);
+        assert_eq!(pool.idle_total.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(not(coverage))]
+    mod races {
+        use super::*;
+        use minkgw_model_check::race::gate;
+
+        fn runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        }
+
+        /// Two workers both pass the budget check with one place left.
+        #[test]
+        fn two_returns_cannot_share_the_last_place() {
+            let runtime = runtime();
+            let pool = runtime.block_on(filled(MAX_IDLE_TOTAL - 1));
+            std::thread::scope(|s| {
+                let workers = [8081, 8082].map(|port| {
+                    let conn = runtime.block_on(conn());
+                    let (gate, held) = gate("admitted");
+                    let (runtime, pool) = (runtime.handle(), &pool);
+                    let worker = s.spawn(move || {
+                        let _entered = runtime.enter();
+                        gate.install();
+                        pool.put(target(port, 0, false), conn);
+                    });
+                    (worker, held)
+                });
+                workers.iter().for_each(|(_, held)| held.wait());
+                for (worker, held) in workers {
+                    held.release();
+                    worker.join().unwrap();
+                }
+            });
+            assert_within_budget(&pool);
+            assert_eq!(pool.idle_total.load(Ordering::Relaxed), MAX_IDLE_TOTAL);
+        }
+
+        /// Worker A evicts a connection to make room, and B takes that place
+        /// before A does.
+        fn return_during_eviction(pool: &Pool, runtime: &tokio::runtime::Runtime) {
+            let [first, second] = [(); 2].map(|()| runtime.block_on(conn()));
+            let [a, b] = [8081, 8082].map(|port| target(port, 0, false));
+            let (gate, held) = gate("evicted");
+            std::thread::scope(|s| {
+                let handle = runtime.handle();
+                let worker = s.spawn(move || {
+                    let _entered = handle.enter();
+                    gate.install();
+                    pool.put(a, first);
+                });
+                held.wait();
+                assert_eq!(pool.idle_total.load(Ordering::Relaxed), MAX_IDLE_TOTAL - 1);
+                {
+                    let _entered = handle.enter();
+                    pool.put(b, second);
+                }
+                held.release();
+                worker.join().unwrap();
+            });
+            assert_within_budget(pool);
+            for target in [a, b] {
+                assert_eq!(pool.shards.get(&target).map(|s| s.len()), Some(1));
+            }
+        }
+
+        #[test]
+        fn a_place_freed_by_the_sweep_can_be_taken_by_another_worker() {
+            let runtime = runtime();
+            let pool = runtime.block_on(filled(MAX_IDLE_TOTAL));
+            pool.shards
+                .get_mut(&target(9000, 0, false))
+                .unwrap()
+                .front_mut()
+                .unwrap()
+                .since -= IDLE_TIMEOUT * 2;
+            return_during_eviction(&pool, &runtime);
+        }
+
+        #[test]
+        fn a_place_freed_by_the_oldest_can_be_taken_by_another_worker() {
+            let runtime = runtime();
+            let pool = runtime.block_on(filled(MAX_IDLE_TOTAL));
+            return_during_eviction(&pool, &runtime);
+        }
     }
 
     #[tokio::test]

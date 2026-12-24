@@ -2295,6 +2295,7 @@ dependencies = [
  "log",
  "mimalloc",
  "minkgw-dataplane-core",
+ "minkgw-model-check",
  "minkgw-types",
  "prometheus",
  "rama",
