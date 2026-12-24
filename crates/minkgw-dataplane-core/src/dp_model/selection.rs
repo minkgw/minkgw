@@ -344,6 +344,7 @@ impl World for Selecting {
     type Harness = SelectionHarness;
     type Key = SelectionKey;
     type Step = SelectionStep;
+    type Effects = Effects;
 
     fn name(&self) -> &'static str {
         self.name

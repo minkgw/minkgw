@@ -4,7 +4,7 @@
 use super::*;
 use crate::config_receiver::{ProxyState, apply_config};
 use crate::tls::PortServerConfigs;
-use crate::udp_proxy::udp_listener_loop;
+use crate::udp_proxy::{Sessions, udp_listener_loop};
 use minkgw_types::{
     BackendEndpoint, BackendGroup, CompiledConfig, L4ProxyRoute, PathRule, RouteConfig,
     WeightedBackend,
@@ -253,6 +253,15 @@ impl Front {
                 let mut buf = [0; 64];
                 let error = client.try_recv(&mut buf).unwrap_err();
                 assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+
+                // Silence does not show that nothing was sent. The forwarder
+                // itself must refuse the datagram.
+                let mut sessions = Sessions::new(LIMIT, 1);
+                let listener = Arc::new(client);
+                let peer = listener.local_addr().unwrap();
+                let (cfg, lbs) = (self.state.l4_config.load_full(), &self.state.lbs);
+                let sent = sessions.forward(&listener, PORT, peer, b"x", &cfg, lbs);
+                assert!(sent.await.is_err(), "the datagram was sent");
             }
         }
     }

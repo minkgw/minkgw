@@ -1,0 +1,824 @@
+//! The request world: requests that pass auth, are mirrored, sent, retried and
+//! cancelled while configs are published.
+//!
+//! Every peer is in memory and the paused clock never moves, so each event runs
+//! until all tasks wait. The harness then compares what the authorization
+//! servers, the mirrors, the backends and the clients saw with its own account.
+//! The account gives each request the config that was current when it arrived.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use minkgw_model_check::search::{Inconclusive, World};
+use rama::http::body::util::BodyExt;
+use rama::http::{Body, Request};
+use rama::rt::Executor;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use minkgw_dataplane_core::choice::{Choices, Positions};
+use minkgw_dataplane_core::config_receiver::{ProxyState, apply_config};
+use minkgw_dataplane_core::ext_authz::ExtAuthzClient;
+use minkgw_dataplane_core::outlier::{OutlierConfig, Outliers};
+use minkgw_dataplane_core::pool::Pool;
+use minkgw_dataplane_core::tls::PortServerConfigs;
+use minkgw_types::proto::envoy::service::auth::v3::{CheckRequest, OkHttpResponse};
+use minkgw_types::{
+    BackendEndpoint, BackendGroup, CompiledConfig, ExternalAuthConfig, HeaderMutation, Listener,
+    MirrorBackend, PathRule, RouteConfig,
+};
+
+use super::super::client::Upstream;
+use super::super::ext_authz_tests::{AuthHandler, auth_in_memory, denied_response, ok_response};
+use super::super::proxy::{ProxyService, effect_log, ext_authz_test_metrics};
+use super::{LOG, Mutation, pool_of, record};
+
+pub(super) const NAMESPACE: &str = "ns";
+pub(super) const WEB: &str = "web";
+pub(super) const PORT: u16 = 80;
+const HOST: &str = "app.example.com";
+const REQUEST: &str = "x-request";
+const CONFIG: &str = "x-config";
+/// Selects the mirror of both configs, which sample different fractions.
+const ROLL: f64 = 0.25;
+
+/// The two configs. They have the same host, path and Service names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Kind {
+    A,
+    B,
+}
+
+impl Kind {
+    fn other(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::A => "a",
+            Self::B => "b",
+        }
+    }
+
+    fn auth(self) -> [u8; 4] {
+        [10, 0, 1, 1 + self as u8]
+    }
+
+    fn mirror(self) -> [u8; 4] {
+        [10, 0, 2, 1 + self as u8]
+    }
+
+    /// Only A retries the 503 that the backends send.
+    fn retries(self) -> bool {
+        self == Self::A
+    }
+}
+
+/// Which auth filters a config has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Auth {
+    pub(super) listener: bool,
+    pub(super) route: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Requests {
+    pub(super) name: &'static str,
+    /// The auth filters of A and of B.
+    pub(super) auth: [Auth; 2],
+    /// Both configs name the same endpoints, so they must share a pool.
+    pub(super) same_endpoints: bool,
+    pub(super) requests: usize,
+    pub(super) publications: u8,
+    /// How many times a backend may answer 503.
+    pub(super) failures: u8,
+    pub(super) cancellations: u8,
+    pub(super) max_states: usize,
+}
+
+impl Requests {
+    fn auth(&self, kind: Kind) -> Auth {
+        self.auth[kind as usize]
+    }
+
+    fn endpoints(&self, kind: Kind) -> [[u8; 4]; 2] {
+        match kind {
+            Kind::B if !self.same_endpoints => [[10, 0, 0, 3], [10, 0, 0, 4]],
+            _ => [[10, 0, 0, 1], [10, 0, 0, 2]],
+        }
+    }
+
+    fn config(&self, kind: Kind) -> CompiledConfig {
+        let group = |service: &str, port: u16, addresses: &[[u8; 4]]| BackendGroup {
+            service_namespace: NAMESPACE.into(),
+            service_name: service.into(),
+            port: port.into(),
+            endpoints: addresses
+                .iter()
+                .map(|&ip| BackendEndpoint {
+                    address: std::net::Ipv4Addr::from(ip).to_string(),
+                    port: port.into(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let filters = |wanted: bool| {
+            let filter = ExternalAuthConfig {
+                protocol: "GRPC".into(),
+                service_namespace: NAMESPACE.into(),
+                service_name: "authz".into(),
+                port: 9001,
+                ..Default::default()
+            };
+            Vec::from_iter(wanted.then_some(filter))
+        };
+        let marked = || {
+            Some(HeaderMutation {
+                set: HashMap::from([(CONFIG.into(), kind.name().into())]),
+                ..Default::default()
+            })
+        };
+        let auth = self.auth(kind);
+        CompiledConfig {
+            listeners: vec![Listener {
+                name: "http".into(),
+                port: PORT.into(),
+                protocol: "HTTP".into(),
+                external_auth_filters: filters(auth.listener),
+                ..Default::default()
+            }],
+            routes: vec![RouteConfig {
+                host: HOST.into(),
+                listener_port: PORT.into(),
+                paths: vec![PathRule {
+                    path: "/".into(),
+                    match_type: "Prefix".into(),
+                }],
+                service_namespace: NAMESPACE.into(),
+                service_name: WEB.into(),
+                port: PORT.into(),
+                max_retries: 1,
+                retry_codes: vec![if kind.retries() { 503 } else { 502 }],
+                request_headers: marked(),
+                response_headers: marked(),
+                mirror_backends: vec![MirrorBackend {
+                    service_namespace: NAMESPACE.into(),
+                    service_name: "mirror".into(),
+                    port: PORT.into(),
+                    numerator: if kind == Kind::A { 50 } else { 30 },
+                    denominator: 100,
+                }],
+                external_auth_filters: filters(auth.route),
+                ..Default::default()
+            }],
+            backends: vec![
+                group(WEB, PORT, &self.endpoints(kind)),
+                group("mirror", PORT, &[kind.mirror()]),
+                group("authz", 9001, &[kind.auth()]),
+            ],
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum RequestStep {
+    /// Publish the other config.
+    Publish,
+    /// The next request arrives.
+    Arrive,
+    /// The authorization server answers this request.
+    Allow(usize),
+    Deny(usize),
+    /// The backend answers this request with 503.
+    Unavailable(usize),
+    /// It answers with 200 and holds the body back.
+    Head(usize),
+    Body(usize),
+    /// The client goes away.
+    Cancel(usize),
+}
+
+impl fmt::Display for RequestStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Phase {
+    ListenerAuth,
+    RouteAuth,
+    /// An endpoint has the request.
+    Sent {
+        endpoint: [u8; 4],
+        retried: bool,
+    },
+    /// The client has the head of the response.
+    Receiving {
+        endpoint: [u8; 4],
+    },
+}
+
+/// A request in flight: its config, the pool of that config, and its progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct InFlight {
+    kind: Kind,
+    pool: usize,
+    phase: Phase,
+}
+
+/// What should happen, restated from the design.
+#[derive(Clone, Debug)]
+struct Account {
+    current: (Kind, usize),
+    /// How many endpoints each pool has handed out.
+    selected: Vec<usize>,
+    /// Every request that has arrived, or None once it is over.
+    requests: Vec<Option<InFlight>>,
+    published: u8,
+    failed: u8,
+    cancelled: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct RequestKey {
+    /// The current config, and its pool.
+    current: (Kind, usize),
+    /// The next endpoint of each pool that is still in use. Pools are numbered
+    /// by their first use here, so that forgotten ones leave no trace.
+    next: Vec<usize>,
+    requests: Vec<Option<InFlight>>,
+    published: u8,
+    failed: u8,
+    cancelled: u8,
+    violated: bool,
+}
+
+impl fmt::Display for RequestKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "config {:?} is current, requests {:?}",
+            self.current.0, self.requests
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Seen {
+    pub(super) events: Vec<String>,
+    /// How they differ from what should have happened.
+    pub(super) violation: Option<String>,
+}
+
+fn ip(address: [u8; 4]) -> String {
+    std::net::Ipv4Addr::from(address).to_string()
+}
+
+impl Account {
+    fn new() -> Self {
+        Self {
+            current: (Kind::A, 0),
+            selected: vec![0],
+            requests: Vec::new(),
+            published: 0,
+            failed: 0,
+            cancelled: 0,
+        }
+    }
+
+    fn in_flight(&mut self, request: usize) -> &mut Option<InFlight> {
+        &mut self.requests[request]
+    }
+
+    fn send(&mut self, world: &Requests, n: usize, request: InFlight, retried: bool) -> String {
+        let turn = &mut self.selected[request.pool];
+        let endpoint = world.endpoints(request.kind)[*turn % 2];
+        *turn += 1;
+        let phase = Phase::Sent { endpoint, retried };
+        *self.in_flight(n) = Some(InFlight { phase, ..request });
+        format!("r{n} sent to {} by {}", ip(endpoint), request.kind.name())
+    }
+
+    /// The events that `step` should lead to.
+    fn expect(&mut self, world: &Requests, step: RequestStep) -> Vec<String> {
+        let (n, answered) = match step {
+            RequestStep::Publish => {
+                self.published += 1;
+                let pool = if world.same_endpoints {
+                    self.current.1
+                } else {
+                    self.selected.push(0);
+                    self.selected.len() - 1
+                };
+                self.current = (self.current.0.other(), pool);
+                return Vec::new();
+            }
+            RequestStep::Arrive => {
+                let (kind, pool) = self.current;
+                let phase = Phase::ListenerAuth;
+                self.requests.push(Some(InFlight { kind, pool, phase }));
+                let n = self.requests.len() - 1;
+                if world.auth(kind).listener {
+                    return vec![format!("r{n} checked by {}", ip(kind.auth()))];
+                }
+                (n, step)
+            }
+            RequestStep::Allow(n)
+            | RequestStep::Deny(n)
+            | RequestStep::Unavailable(n)
+            | RequestStep::Head(n)
+            | RequestStep::Body(n)
+            | RequestStep::Cancel(n) => (n, step),
+        };
+        let request = self.in_flight(n).expect("the request is in flight");
+        let name = request.kind.name();
+        match answered {
+            RequestStep::Arrive | RequestStep::Allow(_) => {
+                if request.phase == Phase::ListenerAuth && world.auth(request.kind).route {
+                    let phase = Phase::RouteAuth;
+                    *self.in_flight(n) = Some(InFlight { phase, ..request });
+                    return vec![format!("r{n} checked by {}", ip(request.kind.auth()))];
+                }
+                let mirrored = format!("mirrored to {}", ip(request.kind.mirror()));
+                vec![mirrored, self.send(world, n, request, false)]
+            }
+            RequestStep::Deny(_) => {
+                *self.in_flight(n) = None;
+                vec![format!("r{n} got 403"), format!("r{n} is complete")]
+            }
+            RequestStep::Unavailable(_) => {
+                self.failed += 1;
+                let retried = matches!(request.phase, Phase::Sent { retried: true, .. });
+                if request.kind.retries() && !retried {
+                    return vec![self.send(world, n, request, true)];
+                }
+                *self.in_flight(n) = None;
+                vec![
+                    format!("r{n} got 503 by {name}"),
+                    format!("r{n} is complete"),
+                ]
+            }
+            RequestStep::Head(_) => {
+                let Phase::Sent { endpoint, .. } = request.phase else {
+                    unreachable!("only a sent request is answered")
+                };
+                let phase = Phase::Receiving { endpoint };
+                *self.in_flight(n) = Some(InFlight { phase, ..request });
+                vec![format!("r{n} got 200 by {name}")]
+            }
+            RequestStep::Body(_) => {
+                *self.in_flight(n) = None;
+                vec![format!("r{n} is complete")]
+            }
+            RequestStep::Cancel(_) => {
+                self.cancelled += 1;
+                *self.in_flight(n) = None;
+                let peer = match request.phase {
+                    Phase::ListenerAuth | Phase::RouteAuth => {
+                        format!("r{n} left {}", ip(request.kind.auth()))
+                    }
+                    Phase::Sent { endpoint, .. } | Phase::Receiving { endpoint } => {
+                        format!("{} lost its connection", ip(endpoint))
+                    }
+                };
+                vec![format!("r{n} stopped"), peer]
+            }
+            RequestStep::Publish => unreachable!("handled above"),
+        }
+    }
+}
+
+type Waiting<T> = Arc<Mutex<BTreeMap<usize, T>>>;
+
+/// Remove what `request` waits for.
+fn take<T>(waiting: &Waiting<T>, request: usize) -> Option<T> {
+    waiting.lock().expect("no holder panics").remove(&request)
+}
+
+fn put<T>(waiting: &Waiting<T>, request: usize, value: T) {
+    let mut waiting = waiting.lock().expect("no holder panics");
+    waiting.insert(request, value);
+}
+
+/// Records an event if it is dropped before it is finished.
+struct Unfinished(Option<String>);
+
+impl Unfinished {
+    fn new(event: String) -> Self {
+        Self(Some(event))
+    }
+
+    fn finish(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(event) = self.0.take() {
+            record(event);
+        }
+    }
+}
+
+/// An authorization server that answers when the script says so. It reports a
+/// check that the dataplane gives up.
+fn auth_server(kind: Kind, answers: Waiting<oneshot::Sender<bool>>) -> AuthHandler {
+    Arc::new(move |check: tonic::Request<CheckRequest>| {
+        let answers = Arc::clone(&answers);
+        Box::pin(async move {
+            let attributes = check.into_inner().attributes.unwrap_or_default();
+            let http = attributes.request.and_then(|r| r.http).unwrap_or_default();
+            let request = http.headers[REQUEST].parse().expect("a number");
+            record(format!("r{request} checked by {}", ip(kind.auth())));
+            let (answer, answered) = oneshot::channel();
+            put(&answers, request, answer);
+            let pending = Unfinished::new(format!("r{request} left {}", ip(kind.auth())));
+            let answer = match answered.await {
+                Ok(true) => ok_response(OkHttpResponse::default()),
+                _ => denied_response(7, 403, Vec::new(), ""),
+            };
+            pending.finish();
+            Ok(tonic::Response::new(answer))
+        })
+    })
+}
+
+type Answers = mpsc::UnboundedSender<&'static str>;
+
+/// One connection of a backend. It reports each request and the end, and sends
+/// what the script hands it.
+async fn backend(mut io: DuplexStream, address: [u8; 4], exchanges: Waiting<Answers>) {
+    let (answers, mut script) = mpsc::unbounded_channel();
+    let mut raw = Vec::new();
+    loop {
+        tokio::select! {
+            read = io.read_buf(&mut raw) => {
+                if !matches!(read, Ok(1..)) {
+                    return record(format!("{} lost its connection", ip(address)));
+                }
+                if !raw.ends_with(b"\r\n\r\n") {
+                    continue;
+                }
+                let head = String::from_utf8(std::mem::take(&mut raw)).expect("text");
+                let field = |name: &str| {
+                    let values = head.lines().filter_map(|line| line.split_once(": "));
+                    values.filter(|(n, _)| *n == name).map(|(_, v)| v).collect::<String>()
+                };
+                let request = field(REQUEST).parse().expect("a number");
+                record(format!("r{request} sent to {} by {}", ip(address), field(CONFIG)));
+                put(&exchanges, request, answers.clone());
+            }
+            Some(answer) = script.recv() => {
+                // A failure shows as the end of the connection.
+                let _ = io.write_all(answer.as_bytes()).await;
+            }
+        }
+    }
+}
+
+/// One roll for the request's mirror. Nothing else is drawn.
+struct Script(Option<f64>);
+
+impl Positions for Script {
+    fn position(&mut self) -> u64 {
+        panic!("an unexpected position")
+    }
+}
+
+impl Choices for Script {
+    fn roll(&mut self) -> f64 {
+        self.0.take().expect("an unexpected roll")
+    }
+}
+
+/// Send request `n` and read the response. Aborting it is what the server does
+/// with a request whose client has left.
+async fn client(proxy: Arc<ProxyService>, n: usize) {
+    let pending = Unfinished::new(format!("r{n} stopped"));
+    let request = Request::builder()
+        .uri("/")
+        .header("host", HOST)
+        .header(REQUEST, n)
+        .body(Body::empty())
+        .expect("a valid request");
+    let mut script = Script(Some(ROLL));
+    let response = proxy.handle_with_choices(request, &mut script).await;
+    let config = response.headers().get(CONFIG);
+    let config = config.map(|v| format!(" by {}", v.to_str().expect("text")));
+    let status = response.status().as_u16();
+    record(format!("r{n} got {status}{}", config.unwrap_or_default()));
+    // A denied request draws nothing.
+    assert_eq!(script.0.is_some(), status == 403, "the roll of r{n}");
+    let whole = response.into_body().collect().await.is_ok();
+    record(format!(
+        "r{n} is {}",
+        if whole { "complete" } else { "cut" }
+    ));
+    pending.finish();
+}
+
+fn empty_state() -> ProxyState {
+    static TLS: OnceLock<Arc<PortServerConfigs>> = OnceLock::new();
+    let table = || Arc::new(PortServerConfigs::with_bootstrap_cert().expect("a certificate"));
+    ProxyState {
+        snapshot: Default::default(),
+        lbs: Default::default(),
+        l4_config: Default::default(),
+        frontend_tls: Arc::clone(TLS.get_or_init(table)),
+    }
+}
+
+pub(super) struct RequestHarness {
+    world: Requests,
+    account: Account,
+    state: ProxyState,
+    /// The production pool behind each pool of the account.
+    pools: Vec<Arc<Pool>>,
+    proxy: Arc<ProxyService>,
+    checks: Waiting<oneshot::Sender<bool>>,
+    exchanges: Waiting<Answers>,
+    clients: Vec<JoinHandle<()>>,
+    violated: bool,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl Drop for RequestHarness {
+    fn drop(&mut self) {
+        LOG.set(None);
+    }
+}
+
+impl RequestHarness {
+    fn new(world: &Requests) -> Result<Self, Inconclusive> {
+        let failed = |what: &str, e: &dyn fmt::Display| Inconclusive(format!("{what}: {e}"));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .map_err(|e| failed("no runtime", &e))?;
+        LOG.set(Some(Vec::new()));
+        effect_log::take();
+        let state = empty_state();
+        apply_config(world.config(Kind::A), &state).map_err(|e| failed("no config", &e))?;
+        let pool = pool_of(&state.snapshot.load());
+        let pool = pool.ok_or_else(|| Inconclusive("no pool".into()))?;
+        let (checks, exchanges) = (Waiting::default(), Waiting::default());
+
+        let proxy = runtime.block_on(async {
+            let mut auth = ExtAuthzClient::with_timeout(Duration::from_secs(60));
+            for kind in [Kind::A, Kind::B] {
+                let channel = auth_in_memory(auth_server(kind, Arc::clone(&checks))).await;
+                auth = auth.with_channel((kind.auth(), 9001).into(), channel);
+            }
+            let client = Upstream::new(Executor::default());
+            let mut endpoints = [Kind::A, Kind::B]
+                .map(|kind| world.endpoints(kind))
+                .concat();
+            endpoints.sort_unstable();
+            endpoints.dedup();
+            for address in endpoints {
+                // Enough that no request has to dial.
+                for _ in 0..world.requests {
+                    let (near, far) = tokio::io::duplex(1 << 12);
+                    tokio::spawn(backend(far, address, Arc::clone(&exchanges)));
+                    client
+                        .add_idle(SocketAddr::from((address, PORT)), near)
+                        .await;
+                }
+            }
+            let outliers = Arc::new(Outliers::new(OutlierConfig::default()));
+            let metrics = ext_authz_test_metrics();
+            let proxy = ProxyService::new(state.snapshot.clone(), metrics, outliers, client);
+            Arc::new(proxy.with_ext_authz(Arc::new(auth)))
+        });
+        Ok(Self {
+            world: world.clone(),
+            account: Account::new(),
+            state,
+            pools: vec![pool],
+            proxy,
+            checks,
+            exchanges,
+            clients: Vec::new(),
+            violated: false,
+            runtime,
+        })
+    }
+
+    /// Publish the config that is current in the account.
+    fn publish(&mut self) -> Result<Option<String>, Inconclusive> {
+        let (kind, pool) = self.account.current;
+        let config = self.world.config(kind);
+        let applied = if Mutation::RebuildPools.is_active() {
+            let fresh = empty_state();
+            let applied = apply_config(config, &fresh);
+            self.state.snapshot.store(fresh.snapshot.load_full());
+            applied
+        } else {
+            apply_config(config, &self.state)
+        };
+        applied.map_err(Inconclusive)?;
+        let found = pool_of(&self.state.snapshot.load());
+        let found = found.ok_or_else(|| Inconclusive("no pool".into()))?;
+        let known = self.pools.iter().position(|p| Arc::ptr_eq(p, &found));
+        let expected = (pool < self.pools.len()).then_some(pool);
+        self.pools.push(found);
+        self.pools.truncate(self.account.selected.len());
+        Ok((known != expected)
+            .then(|| format!("config {kind:?} got pool {known:?}, not {expected:?}")))
+    }
+
+    fn answer(&self, request: usize, answer: &'static str) -> Result<(), Inconclusive> {
+        let exchanges = self.exchanges.lock().expect("no holder panics");
+        exchanges
+            .get(&request)
+            .and_then(|script| script.send(answer).ok())
+            .ok_or_else(|| Inconclusive(format!("r{request} is at no backend")))
+    }
+
+    /// Run `step` until every task waits. `phase` is that of a request that
+    /// the step cancels.
+    fn run(&mut self, step: RequestStep, phase: Option<Phase>) -> Result<(), Inconclusive> {
+        match step {
+            RequestStep::Publish => {}
+            RequestStep::Arrive => {
+                let request = client(Arc::clone(&self.proxy), self.clients.len());
+                self.clients.push(self.runtime.spawn(request));
+            }
+            RequestStep::Allow(n) | RequestStep::Deny(n) => {
+                let allow = matches!(step, RequestStep::Allow(_));
+                take(&self.checks, n)
+                    .and_then(|answer| answer.send(allow).ok())
+                    .ok_or_else(|| Inconclusive(format!("r{n} waits for no check")))?;
+            }
+            RequestStep::Unavailable(n) => {
+                self.answer(n, "HTTP/1.1 503 X\r\ncontent-length: 0\r\n\r\n")?;
+            }
+            RequestStep::Head(n) => {
+                self.answer(n, "HTTP/1.1 200 X\r\ncontent-length: 2\r\n\r\n")?;
+            }
+            RequestStep::Body(n) => self.answer(n, "ok")?,
+            RequestStep::Cancel(n) => {
+                let outlives = match phase {
+                    Some(Phase::ListenerAuth) => Mutation::OutliveListenerAuth,
+                    Some(Phase::RouteAuth) => Mutation::OutliveRouteAuth,
+                    _ => Mutation::OutliveExchange,
+                };
+                if !outlives.is_active() {
+                    self.clients[n].abort();
+                }
+            }
+        }
+        self.runtime.block_on(async {
+            let start = tokio::time::Instant::now();
+            // Yielding keeps the runtime busy, so the clock cannot move.
+            for _ in 0..64 {
+                tokio::task::yield_now().await;
+            }
+            if tokio::time::Instant::now() == start {
+                Ok(())
+            } else {
+                Err(Inconclusive("the clock moved by itself".into()))
+            }
+        })
+    }
+}
+
+impl World for Requests {
+    type Harness = RequestHarness;
+    type Key = RequestKey;
+    type Step = RequestStep;
+    type Effects = Seen;
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn max_states(&self) -> usize {
+        self.max_states
+    }
+
+    fn bounds(&self) -> String {
+        format!(
+            "requests={} publications={} failures={} cancellations={} same_endpoints={}",
+            self.requests,
+            self.publications,
+            self.failures,
+            self.cancellations,
+            self.same_endpoints
+        )
+    }
+
+    fn start(&self) -> Result<RequestHarness, Inconclusive> {
+        RequestHarness::new(self)
+    }
+
+    fn key(harness: &RequestHarness) -> RequestKey {
+        let account = &harness.account;
+        let mut used = Vec::new();
+        let mut number = |pool: usize| {
+            used.iter().position(|&p| p == pool).unwrap_or_else(|| {
+                used.push(pool);
+                used.len() - 1
+            })
+        };
+        let current = (account.current.0, number(account.current.1));
+        let requests = account.requests.iter().map(|request| {
+            request.map(|r| InFlight {
+                pool: number(r.pool),
+                ..r
+            })
+        });
+        let requests = requests.collect();
+        RequestKey {
+            current,
+            next: used.iter().map(|&p| account.selected[p] % 2).collect(),
+            requests,
+            published: account.published,
+            failed: account.failed,
+            cancelled: account.cancelled,
+            violated: harness.violated,
+        }
+    }
+
+    fn apply(harness: &mut RequestHarness, step: &RequestStep) -> Result<Seen, Inconclusive> {
+        let world = harness.world.clone();
+        let phase = match *step {
+            RequestStep::Cancel(n) => harness.account.in_flight(n).map(|r| r.phase),
+            _ => None,
+        };
+        let expected = harness.account.expect(&world, *step);
+        let wrong_pool = match step {
+            RequestStep::Publish => harness.publish()?,
+            _ => None,
+        };
+        harness.run(*step, phase)?;
+        let events = LOG.with_borrow_mut(|log| log.replace(Vec::new()));
+        let events = events.ok_or_else(|| Inconclusive("another harness ended".into()))?;
+        let violation =
+            wrong_pool.or_else(|| (events != expected).then(|| format!("instead of {expected:?}")));
+        harness.violated |= violation.is_some();
+        Ok(Seen { events, violation })
+    }
+
+    fn enabled(
+        &self,
+        _prefix: &[RequestStep],
+        key: &RequestKey,
+    ) -> Result<Vec<RequestStep>, Inconclusive> {
+        if key.violated {
+            return Ok(Vec::new());
+        }
+        let mut steps = Vec::new();
+        if key.published < self.publications {
+            steps.push(RequestStep::Publish);
+        }
+        if key.requests.len() < self.requests {
+            steps.push(RequestStep::Arrive);
+        }
+        for (n, request) in key.requests.iter().enumerate() {
+            let Some(request) = request else { continue };
+            match request.phase {
+                Phase::ListenerAuth | Phase::RouteAuth => {
+                    steps.extend([RequestStep::Allow(n), RequestStep::Deny(n)]);
+                }
+                Phase::Sent { .. } => {
+                    steps.push(RequestStep::Head(n));
+                    if key.failed < self.failures {
+                        steps.push(RequestStep::Unavailable(n));
+                    }
+                }
+                Phase::Receiving { .. } => steps.push(RequestStep::Body(n)),
+            }
+            if key.cancelled < self.cancellations {
+                steps.push(RequestStep::Cancel(n));
+            }
+        }
+        Ok(steps)
+    }
+
+    /// Every peer answers in the end, and only so many times with 503.
+    fn is_system(step: &RequestStep) -> bool {
+        use RequestStep::{Allow, Body, Deny, Head};
+        matches!(step, Allow(_) | Deny(_) | Head(_) | Body(_))
+    }
+
+    fn is_timer(_step: &RequestStep) -> bool {
+        false
+    }
+
+    fn is_good(key: &RequestKey) -> bool {
+        key.requests.iter().all(Option::is_none)
+    }
+}

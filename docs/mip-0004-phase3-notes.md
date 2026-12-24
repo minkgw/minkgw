@@ -11,7 +11,7 @@ Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
 | 3b, branch `claude/mip-0004-p3b-deadlines`, after 3a (#92) | §4.4 clocks: one Tokio clock for request, attempt, auth, idle and L4 deadlines |
 | 3c, branch `claude/mip-0004-p3c-selection-inputs`, stacked on 3b (#93) | §4.4 selection inputs: choice provider, replay of scripted choices, zero-total weights |
 | 3d, branch `claude/mip-0004-p3d-l4-selection`, stacked on 3c | §4.5: namespaced TCP and UDP backends, weighted position across applies |
-| 3e | The bounded request world of §7: two snapshots and requests, reload during auth, one retry, one cancellation. Needs the inputs of 3b and 3c |
+| 3e, branch `claude/mip-0004-p3e-request-snapshots`, after 3d (#95) | The bounded request world of §7: two snapshots and requests, reload during auth, one retry, one cancellation. Needs the inputs of 3b and 3c |
 
 3b and 3c are independent of each other. 3d uses the choices of 3c.
 
@@ -191,8 +191,61 @@ Tests:
   | two publications, three connections | 4,874 | 16,056 |
   | three publications, four connections (deep) | 104,724 | 474,726 |
 
+## 3e: requests across a reload
+
+Product bug found: the key of pooled TLS connections contained the address of
+the parsed client certificate (`spec.tls.backend.clientCertificateRef`). Every
+config parses it again, so a new certificate could get the address of a freed
+one and its idle connections. An unchanged certificate also got a new key with
+every config, and thus new connections. The key now follows the content, in
+`upstream_identity_for`. The model found no bug in the handler itself.
+
+Tests:
+
+- `rama/dp_model/` in the adapter runs the production handler, `apply_config`,
+  `ExtAuthzClient` and upstream client. Auth servers and backends are in memory
+  and the paused clock never moves. Mirrors are recorded where they would be
+  sent. The harness gives each request the config that was current on arrival
+  and compares every check, mirror, send, response and lost connection.
+- A and B differ in auth server, auth stage, endpoints, mirror, header
+  mutations and retry codes. In the shared worlds they have the same endpoints
+  and must keep one pool with its rotation.
+
+  | World | States | Edges |
+  |---|---:|---:|
+  | reload to other endpoints | 345 | 1,051 |
+  | reload with a shared pool | 219 | 499 |
+  | rollback, 8 variants (deep) | 634 to 1,110 | 2,258 to 4,281 |
+  | three requests, other endpoints (deep) | 3,557 | 15,653 |
+  | three requests, shared pool (deep) | 3,083 | 13,697 |
+
+- Nine faults are found with their exact trace, three of them handlers that
+  outlive their client: during listener auth, route auth and the exchange. After
+  a cancellation the handler must stop, and the auth server or backend it was
+  waiting for must see that.
+- `reload_tests.rs`: the TLS half of §4.2 over real sockets, with server name and
+  client certificate as the backend sees them.
+- The search moved from the core's `dp_model` to `minkgw-model-check`, because
+  test code of one crate is not visible in another. A world names its `Effects`.
+- `dp-deep.yml` has a step for `minkgw-dataplane`.
+
+Bounds: GET without a body over HTTP/1. A cancellation aborts the handler, as the
+server does when its client leaves; the server itself is not in the model.
+Failed connects, resets and deadlines are covered by the tests of 3a and 3b.
+
+Phase 3 still owes:
+
+- A decision on the performance of the whole phase. Compared with 2g (5b3f221),
+  `plan_request_exact` executes 5.55% more instructions (limit 5%). 3e adds none
+  of it; the increases of 3a to 3d were each below the limit.
+- The publication scenario of §4.2: a reader between the stores of
+  `publish_config`, with the generation that each reader loaded.
+
 ## Left for Phase 4
 
+- HTTP/2 connections to a target that no config uses any more, such as one with
+  an old client certificate, stay open until the backend closes them, and their
+  entry in `Upstream::h2` stays for ever.
 - When an ejection ends, a failure that is recorded before its timer has run
   starts a new ejection, which that timer then lifts at once. The fix belongs to
   the per-pool ejections of §5.1: skipping the timer while records are shared by

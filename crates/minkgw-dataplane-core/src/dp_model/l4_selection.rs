@@ -247,6 +247,7 @@ impl World for L4Selecting {
     type Harness = L4Harness;
     type Key = L4Key;
     type Step = L4Step;
+    type Effects = Effects;
 
     fn name(&self) -> &'static str {
         self.name

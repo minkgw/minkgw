@@ -305,6 +305,17 @@ impl ExtAuthzClient {
         }
     }
 
+    /// Use `channel`, which is already open, for the plaintext authorization
+    /// server at `addr`. A call that fails on it drops it like any other.
+    pub fn with_channel(self, addr: SocketAddr, channel: Channel) -> Self {
+        let cached = CachedChannel {
+            channel,
+            last_used: tokio::time::Instant::now(),
+        };
+        self.channels.insert((addr, 0), cached);
+        self
+    }
+
     pub async fn check<H: RequestHeaders + ?Sized>(
         &self,
         filter: &ExternalAuthFilter,
@@ -2215,14 +2226,7 @@ mod tests {
             .await
             .unwrap();
         let addr: SocketAddr = "10.0.0.1:9001".parse().unwrap();
-        let client = ExtAuthzClient::with_timeout(default_timeout);
-        client.channels.insert(
-            (addr, 0),
-            CachedChannel {
-                channel,
-                last_used: tokio::time::Instant::now(),
-            },
-        );
+        let client = ExtAuthzClient::with_timeout(default_timeout).with_channel(addr, channel);
         let snap = snapshot_with_backend("ns", "authz", 9001, Some(addr), None);
         (client, snap, seen)
     }

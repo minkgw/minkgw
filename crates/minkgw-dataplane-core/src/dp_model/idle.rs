@@ -312,6 +312,7 @@ impl World for Idling {
     type Harness = IdleHarness;
     type Key = IdleKey;
     type Step = IdleStep;
+    type Effects = Effects;
 
     fn name(&self) -> &'static str {
         self.name

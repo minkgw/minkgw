@@ -38,13 +38,13 @@ use super::tls::PortTlsAcceptor;
 const IN_TIME: Duration = Duration::from_secs(4);
 
 /// A CA and one leaf it signed for `name`, all PEM.
-struct Issued {
-    ca: String,
-    cert: String,
-    key: String,
+pub(super) struct Issued {
+    pub(super) ca: String,
+    pub(super) cert: String,
+    pub(super) key: String,
 }
 
-fn issue(name: &str, usage: rcgen::ExtendedKeyUsagePurpose) -> Issued {
+pub(super) fn issue(name: &str, usage: rcgen::ExtendedKeyUsagePurpose) -> Issued {
     let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     ca_params
@@ -68,7 +68,7 @@ fn server_cert(name: &str) -> Issued {
     issue(name, rcgen::ExtendedKeyUsagePurpose::ServerAuth)
 }
 
-fn certs(pem: &str) -> Vec<CertificateDer<'static>> {
+pub(super) fn certs(pem: &str) -> Vec<CertificateDer<'static>> {
     CertificateDer::pem_slice_iter(pem.as_bytes())
         .map(|c| c.unwrap())
         .collect()
