@@ -175,8 +175,8 @@ impl IdleHarness {
     }
 
     /// Let the session run until it waits. Yielding keeps the runtime busy, so
-    /// the paused clock does not move by itself. A yield runs every task that is
-    /// ready, so one is enough for the only task here.
+    /// the paused clock does not move by itself. Four yields are an empirical
+    /// budget, not a proven bound: with one, the scenarios have the same graphs.
     fn settle(&self) -> Result<(), Inconclusive> {
         let now = self.runtime.block_on(async {
             for _ in 0..4 {

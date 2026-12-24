@@ -63,8 +63,9 @@ Checks of §4.2 that Phase 2 had left out. They found no bug:
   cores and merges the results in the order of the states, so the graph does not
   depend on the threads. The startup world parses its bootstrap certificate once
   and formats only what differs, and the L4 session world yields 4 times per
-  event instead of 16 (one is enough). On a single core the suites take about
-  45 s.
+  event instead of 16. Four is an empirical budget and not a proven bound: with
+  one yield, the current scenarios gave the same graphs. On a single core the
+  suites take about 45 s.
 - **Grant slices on a data plane (§4.2).** `grant_tests.rs` in `minkgw-dataplane`
   reconciles and compiles the never granted, revoked and revoked with a secondary
   cases for both listener owners, and streams each slice from the controller's
