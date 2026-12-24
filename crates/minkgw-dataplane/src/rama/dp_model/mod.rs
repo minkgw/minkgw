@@ -31,8 +31,12 @@ pub(super) enum Mutation {
     RetryInNewestSnapshot,
     /// Mirror each attempt instead of each request.
     MirrorEveryAttempt,
-    /// Go on with a request whose client has left.
-    OutliveClient,
+    /// Go on with a request whose client has left during listener auth.
+    OutliveListenerAuth,
+    /// The same during route auth.
+    OutliveRouteAuth,
+    /// The same once a backend has the request.
+    OutliveExchange,
     /// Build new pools for every config, even for unchanged endpoints.
     RebuildPools,
 }

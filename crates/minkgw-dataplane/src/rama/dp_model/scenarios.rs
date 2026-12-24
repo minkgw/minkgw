@@ -136,6 +136,9 @@ fn a_request_keeps_the_config_it_arrived_with() {
         "got 200 by b",
         "got 403",
         "got 503 by b",
+        "stopped",
+        "left 10.0.1.1",
+        "left 10.0.1.2",
         "lost its connection",
     ] {
         assert!(kinds.contains(kind), "{kind} is not in {kinds:?}");
@@ -179,7 +182,7 @@ fn faulty_handlers_are_found_with_their_trace() {
         ),
         (
             Mutation::MirrorInNewestSnapshot,
-            route,
+            route.clone(),
             vec![Arrive, Publish, Allow(0)],
             "mirrored to 10.0.2.2",
         ),
@@ -196,7 +199,19 @@ fn faulty_handlers_are_found_with_their_trace() {
             "mirrored to 10.0.2.1",
         ),
         (
-            Mutation::OutliveClient,
+            Mutation::OutliveListenerAuth,
+            moved(),
+            vec![Arrive, Cancel(0)],
+            "r0 stopped",
+        ),
+        (
+            Mutation::OutliveRouteAuth,
+            route,
+            vec![Arrive, Cancel(0)],
+            "r0 stopped",
+        ),
+        (
+            Mutation::OutliveExchange,
             moved(),
             vec![Arrive, Allow(0), Cancel(0)],
             "10.0.0.1 lost its connection",

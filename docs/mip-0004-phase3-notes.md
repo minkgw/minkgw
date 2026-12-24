@@ -227,7 +227,10 @@ Tests:
   | three requests, other endpoints (deep) | 3,557 | 15,653 |
   | three requests, shared pool (deep) | 3,083 | 13,697 |
 
-- Seven faults are found with their exact trace.
+- Nine faults are found with their exact trace, three of them handlers that
+  outlive their client: during listener auth, route auth and the exchange. After
+  a cancellation the handler must stop, and the auth server or backend it was
+  waiting for must see that.
 - `reload_tests.rs`: the TLS half of §4.2 over real sockets, with server name and
   client certificate as the backend sees them.
 - The search moved from the core's `dp_model` to `minkgw-model-check`, because

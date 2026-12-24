@@ -167,7 +167,8 @@ fn config(
 
 /// A request that waits for auth while the backend's TLS settings and the
 /// client certificate change uses the old ones, a later one the new ones. A
-/// config that changes neither leaves the pooled connection in use.
+/// new client certificate alone also takes a new connection. A config that
+/// changes nothing here leaves the pooled connection in use.
 #[tokio::test]
 async fn a_reload_changes_the_tls_identity_of_later_requests_only() {
     use rcgen::ExtendedKeyUsagePurpose::{ClientAuth, ServerAuth};
@@ -240,6 +241,11 @@ async fn a_reload_changes_the_tls_identity_of_later_requests_only() {
     finish(send()).await;
     publish("c", "b.backend.test", &new);
     finish(send()).await;
+    // Only the client certificate changes, then nothing does.
+    for name in ["d", "e"] {
+        publish(name, "b.backend.test", &old);
+        finish(send()).await;
+    }
 
     let arrival = |connection, server_name: &str, client: &Issued, config: &str| Arrival {
         connection,
@@ -253,6 +259,8 @@ async fn a_reload_changes_the_tls_identity_of_later_requests_only() {
             arrival(1, "a.backend.test", &old, "a"),
             arrival(2, "b.backend.test", &new, "b"),
             arrival(2, "b.backend.test", &new, "c"),
+            arrival(3, "b.backend.test", &old, "d"),
+            arrival(3, "b.backend.test", &old, "e"),
         ]
     );
 }

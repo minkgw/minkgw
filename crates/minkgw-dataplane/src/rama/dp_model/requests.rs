@@ -383,12 +383,15 @@ impl Account {
             RequestStep::Cancel(_) => {
                 self.cancelled += 1;
                 *self.in_flight(n) = None;
-                match request.phase {
-                    Phase::ListenerAuth | Phase::RouteAuth => Vec::new(),
-                    Phase::Sent { endpoint, .. } | Phase::Receiving { endpoint } => {
-                        vec![format!("{} lost its connection", ip(endpoint))]
+                let peer = match request.phase {
+                    Phase::ListenerAuth | Phase::RouteAuth => {
+                        format!("r{n} left {}", ip(request.kind.auth()))
                     }
-                }
+                    Phase::Sent { endpoint, .. } | Phase::Receiving { endpoint } => {
+                        format!("{} lost its connection", ip(endpoint))
+                    }
+                };
+                vec![format!("r{n} stopped"), peer]
             }
             RequestStep::Publish => unreachable!("handled above"),
         }
@@ -407,7 +410,29 @@ fn put<T>(waiting: &Waiting<T>, request: usize, value: T) {
     waiting.insert(request, value);
 }
 
-/// An authorization server that answers when the script says so.
+/// Records an event if it is dropped before it is finished.
+struct Unfinished(Option<String>);
+
+impl Unfinished {
+    fn new(event: String) -> Self {
+        Self(Some(event))
+    }
+
+    fn finish(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(event) = self.0.take() {
+            record(event);
+        }
+    }
+}
+
+/// An authorization server that answers when the script says so. It reports a
+/// check that the dataplane gives up.
 fn auth_server(kind: Kind, answers: Waiting<oneshot::Sender<bool>>) -> AuthHandler {
     Arc::new(move |check: tonic::Request<CheckRequest>| {
         let answers = Arc::clone(&answers);
@@ -418,10 +443,13 @@ fn auth_server(kind: Kind, answers: Waiting<oneshot::Sender<bool>>) -> AuthHandl
             record(format!("r{request} checked by {}", ip(kind.auth())));
             let (answer, answered) = oneshot::channel();
             put(&answers, request, answer);
-            Ok(tonic::Response::new(match answered.await {
+            let pending = Unfinished::new(format!("r{request} left {}", ip(kind.auth())));
+            let answer = match answered.await {
                 Ok(true) => ok_response(OkHttpResponse::default()),
                 _ => denied_response(7, 403, Vec::new(), ""),
-            }))
+            };
+            pending.finish();
+            Ok(tonic::Response::new(answer))
         })
     })
 }
@@ -477,6 +505,7 @@ impl Choices for Script {
 /// Send request `n` and read the response. Aborting it is what the server does
 /// with a request whose client has left.
 async fn client(proxy: Arc<ProxyService>, n: usize) {
+    let pending = Unfinished::new(format!("r{n} stopped"));
     let request = Request::builder()
         .uri("/")
         .header("host", HOST)
@@ -496,6 +525,7 @@ async fn client(proxy: Arc<ProxyService>, n: usize) {
         "r{n} is {}",
         if whole { "complete" } else { "cut" }
     ));
+    pending.finish();
 }
 
 fn empty_state() -> ProxyState {
@@ -617,19 +647,14 @@ impl RequestHarness {
             .ok_or_else(|| Inconclusive(format!("r{request} is at no backend")))
     }
 
-    /// Run `step` until every task waits.
-    fn run(&mut self, step: RequestStep) -> Result<(), Inconclusive> {
+    /// Run `step` until every task waits. `phase` is that of a request that
+    /// the step cancels.
+    fn run(&mut self, step: RequestStep, phase: Option<Phase>) -> Result<(), Inconclusive> {
         match step {
             RequestStep::Publish => {}
             RequestStep::Arrive => {
                 let request = client(Arc::clone(&self.proxy), self.clients.len());
-                let task = if Mutation::OutliveClient.is_active() {
-                    self.runtime
-                        .spawn(async { drop(tokio::spawn(request).await) })
-                } else {
-                    self.runtime.spawn(request)
-                };
-                self.clients.push(task);
+                self.clients.push(self.runtime.spawn(request));
             }
             RequestStep::Allow(n) | RequestStep::Deny(n) => {
                 let allow = matches!(step, RequestStep::Allow(_));
@@ -644,7 +669,16 @@ impl RequestHarness {
                 self.answer(n, "HTTP/1.1 200 X\r\ncontent-length: 2\r\n\r\n")?;
             }
             RequestStep::Body(n) => self.answer(n, "ok")?,
-            RequestStep::Cancel(n) => self.clients[n].abort(),
+            RequestStep::Cancel(n) => {
+                let outlives = match phase {
+                    Some(Phase::ListenerAuth) => Mutation::OutliveListenerAuth,
+                    Some(Phase::RouteAuth) => Mutation::OutliveRouteAuth,
+                    _ => Mutation::OutliveExchange,
+                };
+                if !outlives.is_active() {
+                    self.clients[n].abort();
+                }
+            }
         }
         self.runtime.block_on(async {
             let start = tokio::time::Instant::now();
@@ -720,12 +754,16 @@ impl World for Requests {
 
     fn apply(harness: &mut RequestHarness, step: &RequestStep) -> Result<Seen, Inconclusive> {
         let world = harness.world.clone();
+        let phase = match *step {
+            RequestStep::Cancel(n) => harness.account.in_flight(n).map(|r| r.phase),
+            _ => None,
+        };
         let expected = harness.account.expect(&world, *step);
         let wrong_pool = match step {
             RequestStep::Publish => harness.publish()?,
             _ => None,
         };
-        harness.run(*step)?;
+        harness.run(*step, phase)?;
         let events = LOG.with_borrow_mut(|log| log.replace(Vec::new()));
         let events = events.ok_or_else(|| Inconclusive("another harness ended".into()))?;
         let violation =
