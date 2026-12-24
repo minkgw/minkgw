@@ -202,7 +202,7 @@ Tests:
 
 ## 3g: readers between stores, and planning cost
 
-Branch `claude/mip-0004-p3g-plan-perf`, from `main` after 3d (#95).
+Branch `claude/mip-0004-p3g-plan-perf`, from `main` after 3f (#96).
 
 Product bug found: a plaintext connection that was accepted while its port had
 an HTTP listener was served by the routes of an HTTPS listener that replaced it,
@@ -226,8 +226,15 @@ mirrors and the compiler stopped inlining the exact host lookup. Routes without
 mirrors now skip the selection, and pool and TLS policy lookups borrow their key
 instead of allocating both names.
 
-Cumulative instructions since 5b3f221 (@@):
+Cumulative instructions since 5b3f221, without 3e:
 
-| Scenario | Before 3g | With 3g |
+| Scenario | `main` after 3f | With 3g |
 |---|---:|---:|
-@@TABLE
+| `plan_request_exact` | +5.82% | -32.23% |
+| `plan_request_prefix_scan` | -0.78% | -15.84% |
+| `plan_request_no_match` | +1.70% | +1.14% |
+| `apply_config_cold` | -0.04% | -0.03% |
+| `apply_config_endpoint_update` | +0.08% | -0.08% |
+| `frontend_tls_select` | +0.23% | 0.00% |
+| `listener_manager_idle_100_ticks` | +0.49% | +0.49% |
+| `compile_config` | -0.17% | +0.11% |
