@@ -302,6 +302,14 @@ mod parent_known_tests {
             creation_timestamp: None,
         };
 
+        // The placeholder of an invalid backendRef names no Service to wake.
+        let mut with_invalid = route_with_mirror.clone();
+        with_invalid.rules[0].backend_refs[0].namespace.clear();
+        with_invalid.rules[0].backend_refs[0].name.clear();
+        let named = with_invalid.backends();
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0].name, "mirror-svc");
+
         // RouteState::backend_refs exposes both primary and mirror Services with exact ports.
         let refs = route_with_mirror.backend_refs();
         assert!(
