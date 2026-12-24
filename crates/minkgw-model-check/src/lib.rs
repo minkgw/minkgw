@@ -16,6 +16,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+pub mod race;
 pub mod search;
 
 /// An edge, as `(source node, index into its outgoing edges)`.
