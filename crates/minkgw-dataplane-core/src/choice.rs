@@ -5,6 +5,7 @@
 //! and to chance.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 thread_local! {
     // Each worker walks its own rotation, so the proportions hold per worker
@@ -12,11 +13,14 @@ thread_local! {
     static POSITION: Cell<u64> = const { Cell::new(0) };
 }
 
-pub trait Choices {
-    /// The next position in the rotation over weighted backends. Drawn only for
-    /// a list with a backend that may get traffic.
+/// Supplies the positions of a rotation over weighted backends.
+pub trait Positions {
+    /// The next position. Drawn only for a list with a backend that may get
+    /// traffic.
     fn position(&mut self) -> u64;
+}
 
+pub trait Choices: Positions {
     /// A uniform sample in `[0.0, 1.0)`. Drawn only for a mirror that gets some
     /// requests but not all.
     fn roll(&mut self) -> f64;
@@ -26,7 +30,7 @@ pub trait Choices {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WorkerChoices;
 
-impl Choices for WorkerChoices {
+impl Positions for WorkerChoices {
     fn position(&mut self) -> u64 {
         POSITION.with(|next| {
             let position = next.get();
@@ -34,9 +38,18 @@ impl Choices for WorkerChoices {
             position
         })
     }
+}
 
+impl Choices for WorkerChoices {
     fn roll(&mut self) -> f64 {
         rand::random()
+    }
+}
+
+/// A rotation that all workers share, as each TCP and UDP target has one.
+impl Positions for &AtomicU64 {
+    fn position(&mut self) -> u64 {
+        self.fetch_add(1, Ordering::Relaxed)
     }
 }
 
@@ -83,13 +96,16 @@ impl Script {
 }
 
 #[cfg(test)]
-impl Choices for Script {
+impl Positions for Script {
     fn position(&mut self) -> u64 {
         let next = self.positions.get(self.drawn.positions);
         self.drawn.positions += 1;
         *next.expect("an unexpected draw of a position")
     }
+}
 
+#[cfg(test)]
+impl Choices for Script {
     fn roll(&mut self) -> f64 {
         let next = self.rolls.get(self.drawn.rolls);
         self.drawn.rolls += 1;

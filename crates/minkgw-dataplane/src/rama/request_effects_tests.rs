@@ -16,7 +16,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
-use minkgw_dataplane_core::choice::Choices;
+use minkgw_dataplane_core::choice::{Choices, Positions};
 use minkgw_dataplane_core::plan::{
     HeaderSink, ListenerResolution, Plan, RequestFacts, plan_request_with_listener,
     resolve_listener,
@@ -872,14 +872,16 @@ struct Script {
     rolls: Vec<f64>,
 }
 
-impl Choices for Script {
+impl Positions for Script {
     fn position(&mut self) -> u64 {
         assert!(!self.positions.is_empty(), "an unexpected position");
         let position = self.positions.remove(0);
         effect_log::record(|| format!("position {position}"));
         position
     }
+}
 
+impl Choices for Script {
     fn roll(&mut self) -> f64 {
         assert!(!self.rolls.is_empty(), "an unexpected roll");
         let roll = self.rolls.remove(0);
