@@ -15,6 +15,8 @@ mod frontend_tls_tests;
 #[cfg(test)]
 mod grant_tests;
 mod health;
+#[cfg(test)]
+mod mixed_version_tests;
 mod proxy;
 #[cfg(test)]
 mod reload_tests;

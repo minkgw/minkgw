@@ -75,3 +75,12 @@ Checks of §4.2 that Phase 2 had left out. They found no bug:
   `minkgw-dataplane` has the controller as a dev-dependency. No bug was found.
   Without the grant check of the compiler, or with its last reference in place of
   the first, the tests fail.
+- **Mixed versions (§4.2).** `scripts/ci/mixed-versions.sh` builds the data plane
+  and the config server of `6f2ac56` (schema 4.0.0) and runs the CA-only trace of
+  `mixed_version_tests.rs` with them, on the first connection and on a reconnect.
+  This controller rejects the old pod, cold and warm, without a delivery, a report
+  or a credited fingerprint, and the warm pod still refuses anonymous clients. The
+  new receiver has the reject-all verifier installed when its report arrives, and
+  the old controller rejects it. Without the version check, both tests of the old
+  pod fail. The build takes about 2 minutes and the tests 12 s, so they run in a
+  job of their own in the nightly `dp-deep` workflow and are ignored elsewhere.

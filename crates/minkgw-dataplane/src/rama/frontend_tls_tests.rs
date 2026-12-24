@@ -384,16 +384,18 @@ impl Proxy {
         client: &Arc<rustls::ClientConfig>,
         sni: &str,
     ) -> std::io::Result<TlsStream<TcpStream>> {
-        let pass = async {
-            let socket = self.next_handoff().await;
-            self.acceptor.send(socket).await.unwrap();
-        };
         let (tls, ()) = tokio::time::timeout(IN_TIME, async {
-            tokio::join!(handshake(tcp, client, sni), pass)
+            tokio::join!(handshake(tcp, client, sni), self.pass_next())
         })
         .await
         .expect("handshake decided in time");
         tls
+    }
+
+    /// Pass the next accepted HTTPS socket on to the TLS acceptor.
+    pub(super) async fn pass_next(&mut self) {
+        let socket = self.next_handoff().await;
+        self.acceptor.send(socket).await.unwrap();
     }
 
     /// A request without TLS on a new connection to `port`.
