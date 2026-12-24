@@ -23,7 +23,7 @@ use log::{debug, info, warn};
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
-use crate::l4_proxy::{L4Config, L4ConfigSlot, L4RouteTarget, resolve_upstream};
+use crate::l4_proxy::{L4Backend, L4Config, L4ConfigSlot, L4RouteTarget, resolve_upstream};
 use crate::router::ServiceLbMap;
 
 /// Default idle timeout for a UDP session. Far shorter than the TCP default:
@@ -75,21 +75,44 @@ enum SessionRoute {
         upstream: Arc<UdpSocket>,
         reply_pump: tokio::task::JoinHandle<()>,
     },
-    /// Drops the client's datagrams while the backend at `slot` has no address.
-    /// The slot was chosen from `target` and stays the client's place in every
-    /// target with the [`same_split`].
+    /// Drops the client's datagrams while the backend at `slot` of `target` has
+    /// no address. A new target moves the client as [`counterpart`] says.
     Reject {
         target: Arc<L4RouteTarget>,
         slot: usize,
     },
 }
 
-/// Whether both targets divide the traffic of one listener in the same way, so
-/// that a slot has the same share in both.
-fn same_split(a: &Arc<L4RouteTarget>, b: &Arc<L4RouteTarget>) -> bool {
-    let weights = a.backends.iter().map(|b| b.weight);
-    Arc::ptr_eq(a, b)
-        || (a.listener == b.listener && weights.eq(b.backends.iter().map(|b| b.weight)))
+/// Where a client that was rejected at `slot` of `old` belongs in `new`.
+///
+/// It stays with its backend, wherever that is in the new list. If the backend
+/// is gone, the client goes to a new one of the same weight, which took over
+/// that share: a repaired ref or a replacement. Every backend has at most one
+/// counterpart, so no share is lost or counted twice, and equal entries, such as
+/// invalid refs, are interchangeable. Without a counterpart, or on another
+/// listener, the client has to choose again.
+fn counterpart(old: &Arc<L4RouteTarget>, slot: usize, new: &Arc<L4RouteTarget>) -> Option<usize> {
+    if Arc::ptr_eq(old, new) {
+        return Some(slot);
+    }
+    if old.listener != new.listener {
+        return None;
+    }
+    let mut free: Vec<bool> = vec![true; new.backends.len()];
+    let mut found: Vec<Option<usize>> = vec![None; old.backends.len()];
+    let passes: [fn(&L4Backend, &L4Backend) -> bool; 2] =
+        [|a, b| a == b, |a, b| a.weight == b.weight];
+    for matches in passes {
+        for (backend, found) in old.backends.iter().zip(&mut found) {
+            if found.is_none() {
+                *found = (0..free.len()).find(|&i| free[i] && matches(backend, &new.backends[i]));
+                if let Some(i) = *found {
+                    free[i] = false;
+                }
+            }
+        }
+    }
+    found[slot]
 }
 
 impl Drop for Session {
@@ -145,8 +168,8 @@ impl Sessions {
         lbs: &ServiceLbMap,
     ) -> Result<(), String> {
         let now = self.now_ms();
-        let session = self.table.get(&peer);
-        if let Some(session) = session {
+        let mut session = self.table.get_mut(&peer);
+        if let Some(session) = &session {
             session.activity.last_ms.store(now, Ordering::Relaxed);
             if let SessionRoute::Forward { upstream, .. } = &session.route
                 && !session.activity.dead.load(Ordering::Relaxed)
@@ -165,14 +188,14 @@ impl Sessions {
             .ok_or_else(|| format!("UDP listener on port {port} has no UDPRoute"))?;
         // The backend of a rejected client and the address it has by now.
         let mut recovered = None;
-        if let Some(SessionRoute::Reject {
-            target: chosen_from,
-            slot,
-        }) = session.map(|s| &s.route)
-            && same_split(chosen_from, target)
+        if let Some(session) = &mut session
+            && let SessionRoute::Reject { target: old, slot } = &session.route
+            && let Some(slot) = counterpart(old, *slot, target)
         {
-            let backend = &target.backends[*slot];
+            let backend = &target.backends[slot];
             let Some(addr) = resolve_upstream(cfg, lbs, backend) else {
+                let target = Arc::clone(target);
+                session.route = SessionRoute::Reject { target, slot };
                 return Ok(());
             };
             recovered = Some((backend, addr));
@@ -342,7 +365,6 @@ pub async fn udp_listener_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::l4_proxy::L4Backend;
     use crate::pool::Pool;
     use arc_swap::ArcSwap;
 
@@ -674,6 +696,103 @@ mod tests {
             }
             assert_eq!((delivered(&c).await, delivered(&a).await), (80, to_a));
         }
+    }
+
+    #[tokio::test]
+    async fn rejected_clients_follow_their_backend_when_the_list_is_reordered() {
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let [to_a, to_b] = [&a, &b].map(|s| s.local_addr().unwrap());
+        let only_a = lbs_for(&[("a", 1, to_a)]);
+        let both = lbs_for(&[("a", 1, to_a), ("b", 1, to_b)]);
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let mut sessions = Sessions::new(Duration::from_secs(60), 100);
+        let before = routed(1, &[("a", 1, 1), ("b", 1, 1)]);
+        let swapped = routed(1, &[("b", 1, 1), ("a", 1, 1)]);
+        let rounds = [
+            (&before, &only_a, 0),
+            (&swapped, &only_a, 0),
+            (&swapped, &both, 50),
+        ];
+        for (cfg, lbs, to_b) in rounds {
+            for peer in peers(100) {
+                let _ = sessions.forward(&socket, 1, peer, b"x", cfg, lbs).await;
+            }
+            assert_eq!((delivered(&a).await, delivered(&b).await), (50, to_b));
+        }
+    }
+
+    #[test]
+    fn a_rejected_client_belongs_to_its_backend_or_the_one_that_took_its_share() {
+        type List = &'static [(&'static str, u16, u32)];
+        let cases: [(&str, List, List, &[Option<usize>]); 9] = [
+            (
+                "reorder with equal placeholders",
+                &[("", 0, 1), ("a", 1, 1), ("", 0, 1)],
+                &[("a", 1, 1), ("", 0, 1), ("", 0, 1)],
+                &[Some(1), Some(0), Some(2)],
+            ),
+            (
+                "repair",
+                &[("a", 1, 1), ("", 0, 1)],
+                &[("a", 1, 1), ("b", 1, 1)],
+                &[Some(0), Some(1)],
+            ),
+            (
+                "reorder and repair",
+                &[("a", 1, 8), ("", 0, 1), ("", 0, 1)],
+                &[("", 0, 1), ("b", 1, 1), ("a", 1, 8)],
+                &[Some(2), Some(0), Some(1)],
+            ),
+            (
+                "repair of refs that differ in weight",
+                &[("", 0, 1), ("", 0, 2)],
+                &[("b", 1, 2), ("a", 1, 1)],
+                &[Some(1), Some(0)],
+            ),
+            (
+                "revoked grant",
+                &[("a", 1, 1), ("b", 1, 1)],
+                &[("", 0, 1), ("b", 1, 1)],
+                &[Some(0), Some(1)],
+            ),
+            (
+                "replacement",
+                &[("a", 1, 1), ("b", 1, 1)],
+                &[("c", 1, 1), ("a", 1, 1)],
+                &[Some(1), Some(0)],
+            ),
+            (
+                "removal",
+                &[("a", 1, 1), ("b", 1, 1), ("c", 1, 1)],
+                &[("a", 1, 1), ("c", 1, 1)],
+                &[Some(0), None, Some(1)],
+            ),
+            (
+                "addition",
+                &[("a", 1, 1), ("b", 1, 1)],
+                &[("c", 1, 1), ("b", 1, 1), ("a", 1, 1)],
+                &[Some(2), Some(1)],
+            ),
+            (
+                "another weight",
+                &[("a", 1, 1), ("b", 1, 1)],
+                &[("a", 1, 1), ("b", 1, 2)],
+                &[Some(0), None],
+            ),
+        ];
+        let target = |list: List| Arc::clone(&routed(1, list).udp_proxy[&1]);
+        for (what, old, new, expected) in cases {
+            let (old, new) = (target(old), target(new));
+            let slots = 0..old.backends.len();
+            let moved: Vec<_> = slots.map(|slot| counterpart(&old, slot, &new)).collect();
+            assert_eq!(moved, expected, "{what}");
+        }
+
+        let old = target(&[("a", 1, 1)]);
+        let mut new = L4RouteTarget::new(old.listener.clone(), old.backends.clone());
+        new.listener.name = "other".into();
+        assert_eq!(counterpart(&old, 0, &Arc::new(new)), None);
     }
 
     #[tokio::test]
