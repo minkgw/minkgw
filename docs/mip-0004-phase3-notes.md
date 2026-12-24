@@ -8,7 +8,7 @@ Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
 | PR | Content |
 |---|---|
 | 3a, branch `claude/mip-0004-p3a-mirrors`, stacked on 2g (#90) | §4.3: mirror payloads, retry while a response is in flight, effect order |
-| 3b, branch `claude/mip-0004-p3b-deadlines`, stacked on 3a (#92) | §4.4 clocks: one Tokio clock for request, attempt, auth, idle and L4 deadlines |
+| 3b, branch `claude/mip-0004-p3b-deadlines`, after 3a (#92) | §4.4 clocks: one Tokio clock for request, attempt, auth, idle and L4 deadlines |
 | 3c | §4.4 selection inputs: choice provider, replay of scripted choices, zero-total weights |
 | 3d | §4.5: namespaced TCP and UDP backends, weighted position across applies |
 | 3e | The bounded request world of §7: two snapshots and requests, reload during auth, one retry, one cancellation. Needs the inputs of 3b and 3c |
@@ -89,8 +89,8 @@ How it works now:
   Latency metrics and logs still use `std::time::Instant`.
 - `IdleDeadline` in `l4_proxy.rs` is shared by both directions. Bytes read count
   as activity, and so does each partial write. EOF, a flush and a shutdown do
-  not, so a TLS client has one idle timeout to take what rustls has buffered
-  (up to 64 KiB). A direction's timer moves only when it fires.
+  not, so a TLS client has one idle timeout to take what rustls has buffered.
+  That is one chunk, up to 16 KiB, because every chunk is flushed. A direction's timer moves only when it fires.
 - `request.time` in an auth check is supplied by the adapter, through
   `AuthCheckInput::time`.
 

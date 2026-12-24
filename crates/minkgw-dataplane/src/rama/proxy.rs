@@ -5,6 +5,7 @@
 //! `http` crate's, so the core's header traits are implemented here on thin
 //! newtypes and nothing is copied per request beyond what forwarding needs.
 
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -1523,15 +1524,15 @@ fn frame_for_trailers(headers: &mut HeaderMap, trailers: &HeaderMap, h2_upstream
     }
     headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
     // The client may have announced none of them, or only some.
-    let is_announced = |headers: &HeaderMap, name: &HeaderName| {
-        let lines = headers.get_all(TRAILER).iter();
-        lines
-            .filter_map(|line| line.to_str().ok())
-            .flat_map(|line| line.split(','))
-            .any(|announced| announced.trim().eq_ignore_ascii_case(name.as_str()))
-    };
+    let announced: HashSet<HeaderName> = headers
+        .get_all(TRAILER)
+        .iter()
+        .filter_map(|line| line.to_str().ok())
+        .flat_map(|line| line.split(','))
+        .filter_map(|name| name.trim().parse().ok())
+        .collect();
     for name in trailers.keys() {
-        if is_permitted_trailer(name.as_str()) && !is_announced(headers, name) {
+        if is_permitted_trailer(name.as_str()) && !announced.contains(name) {
             headers.append(TRAILER, HeaderValue::from(name.clone()));
         }
     }
