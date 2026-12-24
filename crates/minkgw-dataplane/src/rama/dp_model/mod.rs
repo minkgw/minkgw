@@ -1,14 +1,18 @@
-//! Bounded model check of the request handler while configs change (MIP-0004
-//! §4.2, §4.3 and Phase 3 of §7).
+//! Bounded model check of the request handler while configs change, and of the
+//! idle connection budget (MIP-0004 §4.2, §4.3, §5.1 and §7).
 //!
 //! [`requests`] drives the production [`ProxyService`] between scripted
 //! authorization servers and backends, with configs published by the
-//! production `apply_config`. [`scenarios`] holds the named worlds and their
-//! deliberate faults. The search is the one of `minkgw-model-check`.
+//! production `apply_config`. [`budget`] returns connections to the production
+//! HTTP/1 pool from several worker threads. [`scenarios`] and
+//! [`budget_scenarios`] hold the named worlds and their deliberate faults. The search is the one of `minkgw-model-check`.
 //!
 //! [`ProxyService`]: super::proxy::ProxyService
 
+mod budget;
+mod budget_scenarios;
 mod requests;
+mod run;
 mod scenarios;
 
 use std::cell::{Cell, RefCell};
@@ -39,6 +43,24 @@ pub(super) enum Mutation {
     OutliveExchange,
     /// Build new pools for every config, even for unchanged endpoints.
     RebuildPools,
+    /// Check the idle budget before a connection is inserted, but count the
+    /// connection only then, as before §5.1.
+    ReserveAfterInsert,
+    /// Take the place that an eviction freed without checking that it is still
+    /// free, as before §5.1.
+    KeepEvictedPlace,
+    /// Drop a return that has lost the place it freed once.
+    EvictOnce,
+    /// Keep the place of a connection that a full target rejects.
+    LeakRejectedPlace,
+}
+
+/// What one event was seen to do.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Seen {
+    pub(super) events: Vec<String>,
+    /// How that differs from what should have happened.
+    pub(super) violation: Option<String>,
 }
 
 thread_local! {
@@ -48,8 +70,12 @@ thread_local! {
 }
 
 impl Mutation {
+    fn active() -> Option<Self> {
+        ACTIVE.get()
+    }
+
     pub(super) fn is_active(self) -> bool {
-        ACTIVE.get() == Some(self)
+        Self::active() == Some(self)
     }
 
     /// Run `f` with this fault active on the current thread.

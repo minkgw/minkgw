@@ -1,12 +1,17 @@
-//! Forces one interleaving of two OS threads (MIP-0004 §5.1).
+//! Forces the interleaving of OS threads (MIP-0004 §5.1).
 //!
 //! The code under test calls [`checkpoint`] between a read and the update that
 //! relies on it. A test installs a [`Gate`] on a worker thread. The worker then
 //! stops at the named checkpoint until the test releases it. On every other
 //! thread a checkpoint does nothing.
+//!
+//! A model that tries every interleaving runs its workers as [`Stepped`]
+//! threads instead, which stop at each checkpoint on their list.
 
 use std::cell::RefCell;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::panic::resume_unwind;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// Bounds the wait for a checkpoint, so a missed one fails the test.
@@ -14,6 +19,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 
 thread_local! {
     static GATES: RefCell<Vec<Gate>> = const { RefCell::new(Vec::new()) };
+    static STOPS: RefCell<Option<Stops>> = const { RefCell::new(None) };
 }
 
 /// The worker's side: where it stops, once.
@@ -68,9 +74,91 @@ impl Held {
     pub fn release(self) {}
 }
 
+/// The checkpoints at which a [`Stepped`] thread still has to stop.
+struct Stops {
+    left: Vec<&'static str>,
+    reached: Sender<&'static str>,
+    released: Receiver<()>,
+}
+
+/// A worker thread that runs from one checkpoint to the next. Dropping it lets
+/// the worker run to its end and waits for that.
+pub struct Stepped<T> {
+    reached: Receiver<&'static str>,
+    release: Option<Sender<()>>,
+    thread: Option<JoinHandle<T>>,
+}
+
+/// Where a step of a worker ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress<T> {
+    At(&'static str),
+    Done(T),
+}
+
+impl<T: Send + 'static> Stepped<T> {
+    /// A worker that will do `work`. Each entry of `stops` stops it once at the
+    /// checkpoint of that name. It must hold no lock there that another worker
+    /// needs, so a checkpoint that is also passed with a lock held may only be
+    /// listed as often as it is passed without.
+    pub fn new(stops: Vec<&'static str>, work: impl FnOnce() -> T + Send + 'static) -> Self {
+        let (reached_tx, reached_rx) = channel();
+        let (release_tx, release_rx) = channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let _ = release_rx.recv();
+            let stops = Stops {
+                left: stops,
+                reached: reached_tx,
+                released: release_rx,
+            };
+            STOPS.with_borrow_mut(|slot| *slot = Some(stops));
+            work()
+        });
+        Self {
+            reached: reached_rx,
+            release: Some(release_tx),
+            thread: Some(thread),
+        }
+    }
+
+    /// Run the worker until its next stop or its end. A panic of the worker
+    /// goes on in the caller.
+    pub fn step(&mut self) -> Progress<T> {
+        let release = self.release.as_ref().expect("the worker has not ended");
+        // A worker that has panicked is reported by the join below.
+        let _ = release.send(());
+        match self.reached.recv_timeout(PATIENCE) {
+            Ok(name) => Progress::At(name),
+            Err(RecvTimeoutError::Timeout) => panic!("a worker is blocked between checkpoints"),
+            Err(RecvTimeoutError::Disconnected) => {
+                self.release = None;
+                let thread = self.thread.take().expect("joined once");
+                Progress::Done(thread.join().unwrap_or_else(|panic| resume_unwind(panic)))
+            }
+        }
+    }
+}
+
+impl<T> Drop for Stepped<T> {
+    fn drop(&mut self) {
+        self.release = None;
+        // After a failed step the worker may be blocked for ever.
+        if let Some(thread) = self.thread.take().filter(|_| !std::thread::panicking()) {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Stops the thread if its gate names this checkpoint. The gate is used up, so
 /// a retry passes. Callers must not hold a lock here.
 pub fn checkpoint(name: &str) {
+    STOPS.with_borrow_mut(|stops| {
+        let Some(stops) = stops else { return };
+        if let Some(next) = stops.left.iter().position(|stop| *stop == name) {
+            let _ = stops.reached.send(stops.left.swap_remove(next));
+            let _ = stops.released.recv();
+        }
+    });
     let gate = GATES.with_borrow_mut(|gates| {
         let next = gates.iter().position(|gate| gate.at == name)?;
         Some(gates.remove(next))
@@ -111,6 +199,51 @@ mod tests {
             worker.join().unwrap();
         });
         assert_eq!(steps.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn a_stepped_worker_stops_as_often_as_listed() {
+        let passes = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = passes.clone();
+        let mut worker = Stepped::new(vec!["read", "retry", "read"], move || {
+            for name in ["read", "other", "read", "read"] {
+                checkpoint(name);
+                passes.fetch_add(1, Ordering::SeqCst);
+            }
+            "done"
+        });
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            0,
+            "it waits for its first step"
+        );
+        assert_eq!(worker.step(), Progress::At("read"));
+        assert_eq!(seen.load(Ordering::SeqCst), 0);
+        assert_eq!(worker.step(), Progress::At("read"));
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+        assert_eq!(worker.step(), Progress::Done("done"));
+        assert_eq!(seen.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn a_dropped_worker_runs_to_its_end() {
+        let passes = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = passes.clone();
+        let mut worker = Stepped::new(vec!["read", "read"], move || {
+            for _ in 0..2 {
+                checkpoint("read");
+                passes.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        assert_eq!(worker.step(), Progress::At("read"));
+        drop(worker);
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "the worker failed")]
+    fn a_panic_of_a_stepped_worker_reaches_the_caller() {
+        Stepped::new(Vec::new(), || panic!("the worker failed")).step();
     }
 
     #[test]

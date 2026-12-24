@@ -1,19 +1,20 @@
 # MIP-0004 Phase 4 Notes
 
 Restart-survival notes for Phase 4 of `docs/mip-0004-dp-verification.md`.
-Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
+Process rules (branches, reviews, toolchain) are in the Phase 1 notes. 4g is the
+last slice. What the phase leaves open is under "Known limits" at the end.
 
 ## PR plan
 
 | PR | Content |
 |---|---|
-| 4a, branch `claude/mip-0004-p4a-worker-races` | §5.1: ejection races, ejections per pool, the idle connection budget |
-| 4b, branch `claude/mip-0004-p4b-http1-reuse`, stacked on 4a | §5.2, HTTP/1: split the dial from the handshake for `TestIo`; reuse only after the upload has finished too; `is_ready()` at checkout; abandonment and the next exchange; early response with two clients; the nine reuse pairs |
-| 4c, branch `claude/mip-0004-p4c-h2-udp`, stacked on 4b | §5.2, HTTP/2 and UDP: cancel one of two streams on a shared connection; UDP with one session slot, a reload and a dead peer; close HTTP/2 connections to targets that no config uses any more |
-| 4d, branch `claude/mip-0004-p4d-handshake-limit`, from `main` | A time limit for the TLS handshakes of `TLSRoute` Terminate. Check whether HTTPS listeners need one as well |
-| 4e, branch `claude/mip-0004-p4e-session-drain`, 4c with 4d merged | §5.3, product change: TCP, `TLSRoute`, WebSocket and UDP sessions hold the shutdown guard; listeners and new UDP peers stop when the drain starts |
-| 4f, branch `claude/mip-0004-p4f-drain-tests`, stacked on 4e | §5.3, evidence: the subprocess tests for each protocol alone and for all together, with normal and timed-out drain |
-| 4g | Deep tier: every order of the worker steps of 4a as a `dp_model`, and the phase-end comparison `make perf-gate PERF_BASE=<commit before Phase 4>` |
+| 4a (#99), branch `claude/mip-0004-p4a-worker-races` | §5.1: ejection races, ejections per pool, the idle connection budget |
+| 4b (#101), branch `claude/mip-0004-p4b-http1-reuse`, stacked on 4a | §5.2, HTTP/1: split the dial from the handshake for `TestIo`; reuse only after the upload has finished too; `is_ready()` at checkout; abandonment and the next exchange; early response with two clients; the nine reuse pairs |
+| 4c (#102), branch `claude/mip-0004-p4c-h2-udp`, stacked on 4b | §5.2, HTTP/2 and UDP: cancel one of two streams on a shared connection; UDP with one session slot, a reload and a dead peer; close HTTP/2 connections to targets that no config uses any more |
+| 4d (#100), branch `claude/mip-0004-p4d-handshake-limit`, from `main` | A time limit for the TLS handshakes of `TLSRoute` Terminate. Check whether HTTPS listeners need one as well |
+| 4e (#103), branch `claude/mip-0004-p4e-session-drain`, 4c with 4d merged | §5.3, product change: TCP, `TLSRoute`, WebSocket and UDP sessions hold the shutdown guard; listeners and new UDP peers stop when the drain starts |
+| 4f (#104), branch `claude/mip-0004-p4f-drain-tests`, stacked on 4e | §5.3, evidence: the subprocess tests for each protocol alone and for all together, with normal and timed-out drain |
+| 4g, branch `claude/mip-0004-p4g-deep-tier`, from `main` | Deep tier: every order of the worker steps of 4a as a `dp_model`, and the phase-end comparison `make perf-gate PERF_BASE=96cf428`, the commit before Phase 4 |
 
 4c needs the handshake split of 4b, and 4f needs 4e. The others are independent,
 but 4b and 4a both change `client.rs`, and 4d and 4e both change `l4_proxy.rs`.
@@ -29,7 +30,8 @@ but 4b and 4a both change `client.rs`, and 4d and 4e both change `l4_proxy.rs`.
 | A `dp-deep.yml` step for `minkgw-dataplane` with its first `dp_model` | Phase 1 and 2 notes | #97 (3e), done |
 
 The install, ACK, handshake and HTTP 500 checks of the grant section, which 2a
-deferred to "a dataplane PR", have no PR yet. They are not part of §5.
+deferred to "a dataplane PR", have no PR yet. They are not part of §5, so they
+stay open after this phase.
 
 ## 4a: worker races and ejections per pool
 
@@ -335,3 +337,79 @@ The subprocess test does not run the dataplane as process 1, which needs a PID
 namespace and so privileges. Without the fix it sees death by signal instead of
 status 0. Checked once by hand with `unshare --pid`: without the fix the process
 still ran 5 s after `SIGTERM`, with it the process exits at once.
+
+## 4g: every order of the worker steps, and the end of the phase
+
+No product bug found. The two races of 4a and its other schedules now run in every
+order, not only in the one that a test forces.
+
+- `race::Stepped` in `minkgw-model-check` runs a worker thread from one checkpoint
+  to the next. A step of the model is one such run, so production code decides
+  what happens, on real threads, but only one runs at a time. The checkpoints are
+  those of 4a. Each lies between a check and the update that relies on it.
+- `dp_model/ejection.rs` in the core: workers report failures and select
+  endpoints, the clock moves, and due timers run, possibly late. No pool may be
+  without a ready endpoint, no selection may fail, each ejection lasts exactly
+  its time, and one outage counts once across pools.
+- `rama/dp_model/budget.rs` in the adapter: workers return connections to a pool
+  with 1,023 or 1,024 idle ones, with and without an expired one, while requests
+  take some and the sweep runs. The places must cover the idle connections and
+  never exceed 1,024. A return is dropped only if its target is full or it has
+  lost its place twice.
+- Eight faults are found with their exact trace. Among them are the races of
+  §5.1, in four steps for ejections and four for the budget.
+
+| World | States | Edges |
+|---|---:|---:|
+| ejections from one pool | 131 | 269 |
+| ejections from two pools | 152 | 269 |
+| returns to the last place | 48 | 69 |
+| returns to a full pool, without and with an expired connection | 160, 231 | 275, 422 |
+| three workers, one pool of 2 or 3 endpoints (deep) | 1,194, 3,934 | 3,562, 12,527 |
+| three workers, two pools (deep) | 4,453 | 14,061 |
+| three workers return connections, 4 variants (deep) | 2,351 to 7,920 | 6,313 to 26,543 |
+
+The deep worlds add about 13 s to the core step of `dp-deep.yml` and 32 s to the
+dataplane step on 4 cores, of the 20 minutes that the job has. Its filter picks
+them up, so the workflow did not change. Fourth operations were tried and left
+out: the search for two pools took 101 s, that for returns over 4 minutes.
+
+Bounds: a run between two checkpoints is one step, so orders within one, such as
+an eviction that loses its target to another worker, are not covered. Nor are
+memory orderings.
+
+Also here: the drain test with an active session counted its silence from a time
+before any exchange. It now needs a reply first.
+
+Cumulative instructions of `main` after 4f since 96cf428, the last commit before
+Phase 4. 4g changes only test code:
+
+| Scenario | Difference |
+|---|---:|
+| `plan_request_exact` | 0.00% |
+| `plan_request_prefix_scan` | +2.67% |
+| `plan_request_no_match` | +0.23% |
+| `apply_config_cold` | +0.30% |
+| `apply_config_endpoint_update` | +0.04% |
+| `frontend_tls_select` | -0.15% |
+| `listener_manager_idle_100_ticks` | +4.64% |
+| `compile_config` | -0.16% |
+
+All are within the limit of 5%. The largest is the drain signal that the listener
+manager polls in each pass since 4e. The HTTP/1 pool is not in the gate; 4a has a
+benchmark of its contention.
+
+## Known limits
+
+Phase 4 is complete. These stay as they are until somebody takes them up:
+
+| Limit | From |
+|---|---|
+| WebSocket connections have no idle timeout. One whose client vanished stays open, and holds the drain until its limit | 4e |
+| A connection that was accepted but not yet picked up by the HTTP stack when the drain starts is closed without an answer. `preStopSeconds` makes it rare | 4e |
+| A pod with a session that stays open, or with recent UDP clients at the default idle timeout, drains for the full 25 s and exits with status 1 | 4e |
+| The TCP connect and TLS handshake to an HTTP backend have only the timeouts of the route | 4d |
+| A client that keeps sending to a UDP backend that vanished without an ICMP error keeps its session | 4c |
+| Two returns to one target with one place left can both evict, and one is then dropped. The budget holds | 4b |
+| The run of 5xx responses is shared by all Services with the same endpoint address | 4a |
+| The install, ACK, handshake and HTTP 500 checks of the grant section | Phase 2 |

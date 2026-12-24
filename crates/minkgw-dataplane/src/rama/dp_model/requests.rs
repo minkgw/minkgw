@@ -35,7 +35,7 @@ use minkgw_types::{
 use super::super::client::Upstream;
 use super::super::ext_authz_tests::{AuthHandler, auth_in_memory, denied_response, ok_response};
 use super::super::proxy::{ProxyService, effect_log, ext_authz_test_metrics};
-use super::{LOG, Mutation, pool_of, record};
+use super::{LOG, Mutation, Seen, pool_of, record};
 
 pub(super) const NAMESPACE: &str = "ns";
 pub(super) const WEB: &str = "web";
@@ -271,13 +271,6 @@ impl fmt::Display for RequestKey {
             self.current.0, self.requests
         )
     }
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Seen {
-    pub(super) events: Vec<String>,
-    /// How they differ from what should have happened.
-    pub(super) violation: Option<String>,
 }
 
 fn ip(address: [u8; 4]) -> String {

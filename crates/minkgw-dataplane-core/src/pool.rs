@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+#[cfg(all(test, not(coverage)))]
+use crate::dp_model::Mutation;
 use crate::metrics::{ProxyMetrics, RouteMetrics};
 use crate::plan::protocol_label;
 use crate::types::BackendProtocol;
@@ -109,6 +111,10 @@ impl Pool {
         }
         let start = self.next.fetch_add(1, Ordering::Relaxed);
         self.first_ready(start).or_else(|| {
+            #[cfg(all(test, not(coverage)))]
+            if Mutation::SelectWithoutRescan.is_active() {
+                return None;
+            }
             // The ready endpoint can change during the scan. Under the lock the
             // flags stand still, and at least one endpoint is ready.
             let _still = self.lock_ejections();
@@ -174,7 +180,10 @@ impl Pool {
         let mut ejections = self.lock_ejections();
         let now = Instant::now();
         let current = ejections.iter().position(|(ejected, _)| ejected == addr);
-        if current.is_some_and(|i| ejections[i].1 > now) || !self.can_eject(addr) {
+        let allowed = self.can_eject(addr);
+        #[cfg(all(test, not(coverage)))]
+        let allowed = allowed || Mutation::EjectUnchecked.is_active();
+        if current.is_some_and(|i| ejections[i].1 > now) || !allowed {
             return None;
         }
         let duration = duration(now);
@@ -192,7 +201,14 @@ impl Pool {
     /// one has replaced it.
     pub(crate) fn readmit(&self, addr: &SocketAddr, until: Instant) {
         let mut ejections = self.lock_ejections();
-        if let Some(i) = ejections.iter().position(|e| *e == (*addr, until)) {
+        let ended = |e: &(SocketAddr, Instant)| {
+            #[cfg(all(test, not(coverage)))]
+            if Mutation::StaleTimerReadmits.is_active() {
+                return e.0 == *addr;
+            }
+            *e == (*addr, until)
+        };
+        if let Some(i) = ejections.iter().position(ended) {
             ejections.swap_remove(i);
             if let Some(endpoint) = self.endpoint(addr) {
                 endpoint.enabled.store(true, Ordering::Relaxed);
@@ -204,6 +220,12 @@ impl Pool {
         self.ejections
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The endpoint at which the next selection starts, for the model's state key.
+    #[cfg(all(test, not(coverage)))]
+    pub(crate) fn position(&self) -> usize {
+        self.next.load(Ordering::Relaxed) % self.endpoints.len()
     }
 
     /// Remaining ejection time for `addr`, if it is currently out.

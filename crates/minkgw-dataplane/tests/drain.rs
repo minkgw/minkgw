@@ -530,10 +530,10 @@ async fn drain(protocols: &[Protocol], end: End) {
                 session.close().await;
             }
             // The last reply may never come, so watch the process as well.
-            let mut last_echo = Instant::now();
+            let mut last_echo = None;
             let traffic = async {
                 while active.exchange("active").await.is_ok() {
-                    last_echo = Instant::now();
+                    last_echo = Some(Instant::now());
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             };
@@ -550,6 +550,7 @@ async fn drain(protocols: &[Protocol], end: End) {
             let status = tokio::time::timeout_at(latest.into(), cut).await;
             let status = status.expect("the process exits at the limit");
             assert_eq!(status.code(), Some(1));
+            let last_echo = last_echo.expect("the active session had a reply");
             let silent = (signalled + limit).saturating_duration_since(last_echo);
             assert!(silent < MAX_SILENCE, "no reply in the last {silent:?}");
             // Its socket is gone.

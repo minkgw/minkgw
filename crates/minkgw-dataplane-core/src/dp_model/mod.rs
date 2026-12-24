@@ -1,6 +1,6 @@
 //! Bounded model check of the dataplane's listener manager, config receiver,
-//! startup gate, request mirrors, L4 sessions, selection inputs and L4 selection
-//! (MIP-0004 §2 to §4.1 and §4.3 to §4.5).
+//! startup gate, request mirrors, L4 sessions, selection inputs, L4 selection and
+//! ejections (MIP-0004 §2 to §4.1, §4.3 to §4.5 and §5.1).
 //!
 //! [`explore`] searches every order of a bounded set of events. [`world`]
 //! drives the production [`ListenerManager::tick`] with scripted sockets.
@@ -8,16 +8,19 @@
 //! controller, and the production [`StartupGate`]. [`mirror`] runs mirrors
 //! between a scripted client and target. [`idle`] runs an L4 session between two
 //! scripted peers. [`selection`] plans requests with scripted choices.
-//! [`l4_selection`] chooses TCP and UDP backends while configs change. [`verdict`]
+//! [`l4_selection`] chooses TCP and UDP backends while configs change.
+//! [`ejection`] ejects endpoints from several worker threads. [`verdict`]
 //! then checks that, from every reachable state, the
 //! dataplane settles in a good one once the events stop. [`scenarios`],
 //! [`startup_scenarios`], [`mirror_scenarios`], [`idle_scenarios`],
-//! [`selection_scenarios`] and [`l4_selection_scenarios`] hold the named worlds.
+//! [`selection_scenarios`], [`l4_selection_scenarios`] and [`ejection_scenarios`] hold the named worlds.
 //!
 //! [`ListenerManager::tick`]: crate::listener_manager::ListenerManager::tick
 //! [`receive_configs`]: crate::config_receiver::receive_configs
 //! [`StartupGate`]: crate::bootstrap::StartupGate
 
+mod ejection;
+mod ejection_scenarios;
 mod explore;
 mod idle;
 mod idle_scenarios;
@@ -168,6 +171,15 @@ pub(crate) enum Mutation {
     InclusiveInterval,
     /// Roll for mirrors that get all requests, or none.
     RollForCertainMirror,
+    /// Eject without checking again, under the lock, that another endpoint is
+    /// ready, as before §5.1.
+    EjectUnchecked,
+    /// Let the timer of an ejection lift a later one, as before §5.1.
+    StaleTimerReadmits,
+    /// Give up a selection whose scan found no ready endpoint.
+    SelectWithoutRescan,
+    /// Count each pool's ejection during one outage as an outage of its own.
+    CountEveryEjection,
 }
 
 thread_local! {
