@@ -2300,6 +2300,7 @@ dependencies = [
  "minkgw-dataplane-core",
  "minkgw-model-check",
  "minkgw-types",
+ "pem 3.0.6",
  "prometheus",
  "rama",
  "rcgen",
