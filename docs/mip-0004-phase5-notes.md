@@ -54,3 +54,14 @@ Checks of §4.2 that Phase 2 had left out. They found no bug:
   checks the traffic over real sockets for both inputs. With a loader that only
   decodes the PEM on the L4 path, the last two fail, as §4.2 asks. Without
   `Event::Secret` in the ListenerSet trigger, the component checks fail.
+
+## Gaps closed after the close-out
+
+- **Fast tier under 30 s (§7).** Both suites took 65 s (45.6 s and 19.3 s, debug
+  build, 4 cores) and now take 16 to 20 s, with the same states, edges, unmerged
+  keys and fault traces. The shared search expands states of equal depth on all
+  cores and merges the results in the order of the states, so the graph does not
+  depend on the threads. The startup world parses its bootstrap certificate once
+  and formats only what differs, and the L4 session world yields 4 times per
+  event instead of 16 (one is enough). On a single core the suites take about
+  45 s.

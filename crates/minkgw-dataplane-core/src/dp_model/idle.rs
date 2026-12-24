@@ -175,10 +175,11 @@ impl IdleHarness {
     }
 
     /// Let the session run until it waits. Yielding keeps the runtime busy, so
-    /// the paused clock does not move by itself.
+    /// the paused clock does not move by itself. A yield runs every task that is
+    /// ready, so one is enough for the only task here.
     fn settle(&self) -> Result<(), Inconclusive> {
         let now = self.runtime.block_on(async {
-            for _ in 0..16 {
+            for _ in 0..4 {
                 tokio::task::yield_now().await;
             }
             Instant::now()
@@ -313,6 +314,10 @@ impl World for Idling {
     type Key = IdleKey;
     type Step = IdleStep;
     type Effects = Effects;
+
+    fn inherit_fault() -> impl Fn() + Sync {
+        super::Mutation::inherit()
+    }
 
     fn name(&self) -> &'static str {
         self.name

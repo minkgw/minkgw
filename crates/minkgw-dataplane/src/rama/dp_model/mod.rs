@@ -78,6 +78,12 @@ impl Mutation {
         Self::active() == Some(self)
     }
 
+    /// Activates the current thread's fault on the thread that calls the result.
+    fn inherit() -> impl Fn() + Sync {
+        let active = Self::active();
+        move || ACTIVE.set(active)
+    }
+
     /// Run `f` with this fault active on the current thread.
     fn during<T>(self, f: impl FnOnce() -> T) -> T {
         struct Reset;
