@@ -1722,6 +1722,13 @@ mod tests {
     }
 
     #[test]
+    fn test_tcp_target_all_zero_weights_selects_nothing() {
+        let target = tcp_target(&[("v1", 3000, 0)]);
+        assert!(target.select().is_none());
+        assert!(tcp_target(&[]).select().is_none());
+    }
+
+    #[test]
     fn l4_backends_own_the_positions_of_their_interval() {
         use crate::choice::Script;
         for (weights, rotation) in [
@@ -1764,13 +1771,6 @@ mod tests {
         assert_eq!(resolve_namespaced_backend(&cfg, &lbs, "", "db", 1), None);
         assert_eq!(resolve_namespaced_backend(&cfg, &lbs, "a", "db", 1), None);
         assert_eq!(resolve_namespaced_backend(&cfg, &lbs, "b", "db", 1), found);
-    }
-
-    #[test]
-    fn test_tcp_target_all_zero_weights_selects_nothing() {
-        let target = tcp_target(&[("v1", 3000, 0)]);
-        assert!(target.select().is_none());
-        assert!(tcp_target(&[]).select().is_none());
     }
 
     #[test]
