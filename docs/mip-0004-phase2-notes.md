@@ -43,18 +43,22 @@ Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
 | cold start | 397 | 950 |
 | rollback | 321 | 927 |
 | skipped and failed configs | 1161 | 3207 |
-| lost controller | 368 | 1236 |
+| lost controller | 692 | 2218 |
 | acknowledged listener | 1182 | 3303 |
 
 | Deep world | States | Edges |
 |---|---:|---:|
 | every config, cold | 46092 | 156015 |
 | every config, warm | 14464 | 53528 |
-| simultaneous faults, no grace period | 62604 | 248211 |
-| simultaneous faults, 5 s grace period | 94810 | 362309 |
+| simultaneous faults, no grace period | 65904 | 253476 |
+| simultaneous faults, 5 s grace period | 103382 | 379653 |
 
-- Eleven deliberate faults are found with their expected failure, nine of them
-  with the exact shortest trace: ten in the receiver, `Readiness` or the gate,
+- The state key holds the receiver's real backoff and identity next to the
+  specified ones. Without the real value, a fault that shows only later merges
+  with a healthy state and escapes. The live identity is also compared after
+  every step, because no RPC carries it.
+- Thirteen deliberate faults are found with their expected failure, eleven of
+  them with the exact shortest trace: twelve in the receiver, `Readiness` or the gate,
   and `IgnoreRetry` from Phase 1.
 - Bounds: the gate polls only at the listed instants and as soon as a config or
   a dead receiver is there to see. At most one message waits while a report is

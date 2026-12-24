@@ -6,14 +6,15 @@ use super::Mutation;
 use super::explore::{Exploration, Inconclusive, World, explore};
 use super::run::{assert_equal_futures, assert_recovers, describe, explored, progress};
 use super::startup::{
-    Config, End, Incoming, Phase, ReceiverEvent, Startup, StartupBudget, StartupKey, StartupStep,
+    Config, End, Incoming, Phase, ReceiverEvent, Served, Startup, StartupBudget, StartupHarness,
+    StartupKey, StartupStep,
 };
 use super::verdict::Failure;
 use super::world::Effects;
 
 use Config::{Audit, Enforce, Http, Https, Legacy, OtherMajor, Sentinel, UnsupportedAuth};
 use ReceiverEvent::{Exited, Installed, Reported, Requested, Started};
-use StartupStep::{Accept, Advance, Answer, Poll, Receive, ReceiverDies, Timer};
+use StartupStep::{Accept, Advance, Answer, Poll, Receive, ReceiverDies, Refuse, Timer};
 
 const HTTP: u64 = 0xf0;
 const HTTPS: u64 = 0xf1;
@@ -92,7 +93,8 @@ fn lost_controller() -> Startup {
         setup: warm(Http),
         budget: StartupBudget {
             deliver: 1,
-            disconnect: 3,
+            // The fourth failure in a row reaches the backoff cap.
+            disconnect: 4,
             drain: 1,
             die: 1,
             ..Default::default()
@@ -143,6 +145,11 @@ fn covers(
 /// Run `steps` from the scenario's initial state. Every step must be enabled
 /// where it is taken and allowed by the specification.
 fn run(scenario: &Startup, steps: &[StartupStep]) -> (Vec<ReceiverEvent>, StartupKey) {
+    let (events, harness) = run_harness(scenario, steps);
+    (events, Startup::key(&harness))
+}
+
+fn run_harness(scenario: &Startup, steps: &[StartupStep]) -> (Vec<ReceiverEvent>, StartupHarness) {
     let mut harness = scenario.start().unwrap();
     let mut events = Vec::new();
     for (n, step) in steps.iter().enumerate() {
@@ -154,7 +161,7 @@ fn run(scenario: &Startup, steps: &[StartupStep]) -> (Vec<ReceiverEvent>, Startu
         assert_eq!(effects.violation, None, "{step} after {:?}", &steps[..n]);
         events.extend(effects.receiver);
     }
-    (events, Startup::key(&harness))
+    (events, harness)
 }
 
 #[test]
@@ -271,8 +278,24 @@ fn rollback_after_a_withheld_report_applies_the_old_config_again() {
         assert_eq!(observed, [events.clone(), events].concat(), "{config:?}");
         assert!(key.ready);
 
-        let (_, key) = run(&scenario, &away);
-        assert_eq!(key.installed, Some(meanwhile));
+        // B's request meets the fail-closed sentinel or, if B was refused,
+        // no listener, while A's port keeps serving. Losing the stream changes
+        // nothing, and A's return restores normal service.
+        let served = Served::By("http".into());
+        let during = match config {
+            UnsupportedAuth => [Served::NoListener, Served::FailClosed],
+            _ => [served.clone(), Served::NoListener],
+        };
+        for (steps, expected) in [
+            (2, &during),
+            (3, &during),
+            (4, &during),
+            (6, &[served, Served::NoListener]),
+        ] {
+            let (_, harness) = run_harness(&scenario, &twice[..steps]);
+            let observed = [Http, config].map(|c| harness.request(c));
+            assert_eq!(observed, *expected, "{config:?} after {steps} steps");
+        }
     }
 }
 
@@ -347,15 +370,22 @@ fn deliberate_faults_are_reported_with_their_trace() {
             Mutation::ForgetLiveIdentity,
             rollback(),
             Failure::UnsafeStep,
-            vec![deliver(UnsupportedAuth), deliver(Http)],
-            "install: expected true, observed false",
+            vec![deliver(UnsupportedAuth)],
+            "live identity: expected (242, 2), observed (240, 2)",
+        ),
+        (
+            Mutation::ForgetLiveVersion,
+            rollback(),
+            Failure::UnsafeStep,
+            vec![deliver(UnsupportedAuth)],
+            "live identity: expected (242, 2), observed (242, 0)",
         ),
         (
             Mutation::KeepIdentityOnRefusal,
             rollback(),
             Failure::UnsafeStep,
-            vec![deliver(Enforce), deliver(Http)],
-            "install: expected true, observed false",
+            vec![deliver(Enforce)],
+            "live identity: expected (0, 0), observed (240, 2)",
         ),
         (
             Mutation::ClaimUnsupportedAuth,
@@ -410,6 +440,22 @@ fn deliberate_faults_are_reported_with_their_trace() {
             Failure::UnsafeStep,
             vec![end(End::Error), Advance, Timer],
             "disconnected since: expected 1700000000, observed 1700000001",
+        ),
+        (
+            Mutation::KeepBackoffAfterCleanEnd,
+            lost_controller(),
+            Failure::UnsafeStep,
+            vec![
+                end(End::Error),
+                Advance,
+                Timer,
+                Accept,
+                end(End::Clean),
+                Refuse,
+                Advance,
+                Timer,
+            ],
+            r#"claims on connect: expected [(240, 2, "default", "none")], observed []"#,
         ),
         (
             Mutation::GateChecksDeadlineFirst,

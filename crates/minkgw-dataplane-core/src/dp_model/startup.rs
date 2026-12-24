@@ -31,13 +31,14 @@ use tonic::Status;
 
 use super::explore::{Inconclusive, World};
 use super::world::{Effects, Listeners, ListenersKey, ReleaseDelay, Sockets, tick_choices};
-use super::{IDENTITY, UNIX_NOW};
+use super::{BACKOFF, IDENTITY, UNIX_NOW};
 use crate::bootstrap::StartupGate;
 use crate::config_receiver::{
     ConfigStream, ConfigTransport, NodeIdentity, ProxyState, receive_configs,
 };
 use crate::l4_proxy::L4Config;
 use crate::listener_manager::Transport::{Tcp, Udp};
+use crate::plan::{ListenerResolution, Plan, RequestFacts, plan_request, resolve_listener};
 use crate::readiness::Readiness;
 use crate::router::ProxySnapshot;
 use crate::tls::{PortServerConfigs, generate_self_signed_cert, load_certified_key_from_pem};
@@ -318,6 +319,17 @@ pub(super) enum ReceiverEvent {
     Exited,
 }
 
+/// The outcome of a request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Served {
+    NoListener,
+    /// The listener rejects every request, because it cannot authorize any.
+    FailClosed,
+    NoBackend,
+    /// Forwarded to this Service.
+    By(String),
+}
+
 /// Where the receiver is suspended.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum Waits {
@@ -593,7 +605,10 @@ pub(super) struct StartupKey {
     now: Option<u64>,
     poll_due: bool,
     receiver: Receiver,
+    /// Failures as specified. They determine the expected backoff.
     failures: u32,
+    /// The receiver's own delay after the next failed connection.
+    backoff_ms: u64,
     /// The receiver's own record: claimed and live identity.
     identity: (Claim, u64, u64),
     /// The same as specified. They differ only after a fault that no RPC or
@@ -912,6 +927,7 @@ impl StartupHarness {
             },
             // More failures no longer change the backoff.
             failures: self.spec.failures.min(3),
+            backoff_ms: BACKOFF.get(),
             identity,
             expected_identity: (
                 self.spec.claimed.clone(),
@@ -954,6 +970,42 @@ impl StartupHarness {
             let mut buckets = snapshot.listeners_by_port.values().flatten();
             buckets.any(|bucket| bucket.exact.contains_key(&config.host()))
         })
+    }
+
+    /// What a request for the only route of `config` meets on its port.
+    pub(super) fn request(&self, config: Config) -> Served {
+        let snapshot = self.state.snapshot.load();
+        let (_, port) = *config.sockets().first().expect("every config has a socket");
+        let host = config.host();
+        let ListenerResolution::Matched(listener) =
+            resolve_listener(&snapshot, port, false, None, &host)
+        else {
+            return Served::NoListener;
+        };
+        let auth = &listener.external_auth_filters;
+        if auth.iter().any(|filter| filter.fail_closed_invalid) {
+            return Served::FailClosed;
+        }
+        let facts = RequestFacts {
+            host: &host,
+            path: "/",
+            path_and_query: "/",
+            query: None,
+            method: "GET",
+            headers: &http::HeaderMap::new(),
+            local_port: port,
+            socket_is_tls: false,
+            sni: None,
+            peer_ip: None,
+        };
+        let metrics = crate::metrics::shared_metrics();
+        match self
+            .runtime
+            .block_on(plan_request(&snapshot, facts, metrics))
+        {
+            Plan::Forward(forward) => Served::By(forward.service_name.to_string()),
+            Plan::Respond(_) | Plan::PostAuthRespond { .. } => Served::NoBackend,
+        }
     }
 
     /// Poll the receiver until it suspends.
@@ -1265,6 +1317,21 @@ impl StartupHarness {
                 .disconnected_since
                 .load(Ordering::Acquire)
                 .to_string(),
+        );
+        let millis = spec.disconnected_at.map_or(0, |at| self.now - at);
+        expect(
+            "disconnected milliseconds",
+            millis.to_string(),
+            (readiness.disconnected_duration_secs() * 1_000.0)
+                .round()
+                .to_string(),
+        );
+        // No RPC shows the live identity, only what later configs do.
+        let live = IDENTITY.with_borrow(|i| (i.live_fingerprint, i.live_version));
+        expect(
+            "live identity",
+            format!("{:?}", spec.live),
+            format!("{live:?}"),
         );
 
         effects.receiver.extend(

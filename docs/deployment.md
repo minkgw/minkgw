@@ -181,6 +181,8 @@ make build
 make deploy
 ```
 
+On k3d, `make deploy` targets the `minkgw-local` cluster (`K3D_CLUSTER`) whatever your current kube context is. With `PLATFORM=colima` or `PLATFORM=machine` it uses your `KUBECONFIG`.
+
 If you want unique tags to force image pulls (useful when debugging caching issues):
 
 ```bash

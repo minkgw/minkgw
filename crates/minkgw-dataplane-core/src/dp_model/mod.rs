@@ -70,6 +70,8 @@ pub(crate) enum Mutation {
     KeepIdentityOnRefusal,
     /// Do not track an installed config with unsupported auth as live.
     ForgetLiveIdentity,
+    /// Track such a config by its fingerprint, but not by its version.
+    ForgetLiveVersion,
     /// Report and advertise a config with unsupported auth.
     ClaimUnsupportedAuth,
     /// Count a heartbeat as the first config.
@@ -80,6 +82,8 @@ pub(crate) enum Mutation {
     ConfigureBeforeReport,
     /// Wait for the answer to a report without a limit.
     WaitForReport,
+    /// Do not reset the reconnect backoff when a stream ends cleanly.
+    KeepBackoffAfterCleanEnd,
     /// Restart the grace period with each failed reconnect.
     RestartGrace,
     /// Check the startup deadline before the first config.
@@ -106,12 +110,19 @@ pub(crate) enum Mutation {
 thread_local! {
     static ACTIVE: Cell<Option<Mutation>> = const { Cell::new(None) };
     static UNIX_NOW: Cell<Option<u64>> = const { Cell::new(None) };
+    static BACKOFF: Cell<u64> = const { Cell::new(0) };
     static IDENTITY: RefCell<Identity> = RefCell::default();
 }
 
 /// The scripted wall clock in Unix seconds, if a model runs on this thread.
 pub(crate) fn unix_now() -> Option<u64> {
     UNIX_NOW.get()
+}
+
+/// Called by the receiver before each connection with the delay after a failed
+/// one, for the model's state key.
+pub(crate) fn record_backoff(ms: u64) {
+    BACKOFF.set(ms);
 }
 
 /// Called by the receiver after each config, for the model's state key.

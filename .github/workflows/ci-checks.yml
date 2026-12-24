@@ -82,6 +82,9 @@ jobs:
       - name: Test Makefile disk guard
         run: python3 -W error .github/scripts/test_disk_targets.py -v
 
+      - name: Test Makefile deploy target
+        run: python3 -W error .github/scripts/test_deploy_target.py -v
+
       - name: Test docs and release metadata alignment
         run: python3 -W error .github/scripts/test_docs_and_release_drift.py -v
 
