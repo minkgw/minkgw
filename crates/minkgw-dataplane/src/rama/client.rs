@@ -2149,12 +2149,14 @@ mod tests {
             soon("a refused connection closes", closed.recv()).await;
         }
         assert!(closed.try_recv().is_err(), "two are open");
-        upstream
-            .h2
-            .iter_mut()
-            .for_each(|mut set| set.idle_since -= H2_IDLE_TIMEOUT);
+        // The sweeper may have run since the requests, but cannot from here on:
+        // nothing below awaits until both sweeps are done.
+        upstream.h2.iter_mut().for_each(|mut set| {
+            set.mark_asked();
+            set.idle_since -= H2_IDLE_TIMEOUT;
+        });
         evict_unused_h2(&upstream.h2, &upstream.pool.events);
-        assert!(!upstream.h2.is_empty(), "requested since the last sweep");
+        assert!(!upstream.h2.is_empty(), "asked for since the last sweep");
         upstream
             .h2
             .iter_mut()
