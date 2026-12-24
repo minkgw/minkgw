@@ -13,7 +13,7 @@ use std::time::Duration;
 const PATIENCE: Duration = Duration::from_secs(10);
 
 thread_local! {
-    static GATE: RefCell<Option<Gate>> = const { RefCell::new(None) };
+    static GATES: RefCell<Vec<Gate>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The worker's side: where it stops, once.
@@ -50,9 +50,10 @@ pub fn gate(at: &'static str) -> (Gate, Held) {
 }
 
 impl Gate {
-    /// Stop the current thread when it next reaches the checkpoint.
+    /// Stop the current thread when it next reaches the checkpoint. Several
+    /// gates at one checkpoint stop it at successive passes.
     pub fn install(self) {
-        GATE.set(Some(self));
+        GATES.with_borrow_mut(|gates| gates.push(self));
     }
 }
 
@@ -70,7 +71,10 @@ impl Held {
 /// Stops the thread if its gate names this checkpoint. The gate is used up, so
 /// a retry passes. Callers must not hold a lock here.
 pub fn checkpoint(name: &str) {
-    let gate = GATE.with_borrow_mut(|gate| gate.take_if(|gate| gate.at == name));
+    let gate = GATES.with_borrow_mut(|gates| {
+        let next = gates.iter().position(|gate| gate.at == name)?;
+        Some(gates.remove(next))
+    });
     if let Some(gate) = gate {
         // Either channel closes only when the test has given up or released.
         let _ = gate.reached.send(());

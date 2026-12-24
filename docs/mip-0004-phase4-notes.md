@@ -53,14 +53,16 @@ How it works now:
 - `Pool` in the core owns its ejections and their ends, behind a mutex that only
   ejections and their timers take. The check for another ready endpoint and the
   update of the flag are one step. `readmit` names the end of its ejection, so a
-  late timer does nothing. Selection still reads only the atomic flags.
+  late timer does nothing. Selection reads the atomic flags without the mutex.
+  If it finds no ready endpoint, it scans once more under the mutex, because the
+  ready endpoint can change during a scan.
 - `Outliers` keeps the failure history per address, as before: the run of 5xx
   responses and the count that makes ejections longer. Ejections in several pools
   during one outage raise the count once, else an endpoint that five Services
   share would be out five times as long. §5.1 does not cover this.
 - The HTTP/1 pool reserves a place with a compare-and-swap before it inserts a
   connection. If another worker takes the place that an eviction freed, `put`
-  evicts again. `idle_total` counts reserved places, so it can briefly be above
+  evicts once more, then drops the connection. `idle_total` counts reserved places, so it can briefly be above
   the number of idle connections, never below.
 
 Tests:
@@ -191,7 +193,7 @@ an ICMP error keeps its session, because its own datagrams count as activity.
 ## 4d: a time limit for TLS handshakes
 
 Branch `claude/mip-0004-p4d-handshake-limit`, from `main`, independent of 4a to
-4c. Their branches have the PR plan and their own sections of this file.
+4c.
 
 Product bugs found. Each has a test that failed before the fix:
 
@@ -249,7 +251,8 @@ How it works now:
   HTTP connection still has the guard.
 - At the start of the drain the TCP listeners close and nothing is bound any
   more, whatever config arrives. The UDP socket stays open for clients that have
-  a session, and closes after the last one. A client whose backend has no address
+  a working session, and closes after the last one. A dead session is not
+  replaced during the drain. A client whose backend has no address
   has no traffic to finish, so it does not hold the drain.
 - `run` is split: `serve_gateway` has everything that holds the guard, and the
   tests call it.
@@ -271,7 +274,7 @@ Tests:
 - Test listeners take ports below the ephemeral range, each once per process.
   Ports that were merely free a moment ago collided between parallel tests.
 
-`make perf-gate` counts 4.45% more instructions for the idle listener manager
+`make perf-gate` counts about 4.6% more instructions for the idle listener manager
 (limit 5%), because each pass also polls the drain signal.
 
 Open findings:
