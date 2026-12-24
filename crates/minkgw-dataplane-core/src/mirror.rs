@@ -181,6 +181,13 @@ pub struct Mirror {
     pub(crate) limits: Limits,
 }
 
+impl Mirror {
+    /// The endpoint that gets the copy.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Framing {
     Length(u64),

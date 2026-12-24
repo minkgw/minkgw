@@ -198,11 +198,22 @@ fn build_upstream_tls(info: &BackendTlsInfo) -> UpstreamTls {
     }
 }
 
-/// The Gateway's backend client certificate as Rama's `ClientAuth`, built
-/// once and cached on the identity.
-pub fn client_auth_for(identity: &ClientIdentity) -> Arc<Option<ClientAuth>> {
+/// The Gateway's backend client certificate for Rama's client, and a key that
+/// keeps connections authenticated with one certificate from serving another.
+/// The key follows the content, because every applied config parses the
+/// certificate again. Built once per identity and cached on it.
+pub struct UpstreamIdentity {
+    /// None if the private key is unusable.
+    pub auth: Option<ClientAuth>,
+    pub key: u64,
+}
+
+pub fn upstream_identity_for(identity: &ClientIdentity) -> Arc<UpstreamIdentity> {
     identity.stack.get_or_init(|| {
-        PrivateKeyDer::try_from(identity.key_der.clone())
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        identity.cert_chain_der.hash(&mut hasher);
+        identity.key_der.hash(&mut hasher);
+        let auth = PrivateKeyDer::try_from(identity.key_der.clone())
             .ok()
             .map(|private_key| {
                 ClientAuth::Single(ClientAuthData {
@@ -213,7 +224,11 @@ pub fn client_auth_for(identity: &ClientIdentity) -> Arc<Option<ClientAuth>> {
                         .map(|d| CertificateDer::from(d.clone()))
                         .collect(),
                 })
-            })
+            });
+        UpstreamIdentity {
+            auth,
+            key: hasher.finish(),
+        }
     })
 }
 
@@ -294,8 +309,8 @@ mod tests {
         );
 
         let id = ClientIdentity::new(chain, key);
-        let auth = client_auth_for(&id);
-        assert!(auth.is_some());
-        assert!(Arc::ptr_eq(&auth, &client_auth_for(&id)));
+        let view = upstream_identity_for(&id);
+        assert!(view.auth.is_some());
+        assert!(Arc::ptr_eq(&view, &upstream_identity_for(&id)));
     }
 }

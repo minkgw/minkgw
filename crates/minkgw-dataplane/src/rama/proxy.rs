@@ -62,7 +62,9 @@ use minkgw_dataplane_core::router::{
 use minkgw_dataplane_core::types::BackendProtocol;
 
 use super::client::{Upstream, UpstreamTarget};
-use super::tls::{client_auth_for, upstream_tls_for};
+#[cfg(all(test, not(coverage)))]
+use super::dp_model::{self, Mutation};
+use super::tls::{upstream_identity_for, upstream_tls_for};
 
 /// Request bodies up to this size are buffered when the route allows retries,
 /// so a failed attempt can be replayed. Larger bodies stream and get one
@@ -364,6 +366,14 @@ impl ProxyService {
         span: Option<&minkgw_dataplane_core::otel::Span>,
         overall_deadline: Option<Instant>,
     ) -> Result<(), Reply> {
+        #[cfg(all(test, not(coverage)))]
+        let newest = self.snapshot.load();
+        #[cfg(all(test, not(coverage)))]
+        let snap = if Mutation::AuthInNewestSnapshot.is_active() {
+            &newest
+        } else {
+            snap
+        };
         for filter in filters {
             if filter.forward_body_max_size > 0 {
                 ensure_buffered_body(
@@ -541,12 +551,12 @@ impl ProxyService {
             client_cert,
         };
 
-        let snap = self.snapshot.load();
+        let snap = &self.snapshot.load();
 
         // 1. Resolve listener + enforce SNI/Host 421 Misdirected Request FIRST
         // (before running any pre-routing ExternalAuth filter).
         let bucket = match resolve_listener(
-            &snap,
+            snap,
             ctx.local_port,
             ctx.socket_is_tls,
             ctx.sni.as_deref(),
@@ -579,7 +589,7 @@ impl ProxyService {
                     &b.external_auth_filters,
                     AuthPhase::PreRouting,
                     &ctx,
-                    &snap,
+                    snap,
                     &mut req,
                     &mut buffered_body,
                     &mut auth_response_headers,
@@ -602,6 +612,19 @@ impl ProxyService {
             return reply_response_with_auth_headers(reply, &auth_response_headers);
         }
 
+        #[cfg(all(test, not(coverage)))]
+        let newest = self.snapshot.load();
+        #[cfg(all(test, not(coverage)))]
+        let (snap, bucket) = if Mutation::RouteInNewestSnapshot.is_active() {
+            let (port, tls) = (ctx.local_port, ctx.socket_is_tls);
+            match resolve_listener(&newest, port, tls, ctx.sni.as_deref(), &ctx.host_bare) {
+                ListenerResolution::Matched(b) => (&newest, Some(b)),
+                _ => (&newest, None),
+            }
+        } else {
+            (snap, bucket)
+        };
+
         // 3. Match routes within the ALREADY-resolved listener bucket so any
         // pre-routing header mutation preserves GEP-5224 Listener Match Invariance.
         let route_plan = {
@@ -617,7 +640,7 @@ impl ProxyService {
                 sni: ctx.sni.as_deref(),
                 peer_ip,
             };
-            plan_request_with_choices(&snap, bucket, facts, &self.metrics, choices)
+            plan_request_with_choices(snap, bucket, facts, &self.metrics, choices)
         };
 
         let (plan, logged) = match route_plan {
@@ -641,7 +664,7 @@ impl ProxyService {
                             &external_auth_filters,
                             AuthPhase::PostRouting,
                             &ctx,
-                            &snap,
+                            snap,
                             &mut req,
                             &mut buffered_body,
                             &mut auth_response_headers,
@@ -690,7 +713,7 @@ impl ProxyService {
                 authority,
                 buffered_body,
                 auth_response_headers,
-                Some((Arc::clone(&snap), ctx)),
+                Some((Arc::clone(snap), ctx)),
                 choices,
             )
             .await;
@@ -827,6 +850,14 @@ impl ProxyService {
                             .filter(|h| !h.is_empty())
                     })
                     .unwrap_or(&ctx.raw_host);
+                #[cfg(all(test, not(coverage)))]
+                let newest = self.snapshot.load_full();
+                #[cfg(all(test, not(coverage)))]
+                let snap = if Mutation::MirrorInNewestSnapshot.is_active() {
+                    &newest
+                } else {
+                    snap
+                };
                 deferred_mirrors = select_mirrors_with_choices(
                     &plan.deferred_mirrors,
                     &ctx.method,
@@ -1001,6 +1032,8 @@ impl ProxyService {
                     );
                 }
             };
+            #[cfg(all(test, not(coverage)))]
+            let pool = &self.faulty_retry(plan, pool, retries_left, buffered.as_ref());
             let Some(backend) = pool.select() else {
                 if plan.protocol == BackendProtocol::Grpc {
                     return Ok(reply_response(Reply::grpc_unavailable()));
@@ -1154,12 +1187,40 @@ impl ProxyService {
         Ok(response)
     }
 
+    /// The pool for the next attempt, which is always `pool` unless the model
+    /// checks that it finds a faulty retry.
+    #[cfg(all(test, not(coverage)))]
+    fn faulty_retry(
+        &self,
+        plan: &Forward,
+        pool: &Arc<minkgw_dataplane_core::pool::Pool>,
+        retries_left: u32,
+        body: Option<&BufferedBody>,
+    ) -> Arc<minkgw_dataplane_core::pool::Pool> {
+        let retry = retries_left < plan.max_retries;
+        if let Some(body) = body
+            && retry
+            && Mutation::MirrorEveryAttempt.is_active()
+        {
+            self.mirror(&plan.mirrors, body);
+        }
+        let newest = || dp_model::pool_of(&self.snapshot.load());
+        match Mutation::RetryInNewestSnapshot.is_active() && retry {
+            true => newest().unwrap_or_else(|| Arc::clone(pool)),
+            false => Arc::clone(pool),
+        }
+    }
+
     /// Send `mirrors` a request whose body is complete, once for all of the
     /// primary's attempts.
     fn mirror(&self, mirrors: &[Mirror], body: &BufferedBody) {
         #[cfg(test)]
         for _ in mirrors {
             effect_log::record(|| format!("mirror {}", effect_log::payload(body)));
+        }
+        #[cfg(all(test, not(coverage)))]
+        if dp_model::captured(mirrors) {
+            return;
         }
         let trailers = body.trailers().map(Headers);
         let trailers = trailers.as_ref().map(|t| t as &dyn RequestHeaders);
@@ -1292,11 +1353,12 @@ impl ProxyService {
                 }
             }
             if let Some(identity) = plan.client_identity.as_ref() {
-                if let Some(auth) = client_auth_for(identity).as_ref() {
+                let view = upstream_identity_for(identity);
+                if let Some(auth) = &view.auth {
                     ext.insert(TlsClientAuth(auth.clone()));
                 }
                 1u8.hash(&mut hasher);
-                (Arc::as_ptr(identity) as usize).hash(&mut hasher);
+                view.key.hash(&mut hasher);
             } else {
                 0u8.hash(&mut hasher);
             }
@@ -6326,5 +6388,42 @@ mod tests {
             target_sni_a.tls_key, target_sni_a_noverify.tls_key,
             "verified and unverified upstream TLS must map to separate pool shards"
         );
+    }
+
+    /// A pooled connection is authenticated with the client certificate it was
+    /// dialled with. Each applied config parses the certificate again, so the
+    /// key must follow its content and not the allocation, which a later
+    /// certificate can take over.
+    #[tokio::test]
+    async fn pooled_tls_connections_belong_to_the_content_of_the_client_certificate() {
+        use minkgw_dataplane_core::router::ClientIdentity;
+
+        let backend: SocketAddr = "10.0.0.10:443".parse().unwrap();
+        let (proxy, mut plan) = test_proxy_and_plan(backend, None, None, 0, vec![]);
+        plan.upstream_tls = true;
+        let mut key = |identity: Option<&Arc<ClientIdentity>>| {
+            plan.client_identity = identity.cloned();
+            let incoming = Incoming {
+                method: Method::GET,
+                version: Version::HTTP_11,
+                uri: "http://app.example.com/".parse().unwrap(),
+            };
+            let uri = "http://app.example.com/".parse().unwrap();
+            let body = Body::empty();
+            let (_, target) =
+                proxy.upstream_request(&incoming, uri, HeaderMap::new(), &plan, backend, body);
+            plan.client_identity = None;
+            target.tls_key
+        };
+        let identity = |name: u8| ClientIdentity::new(vec![vec![name]], vec![name]);
+
+        let mut slot = Arc::new(identity(0));
+        let first = key(Some(&slot));
+        assert_ne!(key(None), first);
+        // Another certificate at the address of the first.
+        *Arc::get_mut(&mut slot).unwrap() = identity(1);
+        assert_ne!(key(Some(&slot)), first);
+        // The first one, parsed again.
+        assert_eq!(key(Some(&Arc::new(identity(0)))), first);
     }
 }

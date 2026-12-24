@@ -690,6 +690,7 @@ impl World for Startup {
     type Harness = StartupHarness;
     type Key = StartupKey;
     type Step = StartupStep;
+    type Effects = Effects;
 
     fn name(&self) -> &'static str {
         self.name

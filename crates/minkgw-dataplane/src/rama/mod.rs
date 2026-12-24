@@ -4,12 +4,16 @@
 mod client;
 #[cfg(test)]
 mod deadline_tests;
+#[cfg(all(test, not(coverage)))]
+mod dp_model;
 #[cfg(test)]
 mod ext_authz_tests;
 #[cfg(test)]
 mod frontend_tls_tests;
 mod health;
 mod proxy;
+#[cfg(test)]
+mod reload_tests;
 #[cfg(test)]
 mod request_effects_tests;
 mod serve;

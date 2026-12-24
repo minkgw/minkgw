@@ -39,15 +39,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends protobuf-compiler
 
-      # The adapter crate, minkgw-dataplane, has no dp_model scenarios yet. Add
-      # a step for it together with its first one: until then it would run no
-      # tests and still pass.
       - name: Run ignored dp_model deep-tier scenarios (minkgw-dataplane-core)
         shell: bash
         run: >-
           cargo test --locked --release -p minkgw-dataplane-core --lib --
           dp_model:: --ignored --nocapture --test-threads=1 2>&1
           | tee dp-deep.log
+
+      - name: Run ignored dp_model deep-tier scenarios (minkgw-dataplane)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: >-
+          cargo test --locked --release -p minkgw-dataplane --bin minkgw-dataplane --
+          dp_model:: --ignored --nocapture --test-threads=1 2>&1
+          | tee -a dp-deep.log
 
       # A failed search panics with INCONCLUSIVE or with its COUNTEREXAMPLE and
       # trace, so the summary repeats every panic message in full.
