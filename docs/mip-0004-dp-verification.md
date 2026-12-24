@@ -601,14 +601,13 @@ The HTTP/1 idle pool is not covered: it is private to the `minkgw-dataplane` bin
 
 ## 9. Follow-ups and known limits
 
-Phases 1 to 4 are implemented. Phase 5 was skipped, because no property needed private Rama state ([notes](mip-0004-phase5-notes.md)). The items below come from the phase notes and were checked against the code when the MIP was closed. The cluster conformance suite was not part of that check.
+Phases 1 to 4 are implemented. Phase 5 was skipped, because no property needed private Rama state ([notes](mip-0004-phase5-notes.md)). The items below come from the phase notes and were checked against the code when the MIP was closed. The gaps in the tests that were listed here have been [closed since](mip-0004-phase5-notes.md#gaps-closed-after-the-close-out). The cluster conformance suite was not part of that check.
 
 **Follow-ups**
 
 | Item | From |
 |---|---|
 | A TLSRoute cannot attach to a ListenerSet ([above](#tlsroute-parents-on-listenersets)). A test records this, and component checks cover terminating TLS listeners of a ListenerSet | Phase 2 |
-| The deep tier runs only the `dp_model` worlds. The protocol replays that Section 7 lists for it run in the normal tests, without larger bounds | Phase 4 |
 | WebSocket connections have no idle timeout. One whose client vanished stays open and holds the drain until its limit | Phase 4 |
 | The TCP connect and TLS handshake to an HTTP backend have no limit of their own, only the timeouts of the route, if it has any | Phase 4 |
 
