@@ -13,6 +13,7 @@ use std::time::Duration;
 use minkgw_controller::grant_fixture::{Fixture, Owner, Pair};
 use minkgw_controller::grpc_server::ConfigServer;
 use minkgw_controller::store::ConfigStore;
+use minkgw_dataplane_core::bootstrap::StartupGate;
 use minkgw_dataplane_core::config_receiver::stream_configs;
 use minkgw_dataplane_core::readiness::Readiness;
 use minkgw_types::proto::minkgw::config::v1::config_distribution_client::ConfigDistributionClient;
@@ -28,7 +29,7 @@ use tonic::{Code, Request, Response, Status};
 
 use super::frontend_tls_tests::{
     IN_TIME, Issued, Proxy, assert_ok, backend, client, free_port, handshake, issue, request,
-    server_cert,
+    server_cert, tls_error,
 };
 use super::grant_tests::{HOST, NODE, allow_all, node};
 use super::proxy::ext_authz_test_metrics;
@@ -425,13 +426,30 @@ async fn previous_warm_dataplane_keeps_its_policy_on_this_controller() {
     trace.assert_only_authenticated_client_succeeds().await;
 }
 
-/// Whether `server` completes a handshake in memory.
-async fn admits(server: &Arc<rustls::ServerConfig>, client: Arc<rustls::ClientConfig>) -> bool {
+/// Why `server` refuses `client` in a handshake in memory.
+async fn refusal(
+    server: &Arc<rustls::ServerConfig>,
+    client: Arc<rustls::ClientConfig>,
+) -> rustls::Error {
     let (near, far) = tokio::io::duplex(1 << 14);
     let name = rustls::pki_types::ServerName::try_from(HOST).unwrap();
     let accept = tokio_rustls::TlsAcceptor::from(Arc::clone(server)).accept(far);
     let connect = tokio_rustls::TlsConnector::from(client).connect(name, near);
-    tokio::join!(accept, connect).0.is_ok()
+    let error = tokio::join!(accept, connect)
+        .0
+        .expect_err("refused by the server");
+    tls_error(&error).expect("a TLS error")
+}
+
+/// How a server that rejects every client certificate refuses a client that has
+/// verified C. A client that does not trust the server's certificate ends the
+/// handshake with an alert, which is another error.
+fn expected_refusal(authenticated: bool) -> rustls::Error {
+    if authenticated {
+        rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
+    } else {
+        rustls::Error::NoCertificatesPresented
+    }
 }
 
 #[tokio::test]
@@ -442,7 +460,7 @@ async fn this_receiver_pairs_with_this_controller_only() {
         let trace = Trace::new().await;
         let previous = trace.previous_controller().await;
         let controller = trace.controller().await;
-        let mut proxy = Proxy::start().await;
+        let mut proxy = Proxy::without_listeners();
         let tap = Tap::to(previous.addr).await;
         let (state, readiness) = (Arc::clone(&proxy.state), Readiness::new(0));
         let endpoint = || {
@@ -452,6 +470,8 @@ async fn this_receiver_pairs_with_this_controller_only() {
             ))?)
         };
         let (addr, node, metrics) = (tap.addr.to_string(), node(), ext_authz_test_metrics());
+        let gate = StartupGate::new(std::time::Instant::now());
+        let may_start = || gate.poll(std::time::Instant::now(), &readiness, false);
         let receiver = stream_configs(endpoint, &addr, &node, &state, &readiness, &metrics);
 
         let steps = async {
@@ -473,10 +493,21 @@ async fn this_receiver_pairs_with_this_controller_only() {
             assert!(!recorded());
             let installed = state.frontend_tls.config_for_port(trace.port).unwrap();
             for authenticated in order {
-                assert!(!admits(&installed, trace.client(authenticated)).await);
+                let refusal = refusal(&installed, trace.client(authenticated)).await;
+                assert_eq!(refusal, expected_refusal(authenticated));
             }
+            // The gate still waits, so nothing has tried to bind the port.
+            assert!(!readiness.config_received.load(Ordering::Acquire));
+            assert_eq!(may_start(), Ok(false));
+            drop(
+                TcpListener::bind((Ipv4Addr::UNSPECIFIED, trace.port))
+                    .await
+                    .expect("the port is free"),
+            );
             tap.reports.add_permits(Semaphore::MAX_PERMITS);
             eventually("the report is recorded", async || recorded()).await;
+            eventually("the gate opens", async || may_start() == Ok(true)).await;
+            proxy.start_listeners();
 
             for authenticated in order {
                 let tcp = proxy.connect(trace.port).await;
@@ -486,14 +517,17 @@ async fn this_receiver_pairs_with_this_controller_only() {
                     Err(refused) => Err(refused),
                 };
                 assert!(answer.is_err(), "authenticated: {authenticated}");
+                let refusal = proxy.next_refusal().await;
+                assert_eq!(refusal, expected_refusal(authenticated));
             }
             assert_eq!(trace.requests(), 0);
 
             // The old controller rejects the pod meanwhile, so this one forgets it.
             tap.switch_to(previous.addr);
-            eventually("a rejection and no record", async || {
-                tap.see(|log| !log.streams.is_empty())
-                    && controller.store.data_plane_applied.is_empty()
+            tap.assert_rejected(minkgw_types::SCHEMA_VERSION, fingerprint)
+                .await;
+            eventually("no record", async || {
+                controller.store.data_plane_applied.is_empty()
             })
             .await;
             // Without reports, only the reconnect itself can record the fingerprint.
