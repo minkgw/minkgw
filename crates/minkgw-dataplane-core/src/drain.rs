@@ -3,8 +3,10 @@
 //!
 //! These run on the listener manager's thread. The stack starts the drain and
 //! waits for [`Drain::finished`] within its own shutdown limit. Every task that
-//! must end first owns a [`Hold`], taken before the task is spawned by one that
-//! has a hold itself, so the count cannot reach zero in between.
+//! must end first owns a [`Hold`]. The accept loop takes the one of a connection
+//! before it spawns the connection's task, so the count cannot reach zero in
+//! between. `accept_loop` and `udp_listener_loop` take their own on first poll:
+//! a loop that has not run yet has no session that the drain could miss.
 
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;

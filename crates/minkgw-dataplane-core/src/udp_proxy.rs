@@ -145,6 +145,9 @@ pub struct Sessions {
     table: HashMap<SocketAddr, Session>,
     /// Only clients that have a session are served.
     draining: bool,
+    /// Returned once instead of sending through a session that exists.
+    #[cfg(test)]
+    send_error: Option<io::Error>,
 }
 
 impl Sessions {
@@ -155,6 +158,8 @@ impl Sessions {
             max,
             table: HashMap::new(),
             draining: false,
+            #[cfg(test)]
+            send_error: None,
         }
     }
 
@@ -199,7 +204,15 @@ impl Sessions {
             if let SessionRoute::Forward { upstream, .. } = &session.route
                 && !session.activity.dead.load(Ordering::Relaxed)
             {
-                match upstream.send(payload).await {
+                let sent = upstream.send(payload);
+                #[cfg(test)]
+                let sent = async {
+                    match self.send_error.take() {
+                        Some(e) => Err(e),
+                        None => sent.await,
+                    }
+                };
+                match sent.await {
                     Ok(_) => return Ok(()),
                     // Usually about an earlier datagram, and reported only once:
                     // the reply pump will not see it. This datagram was not
@@ -754,25 +767,33 @@ mod tests {
 
     /// The kernel reports an unreachable backend once, to whichever call comes
     /// first. If that is the send of the client's next datagram, the reply pump
-    /// never learns of it.
+    /// never learns of it. The error is injected, because its arrival cannot be
+    /// timed.
     #[tokio::test]
     async fn a_send_that_finds_the_backend_dead_replaces_the_session() {
-        let closed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let to_closed = closed.local_addr().unwrap();
-        drop(closed);
-        let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let old = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let new = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let [to_old, to_new] = [&old, &new].map(|s| s.local_addr().unwrap());
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let peer: SocketAddr = "127.0.0.1:40005".parse().unwrap();
         let mut sessions = Sessions::new(Duration::from_secs(60), 1);
         let cfg = routed(1, &[("b", 1, 1)]);
-        let lbs = lbs_for(&[("b", 1, to_closed)]);
+        let lbs = lbs_for(&[("b", 1, to_old)]);
         let sent = sessions.forward(&socket, 1, peer, b"1", &cfg, &lbs).await;
         sent.unwrap();
-        // No other task has run since, so the pump has not seen the error.
-        let lbs = lbs_for(&[("b", 1, backend.local_addr().unwrap())]);
+        assert_eq!(receive(&old).await.0, b"1");
+
+        sessions.send_error = Some(io::ErrorKind::ConnectionRefused.into());
+        let lbs = lbs_for(&[("b", 1, to_new)]);
         let sent = sessions.forward(&socket, 1, peer, b"2", &cfg, &lbs).await;
         sent.expect("sent to the backend's new endpoint");
-        assert_eq!(receive(&backend).await.0, b"2");
+        assert!(sessions.send_error.is_none(), "the session was used");
+        assert_eq!(receive(&new).await.0, b"2");
+        assert_eq!(
+            delivered(&old).await,
+            0,
+            "the old backend got only the first"
+        );
         assert_eq!(sessions.len(), 1);
     }
 
@@ -816,28 +837,52 @@ mod tests {
     /// does not get another one, however the proxy learns of it.
     #[tokio::test]
     async fn a_dead_session_is_not_replaced_during_the_drain() {
-        for pump_has_seen_it in [true, false] {
-            let (closed, to_closed) = silent_backend();
-            drop(closed);
+        for pump_sees_it in [true, false] {
+            // Both stay bound until the session exists, so no port is reused.
+            let old = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let (backend, addr) = silent_backend();
             let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
             let peer: SocketAddr = "127.0.0.1:40007".parse().unwrap();
             let mut sessions = Sessions::new(Duration::from_secs(60), 10);
             let cfg = routed(1, &[("b", 1, 1)]);
-            let lbs = lbs_for(&[("b", 1, to_closed)]);
+            let lbs = lbs_for(&[("b", 1, old.local_addr().unwrap())]);
             let sent = sessions.forward(&socket, 1, peer, b"1", &cfg, &lbs).await;
             sent.unwrap();
-            if pump_has_seen_it {
-                let dead = &sessions.table[&peer].activity.dead;
-                dead.store(true, Ordering::Relaxed);
+            assert_eq!(receive(&old).await.0, b"1");
+
+            let session = &sessions.table[&peer];
+            let SessionRoute::Forward {
+                upstream,
+                reply_pump,
+            } = &session.route
+            else {
+                panic!("the client has a backend");
+            };
+            if !pump_sees_it {
+                // Leaves the error for the client's next datagram.
+                reply_pump.abort();
             }
+            drop(old);
+            upstream.send(b"probe").await.unwrap();
+            let refused = async {
+                if pump_sees_it {
+                    while !session.activity.dead.load(Ordering::Relaxed) {
+                        tokio::task::yield_now().await;
+                    }
+                } else {
+                    // Waits for the error without taking it.
+                    upstream.ready(tokio::io::Interest::ERROR).await.unwrap();
+                }
+            };
+            let refused = tokio::time::timeout(Duration::from_secs(2), refused).await;
+            refused.expect("the probe is refused");
             sessions.start_draining();
             assert_eq!(sessions.len(), 1, "it has not been reaped");
 
             let lbs = lbs_for(&[("b", 1, addr)]);
             let sent = sessions.forward(&socket, 1, peer, b"2", &cfg, &lbs).await;
             sent.unwrap();
-            assert!(sessions.is_empty(), "pump has seen it: {pump_has_seen_it}");
+            assert!(sessions.is_empty(), "the pump sees it: {pump_sees_it}");
             assert_received_nothing(&backend);
         }
     }

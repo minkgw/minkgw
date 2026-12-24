@@ -12,7 +12,7 @@ Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
 | 4c, branch `claude/mip-0004-p4c-h2-udp`, stacked on 4b | §5.2, HTTP/2 and UDP: cancel one of two streams on a shared connection; UDP with one session slot, a reload and a dead peer; close HTTP/2 connections to targets that no config uses any more |
 | 4d, branch `claude/mip-0004-p4d-handshake-limit`, from `main` | A time limit for the TLS handshakes of `TLSRoute` Terminate. Check whether HTTPS listeners need one as well |
 | 4e, branch `claude/mip-0004-p4e-session-drain`, 4c with 4d merged | §5.3, product change: TCP, `TLSRoute`, WebSocket and UDP sessions hold the shutdown guard; listeners and new UDP peers stop when the drain starts |
-| 4f | §5.3, evidence: the subprocess tests for each protocol alone and for all together, with normal and timed-out drain |
+| 4f, branch `claude/mip-0004-p4f-drain-tests`, stacked on 4e | §5.3, evidence: the subprocess tests for each protocol alone and for all together, with normal and timed-out drain |
 | 4g | Deep tier: every order of the worker steps of 4a as a `dp_model`, and the phase-end comparison `make perf-gate PERF_BASE=<commit before Phase 4>` |
 
 4c needs the handshake split of 4b, and 4f needs 4e. The others are independent,
@@ -243,8 +243,9 @@ Product bugs found. The tests fail without the fix:
 How it works now:
 
 - `Drain` in the core has a start signal and a count of holds. Accept loops, UDP
-  loops, the listener manager and every accepted L4 connection own one. A hold is
-  taken before the task is spawned, by a task that has one.
+  loops, the listener manager and every accepted L4 connection own one. The hold
+  of a connection is taken before its task is spawned, by the accept loop, which
+  has one. The loops take theirs on first poll, before they have any session.
 - `drain_listeners` in `rama/mod.rs` keeps Rama's shutdown guard until the last
   hold is gone. So all protocols share the one limit, `MINKGW_DRAIN_SECONDS`.
 - An upgraded connection runs on the graceful executor. It is spawned while its
@@ -286,3 +287,51 @@ Open findings:
   the drain until the limit.
 
 The subprocess tests, with exit status and a shorter HTTP request, are 4f.
+
+## 4f: the drain of the real process
+
+`crates/minkgw-dataplane/tests/drain.rs` starts the dataplane binary with a config
+from a mock controller and sends it `SIGTERM`.
+
+Product bug found. The test fails without the fix:
+
+- The handler for `SIGTERM` was installed only after the first config. The
+  dataplane is process 1 in its container, for which the kernel ignores a signal
+  without a handler. So a pod that was deleted before its first config stayed until
+  the first-config timeout or the end of the grace period.
+
+How it works now: `StopSignal` in the core installs the handler before anything
+else starts, and its one watcher serves both the startup and the drain, so no
+signal is lost in between. Before the first config nothing is served, so the
+process exits at once with status 0. A request to stop also comes before a
+config that arrived at the same time, and before the first-config timeout.
+
+Tests:
+
+
+- TCP, WebSocket and UDP each run alone, and all together with an HTTP request
+  that ends first. Each case runs once to status 0 and once with one session
+  active until the limit, to status 1.
+- During the drain, `/readyz` answers 503, TCP connections are refused, datagrams
+  of new UDP clients are dropped, and every session exchanges data, also after the
+  HTTP request has ended.
+- The health and metrics ports are fixed, so the tests run one at a time, and fail
+  if something else on the machine uses 8081 or 9090.
+- Waits are for events, with a limit of 20 s. Two times must be long enough for a
+  slow machine: the UDP idle timeout (3 s) between two datagrams, and the drain
+  limit (2 s) for the steps before it. The process may exit up to 8 s after the
+  limit, and an active session must have had a reply in the last second before it. The nine tests take 17 s, nearly all of it
+  these two times.
+- Eight faults were put into the code by hand, among them status 0 after the limit
+  and new UDP clients during the drain, and each made a test fail. They are not in
+  the suite.
+
+Also here, for 4c: the test of a UDP send that finds its backend dead now injects
+the error. Before, it relied on a closed port staying unused and on the error
+arriving before the second send. The drain test of a dead session, from 4e, now
+closes its backend only after the session exists, and waits for the error.
+
+The subprocess test does not run the dataplane as process 1, which needs a PID
+namespace and so privileges. Without the fix it sees death by signal instead of
+status 0. Checked once by hand with `unshare --pid`: without the fix the process
+still ran 5 s after `SIGTERM`, with it the process exits at once.

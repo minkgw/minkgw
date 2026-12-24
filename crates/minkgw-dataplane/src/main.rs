@@ -4,6 +4,7 @@
 mod rama;
 
 use minkgw_dataplane_core::bootstrap::{bootstrap, fatal};
+use minkgw_dataplane_core::stop::StopSignal;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -37,6 +38,8 @@ fn main() {
         .expect("failed to install rustls crypto provider");
     init_logging();
 
-    let boot = bootstrap().unwrap_or_else(|e| fatal(&e));
-    rama::run(boot);
+    let stop = StopSignal::install().unwrap_or_else(|e| fatal(&e));
+    if let Some(boot) = bootstrap(&stop).unwrap_or_else(|e| fatal(&e)) {
+        rama::run(boot, stop);
+    }
 }

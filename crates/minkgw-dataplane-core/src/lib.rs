@@ -34,6 +34,7 @@ pub mod readiness;
 pub mod router;
 pub mod runtime;
 pub mod stack;
+pub mod stop;
 pub mod tls;
 pub mod types;
 pub mod udp_proxy;
