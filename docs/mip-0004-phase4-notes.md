@@ -9,7 +9,7 @@ Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
 |---|---|
 | 4a, branch `claude/mip-0004-p4a-worker-races` | §5.1: ejection races, ejections per pool, the idle connection budget |
 | 4b, branch `claude/mip-0004-p4b-http1-reuse`, stacked on 4a | §5.2, HTTP/1: split the dial from the handshake for `TestIo`; reuse only after the upload has finished too; `is_ready()` at checkout; abandonment and the next exchange; early response with two clients; the nine reuse pairs |
-| 4c | §5.2, HTTP/2 and UDP: cancel one of two streams on a shared connection; UDP with one session slot, a reload and a dead peer; close HTTP/2 connections to targets that no config uses any more |
+| 4c, branch `claude/mip-0004-p4c-h2-udp`, stacked on 4b | §5.2, HTTP/2 and UDP: cancel one of two streams on a shared connection; UDP with one session slot, a reload and a dead peer; close HTTP/2 connections to targets that no config uses any more |
 | 4d | A time limit for the TLS handshakes of `TLSRoute` Terminate. Check whether HTTPS listeners need one as well |
 | 4e | §5.3, product change: TCP, `TLSRoute`, WebSocket and UDP sessions hold the shutdown guard; listeners and new UDP peers stop when the drain starts |
 | 4f | §5.3, evidence: the subprocess tests for each protocol alone and for all together, with normal and timed-out drain |
@@ -25,7 +25,7 @@ but 4b and 4a both change `client.rs`, and 4d and 4e both change `l4_proxy.rs`.
 | A late timer lifts the next ejection | Phase 3 notes | 4a, done |
 | Upload half of the reuse rule, `is_ready()` at checkout | Phase 3 notes | 4b, done |
 | No time limit on `TLSRoute` Terminate handshakes | Phase 3 notes | 4d |
-| HTTP/2 connections to unused targets stay open, with their entry in `Upstream::h2` | Phase 3 notes | 4c |
+| HTTP/2 connections to unused targets stay open, with their entry in `Upstream::h2` | Phase 3 notes | 4c, done |
 | A `dp-deep.yml` step for `minkgw-dataplane` with its first `dp_model` | Phase 1 and 2 notes | #97 (3e), done |
 
 The install, ACK, handshake and HTTP 500 checks of the grant section, which 2a
@@ -143,6 +143,52 @@ no connection was found not ready. That is one machine with a loopback backend.
 
 The drain row of §5.2 is left to 4e and 4f. `serve.rs` already tests that an idle
 keep-alive connection does not hold up the drain.
+
+## 4c: HTTP/2 connections and UDP sessions
+
+Product bugs found. Each has a test that failed before the fix:
+
+1. An HTTP/2 connection to a target without requests stayed open until the
+   backend closed it, and the target's entry in `Upstream::h2` stayed for ever.
+2. A reset of one HTTP/2 stream, by the backend or because the client's upload
+   failed, marked the shared connection as broken. Other streams went on, but the
+   next request that would have used the connection dialled a new one.
+3. The kernel reports an unreachable UDP backend once. If the send of the
+   client's next datagram got that error, the reply pump never saw it: the
+   datagram was lost, and the session stayed with the dead backend.
+
+How it works now:
+
+- The sweep that expires idle HTTP/1 connections also visits the HTTP/2 sets. It
+  drops broken connections at once, and all that no stream uses once the target
+  has had no request for 300 s (`H2_IDLE_TIMEOUT`), then forgets empty sets.
+  The metric event is `h2_idle_expired`.
+- This does not look at the config. A target that no config uses gets no
+  requests, so its connections close 300 to 310 s after the last one. One that is
+  still configured but quiet loses its connections too, and dials again.
+- The timeout is per target, not per connection: requests rotate through 32
+  connections, and a set that is not full dials for every request. So one per
+  connection would make a quiet target dial all the time. 300 s is a judgement,
+  not a measurement.
+- A request only sets a flag. The sweep reads the clock.
+- `Lease::send` is the part of `Upstream::send` after the lease, as §5.2 asks.
+- A UDP send that fails with connection refused, host unreachable or network
+  unreachable replaces the session and sends the datagram through the new one.
+  Other errors, such as a datagram that is too large, keep the session.
+
+Tests:
+
+- `client.rs`, over `TestIo` with the production handshake and Rama's HTTP/2
+  server as the peer: one of two streams is cancelled before the headers, during
+  the upload or during the download, is reset, or its upload fails. The three
+  cancellations passed before the fixes.
+- `client.rs`, with paused time: unused connections close, streams keep theirs.
+  The TLS test with ALPN also checks the close over loopback.
+- `udp_proxy.rs`: one session slot, a reload and a backend that dies. This passed
+  before the fix.
+
+Open finding: a client that keeps sending to a UDP backend that vanished without
+an ICMP error keeps its session, because its own datagrams count as activity.
 
 ## 4d: a time limit for TLS handshakes
 
