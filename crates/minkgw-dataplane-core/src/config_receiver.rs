@@ -5,10 +5,11 @@ use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::pool::Pool;
-use crate::readiness::Readiness;
+use crate::readiness::{Readiness, unix_now};
 use crate::router::ClientIdentity;
 use crate::router::{
     CorsConfig, HeaderMatchEntry, HeaderMatchType, HostRoutes, ListenerBucket, PathRoute,
@@ -18,6 +19,8 @@ use crate::router::{
 use crate::stack::StackCache;
 use crate::types::{BackendProtocol, PathMatchType};
 
+#[cfg(all(test, not(coverage)))]
+use crate::dp_model::Mutation;
 use crate::l4_proxy::{L4Config, L4ConfigSlot};
 use crate::tls::PortServerConfigs;
 
@@ -1827,17 +1830,109 @@ pub fn apply_decision(
     }
 }
 
+/// How long an applied report may take before the receiver moves on.
+const REPORT_TIMEOUT: Duration = Duration::from_secs(5);
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+type GrpcClient =
+    minkgw_types::proto::minkgw::config::v1::config_distribution_client::ConfigDistributionClient<
+        tonic::transport::Channel,
+    >;
+
+/// The controller's RPCs as the receiver uses them, so tests can script them.
+pub(crate) trait ConfigTransport {
+    type Stream: ConfigStream;
+
+    async fn open_stream(
+        &mut self,
+        request: minkgw_types::ConfigRequest,
+    ) -> Result<Self::Stream, tonic::Status>;
+
+    async fn send_report(
+        &mut self,
+        report: minkgw_types::AppliedReport,
+    ) -> Result<(), tonic::Status>;
+}
+
+/// The configs of one stream; `None` once the controller ends it.
+pub(crate) trait ConfigStream {
+    async fn next_config(&mut self) -> Result<Option<minkgw_types::CompiledConfig>, tonic::Status>;
+}
+
+impl ConfigTransport for GrpcClient {
+    type Stream = tonic::Streaming<minkgw_types::CompiledConfig>;
+
+    async fn open_stream(
+        &mut self,
+        request: minkgw_types::ConfigRequest,
+    ) -> Result<Self::Stream, tonic::Status> {
+        Ok(self.stream_config(request).await?.into_inner())
+    }
+
+    async fn send_report(
+        &mut self,
+        report: minkgw_types::AppliedReport,
+    ) -> Result<(), tonic::Status> {
+        self.report_applied(report).await.map(drop)
+    }
+}
+
+impl ConfigStream for tonic::Streaming<minkgw_types::CompiledConfig> {
+    async fn next_config(&mut self) -> Result<Option<minkgw_types::CompiledConfig>, tonic::Status> {
+        self.message().await
+    }
+}
+
+/// How this data plane introduces itself to the controller.
+pub(crate) struct NodeIdentity {
+    pub(crate) node_id: String,
+    pub(crate) gateway_namespace: String,
+    pub(crate) gateway_name: String,
+}
+
 /// Main entry point for the gRPC config receiver loop.
-/// Reconnects with exponential backoff (1s to 5s cap) on error.
-/// Resets backoff on clean stream termination.
 pub async fn config_stream_loop(
     controller_addr: String,
     state: Arc<ProxyState>,
     readiness: Arc<Readiness>,
     metrics: Arc<crate::metrics::ProxyMetrics>,
 ) {
-    use std::time::Duration;
+    // Every data plane serves exactly one Gateway (set by the provisioner);
+    // the controller streams only that Gateway's slice.
+    let (gateway_namespace, gateway_name) = gateway_identity();
+    if gateway_namespace.is_empty() || gateway_name.is_empty() {
+        log::error!(
+            "GATEWAY_NAMESPACE / GATEWAY_NAME are not set; the controller will reject this data plane. \
+             Dataplanes are provisioned per Gateway by the controller."
+        );
+    }
+    let node = NodeIdentity {
+        node_id: std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string()),
+        gateway_namespace,
+        gateway_name,
+    };
+    receive_configs(
+        async || connect(&controller_addr).await,
+        &controller_addr,
+        &node,
+        &state,
+        &readiness,
+        &metrics,
+    )
+    .await;
+}
 
+/// Stream configs for ever over the transports that `connect` returns.
+/// Reconnects with exponential backoff (1s to 5s cap) on error.
+/// Resets backoff on clean stream termination.
+pub(crate) async fn receive_configs<T: ConfigTransport>(
+    mut connect: impl AsyncFnMut() -> Result<T, BoxError>,
+    controller_addr: &str,
+    node: &NodeIdentity,
+    state: &Arc<ProxyState>,
+    readiness: &Readiness,
+    metrics: &crate::metrics::ProxyMetrics,
+) {
     let mut backoff_ms: u64 = 1000;
 
     // What this data plane is running, carried across reconnects so an
@@ -1845,16 +1940,38 @@ pub async fn config_stream_loop(
     let mut applied = AppliedConfig::default();
 
     loop {
+        #[cfg(all(test, not(coverage)))]
+        crate::dp_model::record_backoff(backoff_ms);
         readiness.mark_disconnected();
         metrics.grpc_stream_connected.set(0.0);
         metrics
             .grpc_disconnected_seconds
             .set(readiness.disconnected_duration_secs());
 
-        match connect_and_stream(&controller_addr, &state, &readiness, &metrics, &mut applied).await
-        {
+        let result = match connect().await {
+            Ok(mut client) => {
+                stream_from_client(
+                    &mut client,
+                    controller_addr,
+                    &node.node_id,
+                    &node.gateway_namespace,
+                    &node.gateway_name,
+                    state,
+                    readiness,
+                    metrics,
+                    &mut applied,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        match result {
             Ok(()) => {
                 log::info!("config stream ended cleanly, reconnecting");
+                #[cfg(all(test, not(coverage)))]
+                if Mutation::KeepBackoffAfterCleanEnd.is_active() {
+                    continue;
+                }
                 backoff_ms = 1000; // reset on clean disconnect
             }
             Err(e) => {
@@ -1955,48 +2072,16 @@ pub fn grpc_client_endpoint(
     Ok(endpoint)
 }
 
-async fn connect_and_stream(
-    controller_addr: &str,
-    state: &Arc<ProxyState>,
-    readiness: &Readiness,
-    metrics: &Arc<crate::metrics::ProxyMetrics>,
-    applied: &mut AppliedConfig,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn connect(controller_addr: &str) -> Result<GrpcClient, BoxError> {
     let endpoint = grpc_client_endpoint(controller_addr)?;
-
-    let mut client =
-        minkgw_types::proto::minkgw::config::v1::config_distribution_client::ConfigDistributionClient::connect(endpoint)
-            .await?
-            .max_decoding_message_size(64 * 1024 * 1024); // 64MB — compiled config can include TLS certs
-
-    let node_id = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string());
-    // Every data plane serves exactly one Gateway (set by the provisioner);
-    // the controller streams only that Gateway's slice.
-    let (gateway_namespace, gateway_name) = gateway_identity();
-    if gateway_namespace.is_empty() || gateway_name.is_empty() {
-        log::error!(
-            "GATEWAY_NAMESPACE / GATEWAY_NAME are not set; the controller will reject this data plane. \
-             Dataplanes are provisioned per Gateway by the controller."
-        );
-    }
-
-    stream_from_client(
-        &mut client,
-        controller_addr,
-        &node_id,
-        &gateway_namespace,
-        &gateway_name,
-        state,
-        readiness,
-        metrics,
-        applied,
-    )
-    .await
+    Ok(GrpcClient::connect(endpoint)
+        .await?
+        .max_decoding_message_size(64 * 1024 * 1024)) // 64MB — compiled config can include TLS certs
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn stream_from_client(
-    client: &mut minkgw_types::proto::minkgw::config::v1::config_distribution_client::ConfigDistributionClient<tonic::transport::Channel>,
+async fn stream_from_client<T: ConfigTransport>(
+    client: &mut T,
     controller_addr: &str,
     node_id: &str,
     gateway_namespace: &str,
@@ -2005,10 +2090,7 @@ async fn stream_from_client(
     readiness: &Readiness,
     metrics: &crate::metrics::ProxyMetrics,
     applied: &mut AppliedConfig,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use std::sync::atomic::Ordering;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
+) -> Result<(), BoxError> {
     let request = minkgw_types::ConfigRequest {
         node_id: node_id.to_string(),
         last_known_version: applied.version,
@@ -2021,7 +2103,7 @@ async fn stream_from_client(
         last_applied_audit_digest: applied.audit_digest.clone(),
     };
 
-    let mut stream = client.stream_config(request).await?.into_inner();
+    let mut stream = client.open_stream(request).await?;
 
     struct DisconnectGuard<'a> {
         readiness: &'a Readiness,
@@ -2044,237 +2126,279 @@ async fn stream_from_client(
     let _disconnect_guard = DisconnectGuard { readiness, metrics };
     log::info!("gRPC config stream connected to {}", controller_addr);
 
-    while let Some(config) = stream.message().await? {
-        // Skip version 0 — sentinel "no config yet" from watch channel initial value
-        if config.version == 0 {
-            log::debug!("skipping sentinel config (version 0)");
+    while let Some(config) = stream.next_config().await? {
+        let installed = handle_config(config, state, readiness, metrics, applied);
+        #[cfg(all(test, not(coverage)))]
+        crate::dp_model::record_identity(applied);
+        if !installed {
             continue;
         }
-
-        // Schema version compatibility check (reject incompatible major version)
-        if !is_schema_compatible(&config.schema_version) {
-            log::error!(
-                "incompatible config schema version: {} (expected major version {}), keeping last good config",
-                config.schema_version,
-                minkgw_types::SCHEMA_MAJOR
-            );
-            continue;
-        }
-
-        match apply_decision(
-            config.fingerprint,
-            config.version,
-            applied.live_fingerprint,
-            applied.live_version,
-        ) {
-            ApplyDecision::Apply => {}
-            ApplyDecision::Heartbeat => {
-                log::debug!(
-                    "heartbeat received (v{} fingerprint {:#x} already applied), skipping apply",
-                    config.version,
-                    config.fingerprint
-                );
-                // Still update timestamp for staleness tracking
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                readiness.last_config_time.store(now, Ordering::Release);
-                metrics.config_last_update_timestamp.set(now as f64);
-                continue;
-            }
-            ApplyDecision::Stale => {
-                log::warn!(
-                    "rejecting config version {} (current: {}) from a controller without fingerprints",
-                    config.version,
-                    applied.live_version
-                );
-                continue;
-            }
-        }
-
-        // Content validation: reject configs with critical invariant violations.
-        match validate_config(&config) {
-            Ok(warnings) => {
-                for w in &warnings {
-                    log::warn!("config v{} validation: {}", config.version, w);
-                }
-            }
-            Err(e) => {
-                metrics
-                    .watcher_errors_total
-                    .with_label_values(&["config_validation"])
-                    .inc();
-                log::warn!(
-                    "config v{} validation warning (applying anyway): {}",
-                    config.version,
-                    e
-                );
-                // Apply despite validation failure -- strict rejection caused
-                // false positives with legitimate conformance test configs.
-            }
-        }
-
-        let unsupported_auth = has_unsupported_external_auth(&config);
-        let tls_policy_support = evaluate_tls_crypto_policy_support(&config);
-        match &tls_policy_support {
-            TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(reason) => {
-                log::error!(
-                    "config v{} (fingerprint {:#x}) carries unsupported or invalid TLS cryptographic \
-                     policy ({}); retaining current working state and withholding ReportApplied",
-                    config.version,
-                    config.fingerprint,
-                    reason
-                );
-                metrics
-                    .watcher_errors_total
-                    .with_label_values(&["tls_crypto_policy"])
-                    .inc();
-                // Reset ACKed identity so reconnect reports fingerprint=0 and empty digests,
-                // and rolling back to the previously working fingerprint is not skipped as a heartbeat.
-                *applied = AppliedConfig::default();
-                if readiness.config_received.load(Ordering::Acquire) {
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    readiness.last_config_time.store(now, Ordering::Release);
-                    metrics.config_last_update_timestamp.set(now as f64);
-                }
-                continue;
-            }
-            TlsCryptoPolicySupport::UnsupportedAuditOnly(reason) => {
-                log::warn!(
-                    "config v{} (fingerprint {:#x}) {}; continuing to serve under default crypto \
-                     settings with applied_audit_digest left unset",
-                    config.version,
-                    config.fingerprint,
-                    reason
-                );
-                metrics
-                    .watcher_errors_total
-                    .with_label_values(&["unsupported_tls_crypto_audit"])
-                    .inc();
-            }
-            TlsCryptoPolicySupport::Supported => {}
-        }
-
-        log::info!(
-            "applying config version {} (schema {}, fingerprint {:#x})",
-            config.version,
-            config.schema_version,
-            config.fingerprint
-        );
-        let version = config.version;
-        let fingerprint = config.fingerprint;
-        metrics.routes_loaded.set(config.routes.len() as i64);
-        for group in &config.backends {
-            metrics
-                .endpoints_loaded
-                .with_label_values(&[group.service_name.as_str()])
-                .set(group.endpoints.len() as i64);
-        }
-        if let Err(e) = apply_config(config, state) {
-            log::error!(
-                "failed to apply config v{version} (fingerprint {fingerprint:#x}): {e}; \
-                 retaining current working state and withholding ReportApplied"
-            );
-            metrics
-                .watcher_errors_total
-                .with_label_values(&["apply_config"])
-                .inc();
-            // As for an unsupported policy above: claim nothing on reconnect,
-            // and treat neither a retry nor a rollback as a heartbeat.
-            *applied = AppliedConfig::default();
-            continue;
-        }
-        metrics
-            .tls_cert_expiry_seconds
-            .set(state.cert_expiry().unwrap_or(0.0));
-
-        if unsupported_auth {
-            log::error!(
-                "config v{} (fingerprint {:#x}) carries external_auth_filters that this \
-                 dataplane build does not yet enforce; failing affected listeners/routes \
-                 closed and withholding Programmed ACK",
-                version,
-                fingerprint
-            );
-            metrics
-                .watcher_errors_total
-                .with_label_values(&["unsupported_external_auth"])
-                .inc();
-            // Do not claim this snapshot was programmed (now or on reconnect),
-            // while still tracking live_fingerprint so rolling back to an earlier
-            // snapshot without auth is not skipped as a heartbeat.
-            *applied = AppliedConfig {
-                fingerprint: 0,
-                version: 0,
-                live_fingerprint: fingerprint,
-                live_version: version,
-                enforce_digest: String::new(),
-                audit_digest: String::new(),
-            };
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            readiness.last_config_time.store(now, Ordering::Release);
-            metrics.config_last_update_timestamp.set(now as f64);
-            continue;
-        }
-
-        let (enforce_digest, audit_digest) = match &tls_policy_support {
-            TlsCryptoPolicySupport::UnsupportedAuditOnly(_) => {
-                (minkgw_types::DIGEST_DEFAULT.to_string(), String::new())
-            }
-            TlsCryptoPolicySupport::Supported => (
-                minkgw_types::DIGEST_DEFAULT.to_string(),
-                minkgw_types::DIGEST_NONE.to_string(),
-            ),
-            TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(_) => unreachable!(),
-        };
-
-        *applied = AppliedConfig {
-            fingerprint,
-            version,
-            live_fingerprint: fingerprint,
-            live_version: version,
-            enforce_digest: enforce_digest.clone(),
-            audit_digest: audit_digest.clone(),
-        };
 
         // Programmed ACK. Best effort: the controller also learns what we run
         // from the next (re)connect request, so a failed report only delays
         // the Gateway's Programmed condition.
-        if fingerprint != 0 {
+        if applied.fingerprint != 0 {
+            let version = applied.version;
             let report = minkgw_types::AppliedReport {
                 node_id: node_id.to_string(),
-                fingerprint,
+                fingerprint: applied.fingerprint,
                 version,
                 gateway_namespace: gateway_namespace.to_string(),
                 gateway_name: gateway_name.to_string(),
-                applied_enforce_digest: enforce_digest,
-                applied_audit_digest: audit_digest,
+                applied_enforce_digest: applied.enforce_digest.clone(),
+                applied_audit_digest: applied.audit_digest.clone(),
             };
-            match tokio::time::timeout(Duration::from_secs(5), client.report_applied(report)).await
-            {
-                Ok(Ok(_)) => {}
+            #[cfg(all(test, not(coverage)))]
+            if Mutation::ConfigureBeforeReport.is_active() {
+                readiness.mark_configured();
+            }
+            let limit = REPORT_TIMEOUT;
+            #[cfg(all(test, not(coverage)))]
+            let limit = if Mutation::WaitForReport.is_active() {
+                Duration::MAX
+            } else {
+                limit
+            };
+            match tokio::time::timeout(limit, client.send_report(report)).await {
+                Ok(Ok(())) => {}
                 Ok(Err(e)) => log::warn!("failed to report applied config v{}: {}", version, e),
                 Err(_) => log::warn!("timed out reporting applied config v{}", version),
             }
         }
 
         readiness.mark_configured();
-        metrics.config_last_update_timestamp.set(
-            readiness
-                .last_config_time
-                .load(std::sync::atomic::Ordering::Relaxed) as f64,
-        );
+        metrics
+            .config_last_update_timestamp
+            .set(readiness.last_config_time.load(Ordering::Relaxed) as f64);
     }
 
-    drop(_disconnect_guard);
     Ok(())
+}
+
+/// Validate one received config and install it if this build supports it.
+/// Returns whether to report it and count the data plane as configured;
+/// `applied` holds what a reconnect may claim either way.
+fn handle_config(
+    config: minkgw_types::CompiledConfig,
+    state: &ProxyState,
+    readiness: &Readiness,
+    metrics: &crate::metrics::ProxyMetrics,
+    applied: &mut AppliedConfig,
+) -> bool {
+    // Skip version 0 — sentinel "no config yet" from watch channel initial value
+    if config.version == 0 {
+        log::debug!("skipping sentinel config (version 0)");
+        return false;
+    }
+
+    // Schema version compatibility check (reject incompatible major version)
+    if !is_schema_compatible(&config.schema_version) {
+        log::error!(
+            "incompatible config schema version: {} (expected major version {}), keeping last good config",
+            config.schema_version,
+            minkgw_types::SCHEMA_MAJOR
+        );
+        return false;
+    }
+
+    match apply_decision(
+        config.fingerprint,
+        config.version,
+        applied.live_fingerprint,
+        applied.live_version,
+    ) {
+        ApplyDecision::Apply => {}
+        ApplyDecision::Heartbeat => {
+            log::debug!(
+                "heartbeat received (v{} fingerprint {:#x} already applied), skipping apply",
+                config.version,
+                config.fingerprint
+            );
+            #[cfg(all(test, not(coverage)))]
+            if Mutation::HeartbeatConfigures.is_active() {
+                readiness.mark_configured();
+            }
+            // Still update timestamp for staleness tracking
+            let now = unix_now();
+            readiness.last_config_time.store(now, Ordering::Release);
+            metrics.config_last_update_timestamp.set(now as f64);
+            return false;
+        }
+        ApplyDecision::Stale => {
+            log::warn!(
+                "rejecting config version {} (current: {}) from a controller without fingerprints",
+                config.version,
+                applied.live_version
+            );
+            return false;
+        }
+    }
+
+    // Content validation: reject configs with critical invariant violations.
+    match validate_config(&config) {
+        Ok(warnings) => {
+            for w in &warnings {
+                log::warn!("config v{} validation: {}", config.version, w);
+            }
+        }
+        Err(e) => {
+            metrics
+                .watcher_errors_total
+                .with_label_values(&["config_validation"])
+                .inc();
+            log::warn!(
+                "config v{} validation warning (applying anyway): {}",
+                config.version,
+                e
+            );
+            // Apply despite validation failure -- strict rejection caused
+            // false positives with legitimate conformance test configs.
+        }
+    }
+
+    let unsupported_auth = has_unsupported_external_auth(&config);
+    let tls_policy_support = evaluate_tls_crypto_policy_support(&config);
+    match &tls_policy_support {
+        TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(reason) => {
+            log::error!(
+                "config v{} (fingerprint {:#x}) carries unsupported or invalid TLS cryptographic \
+                 policy ({}); retaining current working state and withholding ReportApplied",
+                config.version,
+                config.fingerprint,
+                reason
+            );
+            metrics
+                .watcher_errors_total
+                .with_label_values(&["tls_crypto_policy"])
+                .inc();
+            // Reset ACKed identity so reconnect reports fingerprint=0 and empty digests,
+            // and rolling back to the previously working fingerprint is not skipped as a heartbeat.
+            #[cfg(all(test, not(coverage)))]
+            if Mutation::KeepIdentityOnRefusal.is_active() {
+                return false;
+            }
+            *applied = AppliedConfig::default();
+            if readiness.config_received.load(Ordering::Acquire) {
+                let now = unix_now();
+                readiness.last_config_time.store(now, Ordering::Release);
+                metrics.config_last_update_timestamp.set(now as f64);
+            }
+            return false;
+        }
+        TlsCryptoPolicySupport::UnsupportedAuditOnly(reason) => {
+            log::warn!(
+                "config v{} (fingerprint {:#x}) {}; continuing to serve under default crypto \
+                 settings with applied_audit_digest left unset",
+                config.version,
+                config.fingerprint,
+                reason
+            );
+            metrics
+                .watcher_errors_total
+                .with_label_values(&["unsupported_tls_crypto_audit"])
+                .inc();
+        }
+        TlsCryptoPolicySupport::Supported => {}
+    }
+
+    log::info!(
+        "applying config version {} (schema {}, fingerprint {:#x})",
+        config.version,
+        config.schema_version,
+        config.fingerprint
+    );
+    let version = config.version;
+    let fingerprint = config.fingerprint;
+    metrics.routes_loaded.set(config.routes.len() as i64);
+    for group in &config.backends {
+        metrics
+            .endpoints_loaded
+            .with_label_values(&[group.service_name.as_str()])
+            .set(group.endpoints.len() as i64);
+    }
+    let result = apply_config(config, state);
+    #[cfg(all(test, not(coverage)))]
+    let result = result.or_else(|e| {
+        let claimed = Mutation::ClaimFailedInstall.is_active();
+        claimed.then_some(()).ok_or(e)
+    });
+    if let Err(e) = result {
+        log::error!(
+            "failed to apply config v{version} (fingerprint {fingerprint:#x}): {e}; \
+             retaining current working state and withholding ReportApplied"
+        );
+        metrics
+            .watcher_errors_total
+            .with_label_values(&["apply_config"])
+            .inc();
+        // As for an unsupported policy above: claim nothing on reconnect,
+        // and treat neither a retry nor a rollback as a heartbeat.
+        *applied = AppliedConfig::default();
+        return false;
+    }
+    metrics
+        .tls_cert_expiry_seconds
+        .set(state.cert_expiry().unwrap_or(0.0));
+
+    #[cfg(all(test, not(coverage)))]
+    let unsupported_auth = unsupported_auth && !Mutation::ClaimUnsupportedAuth.is_active();
+    if unsupported_auth {
+        log::error!(
+            "config v{} (fingerprint {:#x}) carries external_auth_filters that this \
+             dataplane build does not yet enforce; failing affected listeners/routes \
+             closed and withholding Programmed ACK",
+            version,
+            fingerprint
+        );
+        metrics
+            .watcher_errors_total
+            .with_label_values(&["unsupported_external_auth"])
+            .inc();
+        #[cfg(all(test, not(coverage)))]
+        let (fingerprint, version) = if Mutation::ForgetLiveIdentity.is_active() {
+            (applied.live_fingerprint, applied.live_version)
+        } else if Mutation::ForgetLiveVersion.is_active() {
+            (fingerprint, 0)
+        } else {
+            (fingerprint, version)
+        };
+        // Do not claim this snapshot was programmed (now or on reconnect),
+        // while still tracking live_fingerprint so rolling back to an earlier
+        // snapshot without auth is not skipped as a heartbeat.
+        *applied = AppliedConfig {
+            fingerprint: 0,
+            version: 0,
+            live_fingerprint: fingerprint,
+            live_version: version,
+            enforce_digest: String::new(),
+            audit_digest: String::new(),
+        };
+        let now = unix_now();
+        readiness.last_config_time.store(now, Ordering::Release);
+        metrics.config_last_update_timestamp.set(now as f64);
+        return false;
+    }
+
+    let (enforce_digest, audit_digest) = match &tls_policy_support {
+        TlsCryptoPolicySupport::UnsupportedAuditOnly(_) => {
+            (minkgw_types::DIGEST_DEFAULT.to_string(), String::new())
+        }
+        TlsCryptoPolicySupport::Supported => (
+            minkgw_types::DIGEST_DEFAULT.to_string(),
+            minkgw_types::DIGEST_NONE.to_string(),
+        ),
+        TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(_) => unreachable!(),
+    };
+
+    *applied = AppliedConfig {
+        fingerprint,
+        version,
+        live_fingerprint: fingerprint,
+        live_version: version,
+        enforce_digest,
+        audit_digest,
+    };
+    true
 }
 
 #[cfg(test)]

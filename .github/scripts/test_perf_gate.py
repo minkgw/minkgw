@@ -236,6 +236,7 @@ class EndToEndTests(unittest.TestCase):
         proc = self.run_gate()
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn("| `plan` | 1,000 | 1,100 | +10.00% | **regressed**", proc.stdout)
+        self.assertIn(f"accept it in `{gate.CONFIG}` in this change", proc.stdout)
 
     def test_an_accepted_regression_does_not_carry_over_to_the_next_change(self) -> None:
         self.counts("minkgw-dataplane-core", "plan 1100")
@@ -256,6 +257,9 @@ class EndToEndTests(unittest.TestCase):
         proc = self.run_gate("--since", phase_start)
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn("| `plan` | 1,000 | 1,120 | +12.00% | **regressed**, limit +5% |", proc.stdout)
+        # An entry would not make this comparison pass.
+        self.assertIn(f"failed for plan. Compare them with the reasons in the history of `{gate.CONFIG}`.", proc.stdout)
+        self.assertNotIn("accept it", proc.stdout)
 
     def test_a_history_with_two_entries_for_a_scenario_can_be_compared(self) -> None:
         phase_start = self.git("rev-parse", "HEAD").strip()

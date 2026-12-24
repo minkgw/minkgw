@@ -7,13 +7,15 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use hashbrown::HashMap;
 use log::{error, info};
 
 use crate::config_receiver::{ProxyState, config_stream_loop};
+#[cfg(all(test, not(coverage)))]
+use crate::dp_model::Mutation;
 use crate::l4_proxy::{self, Handoffs, L4Config, L4ConfigSlot};
 use crate::metrics::ProxyMetrics;
 use crate::outlier::{OutlierConfig, Outliers};
@@ -29,6 +31,48 @@ pub const HANDOFF_QUEUE: usize = 4096;
 
 /// How long to wait for the controller's first config before giving up.
 const FIRST_CONFIG_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Keeps the listener manager from starting before the first config.
+pub(crate) struct StartupGate {
+    deadline: Instant,
+}
+
+impl StartupGate {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            deadline: now + FIRST_CONFIG_TIMEOUT,
+        }
+    }
+
+    /// Whether the listener manager may start. An error means that no first
+    /// config will come and the process must exit.
+    pub(crate) fn poll(
+        &self,
+        now: Instant,
+        readiness: &Readiness,
+        receiver_finished: bool,
+    ) -> Result<bool, String> {
+        let expired = now > self.deadline;
+        #[cfg(all(test, not(coverage)))]
+        let expired = expired && !Mutation::GateNeverExpires.is_active();
+        let configured = readiness.config_received.load(Ordering::Acquire);
+        #[cfg(all(test, not(coverage)))]
+        let configured = configured && !(expired && Mutation::GateChecksDeadlineFirst.is_active());
+        if configured {
+            return Ok(true);
+        }
+        if expired {
+            return Err(format!(
+                "timed out waiting for first config after {}s",
+                FIRST_CONFIG_TIMEOUT.as_secs()
+            ));
+        }
+        if receiver_finished {
+            return Err("gRPC config receiver thread died before first config".to_string());
+        }
+        Ok(false)
+    }
+}
 
 /// Handles a network stack needs to serve one Gateway.
 pub struct Bootstrap {
@@ -96,23 +140,11 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
         "waiting for first config from controller at {}",
         controller_addr
     );
-    let deadline = std::time::Instant::now() + FIRST_CONFIG_TIMEOUT;
-    loop {
-        if readiness.config_received.load(Ordering::Acquire) {
-            info!("first config received");
-            break;
-        }
-        if std::time::Instant::now() > deadline {
-            return Err(format!(
-                "timed out waiting for first config after {}s",
-                FIRST_CONFIG_TIMEOUT.as_secs()
-            ));
-        }
-        if config_handle.is_finished() {
-            return Err("gRPC config receiver thread died before first config".to_string());
-        }
+    let gate = StartupGate::new(Instant::now());
+    while !gate.poll(Instant::now(), &readiness, config_handle.is_finished())? {
         std::thread::sleep(Duration::from_millis(100));
     }
+    info!("first config received");
 
     // Listener manager: binds every Gateway listener port from the config
     // (HTTP, HTTPS, TLS, TCP, UDP), follows config changes, and hands HTTP and
@@ -157,4 +189,24 @@ pub fn bootstrap() -> Result<Bootstrap, String> {
 pub fn fatal(e: &str) -> ! {
     error!("{e}");
     std::process::exit(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_gate_checks_the_config_then_the_deadline_then_the_receiver() {
+        let start = Instant::now();
+        let gate = StartupGate::new(start);
+        let at = |ms| start + Duration::from_millis(ms);
+        let readiness = Readiness::default();
+        assert_eq!(gate.poll(at(0), &readiness, false), Ok(false));
+        assert_eq!(gate.poll(at(60_000), &readiness, false), Ok(false));
+        let error = |ms, finished| gate.poll(at(ms), &readiness, finished).unwrap_err();
+        assert!(error(60_000, true).contains("receiver thread died"));
+        assert!(error(60_001, true).contains("after 60s"));
+        readiness.mark_configured();
+        assert_eq!(gate.poll(at(60_001), &readiness, true), Ok(true));
+    }
 }

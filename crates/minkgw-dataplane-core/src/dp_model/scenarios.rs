@@ -2,14 +2,12 @@
 //!
 //! `deep_` scenarios are ignored here and run nightly in `dp-deep.yml`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::Instant;
+use std::collections::{BTreeMap, HashSet};
 
-use super::verdict::{Counterexample, Failure, check_progress};
-use super::world::{
-    Budget, Effects, Exploration, Harness, Inconclusive, Key, ReleaseDelay, Scenario, Sockets,
-    Step, Transition, explore, show, successors,
-};
+use super::explore::{Exploration, Inconclusive, World, explore, replay};
+use super::run::{assert_equal_futures, assert_recovers, check, describe, explored, progress};
+use super::verdict::Failure;
+use super::world::{Budget, Effects, Key, ReleaseDelay, Scenario, Sockets, Step, show};
 use super::{AppliedConfig, Mutation};
 use crate::listener_manager::Transport::{Tcp, Udp};
 use crate::listener_manager::tests::Socket;
@@ -65,61 +63,6 @@ fn live_udp_session(delay: u8) -> Scenario {
     }
 }
 
-fn explored(scenario: &Scenario) -> Exploration {
-    explore(scenario).unwrap_or_else(|e| panic!("{e}"))
-}
-
-fn progress(exploration: &Exploration) -> Result<(), Counterexample> {
-    check_progress(&exploration.graph, |n| exploration.keys[n].is_good())
-}
-
-fn describe(exploration: &Exploration, found: &Counterexample) -> String {
-    found.describe(&exploration.graph, |n| &exploration.keys[n])
-}
-
-/// A finished search with its report line and, if it failed, the replayable
-/// counterexample.
-struct Checked {
-    exploration: Exploration,
-    report: String,
-    failure: Option<String>,
-}
-
-/// Explore the scenario and require progress from every state.
-fn check(scenario: &Scenario) -> Checked {
-    let started = Instant::now();
-    let exploration = explored(scenario);
-    let failure = progress(&exploration)
-        .err()
-        .map(|found| describe(&exploration, &found));
-    let report = format!(
-        "dp_model scenario=\"{}\" sockets={} {:?} {:?} states={} edges={} runtime={:.2?} verdict={}",
-        scenario.name,
-        scenario.sockets.len(),
-        scenario.budget,
-        scenario.release_delay,
-        exploration.keys.len(),
-        exploration.edge_count(),
-        started.elapsed(),
-        if failure.is_none() { "PASS" } else { "FAIL" },
-    );
-    Checked {
-        exploration,
-        report,
-        failure,
-    }
-}
-
-/// Check the scenario, print its report and fail with the counterexample.
-fn assert_recovers(scenario: &Scenario) -> Exploration {
-    let checked = check(scenario);
-    println!("{}", checked.report);
-    if let Some(failure) = checked.failure {
-        panic!("{}: {failure}", scenario.name);
-    }
-    checked.exploration
-}
-
 /// A state as §2.1 counts it: wanted sockets, handles and which are dead,
 /// whether the config changed, the retry flag if the rule has one, the sockets
 /// awaiting release (§2.3) and the budgets.
@@ -140,14 +83,14 @@ struct Counts {
 }
 
 /// Merge the explored states that §2.1 does not distinguish and count.
-fn spec_counts(exploration: &Exploration, with_retry_flag: bool) -> Counts {
+fn spec_counts(exploration: &Exploration<Scenario>, with_retry_flag: bool) -> Counts {
     let project = |key: &Key| -> SpecKey {
         (
-            key.wanted.clone(),
-            key.manager.handles.clone(),
-            key.manager.applied != AppliedConfig::Current,
-            with_retry_flag.then_some(key.manager.retry),
-            key.held.clone(),
+            key.listeners.wanted.clone(),
+            key.listeners.manager.handles.clone(),
+            key.listeners.manager.applied != AppliedConfig::Current,
+            with_retry_flag.then_some(key.listeners.manager.retry),
+            key.listeners.held.clone(),
             key.budget,
         )
     };
@@ -224,7 +167,7 @@ fn restoring_the_faulty_skip_condition_loses_a_port() {
         // The reported cycle repeats on the real manager: the port is free,
         // yet a tick does nothing.
         let stuck = &exploration.keys[found.node(&exploration.graph)];
-        let mut harness = Harness::replay(&scenario, &path, stuck).unwrap();
+        let mut harness = replay(&scenario, &path, stuck).unwrap();
         for _ in 0..3 {
             let effects = harness.apply(&Step::tick()).unwrap();
             assert!(!effects.touches_sockets());
@@ -252,8 +195,8 @@ fn forgetting_a_udp_failure_loses_only_the_udp_port() {
         let stuck_without_tcp = exploration.edges().any(|(from, step, _, to)| {
             step.is_system()
                 && from == to
-                && from.wanted.contains(&TCP)
-                && !from.live.contains(&TCP)
+                && from.listeners.wanted.contains(&TCP)
+                && !from.listeners.live.contains(&TCP)
         });
         assert!(!stuck_without_tcp);
     });
@@ -330,11 +273,10 @@ fn recovery_one_tick_late_fails_with_a_replayable_trace() {
             let found = progress(&checked.exploration).unwrap_err();
             assert_eq!(checked.exploration.steps_of(&found.path), path);
             let late = found.node(&checked.exploration.graph);
-            let mut harness =
-                Harness::replay(&scenario, &path, &checked.exploration.keys[late]).unwrap();
+            let mut harness = replay(&scenario, &path, &checked.exploration.keys[late]).unwrap();
             assert_eq!(harness.apply(&Step::tick()).unwrap().bound, [port].into());
             let healthy = harness.key();
-            assert!(healthy.is_good());
+            assert!(healthy.listeners.is_good());
             assert_eq!(harness.apply(&Step::tick()).unwrap(), Effects::default());
             assert_eq!(harness.key(), healthy, "the final cycle is healthy");
         });
@@ -372,7 +314,7 @@ fn live_udp_session_recovers_for_every_release_delay() {
 #[test]
 fn udp_port_held_by_its_old_socket_is_bound_once_released() {
     let trace = |delay: u8| -> Vec<Effects> {
-        let mut harness = Harness::new(&live_udp_session(delay)).unwrap();
+        let mut harness = live_udp_session(delay).start().unwrap();
         let mut ticks = Vec::new();
         for step in [
             Step::publish(&[TCP]),
@@ -384,7 +326,7 @@ fn udp_port_held_by_its_old_socket_is_bound_once_released() {
             Step::tick(),
         ] {
             let effects = harness.apply(&step).unwrap();
-            assert!(harness.key().live.contains(&TCP), "{step}");
+            assert!(harness.key().listeners.live.contains(&TCP), "{step}");
             if step == Step::tick() {
                 ticks.push(effects);
             }
@@ -442,41 +384,10 @@ fn udp_port_held_by_its_old_socket_is_bound_once_released() {
     });
 }
 
-/// States with equal keys must behave alike, whatever events led to them: walk
-/// the unmerged tree and compare every visit of a key with the first one.
 #[test]
 fn equal_keys_have_equal_futures() {
-    for (scenario, depth) in [(two_sockets(), 6), (delayed_release(2), 7)] {
-        type Future = Vec<(Step, Effects, Key)>;
-        let mut futures: HashMap<Key, Future> = HashMap::new();
-        let mut revisits = 0;
-        let mut open = vec![(Vec::new(), Harness::new(&scenario).unwrap().key())];
-        while let Some((prefix, key)) = open.pop() {
-            let future: Future = successors(&scenario, &prefix, &key)
-                .unwrap()
-                .into_iter()
-                .map(|Transition { step, effects, to }| (step, effects, to))
-                .collect();
-            if prefix.len() < depth {
-                open.extend(future.iter().map(|(step, _, to)| {
-                    let next = prefix.iter().chain([step]).cloned().collect();
-                    (next, to.clone())
-                }));
-            }
-            if let Some(known) = futures.get(&key) {
-                assert_eq!(*known, future, "after {prefix:?}");
-                revisits += 1;
-            } else {
-                futures.insert(key, future);
-            }
-        }
-        println!(
-            "{} unmerged to depth {depth}: {} keys, {revisits} revisits",
-            scenario.name,
-            futures.len()
-        );
-        assert!(revisits > futures.len());
-    }
+    assert_equal_futures(&two_sockets(), 6);
+    assert_equal_futures(&delayed_release(2), 7);
 }
 
 #[test]
@@ -497,12 +408,12 @@ fn incomplete_searches_are_inconclusive() {
     );
 
     // A replay that ends elsewhere, or that has no bind left to fail.
-    let initial = Harness::new(&two_sockets()).unwrap().key();
-    inconclusive(Harness::replay(&two_sockets(), &[Step::tick()], &initial).map(drop));
+    let initial = two_sockets().start().unwrap().key();
+    inconclusive(replay(&two_sockets(), &[Step::tick()], &initial).map(drop));
     let failing = Step::Tick {
         failing: [TCP].into(),
     };
-    inconclusive(Harness::replay(&two_sockets(), &[failing], &initial).map(drop));
+    inconclusive(replay(&two_sockets(), &[failing], &initial).map(drop));
 }
 
 /// Larger budgets, with task deaths, simultaneous bind failures and releases

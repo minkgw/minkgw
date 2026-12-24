@@ -2,7 +2,9 @@
 //! sets it) and whichever network stack serves the health port (which reads it).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use tokio::time::Instant;
 
 /// Default stale-config grace period when disconnected from the controller (`0` = unbounded).
 pub const DEFAULT_STALE_CONFIG_GRACE_SECS: u64 = 0;
@@ -101,6 +103,10 @@ impl Readiness {
     }
 
     pub fn mark_disconnected_at(&self, now_ms: u64, now_unix: u64) {
+        #[cfg(all(test, not(coverage)))]
+        if crate::dp_model::Mutation::RestartGrace.is_active() {
+            self.disconnected_since_ms.store(0, Ordering::Release);
+        }
         if self
             .disconnected_since_ms
             .compare_exchange(0, now_ms.max(1), Ordering::AcqRel, Ordering::Acquire)
@@ -163,6 +169,10 @@ impl Readiness {
 }
 
 pub fn unix_now() -> u64 {
+    #[cfg(all(test, not(coverage)))]
+    if let Some(now) = crate::dp_model::unix_now() {
+        return now;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

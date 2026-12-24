@@ -480,7 +480,8 @@ fn sni_mux_decision_over<'a>(
     listeners: impl IntoIterator<Item = &'a TlsPassthroughListener>,
     sni: Option<&str>,
 ) -> MuxDecision {
-    let hostname = match sni {
+    // `a.example.com.` names the same host as `a.example.com`.
+    let hostname = match sni.map(|h| h.strip_suffix('.').unwrap_or(h)) {
         Some(h) if !h.is_empty() => h,
         _ => return MuxDecision::Terminate,
     };
@@ -1743,6 +1744,48 @@ mod tests {
             matches!(decision, MuxDecision::Terminate),
             "example.com should not match *.example.com"
         );
+    }
+
+    /// `app.example.com.` names the same host as `app.example.com`.
+    #[test]
+    fn trailing_dot_in_sni_does_not_change_the_mux_decision() {
+        let listener = |hostname: &str, route: &str, service: &str| TlsPassthroughListener {
+            hostname: hostname.to_string(),
+            routes: [(
+                route.to_string(),
+                TlsBackendTarget {
+                    namespace: "default".to_string(),
+                    service: service.to_string(),
+                    port: 443,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            tls_mode: TlsMode::Passthrough,
+            cert: None,
+            listener_port: 443,
+        };
+        let cfg = L4Config {
+            tls_listeners: vec![
+                listener("app.example.com", "app.example.com", "exact"),
+                listener("*.example.com", "*.example.com", "wildcard"),
+                listener("strict.test", "elsewhere.test", "unreachable"),
+            ],
+            ..L4Config::default()
+        };
+        let decide = |sni: &str| match sni_mux_decision_for_port(&cfg, Some(sni), 443) {
+            MuxDecision::Passthrough { service, .. } => service,
+            other => format!("{other:?}"),
+        };
+        for (sni, expected) in [
+            ("app.example.com", "exact"),
+            ("a.b.example.com", "wildcard"),
+            ("strict.test", "Reject"),
+            ("other.test", "Terminate"),
+        ] {
+            assert_eq!(decide(sni), expected, "{sni}");
+            assert_eq!(decide(&format!("{sni}.")), expected, "{sni}.");
+        }
     }
 
     #[test]

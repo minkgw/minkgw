@@ -1,20 +1,16 @@
-//! The listener world: scripted sockets, the bounded events and the search.
-//!
-//! A state is identified by its [`Key`] and reproduced by replaying its events
-//! against a fresh [`Harness`], so nothing in the manager has to be cloneable.
-//! Every replay is compared with the key it should reach.
+//! The listener world: scripted sockets and the bounded events.
 
-use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
 use arc_swap::ArcSwap;
-use minkgw_model_check::{CheckEdge, CheckGraph, CheckNode, EdgeRef};
 
 use super::ManagerState;
+use super::explore::{Inconclusive, World, replay};
+use super::startup::ReceiverEvent;
 use crate::l4_proxy::L4ConfigSlot;
 use crate::listener_manager::tests::{Socket, config};
 use crate::listener_manager::{ListenerBinder, ListenerManager, ListenerTask, Transport};
@@ -128,7 +124,9 @@ pub(super) struct Effects {
     pub(super) released: Sockets,
     /// Wanted sockets a tick left unbound although nothing prevented the bind.
     pub(super) missed: Sockets,
-    /// The first step the manager must never take.
+    /// What the config receiver and the startup gate did.
+    pub(super) receiver: Vec<ReceiverEvent>,
+    /// The first thing the dataplane must never do.
     pub(super) violation: Option<String>,
 }
 
@@ -141,7 +139,7 @@ impl Effects {
             .any(|sockets| !sockets.is_empty())
     }
 
-    fn violate(&mut self, violation: String) {
+    pub(super) fn violate(&mut self, violation: String) {
         self.violation.get_or_insert(violation);
     }
 }
@@ -254,21 +252,18 @@ impl ListenerBinder for SharedOs {
 /// function of `wanted`; its identity is part of [`ManagerState::applied`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Key {
-    pub(super) wanted: Sockets,
-    pub(super) manager: ManagerState,
-    pub(super) live: Sockets,
-    pub(super) held: BTreeMap<Socket, u8>,
+    pub(super) listeners: ListenersKey,
     pub(super) budget: Budget,
 }
 
-impl Key {
+impl ListenersKey {
     /// The wanted sockets are live and no old one is awaiting release.
     pub(super) fn is_good(&self) -> bool {
         self.live == self.wanted && self.held.is_empty()
     }
 }
 
-impl fmt::Display for Key {
+impl fmt::Display for ListenersKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
@@ -280,101 +275,75 @@ impl fmt::Display for Key {
     }
 }
 
-/// The search ended without covering its declared bounds.
-#[derive(Debug)]
-pub(super) struct Inconclusive(String);
-
-impl fmt::Display for Inconclusive {
+impl fmt::Display for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "INCONCLUSIVE: {}", self.0)
+        self.listeners.fmt(f)
     }
 }
 
-pub(super) struct Harness {
-    slot: L4ConfigSlot,
+/// The production manager over the modelled OS, on one config slot.
+pub(super) struct Listeners {
     manager: ListenerManager<ModelTask>,
     os: SharedOs,
-    budget: Budget,
 }
 
-impl Harness {
-    pub(super) fn new(scenario: &Scenario) -> Result<Self, Inconclusive> {
+/// The listener part of a state key.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ListenersKey {
+    pub(super) wanted: Sockets,
+    pub(super) manager: ManagerState,
+    pub(super) live: Sockets,
+    pub(super) held: BTreeMap<Socket, u8>,
+}
+
+impl Listeners {
+    pub(super) fn new(release_delay: ReleaseDelay) -> Self {
         let os = SharedOs::default();
-        os.lock().release_delay = scenario.release_delay;
-        let mut harness = Self {
-            slot: Arc::new(ArcSwap::from_pointee(config([]))),
+        os.lock().release_delay = release_delay;
+        Self {
             manager: ListenerManager::new(),
             os,
-            budget: scenario.budget,
-        };
-        for step in &scenario.setup {
-            harness.apply(step)?;
         }
-        harness.budget = scenario.budget;
-        Ok(harness)
     }
 
-    /// A fresh harness taken through `steps`, which must end in `expected`.
-    pub(super) fn replay(
-        scenario: &Scenario,
-        steps: &[Step],
-        expected: &Key,
-    ) -> Result<Self, Inconclusive> {
-        let mut harness = Self::new(scenario)?;
-        for step in steps {
-            harness.apply(step)?;
-        }
-        let observed = harness.key();
-        if observed != *expected {
-            return Err(Inconclusive(format!(
-                "divergent replay of {steps:?}: expected {expected:?}, observed {observed:?}"
-            )));
-        }
-        Ok(harness)
-    }
-
-    pub(super) fn key(&self) -> Key {
+    pub(super) fn key(&self, slot: &L4ConfigSlot) -> ListenersKey {
         let os = self.os.lock();
         let (wanted, live, held) = (os.wanted.clone(), os.live(), os.held.clone());
         // The manager asks the tasks, which lock the OS themselves.
         drop(os);
-        Key {
+        ListenersKey {
             wanted,
-            manager: self.manager.model_state(&self.slot),
+            manager: self.manager.model_state(slot),
             live,
             held,
-            budget: self.budget,
         }
     }
 
-    pub(super) fn apply(&mut self, step: &Step) -> Result<Effects, Inconclusive> {
-        self.os.lock().effects = Effects::default();
-        match step {
-            Step::Publish(wanted) => {
-                self.budget.publish = self.budget.publish.saturating_sub(1);
-                self.slot.store(Arc::new(config(wanted)));
-                self.os.lock().wanted = wanted.clone();
-            }
-            Step::Die(socket) => {
-                self.budget.die = self.budget.die.saturating_sub(1);
-                self.os.lock().end_task(*socket);
-            }
-            Step::Tick { failing } => {
-                let spent = u8::try_from(failing.len()).unwrap_or(u8::MAX);
-                self.budget.fail = self.budget.fail.saturating_sub(spent);
-                self.tick(failing)?;
-            }
-        }
-        Ok(std::mem::take(&mut self.os.lock().effects))
+    /// The sockets the scenario expects from now on.
+    pub(super) fn want(&mut self, wanted: Sockets) {
+        self.os.lock().wanted = wanted;
     }
 
-    fn tick(&mut self, failing: &Sockets) -> Result<(), Inconclusive> {
+    pub(super) fn end_task(&mut self, socket: Socket) {
+        self.os.lock().end_task(socket);
+    }
+
+    pub(super) fn take_effects(&mut self) -> Effects {
+        std::mem::take(&mut self.os.lock().effects)
+    }
+
+    /// One manager tick, in which the first bind of each of `failing` fails.
+    pub(super) fn tick(
+        &mut self,
+        slot: &L4ConfigSlot,
+        failing: &Sockets,
+    ) -> Result<(), Inconclusive> {
         let held_before = {
             let mut os = self.os.lock();
             os.failing = failing.clone();
             os.held.clone()
         };
-        let poll = pin!(self.manager.tick(&self.slot, &mut self.os))
+        let poll = pin!(self.manager.tick(slot, &mut self.os))
             .poll(&mut Context::from_waker(Waker::noop()));
         if poll != Poll::Ready(()) {
             return Err(Inconclusive("a tick suspended on a scripted bind".into()));
@@ -410,9 +379,136 @@ impl Harness {
     }
 }
 
+pub(super) struct Harness {
+    slot: L4ConfigSlot,
+    listeners: Listeners,
+    budget: Budget,
+}
+
+impl World for Scenario {
+    type Harness = Harness;
+    type Key = Key;
+    type Step = Step;
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn max_states(&self) -> usize {
+        self.max_states
+    }
+
+    fn bounds(&self) -> String {
+        let sockets = self.sockets.len();
+        format!(
+            "sockets={sockets} {:?} {:?}",
+            self.budget, self.release_delay
+        )
+    }
+
+    fn start(&self) -> Result<Harness, Inconclusive> {
+        let mut harness = Harness {
+            slot: Arc::new(ArcSwap::from_pointee(config([]))),
+            listeners: Listeners::new(self.release_delay),
+            budget: self.budget,
+        };
+        for step in &self.setup {
+            harness.apply(step)?;
+        }
+        harness.budget = self.budget;
+        Ok(harness)
+    }
+
+    fn key(harness: &Harness) -> Key {
+        harness.key()
+    }
+
+    fn apply(harness: &mut Harness, step: &Step) -> Result<Effects, Inconclusive> {
+        harness.apply(step)
+    }
+
+    fn enabled(&self, prefix: &[Step], key: &Key) -> Result<Vec<Step>, Inconclusive> {
+        let mut steps = Vec::new();
+        if key.budget.publish > 0 {
+            let wanted = subsets(self.sockets.iter().copied(), self.sockets.len());
+            steps.extend(wanted.into_iter().map(Step::Publish));
+        }
+        if key.budget.die > 0 {
+            steps.extend(key.listeners.live.iter().copied().map(Step::Die));
+        }
+        steps.extend(
+            tick_choices(self, prefix, key, Step::tick(), key.budget.fail)?
+                .into_iter()
+                .map(|failing| Step::Tick { failing }),
+        );
+        Ok(steps)
+    }
+
+    fn is_system(step: &Step) -> bool {
+        step.is_system()
+    }
+
+    fn is_timer(step: &Step) -> bool {
+        matches!(step, Step::Tick { .. })
+    }
+
+    fn is_good(key: &Key) -> bool {
+        key.listeners.is_good()
+    }
+}
+
+/// The sets of binds that may fail in the tick `tick`, ending with none. An
+/// external failure needs a bind that would succeed without it.
+pub(super) fn tick_choices<W: World>(
+    world: &W,
+    prefix: &[W::Step],
+    key: &W::Key,
+    tick: W::Step,
+    max_failures: u8,
+) -> Result<Vec<Sockets>, Inconclusive> {
+    let bound = if max_failures == 0 {
+        Sockets::new()
+    } else {
+        W::apply(&mut replay(world, prefix, key)?, &tick)?.bound
+    };
+    let mut choices = subsets(bound, usize::from(max_failures));
+    choices.rotate_left(1);
+    Ok(choices)
+}
+
+impl Harness {
+    pub(super) fn key(&self) -> Key {
+        Key {
+            listeners: self.listeners.key(&self.slot),
+            budget: self.budget,
+        }
+    }
+
+    pub(super) fn apply(&mut self, step: &Step) -> Result<Effects, Inconclusive> {
+        self.listeners.take_effects();
+        match step {
+            Step::Publish(wanted) => {
+                self.budget.publish = self.budget.publish.saturating_sub(1);
+                self.slot.store(Arc::new(config(wanted)));
+                self.listeners.want(wanted.clone());
+            }
+            Step::Die(socket) => {
+                self.budget.die = self.budget.die.saturating_sub(1);
+                self.listeners.end_task(*socket);
+            }
+            Step::Tick { failing } => {
+                let spent = u8::try_from(failing.len()).unwrap_or(u8::MAX);
+                self.budget.fail = self.budget.fail.saturating_sub(spent);
+                self.listeners.tick(&self.slot, failing)?;
+            }
+        }
+        Ok(self.listeners.take_effects())
+    }
+}
+
 /// Every non-empty subset of `items` with at most `max` members, and the empty
 /// one, in a fixed order.
-fn subsets(items: impl IntoIterator<Item = Socket>, max: usize) -> Vec<Sockets> {
+pub(super) fn subsets(items: impl IntoIterator<Item = Socket>, max: usize) -> Vec<Sockets> {
     let mut out = vec![Sockets::new()];
     for item in items {
         for i in 0..out.len() {
@@ -424,133 +520,4 @@ fn subsets(items: impl IntoIterator<Item = Socket>, max: usize) -> Vec<Sockets> 
         }
     }
     out
-}
-
-pub(super) struct Transition {
-    pub(super) step: Step,
-    pub(super) effects: Effects,
-    pub(super) to: Key,
-}
-
-/// Run every event enabled in the state that `prefix` reaches.
-pub(super) fn successors(
-    scenario: &Scenario,
-    prefix: &[Step],
-    key: &Key,
-) -> Result<Vec<Transition>, Inconclusive> {
-    let run = |step: Step| -> Result<Transition, Inconclusive> {
-        let mut harness = Harness::replay(scenario, prefix, key)?;
-        let effects = harness.apply(&step)?;
-        let to = harness.key();
-        Ok(Transition { step, effects, to })
-    };
-    let tick = run(Step::tick())?;
-
-    let mut steps = Vec::new();
-    if key.budget.publish > 0 {
-        let wanted = subsets(scenario.sockets.iter().copied(), scenario.sockets.len());
-        steps.extend(wanted.into_iter().map(Step::Publish));
-    }
-    if key.budget.die > 0 {
-        steps.extend(key.live.iter().copied().map(Step::Die));
-    }
-    // An external failure needs a bind that would succeed without it.
-    let failures = subsets(
-        tick.effects.bound.iter().copied(),
-        usize::from(key.budget.fail),
-    );
-    steps.extend(
-        failures
-            .into_iter()
-            .filter(|failing| !failing.is_empty())
-            .map(|failing| Step::Tick { failing }),
-    );
-
-    let mut out = steps.into_iter().map(run).collect::<Result<Vec<_>, _>>()?;
-    out.push(tick);
-    Ok(out)
-}
-
-/// The complete reachable graph. Node `n` is in the state `keys[n]`, and
-/// `steps[n][i]` is the event of its edge `i`.
-pub(super) struct Exploration {
-    pub(super) graph: CheckGraph<Effects>,
-    pub(super) keys: Vec<Key>,
-    pub(super) steps: Vec<Vec<Step>>,
-}
-
-impl Exploration {
-    pub(super) fn edge_count(&self) -> usize {
-        self.steps.iter().map(Vec::len).sum()
-    }
-
-    /// Every edge, with its source and target.
-    pub(super) fn edges(&self) -> impl Iterator<Item = (&Key, &Step, &Effects, &Key)> {
-        self.graph
-            .nodes
-            .iter()
-            .enumerate()
-            .flat_map(move |(n, node)| {
-                node.edges
-                    .iter()
-                    .zip(&self.steps[n])
-                    .map(move |(e, step)| (&self.keys[n], step, &e.effect, &self.keys[e.to]))
-            })
-    }
-
-    pub(super) fn steps_of(&self, edges: &[EdgeRef]) -> Vec<Step> {
-        edges
-            .iter()
-            .map(|&(node, index)| self.steps[node][index].clone())
-            .collect()
-    }
-}
-
-/// Breadth-first search of the whole scenario, without reductions. Effects are
-/// recorded on every edge, including those that lead to a known state.
-pub(super) fn explore(scenario: &Scenario) -> Result<Exploration, Inconclusive> {
-    let initial = Harness::new(scenario)?.key();
-    let mut ids = HashMap::from([(initial.clone(), 0)]);
-    let mut out = Exploration {
-        graph: CheckGraph { nodes: Vec::new() },
-        keys: vec![initial],
-        steps: Vec::new(),
-    };
-    let mut prefixes: Vec<Vec<Step>> = vec![Vec::new()];
-    let mut current = 0;
-    while current < out.keys.len() {
-        // Each node is expanded once, so its prefix is not needed again.
-        let prefix = std::mem::take(&mut prefixes[current]);
-        let mut node = CheckNode::default();
-        let mut steps = Vec::new();
-        for Transition { step, effects, to } in successors(scenario, &prefix, &out.keys[current])? {
-            let next = out.keys.len();
-            let to = match ids.entry(to) {
-                Entry::Occupied(known) => *known.get(),
-                Entry::Vacant(new) => {
-                    if next >= scenario.max_states {
-                        return Err(Inconclusive(format!(
-                            "{} needs more than {} states",
-                            scenario.name, scenario.max_states
-                        )));
-                    }
-                    out.keys.push(new.key().clone());
-                    prefixes.push(prefix.iter().chain([&step]).cloned().collect());
-                    *new.insert(next)
-                }
-            };
-            node.edges.push(CheckEdge {
-                is_system: step.is_system(),
-                is_timer: matches!(step, Step::Tick { .. }),
-                effect: effects,
-                label: step.to_string(),
-                to,
-            });
-            steps.push(step);
-        }
-        out.graph.nodes.push(node);
-        out.steps.push(steps);
-        current += 1;
-    }
-    Ok(out)
 }
