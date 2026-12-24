@@ -37,3 +37,17 @@ stall that points to a wrong stream window. Start with the one-file experiment o
 The ejection model of 4g waits at most 1 s of its paused clock for a timer's
 report, less than one tick of 10 s. A lost report now ends the search as
 `INCONCLUSIVE`; before, the test hung. `Mutation::LoseTimerDone` checks this.
+
+Checks of §4.2 that Phase 2 had left out. They found no bug:
+
+- `a_tls_route_does_not_bind_to_a_healthy_listener_set` records that a TLSRoute
+  cannot attach to a ListenerSet. Support for it must replace this test (§8).
+- ListenerSet component checks for TLS listeners in `Terminate` mode: the Secret
+  event tests in `esr_model/scenarios.rs` now also run with protocol `TLS`. They
+  build the route entries with the compiler's `compile_tls_route_entry`, extracted
+  for this, and install each slice on a cold and a warm data plane core. For that
+  the controller has `minkgw-dataplane-core` as a dev-dependency.
+- The TLSRoute rotation trace: `config_receiver.rs` checks what is installed at
+  each ACK, `frontend_tls_tests.rs` the traffic over real sockets. With a loader
+  that only decodes the PEM on the L4 path, both fail, as §4.2 asks. Without
+  `Event::Secret` in the ListenerSet trigger, the component checks fail.

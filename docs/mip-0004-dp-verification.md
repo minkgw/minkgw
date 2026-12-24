@@ -607,9 +607,12 @@ Phases 1 to 4 are implemented. Phase 5 was skipped, because no property needed p
 
 | Item | From |
 |---|---|
-| A TLSRoute cannot attach to a ListenerSet ([above](#tlsroute-parents-on-listenersets)). The test of this limitation and the ListenerSet component checks for terminating TLS listeners, both in Section 4.2, are missing too | Phase 2 |
+| A TLSRoute cannot attach to a ListenerSet ([above](#tlsroute-parents-on-listenersets)). A test records this, and component checks cover terminating TLS listeners of a ListenerSet | Phase 2 |
 | The certificate grant checks of Section 4.2 stop at the compiled config. No test replays those slices on a dataplane to check the install, the ACK, the bootstrap certificate on a handshake and the HTTP 500 without calls to auth or the backend | Phase 2 |
 | The mixed-version tests check the version rule on each side. They do not run the old receiver binary | Phase 2 |
+| X.509 v1 leaves and those with a critical `certificatePolicies` extension are checked only by the shared pair validation. The before and after handshakes and backend requests of Section 4.2 have no test | Phase 2 |
+| The fast `dp_model` checks of both dataplane crates miss the target of 30 s in Section 7. They took about 70 s in debug builds on the 4 cores used for the close-out | Phases 1 to 4 |
+| The deep tier runs only the `dp_model` worlds. The protocol replays that Section 7 lists for it run in the normal tests, without larger bounds | Phase 4 |
 | WebSocket connections have no idle timeout. One whose client vanished stays open and holds the drain until its limit | Phase 4 |
 | The TCP connect and TLS handshake to an HTTP backend have no limit of their own, only the timeouts of the route, if it has any | Phase 4 |
 
