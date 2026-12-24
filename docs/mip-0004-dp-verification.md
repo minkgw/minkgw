@@ -2,7 +2,7 @@
 
 - **MIP:** 0004
 - **Title:** Verification of the Dataplane
-- **Status:** Implemented
+- **Status:** Accepted
 - **Created:** 2026-12-20
 - **Affected Components:** `minkgw-dataplane-core`, `minkgw-dataplane`, `minkgw-controller`, `minkgw-types`, proposed test library `minkgw-model-check`, CI
 - **Schema Impact:** Phase 2 raised the config stream schema to `5.0.0` for strict handling of empty client CA lists and malformed HTTPS certificates. Reuse the existing protobuf fields. CRDs and Helm values stay unchanged.
@@ -599,20 +599,25 @@ The HTTP/1 idle pool is not covered: it is private to the `minkgw-dataplane` bin
 
 **Open controller follow-up.** [`bind_to_parents_tls`](../crates/minkgw-controller/src/reconcilers/tls_route.rs) accepts only Gateway parents and the [TLSRoute compiler](../crates/minkgw-controller/src/compiler.rs) searches only Gateway listeners. Extend both to resolve a ListenerSet parent, check attachment in its namespace and scope emitted routes to the owning Gateway. When support lands, replace the no-binding expectation in Section 4.2 with a required end-to-end ListenerSet rotation trace in the same change.
 
-## 9. Follow-ups and known limits
+## 9. Remaining work, follow-ups and known limits
 
-Phases 1 to 4 are implemented. Phase 5 was skipped, because no property needed private Rama state ([notes](mip-0004-phase5-notes.md)). The items below come from the phase notes and were checked against the code when the MIP was closed. The cluster conformance suite was not part of that check.
+The product changes of Phases 1 to 4 have landed. Phase 5 was skipped, because no property needed private Rama state ([notes](mip-0004-phase5-notes.md)). The MIP becomes Implemented once the remaining work below is done. All items were checked against the code. The cluster conformance suite was not part of that check.
+
+**Remaining work**
+
+| Item | From |
+|---|---|
+| Replay the compiled slices of the certificate grant checks in Section 4.2 on a dataplane. Check the install, the ACK, the bootstrap certificate on a handshake and the HTTP 500 without calls to auth or the backend. Today these tests stop at the compiled config | Phase 2 |
+| Run the mixed-version traces of Section 4.2 against the old receiver binary. Today the tests check only the version rule on each side | Phase 2 |
+| Test handshakes and backend requests with an X.509 v1 leaf and one with a critical `certificatePolicies` extension, before and after the upgrade, as Section 4.2 asks. Today only the shared pair validation is tested with them | Phase 2 |
+| Bring the fast `dp_model` checks of both dataplane crates under the 30 s of Section 7. They take about 70 s in debug builds on 4 cores | Phases 1 to 4 |
+| Add protocol replays to the deep tier, as Section 7 asks. It runs only the `dp_model` worlds, and the replays run in the normal tests | Phase 4 |
 
 **Follow-ups**
 
 | Item | From |
 |---|---|
 | A TLSRoute cannot attach to a ListenerSet ([above](#tlsroute-parents-on-listenersets)). A test records this, and component checks cover terminating TLS listeners of a ListenerSet | Phase 2 |
-| The certificate grant checks of Section 4.2 stop at the compiled config. No test replays those slices on a dataplane to check the install, the ACK, the bootstrap certificate on a handshake and the HTTP 500 without calls to auth or the backend | Phase 2 |
-| The mixed-version tests check the version rule on each side. They do not run the old receiver binary | Phase 2 |
-| X.509 v1 leaves and those with a critical `certificatePolicies` extension are checked only by the shared pair validation. The before and after handshakes and backend requests of Section 4.2 have no test | Phase 2 |
-| The fast `dp_model` checks of both dataplane crates miss the target of 30 s in Section 7. They took about 70 s in debug builds on the 4 cores used for the close-out | Phases 1 to 4 |
-| The deep tier runs only the `dp_model` worlds. The protocol replays that Section 7 lists for it run in the normal tests, without larger bounds | Phase 4 |
 | WebSocket connections have no idle timeout. One whose client vanished stays open and holds the drain until its limit | Phase 4 |
 | The TCP connect and TLS handshake to an HTTP backend have no limit of their own, only the timeouts of the route, if it has any | Phase 4 |
 
