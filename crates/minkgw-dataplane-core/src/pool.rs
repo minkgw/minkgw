@@ -49,7 +49,8 @@ pub struct Pool {
     endpoints: Vec<Endpoint>,
     next: AtomicUsize,
     /// Current ejections with their ends. Every change of an enable flag
-    /// happens under this lock; selection reads the flags without it.
+    /// happens under this lock; selection takes it only if it finds no ready
+    /// endpoint without it.
     ejections: Mutex<Vec<(SocketAddr, Instant)>>,
     /// Request metrics of the requests sent here, one per backend protocol,
     /// resolved by the first request.
@@ -107,9 +108,26 @@ impl Pool {
             return None;
         }
         let start = self.next.fetch_add(1, Ordering::Relaxed);
+        self.first_ready(start).or_else(|| {
+            // The ready endpoint can change during the scan. Under the lock the
+            // flags stand still, and at least one endpoint is ready.
+            let _still = self.lock_ejections();
+            self.first_ready(start)
+        })
+    }
+
+    fn first_ready(&self, start: usize) -> Option<SocketAddr> {
+        let n = self.endpoints.len();
         (0..n)
             .map(|i| &self.endpoints[(start + i) % n])
-            .find(|ep| ep.ready())
+            .find(|ep| {
+                let ready = ep.ready();
+                #[cfg(all(test, not(coverage)))]
+                if !ready {
+                    minkgw_model_check::race::checkpoint("skipped");
+                }
+                ready
+            })
             .map(|ep| ep.addr)
     }
 
@@ -264,5 +282,31 @@ mod tests {
         assert!(!p.set_enabled(&addr("10.9.9.9:80"), false));
         assert!(!p.contains(&addr("10.9.9.9:80")));
         assert!(p.contains(&addr("10.0.0.1:80")));
+    }
+
+    /// The selector sees A ejected. Before it looks at B, A comes back and B
+    /// is ejected, so its scan finds nothing although one was always ready.
+    #[cfg(not(coverage))]
+    #[test]
+    fn a_selection_survives_an_ejection_that_moves_during_its_scan() {
+        use minkgw_model_check::race::gate;
+        let p = pool(&["10.0.0.1:80", "10.0.0.2:80"]);
+        let [a, b] = ["10.0.0.1:80", "10.0.0.2:80"].map(addr);
+        let minute = |_| Duration::from_secs(60);
+        let (_, until) = p.eject(&a, minute).unwrap();
+        let (gate, held) = gate("skipped");
+        let picked = std::thread::scope(|s| {
+            let selector = s.spawn(|| {
+                gate.install();
+                p.select()
+            });
+            held.wait();
+            p.readmit(&a, until);
+            assert!(p.eject(&b, minute).is_some());
+            held.release();
+            selector.join().unwrap()
+        });
+        assert_eq!(picked, Some(a));
+        assert_eq!(p.next.load(Ordering::Relaxed), 1, "one position is used");
     }
 }
