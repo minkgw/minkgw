@@ -9,6 +9,10 @@ repository = "https://github.com/minkgw/minkgw"
 keywords = ["kubernetes", "gateway-api", "controller", "networking"]
 categories = ["network-programming"]
 
+[features]
+# Fixtures for the tests of other crates.
+test-support = []
+
 [dependencies]
 minkgw-types = { path = "../minkgw-types" }
 tonic = { workspace = true }

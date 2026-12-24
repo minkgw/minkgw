@@ -70,8 +70,8 @@ Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
 
 - The mixed-version traces replay the version check on each side. They do not run
   the old receiver binary (`6f2ac56`).
-- Deferred from 2a to a dataplane PR: the install, ACK, handshake and HTTP 500
-  checks of the grant section.
+- The install, ACK, handshake and HTTP 500 checks of the grant section came after
+  the close-out ([notes](mip-0004-phase5-notes.md#gaps-closed-after-the-close-out)).
 - A first report whose answer takes until after the startup deadline ends the
   process although the controller counted the report. §4.1 accepts this.
 - The startup model identifies an installed config by its route, L4 ports and

@@ -1,0 +1,336 @@
+//! MIP-0004 §4.2 "Cross-namespace certificate permission", data plane side: the
+//! slices that the controller compiles without a ReferenceGrant, streamed by its
+//! gRPC server to the real config receiver and used over real sockets.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio_rustls::client::TlsStream;
+
+use minkgw_controller::compiler::scope_config;
+use minkgw_controller::grant_fixture::{Fixture, Owner, Pair};
+use minkgw_controller::grpc_server::ConfigServer;
+use minkgw_controller::store::ConfigStore;
+use minkgw_dataplane_core::config_receiver::{NodeIdentity, ProxyState, stream_configs};
+use minkgw_dataplane_core::metrics::ProxyMetrics;
+use minkgw_dataplane_core::readiness::Readiness;
+use minkgw_types::proto::envoy::service::auth::v3::OkHttpResponse;
+use minkgw_types::proto::minkgw::config::v1::config_distribution_server::{
+    ConfigDistribution, ConfigDistributionServer,
+};
+use minkgw_types::{AppliedAck, AppliedReport, CompiledConfig, ConfigRequest};
+use rustls::HandshakeKind;
+use rustls::pki_types::{CertificateDer, ServerName};
+
+use super::ext_authz_tests::{ok_response, spawn_auth_grpc};
+use super::frontend_tls_tests::{
+    IN_TIME, Issued, Proxy, assert_ok, backend, certs, client, free_port, request, server_cert,
+};
+use super::proxy::ext_authz_test_metrics;
+
+const HOST: &str = "localhost";
+const NODE: &str = "dp";
+/// The gauge behind [`Ack::cert_expiry`] is shared by the whole process.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// What the data plane has installed when its report arrives.
+struct Ack {
+    fingerprint: u64,
+    /// What the port presents for `localhost`.
+    leaf: CertificateDer<'static>,
+    /// Zero as long as no listener certificate is installed.
+    cert_expiry: f64,
+}
+
+/// The controller's gRPC server, looking at the data plane at each report.
+struct Controller {
+    server: ConfigServer,
+    state: Arc<ProxyState>,
+    metrics: Arc<ProxyMetrics>,
+    port: u16,
+    trust: Arc<rustls::ClientConfig>,
+    acks: Arc<Mutex<Vec<Ack>>>,
+}
+
+#[tonic::async_trait]
+impl ConfigDistribution for Controller {
+    type StreamConfigStream = <ConfigServer as ConfigDistribution>::StreamConfigStream;
+
+    async fn stream_config(
+        &self,
+        request: tonic::Request<ConfigRequest>,
+    ) -> Result<tonic::Response<Self::StreamConfigStream>, tonic::Status> {
+        self.server.stream_config(request).await
+    }
+
+    async fn report_applied(
+        &self,
+        request: tonic::Request<AppliedReport>,
+    ) -> Result<tonic::Response<AppliedAck>, tonic::Status> {
+        let installed = self.state.frontend_tls.config_for_port(self.port);
+        let installed = installed.expect("the port has a TLS configuration at the ACK");
+        let ack = Ack {
+            fingerprint: request.get_ref().fingerprint,
+            leaf: presented(installed, &self.trust).await,
+            cert_expiry: self.metrics.tls_cert_expiry_seconds.get(),
+        };
+        self.acks.lock().unwrap().push(ack);
+        self.server.report_applied(request).await
+    }
+}
+
+/// The leaf that `server` presents in a handshake in memory.
+async fn presented(
+    server: Arc<rustls::ServerConfig>,
+    trust: &Arc<rustls::ClientConfig>,
+) -> CertificateDer<'static> {
+    let (near, far) = tokio::io::duplex(1 << 14);
+    let name = ServerName::try_from(HOST).unwrap();
+    let (accepted, connected) = tokio::join!(
+        tokio_rustls::TlsAcceptor::from(server).accept(far),
+        tokio_rustls::TlsConnector::from(Arc::clone(trust)).connect(name, near),
+    );
+    accepted.expect("the port accepts a handshake");
+    leaf(&connected.expect("the client trusts every certificate"))
+}
+
+/// The certificate of a full handshake.
+fn leaf<S>(tls: &TlsStream<S>) -> CertificateDer<'static> {
+    let connection = tls.get_ref().1;
+    assert_eq!(connection.handshake_kind(), Some(HandshakeKind::Full));
+    connection.peer_certificates().unwrap()[0].clone()
+}
+
+/// A data plane with its controller, and the backend and authorization server
+/// that the fixture's Services point to.
+struct Pod {
+    fixture: Fixture,
+    proxy: Proxy,
+    configs: watch::Sender<CompiledConfig>,
+    version: u64,
+    store: Arc<ConfigStore>,
+    acks: Arc<Mutex<Vec<Ack>>>,
+    /// Trusts C, D and the bootstrap certificate.
+    trust: Arc<rustls::ClientConfig>,
+    auth: SocketAddr,
+    /// Requests that reached the authorization server and the backend.
+    calls: [Arc<AtomicUsize>; 2],
+}
+
+impl Pod {
+    /// Run `steps` on a cold pod that is connected to its controller.
+    async fn run(owner: Owner, steps: impl AsyncFnOnce(&mut Self)) {
+        let _alone = ONE_AT_A_TIME.lock().await;
+        let (c, d) = (server_cert(HOST), server_cert(HOST));
+        let proxy = Proxy::start().await;
+        let trust = client(&[&c.ca, &d.ca, &proxy.bootstrap_cert], None);
+        // Every handshake has to present a certificate.
+        let mut trust = Arc::unwrap_or_clone(trust);
+        trust.resumption = rustls::client::Resumption::disabled();
+        let trust = Arc::new(trust);
+        let pair = |issued: Issued| Pair {
+            cert: issued.cert,
+            key: issued.key,
+        };
+        let port = free_port().await;
+        let fixture = Fixture::new(owner, port, pair(c), pair(d));
+        let (app, app_calls) = backend("app").await;
+        fixture.route_to(app);
+        let allow = |_| {
+            let allowed = Ok(tonic::Response::new(ok_response(OkHttpResponse::default())));
+            Box::pin(std::future::ready(allowed)) as _
+        };
+        let (auth, auth_calls) = spawn_auth_grpc(Arc::new(allow)).await;
+
+        let (configs, _) = watch::channel(CompiledConfig::default());
+        let store = Arc::new(ConfigStore::new());
+        let (acks, metrics) = (Arc::default(), ext_authz_test_metrics());
+        let controller = ConfigDistributionServer::new(Controller {
+            server: ConfigServer {
+                tx: configs.clone(),
+                store: Arc::clone(&store),
+                shutdown: Default::default(),
+            },
+            state: Arc::clone(&proxy.state),
+            metrics: Arc::clone(&metrics),
+            port,
+            trust: Arc::clone(&trust),
+            acks: Arc::clone(&acks),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(controller)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+
+        let node = NodeIdentity {
+            node_id: NODE.into(),
+            gateway_namespace: "infra".into(),
+            gateway_name: "gw".into(),
+        };
+        let state = Arc::clone(&proxy.state);
+        let readiness = Readiness::new(0);
+        let endpoint = || {
+            Ok(tonic::transport::Endpoint::from_shared(format!(
+                "http://{addr}"
+            ))?)
+        };
+        let receiver = stream_configs(endpoint, &addr, &node, &state, &readiness, &metrics);
+        let mut pod = Self {
+            fixture,
+            proxy,
+            configs,
+            version: 0,
+            store,
+            acks,
+            trust,
+            auth,
+            calls: [auth_calls, app_calls],
+        };
+        tokio::select! {
+            () = receiver => unreachable!("the receiver never returns"),
+            () = steps(&mut pod) => {}
+        }
+    }
+
+    /// The full config that the controller compiles now.
+    fn compiled(&self) -> CompiledConfig {
+        let [full, _] = self.fixture.outputs();
+        full
+    }
+
+    /// Publish `config` and return what is installed at the ACK of its slice.
+    async fn deliver(&mut self, config: CompiledConfig) -> Ack {
+        self.version += 1;
+        let fingerprint = scope_config(&config, "infra", "gw").fingerprint;
+        self.configs.send_replace(CompiledConfig {
+            version: self.version,
+            ..config
+        });
+        let ack = tokio::time::timeout(IN_TIME, async {
+            loop {
+                // The report counts once the controller has recorded it.
+                let recorded = self.store.data_plane_applied.get(NODE);
+                if recorded.is_some_and(|applied| applied.fingerprint == fingerprint) {
+                    return self.acks.lock().unwrap().pop();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let ack = ack.await.expect("an ACK in time").expect("a report");
+        assert_eq!(ack.fingerprint, fingerprint);
+        ack
+    }
+
+    /// The leaf of a fresh handshake over a socket, and the calls to the
+    /// authorization server and the backend that a request causes.
+    async fn visit(&mut self) -> (CertificateDer<'static>, std::io::Result<String>, [usize; 2]) {
+        let calls = || {
+            self.calls
+                .each_ref()
+                .map(|calls| calls.load(Ordering::SeqCst))
+        };
+        let before = calls();
+        let (port, trust) = (self.fixture.port, Arc::clone(&self.trust));
+        let tcp = self.proxy.connect(port).await;
+        let mut tls = self.proxy.handshake(tcp, &trust, HOST).await.unwrap();
+        let response = tokio::time::timeout(IN_TIME, request(&mut tls, HOST)).await;
+        let response = response.expect("request decided in time");
+        let after = calls();
+        let calls = [after[0] - before[0], after[1] - before[1]];
+        (leaf(&tls), response, calls)
+    }
+
+    /// Bring the pod to serve C, and then to deny every request because the
+    /// authorization server is gone, while the grant is still there.
+    async fn serve_c_without_auth(&mut self, secondary: bool) {
+        let c = certs(&self.fixture.c.cert).remove(0);
+        let owner = self.fixture.owner;
+        self.fixture.add_auth_service(self.auth);
+        self.fixture.grant_c_to(owner.kind(), owner.namespace());
+        self.fixture.reconcile(secondary);
+        let ack = self.deliver(self.compiled()).await;
+        assert!(ack.leaf == c && ack.cert_expiry > 0.0);
+        let (leaf, response, calls) = self.visit().await;
+        assert!(leaf == c, "{owner:?}: C is served");
+        assert_ok(response, "a request while C is permitted");
+        assert_eq!(calls, [1, 1]);
+
+        self.fixture.remove_auth_service();
+        self.fixture.reconcile(secondary);
+        self.deliver(self.compiled()).await;
+        let (leaf, response, calls) = self.visit().await;
+        assert!(leaf == c, "{owner:?}: C is still served");
+        assert_denied(response, calls);
+    }
+
+    /// Install `config`, compiled without permission to use C.
+    async fn assert_withdraws_c(&mut self, config: CompiledConfig, case: &str) {
+        let bootstrap = certs(&self.proxy.bootstrap_cert).remove(0);
+        let ack = self.deliver(config).await;
+        assert!(ack.leaf == bootstrap, "{case}: the ACK came too early");
+        assert_eq!(ack.cert_expiry, 0.0, "{case}: a certificate is installed");
+        let (leaf, response, calls) = self.visit().await;
+        assert!(leaf == bootstrap, "{case}: not the bootstrap certificate");
+        assert_denied(response, calls);
+    }
+}
+
+/// The listener's filter answered, not the route or the authorization server.
+fn assert_denied(response: std::io::Result<String>, calls: [usize; 2]) {
+    let response = response.unwrap();
+    assert!(response.starts_with("HTTP/1.1 500 "), "{response}");
+    assert_eq!(
+        calls,
+        [0, 0],
+        "calls to the authorization server and backend"
+    );
+}
+
+#[tokio::test]
+async fn never_granted_certificate_leaves_a_cold_pod_with_its_bootstrap_certificate() {
+    for owner in Owner::ALL {
+        Pod::run(owner, async |pod| {
+            pod.fixture.reconcile(false);
+            let config = pod.compiled();
+            pod.assert_withdraws_c(config, &format!("{owner:?}")).await;
+        })
+        .await;
+    }
+}
+
+/// Each slice after the revocation meets a pod that still serves C: the one
+/// compiled before the owner of the listener reconciles, and the one after.
+async fn revoked_certificate_is_withdrawn(secondary: bool) {
+    for owner in Owner::ALL {
+        for reconciled in [false, true] {
+            Pod::run(owner, async |pod| {
+                pod.serve_c_without_auth(secondary).await;
+                pod.fixture.revoke_grant();
+                if reconciled {
+                    pod.fixture.reconcile(secondary);
+                }
+                let case = format!("{owner:?}, reconciled: {reconciled}");
+                let config = pod.compiled();
+                pod.assert_withdraws_c(config, &case).await;
+            })
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn revoked_certificate_is_withdrawn_from_a_warm_pod() {
+    revoked_certificate_is_withdrawn(false).await;
+}
+
+#[tokio::test]
+async fn revoked_primary_certificate_is_not_replaced_by_the_secondary() {
+    revoked_certificate_is_withdrawn(true).await;
+}
