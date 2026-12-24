@@ -1940,6 +1940,8 @@ pub(crate) async fn receive_configs<T: ConfigTransport>(
     let mut applied = AppliedConfig::default();
 
     loop {
+        #[cfg(all(test, not(coverage)))]
+        crate::dp_model::record_backoff(backoff_ms);
         readiness.mark_disconnected();
         metrics.grpc_stream_connected.set(0.0);
         metrics
@@ -1966,6 +1968,10 @@ pub(crate) async fn receive_configs<T: ConfigTransport>(
         match result {
             Ok(()) => {
                 log::info!("config stream ended cleanly, reconnecting");
+                #[cfg(all(test, not(coverage)))]
+                if Mutation::KeepBackoffAfterCleanEnd.is_active() {
+                    continue;
+                }
                 backoff_ms = 1000; // reset on clean disconnect
             }
             Err(e) => {
@@ -2351,6 +2357,8 @@ fn handle_config(
         #[cfg(all(test, not(coverage)))]
         let (fingerprint, version) = if Mutation::ForgetLiveIdentity.is_active() {
             (applied.live_fingerprint, applied.live_version)
+        } else if Mutation::ForgetLiveVersion.is_active() {
+            (fingerprint, 0)
         } else {
             (fingerprint, version)
         };
