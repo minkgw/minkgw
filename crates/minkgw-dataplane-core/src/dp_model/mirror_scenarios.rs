@@ -36,7 +36,9 @@ fn sized() -> Mirroring {
 fn assert_covers_every_outcome(exploration: &Exploration<Mirroring>) {
     assert!(exploration.keys.iter().any(|key| key.is_delivered()));
     let failures: BTreeSet<_> = exploration.keys.iter().filter_map(|k| k.failure).collect();
-    let every = ["aborted", "connect", "overflow", "timeout", "write"];
+    let every = [
+        "aborted", "closed", "connect", "idle", "overflow", "timeout", "write",
+    ];
     assert_eq!(failures, every.into());
 }
 
@@ -82,6 +84,18 @@ fn faulty_mirrors_are_found_with_their_trace() {
             "bytes queued, over",
         ),
         (
+            Mutation::QueueReadBuffer,
+            chunked(),
+            vec![Part],
+            "keeps the read buffer",
+        ),
+        (
+            Mutation::MirrorOutlivesTarget,
+            chunked(),
+            vec![Accept, Read, MirrorStep::Respond],
+            "outlives its target",
+        ),
+        (
             Mutation::EndAbortedMirror,
             chunked(),
             vec![Abort, Accept, Read],
@@ -116,6 +130,19 @@ fn a_mirror_without_a_time_limit_holds_its_slot_for_ever() {
         let found = progress(&exploration).expect_err("the slot is never released");
         assert_eq!(found.failure, Failure::BadCycle);
         assert_eq!(exploration.steps_of(&found.path), []);
+        assert_eq!(exploration.steps_of(&found.cycle), [MirrorStep::Expire]);
+    });
+}
+
+/// A client that pauses its upload must not hold the slot either.
+#[test]
+fn a_mirror_that_waits_for_an_idle_client_holds_its_slot_for_ever() {
+    Mutation::MirrorWaitsForIdleClient.during(|| {
+        let exploration = explored(&chunked());
+        let found = progress(&exploration).expect_err("the slot is never released");
+        assert_eq!(found.failure, Failure::BadCycle);
+        let path = exploration.steps_of(&found.path);
+        assert_eq!(path, [MirrorStep::Accept, MirrorStep::Read]);
         assert_eq!(exploration.steps_of(&found.cycle), [MirrorStep::Expire]);
     });
 }

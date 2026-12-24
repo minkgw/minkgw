@@ -644,6 +644,41 @@ async fn retries_replay_the_payload_and_mirror_it_once() {
     }
 }
 
+/// A client may send more trailers than it announced. When the body is
+/// buffered, every attempt and the mirror get all of them.
+#[tokio::test]
+async fn unannounced_trailers_survive_a_retry_and_reach_the_mirror() {
+    let primary = Peer::spawn(vec![Answer::Whole(UNAVAILABLE), Answer::Whole(OK)]).await;
+    let mirror = Peer::spawn(vec![Answer::Whole(OK)]).await;
+    let (auth_addr, _) = auth_server(true).await;
+    let mut route = authorized(mirrored(primary_route(primary.addr), mirror.addr), 64);
+    route.max_retries = 1;
+    route.retry_codes = Arc::new(vec![503]);
+    let gateway = serve(snapshot(
+        vec![listener(HOST, vec![route])],
+        &[
+            ("default", "primary", primary.addr),
+            ("default", "mirror", mirror.addr),
+            ("auth", "authz", auth_addr),
+        ],
+    ))
+    .await;
+    let request = format!(
+        "POST / HTTP/1.1\r\nhost: {HOST}\r\ntransfer-encoding: chunked\r\ntrailer: x-a\r\n\r\n\
+         5\r\nhello\r\n0\r\nx-a: 1\r\nx-b: 2\r\n\r\n"
+    );
+    let response = exchange(gateway, &[request.as_bytes()]).await;
+    assert_eq!(response.body, b"primary");
+    let mut requests = primary.requests(2).await;
+    requests.push(mirror.only_request().await);
+    for mut request in requests {
+        request.trailers.sort();
+        let expected = [("x-a", "1"), ("x-b", "2")].map(|(n, v)| (n.into(), v.into()));
+        assert_eq!(request.trailers, expected);
+        assert_eq!(request.body, b"hello");
+    }
+}
+
 /// §4.3 "Retry while a response body is in flight": the only endpoint answers
 /// 503 and holds the rest of its body, so the retry needs a new connection.
 #[tokio::test]
@@ -905,6 +940,34 @@ async fn an_abandoned_upload_is_not_complete_at_the_mirror() {
         let seen = mirror.seen.lock().unwrap()[0].clone();
         assert!(seen.expect_err("a truncated request").contains("hello"));
     }
+}
+
+/// A target that has answered and closed takes no more of the body, so the
+/// mirror must not stay for a client that is still uploading.
+#[tokio::test]
+async fn a_mirror_ends_when_its_target_closes() {
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (gateway, primary) = mirroring_gateway(target.local_addr().unwrap()).await;
+    let before = mirror_failures("closed");
+    let mut client = TcpStream::connect(gateway).await.unwrap();
+    let head = format!("POST / HTTP/1.1\r\nhost: {HOST}\r\ntransfer-encoding: chunked\r\n\r\n");
+    client.write_all(head.as_bytes()).await.unwrap();
+    let mut stream = target.accept().await.unwrap().0;
+    let mut raw = Vec::new();
+    while !raw.ends_with(b"\r\n\r\n") {
+        assert_ne!(stream.read_buf(&mut raw).await.unwrap(), 0);
+    }
+    stream.write_all(OK.as_bytes()).await.unwrap();
+    drop(stream);
+    // Well before the limit on idle clients.
+    timeout(Duration::from_secs(2), mirror_fails("closed", before))
+        .await
+        .expect("the mirror ends with its target");
+
+    client.write_all(b"5\r\nhello\r\n0\r\n\r\n").await.unwrap();
+    let response = read_message(&mut client, &mut Vec::new()).await.unwrap();
+    assert_eq!(response.body, b"primary");
+    assert_eq!(primary.only_request().await.body, b"hello");
 }
 
 #[tokio::test]
