@@ -36,6 +36,7 @@ use tokio_rustls::TlsConnector;
 use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, Endpoint};
 
+use crate::clock;
 use crate::metrics::ProxyMetrics;
 use crate::plan::{HeaderSink, Reply};
 use crate::router::{
@@ -257,6 +258,8 @@ pub struct AuthCheckInput<'a, H: RequestHeaders + ?Sized> {
     pub sni: Option<&'a str>,
     pub client_cert: Option<&'a str>,
     pub traceparent: Option<&'a str>,
+    /// The time of the check on the wall clock, sent as `request.time`.
+    pub time: SystemTime,
 }
 
 /// Increment `minkgw_ext_authz_requests_total` when a request body exceeds
@@ -270,7 +273,7 @@ pub fn record_body_too_large(metrics: &ProxyMetrics, phase: AuthPhase) {
 
 struct CachedChannel {
     channel: Channel,
-    last_used: Instant,
+    last_used: tokio::time::Instant,
 }
 
 /// Persistent, TLS-aware gRPC client for Envoy `ext_authz` v3 `Authorization`.
@@ -393,7 +396,7 @@ impl ExtAuthzClient {
             None
         };
 
-        let now = Instant::now();
+        let now = clock::now();
         if let Some(dl) = overall_deadline
             && dl <= now
         {
@@ -437,7 +440,7 @@ impl ExtAuthzClient {
             }
         };
 
-        let rpc_remaining = deadline.saturating_duration_since(Instant::now());
+        let rpc_remaining = deadline.saturating_duration_since(clock::now());
         if rpc_remaining.is_zero() {
             warn!(
                 "ext_authz deadline expired right after connect for {}/{}:{} ({addr})",
@@ -480,7 +483,7 @@ impl ExtAuthzClient {
                 let is_timeout = status.code() == tonic::Code::DeadlineExceeded
                     || (status.code() == tonic::Code::Cancelled
                         && (status.message().eq_ignore_ascii_case("timeout expired")
-                            || Instant::now() >= deadline));
+                            || clock::now() >= deadline));
                 if is_timeout {
                     warn!(
                         "ext_authz Check RPC timed out ({:?}) from {}/{}:{} ({addr}): {}",
@@ -513,7 +516,7 @@ impl ExtAuthzClient {
         tls_info: Option<&BackendTlsInfo>,
         client_identity: Option<&ClientIdentity>,
     ) -> Result<Channel, String> {
-        let now = Instant::now();
+        let now = tokio::time::Instant::now();
         if let Some(mut cached) = self.channels.get_mut(&cache_key) {
             cached.last_used = now;
             return Ok(cached.channel.clone());
@@ -564,7 +567,7 @@ impl ExtAuthzClient {
             cache_key,
             CachedChannel {
                 channel: channel.clone(),
-                last_used: Instant::now(),
+                last_used: tokio::time::Instant::now(),
             },
         );
         Ok(channel)
@@ -676,7 +679,7 @@ fn build_check_request<H: RequestHeaders + ?Sized>(
                 certificate: String::new(),
             }),
             request: Some(AttrRequest {
-                time: Some(minkgw_types::prost_types::Timestamp::from(SystemTime::now())),
+                time: Some(minkgw_types::prost_types::Timestamp::from(input.time)),
                 http: Some(HttpRequest {
                     id: String::new(),
                     method: input.method.to_string(),
@@ -982,6 +985,7 @@ mod tests {
             sni: Some("api.example.com"),
             client_cert: Some("CN=client.example.com"),
             traceparent: None,
+            time: SystemTime::UNIX_EPOCH,
         }
     }
 
@@ -2163,5 +2167,165 @@ mod tests {
             names(&not_modified),
             vec![HeaderName::from_static("x-reason")]
         );
+    }
+
+    /// A client with an open channel to an in-process server, so that no real
+    /// socket moves the paused clock. The server answers after `delays`, in turn.
+    async fn scripted_auth(
+        default_timeout: Duration,
+        delays: &'static [u64],
+    ) -> (ExtAuthzClient, ProxySnapshot, Arc<Mutex<Vec<CheckRequest>>>) {
+        let seen: Arc<Mutex<Vec<CheckRequest>>> = Arc::default();
+        let log = Arc::clone(&seen);
+        let handler: CheckFn = Arc::new(move |request| {
+            let log = Arc::clone(&log);
+            Box::pin(async move {
+                let delay = {
+                    let mut log = log.lock().await;
+                    log.push(request.into_inner());
+                    delays[log.len() - 1]
+                };
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus::default()),
+                    ..CheckResponse::default()
+                }))
+            })
+        });
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let svc = AuthorizationServer::new(MockAuthServer { handler });
+        tokio::spawn(async move {
+            let connections = tokio_stream::iter([Ok::<_, std::io::Error>(far)]);
+            let connections = tokio_stream::StreamExt::chain(
+                connections,
+                tokio_stream::pending::<Result<_, std::io::Error>>(),
+            );
+            let _ = tonic::transport::Server::builder()
+                .add_service(svc)
+                .serve_with_incoming(connections)
+                .await;
+        });
+        let mut near = Some(near);
+        let channel = Endpoint::from_static("http://auth")
+            .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+                let near = near.take().map(TokioIo::new);
+                let refused = || std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+                std::future::ready(near.ok_or_else(refused))
+            }))
+            .await
+            .unwrap();
+        let addr: SocketAddr = "10.0.0.1:9001".parse().unwrap();
+        let client = ExtAuthzClient::with_timeout(default_timeout);
+        client.channels.insert(
+            (addr, 0),
+            CachedChannel {
+                channel,
+                last_used: tokio::time::Instant::now(),
+            },
+        );
+        let snap = snapshot_with_backend("ns", "authz", 9001, Some(addr), None);
+        (client, snap, seen)
+    }
+
+    /// The check's outcome and how long it took, in milliseconds.
+    async fn timed_check(
+        client: &ExtAuthzClient,
+        snap: &ProxySnapshot,
+        time: SystemTime,
+        deadline: Option<Instant>,
+    ) -> (Option<u16>, u128) {
+        let headers = TestHeaders(Vec::new());
+        let input = AuthCheckInput {
+            time,
+            ..base_input(&headers)
+        };
+        let filter = grpc_filter("ns", "authz", 9001, &[]);
+        let start = tokio::time::Instant::now();
+        let phase = AuthPhase::PostRouting;
+        let decision = client
+            .check_with_deadline(&filter, phase, &input, snap, test_metrics(), deadline)
+            .await;
+        let denied = match decision {
+            AuthDecision::Allow { .. } => None,
+            AuthDecision::Deny(reply) => Some(reply.status),
+        };
+        (denied, start.elapsed().as_millis())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auth_calls_share_the_request_deadline_and_carry_the_request_time() {
+        const EPOCH: Duration = Duration::from_secs(1_700_000_000);
+        let ms = Duration::from_millis;
+        // Two calls that fit, one that ends with the request's budget, and one
+        // after it.
+        let (client, snap, seen) = scripted_auth(ms(500), &[120, 79, 60_000]).await;
+        let start = tokio::time::Instant::now();
+        tokio::time::advance(ms(3_250)).await;
+        let deadline = Some(clock::now() + ms(250));
+        let mut outcomes = Vec::new();
+        for _ in 0..4 {
+            let time = SystemTime::UNIX_EPOCH + EPOCH + start.elapsed();
+            outcomes.push(timed_check(&client, &snap, time, deadline).await);
+        }
+        assert_eq!(
+            outcomes,
+            [(None, 120), (None, 79), (Some(504), 51), (Some(504), 0)]
+        );
+        let seen = seen.lock().await;
+        let times: Vec<_> = seen
+            .iter()
+            .map(|check| {
+                let request = check.attributes.as_ref().unwrap().request.as_ref();
+                let time = request.unwrap().time.unwrap();
+                (
+                    time.seconds - EPOCH.as_secs() as i64,
+                    time.nanos / 1_000_000,
+                )
+            })
+            .collect();
+        assert_eq!(times, [(3, 250), (3, 370), (3, 449)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_auth_call_without_a_request_deadline_has_the_default_one() {
+        let limit = Duration::from_millis(500);
+        let later = clock::now() + Duration::from_secs(60);
+        for deadline in [None, Some(later)] {
+            let (client, snap, _) = scripted_auth(limit, &[499, 501]).await;
+            let time = SystemTime::UNIX_EPOCH;
+            let in_time = timed_check(&client, &snap, time, deadline).await;
+            assert_eq!(in_time, (None, 499));
+            let late = timed_check(&client, &snap, time, deadline).await;
+            assert_eq!(late, (Some(504), 500));
+            assert!(client.channels.is_empty(), "the stalled channel is dropped");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn channels_are_pruned_by_their_age_on_the_tokio_clock() {
+        let client = ExtAuthzClient::with_timeout(Duration::from_millis(500));
+        let add = |port: usize| {
+            let addr = SocketAddr::from(([10, 0, 0, 1], port as u16));
+            let cached = CachedChannel {
+                channel: Endpoint::from_static("http://auth").connect_lazy(),
+                last_used: tokio::time::Instant::now(),
+            };
+            client.channels.insert((addr, 0), cached);
+        };
+        (0..CHANNEL_PRUNE_THRESHOLD).for_each(add);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        add(CHANNEL_PRUNE_THRESHOLD);
+        // A socket that is bound but does not listen refuses connections.
+        let refusing = tokio::net::TcpSocket::new_v4().unwrap();
+        refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = refusing.local_addr().unwrap();
+        let connect = || client.get_or_connect_channel(addr, (addr, 0), None, None);
+
+        tokio::time::advance(CHANNEL_IDLE_TTL - Duration::from_secs(1)).await;
+        assert!(connect().await.is_err());
+        assert_eq!(client.channels.len(), CHANNEL_PRUNE_THRESHOLD + 1);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(connect().await.is_err());
+        assert_eq!(client.channels.len(), 1);
     }
 }

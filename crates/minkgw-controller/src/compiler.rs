@@ -3391,6 +3391,70 @@ mod tests {
         assert_eq!(route.weighted_backends[1].weight, 20);
     }
 
+    /// Backends of weight 0 are sent to the dataplane with their weight, also a
+    /// single one: as an ordinary backend it would get all the traffic.
+    #[test]
+    fn test_compile_keeps_zero_weights_of_http_and_grpc_routes() {
+        for weights in [&[0][..], &[0, 0]] {
+            let store = empty_store();
+            let parent = setup_default_gateway(&store);
+            let backend_refs: Vec<_> = weights
+                .iter()
+                .enumerate()
+                .map(|(n, weight)| BackendRefState {
+                    namespace: "default".to_string(),
+                    name: format!("svc-{n}"),
+                    port: 8080,
+                    weight: *weight,
+                    filters: vec![],
+                })
+                .collect();
+            let key = |name: &str| NamespacedName {
+                namespace: "default".to_string(),
+                name: name.to_string(),
+            };
+            store.http_routes.insert(
+                key("http"),
+                HTTPRouteState {
+                    namespace: "default".to_string(),
+                    hostnames: vec!["http.example.com".to_string()],
+                    parent_refs: vec![parent.clone()],
+                    rules: vec![HTTPRouteRuleState {
+                        matches: vec![],
+                        filters: vec![],
+                        backend_refs: backend_refs.clone(),
+                        request_timeout_ms: None,
+                        backend_request_timeout_ms: None,
+                        retry: None,
+                    }],
+                    generation: 1,
+                    creation_timestamp: None,
+                },
+            );
+            store.grpc_routes.insert(
+                key("grpc"),
+                GRPCRouteState {
+                    namespace: "default".to_string(),
+                    hostnames: vec!["grpc.example.com".to_string()],
+                    parent_refs: vec![parent],
+                    rules: vec![GRPCRouteRuleState {
+                        matches: vec![],
+                        filters: vec![],
+                        backend_refs,
+                    }],
+                    generation: 1,
+                    creation_timestamp: None,
+                },
+            );
+            let config = compile_config(&store);
+            assert_eq!(config.routes.len(), 2);
+            for route in &config.routes {
+                let compiled: Vec<u32> = route.weighted_backends.iter().map(|b| b.weight).collect();
+                assert_eq!(compiled, weights, "{}", route.host);
+            }
+        }
+    }
+
     // --- Phase 8: Timeout tests ---
 
     #[test]

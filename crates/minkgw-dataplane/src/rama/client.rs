@@ -17,7 +17,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use dashmap::DashMap;
 use log::debug;
@@ -39,6 +39,7 @@ use rama::tcp::client::TcpStreamConnector;
 use rama::tcp::client::service::TcpConnector;
 use rama::tls::client::TlsClientConfig;
 use rama::tls::rustls::client::TlsConnector;
+use tokio::time::Instant;
 
 use minkgw_dataplane_core::h2::{UPSTREAM_H2_CONNECTION_WINDOW, UPSTREAM_H2_STREAM_WINDOW};
 
@@ -601,6 +602,14 @@ mod tests {
         }
     }
 
+    impl Upstream {
+        /// Put an open HTTP/1 connection over `io` into the pool, so that a
+        /// request to `addr` needs no socket.
+        pub(in super::super) async fn add_idle(&self, addr: SocketAddr, io: DuplexStream) {
+            self.pool.put(plain(addr), h1_conn(io).await);
+        }
+    }
+
     /// An HTTP/1 connection whose peer never answers: enough for the pool.
     async fn conn() -> Arc<Conn> {
         let (a, b) = tokio::io::duplex(4096);
@@ -609,8 +618,12 @@ mod tests {
             let _peer = b;
             std::future::pending::<()>().await
         });
+        h1_conn(a).await
+    }
+
+    async fn h1_conn(io: DuplexStream) -> Arc<Conn> {
         let (sender, conn) = http1::Builder::new()
-            .handshake::<_, Body>(TestIo(a, Extensions::new()))
+            .handshake::<_, Body>(TestIo(io, Extensions::new()))
             .await
             .unwrap();
         tokio::spawn(conn);
@@ -707,6 +720,27 @@ mod tests {
             "the live connection is kept"
         );
         assert_eq!(pool.idle_total.load(Ordering::Relaxed), 1);
+    }
+
+    /// The age of an idle connection follows Tokio's clock, like the sweeper.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_connection_expires_on_the_tokio_clock() {
+        let pool = Pool::new();
+        let a = target(8080, 0, false);
+        let ms = Duration::from_millis(1);
+        for sweeps in [false, true] {
+            pool.put(a, conn().await);
+            tokio::time::advance(IDLE_TIMEOUT - ms).await;
+            assert_eq!(pool.evict_idle_older_than(IDLE_TIMEOUT), 0);
+            let still_good = pool.take(&a).expect("one millisecond is left");
+            pool.put(a, still_good);
+            tokio::time::advance(IDLE_TIMEOUT).await;
+            if sweeps {
+                assert_eq!(pool.evict_idle_older_than(IDLE_TIMEOUT), 1);
+            }
+            assert!(pool.take(&a).is_none(), "expired");
+            assert_eq!(pool.idle_total.load(Ordering::Relaxed), 0);
+        }
     }
 
     #[tokio::test]

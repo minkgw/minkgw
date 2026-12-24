@@ -226,7 +226,7 @@ The controller hardcodes the gRPC listen address to `[::]:50051`. This is not co
 |----------|---------|-------------|
 | `RUST_LOG` | `info` | Log level. |
 | `CONTROLLER_ADDR` | `minkgw-controller:50051` | gRPC address of the controller. The Helm chart auto-generates this from the controller Service name and port. |
-| `L4_IDLE_TIMEOUT_SECS` | `3600` | Idle timeout for L4 sessions (SNI mux passthrough/terminate, TCPRoute). A session is closed only when neither direction has carried bytes for this long, so long-lived protocols such as MQTT stay up as long as they exchange keepalives. |
+| `L4_IDLE_TIMEOUT_SECS` | `3600` | Idle timeout for L4 sessions (SNI mux passthrough/terminate, TCPRoute). A session is closed once neither direction has carried bytes for this long, also while a write or the final shutdown is blocked. On `TLSRoute` termination, sending bytes that the TLS stream has already accepted does not count, so a slow client must receive each buffered chunk (up to 16 KiB) within the timeout. Sessions are not limited otherwise, so long-lived protocols such as MQTT stay up as long as they exchange keepalives. |
 | `UDP_IDLE_TIMEOUT_SECS` | `60` | Idle timeout for UDPRoute client sessions (one per client source address per listener port). A client that stays quiet this long gets a fresh backend choice on its next datagram. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | OTLP/gRPC collector; set turns tracing on. The other standard `OTEL_*` variables apply too: see [Tracing](#tracing). |
 | `MINKGW_DRAIN_SECONDS` | `25` | How long a dataplane pod keeps serving requests already in flight after `SIGTERM`. The provisioner sets `terminationGracePeriodSeconds` to `preStopSeconds + drainSeconds + 5` (default `35`). |

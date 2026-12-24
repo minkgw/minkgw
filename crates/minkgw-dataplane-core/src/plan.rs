@@ -14,13 +14,14 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue};
 
+use crate::choice::{Choices, WorkerChoices};
 use crate::ext_authz::ExternalAuthFilter;
 use crate::metrics::{ProxyMetrics, RouteMetrics};
-use crate::mirror::{Mirror, select_mirrors};
+use crate::mirror::{Mirror, select_mirrors_with_choices};
 use crate::pool::Pool;
 use crate::router::{
     BackendTlsEntry, BackendTlsInfo, ClientIdentity, CorsConfig, DEFAULT_MAX_REQUEST_BODY_BYTES,
-    ListenerBucket, MirrorTarget, PathRoute, ProxySnapshot, RequestHeaders,
+    ListenerBucket, MirrorTarget, PathRoute, ProxySnapshot, RequestHeaders, WeightedSelection,
     cors_allow_origin_value, cors_headers_value, cors_methods_value, cors_origin_matches,
     detect_misdirected_request, header_str, listener_scheme_and_port, select_listener_bucket,
     select_weighted_backend,
@@ -400,7 +401,7 @@ pub async fn plan_request<H: RequestHeaders + ?Sized>(
         ListenerResolution::Matched(b) => Some(b),
         ListenerResolution::Unmatched => None,
     };
-    plan_request_with_listener(snap, bucket, facts, metrics).await
+    plan_request_with_choices(snap, bucket, facts, metrics, &mut WorkerChoices)
 }
 
 fn respond_after_auth(
@@ -421,6 +422,16 @@ fn respond_after_auth(
     }
 }
 
+/// The answer of a route none of whose backends may get the request. gRPC routes
+/// return UNAVAILABLE per Gateway API; HTTP routes return 500.
+fn respond_without_backend(pr: &PathRoute, cors: Option<(String, Arc<CorsConfig>, bool)>) -> Plan {
+    let reply = match pr.protocol {
+        BackendProtocol::Grpc => Reply::grpc_unavailable(),
+        _ => Reply::empty(500),
+    };
+    respond_after_auth(pr, reply, cors)
+}
+
 /// Match routes and plan forwarding within an already-resolved [`ListenerBucket`].
 /// Callers invoking pre-routing `ExternalAuth` filters must use [`resolve_listener`]
 /// first and pass the resulting bucket here so pre-routing mutations never re-run
@@ -430,6 +441,22 @@ pub async fn plan_request_with_listener<H: RequestHeaders + ?Sized>(
     bucket: Option<&ListenerBucket>,
     facts: RequestFacts<'_, H>,
     metrics: &ProxyMetrics,
+) -> Plan {
+    plan_request_with_choices(snap, bucket, facts, metrics, &mut WorkerChoices)
+}
+
+/// [`plan_request_with_listener`] with the backend and the immediate mirrors
+/// that `choices` pick. Mirrors that wait for post-routing auth draw nothing
+/// here: the stack selects them after the allow, from the same `choices`.
+///
+/// Not `async`, because a future inside the wrappers' futures costs every
+/// request over a hundred instructions.
+pub fn plan_request_with_choices<H: RequestHeaders + ?Sized>(
+    snap: &ProxySnapshot,
+    bucket: Option<&ListenerBucket>,
+    facts: RequestFacts<'_, H>,
+    metrics: &ProxyMetrics,
+    choices: &mut impl Choices,
 ) -> Plan {
     let (original_scheme, local_port) =
         listener_scheme_and_port(facts.local_port, facts.socket_is_tls);
@@ -528,8 +555,8 @@ pub async fn plan_request_with_listener<H: RequestHeaders + ?Sized>(
         response_headers,
         backend_unresolved_filter,
         backend_url_rewrite,
-    ) = match select_weighted_backend(&pr.weighted_backends, pr.total_weight) {
-        Some(selected) => (
+    ) = match select_weighted_backend(&pr.weighted_backends, pr.total_weight, choices) {
+        WeightedSelection::Backend(selected) => (
             Arc::clone(&selected.service_namespace),
             Arc::clone(&selected.service_name),
             selected.port,
@@ -546,7 +573,14 @@ pub async fn plan_request_with_listener<H: RequestHeaders + ?Sized>(
             selected.unresolved_filter,
             selected.url_rewrite.as_ref(),
         ),
-        None => (
+        WeightedSelection::NoTraffic => {
+            #[cfg(all(test, not(coverage)))]
+            if crate::dp_model::Mutation::ZeroTotalSkipsAuth.is_active() {
+                return Plan::Respond(Reply::empty(500));
+            }
+            return respond_without_backend(pr, cors);
+        }
+        WeightedSelection::Unweighted => (
             Arc::clone(&pr.service_namespace),
             Arc::clone(&pr.service_name),
             pr.port,
@@ -562,17 +596,9 @@ pub async fn plan_request_with_listener<H: RequestHeaders + ?Sized>(
     }
 
     // A route with no valid backends (e.g. invalid kind or cross-namespace ref
-    // without a ReferenceGrant) compiles to an empty service name. gRPC routes
-    // return UNAVAILABLE per Gateway API; HTTP routes return 500.
+    // without a ReferenceGrant) compiles to an empty service name.
     if service_name.is_empty() {
-        return respond_after_auth(
-            pr,
-            match pr.protocol {
-                BackendProtocol::Grpc => Reply::grpc_unavailable(),
-                _ => Reply::empty(500),
-            },
-            cors,
-        );
+        return respond_without_backend(pr, cors);
     }
 
     let pool = snap.lookup_pool(&service_namespace, &service_name, port);
@@ -612,7 +638,7 @@ pub async fn plan_request_with_listener<H: RequestHeaders + ?Sized>(
     #[cfg(all(test, not(coverage)))]
     let select_now = select_now || crate::dp_model::Mutation::MirrorBeforeAuth.is_active();
     let (mirrors, deferred_mirrors) = if select_now {
-        let selected = select_mirrors(
+        let selected = select_mirrors_with_choices(
             &pr.mirror_backends,
             facts.method,
             facts.path_and_query,
@@ -620,6 +646,7 @@ pub async fn plan_request_with_listener<H: RequestHeaders + ?Sized>(
             facts.headers,
             snap,
             metrics,
+            choices,
         );
         (selected, Vec::new())
     } else {
@@ -877,7 +904,8 @@ pub fn apply_cors_response_headers<H: HeaderSink>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mirror::{mirror_buffered, mirror_stream};
+    use crate::choice::Script;
+    use crate::mirror::{mirror_buffered, mirror_stream, select_mirrors};
     use crate::router::HostRoutes;
     use crate::types::PathMatchType;
     use hashbrown::HashMap;
@@ -940,6 +968,141 @@ mod tests {
         let mut snap = ProxySnapshot::default();
         snap.listeners_by_port.insert(80, vec![bucket]);
         snap
+    }
+
+    /// A snapshot whose only route, with the usable backend `primary`, splits
+    /// its traffic by `weights`.
+    fn weighted_snapshot(weights: &[u32], edit: impl FnOnce(&mut PathRoute)) -> ProxySnapshot {
+        let mut snap = catch_all_snapshot("app.example.com", "primary");
+        let bucket = &mut snap.listeners_by_port.get_mut(&80).unwrap()[0];
+        let route = &mut bucket.exact.get_mut("app.example.com").unwrap().rules[0];
+        route.weighted_backends = crate::router::test_support::weighted_backends(weights);
+        route.total_weight = weights.iter().sum();
+        edit(route);
+        let names = (0..weights.len()).map(|n| format!("svc-{n}"));
+        for name in names.chain(["primary".into(), "mirror".into()]) {
+            let pool = Arc::new(Pool::new([([127, 0, 0, 1], 80).into()]));
+            snap.lbs.insert((Arc::from(name), 8080), pool);
+        }
+        snap
+    }
+
+    /// Plan within the only listener of `snap`.
+    fn planned(
+        snap: &ProxySnapshot,
+        facts: RequestFacts<'_, HeaderMap>,
+        script: &mut Script,
+    ) -> Plan {
+        let bucket = snap.listeners_by_port[&80].first();
+        plan_request_with_choices(snap, bucket, facts, metrics(), script)
+    }
+
+    fn sampled_mirror(numerator: u32) -> MirrorTarget {
+        MirrorTarget {
+            service_namespace: Arc::from(""),
+            service_name: Arc::from("mirror"),
+            port: 8080,
+            numerator,
+            denominator: 100,
+        }
+    }
+
+    /// The backend comes from the position, each partially sampled mirror from
+    /// a roll of its own, and mirrors that wait for auth draw nothing yet.
+    #[test]
+    fn a_plan_draws_its_backend_and_its_immediate_mirrors() {
+        let headers = HeaderMap::new();
+        for (position, roll, backend, mirrors) in [
+            (0, 0.25, "svc-0", 2),
+            (1, 0.25, "svc-1", 2),
+            (1, 0.5, "svc-1", 1),
+            (2, 0.0, "svc-0", 2),
+        ] {
+            for authorized in [false, true] {
+                let snap = weighted_snapshot(&[1, 1], |route| {
+                    route.mirror_backends = [0, 50, 100].map(sampled_mirror).to_vec();
+                    if authorized {
+                        let filter = ExternalAuthFilter::from_proto(&Default::default());
+                        route.external_auth_filters = Arc::new(vec![filter]);
+                    }
+                });
+                let rolls = [roll];
+                let rolls = if authorized { &[] } else { &rolls[..] };
+                let mut script = Script::new(&[position], rolls);
+                let facts = request_facts(&headers, "/", false);
+                let Plan::Forward(plan) = planned(&snap, facts, &mut script) else {
+                    panic!("the request is forwarded");
+                };
+                script.assert_used_up();
+                assert_eq!(plan.service_name.as_ref(), backend);
+                let expected = if authorized { (0, 3) } else { (mirrors, 0) };
+                assert_eq!((plan.mirrors.len(), plan.deferred_mirrors.len()), expected);
+            }
+        }
+    }
+
+    /// Requests that the dataplane answers itself leave the rotation alone.
+    #[test]
+    fn answers_without_a_backend_draw_nothing() {
+        let redirect = || crate::router::RedirectConfig {
+            scheme: None,
+            hostname: None,
+            port: None,
+            path: None,
+            path_type: String::new(),
+            status_code: 302,
+        };
+        let mut too_long = HeaderMap::new();
+        let length = HeaderValue::from(DEFAULT_MAX_REQUEST_BODY_BYTES + 1);
+        too_long.insert(http::header::CONTENT_LENGTH, length);
+        // The filters of a rule still apply if its weights are all zero.
+        for weights in [&[1, 1][..], &[0, 0]] {
+            for (redirects, headers, status) in [
+                (true, HeaderMap::new(), 302),
+                (false, too_long.clone(), 413),
+            ] {
+                let snap = weighted_snapshot(weights, |route| {
+                    route.redirect = redirects.then(redirect);
+                });
+                let facts = request_facts(&headers, "/", false);
+                match planned(&snap, facts, &mut Script::default()) {
+                    Plan::Respond(reply) => assert_eq!(reply.status, status),
+                    _ => panic!("the request is answered with {status}"),
+                }
+            }
+        }
+    }
+
+    /// Gateway API sends no traffic to a backend of weight 0. If no backend is
+    /// left, the route's own one must not step in.
+    #[test]
+    fn a_route_whose_weights_are_all_zero_forwards_nothing() {
+        for weights in [&[0][..], &[0, 0]] {
+            for authorized in [false, true] {
+                for (protocol, expected) in [
+                    (BackendProtocol::Http, Reply::empty(500)),
+                    (BackendProtocol::Grpc, Reply::grpc_unavailable()),
+                ] {
+                    let snap = weighted_snapshot(weights, |route| {
+                        route.protocol = protocol;
+                        if authorized {
+                            let filter = ExternalAuthFilter::from_proto(&Default::default());
+                            route.external_auth_filters = Arc::new(vec![filter]);
+                        }
+                    });
+                    let headers = HeaderMap::new();
+                    let facts = request_facts(&headers, "/", false);
+                    match planned(&snap, facts, &mut Script::default()) {
+                        Plan::Respond(reply) if !authorized => assert_eq!(reply, expected),
+                        Plan::PostAuthRespond { reply, .. } if authorized => {
+                            assert_eq!(reply, expected);
+                        }
+                        Plan::Forward(plan) => panic!("{weights:?}: sent to {}", plan.service_name),
+                        _ => panic!("{weights:?}: auth {authorized} is not respected"),
+                    }
+                }
+            }
+        }
     }
 
     fn request_facts<'a>(
@@ -2175,7 +2338,7 @@ mod tests {
 
         // Per-backend request + response header modifiers combined with rule-level
         // header modifiers on a GRPC route (both backends weighted 1).
-        crate::router::reset_weight_counter();
+        crate::choice::reset_position();
         let empty_hdrs = HeaderMap::new();
 
         // Selection 1 -> grpc-v2: receives rule + grpc-v2 headers, never grpc-v3 headers.
@@ -3119,8 +3282,8 @@ mod tests {
 
     #[tokio::test]
     async fn backend_ref_url_rewrite_applies_full_prefix_hostname_split_and_fallback() {
+        use crate::choice::reset_position;
         use crate::config_receiver::{ProxyState, apply_config};
-        use crate::router::reset_weight_counter;
         use minkgw_types::{
             BackendEndpoint, BackendGroup, CompiledConfig, PathRule, RouteConfig, UrlRewriteFilter,
             WeightedBackend,
@@ -3314,7 +3477,7 @@ mod tests {
             )),
         };
         apply_config(config, &state).unwrap();
-        reset_weight_counter();
+        reset_position();
         let snap = state.snapshot.load();
         let metrics = metrics();
         let hdrs = HeaderMap::new();

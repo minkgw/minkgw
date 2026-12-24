@@ -287,13 +287,17 @@ pub(super) fn grpc_filter(
 }
 
 pub(super) fn proxy_with_snapshot(snap: ProxySnapshot) -> ProxyService {
+    proxy_with_client(snap, Upstream::new(Executor::default()))
+}
+
+pub(super) fn proxy_with_client(snap: ProxySnapshot, client: Upstream) -> ProxyService {
     let slot = SnapshotSlot::default();
     slot.store(Arc::new(snap));
     ProxyService::new(
         slot,
         ext_authz_test_metrics(),
         Arc::new(Outliers::new(OutlierConfig::default())),
-        Upstream::new(Executor::default()),
+        client,
     )
 }
 

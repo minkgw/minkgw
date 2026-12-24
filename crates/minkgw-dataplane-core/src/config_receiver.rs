@@ -6,10 +6,11 @@ use rustls_pki_types::pem::PemObject;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use crate::clock::wall_now;
 use crate::pool::Pool;
-use crate::readiness::{Readiness, unix_now};
+use crate::readiness::Readiness;
 use crate::router::ClientIdentity;
 use crate::router::{
     CorsConfig, HeaderMatchEntry, HeaderMatchType, HostRoutes, ListenerBucket, PathRoute,
@@ -2129,7 +2130,7 @@ async fn stream_from_client<T: ConfigTransport>(
     log::info!("gRPC config stream connected to {}", controller_addr);
 
     while let Some(config) = stream.next_config().await? {
-        let installed = handle_config(config, state, readiness, metrics, applied);
+        let installed = handle_config(config, state, readiness, metrics, applied, wall_now());
         #[cfg(all(test, not(coverage)))]
         crate::dp_model::record_identity(applied);
         if !installed {
@@ -2168,7 +2169,7 @@ async fn stream_from_client<T: ConfigTransport>(
             }
         }
 
-        readiness.mark_configured();
+        readiness.mark_configured_at(wall_now());
         metrics
             .config_last_update_timestamp
             .set(readiness.last_config_time.load(Ordering::Relaxed) as f64);
@@ -2179,13 +2180,15 @@ async fn stream_from_client<T: ConfigTransport>(
 
 /// Validate one received config and install it if this build supports it.
 /// Returns whether to report it and count the data plane as configured;
-/// `applied` holds what a reconnect may claim either way.
+/// `applied` holds what a reconnect may claim either way. `now` is the time of
+/// receipt on the wall clock.
 fn handle_config(
     config: minkgw_types::CompiledConfig,
     state: &ProxyState,
     readiness: &Readiness,
     metrics: &crate::metrics::ProxyMetrics,
     applied: &mut AppliedConfig,
+    now: SystemTime,
 ) -> bool {
     // Skip version 0 — sentinel "no config yet" from watch channel initial value
     if config.version == 0 {
@@ -2221,8 +2224,7 @@ fn handle_config(
                 readiness.mark_configured();
             }
             // Still update timestamp for staleness tracking
-            let now = unix_now();
-            readiness.last_config_time.store(now, Ordering::Release);
+            let now = readiness.record_config_time(now);
             metrics.config_last_update_timestamp.set(now as f64);
             return false;
         }
@@ -2281,8 +2283,7 @@ fn handle_config(
             }
             *applied = AppliedConfig::default();
             if readiness.config_received.load(Ordering::Acquire) {
-                let now = unix_now();
-                readiness.last_config_time.store(now, Ordering::Release);
+                let now = readiness.record_config_time(now);
                 metrics.config_last_update_timestamp.set(now as f64);
             }
             return false;
@@ -2375,8 +2376,7 @@ fn handle_config(
             enforce_digest: String::new(),
             audit_digest: String::new(),
         };
-        let now = unix_now();
-        readiness.last_config_time.store(now, Ordering::Release);
+        let now = readiness.record_config_time(now);
         metrics.config_last_update_timestamp.set(now as f64);
         return false;
     }
@@ -4935,6 +4935,33 @@ mod tests {
             "infra-backend-v3"
         );
         assert_eq!(route.weighted_backends[2].weight, 0);
+    }
+
+    /// An applied list of zero weights stays distinct from an empty one, whose
+    /// requests go to the route's own Service.
+    #[test]
+    fn test_build_route_map_keeps_zero_weights() {
+        for weights in [&[][..], &[0], &[0, 0]] {
+            let backend = |weight: &u32| WeightedBackend {
+                service_name: "svc".to_string(),
+                port: 8080,
+                weight: *weight,
+                ..Default::default()
+            };
+            let (_, wildcard, _) = build_routes(vec![RouteConfig {
+                host: "*".to_string(),
+                service_name: "svc".to_string(),
+                port: 8080,
+                weighted_backends: weights.iter().map(backend).collect(),
+                ..Default::default()
+            }]);
+            let routes = wildcard.expect("a wildcard route");
+            let headers = http::HeaderMap::new();
+            let route = routes.match_request("/", "GET", &headers, None).unwrap();
+            let applied: Vec<u32> = route.weighted_backends.iter().map(|b| b.weight).collect();
+            assert_eq!(applied, weights);
+            assert_eq!(route.total_weight, 0);
+        }
     }
 
     // -------------------------------------------------------------------
@@ -7596,7 +7623,7 @@ mod tests {
             (0, 100),
             "explicit 0% must stay 0/100"
         );
-        assert!(!pr.mirror_backends[0].should_mirror());
+        assert!(!pr.mirror_backends[0].should_mirror(&mut crate::choice::Script::default()));
         assert_eq!(
             (
                 pr.mirror_backends[1].numerator,
@@ -7613,7 +7640,7 @@ mod tests {
             (100, 100),
             "proto default denominator 0 must fall back to 100/100"
         );
-        assert!(pr.mirror_backends[2].should_mirror());
+        assert!(pr.mirror_backends[2].should_mirror(&mut crate::choice::Script::default()));
     }
 
     #[test]
