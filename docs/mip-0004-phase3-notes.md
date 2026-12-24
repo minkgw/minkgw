@@ -175,8 +175,9 @@ How it works now:
   that loses its route for one config starts again at zero.
 - `Choices` of 3c is split: `Positions` supplies the position, `Choices` adds
   the roll. The counter of a target is a `Positions`, and so are the scripts.
-- A backend without endpoints still takes its position, so its share fails and
-  does not move to the others.
+- A backend without endpoints still takes its position, so its share of the
+  connections fails. A UDP client without a session chooses again with each
+  datagram, so it reaches another backend later. 3f fixes that.
 
 Tests:
 
@@ -193,8 +194,10 @@ Tests:
   | three publications, four connections (deep) | 104,724 | 474,726 |
 
 Overlap with `claude/mip-0004-p3f-invalid-backend-weight`: its placeholder for
-an invalid backend has no namespace, name or port. It never resolves here, keeps
-its share, and is part of the list that a kept target must match.
+an invalid backend never resolves here and keeps its share. Its rejected UDP
+sessions conflict with 3d in `Sessions::forward`. The merge must look up their
+backend with `resolve_namespaced_backend` and the current `L4Config`, both for
+the retry and for the first choice, not with the name-only `resolve_backend`.
 
 ## Left for Phase 4
 
