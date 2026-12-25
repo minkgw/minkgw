@@ -1678,8 +1678,10 @@ pub(crate) fn reconcile_gateway_post(
                 .filter(|entry| {
                     let route = entry.value();
                     route.parent_refs.iter().any(|pr| {
-                        // Must target this gateway and be accepted
-                        if pr.gateway_namespace != gateway_key.namespace
+                        // Must target this gateway and be accepted. A
+                        // ListenerSet can have the same namespace and name.
+                        if pr.parent_kind != crate::store::ParentKind::Gateway
+                            || pr.gateway_namespace != gateway_key.namespace
                             || pr.gateway_name != gateway_key.name
                             || !pr.accepted
                         {
@@ -1736,7 +1738,8 @@ pub(crate) fn reconcile_gateway_post(
                 .filter(|entry| {
                     let route = entry.value();
                     route.parent_refs.iter().any(|pr| {
-                        if pr.gateway_namespace != gateway_key.namespace
+                        if pr.parent_kind != crate::store::ParentKind::Gateway
+                            || pr.gateway_namespace != gateway_key.namespace
                             || pr.gateway_name != gateway_key.name
                             || !pr.accepted
                         {
@@ -8622,6 +8625,84 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         ));
         assert!(!store.gateways.contains_key(&key));
         assert_eq!(rx.try_recv().unwrap().1, Event::Gateway(key));
+    }
+
+    /// A ListenerSet may have the namespace and name of its Gateway. Its routes
+    /// are attached to its own listeners, not to the Gateway's.
+    #[test]
+    fn attached_routes_leave_out_routes_of_a_listener_set_named_like_the_gateway() {
+        let tpl = crate::reconcilers::provisioner::DataplaneTemplate::from_env();
+        let key = |name: &str| NamespacedName {
+            namespace: "infra".into(),
+            name: name.into(),
+        };
+        let gw = make_pure_gw("infra", "gw", "minkgw", "uid-1", 1, false);
+        let section = gw.spec.listeners[0].name.clone();
+        for route_kind in ["HTTPRoute", "GRPCRoute"] {
+            for section_name in [None, Some(section.clone())] {
+                for (parent_kind, expected) in
+                    [(ParentKind::ListenerSet, 0), (ParentKind::Gateway, 1)]
+                {
+                    let store = ConfigStore::new();
+                    store.gateway_classes.insert(
+                        "minkgw".into(),
+                        crate::store::GatewayClassState {
+                            accepted: true,
+                            ..Default::default()
+                        },
+                    );
+                    let GatewayPreReconcile::Continue(prepared) =
+                        reconcile_gateway_pre(&gw, &store, DeploymentLookup::NotNeeded).unwrap()
+                    else {
+                        panic!("expected Continue");
+                    };
+                    let parent_refs = vec![ParentRefState {
+                        parent_kind,
+                        gateway_namespace: "infra".into(),
+                        gateway_name: "gw".into(),
+                        section_name: section_name.clone(),
+                        port: None,
+                        accepted: true,
+                        resolved_refs: true,
+                        reject_reason: None,
+                    }];
+                    if route_kind == "HTTPRoute" {
+                        let route = HTTPRouteState {
+                            namespace: "infra".into(),
+                            hostnames: vec![],
+                            parent_refs,
+                            rules: vec![],
+                            generation: 1,
+                            creation_timestamp: None,
+                        };
+                        store.http_routes.insert(key("route"), route);
+                    } else {
+                        let route = crate::store::GRPCRouteState {
+                            namespace: "infra".into(),
+                            hostnames: vec![],
+                            parent_refs,
+                            rules: vec![],
+                            generation: 1,
+                            creation_timestamp: None,
+                        };
+                        store.grpc_routes.insert(key("route"), route);
+                    }
+                    let post = reconcile_gateway_post(
+                        &gw,
+                        &store,
+                        &prepared,
+                        &tpl,
+                        ProvisioningOutcome::NotAccepted,
+                        ProbeOutcome::NoProbeRequired,
+                    );
+                    assert_eq!(
+                        post.listener_attached_routes,
+                        [expected],
+                        "{route_kind} on a {parent_kind:?}, section {section_name:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
