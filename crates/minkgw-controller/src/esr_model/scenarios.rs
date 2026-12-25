@@ -2146,6 +2146,53 @@ fn converges_reference_grant_cross_namespace() {
     assert_converges(&check(sim, &h, MAX_STATES));
 }
 
+/// A `GRPCRoute` on a `ListenerSet`: either side, or the Gateway, may come and go.
+#[test]
+fn converges_grpc_route_on_a_listener_set() {
+    use super::world::{http_gateway_object, listener_set_object, ls_key};
+    let h = Harness::new();
+    let route_key = ("grpcroutes".into(), "apps".into(), "gr".into());
+    let route = json!({
+        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "GRPCRoute",
+        "metadata": {"name": "gr", "namespace": "apps", "generation": 1},
+        "spec": {
+            "parentRefs": [{"kind": "ListenerSet", "name": "ls", "namespace": "infra"}],
+            "hostnames": ["ls.example.com"],
+            "rules": [{"backendRefs": [{"name": "backend", "port": 80}]}]
+        }
+    });
+    let objects = [
+        (gw_key(), http_gateway_object("gw", "*.example.com", true)),
+        (ls_key(), listener_set_object()),
+        (route_key, route),
+    ];
+    let world = || {
+        let mut world = World::listener_set();
+        world.kinds = vec![Kind::Gateway, Kind::ListenerSet, Kind::GrpcRoute];
+        world.templates = BTreeMap::from(objects.clone());
+        world
+    };
+    let sim = settled_world_in(&h, world(), &objects, budget(1));
+    let status = |i: usize| &sim.cluster.objects[&objects[i].0]["status"];
+    assert_eq!(status(1)["listeners"][0]["attachedRoutes"], 1);
+    assert_eq!(status(0)["listeners"][0]["attachedRoutes"], 0);
+    let parent = &status(2)["parents"][0];
+    assert_eq!(parent["parentRef"]["kind"], "ListenerSet");
+    assert_eq!(parent["conditions"][0]["type"], "Accepted");
+    assert_eq!(parent["conditions"][0]["status"], "True");
+
+    for (key, _) in &objects {
+        let mut sim = sim.fork();
+        sim.allowed_actions = vec![UserAction::delete(key.clone())];
+        assert_converges(&check(sim, &h, MAX_STATES));
+
+        let others: Vec<_> = objects.iter().filter(|(k, _)| k != key).cloned().collect();
+        let mut sim = settled_world_in(&h, world(), &others, budget(1));
+        sim.allowed_actions = vec![UserAction::create(key.clone())];
+        assert_converges(&check(sim, &h, MAX_STATES));
+    }
+}
+
 #[test]
 fn converges_listener_set() {
     use super::world::{
@@ -2173,6 +2220,56 @@ fn converges_listener_set() {
     );
     sim.allowed_actions = vec![UserAction::delete(ls_key())];
     assert_converges(&check(sim, &h, MAX_STATES));
+}
+
+/// A `TLSRoute` on a `ListenerSet`: either side, or the Gateway, may come and go.
+#[test]
+fn converges_tls_route_on_a_listener_set() {
+    use super::world::{
+        http_gateway_object, listener_set_object, listener_set_tls_route_object, ls_key,
+        tls_route_key,
+    };
+    let h = Harness::new();
+    let mut set = listener_set_object();
+    let listener = &mut set["spec"]["listeners"][0];
+    listener["protocol"] = json!("TLS");
+    listener["tls"] = json!({"mode": "Passthrough"});
+    let objects = [
+        (gw_key(), http_gateway_object("gw", "*.example.com", true)),
+        (ls_key(), set),
+        (
+            tls_route_key("infra"),
+            listener_set_tls_route_object("infra", "ls", "ls.example.com"),
+        ),
+    ];
+    let world = || {
+        let mut world = World::listener_set();
+        world.kinds = vec![Kind::Gateway, Kind::ListenerSet, Kind::TlsRoute];
+        world.templates = BTreeMap::from(objects.clone());
+        world
+    };
+    let sim = settled_world_in(&h, world(), &objects, budget(1));
+    assert_eq!(
+        sim.cluster.objects[&ls_key()]["status"]["listeners"][0]["attachedRoutes"],
+        1
+    );
+    let gateway = &sim.cluster.objects[&gw_key()]["status"];
+    assert_eq!(gateway["listeners"][0]["attachedRoutes"], 0);
+    let parent = &sim.cluster.objects[&tls_route_key("infra")]["status"]["parents"][0];
+    assert_eq!(parent["parentRef"]["kind"], "ListenerSet");
+    assert_eq!(parent["conditions"][0]["type"], "Accepted");
+    assert_eq!(parent["conditions"][0]["status"], "True");
+
+    for (key, _) in &objects {
+        let mut sim = sim.fork();
+        sim.allowed_actions = vec![UserAction::delete(key.clone())];
+        assert_converges(&check(sim, &h, MAX_STATES));
+
+        let others: Vec<_> = objects.iter().filter(|(k, _)| k != key).cloned().collect();
+        let mut sim = settled_world_in(&h, world(), &others, budget(1));
+        sim.allowed_actions = vec![UserAction::create(key.clone())];
+        assert_converges(&check(sim, &h, MAX_STATES));
+    }
 }
 
 /// MIP-0003 §2.3 & #47: under a deleted `GatewayClass` whose LKG policy is
@@ -2894,7 +2991,7 @@ impl ListenerSetTls {
     fn new(protocol: &'static str, with_secret: bool) -> Self {
         use super::world::{
             LS_CERT_NAMESPACE, https_listener_set_object, https_ls_key, in_namespace,
-            ls_tls_secret_key, tls_secret_object,
+            listener_set_tls_route_object, ls_tls_secret_key, tls_route_key, tls_secret_object,
         };
         let h = Harness::new();
         let mut objects = listener_set_tls_objects();
@@ -2916,6 +3013,15 @@ impl ListenerSetTls {
         for (key, object) in &mut objects {
             if key.0 == "listenersets" {
                 object["spec"]["listeners"][0]["protocol"] = json!(protocol);
+            }
+        }
+        if protocol == "TLS" {
+            for namespace in ["apps", LS_CERT_NAMESPACE, "other"] {
+                let hostname = format!("{namespace}.example.com");
+                objects.push((
+                    tls_route_key(namespace),
+                    listener_set_tls_route_object(namespace, "ls-tls", &hostname),
+                ));
             }
         }
         let sim = settled_world_in(&h, World::listener_set_tls_secret(), &objects, 10);
@@ -2979,86 +3085,47 @@ impl ListenerSetTls {
         served
     }
 
-    /// Give each terminating listener the entry of a matching TLSRoute, with the
-    /// compiler's own route construction, because TLSRoutes cannot attach to
-    /// ListenerSets yet. Install the slice on a cold data plane and on the one
-    /// that has installed all slices before.
+    /// Check the entry of the TLSRoute on each terminating listener. Install the
+    /// slice on a cold data plane and on the one that has installed all slices
+    /// before.
     fn replay_terminating_listeners(
         &self,
-        mut slice: minkgw_types::CompiledConfig,
+        slice: minkgw_types::CompiledConfig,
         served: &[(String, bool)],
     ) {
-        use crate::compiler::{ListenerCerts, compile_tls_route_entry};
+        use crate::reconcilers::gateway::tests::{TEST_CERT_PEM, TEST_KEY_PEM};
         use minkgw_dataplane_core::config_receiver::apply_config;
         use minkgw_dataplane_core::l4_proxy::{MuxDecision, TlsMode, sni_mux_decision_for_port};
 
-        assert_eq!(slice.tls_passthrough_routes, [], "no TLSRoute is attached");
-        let store = &self.sim.store;
-        let mut certs = ListenerCerts::new(store);
         let mut ports = BTreeMap::new();
-        for ls in store.listener_sets.iter() {
-            let [listener] = ls.listeners.as_slice() else {
-                panic!("one listener");
-            };
-            let hostname = listener.hostname.clone().unwrap();
-            let route = crate::store::TLSRouteState {
-                namespace: ls.namespace.clone(),
-                hostnames: vec![hostname.clone()],
-                parent_refs: vec![],
-                backend_refs: vec![crate::store::BackendRefState {
-                    namespace: ls.namespace.clone(),
-                    name: "tcp".into(),
-                    port: 9000,
-                    weight: 1,
-                    filters: vec![],
-                }],
-                generation: 1,
-                creation_timestamp: None,
-                resolved_reason: "ResolvedRefs".into(),
-            };
-            assert!(crate::reconcilers::tls_route::tls_listener_allows_route(
-                listener,
-                None,
-                None,
-                &route.namespace,
-                &ls.namespace,
-                None,
-                &route.hostnames,
-            ));
-            let owner = ("ListenerSet", ls.namespace.as_str());
-            let entry = compile_tls_route_entry(
-                &route,
-                listener,
-                owner,
-                &ls.parent_gateway,
-                None,
-                &mut certs,
-            )
-            .expect("the hostnames match");
-            let (_, valid) = served.iter().find(|(h, _)| *h == hostname).unwrap();
+        assert_eq!(slice.tls_passthrough_routes.len(), served.len());
+        for (hostname, valid) in served {
+            let mut entries = slice.tls_passthrough_routes.iter();
+            let entry = entries
+                .find(|r| r.sni_hostnames == [hostname.as_str()])
+                .expect("the TLSRoute is attached");
             // Plain `assert!`s, so a failure never prints key material.
             if *valid {
-                use crate::reconcilers::gateway::tests::{TEST_CERT_PEM, TEST_KEY_PEM};
                 assert!(entry.cert_pem == TEST_CERT_PEM && entry.key_pem == TEST_KEY_PEM);
             } else {
                 assert!(entry.cert_pem.is_empty() && entry.key_pem.is_empty());
             }
             assert!(!entry.tls_cert_blocked, "{hostname}");
             assert_eq!(entry.tls_mode, "Terminate", "{hostname}");
-            assert_eq!(entry.sni_hostnames, [hostname.as_str()]);
-            assert_eq!(entry.listener_port, u32::from(listener.port));
+            let mut listeners = slice.listeners.iter();
+            let listener = listeners.find(|l| l.hostname == *hostname).unwrap();
+            assert_eq!(entry.listener_port, listener.port);
+            let namespace = hostname.strip_suffix(".example.com").unwrap();
             assert_eq!(
                 (
                     entry.backend_namespace.as_str(),
                     entry.backend_service.as_str(),
                     entry.backend_port
                 ),
-                (ls.namespace.as_str(), "tcp", 9000)
+                (namespace, "tcp", 9000)
             );
-            ports.insert(hostname, listener.port);
-            slice.tls_passthrough_routes.push(entry);
+            ports.insert(hostname, u16::try_from(entry.listener_port).unwrap());
         }
-        assert_eq!(ports.len(), served.len());
 
         let cold = empty_data_plane();
         for state in [&self.warm, &cold] {
@@ -3119,6 +3186,16 @@ impl ListenerSetTls {
                 "{owner}"
             );
             assert_eq!(get("Accepted").0, "True", "{owner}");
+            // A broken certificate does not detach the route.
+            let is_tls = self.protocol == "TLS";
+            let attached = &ls["status"]["listeners"][0]["attachedRoutes"];
+            assert_eq!(*attached, i32::from(is_tls), "{owner}");
+            if is_tls {
+                let route = &self.sim.cluster.objects[&super::world::tls_route_key(owner)];
+                let accepted = &route["status"]["parents"][0]["conditions"][0];
+                assert_eq!(accepted["type"], "Accepted", "{owner}");
+                assert_eq!(accepted["status"], "True", "{owner}");
+            }
         }
     }
 
@@ -3182,8 +3259,8 @@ impl ListenerSetTls {
     }
 }
 
-/// For `TLS` this is the ListenerSet component coverage of MIP-0004 section 4.2,
-/// "ListenerSet coverage in Phase 2".
+/// For `TLS`, a TLSRoute is attached to each ListenerSet (MIP-0004 section 4.2,
+/// "TLSRoute rotation trace").
 #[test]
 fn secret_fault_and_repair_update_listener_set_status() {
     use super::world::{EDIT_SECRET_VALID_KEY, ls_tls_secret_key};

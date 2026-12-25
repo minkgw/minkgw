@@ -14,6 +14,9 @@ A minimalist Kubernetes Gateway API implementation in Rust, serving traffic on [
 - **Standard Gateway API, nothing extra.** Gateway API v1.7.1: `GatewayClass`,
   `Gateway`, `ListenerSet`, `HTTPRoute`, `GRPCRoute`, `TLSRoute`, `TCPRoute`, `UDPRoute`,
   `ReferenceGrant`, and `BackendTLSPolicy`. No custom CRDs.
+- **Formal verification.** The [controller loop](docs/mip-0003-verification.md) and
+  [dataplane core](docs/mip-0004-dp-verification.md) are model checked exhaustively over small,
+  bounded scenarios.
 - **Direct compilation over authenticated gRPC.** The controller watches Gateway API resources, compiles them
   straight into a protobuf `CompiledConfig`, and streams each Gateway's slice to its dedicated
   dataplane pods over gRPC with TLS. A pod proves which Gateway it serves with a ServiceAccount

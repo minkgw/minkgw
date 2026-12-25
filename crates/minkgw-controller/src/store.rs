@@ -223,6 +223,34 @@ pub enum RouteKind {
     Udp,
 }
 
+impl RouteKind {
+    /// The kind an `allowedRoutes.kinds` entry names, if it is a known one.
+    fn from_spec(entry: &crate::gateway_types::RouteGroupKind) -> Option<Self> {
+        let group = entry.group.as_deref();
+        if group.is_some_and(|g| g != "gateway.networking.k8s.io") {
+            return None;
+        }
+        match entry.kind.as_str() {
+            "HTTPRoute" => Some(Self::Http),
+            "GRPCRoute" => Some(Self::Grpc),
+            "TLSRoute" => Some(Self::Tls),
+            "TCPRoute" => Some(Self::Tcp),
+            "UDPRoute" => Some(Self::Udp),
+            _ => None,
+        }
+    }
+
+    /// Whether listeners of `protocol` can take routes of this kind.
+    fn uses_protocol(self, protocol: &str) -> bool {
+        match self {
+            Self::Http | Self::Grpc => matches!(protocol, "HTTP" | "HTTPS"),
+            Self::Tls => protocol == "TLS",
+            Self::Tcp => protocol == "TCP",
+            Self::Udp => protocol == "UDP",
+        }
+    }
+}
+
 /// What one data plane node reported it is running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedState {
@@ -3003,6 +3031,15 @@ pub struct ListenerSetState {
     pub creation_timestamp: i64,
 }
 
+impl ListenerSetState {
+    /// Whether the parent Gateway admits this ListenerSet, also when none of its
+    /// listeners is valid. Only then do its listeners take precedence over those
+    /// of younger siblings.
+    pub fn is_attached(&self) -> bool {
+        self.accepted || self.not_accepted_reason.as_deref() == Some("ListenersNotValid")
+    }
+}
+
 /// Gateway-wide TLS state derived from `Gateway.spec.tls` (mTLS).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GatewayTlsState {
@@ -3165,6 +3202,19 @@ pub struct ListenerState {
     pub tls_cert_blocked: bool,
 }
 
+impl ListenerState {
+    /// Whether the listener's protocol and `allowedRoutes.kinds` permit routes of
+    /// `kind`. Binding, `attachedRoutes` and the compiler share this check.
+    pub fn admits_kind(&self, kind: RouteKind) -> bool {
+        kind.uses_protocol(&self.protocol)
+            && self
+                .allowed_routes
+                .kinds
+                .as_ref()
+                .is_none_or(|kinds| kinds.contains(&kind))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AllowedRoutesState {
     pub namespaces_from: String,
@@ -3173,6 +3223,27 @@ pub struct AllowedRoutesState {
     /// `matchExpressions`. An empty `LabelSelector::default()` matches all
     /// namespaces per Kubernetes LabelSelector semantics.
     pub namespace_selector: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector>,
+    /// The known kinds in `allowedRoutes.kinds`. `None` allows every kind of the
+    /// listener's protocol; an empty list, from unknown kinds only, allows none.
+    pub kinds: Option<Vec<RouteKind>>,
+}
+
+impl AllowedRoutesState {
+    /// The state of a listener's `allowedRoutes`, with the defaults of the API.
+    /// Keeps the full `LabelSelector`, so that route reconcilers can filter by
+    /// namespace labels.
+    pub fn from_spec(spec: Option<&crate::gateway_types::AllowedRoutes>) -> Self {
+        let namespaces = spec.and_then(|ar| ar.namespaces.as_ref());
+        Self {
+            namespaces_from: namespaces
+                .and_then(|ns| ns.from.clone())
+                .unwrap_or_else(|| "Same".to_string()),
+            namespace_selector: namespaces.and_then(|ns| ns.selector.clone()),
+            kinds: spec
+                .filter(|ar| !ar.kinds.is_empty())
+                .map(|ar| ar.kinds.iter().filter_map(RouteKind::from_spec).collect()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3203,9 +3274,9 @@ pub struct ParentRefState {
     pub reject_reason: Option<String>,
 }
 
-/// Parent resource kind for a route's parentRef. Only HTTP-class parents are
-/// modeled at the state level; TCP/TLS still go through their own paths.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+/// Parent resource kind for a route's parentRef. `TCPRoute` and `UDPRoute` bind
+/// only to Gateways.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum ParentKind {
     #[default]
     Gateway,
@@ -4010,6 +4081,7 @@ mod tests {
                     allowed_routes: AllowedRoutesState {
                         namespaces_from: "Same".to_string(),
                         namespace_selector: None,
+                        kinds: None,
                     },
                     tls_cert_refs: vec![("default".to_string(), "tls-cert".to_string())],
                     tls_mode: Some("Terminate".to_string()),
@@ -4308,6 +4380,7 @@ mod tests {
                         allowed_routes: AllowedRoutesState {
                             namespaces_from: "Same".into(),
                             namespace_selector: None,
+                            kinds: None,
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,

@@ -155,6 +155,14 @@
           "type": "integer",
           "minimum": 0
         },
+        "backendConnectTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "websocketIdleTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
         "pdb": {
           "type": "object",
           "properties": {

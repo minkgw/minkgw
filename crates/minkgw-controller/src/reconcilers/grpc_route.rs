@@ -3,6 +3,7 @@
 //! Converts GRPCRoute resources into GRPCRouteState in ConfigStore.
 //! Uses shared `is_reference_allowed` from mod.rs for cross-namespace checks.
 
+use super::http_route::bind_to_parents;
 use super::{ReconcileContext, ReconcileError, is_reference_allowed};
 use crate::gateway_types::{GRPCRoute, GRPCRouteFilterCRD, GRPCRouteMatch, GRPCRouteRule};
 use crate::status;
@@ -90,7 +91,8 @@ fn convert_grpc_matches(spec_matches: &[GRPCRouteMatch]) -> Vec<GRPCRouteMatchSt
         .collect()
 }
 
-/// Bind GRPCRoute to parent Gateway listeners. Accepted protocols: HTTP, HTTPS.
+/// Bind GRPCRoute to the listeners of its parent Gateways and ListenerSets.
+/// Accepted protocols: HTTP, HTTPS.
 fn bind_grpc_to_parents(
     route: &GRPCRoute,
     route_namespace: &str,
@@ -104,8 +106,19 @@ fn bind_grpc_to_parents(
             continue;
         }
 
-        // Only Gateway kind (or empty default)
         let kind = pref.kind.as_deref().unwrap_or("Gateway");
+        if kind == "ListenerSet" {
+            let route_ns_labels = store.cached_namespace_labels(route_namespace);
+            results.extend(bind_to_parents(
+                RouteKind::Grpc,
+                std::slice::from_ref(pref),
+                route_namespace,
+                route_ns_labels.as_ref(),
+                &route.spec.hostnames,
+                store,
+            ));
+            continue;
+        }
         if kind != "Gateway" {
             continue;
         }
@@ -124,9 +137,8 @@ fn bind_grpc_to_parents(
             Some(gw) => {
                 // Find matching listeners (HTTP or HTTPS for gRPC over HTTP/2)
                 gw.listeners.iter().any(|l| {
-                    let proto_ok = l.protocol == "HTTP" || l.protocol == "HTTPS";
                     let section_ok = section_name.map(|sn| sn == l.name).unwrap_or(true);
-                    proto_ok && section_ok && l.accepted
+                    l.admits_kind(RouteKind::Grpc) && section_ok && l.accepted
                 })
             }
             None => false,
@@ -240,7 +252,7 @@ pub fn reconcile_grpc_route_inner(
         .ok_or_else(|| ReconcileError::MissingField("metadata.namespace".to_string()))?;
     let generation = route.metadata.generation.unwrap_or(0);
 
-    // Bind to parent Gateways
+    // Bind to parent Gateways and ListenerSets
     let mut parent_refs = bind_grpc_to_parents(route, namespace, store);
 
     // Process rules
@@ -342,16 +354,22 @@ pub async fn reconcile_grpc_route(
             .iter()
             .filter(|p| super::parent_known(&ctx.store, p))
         {
+            let reject_reason = pref
+                .reject_reason
+                .as_deref()
+                .unwrap_or("NotAllowedByListeners");
             let accepted_cond = status::build_condition(
                 "Accepted",
                 pref.accepted,
                 if pref.accepted {
                     "Accepted"
                 } else {
-                    "NotAllowedByListeners"
+                    reject_reason
                 },
                 if pref.accepted {
                     "Route accepted by parent Gateway"
+                } else if reject_reason == "NoMatchingListenerHostname" {
+                    "Route hostname does not match any listener hostname"
                 } else {
                     "Route not allowed by listener"
                 },
@@ -472,6 +490,7 @@ mod tests {
             allowed_routes: AllowedRoutesState {
                 namespaces_from: "Same".to_string(),
                 namespace_selector: None,
+                kinds: None,
             },
             tls_cert_refs: vec![],
             tls_mode: None,
@@ -1454,6 +1473,248 @@ mod tests {
             vec![HTTPFilterState::UnresolvedExtensionRef]
         );
         assert!(entry.rules[1].backend_refs[1].filters.is_empty());
+    }
+
+    fn key(namespace: &str, name: &str) -> NamespacedName {
+        NamespacedName {
+            namespace: namespace.into(),
+            name: name.into(),
+        }
+    }
+
+    /// Gateway `infra/gw` and its accepted ListenerSet `apps/ls`, with one
+    /// listener each: `gw.test` on port 80 and `ls.test` on 8080.
+    fn listener_set_store() -> Arc<ConfigStore> {
+        let store = make_store();
+        let mut own = make_listener("http", "HTTP", true);
+        own.hostname = Some("gw.test".into());
+        own.allowed_routes.namespaces_from = "All".into();
+        store
+            .gateways
+            .insert(key("infra", "gw"), make_gateway("gw", "infra", vec![own]));
+        let mut listener = make_listener("http", "HTTP", true);
+        listener.hostname = Some("ls.test".into());
+        listener.port = 8080;
+        store.listener_sets.insert(
+            key("apps", "ls"),
+            crate::store::ListenerSetState {
+                name: "ls".into(),
+                namespace: "apps".into(),
+                parent_gateway: key("infra", "gw"),
+                listeners: vec![listener],
+                accepted: true,
+                generation: 1,
+                not_accepted_reason: None,
+                creation_timestamp: 0,
+            },
+        );
+        store
+    }
+
+    fn listener_set_ref(section_name: Option<&str>, port: Option<u16>) -> ParentReference {
+        ParentReference {
+            kind: Some("ListenerSet".into()),
+            namespace: Some("apps".into()),
+            name: "ls".into(),
+            section_name: section_name.map(Into::into),
+            port,
+            ..Default::default()
+        }
+    }
+
+    /// Bind a route for `hostname` in `namespace`; `None` if it is accepted.
+    fn listener_set_rejection(
+        store: &ConfigStore,
+        parent: ParentReference,
+        namespace: &str,
+        hostname: &str,
+    ) -> Option<String> {
+        let route = make_grpc_route(
+            "route",
+            namespace,
+            vec![parent],
+            vec![],
+            vec![hostname.into()],
+        );
+        let parents = bind_grpc_to_parents(&route, namespace, store);
+        let [parent] = parents.as_slice() else {
+            panic!("one parent status, got {parents:?}");
+        };
+        assert_eq!(parent.parent_kind, ParentKind::ListenerSet);
+        assert_eq!(
+            (&*parent.gateway_namespace, &*parent.gateway_name),
+            ("apps", "ls")
+        );
+        assert_eq!(parent.accepted, parent.reject_reason.is_none());
+        parent.reject_reason.clone()
+    }
+
+    #[test]
+    fn grpc_route_binds_to_the_relevant_listeners_of_a_listener_set() {
+        let store = listener_set_store();
+        for (section, port, hostname, expected) in [
+            (None, None, "ls.test", None),
+            (Some("http"), None, "ls.test", None),
+            (None, Some(8080), "ls.test", None),
+            (Some("http"), Some(8080), "ls.test", None),
+            (Some("absent"), None, "ls.test", Some("NoMatchingParent")),
+            // The port and the hostname of the Gateway's own listener.
+            (None, Some(80), "ls.test", Some("NoMatchingParent")),
+            (None, None, "gw.test", Some("NoMatchingListenerHostname")),
+        ] {
+            assert_eq!(
+                listener_set_rejection(&store, listener_set_ref(section, port), "apps", hostname)
+                    .as_deref(),
+                expected,
+                "{section:?} {port:?} {hostname}"
+            );
+        }
+        store
+            .listener_sets
+            .get_mut(&key("apps", "ls"))
+            .unwrap()
+            .listeners[0]
+            .protocol = "TLS".into();
+        assert_eq!(
+            listener_set_rejection(&store, listener_set_ref(None, None), "apps", "ls.test")
+                .as_deref(),
+            Some("NotAllowedByListeners")
+        );
+    }
+
+    /// `Same` is the ListenerSet's namespace, not its Gateway's.
+    #[test]
+    fn listener_set_allowed_routes_are_relative_to_the_listener_set() {
+        let store = listener_set_store();
+        let bind = |from: &str, namespace: &str| {
+            let mut set = store.listener_sets.get_mut(&key("apps", "ls")).unwrap();
+            let allowed = &mut set.listeners[0].allowed_routes;
+            allowed.namespaces_from = from.into();
+            allowed.namespace_selector = (from == "Selector").then(|| {
+                serde_json::from_value(serde_json::json!({ "matchLabels": { "grpc": "yes" } }))
+                    .unwrap()
+            });
+            drop(set);
+            listener_set_rejection(&store, listener_set_ref(None, None), namespace, "ls.test")
+        };
+        let not_allowed = Some("NotAllowedByListeners".to_string());
+        assert_eq!(bind("Same", "apps"), None);
+        assert_eq!(bind("Same", "infra"), not_allowed);
+        assert_eq!(bind("All", "infra"), None);
+        assert_eq!(bind("None", "apps"), not_allowed);
+        assert_eq!(bind("Selector", "other"), not_allowed);
+        store.namespace_labels.insert(
+            "other".into(),
+            [("grpc".to_string(), "yes".to_string())].into(),
+        );
+        assert_eq!(bind("Selector", "other"), None);
+    }
+
+    #[test]
+    fn grpc_route_does_not_bind_to_an_unusable_listener_set() {
+        let store = listener_set_store();
+        for (reason, expected) in [
+            (None, "NotAllowed"),
+            (Some("ListenersNotValid"), "ListenersNotValid"),
+        ] {
+            let mut set = store.listener_sets.get_mut(&key("apps", "ls")).unwrap();
+            set.accepted = false;
+            set.not_accepted_reason = reason.map(Into::into);
+            drop(set);
+            assert_eq!(
+                listener_set_rejection(&store, listener_set_ref(None, None), "apps", "ls.test")
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+
+        store.listener_sets.clear();
+        let route = make_grpc_route(
+            "route",
+            "apps",
+            vec![listener_set_ref(None, None)],
+            vec![],
+            vec![],
+        );
+        reconcile_grpc_route_inner(&route, &store).unwrap();
+        assert!(store.grpc_routes.is_empty(), "no known parent");
+    }
+
+    /// Each parent has its own status entry. A `parentRef` to a Gateway does
+    /// not reach the listeners of its ListenerSets.
+    #[tokio::test]
+    async fn grpc_route_status_has_an_entry_per_gateway_and_listener_set() {
+        use std::sync::Mutex;
+
+        let store = listener_set_store();
+        let object = Arc::new(Mutex::new(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GRPCRoute",
+            "metadata": { "name": "route", "namespace": "apps", "resourceVersion": "1", "generation": 1 },
+            "spec": {
+                "parentRefs": [
+                    { "name": "gw", "namespace": "infra", "sectionName": "ls-only" },
+                    { "kind": "ListenerSet", "name": "ls" },
+                    { "kind": "ListenerSet", "name": "ls", "sectionName": "absent" },
+                ],
+                "hostnames": ["ls.test"],
+                "rules": [{ "backendRefs": [{ "name": "backend", "namespace": "infra", "port": 80 }] }],
+            },
+        })));
+        let patches = Arc::new(Mutex::new(Vec::new()));
+        let ctx = Arc::new(ReconcileContext {
+            store: Arc::clone(&store),
+            client: crate::test_support::recording_status_patch_client(
+                Arc::clone(&object),
+                Arc::clone(&patches),
+            ),
+        });
+        let reconcile = async || {
+            let route: GRPCRoute = serde_json::from_value(object.lock().unwrap().clone()).unwrap();
+            reconcile_grpc_route(Arc::new(route), Arc::clone(&ctx))
+                .await
+                .unwrap();
+            let patches = patches.lock().unwrap();
+            let parents = patches.last().unwrap()["status"]["parents"]
+                .as_array()
+                .unwrap();
+            parents
+                .iter()
+                .map(|p| {
+                    let reason = |i: usize| p["conditions"][i]["reason"].as_str().unwrap();
+                    let kind = p["parentRef"]["kind"].as_str().unwrap_or("Gateway");
+                    [kind, reason(0), reason(1)].map(String::from)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            reconcile().await,
+            [
+                ["Gateway", "NotAllowedByListeners", "RefNotPermitted"],
+                ["ListenerSet", "Accepted", "RefNotPermitted"],
+                ["ListenerSet", "NoMatchingParent", "RefNotPermitted"],
+            ]
+        );
+        store.reference_grants.insert(
+            key("infra", "grant"),
+            ReferenceGrantState {
+                namespace: "infra".into(),
+                from: vec![ReferenceGrantFrom {
+                    group: "gateway.networking.k8s.io".into(),
+                    kind: "GRPCRoute".into(),
+                    namespace: "apps".into(),
+                }],
+                to: vec![ReferenceGrantTo {
+                    group: String::new(),
+                    kind: "Service".into(),
+                    name: Some("backend".into()),
+                }],
+            },
+        );
+        assert_eq!(
+            reconcile().await[1],
+            ["ListenerSet", "Accepted", "ResolvedRefs"]
+        );
     }
 
     #[tokio::test]

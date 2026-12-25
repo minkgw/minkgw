@@ -99,9 +99,10 @@ impl L4Route for UDPRoute {
 // Reconciler functions
 // ---------------------------------------------------------------------------
 
-/// Validate parentRef bindings against Gateway listeners of `protocol`.
+/// Validate parentRef bindings against the Gateway listeners that permit
+/// `route_kind`.
 fn bind_to_parents_l4(
-    protocol: &str,
+    route_kind: RouteKind,
     parent_refs: &[ParentReference],
     route_namespace: &str,
     route_ns_labels: Option<&std::collections::BTreeMap<String, String>>,
@@ -152,7 +153,7 @@ fn bind_to_parents_l4(
             .collect();
 
         let allowed = |l: &&crate::store::ListenerState| {
-            l.protocol == protocol
+            l.admits_kind(route_kind)
                 && namespace_allowed(
                     &l.allowed_routes,
                     route_namespace,
@@ -162,9 +163,6 @@ fn bind_to_parents_l4(
         };
         let (accepted, reject_reason) = if candidates.is_empty() {
             (false, Some("NoMatchingParent".to_string()))
-        } else if !candidates.iter().any(|l| l.protocol == protocol) {
-            // The referenced listener exists but speaks another protocol.
-            (false, Some("NotAllowedByListeners".to_string()))
         } else if !candidates.iter().any(allowed) {
             (false, Some("NotAllowedByListeners".to_string()))
         } else if candidates.iter().any(|l| l.accepted && allowed(l)) {
@@ -210,7 +208,7 @@ pub fn reconcile_l4_route_inner<K: L4Route>(
     // `namespaces.from: Selector`.
     let route_ns_labels = store.cached_namespace_labels(namespace);
     let mut parent_refs = bind_to_parents_l4(
-        K::PROTOCOL,
+        K::ROUTE_KIND,
         route.parent_refs(),
         namespace,
         route_ns_labels.as_ref(),
@@ -463,6 +461,7 @@ mod tests {
             allowed_routes: AllowedRoutesState {
                 namespaces_from: "All".to_string(),
                 namespace_selector: None,
+                kinds: None,
             },
             tls_cert_refs: vec![],
             tls_mode: None,
@@ -532,7 +531,13 @@ mod tests {
         route_ns_labels: Option<&std::collections::BTreeMap<String, String>>,
         store: &ConfigStore,
     ) -> Vec<ParentRefState> {
-        bind_to_parents_l4("TCP", parent_refs, route_namespace, route_ns_labels, store)
+        bind_to_parents_l4(
+            RouteKind::Tcp,
+            parent_refs,
+            route_namespace,
+            route_ns_labels,
+            store,
+        )
     }
 
     // --- bind_to_parents tests ---
@@ -755,7 +760,7 @@ mod tests {
             ),
         );
         let p = bind_to_parents_l4(
-            "UDP",
+            RouteKind::Udp,
             &[ParentReference {
                 name: "gw".into(),
                 section_name: Some("coredns".into()),
@@ -767,7 +772,7 @@ mod tests {
         );
         assert!(p[0].accepted);
         let p = bind_to_parents_l4(
-            "UDP",
+            RouteKind::Udp,
             &[ParentReference {
                 name: "gw".into(),
                 section_name: Some("tls".into()),
@@ -780,7 +785,7 @@ mod tests {
         assert!(!p[0].accepted);
         assert_eq!(p[0].reject_reason.as_deref(), Some("NotAllowedByListeners"));
         let p = bind_to_parents_l4(
-            "UDP",
+            RouteKind::Udp,
             &[ParentReference {
                 name: "gw".into(),
                 section_name: Some("tcp".into()),
@@ -797,7 +802,7 @@ mod tests {
         );
         // Bare parentRef: attaches because a UDP listener exists.
         let p = bind_to_parents_l4(
-            "UDP",
+            RouteKind::Udp,
             &[ParentReference {
                 name: "gw".into(),
                 ..Default::default()

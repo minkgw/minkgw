@@ -1,4 +1,4 @@
-//! The idle deadline and the TLS handshake limit of an L4 session on the paused
+//! The idle deadline, the TLS handshake limit and the backend connect limit of an L4 session on the paused
 //! clock (MIP-0004 §4.4).
 //!
 //! Both ends are scripted. The driver never lets the runtime go idle, so time
@@ -20,6 +20,7 @@ use super::{
     DEFAULT_L4_IDLE_TIMEOUT, copy_bidirectional_idle, end_session, proxy_streams, serve_connection,
     terminate_tls,
 };
+use crate::connect::ConnectLimit;
 use crate::tls::TLS_HANDSHAKE_TIMEOUT;
 
 /// One end of a session, as its peer controls and sees it.
@@ -69,7 +70,7 @@ impl Peer {
     }
 
     /// Accepts everything.
-    fn open() -> Self {
+    pub(crate) fn open() -> Self {
         Self::new(Wire {
             window: usize::MAX,
             finishes: true,
@@ -90,19 +91,19 @@ impl Peer {
         wakers.into_iter().for_each(Waker::wake);
     }
 
-    fn send(&self, bytes: &[u8]) {
+    pub(crate) fn send(&self, bytes: &[u8]) {
         self.update(|wire| wire.inbox.extend(bytes));
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         self.update(|wire| wire.eof = true);
     }
 
-    fn accept(&self, bytes: usize) {
+    pub(crate) fn accept(&self, bytes: usize) {
         self.update(|wire| wire.window = bytes);
     }
 
-    fn received(&self) -> String {
+    pub(crate) fn received(&self) -> String {
         String::from_utf8(self.wire().received.clone()).expect("the tests send text")
     }
 
@@ -269,22 +270,22 @@ impl AsyncWrite for Gated {
 }
 
 /// The paused clock. It fails the test if time moves by itself.
-struct Clock(Instant);
+pub(crate) struct Clock(Instant);
 
 impl Clock {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         Self(Instant::now())
     }
 
     /// Let every task run until it waits. Yielding keeps the runtime busy.
-    async fn settle(&self) {
+    pub(crate) async fn settle(&self) {
         for _ in 0..64 {
             tokio::task::yield_now().await;
         }
         assert_eq!(Instant::now(), self.0, "the clock moved by itself");
     }
 
-    async fn advance(&mut self, by: Duration) {
+    pub(crate) async fn advance(&mut self, by: Duration) {
         tokio::time::advance(by).await;
         self.0 += by;
         self.settle().await;
@@ -295,6 +296,7 @@ async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
     std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
 }
 
+const BACKEND: &str = "10.0.0.1:443";
 const IDLE: Duration = Duration::from_secs(10);
 const MS: Duration = Duration::from_millis(1);
 
@@ -302,7 +304,7 @@ fn secs(secs: u64) -> Duration {
     Duration::from_secs(secs)
 }
 
-type Session = JoinHandle<io::Result<(u64, u64)>>;
+pub(crate) type Session = JoinHandle<io::Result<(u64, u64)>>;
 
 async fn start(client: &Peer, backend: &Peer) -> (Session, Clock) {
     let clock = Clock::start();
@@ -314,7 +316,7 @@ async fn start(client: &Peer, backend: &Peer) -> (Session, Clock) {
 
 /// The session is open one millisecond before `after` has passed and has timed
 /// out right then.
-async fn assert_times_out_after(session: Session, clock: &mut Clock, after: Duration) {
+pub(crate) async fn assert_times_out_after(session: Session, clock: &mut Clock, after: Duration) {
     clock.advance(after - MS).await;
     assert!(!session.is_finished(), "closed before the deadline");
     clock.advance(MS).await;
@@ -560,7 +562,15 @@ async fn terminated() -> Terminated {
     let limit = limited({
         let ended = Arc::clone(&ended);
         async move {
-            let session = terminate_tls(transport, cert, async { Ok(upstream) }, None).await?;
+            let session = terminate_tls(
+                transport,
+                cert,
+                BACKEND,
+                unlimited(),
+                async { Ok(upstream) },
+                None,
+            )
+            .await?;
             let copy = session
                 .as_ref()
                 .map(|&counts| counts)
@@ -696,6 +706,7 @@ async fn assert_handshake_limit(
 fn terminate<C>(
     client: C,
     cert: Arc<rustls::sign::CertifiedKey>,
+    connect_limit: ConnectLimit,
     connect: impl Future<Output = io::Result<ProxyEnd>> + Send + 'static,
     backend_tls: Option<(String, Arc<rustls::ClientConfig>)>,
 ) -> (JoinHandle<Result<(), String>>, Arc<Semaphore>)
@@ -706,7 +717,7 @@ where
     let permit = Arc::clone(&limit).try_acquire_owned().unwrap();
     let session = tokio::spawn(async move {
         let _permit = permit;
-        let ended = terminate_tls(client, cert, connect, backend_tls).await;
+        let ended = terminate_tls(client, cert, BACKEND, connect_limit, connect, backend_tls).await;
         ended.map(|_| ()).map_err(|e| e.to_string())
     });
     (session, limit)
@@ -730,7 +741,7 @@ async fn a_client_that_stops_after_its_client_hello_times_out() {
     let mut clock = Clock::start();
     let (cert, config) = tls_pair();
     let client = Peer::open();
-    let (session, limit) = terminate(client.proxy_end(), cert, never_dialled(), None);
+    let (session, limit) = terminate(client.proxy_end(), cert, unlimited(), never_dialled(), None);
     client.send(&client_hello(config));
     clock.settle().await;
     assert!(
@@ -747,7 +758,7 @@ async fn a_client_that_trickles_its_client_hello_times_out() {
     let mut clock = Clock::start();
     let (cert, config) = tls_pair();
     let client = Peer::open();
-    let (session, limit) = terminate(client.proxy_end(), cert, never_dialled(), None);
+    let (session, limit) = terminate(client.proxy_end(), cert, unlimited(), never_dialled(), None);
     clock.settle().await;
     let hello = client_hello(config);
     let seconds = TLS_HANDSHAKE_TIMEOUT.as_secs() - 1;
@@ -759,20 +770,60 @@ async fn a_client_that_trickles_its_client_hello_times_out() {
     assert!(client.is_released());
 }
 
-/// With a BackendTLSPolicy the proxy is the client of a second handshake.
-#[tokio::test(start_paused = true)]
-async fn a_backend_that_never_answers_the_tls_handshake_times_out() {
-    let mut clock = Clock::start();
+fn unlimited() -> ConnectLimit {
+    ConnectLimit::from_secs(0)
+}
+
+/// With a BackendTLSPolicy the proxy is the client of a second handshake. The
+/// session starts with `connect`, and its backend never answers the ClientHello.
+async fn silent_backend(
+    clock: &Clock,
+    limit: ConnectLimit,
+    connect: Duration,
+) -> (
+    JoinHandle<Result<(), String>>,
+    Arc<Semaphore>,
+    Peer,
+    impl Sized + use<>,
+) {
     let (cert, config) = tls_pair();
     let (far, near) = tokio::io::duplex(1 << 20);
     let backend = Peer::open();
     let upstream = backend.proxy_end();
+    let dial = async move {
+        tokio::time::sleep(connect).await;
+        Ok(upstream)
+    };
     let backend_tls = Some((HOST.to_string(), Arc::clone(&config)));
-    let (session, limit) = terminate(near, cert, async { Ok(upstream) }, backend_tls);
+    let (session, places) = terminate(near, cert, limit, dial, backend_tls);
     let connector = tokio_rustls::TlsConnector::from(config);
-    let _client = connector.connect(server_name(), far).await.unwrap();
+    let client = connector.connect(server_name(), far).await.unwrap();
     clock.settle().await;
+    (session, places, backend, client)
+}
+
+/// The connect and the handshake share the limit.
+#[tokio::test(start_paused = true)]
+async fn a_backend_that_never_answers_the_tls_handshake_times_out() {
+    let mut clock = Clock::start();
+    let limit = ConnectLimit::from_secs(7);
+    let (session, places, backend, _client) = silent_backend(&clock, limit, secs(4)).await;
+    clock.advance(secs(4)).await;
     assert!(!backend.wire().received.is_empty(), "got a ClientHello");
-    assert_handshake_limit(session, &limit, &mut clock, Duration::ZERO).await;
+    clock.advance(secs(3) - MS).await;
+    assert!(!session.is_finished(), "closed before the limit");
+    clock.advance(MS).await;
+    assert!(session.is_finished(), "still open at the limit");
+    assert_eq!(places.available_permits(), 1);
     assert!(backend.is_released());
+    let error = session.await.unwrap().unwrap_err();
+    assert!(error.contains(BACKEND) && error.contains("7s"), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_connect_limit_a_silent_backend_keeps_the_session() {
+    let mut clock = Clock::start();
+    let (session, ..) = silent_backend(&clock, unlimited(), Duration::ZERO).await;
+    clock.advance(secs(86_400)).await;
+    assert!(!session.is_finished());
 }

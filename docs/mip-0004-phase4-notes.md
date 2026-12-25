@@ -410,7 +410,7 @@ Phase 4 is complete. These stay as they are until somebody takes them up:
 
 | Limit | From |
 |---|---|
-| WebSocket connections have no idle timeout. One whose client vanished stays open, and holds the drain until its limit | 4e |
+| WebSocket connections have no idle timeout. One whose client vanished stays open, and holds the drain until its limit. Since [closed](mip-0004-followups-notes.md#websocket-idle-timeout) | 4e |
 | A connection that was accepted but not yet picked up by the HTTP stack when the drain starts is closed without an answer. `preStopSeconds` makes it rare | 4e |
 | A pod with a session that stays open, or with recent UDP clients at the default idle timeout, drains for the full 25 s and exits with status 1 | 4e |
 | The TCP connect and TLS handshake to an HTTP backend have only the timeouts of the route | 4d |

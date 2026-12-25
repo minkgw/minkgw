@@ -13,6 +13,7 @@ use arc_swap::ArcSwap;
 use log::{info, warn};
 
 use crate::choice::Positions;
+use crate::connect::ConnectLimit;
 #[cfg(all(test, not(coverage)))]
 use crate::dp_model::Mutation;
 use crate::drain::Drain;
@@ -71,7 +72,7 @@ fn l4_idle_timeout() -> std::time::Duration {
 const MAX_L4_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 365 * 86_400);
 
 /// The idle deadline that both directions of a session share, on Tokio's clock.
-struct IdleDeadline {
+pub(crate) struct IdleDeadline {
     idle: std::time::Duration,
     start: tokio::time::Instant,
     /// When bytes last moved in either direction, in milliseconds since `start`.
@@ -79,7 +80,7 @@ struct IdleDeadline {
 }
 
 impl IdleDeadline {
-    fn new(idle: std::time::Duration) -> Self {
+    pub(crate) fn new(idle: std::time::Duration) -> Self {
         Self {
             idle: idle.min(MAX_L4_IDLE_TIMEOUT),
             start: tokio::time::Instant::now(),
@@ -87,13 +88,13 @@ impl IdleDeadline {
         }
     }
 
-    fn touch(&self) {
+    pub(crate) fn touch(&self) {
         let now = tokio::time::Instant::now().saturating_duration_since(self.start);
         self.last_activity
             .store(now.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn get(&self) -> tokio::time::Instant {
+    pub(crate) fn get(&self) -> tokio::time::Instant {
         let last = self
             .last_activity
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -103,7 +104,7 @@ impl IdleDeadline {
     /// Run `op` until the session has been idle for too long. `timer` may still
     /// be set to an older deadline: it moves only when it fires, not with every
     /// read and write.
-    async fn bound<T>(
+    pub(crate) async fn bound<T>(
         &self,
         mut timer: std::pin::Pin<&mut tokio::time::Sleep>,
         op: impl Future<Output = std::io::Result<T>>,
@@ -113,7 +114,7 @@ impl IdleDeadline {
         let timed_out = || {
             Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "L4 session idle timeout",
+                "session idle timeout",
             )))
         };
         let mut op = std::pin::pin!(op);
@@ -833,14 +834,17 @@ pub struct Handoffs {
 /// 3. Connect to the backend over TCP, and originate TLS when `backend_tls` is `Some`
 /// 4. Copy bidirectionally between the decrypted downstream stream and the backend
 ///
-/// Each of the two handshakes must finish within `tls::TLS_HANDSHAKE_TIMEOUT`.
+/// The client's handshake must finish within `tls::TLS_HANDSHAKE_TIMEOUT`, and
+/// step 3 as a whole within the [`ConnectLimit`].
 async fn handle_tls_terminate(
     stream: tokio::net::TcpStream,
     cert: Arc<rustls::sign::CertifiedKey>,
     backend_addr: &str,
     backend_tls: Option<(String, Arc<rustls::ClientConfig>)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    end_session(terminate_tls(stream, cert, connect_upstream(backend_addr), backend_tls).await?)
+    let limit = ConnectLimit::from_env();
+    let connect = tokio::net::TcpStream::connect(backend_addr);
+    end_session(terminate_tls(stream, cert, backend_addr, limit, connect, backend_tls).await?)
 }
 
 /// [`handle_tls_terminate`] over any transport. `connect` runs once the client
@@ -849,6 +853,8 @@ async fn handle_tls_terminate(
 async fn terminate_tls<C, U>(
     stream: C,
     cert: Arc<rustls::sign::CertifiedKey>,
+    backend_addr: &str,
+    limit: ConnectLimit,
     connect: impl std::future::Future<Output = std::io::Result<U>>,
     backend_tls: Option<(String, Arc<rustls::ClientConfig>)>,
 ) -> Result<std::io::Result<(u64, u64)>, Box<dyn std::error::Error>>
@@ -879,15 +885,17 @@ where
 
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
     let tls_stream = crate::tls::limit_handshake("client", acceptor.accept(stream)).await?;
-    let upstream_tcp = connect.await?;
     let idle = l4_idle_timeout();
     Ok(match upstream_tls_params {
         Some((server_name, connector)) => {
-            let handshake = connector.connect(server_name, upstream_tcp);
-            let upstream_tls = crate::tls::limit_handshake("backend", handshake).await?;
+            let dial = async { connector.connect(server_name, connect.await?).await };
+            let upstream_tls = limit.run(backend_addr, dial).await?;
             copy_bidirectional_idle(tls_stream, upstream_tls, idle).await
         }
-        None => copy_bidirectional_idle(tls_stream, upstream_tcp, idle).await,
+        None => {
+            let upstream_tcp = limit.run(backend_addr, connect).await?;
+            copy_bidirectional_idle(tls_stream, upstream_tcp, idle).await
+        }
     })
 }
 
@@ -909,35 +917,9 @@ impl rustls::server::ResolvesServerCert for SingleCertResolver {
     }
 }
 
-/// Upper bound on connecting to an L4 backend. A backend endpoint that has just
-/// gone away (pod terminating, node gone) otherwise leaves the client waiting on
-/// the kernel's SYN retries - minutes - with no bytes ever sent, which a TLS
-/// client experiences as a handshake that never completes.
-pub const UPSTREAM_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-pub async fn connect_upstream(addr: &str) -> std::io::Result<tokio::net::TcpStream> {
-    connect_upstream_within(addr, UPSTREAM_CONNECT_TIMEOUT).await
-}
-
-pub async fn connect_upstream_within(
-    addr: &str,
-    timeout: std::time::Duration,
-) -> std::io::Result<tokio::net::TcpStream> {
-    with_connect_timeout(addr, timeout, tokio::net::TcpStream::connect(addr)).await
-}
-
-async fn with_connect_timeout(
-    addr: &str,
-    timeout: std::time::Duration,
-    connect: impl std::future::Future<Output = std::io::Result<tokio::net::TcpStream>>,
-) -> std::io::Result<tokio::net::TcpStream> {
-    match tokio::time::timeout(timeout, connect).await {
-        Ok(result) => result,
-        Err(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("connect to backend {addr} timed out after {timeout:?}"),
-        )),
-    }
+async fn connect_upstream(addr: &str) -> std::io::Result<tokio::net::TcpStream> {
+    let connect = tokio::net::TcpStream::connect(addr);
+    ConnectLimit::from_env().run(addr, connect).await
 }
 
 /// Hand an accepted connection to one of the network stack's services without a loopback
@@ -1480,42 +1462,6 @@ mod tests {
             b"GET / HTTP/1.1\r\n",
             "no bytes consumed before hand-off"
         );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn backend_connect_is_bounded() {
-        let budget = std::time::Duration::from_millis(200);
-        let start = tokio::time::Instant::now();
-        let connect = with_connect_timeout("test", budget, std::future::pending());
-        let err = tokio::time::timeout(budget + std::time::Duration::from_millis(2), connect)
-            .await
-            .expect("the connect deadline must fire")
-            .unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
-        assert!(start.elapsed() >= budget, "deadline fired early");
-    }
-
-    #[tokio::test]
-    async fn backend_connect_preserves_refusal() {
-        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
-        let err = with_connect_timeout(
-            "test",
-            UPSTREAM_CONNECT_TIMEOUT,
-            std::future::ready(Err(refused)),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
-    }
-
-    #[tokio::test]
-    async fn backend_connect_reaches_a_local_listener() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let stream = connect_upstream_within(&addr.to_string(), UPSTREAM_CONNECT_TIMEOUT)
-            .await
-            .unwrap();
-        assert_eq!(stream.peer_addr().unwrap(), addr);
     }
 
     #[tokio::test]
@@ -3384,6 +3330,75 @@ mod tests {
                 .map_err(|e| e.to_string())
         });
         (front_addr, task)
+    }
+
+    /// Every kind of L4 connection gives up after the default limit when its
+    /// backend does not answer the connect.
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_backend_ends_every_kind_of_l4_connection() {
+        use tokio::io::AsyncWriteExt;
+
+        const NAME: &str = "stuck.example.com";
+        let backend = crate::connect::tests::Unreachable::start();
+        let (ca, _, cert, key) = mint_ca_and_leaf(&[NAME], &[]);
+        let cert = Arc::new(crate::tls::load_certified_key_from_pem(&cert, &key).unwrap());
+        for mode in [None, Some(TlsMode::Passthrough), Some(TlsMode::Terminate)] {
+            let case = format!("{mode:?}");
+            let terminate = matches!(mode, Some(TlsMode::Terminate));
+            let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = front.local_addr().unwrap();
+            let mut cfg = L4Config::default();
+            cfg.namespaced_lbs.insert(
+                (Arc::from("default"), Arc::from("svc"), 8080),
+                Arc::new(crate::pool::Pool::new([backend.addr])),
+            );
+            match mode {
+                Some(tls_mode) => {
+                    let target = TlsBackendTarget::new("default", "svc", 8080);
+                    cfg.tls_ports.insert(addr.port());
+                    cfg.tls_listeners.push(TlsPassthroughListener {
+                        hostname: NAME.into(),
+                        routes: HashMap::from([(NAME.into(), target)]),
+                        tls_mode,
+                        cert: terminate.then(|| Arc::clone(&cert)),
+                        listener_port: addr.port(),
+                    });
+                }
+                None => {
+                    let target = L4Backend {
+                        namespace: "default".into(),
+                        service: "svc".into(),
+                        port: 8080,
+                        weight: 1,
+                    };
+                    let target = L4RouteTarget::new(Default::default(), vec![target]);
+                    cfg.tcp_proxy.insert(addr.port(), Arc::new(target));
+                }
+            }
+            let slot: L4ConfigSlot = Arc::new(ArcSwap::from_pointee(cfg));
+            let handoffs = Handoffs {
+                http: tokio::sync::mpsc::channel(1).0,
+                https: tokio::sync::mpsc::channel(1).0,
+            };
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            client.write_all(&build_client_hello(NAME)).await.unwrap();
+            let (mut accepted, mut peer) = front.accept().await.unwrap();
+            if terminate {
+                // This one needs a client that completes its handshake.
+                drop(client);
+                tokio::spawn({
+                    let ca = ca.clone();
+                    async move { tls_roundtrip(addr, NAME, &ca, b"ping").await }
+                });
+                (accepted, peer) = front.accept().await.unwrap();
+            }
+            let start = tokio::time::Instant::now();
+            let lbs = ServiceLbMap::default();
+            let served = handle_l4_connection(accepted, peer, addr.port(), &slot, &lbs, &handoffs);
+            let error = served.await.unwrap_err().to_string();
+            assert_eq!(start.elapsed().as_secs(), 10, "{case}");
+            assert!(error.contains(&backend.addr.to_string()), "{case}: {error}");
+        }
     }
 
     #[tokio::test]

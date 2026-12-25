@@ -21,6 +21,8 @@ pub mod registry;
 #[cfg(test)]
 mod reserved_port_tests;
 pub mod rollout;
+#[cfg(test)]
+mod route_admission_tests;
 pub mod shutdown;
 pub mod status;
 pub mod store;

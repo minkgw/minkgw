@@ -860,6 +860,31 @@ mod tests {
     }
 
     #[test]
+    fn grpc_routes_follow_their_listener_sets() {
+        let route = |name: &str, parent: ParentReference| {
+            Arc::new(GRPCRoute {
+                metadata: meta("apps", name),
+                spec: crate::gateway_types::GRPCRouteSpec {
+                    hostnames: vec![],
+                    parent_refs: vec![parent],
+                    rules: vec![],
+                },
+                status: None,
+            })
+        };
+        let routes = vec![
+            route("a", parent("ls", Some("infra"), Some("ListenerSet"))),
+            route("b", parent("ls", None, Some("ListenerSet"))),
+            route("c", parent("ls", Some("infra"), None)),
+        ];
+        let event = Event::ListenerSet {
+            key: nn("infra", "ls"),
+            parent: nn("infra", "gw"),
+        };
+        assert_eq!(names(routes_for(&event, &routes)), ["apps/a"]);
+    }
+
+    #[test]
     fn routes_follow_backend_services_grants_and_their_namespace() {
         let routes = vec![
             route("apps", "same-ns", vec![], vec![backend("svc", None)]),

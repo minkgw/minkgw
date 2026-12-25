@@ -37,10 +37,12 @@ use std::sync::Arc;
 /// For each parentRef, checks:
 /// - Gateway exists in store
 /// - sectionName matches a listener (if specified)
-/// - Listener protocol accepts HTTPRoute (HTTP or HTTPS)
+/// - Listener is accepted, and its protocol and `allowedRoutes.kinds` permit
+///   `route_kind` (HTTPRoute or GRPCRoute)
 /// - Route namespace is allowed by listener's allowedRoutes
 /// - Route hostnames are compatible with listener hostname
 pub(crate) fn bind_to_parents(
+    route_kind: RouteKind,
     parent_refs: &[ParentReference],
     route_namespace: &str,
     route_ns_labels: Option<&std::collections::BTreeMap<String, String>>,
@@ -204,7 +206,7 @@ pub(crate) fn bind_to_parents(
         }
 
         let mut accepted = false;
-        let mut has_protocol_match = false;
+        let mut has_kind_match = false;
         let mut has_hostname_match = false;
         for listener in &listeners_to_check {
             // Port filter: if parentRef specifies a port, skip non-matching listeners
@@ -214,17 +216,21 @@ pub(crate) fn bind_to_parents(
                 continue;
             }
 
-            // Protocol check: HTTPRoute binds to HTTP or HTTPS listeners only
-            if listener.protocol != "HTTP" && listener.protocol != "HTTPS" {
+            if !listener.admits_kind(route_kind) {
                 continue;
             }
-            has_protocol_match = true;
+            has_kind_match = true;
 
             // Hostname compatibility
             if !hostnames_compatible(&listener.hostname, route_hostnames) {
                 continue;
             }
             has_hostname_match = true;
+
+            // It lost a conflict, for example, and serves no routes.
+            if !listener.accepted {
+                continue;
+            }
 
             // AllowedRoutes namespace check
             if !namespace_allowed(
@@ -242,7 +248,7 @@ pub(crate) fn bind_to_parents(
 
         // Determine rejection reason for status
         let reject_reason = if !accepted {
-            if has_protocol_match && !has_hostname_match {
+            if has_kind_match && !has_hostname_match {
                 "NoMatchingListenerHostname"
             } else {
                 "NotAllowedByListeners"
@@ -902,6 +908,7 @@ pub async fn reconcile_http_route(
 
     // Validate parentRef bindings
     let mut parent_refs = bind_to_parents(
+        RouteKind::Http,
         &route.spec.parent_refs,
         namespace,
         route_ns_labels.as_ref(),
@@ -1283,6 +1290,7 @@ mod tests {
             allowed_routes: AllowedRoutesState {
                 namespaces_from: namespaces_from.to_string(),
                 namespace_selector: None,
+                kinds: None,
             },
             tls_cert_refs: vec![],
             tls_mode: None,
@@ -1336,7 +1344,7 @@ mod tests {
         store.gateways.insert(key, gw);
 
         let refs = vec![make_parent_ref("my-gw", None, None)];
-        let result = bind_to_parents(&refs, "default", None, &[], &store);
+        let result = bind_to_parents(RouteKind::Http, &refs, "default", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(result[0].accepted);
@@ -1354,7 +1362,7 @@ mod tests {
         store.gateways.insert(key, gw);
 
         let refs = vec![make_parent_ref("my-gw", Some("infra"), None)];
-        let result = bind_to_parents(&refs, "app-ns", None, &[], &store);
+        let result = bind_to_parents(RouteKind::Http, &refs, "app-ns", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -1377,7 +1385,7 @@ mod tests {
         store.gateways.insert(key, gw);
 
         let refs = vec![make_parent_ref("my-gw", None, Some("https"))];
-        let result = bind_to_parents(&refs, "default", None, &[], &store);
+        let result = bind_to_parents(RouteKind::Http, &refs, "default", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(result[0].accepted);
@@ -1395,7 +1403,7 @@ mod tests {
         store.gateways.insert(key, gw);
 
         let refs = vec![make_parent_ref("my-gw", None, Some("nonexistent"))];
-        let result = bind_to_parents(&refs, "default", None, &[], &store);
+        let result = bind_to_parents(RouteKind::Http, &refs, "default", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -1409,7 +1417,7 @@ mod tests {
         let store = ConfigStore::new();
 
         let refs = vec![make_parent_ref("missing-gw", None, None)];
-        let result = bind_to_parents(&refs, "default", None, &[], &store);
+        let result = bind_to_parents(RouteKind::Http, &refs, "default", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(!result[0].accepted);
@@ -1426,7 +1434,7 @@ mod tests {
         store.gateways.insert(key, gw);
 
         let refs = vec![make_parent_ref("my-gw", Some("infra"), None)];
-        let result = bind_to_parents(&refs, "other-ns", None, &[], &store);
+        let result = bind_to_parents(RouteKind::Http, &refs, "other-ns", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -1446,7 +1454,7 @@ mod tests {
         store.gateways.insert(key, gw);
 
         let refs = vec![make_parent_ref("tcp-gw", None, None)];
-        let result = bind_to_parents(&refs, "default", None, &[], &store);
+        let result = bind_to_parents(RouteKind::Http, &refs, "default", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -3131,7 +3139,14 @@ mod tests {
             section_name: None,
             port: None,
         }];
-        let result = bind_to_parents(&refs, "gateway-conformance-web-backend", None, &[], &store);
+        let result = bind_to_parents(
+            RouteKind::Http,
+            &refs,
+            "gateway-conformance-web-backend",
+            None,
+            &[],
+            &store,
+        );
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -3177,7 +3192,14 @@ mod tests {
             section_name: Some("http1".to_string()), // doesn't match "http"
             port: None,
         }];
-        let result = bind_to_parents(&refs, "gateway-conformance-infra", None, &[], &store);
+        let result = bind_to_parents(
+            RouteKind::Http,
+            &refs,
+            "gateway-conformance-infra",
+            None,
+            &[],
+            &store,
+        );
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -3214,7 +3236,14 @@ mod tests {
             None,
             Some(81),
         )];
-        let result = bind_to_parents(&refs, "gateway-conformance-infra", None, &[], &store);
+        let result = bind_to_parents(
+            RouteKind::Http,
+            &refs,
+            "gateway-conformance-infra",
+            None,
+            &[],
+            &store,
+        );
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -3252,7 +3281,14 @@ mod tests {
             section_name: None,
             port: None,
         }];
-        let result = bind_to_parents(&refs, "gateway-conformance-infra", None, &[], &store);
+        let result = bind_to_parents(
+            RouteKind::Http,
+            &refs,
+            "gateway-conformance-infra",
+            None,
+            &[],
+            &store,
+        );
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -4107,7 +4143,14 @@ mod tests {
             None,
             Some(81), // mismatched port
         )];
-        let result = bind_to_parents(&refs, "gateway-conformance-infra", None, &[], &store);
+        let result = bind_to_parents(
+            RouteKind::Http,
+            &refs,
+            "gateway-conformance-infra",
+            None,
+            &[],
+            &store,
+        );
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -4139,7 +4182,14 @@ mod tests {
             None,
             Some(80), // matching port
         )];
-        let result = bind_to_parents(&refs, "gateway-conformance-infra", None, &[], &store);
+        let result = bind_to_parents(
+            RouteKind::Http,
+            &refs,
+            "gateway-conformance-infra",
+            None,
+            &[],
+            &store,
+        );
 
         assert_eq!(result.len(), 1);
         assert!(
@@ -4169,7 +4219,7 @@ mod tests {
             None,
             Some(443),
         )];
-        let result = bind_to_parents(&refs, "default", None, &[], &store);
+        let result = bind_to_parents(RouteKind::Http, &refs, "default", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(result[0].accepted);
@@ -4196,7 +4246,7 @@ mod tests {
             None,
             None, // no port filter
         )];
-        let result = bind_to_parents(&refs, "default", None, &[], &store);
+        let result = bind_to_parents(RouteKind::Http, &refs, "default", None, &[], &store);
 
         assert_eq!(result.len(), 1);
         assert!(
