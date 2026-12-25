@@ -25,6 +25,7 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 
 use crate::choice::{Choices, WorkerChoices};
+use crate::connect::ConnectLimit;
 #[cfg(all(test, not(coverage)))]
 use crate::dp_model::Mutation;
 use crate::metrics::ProxyMetrics;
@@ -72,7 +73,7 @@ impl Slots {
 
 /// Bound on connecting (with TLS and the request head), on writing each part
 /// of the body, on waiting for the client's next part, and on waiting for the
-/// response.
+/// response. A shorter [`ConnectLimit`] bounds connecting further.
 const STEP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How far a mirror may fall behind a streamed body. It has to cover what the
 /// primary takes while the mirror still connects.
@@ -83,6 +84,7 @@ const PART_OVERHEAD: usize = 128;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
+    pub(crate) connect: ConnectLimit,
     pub(crate) step: Duration,
     pub(crate) queued_bytes: usize,
 }
@@ -108,6 +110,13 @@ pub(crate) enum Failure {
 }
 
 impl Failure {
+    fn connect(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::TimedOut => Self::Timeout,
+            _ => Self::Connect(error),
+        }
+    }
+
     fn reason(&self) -> &'static str {
         match self {
             Self::InvalidTls(_) => "invalid_tls",
@@ -246,6 +255,7 @@ pub fn select_mirrors_with_choices<H: RequestHeaders + ?Sized>(
                 has_length: headers.contains("content-length"),
                 trailer: headers.get("trailer").map(<[u8]>::to_vec),
                 limits: Limits {
+                    connect: ConnectLimit::from_env(),
                     step: STEP_TIMEOUT,
                     queued_bytes: MAX_QUEUED_BYTES,
                 },
@@ -504,7 +514,7 @@ impl Mirror {
             Failure::Busy.record(&self.service, failures);
             return None;
         };
-        let addr = self.addr;
+        let (addr, limit) = (self.addr, self.limits.connect);
         let tcp = async move {
             let tcp = tokio::net::TcpStream::connect(addr).await?;
             tcp.set_nodelay(true)?;
@@ -513,9 +523,9 @@ impl Mirror {
         Some(match self.tls.clone() {
             Some((name, connector)) => {
                 let tls = async move { connector.connect(name, tcp.await?).await };
-                self.start(framing, tls, slot, failures)
+                self.start(framing, limit.run(addr, tls), slot, failures)
             }
-            None => self.start(framing, tcp, slot, failures),
+            None => self.start(framing, limit.run(addr, tcp), slot, failures),
         })
     }
 
@@ -593,7 +603,7 @@ async fn send<S: AsyncRead + AsyncWrite>(
     step: Duration,
 ) -> Result<(), Failure> {
     let (mut reader, mut writer) = within(step, async {
-        let (reader, mut writer) = tokio::io::split(connect.await.map_err(Failure::Connect)?);
+        let (reader, mut writer) = tokio::io::split(connect.await.map_err(Failure::connect)?);
         writer.write_all(head).await.map_err(Failure::Write)?;
         writer.flush().await.map_err(Failure::Write)?;
         Ok((reader, BufWriter::new(writer)))
@@ -722,6 +732,7 @@ mod tests {
             has_length: false,
             trailer: None,
             limits: Limits {
+                connect: ConnectLimit::from_secs(0),
                 step: Duration::from_millis(100),
                 queued_bytes: MAX_QUEUED_BYTES,
             },
@@ -812,6 +823,26 @@ mod tests {
         assert!(slots.take(true).is_some() && slots.take(false).is_some());
         assert_eq!(slots.all.available_permits(), 4);
         assert_eq!(slots.streaming.available_permits(), 2);
+    }
+
+    /// The connect limit applies if it is shorter than that of a step.
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_target_ends_its_mirror_at_the_shorter_limit() {
+        let target = crate::connect::tests::Unreachable::start();
+        for (connect, step, seconds) in [(2, 5, 2), (10, 5, 5), (0, 5, 5)] {
+            let mut mirror = mirror_to(target.addr);
+            mirror.service = Arc::from("mirror-unreachable");
+            mirror.limits.connect = ConnectLimit::from_secs(connect);
+            mirror.limits.step = Duration::from_secs(step);
+            let total = &shared_metrics().mirror_failures_total;
+            let timeouts = total.with_label_values(&["mirror-unreachable", "timeout"]);
+            let before = timeouts.get();
+            let start = tokio::time::Instant::now();
+            let mut feed = mirror_stream(&[mirror], Some(0), shared_metrics());
+            feed.targets.remove(0).task.await.unwrap();
+            assert_eq!(start.elapsed().as_secs(), seconds, "limit {connect}");
+            assert_eq!(timeouts.get(), before + 1, "limit {connect}");
+        }
     }
 
     /// An open target and a client that pauses its upload for ever.

@@ -45,6 +45,7 @@ use tokio::time::Instant;
 
 #[cfg(all(test, not(coverage)))]
 use super::dp_model::Mutation;
+use minkgw_dataplane_core::connect::ConnectLimit;
 use minkgw_dataplane_core::h2::{UPSTREAM_H2_CONNECTION_WINDOW, UPSTREAM_H2_STREAM_WINDOW};
 
 #[cfg(all(test, not(coverage)))]
@@ -638,6 +639,7 @@ type Dialer = TlsConnector<TcpConnector<NoDelayConnector>>;
 
 pub struct Upstream {
     dialer: Dialer,
+    connect_limit: ConnectLimit,
     exec: Executor,
     pool: Arc<Pool>,
     /// Multiplexed HTTP/2 connections per target, used round-robin. A full
@@ -663,6 +665,7 @@ impl Upstream {
         });
         Self {
             dialer,
+            connect_limit: ConnectLimit::from_env(),
             exec,
             pool,
             h2,
@@ -670,7 +673,8 @@ impl Upstream {
         }
     }
 
-    /// Dial `target` and complete the handshake for the target's protocol.
+    /// Dial `target` and complete the handshake for the target's protocol, all
+    /// within the [`ConnectLimit`].
     async fn connect(&self, req: &Request, target: UpstreamTarget) -> Result<Arc<Conn>, BoxError> {
         // The TLS connector reads its per-request parameters (server name,
         // trust anchors, client identity, verifier) from the connect request's
@@ -691,8 +695,12 @@ impl Upstream {
                     Protocol::HTTP
                 });
         self.pool.event("dial");
-        let EstablishedClientConnection { conn: io, .. } = self.dialer.connect(connect_req).await?;
-        handshake(io, target.h2, &self.exec, &self.pool.events).await
+        let dial = async {
+            let EstablishedClientConnection { conn: io, .. } =
+                self.dialer.connect(connect_req).await?;
+            handshake(io, target.h2, &self.exec, &self.pool.events).await
+        };
+        self.connect_limit.run(target.addr, dial).await
     }
 
     /// The next connection of `target`'s full HTTP/2 set. None while the set
@@ -832,6 +840,13 @@ mod tests {
     }
 
     impl Upstream {
+        pub(in super::super) fn with_connect_limit(self, connect_limit: ConnectLimit) -> Self {
+            Self {
+                connect_limit,
+                ..self
+            }
+        }
+
         /// Put an open HTTP/1 connection over `io` into the pool, so that a
         /// request to `addr` needs no socket.
         pub(in super::super) async fn add_idle(&self, addr: SocketAddr, io: DuplexStream) {

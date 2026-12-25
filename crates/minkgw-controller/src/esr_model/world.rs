@@ -519,6 +519,7 @@ impl World {
             kinds: vec![
                 Kind::Gateway,
                 Kind::ListenerSet,
+                Kind::TlsRoute,
                 Kind::ReferenceGrant,
                 Kind::Secret,
             ],
@@ -825,6 +826,23 @@ pub(crate) fn https_listener_set_object(
             }]
         }
     })
+}
+
+/// TLSRoute `tr` for `hostname` on ListenerSet `name`, all in `namespace`.
+pub(crate) fn listener_set_tls_route_object(namespace: &str, name: &str, hostname: &str) -> Value {
+    json!({
+        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "TLSRoute",
+        "metadata": {"name": "tr", "namespace": namespace, "generation": 1},
+        "spec": {
+            "parentRefs": [{"kind": "ListenerSet", "name": name}],
+            "hostnames": [hostname],
+            "rules": [{"backendRefs": [{"name": "tcp", "port": 9000}]}]
+        }
+    })
+}
+
+pub(crate) fn tls_route_key(namespace: &str) -> ObjKey {
+    ("tlsroutes".into(), namespace.into(), "tr".into())
 }
 
 pub(crate) fn in_namespace(mut object: Value, namespace: &str) -> Value {

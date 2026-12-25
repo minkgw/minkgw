@@ -41,7 +41,8 @@ report, less than one tick of 10 s. A lost report now ends the search as
 Checks of §4.2 that Phase 2 had left out. They found no bug:
 
 - `a_tls_route_does_not_bind_to_a_healthy_listener_set` records that a TLSRoute
-  cannot attach to a ListenerSet. Support for it must replace this test (§8).
+  cannot attach to a ListenerSet. It was replaced when support landed
+  ([notes](mip-0004-followups-notes.md#tlsroute-parents-on-listenersets)).
 - ListenerSet component checks for TLS listeners in `Terminate` mode: the Secret
   event tests in `esr_model/scenarios.rs` now also run with protocol `TLS`. They
   build the route entries with the compiler's `compile_tls_route_entry`, extracted

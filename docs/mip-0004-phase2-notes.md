@@ -76,4 +76,5 @@ Process rules (branches, reviews, toolchain) are in the Phase 1 notes.
 - The startup model identifies an installed config by its route, L4 ports and
   HTTPS ports. Handshakes and requests are covered by the tests of 2c and 2f,
   not by the model.
-- TLSRoute parents on ListenerSets are still unsupported (§8).
+- TLSRoute parents on ListenerSets came later
+  ([notes](mip-0004-followups-notes.md#tlsroute-parents-on-listenersets)).

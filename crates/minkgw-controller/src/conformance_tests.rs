@@ -6132,6 +6132,89 @@ mod tests {
         );
     }
 
+    /// Upstream has no test for it: a `TLSRoute` per parent, on a Gateway and two
+    /// ListenerSets whose listeners share the port and the name. The SNI mux must
+    /// send each hostname to the route of its own parent. The Gateway's
+    /// `parentRef` does not reach the ListenerSets' listeners.
+    #[test]
+    fn conformance_listener_set_tls_routing() {
+        use minkgw_dataplane_core::config_receiver::build_l4_config_from_proto;
+        use minkgw_dataplane_core::l4_proxy::{MuxDecision, sni_mux_decision_for_port};
+
+        let store = ConfigStore::new();
+        let key = |name: &str| NamespacedName {
+            namespace: "infra".to_string(),
+            name: name.to_string(),
+        };
+        let listener = |hostname: &str| ListenerState {
+            protocol: "TLS".to_string(),
+            tls_mode: Some("Passthrough".to_string()),
+            ..make_http_listener("tls", 443, Some(hostname))
+        };
+        store.gateways.insert(
+            key("gw"),
+            GatewayState {
+                name: "gw".to_string(),
+                namespace: "infra".to_string(),
+                listeners: vec![listener("*.gw.com")],
+                generation: 1,
+                ..Default::default()
+            },
+        );
+        for (name, hostname) in [("ls-1", "one.com"), ("ls-2", "two.com")] {
+            insert_listener_set(&store, "infra", name, "infra", "gw", &[]);
+            let mut set = store.listener_sets.get_mut(&key(name)).unwrap();
+            set.listeners = vec![listener(hostname)];
+        }
+        for (name, kind, parent, hostname) in [
+            ("on-gw", ParentKind::Gateway, "gw", "a.gw.com"),
+            ("on-ls-1", ParentKind::ListenerSet, "ls-1", "one.com"),
+            ("on-ls-2", ParentKind::ListenerSet, "ls-2", "two.com"),
+        ] {
+            store.tls_routes.insert(
+                key(name),
+                TLSRouteState {
+                    namespace: "infra".to_string(),
+                    hostnames: vec![hostname.to_string()],
+                    parent_refs: vec![ParentRefState {
+                        parent_kind: kind,
+                        gateway_namespace: "infra".to_string(),
+                        gateway_name: parent.to_string(),
+                        section_name: Some("tls".to_string()),
+                        port: None,
+                        accepted: true,
+                        resolved_refs: true,
+                        reject_reason: None,
+                    }],
+                    backend_refs: vec![BackendRefState {
+                        namespace: "infra".to_string(),
+                        name: name.to_string(),
+                        port: 443,
+                        weight: 1,
+                        filters: vec![],
+                    }],
+                    generation: 1,
+                    creation_timestamp: None,
+                    resolved_reason: "ResolvedRefs".to_string(),
+                },
+            );
+        }
+        let slice = crate::compiler::scope_config(&compile_config(&store), "infra", "gw");
+        let l4 = build_l4_config_from_proto(&slice);
+        let backend = |sni: &str| match sni_mux_decision_for_port(&l4, Some(sni), 443) {
+            MuxDecision::Passthrough { service, .. } => Some(service),
+            // No route on the listener, or no TLS listener for the name.
+            MuxDecision::Reject | MuxDecision::Terminate => None,
+            other => panic!("{sni}: {other:?}"),
+        };
+        assert_eq!(backend("a.gw.com").as_deref(), Some("on-gw"));
+        assert_eq!(backend("one.com").as_deref(), Some("on-ls-1"));
+        assert_eq!(backend("two.com").as_deref(), Some("on-ls-2"));
+        // On the Gateway's listener, but no route names it.
+        assert_eq!(backend("b.gw.com"), None);
+        assert_eq!(backend("three.com"), None);
+    }
+
     /// Upstream has no test for it: a `GRPCRoute` per parent, reconciled and
     /// compiled for a Gateway and two ListenerSets that share a port. The second
     /// set also claims a hostname of the Gateway and one of the first set, and

@@ -85,6 +85,12 @@ spec:
               {{- else }}
               value: {{ include "minkgw.wholeNumber" (list "dataplane.drainSeconds" .Values.dataplane.drainSeconds 0) | quote }}
               {{- end }}
+            - name: MINKGW_DATAPLANE_BACKEND_CONNECT_TIMEOUT_SECONDS
+              {{- if kindIs "invalid" .Values.dataplane.backendConnectTimeoutSeconds }}
+              value: "10"
+              {{- else }}
+              value: {{ include "minkgw.wholeNumber" (list "dataplane.backendConnectTimeoutSeconds" .Values.dataplane.backendConnectTimeoutSeconds 0) | quote }}
+              {{- end }}
             - name: MINKGW_DATAPLANE_WEBSOCKET_IDLE_TIMEOUT_SECONDS
               {{- if kindIs "invalid" .Values.dataplane.websocketIdleTimeoutSeconds }}
               value: "3600"

@@ -3,6 +3,8 @@
 
 mod client;
 #[cfg(test)]
+mod connect_timeout_tests;
+#[cfg(test)]
 mod deadline_tests;
 #[cfg(all(test, not(coverage)))]
 mod dp_model;
