@@ -44,6 +44,7 @@ fn listener(name: &str, port: u16, protocol: &str) -> ListenerState {
         allowed_routes: AllowedRoutesState {
             namespaces_from: "Same".into(),
             namespace_selector: None,
+            kinds: None,
         },
         tls_cert_refs: if protocol == "HTTPS" {
             vec![("default".into(), "cert".into())]

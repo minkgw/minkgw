@@ -108,9 +108,9 @@ fn bind_grpc_to_parents(
 
         let kind = pref.kind.as_deref().unwrap_or("Gateway");
         if kind == "ListenerSet" {
-            // The listeners that take GRPCRoutes are those that take HTTPRoutes.
             let route_ns_labels = store.cached_namespace_labels(route_namespace);
             results.extend(bind_to_parents(
+                RouteKind::Grpc,
                 std::slice::from_ref(pref),
                 route_namespace,
                 route_ns_labels.as_ref(),
@@ -137,9 +137,8 @@ fn bind_grpc_to_parents(
             Some(gw) => {
                 // Find matching listeners (HTTP or HTTPS for gRPC over HTTP/2)
                 gw.listeners.iter().any(|l| {
-                    let proto_ok = l.protocol == "HTTP" || l.protocol == "HTTPS";
                     let section_ok = section_name.map(|sn| sn == l.name).unwrap_or(true);
-                    proto_ok && section_ok && l.accepted
+                    l.admits_kind(RouteKind::Grpc) && section_ok && l.accepted
                 })
             }
             None => false,
@@ -491,6 +490,7 @@ mod tests {
             allowed_routes: AllowedRoutesState {
                 namespaces_from: "Same".to_string(),
                 namespace_selector: None,
+                kinds: None,
             },
             tls_cert_refs: vec![],
             tls_mode: None,
