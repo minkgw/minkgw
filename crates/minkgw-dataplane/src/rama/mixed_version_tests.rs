@@ -495,7 +495,7 @@ async fn this_receiver_pairs_with_this_controller_only() {
             assert!(!recorded());
             let installed = state.frontend_tls.config_for_port(trace.port).unwrap();
             // Not any strict verifier, but the config built to reject everyone.
-            let built = reject_all_observer::configs_for_port(trace.port);
+            let built = reject_all_observer::take_configs(trace.port);
             assert_eq!(built.len(), 1, "configs that reject every client");
             assert!(Arc::ptr_eq(&built[0], &installed));
             for authenticated in order {
