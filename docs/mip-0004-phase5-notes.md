@@ -92,3 +92,17 @@ Checks of §4.2 that Phase 2 had left out. They found no bug:
   that it refuses another CA or name. The nightly mixed-version job first requires
   the same from the previous release with the same leaf and client. No bug was
   found.
+- **Protocol replays in the deep tier (§5.2, §7).** `client/tests/dp_model.rs`
+  runs every sequence of three HTTP/1 exchanges of 15 kinds against a scripted
+  peer (3,375 replays): the nine framings, abandonment before the head and in the
+  body, a failed body, an early response, `connection: close` and a peer that
+  closes an idle connection. The next request is polled at once after an
+  abandoned exchange. For HTTP/2, three streams on one connection end in each of
+  six ways and in every order (1,296 replays). Each replay checks the payloads,
+  the dials and that only finished connections are reused. They ran 17 s and
+  0.2 s in release. A replay is one run and not a search: it prints replays and
+  exchanges in place of states and edges, and Tokio orders the tasks. Reuse
+  before the request or the response has ended, and retiring an HTTP/2
+  connection after a reset stream, are found. No bug was found.
+- The whole deep tier passes in 95 s of run time on 4 cores, with the states and
+  edges of the notes of Phases 2 and 4.

@@ -783,6 +783,9 @@ mod tests {
     use tokio::io::{DuplexStream, ReadBuf};
     use tokio::sync::mpsc::UnboundedReceiver;
 
+    #[cfg(not(coverage))]
+    mod dp_model;
+
     /// A duplex stream with extensions: what the handshakes need from IO.
     struct TestIo(DuplexStream, Extensions);
 
@@ -1858,33 +1861,103 @@ mod tests {
         limit.await.unwrap_or_else(|_| panic!("{what} in time"))
     }
 
-    /// Two requests share one connection. However the first one ends, the peer
-    /// sees only its stream reset, the second gets its whole response, and the
-    /// connection serves another request.
-    #[tokio::test]
-    async fn one_stream_that_ends_early_leaves_its_connection_and_sibling_alone() {
-        use rama::http::body::util::BodyExt;
-        #[derive(Clone, Copy, Debug, PartialEq)]
-        enum Ends {
-            CancelledBeforeHeaders,
-            CancelledDuringUpload,
-            CancelledDuringDownload,
-            ResetByPeer,
-            UploadFailed,
+    /// How an HTTP/2 exchange ends.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Ends {
+        Complete,
+        CancelledBeforeHeaders,
+        CancelledDuringUpload,
+        CancelledDuringDownload,
+        ResetByPeer,
+        UploadFailed,
+    }
+
+    impl Ends {
+        const EARLY: [Self; 5] = [
+            Self::CancelledBeforeHeaders,
+            Self::CancelledDuringUpload,
+            Self::CancelledDuringDownload,
+            Self::ResetByPeer,
+            Self::UploadFailed,
+        ];
+    }
+
+    /// A request that the peer has seen and not answered.
+    struct Open {
+        ends: Ends,
+        sent: tokio::task::JoinHandle<Result<Response, BoxError>>,
+        upload: h2::RecvStream,
+        reply: h2::server::SendResponse<Bytes>,
+        /// Lets the upload fail.
+        fail: tokio::sync::oneshot::Sender<()>,
+    }
+
+    impl Open {
+        async fn end(mut self) {
+            use rama::http::body::util::BodyExt;
+            let ends = self.ends;
+            let ok = Response::builder().status(200).body(()).unwrap();
+            let mut reason = h2::Reason::CANCEL;
+            match ends {
+                Ends::Complete => {
+                    let id = u32::from(self.reply.stream_id());
+                    let mut stream = self.reply.send_response(ok, false).unwrap();
+                    stream.send_data("whole ".into(), false).unwrap();
+                    stream.send_data(id.to_string().into(), true).unwrap();
+                    let whole = soon("the head", self.sent).await.unwrap().unwrap();
+                    let body = soon("the body", whole.into_body().collect()).await;
+                    assert_eq!(body.unwrap().to_bytes(), format!("whole {id}"));
+                    return;
+                }
+                Ends::CancelledBeforeHeaders | Ends::CancelledDuringUpload => {
+                    if ends == Ends::CancelledDuringUpload {
+                        let part = soon("the upload", self.upload.data()).await;
+                        assert_eq!(part.unwrap().unwrap(), "part");
+                        assert!(!self.upload.is_end_stream(), "the upload goes on");
+                    }
+                    self.sent.abort();
+                    assert!(self.sent.await.unwrap_err().is_cancelled());
+                }
+                Ends::CancelledDuringDownload => {
+                    let mut stream = self.reply.send_response(ok, false).unwrap();
+                    stream.send_data("part".into(), false).unwrap();
+                    let head = soon("the head", self.sent).await.unwrap().unwrap();
+                    let mut body = head.into_body();
+                    let part = body.frame().await.unwrap().unwrap();
+                    assert_eq!(part.into_data().unwrap(), "part");
+                    drop(body);
+                    let reset = std::future::poll_fn(|cx| stream.poll_reset(cx));
+                    assert_eq!(soon("the reset", reset).await.unwrap(), reason);
+                    return;
+                }
+                Ends::ResetByPeer => {
+                    self.reply.send_reset(h2::Reason::INTERNAL_ERROR);
+                    assert!(soon("the error", self.sent).await.unwrap().is_err());
+                    return;
+                }
+                Ends::UploadFailed => {
+                    self.fail.send(()).unwrap();
+                    assert!(soon("the error", self.sent).await.unwrap().is_err());
+                    reason = h2::Reason::INTERNAL_ERROR;
+                }
+            }
+            let reset = std::future::poll_fn(|cx| self.reply.poll_reset(cx));
+            assert_eq!(soon("the reset", reset).await.unwrap(), reason, "{ends:?}");
         }
-        let ok = || Response::builder().status(200).body(()).unwrap();
-        for ends in [
-            Ends::CancelledBeforeHeaders,
-            Ends::CancelledDuringUpload,
-            Ends::CancelledDuringDownload,
-            Ends::ResetByPeer,
-            Ends::UploadFailed,
-        ] {
-            let upstream = Upstream::new(Executor::default());
-            let (conn, mut requests) = h2_conn(&upstream.pool.events).await;
-            // The upload fails only after the peer has seen both requests.
+    }
+
+    /// Requests with the given ends share one connection and end in `order`,
+    /// after the peer has seen them all. However one ends, the peer sees only
+    /// its stream reset, the others keep theirs, and the connection serves
+    /// another request.
+    async fn replay_h2(ends: Vec<Ends>, order: Vec<usize>) {
+        let upstream = Upstream::new(Executor::default());
+        let (conn, mut requests) = h2_conn(&upstream.pool.events).await;
+        let mut open = Vec::new();
+        let mut ids = std::collections::HashSet::new();
+        for (nth, &ends) in ends.iter().enumerate() {
             let (fail, failure) = tokio::sync::oneshot::channel::<()>();
-            let upload = match ends {
+            let body = match ends {
                 Ends::CancelledDuringUpload => paused_upload(),
                 Ends::UploadFailed => Body::from_stream(rama::futures::stream::once(async move {
                     let _ = failure.await;
@@ -1892,70 +1965,40 @@ mod tests {
                 })),
                 _ => Body::empty(),
             };
-            let send = |path, body| {
-                let lease = h2_lease(&upstream, &conn);
-                tokio::spawn(lease.send(h2_request(path, body)))
-            };
-            let first = send("/first", upload);
-            let (seen, mut first_reply) = soon("the first request", requests.recv()).await.unwrap();
-            assert_eq!(seen.uri().path_or_root().as_ref(), "/first");
-            let sibling = send("/second", Body::empty());
-            let (seen, mut second_reply) = soon("the sibling", requests.recv()).await.unwrap();
-            assert_eq!(seen.uri().path_or_root().as_ref(), "/second");
-            assert_ne!(first_reply.stream_id(), second_reply.stream_id());
+            let path = format!("/{nth}");
+            let sent = tokio::spawn(h2_lease(&upstream, &conn).send(h2_request(&path, body)));
+            let (seen, reply) = soon("a request", requests.recv()).await.unwrap();
+            assert_eq!(seen.uri().path_or_root().as_ref(), path);
+            assert!(ids.insert(reply.stream_id()));
+            open.push(Some(Open {
+                ends,
+                sent,
+                upload: seen.into_body(),
+                reply,
+                fail,
+            }));
+        }
+        for nth in order {
+            open[nth].take().unwrap().end().await;
+        }
 
-            let mut reason = h2::Reason::CANCEL;
-            match ends {
-                Ends::CancelledBeforeHeaders | Ends::CancelledDuringUpload => {
-                    first.abort();
-                    assert!(first.await.unwrap_err().is_cancelled());
-                }
-                Ends::CancelledDuringDownload => {
-                    let mut stream = first_reply.send_response(ok(), false).unwrap();
-                    stream.send_data("part".into(), false).unwrap();
-                    let mut body = soon("the head", first).await.unwrap().unwrap().into_body();
-                    let part = body.frame().await.unwrap().unwrap();
-                    assert_eq!(part.into_data().unwrap(), "part");
-                    drop(body);
-                    let reset = std::future::poll_fn(|cx| stream.poll_reset(cx));
-                    assert_eq!(soon("the reset", reset).await.unwrap(), reason);
-                }
-                Ends::ResetByPeer => {
-                    first_reply.send_reset(h2::Reason::INTERNAL_ERROR);
-                    assert!(soon("the error", first).await.unwrap().is_err());
-                }
-                Ends::UploadFailed => {
-                    fail.send(()).unwrap();
-                    assert!(soon("the error", first).await.unwrap().is_err());
-                    reason = h2::Reason::INTERNAL_ERROR;
-                }
-            }
-            if !matches!(ends, Ends::CancelledDuringDownload | Ends::ResetByPeer) {
-                let reset = std::future::poll_fn(|cx| first_reply.poll_reset(cx));
-                let got = soon("the reset", reset).await.unwrap();
-                assert_eq!(got, reason, "{ends:?}");
-            }
+        assert!(!conn.broken(), "the connection stays in use");
+        let next =
+            tokio::spawn(h2_lease(&upstream, &conn).send(h2_request("/next", Body::empty())));
+        let (_, mut reply) = soon("the next request", requests.recv()).await.unwrap();
+        let ok = Response::builder().status(200).body(()).unwrap();
+        reply.send_response(ok, true).unwrap();
+        let response = soon("the next response", next).await.unwrap().unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(upstream.pool_probe().events("dial"), 0);
+    }
 
-            let mut stream = second_reply.send_response(ok(), false).unwrap();
-            stream.send_data("sib".into(), false).unwrap();
-            stream.send_data("ling".into(), true).unwrap();
-            let body = soon("the sibling's head", sibling).await.unwrap().unwrap();
-            let body = soon("the sibling's body", body.into_body().collect()).await;
-            assert_eq!(body.unwrap().to_bytes(), "sibling", "{ends:?}");
-
-            assert!(!conn.broken(), "{ends:?}: the connection stays in use");
-            let third = send("/third", Body::empty());
-            let (_, mut reply) = soon("a third request", requests.recv()).await.unwrap();
-            reply.send_response(ok(), true).unwrap();
-            assert_eq!(
-                soon("a third response", third)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .status(),
-                200
-            );
-            assert_eq!(upstream.pool_probe().events("dial"), 0);
+    /// §5.2 "HTTP/2 cancellation on a shared connection".
+    #[tokio::test]
+    async fn one_stream_that_ends_early_leaves_its_connection_and_sibling_alone() {
+        for ends in Ends::EARLY {
+            println!("the first request: {ends:?}");
+            replay_h2(vec![ends, Ends::Complete], vec![0, 1]).await;
         }
     }
 

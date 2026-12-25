@@ -365,7 +365,7 @@ pub mod reject_all_observer {
     use rustls::server::danger::ClientCertVerifier;
 
     thread_local! {
-        /// The verifier that this thread created last.
+        /// The verifier that this thread created last, until a config uses it.
         static VERIFIER: RefCell<Option<Arc<dyn ClientCertVerifier>>> = const { RefCell::new(None) };
         static CONFIGS: RefCell<Vec<(u16, Arc<ServerConfig>)>> = const { RefCell::new(Vec::new()) };
     }
@@ -380,21 +380,19 @@ pub mod reject_all_observer {
         verifier: &Arc<dyn ClientCertVerifier>,
         config: &Arc<ServerConfig>,
     ) {
-        let rejects_all = VERIFIER.with_borrow(|last| {
-            last.as_ref()
-                .is_some_and(|last| Arc::ptr_eq(last, verifier))
-        });
+        let last = VERIFIER.take();
+        let rejects_all = last.is_some_and(|last| Arc::ptr_eq(&last, verifier));
         if rejects_all {
             CONFIGS.with_borrow_mut(|configs| configs.push((port, Arc::clone(config))));
         }
     }
 
-    /// The configs that this thread has built for `port` with the verifier.
-    pub fn configs_for_port(port: u16) -> Vec<Arc<ServerConfig>> {
-        CONFIGS.with_borrow(|configs| {
-            let of_port = configs.iter().filter(|(built_for, _)| *built_for == port);
-            of_port.map(|(_, config)| Arc::clone(config)).collect()
-        })
+    /// The configs that this thread has built for `port` with the verifier since
+    /// the last call. Forgets those of every port.
+    pub fn take_configs(port: u16) -> Vec<Arc<ServerConfig>> {
+        let configs = CONFIGS.take().into_iter();
+        let of_port = configs.filter(|(built_for, _)| *built_for == port);
+        of_port.map(|(_, config)| config).collect()
     }
 }
 

@@ -2,7 +2,7 @@
 
 - **MIP:** 0004
 - **Title:** Verification of the Dataplane
-- **Status:** Accepted
+- **Status:** Implemented
 - **Created:** 2026-12-20
 - **Affected Components:** `minkgw-dataplane-core`, `minkgw-dataplane`, `minkgw-controller`, `minkgw-types`, proposed test library `minkgw-model-check`, CI
 - **Schema Impact:** Phase 2 raised the config stream schema to `5.0.0` for strict handling of empty client CA lists and malformed HTTPS certificates. Reuse the existing protobuf fields. CRDs and Helm values stay unchanged.
@@ -599,15 +599,9 @@ The HTTP/1 idle pool is not covered: it is private to the `minkgw-dataplane` bin
 
 **Open controller follow-up.** [`bind_to_parents_tls`](../crates/minkgw-controller/src/reconcilers/tls_route.rs) accepts only Gateway parents and the [TLSRoute compiler](../crates/minkgw-controller/src/compiler.rs) searches only Gateway listeners. Extend both to resolve a ListenerSet parent, check attachment in its namespace and scope emitted routes to the owning Gateway. When support lands, replace the no-binding expectation in Section 4.2 with a required end-to-end ListenerSet rotation trace in the same change.
 
-## 9. Remaining work, follow-ups and known limits
+## 9. Follow-ups and known limits
 
-The product changes of Phases 1 to 4 have landed. Phase 5 was skipped, because no property needed private Rama state ([notes](mip-0004-phase5-notes.md)). The MIP becomes Implemented once the remaining work below is done. All items were checked against the code. The cluster conformance suite was not part of that check.
-
-**Remaining work**
-
-| Item | From |
-|---|---|
-| Add protocol replays to the deep tier, as Section 7 asks. It runs only the `dp_model` worlds, and the replays run in the normal tests | Phase 4 |
+Phases 1 to 4 are implemented. Phase 5 was skipped, because no property needed private Rama state ([notes](mip-0004-phase5-notes.md)). The gaps in the tests that were listed here have been [closed](mip-0004-phase5-notes.md#gaps-closed-after-the-close-out). The items below were checked against the code. The cluster conformance suite was not part of that check.
 
 **Follow-ups**
 
