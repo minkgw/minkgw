@@ -90,6 +90,9 @@ dataplane:
   # WebSocket sessions after SIGTERM before exiting.
   # Pod terminationGracePeriodSeconds is sized as preStopSeconds + drainSeconds + 5.
   drainSeconds: 25
+  # Seconds for the TCP connect and TLS handshake with a backend together, for
+  # every route type. A shorter route timeout still applies (0 = no limit).
+  backendConnectTimeoutSeconds: 10
   # Seconds after which a dataplane pod closes a WebSocket (or other upgraded
   # connection) that has carried no bytes in either direction. 0 = never.
   websocketIdleTimeoutSeconds: 3600

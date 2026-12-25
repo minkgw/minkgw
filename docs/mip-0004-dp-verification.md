@@ -599,13 +599,9 @@ The HTTP/1 idle pool is not covered: it is private to the `minkgw-dataplane` bin
 
 ## 9. Follow-ups and known limits
 
-Phases 1 to 4 are implemented. Phase 5 was skipped, because no property needed private Rama state ([notes](mip-0004-phase5-notes.md)). The gaps in the tests that were listed here have been [closed](mip-0004-phase5-notes.md#gaps-closed-after-the-close-out). Since then, WebSocket connections got an [idle timeout](mip-0004-followups-notes.md#websocket-idle-timeout) and a TLSRoute can [attach to a ListenerSet](mip-0004-followups-notes.md#tlsroute-parents-on-listenersets). The items below were checked against the code. The cluster conformance suite was not part of that check.
+Phases 1 to 4 are implemented. Phase 5 was skipped, because no property needed private Rama state ([notes](mip-0004-phase5-notes.md)). The gaps in the tests that were listed here have been [closed](mip-0004-phase5-notes.md#gaps-closed-after-the-close-out). WebSocket connections now have an [idle timeout](mip-0004-followups-notes.md#websocket-idle-timeout), and the TCP connect and TLS handshake with a backend a [time limit](mip-0004-followups-notes.md#backend-connect-timeout). A TLSRoute can [attach to a ListenerSet](mip-0004-followups-notes.md#tlsroute-parents-on-listenersets). The items below were checked against the code. The cluster conformance suite was not part of that check.
 
-**Follow-ups**
-
-| Item | From |
-|---|---|
-| The TCP connect and TLS handshake to an HTTP backend have no limit of their own, only the timeouts of the route, if it has any | Phase 4 |
+**Follow-ups:** none are open.
 
 **Known limits**
 
