@@ -808,7 +808,8 @@ pub async fn reconcile_listener_set(
 
 /// Count the TLSRoutes, or HTTPRoutes and GRPCRoutes, attached to `listener` of
 /// the ListenerSet `key`: those with an accepted parentRef to it that the
-/// listener admits.
+/// listener's `allowedRoutes` admit. Whether the listener is accepted does not
+/// matter, as Gateway API requires.
 pub(crate) fn count_attached_routes(
     store: &ConfigStore,
     key: &NamespacedName,
@@ -824,8 +825,7 @@ pub(crate) fn count_attached_routes(
     }
     let is_attached =
         |kind: RouteKind, parents: &[ParentRefState], route_ns: &str, hostnames: &[String]| {
-            listener.accepted
-                && listener.admits_kind(kind)
+            listener.admits_kind(kind)
                 && parents.iter().any(|pr| {
                     pr.parent_kind == ParentKind::ListenerSet
                         && pr.accepted

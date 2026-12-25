@@ -48,7 +48,7 @@ pub(crate) enum TlsListenerMatch {
 /// Shared across TLSRoute reconciliation, config compilation, and
 /// `attachedRoutes` status counting so all three enforce identical
 /// `sectionName`, `port`, route kind, hostname intersection, cached-label
-/// `allowedRoutes.namespaces`, and listener acceptance checks.
+/// and `allowedRoutes.namespaces` checks. Counting ignores `ListenerNotAccepted`.
 pub(crate) fn evaluate_tls_listener(
     listener: &crate::store::ListenerState,
     section_name: Option<&str>,

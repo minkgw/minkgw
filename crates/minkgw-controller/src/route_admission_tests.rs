@@ -1,6 +1,6 @@
 //! Which listeners of a Gateway or ListenerSet take a route, for each route
 //! kind: binding, `attachedRoutes` and the compiled slice must agree on
-//! `allowedRoutes.kinds` and on listeners that are not accepted.
+//! `allowedRoutes.kinds`. A listener that is not accepted serves no route.
 
 use serde_json::{Value, json};
 
@@ -253,11 +253,14 @@ impl Case {
         ports
     }
 
-    /// `first` does not take the route, `second` does. The route reconciles
-    /// after `first` is in that state, and then before.
-    fn check_only_second_takes_the_route(&self, first: First) {
+    /// `first` does not serve the route, `second` does. The route reconciles
+    /// after `first` is in that state, and then before. An accepted route counts
+    /// on `first` if its `allowedRoutes` select it: "Listener status does not
+    /// impact successful attachment".
+    fn check_only_second_serves_the_route(&self, first: First) {
         let label = format!("{} on a {}", self.kind, self.parent);
         let (first_port, second_port) = (u32::from(FIRST), u32::from(SECOND));
+        let on_first = i64::from(matches!(first, First::NotAccepted));
 
         self.reconcile_parent(first);
         let bound = self.reconcile_route(Some("first"));
@@ -266,19 +269,19 @@ impl Case {
         assert!(self.served_ports().is_empty(), "{label}");
 
         assert!(self.reconcile_route(None).accepted, "{label}");
-        assert_eq!(self.reconcile_parent(first), [0, 1], "{label}");
+        assert_eq!(self.reconcile_parent(first), [on_first, 1], "{label}");
         assert_eq!(self.served_ports(), [second_port], "{label}");
 
         self.reconcile_parent(First::Open);
         assert!(self.reconcile_route(None).accepted, "{label}");
         assert_eq!(self.served_ports(), [first_port, second_port], "{label}");
-        assert_eq!(self.reconcile_parent(first), [0, 1], "{label}");
+        assert_eq!(self.reconcile_parent(first), [on_first, 1], "{label}");
         assert_eq!(self.served_ports(), [second_port], "{label}");
 
         self.reconcile_parent(First::Open);
         assert!(self.reconcile_route(Some("first")).accepted, "{label}");
         assert_eq!(self.served_ports(), [first_port], "{label}");
-        assert_eq!(self.reconcile_parent(first), [0, 0], "{label}");
+        assert_eq!(self.reconcile_parent(first), [on_first, 0], "{label}");
         assert!(self.served_ports().is_empty(), "{label}");
     }
 }
@@ -292,7 +295,7 @@ fn check_kind(parent: &'static str, kind: &'static str) {
     let reason = bound.reject_reason.as_deref();
     let reason = reason.unwrap_or("NotAllowedByListeners");
     assert_eq!(reason, "NotAllowedByListeners", "{kind} on a {parent}");
-    case.check_only_second_takes_the_route(First::Only(other));
+    case.check_only_second_serves_the_route(First::Only(other));
 }
 
 #[test]
@@ -311,17 +314,16 @@ fn listener_set_listeners_take_only_the_route_kinds_they_allow() {
 }
 
 #[test]
-fn an_http_route_does_not_attach_to_a_listener_that_is_not_accepted() {
-    for parent in ["ListenerSet", "Gateway"] {
-        Case::new(parent, "HTTPRoute", "HTTP")
-            .check_only_second_takes_the_route(First::NotAccepted);
+fn gateway_listeners_that_are_not_accepted_serve_no_route_but_count_it() {
+    for (kind, protocol, _) in KINDS {
+        Case::new("Gateway", kind, protocol).check_only_second_serves_the_route(First::NotAccepted);
     }
 }
 
 #[test]
-fn a_grpc_route_does_not_attach_to_a_listener_that_is_not_accepted() {
-    for parent in ["ListenerSet", "Gateway"] {
-        Case::new(parent, "GRPCRoute", "HTTP")
-            .check_only_second_takes_the_route(First::NotAccepted);
+fn listener_set_listeners_that_are_not_accepted_serve_no_route_but_count_it() {
+    for (kind, protocol, _) in &KINDS[..3] {
+        Case::new("ListenerSet", kind, protocol)
+            .check_only_second_serves_the_route(First::NotAccepted);
     }
 }

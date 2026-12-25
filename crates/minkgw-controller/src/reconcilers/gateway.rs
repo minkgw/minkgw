@@ -1101,13 +1101,16 @@ pub(crate) fn evaluate_gateway_with_policy(
 }
 
 /// Count accepted `TLSRoute`s in `store` attached to `listener` of the Gateway
-/// or ListenerSet `parent`.
+/// or ListenerSet `parent`, whether or not the listener is accepted, as Gateway
+/// API requires.
 pub(crate) fn count_attached_tls_routes(
     store: &ConfigStore,
     parent_kind: crate::store::ParentKind,
     parent: &NamespacedName,
     listener: &crate::store::ListenerState,
 ) -> i64 {
+    use crate::reconcilers::tls_route::{TlsListenerMatch, evaluate_tls_listener};
+
     store
         .tls_routes
         .iter()
@@ -1119,14 +1122,17 @@ pub(crate) fn count_attached_tls_routes(
                     && pr.gateway_namespace == parent.namespace
                     && pr.gateway_name == parent.name
                     && pr.accepted
-                    && crate::reconcilers::tls_route::tls_listener_allows_route(
-                        listener,
-                        pr.section_name.as_deref(),
-                        pr.port,
-                        &route.namespace,
-                        &parent.namespace,
-                        route_ns_labels.as_ref(),
-                        &route.hostnames,
+                    && matches!(
+                        evaluate_tls_listener(
+                            listener,
+                            pr.section_name.as_deref(),
+                            pr.port,
+                            &route.namespace,
+                            &parent.namespace,
+                            route_ns_labels.as_ref(),
+                            &route.hostnames,
+                        ),
+                        TlsListenerMatch::Allowed | TlsListenerMatch::ListenerNotAccepted
                     )
             })
         })
@@ -1647,8 +1653,8 @@ pub(crate) fn reconcile_gateway_post(
             let listener_info = gateway_state_for_counting
                 .as_ref()
                 .and_then(|gs| gs.listeners.iter().find(|l| l.name == *listener_name));
-            let takes_kind =
-                |kind: RouteKind| listener_info.is_some_and(|l| l.accepted && l.admits_kind(kind));
+            // Gateway API counts them also if the listener is not accepted.
+            let takes_kind = |kind: RouteKind| listener_info.is_some_and(|l| l.admits_kind(kind));
 
             // Count attached routes from the store — only routes that actually
             // match this specific listener (hostname intersection, protocol,
@@ -4114,12 +4120,12 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             1
         );
 
-        // Unaccepted listener must count zero routes
+        // The status of the listener does not matter.
         listener.accepted = false;
         assert_eq!(
             count_attached_tls_routes(&store, ParentKind::Gateway, &gw_key, &listener),
-            0,
-            "unaccepted listener must report zero attached routes"
+            1,
+            "an unaccepted listener must count its accepted routes"
         );
     }
 
