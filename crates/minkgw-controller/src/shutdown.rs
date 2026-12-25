@@ -452,7 +452,7 @@ mod tests {
             .await
             .unwrap();
         let mut dp_stream = dp_client
-            .stream_config(ConfigRequest {
+            .stream_config(crate::dataplane_auth::fake::stream(ConfigRequest {
                 node_id: "dp-live".into(),
                 last_known_version: 0,
                 schema_version: minkgw_types::SCHEMA_VERSION.into(),
@@ -462,13 +462,13 @@ mod tests {
                 gateway_name: "gw".into(),
                 last_applied_enforce_digest: String::new(),
                 last_applied_audit_digest: String::new(),
-            })
+            }))
             .await
             .unwrap()
             .into_inner();
         let initial = dp_stream.message().await.unwrap().unwrap();
         assert_eq!(initial.version, 1);
-        assert!(store.data_plane_applied.contains_key("dp-live"));
+        assert!(store.data_plane_applied.contains_key("ns/dp-live"));
 
         let label_cleared = Arc::new(AtomicBool::new(false));
         let lease_touched = Arc::new(AtomicBool::new(false));
@@ -552,7 +552,7 @@ mod tests {
             matches!(next_msg, Ok(None) | Err(_)),
             "expected stream EOF or error after shutdown, got {next_msg:?}"
         );
-        assert!(!store.data_plane_applied.contains_key("dp-live"));
+        assert!(!store.data_plane_applied.contains_key("ns/dp-live"));
     }
 
     #[tokio::test]
@@ -607,7 +607,7 @@ mod tests {
             .await
             .unwrap();
         let mut dp_stream = dp_client
-            .stream_config(ConfigRequest {
+            .stream_config(crate::dataplane_auth::fake::stream(ConfigRequest {
                 node_id: "dp-vol".into(),
                 last_known_version: 0,
                 schema_version: minkgw_types::SCHEMA_VERSION.into(),
@@ -617,7 +617,7 @@ mod tests {
                 gateway_name: "gw".into(),
                 last_applied_enforce_digest: String::new(),
                 last_applied_audit_digest: String::new(),
-            })
+            }))
             .await
             .unwrap()
             .into_inner();
@@ -1143,6 +1143,7 @@ mod tests {
             tx,
             store,
             shutdown: grpc_shutdown.clone(),
+            auth: crate::dataplane_auth::fake::authenticator(),
         };
 
         tokio::time::advance(Duration::from_millis(9_900)).await;
@@ -1227,6 +1228,7 @@ mod tests {
             tx,
             store,
             shutdown: grpc_shutdown.clone(),
+            auth: crate::dataplane_auth::fake::authenticator(),
         };
 
         tokio::time::advance(Duration::from_millis(9_900)).await;

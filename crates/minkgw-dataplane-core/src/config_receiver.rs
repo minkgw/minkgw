@@ -4,6 +4,7 @@ use log::{info, warn};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
@@ -1879,6 +1880,8 @@ pub fn apply_decision(
 
 /// How long an applied report may take before the receiver moves on.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The delay before a report is sent again; [`next_backoff`] gives the later ones.
+const FIRST_REPORT_RETRY_MS: u64 = 1_000;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type GrpcClient =
@@ -1908,21 +1911,55 @@ pub trait ConfigStream {
     async fn next_config(&mut self) -> Result<Option<minkgw_types::CompiledConfig>, tonic::Status>;
 }
 
-impl ConfigTransport for GrpcClient {
+/// The controller's client of one data plane, which proves with every call
+/// which Gateway it serves.
+struct TokenClient<'a> {
+    client: GrpcClient,
+    token_path: &'a Path,
+}
+
+impl TokenClient<'_> {
+    /// `message` with the bearer token. The kubelet replaces the file before
+    /// the token expires, so it is read for every call.
+    async fn authorized<T>(&self, message: T) -> Result<tonic::Request<T>, tonic::Status> {
+        let refuse = |why: &dyn std::fmt::Display| {
+            let path = self.token_path.display();
+            tonic::Status::unauthenticated(format!("no controller token at {path}: {why}"))
+        };
+        let token = tokio::fs::read_to_string(self.token_path)
+            .await
+            .map_err(|e| refuse(&e))?;
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(refuse(&"the file is empty"));
+        }
+        let mut value: tonic::metadata::AsciiMetadataValue = format!("Bearer {token}")
+            .parse()
+            .map_err(|_| refuse(&"not a header value"))?;
+        value.set_sensitive(true);
+        let mut request = tonic::Request::new(message);
+        request.metadata_mut().insert("authorization", value);
+        Ok(request)
+    }
+}
+
+impl ConfigTransport for TokenClient<'_> {
     type Stream = tonic::Streaming<minkgw_types::CompiledConfig>;
 
     async fn open_stream(
         &mut self,
         request: minkgw_types::ConfigRequest,
     ) -> Result<Self::Stream, tonic::Status> {
-        Ok(self.stream_config(request).await?.into_inner())
+        let request = self.authorized(request).await?;
+        Ok(self.client.stream_config(request).await?.into_inner())
     }
 
     async fn send_report(
         &mut self,
         report: minkgw_types::AppliedReport,
     ) -> Result<(), tonic::Status> {
-        self.report_applied(report).await.map(drop)
+        let report = self.authorized(report).await?;
+        self.client.report_applied(report).await.map(drop)
     }
 }
 
@@ -1960,8 +1997,13 @@ pub async fn config_stream_loop(
         gateway_namespace,
         gateway_name,
     };
+    let token_path = std::env::var_os("GRPC_TOKEN_PATH").unwrap_or_default();
+    if token_path.is_empty() {
+        log::error!("GRPC_TOKEN_PATH is not set; this data plane cannot authenticate itself");
+    }
     stream_configs(
         || grpc_client_endpoint(&controller_addr),
+        Path::new(&token_path),
         &controller_addr,
         &node,
         &state,
@@ -1972,9 +2014,11 @@ pub async fn config_stream_loop(
 }
 
 /// Receive the configs for `node` for ever. `endpoint` is asked for the
-/// controller before each connection, `controller_addr` is for the log.
+/// controller before each connection, `token_path` holds the token for it and
+/// `controller_addr` is for the log.
 pub async fn stream_configs(
     endpoint: impl Fn() -> Result<tonic::transport::Endpoint, BoxError>,
+    token_path: &Path,
     controller_addr: &str,
     node: &NodeIdentity,
     state: &Arc<ProxyState>,
@@ -1982,7 +2026,13 @@ pub async fn stream_configs(
     metrics: &crate::metrics::ProxyMetrics,
 ) {
     receive_configs(
-        async || connect(endpoint()?).await,
+        async || {
+            if token_path.as_os_str().is_empty() {
+                return Err("GRPC_TOKEN_PATH is not set".into());
+            }
+            let client = connect(endpoint()?).await?;
+            Ok(TokenClient { client, token_path })
+        },
         controller_addr,
         node,
         state,
@@ -2074,16 +2124,14 @@ pub struct AppliedConfig {
 }
 
 /// A tonic endpoint for `addr` (`host:port`) with the TLS policy the
-/// `GRPC_TLS_*` variables define: CA set → TLS (client cert when
-/// `GRPC_TLS_CERT`/`GRPC_TLS_KEY` are set), else plaintext only with
-/// `GRPC_TLS_INSECURE=true`.
+/// `GRPC_TLS_*` variables define: CA set → TLS, else plaintext only
+/// with `GRPC_TLS_INSECURE=true`.
 pub fn grpc_client_endpoint(
     addr: &str,
 ) -> Result<tonic::transport::Endpoint, Box<dyn std::error::Error + Send + Sync>> {
     use std::time::Duration;
     // SEC-2: TLS on gRPC config stream (carries TLS private keys).
     // Set GRPC_TLS_CA to enable server certificate verification (TLS).
-    // Set GRPC_TLS_CERT and GRPC_TLS_KEY to additionally present a client certificate (mTLS).
     // Plaintext is only allowed when explicitly opted in via GRPC_TLS_INSECURE=true.
     let scheme = if std::env::var("GRPC_TLS_CA").is_ok() {
         "https"
@@ -2114,20 +2162,6 @@ pub fn grpc_client_endpoint(
         let ca = tonic::transport::Certificate::from_pem(ca_cert);
 
         let mut tls_config = tonic::transport::ClientTlsConfig::new().ca_certificate(ca);
-
-        // Optional client cert for mTLS
-        if let (Ok(cert_path), Ok(key_path)) = (
-            std::env::var("GRPC_TLS_CERT"),
-            std::env::var("GRPC_TLS_KEY"),
-        ) {
-            let cert = std::fs::read_to_string(&cert_path)
-                .map_err(|e| format!("failed to read GRPC_TLS_CERT at {}: {}", cert_path, e))?;
-            let key = std::fs::read_to_string(&key_path)
-                .map_err(|e| format!("failed to read GRPC_TLS_KEY at {}: {}", key_path, e))?;
-            let identity = tonic::transport::Identity::from_pem(cert, key);
-            tls_config = tls_config.identity(identity);
-            log::info!("gRPC client mTLS enabled (presenting client cert)");
-        }
 
         // Use the controller service name as the TLS domain for certificate verification.
         // The addr is typically "service-name:port", so extract just the host.
@@ -2195,53 +2229,129 @@ async fn stream_from_client<T: ConfigTransport>(
     let _disconnect_guard = DisconnectGuard { readiness, metrics };
     log::info!("gRPC config stream connected to {}", controller_addr);
 
-    while let Some(config) = stream.next_config().await? {
-        let installed = handle_config(config, state, readiness, metrics, applied, wall_now());
-        #[cfg(all(test, not(coverage)))]
-        crate::dp_model::record_identity(applied);
-        if !installed {
-            continue;
-        }
-
-        // Programmed ACK. Best effort: the controller also learns what we run
-        // from the next (re)connect request, so a failed report only delays
-        // the Gateway's Programmed condition.
-        if applied.fingerprint != 0 {
-            let version = applied.version;
-            let report = minkgw_types::AppliedReport {
-                node_id: node_id.to_string(),
-                fingerprint: applied.fingerprint,
-                version,
-                gateway_namespace: gateway_namespace.to_string(),
-                gateway_name: gateway_name.to_string(),
-                applied_enforce_digest: applied.enforce_digest.clone(),
-                applied_audit_digest: applied.audit_digest.clone(),
-            };
-            #[cfg(all(test, not(coverage)))]
-            if Mutation::ConfigureBeforeReport.is_active() {
-                readiness.mark_configured();
-            }
-            let limit = REPORT_TIMEOUT;
-            #[cfg(all(test, not(coverage)))]
-            let limit = if Mutation::WaitForReport.is_active() {
-                Duration::MAX
-            } else {
-                limit
-            };
-            match tokio::time::timeout(limit, client.send_report(report)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => log::warn!("failed to report applied config v{}: {}", version, e),
-                Err(_) => log::warn!("timed out reporting applied config v{}", version),
-            }
-        }
-
-        readiness.mark_configured_at(wall_now());
-        metrics
-            .config_last_update_timestamp
-            .set(readiness.last_config_time.load(Ordering::Relaxed) as f64);
+    // The delay before `applied` is reported again. After a reconnect that is due
+    // as well: the controller opens the stream even if it has no room to record
+    // the claim in the request.
+    let mut retry = (applied.fingerprint != 0).then_some(FIRST_REPORT_RETRY_MS);
+    #[cfg(all(test, not(coverage)))]
+    if Mutation::SilentAfterReconnect.is_active() {
+        retry = None;
     }
+    loop {
+        let next = {
+            let owed = retry.map(|delay_ms| {
+                let report = applied_report(node_id, gateway_namespace, gateway_name, applied);
+                (Duration::from_millis(delay_ms), report)
+            });
+            let attempt = async {
+                let Some((delay, report)) = owed else {
+                    return std::future::pending().await;
+                };
+                tokio::time::sleep(delay).await;
+                send_report(client, report).await
+            };
+            tokio::pin!(attempt);
+            // Messages that change nothing leave the attempt running.
+            loop {
+                let config = tokio::select! {
+                    biased;
+                    config = stream.next_config() => config?,
+                    reported = &mut attempt => break Next::Retried(reported),
+                };
+                let Some(config) = config else {
+                    return Ok(());
+                };
+                let installed =
+                    handle_config(config, state, readiness, metrics, applied, wall_now());
+                #[cfg(all(test, not(coverage)))]
+                crate::dp_model::record_identity(applied);
+                if installed {
+                    break Next::Installed;
+                }
+                let withdrawn = applied.fingerprint == 0;
+                #[cfg(all(test, not(coverage)))]
+                let withdrawn = withdrawn && !Mutation::RetryWithdrawnReport.is_active();
+                if withdrawn {
+                    break Next::Withdrawn;
+                }
+            }
+        };
+        match next {
+            Next::Withdrawn => retry = None,
+            Next::Retried(reported) => {
+                retry = retry.filter(|_| !reported).map(next_backoff);
+            }
+            Next::Installed => {
+                #[cfg(all(test, not(coverage)))]
+                if Mutation::ConfigureBeforeReport.is_active() {
+                    readiness.mark_configured();
+                }
+                // Programmed ACK. A data plane serves without it, but until the
+                // controller has it, the Gateway may not become Programmed.
+                let reported = applied.fingerprint == 0 || {
+                    let report = applied_report(node_id, gateway_namespace, gateway_name, applied);
+                    send_report(client, report).await
+                };
+                #[cfg(all(test, not(coverage)))]
+                let reported = reported || Mutation::ReportOnce.is_active();
+                retry = (!reported).then_some(FIRST_REPORT_RETRY_MS);
 
-    Ok(())
+                readiness.mark_configured_at(wall_now());
+                metrics
+                    .config_last_update_timestamp
+                    .set(readiness.last_config_time.load(Ordering::Relaxed) as f64);
+            }
+        }
+    }
+}
+
+/// What ended the wait for the next config.
+enum Next {
+    /// A config was installed and has to be reported.
+    Installed,
+    /// The last one may no longer be reported.
+    Withdrawn,
+    /// The pending report was sent again, successfully or not.
+    Retried(bool),
+}
+
+/// The report of what `applied` acknowledges.
+fn applied_report(
+    node_id: &str,
+    gateway_namespace: &str,
+    gateway_name: &str,
+    applied: &AppliedConfig,
+) -> minkgw_types::AppliedReport {
+    minkgw_types::AppliedReport {
+        node_id: node_id.to_string(),
+        fingerprint: applied.fingerprint,
+        version: applied.version,
+        gateway_namespace: gateway_namespace.to_string(),
+        gateway_name: gateway_name.to_string(),
+        applied_enforce_digest: applied.enforce_digest.clone(),
+        applied_audit_digest: applied.audit_digest.clone(),
+    }
+}
+
+/// Send `report` and return whether the controller took it.
+async fn send_report<T: ConfigTransport>(
+    client: &mut T,
+    report: minkgw_types::AppliedReport,
+) -> bool {
+    let version = report.version;
+    let limit = REPORT_TIMEOUT;
+    #[cfg(all(test, not(coverage)))]
+    let limit = if Mutation::WaitForReport.is_active() {
+        Duration::MAX
+    } else {
+        limit
+    };
+    match tokio::time::timeout(limit, client.send_report(report)).await {
+        Ok(Ok(())) => return true,
+        Ok(Err(e)) => log::warn!("failed to report applied config v{}: {}", version, e),
+        Err(_) => log::warn!("timed out reporting applied config v{}", version),
+    }
+    false
 }
 
 /// Validate one received config and install it if this build supports it.
@@ -2473,12 +2583,170 @@ fn handle_config(
 #[path = "publication_tests.rs"]
 mod publication_tests;
 
+/// A mounted token for tests, removed when dropped.
+#[cfg(test)]
+struct TokenFile(std::path::PathBuf);
+
+#[cfg(test)]
+impl TokenFile {
+    fn new(token: &str) -> Self {
+        static FILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = FILES.fetch_add(1, Ordering::Relaxed);
+        let name = format!("minkgw-token-{}-{n}", std::process::id());
+        let file = Self(std::env::temp_dir().join(name));
+        file.write(token);
+        file
+    }
+
+    fn write(&self, token: &str) {
+        std::fs::write(&self.0, token).expect("the temporary directory is writable");
+    }
+}
+
+#[cfg(test)]
+impl Drop for TokenFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use std::sync::Mutex;
+
+    use minkgw_types::proto::minkgw::config::v1::config_distribution_server::{
+        ConfigDistribution, ConfigDistributionServer,
+    };
+    use minkgw_types::{AppliedAck, AppliedReport, CompiledConfig, ConfigRequest};
+    use tonic::{Code, Request, Response, Status};
+
+    use super::*;
+
+    /// The `authorization` values of the calls it gets.
+    #[derive(Clone, Default)]
+    struct Controller(Arc<Mutex<Vec<String>>>);
+
+    impl Controller {
+        fn see<T>(&self, request: &Request<T>) {
+            let value = request.metadata().get("authorization").unwrap();
+            let value = value.to_str().unwrap().to_string();
+            self.0.lock().unwrap().push(value);
+        }
+    }
+
+    #[tonic::async_trait]
+    impl ConfigDistribution for Controller {
+        type StreamConfigStream = tokio_stream::Empty<Result<CompiledConfig, Status>>;
+
+        async fn stream_config(
+            &self,
+            request: Request<ConfigRequest>,
+        ) -> Result<Response<Self::StreamConfigStream>, Status> {
+            self.see(&request);
+            Ok(Response::new(tokio_stream::empty()))
+        }
+
+        async fn report_applied(
+            &self,
+            request: Request<AppliedReport>,
+        ) -> Result<Response<AppliedAck>, Status> {
+            self.see(&request);
+            Ok(Response::new(AppliedAck {}))
+        }
+    }
+
+    #[tokio::test]
+    async fn every_call_carries_the_token_that_is_mounted_now() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let controller = Controller::default();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(ConfigDistributionServer::new(controller.clone()))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let token = TokenFile::new("first\n");
+        let endpoint = format!("http://{addr}").parse().unwrap();
+        let mut client = TokenClient {
+            client: connect(endpoint).await.unwrap(),
+            token_path: &token.0,
+        };
+
+        client.open_stream(ConfigRequest::default()).await.unwrap();
+        // The kubelet replaces the token while the stream is open.
+        token.write("second");
+        client.send_report(AppliedReport::default()).await.unwrap();
+        // Without one, there is no call.
+        token.write(" \n");
+        let empty = client.open_stream(ConfigRequest::default()).await;
+        assert_eq!(empty.unwrap_err().code(), Code::Unauthenticated);
+        std::fs::remove_file(&token.0).unwrap();
+        let missing = client.open_stream(ConfigRequest::default()).await;
+        assert_eq!(missing.unwrap_err().code(), Code::Unauthenticated);
+
+        let seen = controller.0.lock().unwrap();
+        assert_eq!(*seen, ["Bearer first", "Bearer second"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_token_path_the_controller_is_not_even_dialed() {
+        let dialed = std::cell::Cell::new(false);
+        let node = NodeIdentity {
+            node_id: "dp".into(),
+            gateway_namespace: "ns".into(),
+            gateway_name: "gw".into(),
+        };
+        let state = Arc::new(ProxyState {
+            snapshot: Arc::default(),
+            lbs: Arc::default(),
+            l4_config: Arc::default(),
+            frontend_tls: Arc::new(PortServerConfigs::with_bootstrap_cert().unwrap()),
+        });
+        let readiness = Readiness::default();
+        let receiver = stream_configs(
+            || {
+                dialed.set(true);
+                Err("no endpoint".into())
+            },
+            Path::new(""),
+            "controller",
+            &node,
+            &state,
+            &readiness,
+            crate::metrics::shared_metrics(),
+        );
+        let limit = Duration::from_secs(60);
+        assert!(tokio::time::timeout(limit, receiver).await.is_err());
+        assert!(!dialed.get());
+    }
+
+    #[tokio::test]
+    async fn a_token_does_not_show_in_debug_output() {
+        let token = TokenFile::new("hunter2");
+        let channel = tonic::transport::Endpoint::from_static("http://localhost").connect_lazy();
+        let client = TokenClient {
+            client: GrpcClient::new(channel),
+            token_path: &token.0,
+        };
+        let request = client.authorized(()).await.unwrap();
+        assert!(!format!("{request:?}").contains("hunter2"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::router::lookup_domain_wildcard;
     use arc_swap::ArcSwap;
     use minkgw_types::*;
+
+    /// A client with some token, for controllers that do not look at it.
+    fn with_token(client: GrpcClient, token: &TokenFile) -> TokenClient<'_> {
+        TokenClient {
+            client,
+            token_path: &token.0,
+        }
+    }
 
     /// Flatten listener buckets back to a (host_map, wildcard, domain_wildcards)
     /// tuple so existing tests can keep asserting over a flat shape.
@@ -7039,6 +7307,153 @@ mod tests {
         }
     }
 
+    /// A controller that answers reports as scripted and sends configs at any time.
+    struct Reports {
+        configs: Option<tokio::sync::mpsc::UnboundedReceiver<CompiledConfig>>,
+        /// The next answers. Reports beyond them succeed.
+        answers: std::collections::VecDeque<Result<(), tonic::Status>>,
+        /// The fingerprint and the second of each report.
+        seen: Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+        start: tokio::time::Instant,
+    }
+
+    struct Sent(tokio::sync::mpsc::UnboundedReceiver<CompiledConfig>);
+
+    impl ConfigStream for Sent {
+        async fn next_config(&mut self) -> Result<Option<CompiledConfig>, tonic::Status> {
+            Ok(self.0.recv().await)
+        }
+    }
+
+    impl ConfigTransport for Reports {
+        type Stream = Sent;
+
+        async fn open_stream(&mut self, _: ConfigRequest) -> Result<Sent, tonic::Status> {
+            Ok(Sent(self.configs.take().expect("one stream")))
+        }
+
+        async fn send_report(&mut self, report: AppliedReport) -> Result<(), tonic::Status> {
+            let at = self.start.elapsed().as_secs();
+            self.seen.lock().unwrap().push((report.fingerprint, at));
+            self.answers.pop_front().unwrap_or(Ok(()))
+        }
+    }
+
+    /// The reports of one stream, of which the first `failures` fail. The
+    /// configs are given as (second of arrival, fingerprint, unsupported auth).
+    async fn reports(failures: usize, configs: &[(u64, u64, bool)]) -> Vec<(u64, u64)> {
+        let (state, mut applied) = (Arc::new(empty_proxy_state()), AppliedConfig::default());
+        reports_from(&state, &mut applied, failures, configs, 60).await
+    }
+
+    /// The same for a data plane that runs `applied`, over a stream that stays
+    /// open for `idle` seconds after the last config.
+    async fn reports_from(
+        state: &Arc<ProxyState>,
+        applied: &mut AppliedConfig,
+        failures: usize,
+        configs: &[(u64, u64, bool)],
+        idle: u64,
+    ) -> Vec<(u64, u64)> {
+        let start = tokio::time::Instant::now();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let seen = Arc::<std::sync::Mutex<Vec<_>>>::default();
+        let mut client = Reports {
+            configs: Some(rx),
+            answers: vec![Err(tonic::Status::unavailable("no TokenReview")); failures].into(),
+            seen: Arc::clone(&seen),
+            start,
+        };
+        let readiness = Readiness::default();
+        let receiver = stream_from_client(
+            &mut client,
+            "controller",
+            "dp",
+            "ns",
+            "gw",
+            state,
+            &readiness,
+            crate::metrics::shared_metrics(),
+            applied,
+        );
+        let controller = async {
+            for &(at, fingerprint, unsupported) in configs {
+                tokio::time::sleep_until(start + Duration::from_secs(at)).await;
+                let auth = minkgw_types::ExternalAuthConfig {
+                    protocol: "HTTP".to_string(),
+                    service_namespace: "apps".to_string(),
+                    service_name: "auth".to_string(),
+                    port: 9000,
+                    ..Default::default()
+                };
+                let listener = Listener {
+                    name: "http".to_string(),
+                    port: 80,
+                    protocol: "HTTP".to_string(),
+                    external_auth_filters: unsupported.then_some(auth).into_iter().collect(),
+                    ..Default::default()
+                };
+                tx.send(CompiledConfig {
+                    version: at + 1,
+                    fingerprint,
+                    schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+                    listeners: vec![listener],
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(idle)).await;
+            drop(tx);
+        };
+        let (result, ()) = tokio::join!(receiver, controller);
+        result.unwrap();
+        seen.lock().unwrap().clone()
+    }
+
+    /// Nothing else tells the controller what runs here: configs with the same
+    /// content are heartbeats, and the stream may stay open for days.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_report_is_retried_until_the_controller_takes_it() {
+        assert_eq!(reports(0, &[(0, 7, false)]).await, [(7, 0)]);
+        let expected = [(7, 0), (7, 1), (7, 3), (7, 7), (7, 12), (7, 17)];
+        assert_eq!(reports(5, &[(0, 7, false)]).await, expected);
+        // Heartbeats neither hasten nor delay the retry.
+        let heartbeats: Vec<_> = (0..20).map(|at| (at, 7, false)).collect();
+        assert_eq!(reports(5, &heartbeats).await, expected);
+    }
+
+    /// The controller opens the stream also when it has no room to record what
+    /// the pod claims to run. Room may come without another config.
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnected_pod_reports_what_it_runs() {
+        let (state, mut applied) = (Arc::new(empty_proxy_state()), AppliedConfig::default());
+        let config = [(0, 7, false)];
+        // The first stream ends before the failed report is due again.
+        let first = reports_from(&state, &mut applied, 1, &config, 0).await;
+        assert_eq!(first, [(7, 0)]);
+        let second = reports_from(&state, &mut applied, 2, &config, 60).await;
+        assert_eq!(second, [(7, 1), (7, 3), (7, 7)]);
+        // Nor does an earlier success tell what this controller has recorded.
+        let third = reports_from(&state, &mut applied, 0, &config, 60).await;
+        assert_eq!(third, [(7, 1)]);
+        // The next config replaces the report. Without a claim there is none.
+        let replaced = reports_from(&state, &mut applied, 0, &[(0, 8, false)], 60).await;
+        assert_eq!(replaced, [(8, 0)]);
+        reports_from(&state, &mut applied, 0, &[(0, 9, true)], 0).await;
+        let nothing = reports_from(&state, &mut applied, 0, &[(0, 9, true)], 60).await;
+        assert_eq!(nothing, []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_report_ends_with_the_config_it_is_about() {
+        // The next config is reported instead.
+        let superseded = reports(3, &[(0, 7, false), (2, 8, false)]).await;
+        assert_eq!(superseded, [(7, 0), (7, 1), (8, 2), (8, 3)]);
+        // One that may not be reported replaces it all the same.
+        let withdrawn = reports(3, &[(0, 7, false), (2, 8, true)]).await;
+        assert_eq!(withdrawn, [(7, 0), (7, 1)]);
+    }
+
     /// MIP-0004 "TLSRoute rotation trace", at the ACK: A terminates TLS for a
     /// TLSRoute and its pair is malformed on the wire. The config is reported all
     /// the same, and by then A rejects and B, on HTTPS, serves its rotated
@@ -7413,9 +7828,11 @@ mod tests {
                     .add_service(ConfigDistributionServer::new(controller))
                     .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
             );
-            let mut client = ConfigDistributionClient::connect(format!("http://{addr}"))
+            let client = ConfigDistributionClient::connect(format!("http://{addr}"))
                 .await
                 .unwrap();
+            let token = TokenFile::new("any");
+            let mut client = with_token(client, &token);
             let mut applied = AppliedConfig::default();
             stream_from_client(
                 &mut client,
@@ -7554,9 +7971,11 @@ mod tests {
                 .add_service(ConfigDistributionServer::new(controller))
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         );
-        let mut client = ConfigDistributionClient::connect(format!("http://{addr}"))
+        let client = ConfigDistributionClient::connect(format!("http://{addr}"))
             .await
             .unwrap();
+        let token = TokenFile::new("any");
+        let mut client = with_token(client, &token);
         let mut applied = AppliedConfig::default();
         let fail = &state.frontend_tls.fail_install;
 
@@ -7734,9 +8153,11 @@ mod tests {
                 )))
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         );
-        let mut client = ConfigDistributionClient::connect(format!("http://{addr}"))
+        let client = ConfigDistributionClient::connect(format!("http://{addr}"))
             .await
             .unwrap();
+        let token = TokenFile::new("any");
+        let mut client = with_token(client, &token);
         let state = Arc::new(empty_proxy_state());
         let metrics = crate::metrics::shared_metrics();
         let mut applied = AppliedConfig::default();
@@ -8638,11 +9059,13 @@ mod tests {
         let readiness = Arc::new(Readiness::default());
         let metrics = crate::metrics::shared_metrics();
         let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap();
-        let mut client = ConfigDistributionClient::connect(endpoint).await.unwrap();
+        let client = ConfigDistributionClient::connect(endpoint).await.unwrap();
 
         let state_bg = Arc::clone(&state);
         let readiness_bg = Arc::clone(&readiness);
         let recv_task = tokio::spawn(async move {
+            let token = TokenFile::new("any");
+            let mut client = with_token(client, &token);
             let mut applied = AppliedConfig::default();
             stream_from_client(
                 &mut client,
@@ -9003,11 +9426,13 @@ mod tests {
         let readiness = Arc::new(Readiness::default());
         let metrics = crate::metrics::shared_metrics();
         let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap();
-        let mut client = ConfigDistributionClient::connect(endpoint).await.unwrap();
+        let client = ConfigDistributionClient::connect(endpoint).await.unwrap();
 
         let state_bg = Arc::clone(&state);
         let readiness_bg = Arc::clone(&readiness);
         let recv_task = tokio::spawn(async move {
+            let token = TokenFile::new("any");
+            let mut client = with_token(client, &token);
             let mut applied = AppliedConfig::default();
             stream_from_client(
                 &mut client,
@@ -9242,7 +9667,9 @@ mod tests {
         let readiness = Arc::new(Readiness::default());
         let metrics = crate::metrics::shared_metrics();
         let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap();
-        let mut client = ConfigDistributionClient::connect(endpoint).await.unwrap();
+        let client = ConfigDistributionClient::connect(endpoint).await.unwrap();
+        let token = TokenFile::new("any");
+        let mut client = with_token(client, &token);
         let mut applied = AppliedConfig::default();
 
         // Stream 1: receive valid config -> ready and connected, then clean EOF disconnects.
@@ -9358,9 +9785,11 @@ mod tests {
         // Stream 3: stays connected while active -> resets disconnected_since and metrics back to 0.
         let r3 = Arc::clone(&readiness);
         let s3 = Arc::clone(&state);
-        let mut c3 = client.clone();
+        let c3 = client.client.clone();
         let addr_str = addr.to_string();
         let task3 = tokio::spawn(async move {
+            let token = TokenFile::new("any");
+            let mut c3 = with_token(c3, &token);
             let mut app3 = AppliedConfig::default();
             stream_from_client(
                 &mut c3,
@@ -9554,7 +9983,9 @@ mod tests {
         });
 
         let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap();
-        let mut client = ConfigDistributionClient::connect(endpoint).await.unwrap();
+        let client = ConfigDistributionClient::connect(endpoint).await.unwrap();
+        let token = TokenFile::new("any");
+        let mut client = with_token(client, &token);
         let metrics = crate::metrics::shared_metrics();
 
         // 1. Fresh pod receiving unsupported `enforce` remains unready and sends zero ReportApplied.

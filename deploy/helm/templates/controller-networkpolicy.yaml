@@ -1,0 +1,33 @@
+{{- if (.Values.controller.networkPolicy | default dict).enabled }}
+{{- /*
+Only a second layer: pods can copy these labels, so the controller checks the
+token of every dataplane whether or not this policy is enforced.
+*/ -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "minkgw.fullname" . }}-controller
+  labels:
+    {{- include "minkgw.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "minkgw.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: controller
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/managed-by: minkgw
+              app.kubernetes.io/component: dataplane
+      ports:
+        - port: grpc
+          protocol: TCP
+    # Probes and metrics.
+    - ports:
+        - port: health
+          protocol: TCP
+{{- end }}

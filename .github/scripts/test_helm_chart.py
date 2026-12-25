@@ -444,6 +444,37 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         proc = self._run_helm("lint", str(CHART_DIR))
         self.assertEqual(proc.returncode, 0, f"helm lint failed:\n{proc.stdout}\n{proc.stderr}")
 
+    def test_config_stream_identity(self) -> None:
+        for args in ([], ["--set", "grpcTls.enabled=false"]):
+            rbac = "\n".join(
+                _find_docs_by_source(self._template_full_docs(*args), "controller-rbac.yaml")
+            )
+            self.assertRegex(
+                rbac,
+                r'"authentication\.k8s\.io"\]\s+resources:\s+- tokenreviews\s+verbs: \["create"\]',
+            )
+
+        # An upgrade must not reuse the Secret whose key 0.7.1 copied around.
+        env = self._template_controller_env()
+        self.assertEqual(env["MINKGW_GRPC_TLS_SECRET"], "minkgw-config-stream-tls")
+        secret = _find_doc_by_source(self._template_full_docs(), "grpc-tls-secret.yaml")
+        self.assertIn("name: minkgw-config-stream-tls\n", secret)
+        self.assertEqual(env["GRPC_TLS_CA"], "/etc/grpc-tls/ca.crt")
+        own = self._template_controller_env("--set", "grpcTls.secretName=own")
+        self.assertEqual(own["MINKGW_GRPC_TLS_SECRET"], "own")
+
+    def test_controller_network_policy_is_opt_in(self) -> None:
+        name = "controller-networkpolicy.yaml"
+        self.assertIsNone(_find_doc_by_source(self._template_full_docs(), name))
+        policy = _find_doc_by_source(
+            self._template_full_docs("--set", "controller.networkPolicy.enabled=true"), name
+        )
+        self.assertIn("app.kubernetes.io/component: dataplane", policy)
+        ports = re.findall(r"- port: (\S+)", policy)
+        self.assertEqual(ports, ["grpc", "health"])
+        for port in ports:
+            self.assertIn(f"name: {port}\n", self._template_controller_raw())
+
     def test_defaults_and_zero_false_overrides(self) -> None:
         defaults = self._template_controller_env()
         self.assertEqual(defaults["MINKGW_DATAPLANE_STALE_CONFIG_GRACE_SECS"], "0")

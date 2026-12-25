@@ -331,6 +331,27 @@ fn acknowledged_listener_binds_after_a_failed_first_bind() {
     }
 }
 
+/// The same content is not installed again, so only the retry tells the
+/// controller about it.
+#[test]
+fn failed_report_is_sent_again_although_only_heartbeats_follow() {
+    let steps = [
+        Accept,
+        deliver(Http),
+        Answer { ok: false },
+        Poll,
+        StartupStep::tick(),
+        deliver(Http),
+        Advance,
+        Timer,
+        REPLY,
+    ];
+    let (events, key) = run(&cold_start(), &steps);
+    let expected = [Installed(Http), Reported(HTTP), Started, Reported(HTTP)];
+    assert_eq!(events, expected);
+    assert!(key.ready && key.listeners.is_good());
+}
+
 /// The first config withdraws the last client CA. Its TLS policy is installed
 /// at the report, while the gate is still shut (checked on every report).
 #[test]
@@ -427,6 +448,27 @@ fn deliberate_faults_are_reported_with_their_trace() {
             Failure::UnsafeStep,
             vec![Accept, deliver(Http), Advance, Timer],
             "receiver: expected Message, observed Answer",
+        ),
+        (
+            Mutation::ReportOnce,
+            cold_start(),
+            Failure::UnsafeStep,
+            vec![],
+            r#"reports: expected [((240, 2, "default", "none"), {}, true)], observed []"#,
+        ),
+        (
+            Mutation::SilentAfterReconnect,
+            lost_controller(),
+            Failure::UnsafeStep,
+            vec![],
+            r#"reports: expected [((240, 2, "default", "none"), {}, true)], observed []"#,
+        ),
+        (
+            Mutation::RetryWithdrawnReport,
+            cold_start(),
+            Failure::UnsafeStep,
+            vec![],
+            r#"reports: expected [], observed [((240, 2, "default", "none"), {}, true)]"#,
         ),
         (
             Mutation::RestartGrace,

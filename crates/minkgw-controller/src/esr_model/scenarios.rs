@@ -5,7 +5,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use super::api_server::{
-    ApiFault, Cluster, Kind, canonical_observable_status, clean_for_oracle,
+    ApiFault, Cluster, Kind, ObjKey, canonical_observable_status, clean_for_oracle,
     eq_without_rv_and_managed, model_uid,
 };
 use super::checker::{
@@ -13,7 +13,7 @@ use super::checker::{
 };
 use super::explorer::{MAX_STATES, ReductionMode, budget, replay};
 use super::mutations;
-use super::scheduler::{Harness, Sim, Step};
+use super::scheduler::{Harness, Sim, Step, finished_rollout};
 use super::world::{
     ATTACH_ROUTE, BUMP_ROUTE_WEIGHT, DETACH_ROUTE, UserAction, World, gateway_object, gw_key,
     route_key, route_object, service_object, svc_key,
@@ -1611,6 +1611,99 @@ fn converges_through_a_prune() {
         &h,
         MAX_STATES,
     ));
+}
+
+/// The upgrade from 0.7.1: the Gateway's namespace holds a copy of the
+/// controller's certificate and private key, which the running pods mount.
+/// Returns the keys of the Deployment and of the copy as well.
+fn upgrade_from_a_shared_grpc_key(h: &mut Harness) -> (Sim, ObjKey, ObjKey) {
+    let world = || {
+        let mut world = World::tcp_without_endpoint_slice();
+        world.kinds = vec![Kind::Gateway];
+        world
+    };
+    let old = settled_world_in(h, world(), &[(gw_key(), gateway_object())], 0);
+    let mut cluster = old.cluster;
+    let deploy_key = cluster
+        .objects
+        .keys()
+        .find(|k| k.0 == "deployments")
+        .expect("provisioned Deployment")
+        .clone();
+    let mut deployment = (*cluster.objects[&deploy_key]).clone();
+    deployment["status"] = finished_rollout(&deployment);
+    let shared_key = ("secrets".into(), "infra".into(), deploy_key.2.clone());
+    let data = json!({"ca.crt": "Q0E=", "tls.crt": "Q0VSVA==", "tls.key": "S0VZ"});
+    let copy = json!({
+        "metadata": {
+            "name": deploy_key.2,
+            "namespace": "infra",
+            "labels": deployment["metadata"]["labels"],
+            "ownerReferences": deployment["metadata"]["ownerReferences"],
+        },
+        "type": "kubernetes.io/tls",
+        "data": data,
+    });
+    cluster.put(deploy_key.clone(), deployment);
+    cluster.put(shared_key.clone(), copy);
+    let source = "config-stream-tls";
+    let controller_ns = h.template.controller_namespace.clone();
+    cluster.put(
+        (
+            "secrets".into(),
+            controller_ns.as_str().into(),
+            source.into(),
+        ),
+        json!({"metadata": {"name": source, "namespace": controller_ns}, "data": data}),
+    );
+    h.template.grpc_tls_secret = Some(source.into());
+    let mut initial = Sim::starting_in(Arc::new(world()), &cluster.objects, budget(1), true);
+    initial.cluster.incarnations = cluster.incarnations;
+    initial.allowed_actions = vec![UserAction::delete(gw_key())];
+    let faults = vec![Step::Restart, Step::Fault(ApiFault::ServerError)];
+    (with_faults(initial, faults), deploy_key, shared_key)
+}
+
+#[test]
+fn converges_when_the_shared_grpc_key_is_withdrawn() {
+    let mut h = Harness::new();
+    let (initial, deploy_key, shared_key) = upgrade_from_a_shared_grpc_key(&mut h);
+
+    let mut sim = initial.fork();
+    sim.user_budget = 0;
+    let before_rollout =
+        |s: &Step| s.is_system() && !s.is_timer() && !matches!(s, Step::Rollout(_));
+    while let Some(step) = sim.enabled().into_iter().find(before_rollout) {
+        sim.apply(&step, &h);
+    }
+    assert!(
+        sim.enabled().contains(&Step::Rollout(deploy_key)),
+        "the new pod template must replace the pods"
+    );
+    assert!(
+        sim.cluster.objects.contains_key(&shared_key),
+        "pods of the old template may still restart"
+    );
+    sim.run_to_rest(&h);
+    let copies: Vec<_> = sim
+        .cluster
+        .objects
+        .iter()
+        .filter(|(k, _)| k.0 == "secrets" && k.1 == "infra")
+        .map(|(_, secret)| secret["data"].clone())
+        .collect();
+    assert_eq!(copies, [json!({"ca.crt": "Q0E="})]);
+
+    assert_converges(&check(initial, &h, MAX_STATES));
+}
+
+#[test]
+fn mutation_shared_grpc_key_withdrawn_before_the_rollout_fails() {
+    let _guard = mutations::with_withdraw_key_before_rollout();
+    let mut h = Harness::new();
+    let (initial, ..) = upgrade_from_a_shared_grpc_key(&mut h);
+    let report = format!("{:?}", check(initial, &h, MAX_STATES).outcome);
+    assert!(report.contains("MOUNTED KEY"), "{report}");
 }
 
 /// Directly exercise `Step::Prune` against a stale `EndpointSlice` in

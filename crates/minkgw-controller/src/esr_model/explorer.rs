@@ -138,6 +138,7 @@ pub(crate) fn check_step_properties(
     if mutated_server && matches!(step, Step::Reconcile(..) | Step::Continue(..)) {
         properties::check_foreign_status_preserved(&before.cluster, &after.cluster, writes)?;
         properties::check_condition_transition_times(step, before, after, writes)?;
+        properties::check_mounted_key_kept(before, after)?;
     }
     Ok(())
 }
@@ -437,7 +438,10 @@ fn ample_singleton(
             continue;
         }
         if *kind == Kind::Gateway {
-            if enabled.iter().any(|s| matches!(s, Step::Endpoints(_))) {
+            if enabled
+                .iter()
+                .any(|s| matches!(s, Step::Endpoints(_) | Step::Rollout(_)))
+            {
                 continue;
             }
             if sim.kinds.contains_key(&Kind::GatewayClass) {

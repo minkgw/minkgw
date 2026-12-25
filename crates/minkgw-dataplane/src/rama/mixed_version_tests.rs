@@ -32,7 +32,7 @@ use super::frontend_tls_tests::{
     IN_TIME, Issued, Proxy, assert_ok, backend, client, free_port, handshake, issue, request,
     server_cert, tls_error,
 };
-use super::grant_tests::{HOST, NODE, allow_all, node};
+use super::grant_tests::{HOST, NODE_KEY, TokenFile, allow_all, node};
 use super::proxy::ext_authz_test_metrics;
 use super::tls::SELECTED;
 
@@ -160,6 +160,7 @@ impl Controller {
             tx: configs.clone(),
             store: Arc::clone(&store),
             shutdown: Default::default(),
+            auth: minkgw_controller::dataplane_auth::fake::authenticator(),
         };
         Self {
             addr: serve(server).await,
@@ -278,8 +279,9 @@ impl ConfigDistribution for Tap {
         request: Request<ConfigRequest>,
     ) -> Result<Response<Self::StreamConfigStream>, Status> {
         let mut switched = self.controller.subscribe();
-        let asked = request.into_inner();
-        let answer = self.upstream().await?.stream_config(asked.clone()).await;
+        let (metadata, extensions, asked) = request.into_parts();
+        let request = Request::from_parts(metadata, extensions, asked.clone());
+        let answer = self.upstream().await?.stream_config(request).await;
         let code = answer.as_ref().err().map_or(Code::Ok, Status::code);
         let entry = (asked.schema_version, asked.last_applied_fingerprint, code);
         self.log.lock().unwrap().streams.push(entry);
@@ -474,7 +476,10 @@ async fn this_receiver_pairs_with_this_controller_only() {
         let (addr, node, metrics) = (tap.addr.to_string(), node(), ext_authz_test_metrics());
         let gate = StartupGate::new(std::time::Instant::now());
         let may_start = || gate.poll(std::time::Instant::now(), &readiness, false);
-        let receiver = stream_configs(endpoint, &addr, &node, &state, &readiness, &metrics);
+        let token = TokenFile::new();
+        let receiver = stream_configs(
+            endpoint, &token.0, &addr, &node, &state, &readiness, &metrics,
+        );
 
         let steps = async {
             tap.assert_rejected(minkgw_types::SCHEMA_VERSION, 0).await;
@@ -489,7 +494,7 @@ async fn this_receiver_pairs_with_this_controller_only() {
             tap.see(|log| assert_eq!(log.reports, [fingerprint]));
             // The controller has not seen the report yet.
             let recorded = || {
-                let applied = controller.store.data_plane_applied.get(NODE);
+                let applied = controller.store.data_plane_applied.get(NODE_KEY);
                 applied.is_some_and(|applied| applied.fingerprint == fingerprint)
             };
             assert!(!recorded());

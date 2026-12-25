@@ -1,6 +1,6 @@
 # minkgw Deployment and Operations Guide
 
-minkgw is a Kubernetes Gateway API implementation in Rust. It deploys as a controller (a Kubernetes operator) that watches Gateway API resources, compiles routing config and streams it over mTLS gRPC to the dataplanes (proxies on the Rama network stack) it provisions: one Deployment, Service, PodDisruptionBudget, and optional HorizontalPodAutoscaler per Gateway.
+minkgw is a Kubernetes Gateway API implementation in Rust. It deploys as a controller (a Kubernetes operator) that watches Gateway API resources, compiles routing config and streams it over gRPC with TLS to the dataplanes (proxies on the Rama network stack) it provisions: one Deployment, Service, PodDisruptionBudget, and optional HorizontalPodAutoscaler per Gateway.
 
 ## Prerequisites
 
@@ -26,7 +26,7 @@ On k3s >= v1.37, set `--disable=gateway-api-crd` before first start so its bundl
 The chart is published to GHCR as an OCI artifact with every release, and its images (`ghcr.io/minkgw/controller`, `ghcr.io/minkgw/dataplane`, `linux/amd64` and `linux/arm64`) are tagged with the same version, which the chart pins as its `appVersion`:
 
 ```bash
-helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.7.1 \
+helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.0 \
   --namespace minkgw --create-namespace
 ```
 
@@ -35,7 +35,7 @@ The chart creates:
 - the controller **Deployment** (`RollingUpdate` with `maxSurge: 1, maxUnavailable: 0`, warm standby pods when `controller.replicas >= 2`), its optional **PodDisruptionBudget** (enabled automatically when `controller.replicas >= 2`), and its ClusterIP **Service** (selecting only the active leader Pod via `minkgw.dev/leader: "true"` when `controller.leaderSelector.enabled: true`);
 - the **GatewayClass** `controller.gatewayClassName` (default `minkgw`);
 - the **ServiceAccount**, **ClusterRole** and **ClusterRoleBinding** for the controller, plus a namespaced Role for its leader-election `Lease` (`get`, `create`, `update`) and controller Pod leader labels (`get`, `list`, `patch`);
-- the mTLS **Secret** for the config stream (see below).
+- the TLS **Secret** for the config stream (see below), and an optional **NetworkPolicy** for the controller.
 
 Dataplanes are not chart objects. For every accepted Gateway the controller provisions a dataplane **Deployment** (`dataplane.replicasPerGateway` pods, or delegated when `dataplane.manageReplicas: false` / `dataplane.autoscaling.enabled: true`), a **Service** (`dataplane.service.type`, one port per listener), a **PodDisruptionBudget**, and an optional `autoscaling/v2` **HorizontalPodAutoscaler** (when `dataplane.autoscaling.enabled: true`) in the Gateway's namespace, all owned by the Gateway and garbage-collected with it. The `dataplane.*` values are the template for those objects. Provisioned object names are `minkgw-<gateway>-<first 8 alnum chars of uid>` (truncated to 63 characters, with RFC 1035 DNS-label sanitization for Services). Objects are labelled `gateway.minkgw.dev/name`, `gateway.minkgw.dev/namespace`, and `gateway.networking.k8s.io/gateway-name`, and carry the Gateway's `spec.infrastructure.labels` / `.annotations`. For Gateway names up to 63 characters both `gateway.minkgw.dev/name` (also used in the pod selector) and `gateway.networking.k8s.io/gateway-name` carry the verbatim name; for names over 63 characters both use `<first <=46 chars>_<16-hex FNV-1a-64>` (with a `gw_` fallback prefix if the truncated prefix has no alphanumeric characters), so `-l gateway.networking.k8s.io/gateway-name=<name>` and `-l gateway.minkgw.dev/name=<name>` will not match objects of Gateways with names over 63 characters. Each dataplane receives only its Gateway's config over the gRPC stream and has no Kubernetes API access. The Gateway's `status.addresses` is the Service's address (the LoadBalancer ingress once assigned, the ClusterIP otherwise), published once the controller can reach a ready dataplane through it.
 
@@ -47,6 +47,10 @@ Dataplanes are not chart objects. For every accepted Gateway the controller prov
 - **Optional conservative two-stage path:** To keep the legacy Service selector during the initial upgrade, pass `--set controller.leaderSelector.enabled=false` (selects `Recreate` automatically while still rolling dataplanes onto `disconnected_since` readiness), verify all Gateways pass the completion gate in [MIP-0001 §2.3](./mip-0001-ha.md#23-routing-dataplanes-strictly-to-the-active-leader), and then upgrade again with `controller.leaderSelector.enabled: true` (and `controller.replicas: 2` if desired).
 
 - **Config stream schema (`5.0.0`):** a controller only serves dataplanes with the same schema major version, and rejects others with `FailedPrecondition`. Dataplanes from releases with schema `3.x` (up to `0.7.1`) keep serving their last config, without endpoint, route or certificate updates, until they are replaced. Do not pin `dataplane.image.tag` to another release than the controller's: such pods receive no config, and new ones never become ready. The same holds for a rollback.
+- **Config stream key (upgrading from `0.7.1` or older):** these releases copied the controller's TLS private key into every Gateway's namespace, where it gave access to the config of every Gateway. The chart now generates a new CA and certificate in a Secret with a new name, Helm removes the old Secret, and the controller deletes each copy once its Gateway's Deployment has finished rolling out.
+  - If you set `grpcTls.secretName`, create a **new CA**, issue a new certificate from it and update the Secret in the same upgrade. The holder of the old key can otherwise still pose as the controller to dataplanes that trust the old CA.
+  - If users you do not trust could read Secrets or create pods in a Gateway's namespace, also replace the private keys of all listener certificates and backend client certificates.
+  - Copies of the old key remain while a rollout is stuck. List what is left with `kubectl get secrets -A -l app.kubernetes.io/managed-by=minkgw --field-selector type=kubernetes.io/tls`.
 - **Removing a client CA or certificate around an upgrade:** a rejected dataplane keeps the client CAs and certificates of its last config, and `Programmed` can reflect a single updated pod. Before you consider a CA removed, check that every pod of the Gateway runs the new image and that the old ones have left the Service's endpoints:
 
   ```bash
@@ -62,14 +66,19 @@ By default (`dataplane.manageReplicas: true`), the controller manages `Deploymen
 - **External scalers (`dataplane.manageReplicas: false`):** Leaves scaling to `kubectl scale`, Argo Rollouts, KEDA, or custom HPAs. New Gateways are created once with `spec.replicas = dataplane.replicasPerGateway`; existing Deployments transfer `f:spec.f:replicas` ownership safely using a non-forced Server-Side Apply claim (`minkgw-provisioner-replicas-handoff` guarded by `resourceVersion`) before dropping `minkgw-provisioner`'s field ownership, preserving the current live pod count and surviving reconciles and controller restarts.
 - **Built-in `autoscaling/v2` HPA (`dataplane.autoscaling.enabled: true`):** Provisions a Gateway-owned `HorizontalPodAutoscaler` targeting the per-Gateway dataplane `Deployment` (`minReplicas`, `maxReplicas`, `targetCPUUtilizationPercentage`, and/or `targetMemoryUtilizationPercentage`), automatically delegates `Deployment.spec.replicas`, configures the dataplane PDB (`maxUnavailable: 1` when `minReplicas >= 2`), and deletes the owned HPA if `dataplane.autoscaling.enabled` is turned back off.
 
-### mTLS on the config stream
+### TLS and dataplane identity on the config stream
 
-The stream between controller and dataplanes carries the compiled routing config and the Gateways' TLS private keys, so it is encrypted and mutually authenticated by default (`grpcTls.enabled: true`):
+The stream between controller and dataplanes carries the compiled routing config and the Gateways' TLS private keys, so it is encrypted by default (`grpcTls.enabled: true`), and a dataplane only gets the config of the Gateway it was provisioned for:
 
-- With `grpcTls.secretName` empty, the chart generates a CA and a certificate for the controller Service (SANs `<release>-minkgw-controller`, `.<namespace>`, `.<namespace>.svc`, `.<namespace>.svc.cluster.local`; ten years) into the Secret `<release>-minkgw-grpc-tls`, and keeps the existing material on every upgrade.
-- To bring your own, set `grpcTls.secretName` to a Secret in the release namespace with `ca.crt`, `tls.crt` and `tls.key`. The certificate must be valid for the host the dataplanes dial: the controller Service name, or `dataplane.controllerUrl` when set. The dataplanes present the same certificate as their client identity, so it needs the `clientAuth` extended key usage as well as `serverAuth`.
-- A pod can only mount Secrets from its own namespace, so the controller copies the three keys into a Gateway-owned Secret (named like the Deployment) in each Gateway's namespace and mounts that. Changing the source Secret re-provisions every Gateway; the controller itself reads its certificate at start, so restart it after rotating.
-- `grpcTls.enabled: false` sends the stream in plaintext. Local development only.
+- With `grpcTls.secretName` empty, the chart generates a CA and a certificate for the controller Service (SANs `<release>-minkgw-controller`, `.<namespace>`, `.<namespace>.svc`, `.<namespace>.svc.cluster.local`; ten years) into the Secret `<release>-minkgw-config-stream-tls`, and keeps the existing material on every upgrade.
+- To bring your own, set `grpcTls.secretName` to a Secret in the release namespace with `ca.crt`, `tls.crt` and `tls.key`. The certificate must be valid for the host the dataplanes dial: the controller Service name, or `dataplane.controllerUrl` when set. It needs the `serverAuth` extended key usage.
+- A pod can only mount Secrets from its own namespace, so the controller copies `ca.crt`, and nothing else, into a Gateway-owned Secret (`mgw-ca-<gateway>-<uid>`) in each Gateway's namespace. The private key stays in the release namespace. Changing the source Secret re-provisions every Gateway; the controller itself reads its certificate at start, so restart it after rotating.
+- Every dataplane pod mounts a projected ServiceAccount token that is valid for one hour and only for the audience `minkgw.dev/gateway/<namespace>/<name>` of its Gateway. The kubelet renews it, and the dataplane reads it again for every call. The controller has the API server check it (`TokenReview`, for which it needs `create` on `tokenreviews.authentication.k8s.io`), and accepts only a token of a pod in the Gateway's namespace. This is always on, also with `grpcTls.enabled: false`.
+- The controller checks the token of an open stream again every five minutes and closes the stream when the token has expired or the pod is gone. A healthy pod reconnects at once with its new token and keeps serving, so a reconnect about every hour is normal. While the API server gives no answer, a stream stays open for up to about an hour after its last successful check.
+- One client address can have four checks at a time, and a failed one counts for a second longer. Pods behind one address, for example because of source NAT, share this limit.
+- **The namespace is the boundary.** Anyone who can create pods in a Gateway's namespace, or tokens for its ServiceAccounts, can read that Gateway's config, including the listener private keys. They cannot read the config of a Gateway in another namespace. Give tenants that must not see each other's keys their own namespaces, not only their own Gateways.
+- `controller.networkPolicy.enabled: true` adds a NetworkPolicy that admits only pods with the dataplane labels to port 50051. It is a second layer: any pod can carry these labels.
+- `grpcTls.enabled: false` sends the stream, tokens included, in plaintext. Local development only.
 
 ### Cloud LoadBalancers
 
@@ -127,7 +136,8 @@ The stream between controller and dataplanes carries the compiled routing config
 | `dataplane.service.type` | `LoadBalancer` | Type of every per-Gateway Service; `ClusterIP` on k3d and for in-cluster clients |
 | `dataplane.service.annotations` | `{}` | Annotations on every per-Gateway Service |
 | `dataplane.service.loadBalancerIpAnnotation` | `""` | Optional annotation key on `LoadBalancer` Services for static `Gateway.spec.addresses` IPs (e.g. `metallb.io/loadBalancerIPs`); empty uses `spec.loadBalancerIP` |
-| `grpcTls.enabled` | `true` | mTLS on the config stream |
+| `controller.networkPolicy.enabled` | `false` | NetworkPolicy that admits only dataplane pods to the config stream port |
+| `grpcTls.enabled` | `true` | TLS on the config stream |
 | `grpcTls.secretName` | `""` | Your own Secret (`ca.crt`, `tls.crt`, `tls.key`); empty generates one |
 | `serviceAccount.create` / `.name` / `.annotations` | `true` / `""` / `{}` | Controller ServiceAccount |
 | `nameOverride` / `fullnameOverride` | `""` | Resource naming |
@@ -199,7 +209,7 @@ helm upgrade --install minkgw deploy/helm --namespace minkgw \
   --wait
 ```
 
-`pullPolicy=Never` keeps Kubernetes from pulling the chart's default `ghcr.io` images instead of the ones imported into k3d. The default mTLS path runs locally too; nothing needs to be disabled.
+`pullPolicy=Never` keeps Kubernetes from pulling the chart's default `ghcr.io` images instead of the ones imported into k3d. The default TLS and pod token authentication work locally too; nothing needs to be disabled.
 
 ### Teardown
 

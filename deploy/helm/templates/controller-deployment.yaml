@@ -192,7 +192,7 @@ spec:
             - name: MINKGW_CONTROLLER_ADDR
               value: {{ .Values.dataplane.controllerUrl | default (printf "%s.%s:%d" (include "minkgw.controllerServiceName" .) .Release.Namespace (.Values.controller.grpcPort | int)) | quote }}
             {{- if .Values.grpcTls.enabled }}
-            # Copied into each Gateway's namespace for its dataplane pods.
+            # Its ca.crt goes to each Gateway's namespace for the dataplane pods.
             - name: MINKGW_GRPC_TLS_SECRET
               value: {{ include "minkgw.grpcTlsSecretName" . | quote }}
             {{- end }}
@@ -231,6 +231,7 @@ spec:
               value: /etc/grpc-tls/tls.crt
             - name: GRPC_TLS_KEY
               value: /etc/grpc-tls/tls.key
+            # Checked at start, because the dataplanes verify the controller with it.
             - name: GRPC_TLS_CA
               value: /etc/grpc-tls/ca.crt
             {{- end }}

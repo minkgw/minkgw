@@ -17,9 +17,10 @@ A minimalist Kubernetes Gateway API implementation in Rust, serving traffic on [
 - **Formal verification.** The [controller loop](docs/mip-0003-verification.md) and
   [dataplane core](docs/mip-0004-dp-verification.md) are model checked exhaustively over small,
   bounded scenarios.
-- **Direct compilation over mTLS gRPC.** The controller watches Gateway API resources, compiles them
+- **Direct compilation over authenticated gRPC.** The controller watches Gateway API resources, compiles them
   straight into a protobuf `CompiledConfig`, and streams each Gateway's slice to its dedicated
-  dataplane pods over mTLS gRPC.
+  dataplane pods over gRPC with TLS. A pod proves which Gateway it serves with a ServiceAccount
+  token.
 - **Lock-free reloads on a stack-independent core.** Everything minkgw decides lives in
   `minkgw-dataplane-core`; config updates swap atomically via `ArcSwap` so reloads never drop
   connections. `minkgw-dataplane` serves that core on [Rama](https://github.com/plabayo/rama) with
@@ -34,8 +35,8 @@ Prerequisites: a Kubernetes 1.32+ cluster, `kubectl`, Helm 3.8+.
 kubectl apply --server-side --force-conflicts \
   -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.1/experimental-install.yaml
 
-# minkgw: controller, GatewayClass `minkgw`, mTLS material for the config stream
-helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.7.1 \
+# minkgw: controller, GatewayClass `minkgw`, TLS certificate for the config stream
+helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.0 \
   --namespace minkgw --create-namespace
 ```
 
@@ -131,7 +132,7 @@ See [`docs/`](docs/) for detailed design and operational guides:
 ### Helm Values
 
 ```bash
-helm upgrade --install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.7.1 \
+helm upgrade --install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.0 \
   --namespace minkgw --create-namespace \
   --set dataplane.replicasPerGateway=3
 ```
@@ -154,8 +155,9 @@ helm upgrade --install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.7.1
 | `dataplane.service.type` | `LoadBalancer` | Per-Gateway Service type; use `ClusterIP` on k3d |
 | `dataplane.service.loadBalancerIpAnnotation` | `""` | Optional annotation key on `LoadBalancer` Services for static `Gateway.spec.addresses` IPs (e.g. `metallb.io/loadBalancerIPs`); empty uses `spec.loadBalancerIP` |
 | `dataplane.logLevel` | `info` | `RUST_LOG` |
-| `grpcTls.enabled` | `true` | mTLS on the config stream. The chart generates a CA and controller certificate on first install and keeps them across upgrades; the controller copies the Secret into each Gateway's namespace |
+| `grpcTls.enabled` | `true` | TLS on the config stream. The chart generates a CA and controller certificate on first install and keeps them across upgrades; the controller copies only the CA certificate into each Gateway's namespace |
 | `grpcTls.secretName` | `""` | Bring your own Secret (`ca.crt`, `tls.crt`, `tls.key`) instead of the generated one |
+| `controller.networkPolicy.enabled` | `false` | NetworkPolicy that admits only dataplane pods to the config stream port |
 
 ## Building from Source
 

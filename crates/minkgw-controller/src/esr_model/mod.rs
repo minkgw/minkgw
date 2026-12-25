@@ -10,6 +10,8 @@ pub(crate) mod api_server;
 pub(crate) mod checker;
 pub(crate) mod election;
 pub(crate) mod explorer;
+pub(crate) mod identity;
+mod identity_scenarios;
 pub(crate) mod kinds;
 pub(crate) mod properties;
 pub(crate) mod scenarios;
@@ -35,6 +37,7 @@ pub(crate) mod mutations {
         static COMPARE_WALL_CLOCK_FOR_TAKEOVER: Cell<bool> = const { Cell::new(false) };
         static SKIP_PRESERVE_LAST_TRANSITION_TIMES: Cell<bool> = const { Cell::new(false) };
         static SKIP_GATEWAY_STATUS_RV: Cell<bool> = const { Cell::new(false) };
+        static WITHDRAW_KEY_BEFORE_ROLLOUT: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(crate) struct MutationGuard {
@@ -163,6 +166,14 @@ pub(crate) mod mutations {
 
     pub(crate) fn with_skip_preserve_last_transition_times() -> MutationGuard {
         set(&SKIP_PRESERVE_LAST_TRANSITION_TIMES)
+    }
+
+    pub(crate) fn withdraw_key_before_rollout() -> bool {
+        WITHDRAW_KEY_BEFORE_ROLLOUT.with(Cell::get)
+    }
+
+    pub(crate) fn with_withdraw_key_before_rollout() -> MutationGuard {
+        set(&WITHDRAW_KEY_BEFORE_ROLLOUT)
     }
 
     pub(crate) fn skip_gateway_status_rv() -> bool {
