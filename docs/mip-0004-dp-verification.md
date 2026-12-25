@@ -156,7 +156,7 @@ Extract the per-message logic from [`stream_from_client`](../crates/minkgw-datap
 | Unsupported enforce policy or invalid policy | Retain the installed config, reset `AppliedConfig` including the live identity and withhold the report. |
 | Unsupported external auth with otherwise supported policy | Install the fail-closed snapshot, track its live identity, clear the advertised identity and digests, and skip `mark_configured` for this message. |
 | Unsupported audit only, with supported auth | Apply, advertise the default enforce digest and leave the audit digest empty. |
-| Supported update, failed report | Keep the installed state and advertise the applied identity on reconnect. |
+| Supported update, failed report | Keep the installed state and advertise the applied identity on reconnect. Send the report again with backoff until it succeeds or the identity is replaced or withdrawn, also after a reconnect, where the controller may have had no room to record the claim. |
 
 Use distinct nonzero fingerprints and a supported A. Drive **A → B → reconnect → A** twice. With unsupported auth in B, the middle request sees B's fail-closed behaviour. With unsupported enforcement in B, it still sees A. Both reconnects must carry zero version and fingerprint and empty digests. Both final A messages must be applied. Also send B twice in the unsupported-auth case. The second B must leave the snapshot allocation unchanged. Check the actual reconnect payload and a probe request after each step. A heartbeat alone must never make a cold dataplane ready.
 

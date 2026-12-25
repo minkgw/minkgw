@@ -53,7 +53,7 @@ flowchart TD
     end
 
     K8s -- "watches" --> MainRT
-    GrpcServer -- "CompiledConfig gRPC stream (mTLS)" --> Receiver
+    GrpcServer -- "CompiledConfig gRPC stream (TLS, pod token)" --> Receiver
 ```
 
 The system has three distinct runtime boundaries in each binary, all isolated by OS threads with their own single-threaded tokio runtimes. This isolation is deliberate — it guarantees that reconciler storms can't starve the compilation loop, and that neither can starve the gRPC server.

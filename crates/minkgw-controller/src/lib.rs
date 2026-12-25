@@ -2,6 +2,7 @@ pub mod clock;
 pub mod compiler;
 #[cfg(test)]
 mod conformance_tests;
+pub mod dataplane_auth;
 pub mod descriptors;
 #[cfg(all(test, not(coverage)))]
 pub(crate) mod esr_model;

@@ -540,6 +540,7 @@ pub(crate) async fn spawn_test_config_server(
         tx,
         store,
         shutdown: shutdown.clone(),
+        auth: crate::dataplane_auth::fake::authenticator(),
     };
     tokio::spawn(async move {
         let incoming =
@@ -559,7 +560,7 @@ pub(crate) async fn spawn_test_config_server(
 
 pub(crate) async fn call_stream_config(server: &ConfigServer) -> Result<(), tonic::Status> {
     server
-        .stream_config(tonic::Request::new(ConfigRequest {
+        .stream_config(crate::dataplane_auth::fake::stream(ConfigRequest {
             node_id: "dp-1".into(),
             last_known_version: 0,
             schema_version: minkgw_types::SCHEMA_VERSION.into(),

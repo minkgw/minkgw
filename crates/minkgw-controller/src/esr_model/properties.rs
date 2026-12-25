@@ -38,6 +38,25 @@ fn foreign_status_entries(obj: &Value, list_field: &str) -> Vec<Value> {
         .collect()
 }
 
+/// The key Secret that a Deployment's old pods mount stays until they are
+/// replaced: without it, they could not start again.
+pub(crate) fn check_mounted_key_kept(before: &Sim, after: &Sim) -> Result<(), String> {
+    let has_key = |sim: &Sim, key: &ObjKey| {
+        let secret = sim.cluster.objects.get(key);
+        secret.is_some_and(|s| s["data"]["tls.key"].is_string())
+    };
+    for (_, namespace, name) in after.unfinished_rollouts() {
+        let secret = ("secrets".into(), namespace, name);
+        if has_key(before, &secret) && !has_key(after, &secret) {
+            return Err(format!(
+                "MOUNTED KEY: Secret {}/{} is withdrawn before the rollout has finished",
+                secret.1, secret.2
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Property 1: every `/status` write to a route or `BackendTLSPolicy` preserves
 /// all foreign `controllerName` entries verbatim (including order/multiset).
 pub(crate) fn check_foreign_status_preserved(

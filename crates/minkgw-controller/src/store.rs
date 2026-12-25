@@ -76,7 +76,7 @@ pub struct ConfigStore {
     pub superseded_slices: DashMap<NamespacedName, Vec<(u64, MonotonicInstant)>>,
     /// Monotonic clock used for `PROGRAMMED_GRACE` expiry and the compile loop.
     clock: std::sync::Arc<dyn MonotonicClock>,
-    /// node_id -> what that data plane runs: which Gateway it is dedicated to
+    /// [`data_plane_node`] -> what that data plane runs: which Gateway it is dedicated to
     /// and the fingerprint / policy digests of the config it has applied.
     pub data_plane_applied: DashMap<String, AppliedState>,
     /// Ready pod names per `(svc_namespace, svc_name)`, partitioned by EndpointSlice name.
@@ -968,7 +968,8 @@ impl ConfigStore {
 
             let mut pending: u64 = 0;
             for pod in &ready_pods {
-                let matched = self.data_plane_applied.get(pod).is_some_and(|applied| {
+                let node = data_plane_node(&svc_key.0, pod);
+                let matched = self.data_plane_applied.get(&node).is_some_and(|applied| {
                     applied.gateway == *gw_key
                         && applied.enforce_digest == exp_enforce
                         && applied.audit_digest == exp_audit
@@ -2880,6 +2881,11 @@ impl RouteState for L4RouteState {
     fn backend_refs(&self) -> Vec<&BackendRefState> {
         self.backend_refs.iter().collect()
     }
+}
+
+/// Key of the data plane pod `namespace/pod` in [`ConfigStore::data_plane_applied`].
+pub fn data_plane_node(namespace: &str, pod: &str) -> String {
+    format!("{namespace}/{pod}")
 }
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq, PartialOrd, Ord)]

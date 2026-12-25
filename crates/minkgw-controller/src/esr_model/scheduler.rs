@@ -40,6 +40,10 @@ pub(crate) enum Step {
     /// Kubernetes' EndpointSlice controller publishes the slice of a Service
     /// whose Deployment's pods have become ready.
     Endpoints(ObjKey),
+    /// Kubernetes' Deployment controller has replaced every pod of an older
+    /// template. Only a Deployment that already reports a status, as a scenario
+    /// may give it, has this step: the others never report one.
+    Rollout(ObjKey),
     Watch(Kind),
     Bus(Kind),
     Reconcile(Kind, Key),
@@ -207,6 +211,16 @@ pub(crate) fn model_timestamp(rv: u64) -> k8s_openapi::jiff::Timestamp {
     let base: k8s_openapi::jiff::Timestamp =
         "2026-01-01T00:00:00Z".parse().expect("valid timestamp");
     base + std::time::Duration::from_secs(rv.saturating_add(1))
+}
+
+/// The status of `deployment` once all its pods run the current template.
+pub(crate) fn finished_rollout(deployment: &Value) -> Value {
+    let replicas = &deployment["spec"]["replicas"];
+    json!({
+        "observedGeneration": deployment["metadata"]["generation"],
+        "replicas": replicas,
+        "updatedReplicas": replicas,
+    })
 }
 
 /// What every step shares: the runtime the reconciles run on and the client
@@ -987,6 +1001,20 @@ impl Sim {
         self.cached_of(Kind::Gateway)
     }
 
+    /// The Deployments that still have pods of an older template.
+    pub(crate) fn unfinished_rollouts(&self) -> impl Iterator<Item = ObjKey> + '_ {
+        self.cluster
+            .objects
+            .iter()
+            .filter(|(k, o)| {
+                k.0 == "deployments"
+                    && !Self::is_terminating(o)
+                    && !o["status"].is_null()
+                    && o["status"] != finished_rollout(o)
+            })
+            .map(|(k, _)| k.clone())
+    }
+
     /// Services with no EndpointSlice yet whose selector matches the pod
     /// template of a Deployment: its pods become ready, and nothing else in
     /// the model makes pods. A Service that selects no modelled pods gets no
@@ -1112,6 +1140,7 @@ impl Sim {
         if self.kinds.contains_key(&Kind::EndpointSlice) {
             steps.extend(self.services_awaiting_endpoints().map(Step::Endpoints));
         }
+        steps.extend(self.unfinished_rollouts().map(Step::Rollout));
         for &kind in self.kinds.keys() {
             if self.cluster.watch.get(&kind).is_some_and(|q| !q.is_empty()) {
                 steps.push(Step::Watch(kind));
@@ -1148,6 +1177,7 @@ impl Sim {
                     | Step::SyncParents
                     | Step::Finalize(_)
                     | Step::Endpoints(_)
+                    | Step::Rollout(_)
             )
         });
         if !busy {
@@ -1233,6 +1263,22 @@ impl Sim {
             Step::Endpoints(svc) => {
                 let (key, slice) = self.endpoint_slice_of(svc);
                 self.cluster.create(key, slice);
+            }
+            Step::Rollout(key) => {
+                let mut deployment = (*self.cluster.objects[key]).clone();
+                deployment["status"] = finished_rollout(&deployment);
+                let owners = deployment["metadata"]["ownerReferences"].clone();
+                self.cluster.put(key.clone(), deployment);
+                // The Gateway controller watches the Deployments it owns.
+                if let Some(model) = self.kinds.get_mut(&Kind::Gateway) {
+                    let names = owners.as_array().into_iter().flatten();
+                    model.sched_mut().queue.extend(
+                        names
+                            .filter(|o| o["kind"] == "Gateway")
+                            .filter_map(|o| o["name"].as_str())
+                            .map(|name| (key.1.clone(), name.into())),
+                    );
+                }
             }
             Step::SyncParents => {
                 self.store.mark_parents_synced();

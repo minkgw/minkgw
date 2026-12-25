@@ -1,20 +1,14 @@
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tonic::transport::ServerTlsConfig;
 
-/// Optional paths to controller gRPC TLS/mTLS files (`GRPC_TLS_*`).
+/// Paths to the controller's gRPC server certificate and its CA (`GRPC_TLS_*`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrpcTlsPaths {
     pub cert: String,
     pub key: String,
+    /// What data planes verify `cert` with. This server only checks that they can.
     pub ca: Option<String>,
-}
-
-/// Pre-validated controller gRPC TLS configuration built once during preflight
-/// and passed directly to the gRPC server without re-reading files from disk.
-#[derive(Clone, Debug)]
-pub struct ValidatedGrpcTls {
-    pub tls_config: tonic::transport::ServerTlsConfig,
-    pub mtls_enabled: bool,
 }
 
 impl GrpcTlsPaths {
@@ -38,7 +32,9 @@ impl GrpcTlsPaths {
         }
     }
 
-    pub fn load_validated(&self) -> Result<ValidatedGrpcTls, String> {
+    /// The server configuration, built once during preflight so that the gRPC
+    /// server need not read the files again.
+    pub fn load_validated(&self) -> Result<ServerTlsConfig, String> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let cert = read_non_empty("GRPC_TLS_CERT", &self.cert)?;
@@ -71,34 +67,18 @@ impl GrpcTlsPaths {
         }
 
         let identity = tonic::transport::Identity::from_pem(&cert, &key);
-        let mut tls_config = tonic::transport::ServerTlsConfig::new().identity(identity);
-        let mut mtls_enabled = false;
-
-        if let Some(ca_path) = self.ca.as_deref() {
-            let ca_cert = read_non_empty("GRPC_TLS_CA", ca_path)?;
-            let ca_certs = CertificateDer::pem_slice_iter(ca_cert.as_bytes())
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("failed to parse GRPC_TLS_CA PEM at {ca_path}: {e}"))?;
-            if ca_certs.is_empty() {
-                return Err(format!(
-                    "GRPC_TLS_CA at {ca_path} contains no valid certificates"
-                ));
-            }
-            tls_config =
-                tls_config.client_ca_root(tonic::transport::Certificate::from_pem(ca_cert));
-            mtls_enabled = true;
-        }
+        let tls_config = ServerTlsConfig::new().identity(identity);
 
         // Build the tonic/rustls acceptor eagerly to catch mismatched cert/key
-        // pairs and invalid roots before reporting standby readiness or taking the Lease.
+        // pairs before reporting standby readiness or taking the Lease.
         tonic::transport::Server::builder()
             .tls_config(tls_config.clone())
             .map_err(|e| format!("invalid gRPC TLS configuration: {e}"))?;
 
-        Ok(ValidatedGrpcTls {
-            tls_config,
-            mtls_enabled,
-        })
+        if let Some(ca_path) = &self.ca {
+            validate_ca(ca_path)?;
+        }
+        Ok(tls_config)
     }
 }
 
@@ -122,6 +102,26 @@ pub(crate) fn server_pair_validations() -> usize {
     SERVER_PAIR_VALIDATIONS.with(std::cell::Cell::get)
 }
 
+/// Check that data planes can load the CA at `path`. A CA they cannot use would
+/// only show once every new pod fails to connect.
+fn validate_ca(path: &str) -> Result<(), String> {
+    let pem = read_non_empty("GRPC_TLS_CA", path)?;
+    let certs = CertificateDer::pem_slice_iter(pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("failed to parse GRPC_TLS_CA PEM at {path}: {e}"))?;
+    if certs.is_empty() {
+        return Err(format!(
+            "GRPC_TLS_CA at {path} contains no valid certificates"
+        ));
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    certs.into_iter().try_for_each(|cert| {
+        roots
+            .add(cert)
+            .map_err(|e| format!("GRPC_TLS_CA at {path} holds an unusable certificate: {e}"))
+    })
+}
+
 fn read_non_empty(label: &str, path: &str) -> Result<String, String> {
     let contents = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read {label} at {path}: {e}"))?;
@@ -133,9 +133,7 @@ fn read_non_empty(label: &str, path: &str) -> Result<String, String> {
 
 /// Validate and construct gRPC TLS configuration from configured PEM files
 /// before standby readiness or Lease acquisition.
-pub fn preflight_grpc_tls(
-    paths: Option<&GrpcTlsPaths>,
-) -> Result<Option<ValidatedGrpcTls>, String> {
+pub fn preflight_grpc_tls(paths: Option<&GrpcTlsPaths>) -> Result<Option<ServerTlsConfig>, String> {
     match paths {
         Some(tls) => tls.load_validated().map(Some),
         None => Ok(None),
@@ -180,7 +178,6 @@ mod tests {
         let dir = TempDirGuard::new("tls");
         let cert = dir.path.join("tls.crt");
         let key = dir.path.join("tls.key");
-        let ca = dir.path.join("ca.crt");
 
         assert!(preflight_grpc_tls(None).unwrap().is_none());
 
@@ -188,7 +185,7 @@ mod tests {
         let paths = GrpcTlsPaths {
             cert: cert.to_string_lossy().into_owned(),
             key: key.to_string_lossy().into_owned(),
-            ca: Some(ca.to_string_lossy().into_owned()),
+            ca: None,
         };
         assert!(
             preflight_grpc_tls(Some(&paths))
@@ -199,7 +196,6 @@ mod tests {
         // Empty cert fails
         std::fs::write(&cert, "   \n").unwrap();
         std::fs::write(&key, TEST_KEY_PEM).unwrap();
-        std::fs::write(&ca, TEST_CERT_PEM).unwrap();
         assert!(
             preflight_grpc_tls(Some(&paths))
                 .unwrap_err()
@@ -247,38 +243,38 @@ mod tests {
                 .contains("invalid gRPC TLS configuration")
         );
 
-        // Missing or garbage CA fails
+        // A matching pair succeeds.
         std::fs::write(&key, TEST_KEY_PEM).unwrap();
-        std::fs::remove_file(&ca).unwrap();
-        assert!(
-            preflight_grpc_tls(Some(&paths))
-                .unwrap_err()
-                .contains("GRPC_TLS_CA")
-        );
-        std::fs::write(&ca, "not a ca cert").unwrap();
-        assert!(
-            preflight_grpc_tls(Some(&paths))
-                .unwrap_err()
-                .contains("GRPC_TLS_CA")
-        );
+        assert!(preflight_grpc_tls(Some(&paths)).unwrap().is_some());
 
-        // Valid cert + matching key without CA succeeds with mTLS disabled
-        let paths_no_ca = GrpcTlsPaths {
-            cert: paths.cert.clone(),
-            key: paths.key.clone(),
-            ca: None,
+        // The CA that the data planes get must be one they can load.
+        let ca = dir.path.join("ca.crt");
+        let paths = GrpcTlsPaths {
+            ca: Some(ca.to_string_lossy().into_owned()),
+            ..paths
         };
-        let tls_no_ca = preflight_grpc_tls(Some(&paths_no_ca))
-            .unwrap()
-            .expect("TLS config must be built");
-        assert!(!tls_no_ca.mtls_enabled);
-
-        // Valid cert + matching key + valid CA succeeds with mTLS enabled
+        let not_x509 = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        for (content, expected) in [
+            (None, "failed to read GRPC_TLS_CA"),
+            (Some(" \n".to_string()), "is empty"),
+            (Some("garbage".into()), "contains no valid certificates"),
+            (
+                Some(not_x509.replace("AAAA", "!!!!")),
+                "failed to parse GRPC_TLS_CA PEM",
+            ),
+            (
+                Some(format!("{TEST_CERT_PEM}{not_x509}")),
+                "unusable certificate",
+            ),
+        ] {
+            if let Some(content) = content {
+                std::fs::write(&ca, content).unwrap();
+            }
+            let error = preflight_grpc_tls(Some(&paths)).unwrap_err();
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
         std::fs::write(&ca, TEST_CERT_PEM).unwrap();
-        let tls_mtls = preflight_grpc_tls(Some(&paths))
-            .unwrap()
-            .expect("mTLS config must be built");
-        assert!(tls_mtls.mtls_enabled);
+        assert!(preflight_grpc_tls(Some(&paths)).unwrap().is_some());
     }
 
     /// X.509 v1 leaf for `TEST_KEY_PEM`, with the hostname in its common name.
