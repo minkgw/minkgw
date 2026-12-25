@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **A revoked `ReferenceGrant` now stops use of a cross-namespace backend client certificate on the next compile:** the compiler checks the grant again before it reads the Secret named by a Gateway's `spec.tls.backend.clientCertificateRef`. Previously, the certificate and private key were still sent to the Gateway's dataplane until the Gateway was reconciled.
 
 ### Fixed
+- A `Gateway` listener's `attachedRoutes` no longer counts `HTTPRoute`s that are attached to a `ListenerSet` with the same namespace and name as the `Gateway`.
 - An endpoint that fails is now taken out of rotation in every Service that uses it, after a failure there. While it was ejected for one Service, failures for another did not eject it. The same happened within one Service when its endpoints changed during an ejection: the failing endpoint came back at once and stayed in rotation until the first ejection would have ended.
 - Endpoints that fail at the same moment can no longer all be taken out of rotation. The dataplane keeps the last ready endpoint of a Service, but two concurrent failures could remove the last two, and requests then failed until an ejection ended. A failure right at the end of an ejection now also starts a new one of full length.
 - The limit of 1,024 idle HTTP/1 backend connections per dataplane pod now holds when several requests finish at the same time.
