@@ -1,6 +1,8 @@
 //! MIP-0004 section 4.2, "TLSRoute rotation trace", from the Secrets to the
 //! installed config. Gateway `infra/gw` terminates TLS for a TLSRoute on
-//! listener A and serves B over HTTPS, each with a Secret of its own. A's Secret
+//! listener A and serves B over HTTPS, each with a Secret of its own. A belongs
+//! to the Gateway or to its ListenerSet `apps/ls`, and then its Secret, route
+//! and backend are in `apps` too. A's Secret
 //! breaks in the same change that rotates B's. The slices the controller
 //! compiles then, with their computed fingerprints, run through the receiver.
 
@@ -25,8 +27,10 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::compiler::{compile_config, config_fingerprint, scope_config};
+use crate::gateway_types::{ListenerSet, TLSRoute};
+use crate::grant_fixture::Owner;
 use crate::reconcilers::gateway::tests::{TEST_CERT_PEM, TEST_KEY_PEM};
-use crate::reconcilers::{gateway, secret, tls_route};
+use crate::reconcilers::{PerListenerConditions, gateway, listener_set, secret, tls_route};
 use crate::store::{
     BackendRefState, ConfigStore, GatewayClassState, GatewayTlsState, HTTPRouteRuleState,
     HTTPRouteState, NamespacedName, ParentKind, ParentRefState, ServiceKey,
@@ -40,11 +44,15 @@ const B_HOST: &str = "b.example.com";
 const PLAIN_HOST: &str = "plain.example.com";
 const A_ENDPOINT: &str = "10.0.0.9";
 
-fn infra(name: &str) -> NamespacedName {
+fn key(namespace: &str, name: &str) -> NamespacedName {
     NamespacedName {
-        namespace: "infra".into(),
+        namespace: namespace.into(),
         name: name.into(),
     }
+}
+
+fn infra(name: &str) -> NamespacedName {
+    key("infra", name)
 }
 
 /// A new certificate and key for B, in PEM.
@@ -66,12 +74,15 @@ fn status(accepted: &str, resolved: &str, reason: &str, programmed: &str) -> [St
 
 struct Controller {
     store: ConfigStore,
+    /// Of listener A.
+    owner: Owner,
+    /// Whether A precedes B on the Gateway.
     a_first: bool,
     version: u64,
 }
 
 impl Controller {
-    fn new(a_first: bool, b: &(String, String)) -> Self {
+    fn new(owner: Owner, a_first: bool, b: &(String, String)) -> Self {
         let store = ConfigStore::new();
         store.gateway_classes.insert(
             "minkgw".into(),
@@ -82,27 +93,15 @@ impl Controller {
         );
         let controller = Self {
             store,
+            owner,
             a_first,
             version: 0,
         };
         controller.apply_secret("a", TEST_CERT_PEM, TEST_KEY_PEM);
         controller.apply_secret("b", &b.0, &b.1);
-        controller.set_endpoint("tcp", 9000, A_ENDPOINT);
-        controller.set_endpoint("web", 80, "10.0.0.1");
-        controller.reconcile_gateway();
-
-        let route = serde_json::from_value(json!({
-            "apiVersion": "gateway.networking.k8s.io/v1",
-            "kind": "TLSRoute",
-            "metadata": { "name": "a", "namespace": "infra", "generation": 1 },
-            "spec": {
-                "parentRefs": [{ "name": "gw", "sectionName": "a" }],
-                "hostnames": [A_HOST],
-                "rules": [{ "backendRefs": [{ "name": "tcp", "port": 9000 }] }],
-            },
-        }))
-        .unwrap();
-        tls_route::reconcile_tls_route_inner(&route, &controller.store).unwrap();
+        controller.set_endpoint(owner.namespace(), "tcp", 9000, A_ENDPOINT);
+        controller.set_endpoint("infra", "web", 80, "10.0.0.1");
+        controller.reconcile();
         let parent = |section: &str| ParentRefState {
             parent_kind: ParentKind::Gateway,
             gateway_namespace: "infra".into(),
@@ -141,19 +140,24 @@ impl Controller {
     }
 
     fn apply_secret(&self, name: &str, cert: &str, key: &str) {
+        let namespace = if name == "a" {
+            self.owner.namespace()
+        } else {
+            "infra"
+        };
         let object = serde_json::from_value(json!({
             "apiVersion": "v1",
             "kind": "Secret",
-            "metadata": { "name": name, "namespace": "infra" },
+            "metadata": { "name": name, "namespace": namespace },
             "stringData": { "tls.crt": cert, "tls.key": key },
         }));
         secret::reconcile_inner(&object.unwrap(), &self.store).unwrap();
     }
 
-    fn set_endpoint(&self, service: &str, port: u16, address: &str) {
+    fn set_endpoint(&self, namespace: &str, service: &str, port: u16, address: &str) {
         self.store.endpoints.insert(
             ServiceKey {
-                namespace: "infra".into(),
+                namespace: namespace.into(),
                 name: service.into(),
                 port,
             },
@@ -164,33 +168,39 @@ impl Controller {
         );
     }
 
-    fn reconcile_gateway(&self) -> Statuses {
+    /// Reconcile the Gateway, then the ListenerSet if it owns A, then A's route,
+    /// which stays accepted.
+    fn reconcile(&self) -> Statuses {
         let tls = |name: &str, port: u16, protocol: &str, hostname: &str| {
             json!({
                 "name": name, "port": port, "protocol": protocol, "hostname": hostname,
                 "tls": { "mode": "Terminate", "certificateRefs": [{ "name": name }] },
             })
         };
+        let a = tls("a", A_PORT, "TLS", A_HOST);
         let mut listeners = vec![
-            tls("a", A_PORT, "TLS", A_HOST),
             tls("b", B_PORT, "HTTPS", B_HOST),
             json!({ "name": "plain", "port": 80, "protocol": "HTTP", "hostname": PLAIN_HOST }),
         ];
-        if !self.a_first {
-            listeners.swap(0, 1);
+        if self.owner == Owner::Gateway {
+            listeners.insert(if self.a_first { 0 } else { 1 }, a.clone());
         }
-        let (state, conditions, _) = gateway::evaluate_gateway(
+        let (state, mut conditions, _) = gateway::evaluate_gateway(
             "gw",
             "infra",
             1,
             "minkgw",
             &serde_json::from_value::<Vec<_>>(listeners.into()).unwrap(),
             &GatewayTlsState::default(),
-            None,
+            Some("All".into()),
             vec![],
             &self.store,
         );
         self.store.gateways.insert(infra("gw"), state);
+        if self.owner == Owner::ListenerSet {
+            conditions.extend(self.reconcile_listener_set(a));
+        }
+        self.reconcile_route();
         conditions
             .into_iter()
             .map(|(name, conditions, _)| {
@@ -205,6 +215,42 @@ impl Controller {
                 (name, status)
             })
             .collect()
+    }
+
+    fn reconcile_listener_set(&self, a: serde_json::Value) -> PerListenerConditions {
+        let ls: ListenerSet = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "ListenerSet",
+            "metadata": { "name": "ls", "namespace": "apps", "generation": 1 },
+            "spec": { "parentRef": { "name": "gw", "namespace": "infra" }, "listeners": [a] },
+        }))
+        .unwrap();
+        let (state, _, conditions) =
+            listener_set::evaluate_listener_set(&ls, &self.store, &BTreeMap::new());
+        self.store.listener_sets.insert(key("apps", "ls"), state);
+        conditions
+    }
+
+    fn reconcile_route(&self) {
+        let namespace = self.owner.namespace();
+        let parent = match self.owner {
+            Owner::Gateway => "gw",
+            Owner::ListenerSet => "ls",
+        };
+        let route: TLSRoute = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "TLSRoute",
+            "metadata": { "name": "a", "namespace": namespace, "generation": 1 },
+            "spec": {
+                "parentRefs": [{ "kind": self.owner.kind(), "name": parent, "sectionName": "a" }],
+                "hostnames": [A_HOST],
+                "rules": [{ "backendRefs": [{ "name": "tcp", "port": 9000 }] }],
+            },
+        }))
+        .unwrap();
+        tls_route::reconcile_tls_route_inner(&route, &self.store).unwrap();
+        let stored = self.store.tls_routes.get(&key(namespace, "a")).unwrap();
+        assert!(stored.parent_refs[0].accepted && stored.parent_refs[0].resolved_refs);
     }
 
     /// Compile and scope as the compilation loop does, which also stamps the
@@ -223,12 +269,12 @@ impl Controller {
         slice
     }
 
-    /// Record the reported fingerprint and reconcile the Gateway again.
+    /// Record the reported fingerprint and reconcile again.
     fn acknowledge(&self, report: &AppliedReport) -> Statuses {
         self.store
             .record_applied(&report.node_id, infra("gw"), report.fingerprint);
         assert!(self.store.is_programmed_for(&infra("gw")));
-        self.reconcile_gateway()
+        self.reconcile()
     }
 }
 
@@ -441,7 +487,14 @@ fn presented(
 
 /// A keeps its route either way, and serves its pair only when `a_serves`. B
 /// presents `b_cert` and reaches `endpoint`.
-fn assert_installed(applied: &Applied, a_serves: bool, b_cert: &str, endpoint: &str, case: &str) {
+fn assert_installed(
+    applied: &Applied,
+    owner: Owner,
+    a_serves: bool,
+    b_cert: &str,
+    endpoint: &str,
+    case: &str,
+) {
     let [a] = applied.l4.tls_listeners.as_slice() else {
         panic!("{case}: one TLS listener");
     };
@@ -450,10 +503,10 @@ fn assert_installed(applied: &Applied, a_serves: bool, b_cert: &str, endpoint: &
     let target = &a.routes[A_HOST];
     assert_eq!(
         (&*target.namespace, &*target.service, target.port),
-        ("infra", "tcp", 9000),
+        (owner.namespace(), "tcp", 9000),
         "{case}"
     );
-    let tcp = (Arc::from("infra"), Arc::from("tcp"), 9000);
+    let tcp = (Arc::from(owner.namespace()), Arc::from("tcp"), 9000);
     let backend = applied.l4.namespaced_lbs[&tcp].select().unwrap();
     assert_eq!(
         backend,
@@ -498,10 +551,15 @@ async fn a_tls_route_listener_loses_its_certificate_while_another_listener_rotat
     let good = Some((TEST_CERT_PEM, TEST_KEY_PEM));
 
     for (fault, bad_cert, bad_key) in malformed_server_pairs() {
-        for a_first in [true, false] {
-            let case = |step: &str| format!("{fault}, A first: {a_first}, {step}");
+        for (owner, a_first) in [
+            (Owner::Gateway, true),
+            (Owner::Gateway, false),
+            // The Gateway's listeners always precede those of the ListenerSet.
+            (Owner::ListenerSet, false),
+        ] {
+            let case = |step: &str| format!("{fault}, {owner:?}, A first: {a_first}, {step}");
             let (original, rotated) = (b_pair(), b_pair());
-            let mut controller = Controller::new(a_first, &original);
+            let mut controller = Controller::new(owner, a_first, &original);
 
             let at = case("healthy");
             let first = controller.publish();
@@ -510,15 +568,15 @@ async fn a_tls_route_listener_loses_its_certificate_while_another_listener_rotat
             let mut warm = [Pod::start("warm-0").await, Pod::start("warm-1").await];
             for pod in &mut warm {
                 let applied = pod.receive(&first, &at).await;
-                assert_installed(&applied, true, &original.0, "10.0.0.1", &at);
+                assert_installed(&applied, owner, true, &original.0, "10.0.0.1", &at);
                 assert_statuses(&controller.acknowledge(&applied.report), healthy(), &at);
             }
 
-            // Both Secrets change before the Gateway reconciles.
+            // Both Secrets change before a listener owner reconciles.
             controller.apply_secret("a", &bad_cert, bad_key);
             controller.apply_secret("b", &rotated.0, &rotated.1);
             let before = controller.publish();
-            let statuses = controller.reconcile_gateway();
+            let statuses = controller.reconcile();
             let (_, resolved, reason, programmed) = &statuses["a"];
             assert_eq!(
                 (&**resolved, &**reason, &**programmed),
@@ -540,32 +598,32 @@ async fn a_tls_route_listener_loses_its_certificate_while_another_listener_rotat
                 for (start, mut pod) in [("warm", warm), ("cold", cold)] {
                     let at = case(&format!("{step}, {start}"));
                     let applied = pod.receive(slice, &at).await;
-                    assert_installed(&applied, false, &rotated.0, "10.0.0.1", &at);
+                    assert_installed(&applied, owner, false, &rotated.0, "10.0.0.1", &at);
                     assert_statuses(&controller.acknowledge(&applied.report), broken(), &at);
                     pods.push((at, pod));
                 }
             }
 
-            controller.set_endpoint("web", 80, "10.0.0.2");
+            controller.set_endpoint("infra", "web", 80, "10.0.0.2");
             let moved = controller.publish();
             assert_slice(&moved, None, &rotated, &case("B's endpoint"));
             assert_ne!(moved.fingerprint, after.fingerprint);
             for (at, pod) in &mut pods {
                 let at = format!("{at}, B's endpoint");
                 let applied = pod.receive(&moved, &at).await;
-                assert_installed(&applied, false, &rotated.0, "10.0.0.2", &at);
+                assert_installed(&applied, owner, false, &rotated.0, "10.0.0.2", &at);
                 assert_statuses(&controller.acknowledge(&applied.report), broken(), &at);
             }
 
             controller.apply_secret("a", TEST_CERT_PEM, TEST_KEY_PEM);
-            controller.reconcile_gateway();
+            controller.reconcile();
             let repaired = controller.publish();
             assert_slice(&repaired, good, &rotated, &case("repaired"));
             assert_ne!(repaired.fingerprint, moved.fingerprint);
             for (at, pod) in &mut pods {
                 let at = format!("{at}, repaired");
                 let applied = pod.receive(&repaired, &at).await;
-                assert_installed(&applied, true, &rotated.0, "10.0.0.2", &at);
+                assert_installed(&applied, owner, true, &rotated.0, "10.0.0.2", &at);
                 assert_statuses(&controller.acknowledge(&applied.report), healthy(), &at);
             }
         }

@@ -2997,6 +2997,15 @@ pub struct ListenerSetState {
     pub creation_timestamp: i64,
 }
 
+impl ListenerSetState {
+    /// Whether the parent Gateway admits this ListenerSet, also when none of its
+    /// listeners is valid. Only then do its listeners take precedence over those
+    /// of younger siblings.
+    pub fn is_attached(&self) -> bool {
+        self.accepted || self.not_accepted_reason.as_deref() == Some("ListenersNotValid")
+    }
+}
+
 /// Gateway-wide TLS state derived from `Gateway.spec.tls` (mTLS).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GatewayTlsState {
@@ -3197,9 +3206,9 @@ pub struct ParentRefState {
     pub reject_reason: Option<String>,
 }
 
-/// Parent resource kind for a route's parentRef. Only HTTP-class parents are
-/// modeled at the state level; TCP/TLS still go through their own paths.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+/// Parent resource kind for a route's parentRef. `TCPRoute` and `UDPRoute` bind
+/// only to Gateways.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum ParentKind {
     #[default]
     Gateway,

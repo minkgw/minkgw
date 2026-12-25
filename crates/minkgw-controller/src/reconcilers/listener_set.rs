@@ -56,6 +56,64 @@ pub fn is_allowed(
     }
 }
 
+/// Why a ListenerSet listener loses to a listener with precedence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListenerConflict {
+    /// The same port and hostname.
+    Hostname,
+    /// Another protocol on the port.
+    Protocol,
+}
+
+/// The ports and hostnames taken by listeners with precedence over a
+/// ListenerSet's: those of its Gateway, then those of older siblings, then its
+/// own earlier ones. Shared by the reconciler and the compiler, which can run
+/// before a ListenerSet that lost a conflict reconciles.
+#[derive(Debug, Default)]
+pub(crate) struct ListenerClaims {
+    hostnames: std::collections::HashSet<(u16, String)>,
+    protocols: std::collections::HashMap<u16, String>,
+}
+
+impl ListenerClaims {
+    pub(crate) fn of_gateway(listeners: &[ListenerState]) -> Self {
+        let mut claims = Self::default();
+        for l in listeners {
+            claims
+                .hostnames
+                .insert((l.port, l.hostname.clone().unwrap_or_default()));
+            claims.protocols.insert(l.port, l.protocol.clone());
+        }
+        claims
+    }
+
+    fn insert(&mut self, port: u16, hostname: Option<&str>, protocol: &str) {
+        self.hostnames
+            .insert((port, hostname.unwrap_or_default().to_string()));
+        self.protocols
+            .entry(port)
+            .or_insert_with(|| protocol.to_string());
+    }
+
+    /// Claim a listener's port and hostname, unless it conflicts.
+    pub(crate) fn claim(
+        &mut self,
+        port: u16,
+        hostname: Option<&str>,
+        protocol: &str,
+    ) -> Result<(), ListenerConflict> {
+        let name = (port, hostname.unwrap_or_default().to_string());
+        if self.hostnames.contains(&name) {
+            return Err(ListenerConflict::Hostname);
+        }
+        if self.protocols.get(&port).is_some_and(|p| p != protocol) {
+            return Err(ListenerConflict::Protocol);
+        }
+        self.insert(port, hostname, protocol);
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ListenerSetAudit {
     pub gateway_class_name: Option<String>,
@@ -152,24 +210,17 @@ pub fn evaluate_listener_set_with_audit(
     // hostname/protocol conflict detection.
     // Precedence: parent Gateway > older sibling ListenerSets > me.
     // Tie-break on creation time by (namespace, name) alphabetical.
-    let mut hostname_claims: std::collections::HashSet<(u16, String)> =
-        std::collections::HashSet::new();
-    let mut protocol_claims: std::collections::HashMap<u16, String> =
-        std::collections::HashMap::new();
-    if let Some(gw) = gateway_entry.as_ref() {
-        for l in &gw.listeners {
-            let h = l.hostname.clone().unwrap_or_default();
-            hostname_claims.insert((l.port, h));
-            protocol_claims.insert(l.port, l.protocol.clone());
-        }
-    }
-    // Sibling ListenerSets on the same Gateway with earlier creation time.
+    let mut claims = gateway_entry
+        .as_ref()
+        .map(|gw| ListenerClaims::of_gateway(&gw.listeners))
+        .unwrap_or_default();
+    // Sibling ListenerSets that the Gateway admits, with earlier creation time.
     for entry in store.listener_sets.iter() {
         let sibling = entry.value();
         if sibling.name == name && sibling.namespace == namespace {
             continue;
         }
-        if sibling.parent_gateway != parent_key {
+        if sibling.parent_gateway != parent_key || !sibling.is_attached() {
             continue;
         }
         // Sibling has precedence if it was created earlier, or if equal
@@ -185,9 +236,7 @@ pub fn evaluate_listener_set_with_audit(
             if l.conflicted {
                 continue;
             }
-            let h = l.hostname.clone().unwrap_or_default();
-            hostname_claims.insert((l.port, h));
-            protocol_claims.entry(l.port).or_insert(l.protocol.clone());
+            claims.insert(l.port, l.hostname.as_deref(), &l.protocol);
         }
     }
 
@@ -198,20 +247,12 @@ pub fn evaluate_listener_set_with_audit(
     for l in &ls.spec.listeners {
         let protocol_supported = matches!(l.protocol.as_str(), "HTTP" | "HTTPS" | "TLS" | "TCP");
         let port_unavailable = super::port_unavailable_message(l.port);
-        let hostname_key = l.hostname.clone().unwrap_or_default();
-        let hostname_conflicted = hostname_claims.contains(&(l.port, hostname_key.clone()));
-        let protocol_conflicted = protocol_claims
-            .get(&l.port)
-            .map(|p| p != &l.protocol)
-            .unwrap_or(false);
-        let conflicted = hostname_conflicted || protocol_conflicted;
-
-        // Claim this (port, hostname) and protocol so later listeners in the
-        // same ListenerSet can detect conflicts against my own earlier ones.
-        if !conflicted {
-            hostname_claims.insert((l.port, hostname_key));
-            protocol_claims.entry(l.port).or_insert(l.protocol.clone());
-        }
+        // Also claims this port and hostname, so later listeners in the same
+        // ListenerSet can detect conflicts against my own earlier ones.
+        let conflict = claims
+            .claim(l.port, l.hostname.as_deref(), &l.protocol)
+            .err();
+        let conflicted = conflict.is_some();
 
         // Parse allowedRoutes. Preserve the full Kubernetes LabelSelector
         // (`matchLabels` and `matchExpressions`) so route reconcilers can
@@ -476,19 +517,16 @@ pub fn evaluate_listener_set_with_audit(
         // UnsupportedProtocol > PortUnavailable > HostnameConflict /
         // ProtocolConflict > InvalidRouteKinds / RefNotPermitted > listener
         // filters > Accepted).
-        let conflict: Option<(&str, &str)> = if hostname_conflicted {
-            Some((
+        let conflict = conflict.map(|conflict| match conflict {
+            ListenerConflict::Hostname => (
                 "HostnameConflict",
                 "Hostname conflicts with higher-precedence listener",
-            ))
-        } else if protocol_conflicted {
-            Some((
+            ),
+            ListenerConflict::Protocol => (
                 "ProtocolConflict",
                 "Protocol conflicts with higher-precedence listener on same port",
-            ))
-        } else {
-            None
-        };
+            ),
+        });
         let (accept_reason, accept_msg): (&str, &str) = if !attach_allowed {
             ("NotAllowed", "ListenerSet not allowed on parent Gateway")
         } else if !protocol_supported {
@@ -749,8 +787,9 @@ pub async fn reconcile_listener_set(
     // Write status. AttachedRoutes count is intentionally computed from the
     // store cache right before patching.
 
-    // Count HTTPRoutes (+ GRPCRoutes) attached to each ListenerSet listener.
-    // A route is attached when:
+    // Count the TLSRoutes, or HTTPRoutes and GRPCRoutes, attached to each
+    // ListenerSet listener.
+    // An HTTPRoute or GRPCRoute is attached when:
     //   * pref.parent_kind == ListenerSet AND gateway_name/ns match this LS
     //   * pref.accepted
     //   * (section_name is None OR matches listener name)
@@ -761,6 +800,10 @@ pub async fn reconcile_listener_set(
     //     (Selector mode uses the route-ns labels cache)
     let ls_namespace = namespace.clone();
     let ls_name = name.clone();
+    let ls_key = NamespacedName {
+        namespace: namespace.clone(),
+        name: name.clone(),
+    };
     let listener_by_name: std::collections::HashMap<String, &crate::store::ListenerState> =
         state_listeners
             .iter()
@@ -771,6 +814,14 @@ pub async fn reconcile_listener_set(
             Some(l) => l,
             None => return 0,
         };
+        if listener.protocol == "TLS" {
+            return super::gateway::count_attached_tls_routes(
+                &ctx.store,
+                crate::store::ParentKind::ListenerSet,
+                &ls_key,
+                listener,
+            );
+        }
         let accepts_http = matches!(listener.protocol.as_str(), "HTTP" | "HTTPS");
         let matches_pref = |pref: &crate::store::ParentRefState| -> bool {
             if pref.parent_kind != crate::store::ParentKind::ListenerSet {
