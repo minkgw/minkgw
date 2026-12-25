@@ -154,7 +154,7 @@ impl Gateway {
         let shutdown = Shutdown::new(async move {
             let _ = signal.await;
         });
-        serve_gateway(boot, shutdown.guard());
+        serve_gateway(boot, shutdown.guard(), None);
 
         let [http, tcp, udp] = ports.map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
         // UDP ports are bound first, so all are once both of these are.

@@ -601,14 +601,13 @@ The HTTP/1 idle pool is not covered: it is private to the `minkgw-dataplane` bin
 
 ## 9. Follow-ups and known limits
 
-Phases 1 to 4 are implemented. Phase 5 was skipped, because no property needed private Rama state ([notes](mip-0004-phase5-notes.md)). The gaps in the tests that were listed here have been [closed](mip-0004-phase5-notes.md#gaps-closed-after-the-close-out). The items below were checked against the code. The cluster conformance suite was not part of that check.
+Phases 1 to 4 are implemented. Phase 5 was skipped, because no property needed private Rama state ([notes](mip-0004-phase5-notes.md)). The gaps in the tests that were listed here have been [closed](mip-0004-phase5-notes.md#gaps-closed-after-the-close-out), and WebSocket connections now have an [idle timeout](mip-0004-followups-notes.md#websocket-idle-timeout). The items below were checked against the code. The cluster conformance suite was not part of that check.
 
 **Follow-ups**
 
 | Item | From |
 |---|---|
 | A TLSRoute cannot attach to a ListenerSet ([above](#tlsroute-parents-on-listenersets)). A test records this, and component checks cover terminating TLS listeners of a ListenerSet | Phase 2 |
-| WebSocket connections have no idle timeout. One whose client vanished stays open and holds the drain until its limit | Phase 4 |
 | The TCP connect and TLS handshake to an HTTP backend have no limit of their own, only the timeouts of the route, if it has any | Phase 4 |
 
 **Known limits**
@@ -624,6 +623,7 @@ Phases 1 to 4 are implemented. Phase 5 was skipped, because no property needed p
 | Two returns to an HTTP/1 target with one place left can both evict an idle connection, and one is then dropped. The budget holds | Phase 4 |
 | A client that keeps sending to a UDP backend that vanished without an ICMP error keeps its session | Phase 4 |
 | A connection that was accepted but not yet picked up by the HTTP stack when the drain starts is closed without an answer. `preStopSeconds` makes it rare | Phase 4 |
+| A WebSocket whose client vanished stays open, and can hold a drain, until its idle timeout (1 hour by default) | Follow-up |
 | A pod with a session that stays open, or with recent UDP clients at the default idle timeout, drains for the full 25 s and exits with status 1 | Phase 4 |
 | The models cover only their bounds. The request model has HTTP/1 GETs without a body, the startup model has no handshakes or requests, and the worker models treat the code between two checkpoints as one step and leave out memory orderings | Phases 2 to 4 |
 | The drain tests do not run the dataplane as process 1, which needs a PID namespace | Phase 4 |
