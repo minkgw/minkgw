@@ -606,6 +606,9 @@ fn compile_parents(
     let mut claims: HashMap<NamespacedName, ListenerClaims> = HashMap::new();
     for (_, ls) in &mut listener_sets {
         drop_reserved_ports(&mut ls.listeners);
+        if !ls.is_attached() {
+            continue;
+        }
         let Some(gw) = gw_map.get(&ls.parent_gateway) else {
             continue;
         };
@@ -690,9 +693,7 @@ fn compile_parents(
     let listener_set_listener_iter = listener_sets
         .iter()
         .filter_map(|(_k, ls)| {
-            if (ls.accepted || ls.not_accepted_reason.as_deref() == Some("ListenersNotValid"))
-                && gw_map.contains_key(&ls.parent_gateway)
-            {
+            if ls.is_attached() && gw_map.contains_key(&ls.parent_gateway) {
                 let gw_owner = (
                     ls.parent_gateway.namespace.clone(),
                     ls.parent_gateway.name.clone(),
@@ -9760,6 +9761,91 @@ mod tests {
             assert_eq!(before, observe(), "{case}");
             assert_ne!(before.0[0], attached[0], "{case}");
             assert_eq!(before.0[1], attached[1], "{case}: no conflict");
+        }
+    }
+
+    /// A ListenerSet that its Gateway does not admit takes nothing from younger
+    /// siblings. An admitted one does, even if none of its listeners is valid.
+    #[test]
+    fn test_only_attached_listener_sets_take_precedence_over_siblings() {
+        use crate::reconcilers::{listener_set, tls_route};
+        use minkgw_dataplane_core::config_receiver::build_l4_config_from_proto;
+        use minkgw_dataplane_core::l4_proxy::{MuxDecision, sni_mux_decision_for_port};
+        use serde_json::json;
+
+        let tls = json!({
+            "name": "app", "port": 443, "protocol": "TLS", "hostname": "app.example.com",
+            "tls": { "mode": "Passthrough" },
+        });
+        let mut invalid = tls.clone();
+        invalid["allowedRoutes"] = json!({ "kinds": [{ "kind": "HTTPRoute" }] });
+        let tcp = json!({ "name": "app", "port": 443, "protocol": "TCP" });
+        // Namespace and listener of the older set, why it is not accepted, and
+        // whether the younger one serves.
+        let cases = [
+            ("apps", &tls, "NotAllowed", true),
+            ("apps", &tcp, "NotAllowed", true),
+            ("infra", &invalid, "ListenersNotValid", false),
+        ];
+        for (namespace, listener, reason, serves) in cases {
+            let store = empty_store();
+            insert_tls_gateway(&store, "gw", vec![make_listener("http", None)]);
+            store
+                .gateways
+                .get_mut(&tls_key("infra", "gw"))
+                .unwrap()
+                .allowed_listener_namespaces_from = Some("Same".to_string());
+            let reconcile = |namespace: &str, name: &str, year: u16, listener| {
+                let set = serde_json::from_value(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "ListenerSet",
+                    "metadata": {
+                        "name": name, "namespace": namespace, "generation": 1,
+                        "creationTimestamp": format!("{year}-01-01T00:00:00Z"),
+                    },
+                    "spec": {
+                        "parentRef": { "name": "gw", "namespace": "infra" },
+                        "listeners": [listener],
+                    },
+                }))
+                .unwrap();
+                let route = serde_json::from_value(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "TLSRoute",
+                    "metadata": { "name": name, "namespace": namespace, "generation": 1 },
+                    "spec": {
+                        "parentRefs": [{ "kind": "ListenerSet", "name": name }],
+                        "hostnames": ["app.example.com"],
+                        "rules": [{ "backendRefs": [{ "name": name, "port": 9443 }] }],
+                    },
+                }))
+                .unwrap();
+                let (state, _, _) =
+                    listener_set::evaluate_listener_set(&set, &store, &Default::default());
+                let reason = state.not_accepted_reason.clone();
+                store.listener_sets.insert(tls_key(namespace, name), state);
+                tls_route::reconcile_tls_route_inner(&route, &store).unwrap();
+                reason
+            };
+            let served = || {
+                let slice = scope_config(&compile_config(&store), "infra", "gw");
+                let l4 = build_l4_config_from_proto(&slice);
+                match sni_mux_decision_for_port(&l4, Some("app.example.com"), 443) {
+                    MuxDecision::Passthrough { service, .. } => Some(service),
+                    _ => None,
+                }
+            };
+            let case = format!("{namespace}, {listener}");
+            assert_eq!(reconcile("infra", "younger", 2026, &tls), None);
+            assert_eq!(served().as_deref(), Some("younger"));
+
+            let older = reconcile(namespace, "older", 2025, listener);
+            assert_eq!(older.as_deref(), Some(reason), "{case}");
+            let expected = serves.then_some("younger");
+            assert_eq!(served().as_deref(), expected, "{case}, before");
+            let younger = reconcile("infra", "younger", 2026, &tls);
+            assert_eq!(younger.is_none(), serves, "{case}");
+            assert_eq!(served().as_deref(), expected, "{case}, after");
         }
     }
 

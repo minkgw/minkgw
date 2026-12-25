@@ -214,13 +214,13 @@ pub fn evaluate_listener_set_with_audit(
         .as_ref()
         .map(|gw| ListenerClaims::of_gateway(&gw.listeners))
         .unwrap_or_default();
-    // Sibling ListenerSets on the same Gateway with earlier creation time.
+    // Sibling ListenerSets that the Gateway admits, with earlier creation time.
     for entry in store.listener_sets.iter() {
         let sibling = entry.value();
         if sibling.name == name && sibling.namespace == namespace {
             continue;
         }
-        if sibling.parent_gateway != parent_key {
+        if sibling.parent_gateway != parent_key || !sibling.is_attached() {
             continue;
         }
         // Sibling has precedence if it was created earlier, or if equal

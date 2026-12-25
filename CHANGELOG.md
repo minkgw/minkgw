@@ -31,6 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **A revoked `ReferenceGrant` now stops use of a cross-namespace backend client certificate on the next compile:** the compiler checks the grant again before it reads the Secret named by a Gateway's `spec.tls.backend.clientCertificateRef`. Previously, the certificate and private key were still sent to the Gateway's dataplane until the Gateway was reconciled.
 
 ### Fixed
+- A `ListenerSet` that its `Gateway` does not admit no longer takes ports and hostnames from younger `ListenerSet`s of the same `Gateway`. Before, their listeners were rejected with `HostnameConflict` or `ProtocolConflict`, although nothing else served them.
 - A `ListenerSet` listener that loses its hostname, or its port to another protocol, to a new listener of the `Gateway` or of an older `ListenerSet` is now left out of the next config sent to the dataplane, together with its routes. Before, both listeners were sent until the `ListenerSet` was reconciled.
 - A `Gateway` listener's `attachedRoutes` no longer counts `HTTPRoute`s that are attached to a `ListenerSet` with the same namespace and name as the `Gateway`.
 - An endpoint that fails is now taken out of rotation in every Service that uses it, after a failure there. While it was ejected for one Service, failures for another did not eject it. The same happened within one Service when its endpoints changed during an ejection: the failing endpoint came back at once and stayed in rotation until the first ejection would have ended.

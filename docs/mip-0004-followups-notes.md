@@ -108,6 +108,8 @@ A `TLSRoute` can name a `ListenerSet` in `parentRefs` (§8).
   compiler applies the reconciler's conflict rule (`ListenerClaims`: the Gateway,
   then the older ListenerSet) and leaves out that listener and its routes, for all
   protocols. Data planes get what they get after the reconcile.
+  A ListenerSet that the Gateway does not admit has no precedence
+  (`ListenerSetState::is_attached`).
 - **Status.** `attachedRoutes` of a ListenerSet's TLS listeners counts TLSRoutes.
   The Gateway's count checks the parent's kind, because a ListenerSet may have the
   Gateway's name and namespace.
