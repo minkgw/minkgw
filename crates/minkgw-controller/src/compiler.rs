@@ -12,7 +12,7 @@ use minkgw_types::*;
 
 use crate::store::{
     ConfigStore, GatewayState, HTTPFilterState, HTTPRouteRuleState, HTTPRouteState, L4RouteState,
-    NamespacedName, ServiceKey, TLSRouteState,
+    NamespacedName, ParentKind, ServiceKey, TLSRouteState,
 };
 
 /// The Gateway a parentRef ultimately belongs to: the Gateway itself, or the
@@ -305,14 +305,14 @@ impl ListenerCert {
 /// Server certificates resolved in one compilation. A listener and its
 /// TLSRoute entries share a single read of the Secret, so a rotation during the
 /// compilation cannot give them different revisions.
-pub(crate) struct ListenerCerts<'a> {
+struct ListenerCerts<'a> {
     store: &'a ConfigStore,
     /// By owner kind, owner namespace and Secret.
     resolved: HashMap<(&'static str, String, NamespacedName), ListenerCert>,
 }
 
 impl<'a> ListenerCerts<'a> {
-    pub(crate) fn new(store: &'a ConfigStore) -> Self {
+    fn new(store: &'a ConfigStore) -> Self {
         Self {
             store,
             resolved: HashMap::new(),
@@ -366,7 +366,7 @@ impl<'a> ListenerCerts<'a> {
 
 /// The entry of `route` on `listener`, which belongs to the `owner` kind and
 /// namespace and is served by `gateway`. None if they have no hostname in common.
-pub(crate) fn compile_tls_route_entry(
+fn compile_tls_route_entry(
     route: &TLSRouteState,
     listener: &crate::store::ListenerState,
     (owner_kind, owner_namespace): (&'static str, &str),
@@ -604,7 +604,7 @@ fn compile_parents(
     for (_, ls) in &mut listener_sets {
         drop_reserved_ports(&mut ls.listeners);
     }
-    // The HTTP/gRPC compile paths resolve parentRefs with kind=ListenerSet
+    // The HTTP/gRPC/TLS compile paths resolve parentRefs with kind=ListenerSet
     // alongside Gateway parents.
     let ls_map: HashMap<NamespacedName, crate::store::ListenerSetState> =
         listener_sets.iter().cloned().collect();
@@ -1409,43 +1409,81 @@ fn compile_parents(
     // Compile TLS routes per (accepted parent_ref, matching accepted TLS listener)
     // attachment so routes targeting multiple listeners compute independent
     // hostname intersections and emit one entry per attachment.
+    //
+    // Data planes merge the entries of one port and hostname. Until the
+    // ListenerSet that lost a hostname reconciles, its listener is still
+    // accepted, so only the parent with precedence gets entries.
+    let mut listener_owners: HashMap<
+        (&NamespacedName, u16, Option<&str>),
+        (ParentKind, &NamespacedName),
+    > = HashMap::new();
+    let gateway_listeners = gateways
+        .iter()
+        .map(|(key, gw)| (key, (ParentKind::Gateway, key), &gw.listeners));
+    let set_listeners = listener_sets
+        .iter()
+        .filter(|(_, ls)| ls.accepted)
+        .map(|(key, ls)| {
+            let owner = (ParentKind::ListenerSet, key);
+            (&ls.parent_gateway, owner, &ls.listeners)
+        });
+    for (gateway, owner, listeners) in gateway_listeners.chain(set_listeners) {
+        for l in listeners.iter().filter(|l| l.accepted) {
+            listener_owners
+                .entry((gateway, l.port, l.hostname.as_deref()))
+                .or_insert(owner);
+        }
+    }
     let mut tls_passthrough_routes = Vec::new();
     for (_key, tr) in &tls_routes {
-        let mut seen_listeners: std::collections::HashSet<(NamespacedName, String)> =
+        // Listener names are unique only within their parent.
+        let mut seen_listeners: std::collections::HashSet<(ParentKind, NamespacedName, &str)> =
             std::collections::HashSet::new();
         let route_ns_labels = store.cached_namespace_labels(&tr.namespace);
 
         for parent_ref in tr.parent_refs.iter().filter(|pr| pr.accepted) {
-            let gw_key = NamespacedName {
+            let parent_kind = parent_ref.parent_kind;
+            let parent_key = NamespacedName {
                 namespace: parent_ref.gateway_namespace.clone(),
                 name: parent_ref.gateway_name.clone(),
             };
-            let Some(gw) = gw_map.get(&gw_key) else {
-                continue;
+            let (listeners, gateway, owner_kind) = match parent_kind {
+                ParentKind::Gateway => match gw_map.get(&parent_key) {
+                    Some(gw) => (&gw.listeners, &parent_key, "Gateway"),
+                    None => continue,
+                },
+                ParentKind::ListenerSet => match ls_map.get(&parent_key) {
+                    Some(ls) if ls.accepted && gw_map.contains_key(&ls.parent_gateway) => {
+                        (&ls.listeners, &ls.parent_gateway, "ListenerSet")
+                    }
+                    _ => continue,
+                },
             };
 
-            for listener in gw.listeners.iter().filter(|l| {
-                crate::reconcilers::tls_route::tls_listener_allows_route(
-                    l,
-                    parent_ref.section_name.as_deref(),
-                    parent_ref.port,
-                    &tr.namespace,
-                    &gw.namespace,
-                    route_ns_labels.as_ref(),
-                    &tr.hostnames,
-                )
+            for listener in listeners.iter().filter(|l| {
+                let claim = (gateway, l.port, l.hostname.as_deref());
+                listener_owners.get(&claim) == Some(&(parent_kind, &parent_key))
+                    && crate::reconcilers::tls_route::tls_listener_allows_route(
+                        l,
+                        parent_ref.section_name.as_deref(),
+                        parent_ref.port,
+                        &tr.namespace,
+                        &parent_key.namespace,
+                        route_ns_labels.as_ref(),
+                        &tr.hostnames,
+                    )
             }) {
                 let Some(entry) = compile_tls_route_entry(
                     tr,
                     listener,
-                    ("Gateway", &gw.namespace),
-                    &gw_key,
+                    (owner_kind, &parent_key.namespace),
+                    gateway,
                     parent_ref.section_name.as_deref(),
                     &mut listener_certs,
                 ) else {
                     continue;
                 };
-                if !seen_listeners.insert((gw_key.clone(), listener.name.clone())) {
+                if !seen_listeners.insert((parent_kind, parent_key.clone(), &listener.name)) {
                     continue;
                 }
                 if let Some(backend) = tr.backend_refs.first() {
@@ -9415,6 +9453,238 @@ mod tests {
         }
     }
 
+    fn tls_key(namespace: &str, name: &str) -> NamespacedName {
+        NamespacedName {
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+        }
+    }
+
+    /// A passthrough listener that admits only routes of its owner's namespace.
+    fn tls_listener(hostname: &str, port: u16) -> ListenerState {
+        ListenerState {
+            protocol: "TLS".to_string(),
+            tls_mode: Some("Passthrough".to_string()),
+            ..make_listener_on_port("tls", Some(hostname), port)
+        }
+    }
+
+    fn insert_tls_gateway(store: &ConfigStore, name: &str, listeners: Vec<ListenerState>) {
+        store.gateways.insert(
+            tls_key("infra", name),
+            GatewayState {
+                name: name.to_string(),
+                namespace: "infra".to_string(),
+                listeners,
+                generation: 1,
+                ..Default::default()
+            },
+        );
+    }
+
+    fn insert_tls_listener_set(
+        store: &ConfigStore,
+        (namespace, name): (&str, &str),
+        gateway: &str,
+        listeners: Vec<ListenerState>,
+    ) {
+        store.listener_sets.insert(
+            tls_key(namespace, name),
+            crate::store::ListenerSetState {
+                name: name.to_string(),
+                namespace: namespace.to_string(),
+                parent_gateway: tls_key("infra", gateway),
+                listeners,
+                accepted: true,
+                generation: 1,
+                not_accepted_reason: None,
+                creation_timestamp: 0,
+            },
+        );
+    }
+
+    /// A route in `namespace` accepted by each `(kind, namespace, name)`. Its
+    /// backend is named like the route.
+    fn insert_tls_route(
+        store: &ConfigStore,
+        (namespace, name): (&str, &str),
+        parents: &[(ParentKind, &str, &str)],
+        hostnames: &[&str],
+    ) {
+        store.tls_routes.insert(
+            tls_key(namespace, name),
+            TLSRouteState {
+                namespace: namespace.to_string(),
+                hostnames: hostnames.iter().map(ToString::to_string).collect(),
+                parent_refs: parents
+                    .iter()
+                    .map(|(kind, namespace, name)| ParentRefState {
+                        parent_kind: *kind,
+                        gateway_namespace: namespace.to_string(),
+                        gateway_name: name.to_string(),
+                        section_name: None,
+                        port: None,
+                        accepted: true,
+                        resolved_refs: true,
+                        reject_reason: None,
+                    })
+                    .collect(),
+                backend_refs: vec![BackendRefState {
+                    namespace: namespace.to_string(),
+                    name: name.to_string(),
+                    port: 9443,
+                    weight: 1,
+                    filters: vec![],
+                }],
+                generation: 1,
+                creation_timestamp: None,
+                resolved_reason: "ResolvedRefs".to_string(),
+            },
+        );
+    }
+
+    /// `(SNI, port, backend)` of each entry in the slice of Gateway `infra/name`.
+    fn tls_entries(store: &ConfigStore, name: &str) -> Vec<(String, u32, String)> {
+        let slice = scope_config(&compile_config(store), "infra", name);
+        let mut entries: Vec<_> = slice
+            .tls_passthrough_routes
+            .iter()
+            .map(|r| {
+                let [sni] = r.sni_hostnames.as_slice() else {
+                    panic!("one SNI hostname");
+                };
+                let backend = (r.backend_service.as_str(), r.backend_port);
+                assert!(
+                    slice
+                        .backends
+                        .iter()
+                        .any(|b| (b.service_name.as_str(), b.port) == backend),
+                    "the backend is in the slice"
+                );
+                (sni.clone(), r.listener_port, r.backend_service.clone())
+            })
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    /// Listener names are unique only within their parent, so listeners of the
+    /// same name on a Gateway and its ListenerSets each get an entry.
+    #[test]
+    fn test_compile_tls_route_on_listener_sets_scoped_to_the_owning_gateways() {
+        let store = empty_store();
+        insert_tls_gateway(&store, "gw", vec![tls_listener("gw.test", 8443)]);
+        insert_tls_gateway(&store, "other", vec![]);
+        let set = |namespace, name, gateway, hostname, port| {
+            let listeners = vec![tls_listener(hostname, port)];
+            insert_tls_listener_set(&store, (namespace, name), gateway, listeners);
+        };
+        set("infra", "a", "gw", "a.test", 8443);
+        set("infra", "b", "gw", "b.test", 8444);
+        set("infra", "c", "other", "c.test", 8443);
+        // A ListenerSet may be called like a Gateway.
+        set("infra", "gw", "other", "d.test", 8443);
+        insert_tls_route(
+            &store,
+            ("infra", "route"),
+            &[
+                (ParentKind::Gateway, "infra", "gw"),
+                (ParentKind::ListenerSet, "infra", "a"),
+                (ParentKind::ListenerSet, "infra", "b"),
+                (ParentKind::ListenerSet, "infra", "c"),
+            ],
+            &[],
+        );
+        insert_tls_route(
+            &store,
+            ("infra", "same-name"),
+            &[(ParentKind::ListenerSet, "infra", "gw")],
+            &[],
+        );
+        let entry = |sni: &str, port: u32, backend: &str| (sni.into(), port, backend.into());
+        assert_eq!(
+            tls_entries(&store, "gw"),
+            [
+                entry("a.test", 8443, "route"),
+                entry("b.test", 8444, "route"),
+                entry("gw.test", 8443, "route"),
+            ]
+        );
+        assert_eq!(
+            tls_entries(&store, "other"),
+            [
+                entry("c.test", 8443, "route"),
+                entry("d.test", 8443, "same-name"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_compile_tls_route_only_on_listeners_of_the_set_that_admit_it() {
+        let store = empty_store();
+        insert_tls_gateway(&store, "gw", vec![]);
+        let mut open = tls_listener("open.test", 8444);
+        open.name = "open".to_string();
+        open.allowed_routes.namespaces_from = "All".to_string();
+        let mut rejected = tls_listener("rejected.test", 8445);
+        rejected.name = "rejected".to_string();
+        rejected.allowed_routes.namespaces_from = "All".to_string();
+        rejected.accepted = false;
+        let listeners = vec![tls_listener("same.test", 8443), open, rejected];
+        insert_tls_listener_set(&store, ("apps", "ls"), "gw", listeners);
+        let parents = [(ParentKind::ListenerSet, "apps", "ls")];
+        insert_tls_route(&store, ("apps", "inside"), &parents, &[]);
+        // The Gateway's namespace, which `Same` does not mean here.
+        insert_tls_route(&store, ("infra", "outside"), &parents, &[]);
+        let entry = |sni: &str, port: u32, backend: &str| (sni.into(), port, backend.into());
+        assert_eq!(
+            tls_entries(&store, "gw"),
+            [
+                entry("open.test", 8444, "inside"),
+                entry("open.test", 8444, "outside"),
+                entry("same.test", 8443, "inside"),
+            ]
+        );
+
+        // The Gateway stops admitting the set. The route has not reconciled.
+        store
+            .listener_sets
+            .get_mut(&tls_key("apps", "ls"))
+            .unwrap()
+            .accepted = false;
+        assert_eq!(tls_entries(&store, "gw"), []);
+    }
+
+    /// Until a ListenerSet that lost a hostname reconciles, its listener is
+    /// still accepted. Data planes merge the entries of one port and hostname,
+    /// so its routes must not get the winner's connections or certificate.
+    #[test]
+    fn test_compile_tls_routes_only_for_the_listener_that_owns_a_hostname() {
+        let store = empty_store();
+        insert_tls_gateway(&store, "gw", vec![tls_listener("a.test", 8443)]);
+        for name in ["first", "second"] {
+            let listeners = vec![tls_listener("a.test", 8443), tls_listener("b.test", 8443)];
+            let names = ["tls-a", "tls-b"].map(String::from);
+            let listeners = listeners
+                .into_iter()
+                .zip(names)
+                .map(|(l, name)| ListenerState { name, ..l })
+                .collect();
+            insert_tls_listener_set(&store, ("infra", name), "gw", listeners);
+            let parents = [(ParentKind::ListenerSet, "infra", name)];
+            insert_tls_route(&store, ("infra", name), &parents, &[]);
+        }
+        let entry = |sni: &str, backend: &str| (sni.into(), 8443, backend.into());
+        // The Gateway's own listener wins even without a route.
+        assert_eq!(tls_entries(&store, "gw"), [entry("b.test", "first")]);
+        let parents = [(ParentKind::Gateway, "infra", "gw")];
+        insert_tls_route(&store, ("infra", "z"), &parents, &[]);
+        assert_eq!(
+            tls_entries(&store, "gw"),
+            [entry("a.test", "z"), entry("b.test", "first")]
+        );
+    }
+
     /// The compiler can run after a ReferenceGrant is revoked but before the
     /// Gateway reconciles, while its state still names the Secret.
     #[test]
@@ -12725,7 +12995,7 @@ mod tests {
     mod listener_cert_permission {
         use super::*;
         use crate::grant_fixture::{Fixture, Owner, Pair, contains, insert_pair};
-        use crate::reconcilers::gateway;
+        use crate::reconcilers::{gateway, listener_set};
         use prost::Message;
         use serde_json::json;
 
@@ -12832,9 +13102,16 @@ mod tests {
 
         #[test]
         fn tls_route_loses_certificate_when_grant_is_revoked() {
-            let f = fixture(Owner::Gateway);
-            f.grant_c_to("Gateway", "infra");
-            let listeners = [serde_json::from_value(json!({
+            for owner in Owner::ALL {
+                check_tls_route_revocation(owner);
+            }
+        }
+
+        fn check_tls_route_revocation(owner: Owner) {
+            let f = fixture(owner);
+            let namespace = owner.namespace();
+            f.grant_c_to(owner.kind(), namespace);
+            let listeners = json!([{
                 "name": "tls",
                 "port": 8443,
                 "protocol": "TLS",
@@ -12846,29 +13123,53 @@ mod tests {
                         { "name": "cert-d" },
                     ],
                 },
-            }))
-            .unwrap()];
+            }]);
+            let (of_gateway, of_set) = match owner {
+                Owner::Gateway => (listeners, None),
+                Owner::ListenerSet => (json!([]), Some(listeners)),
+            };
             let (gw, _, _) = gateway::evaluate_gateway(
                 "gw",
                 "infra",
                 1,
                 "minkgw",
-                &listeners,
+                &serde_json::from_value::<Vec<_>>(of_gateway).unwrap(),
                 &GatewayTlsState::default(),
-                None,
+                Some("All".into()),
                 vec![],
                 &f.store,
             );
             f.store.gateways.insert(key("infra", "gw"), gw);
+            let mut parent_kind = ParentKind::Gateway;
+            let mut parent_name = "gw";
+            if let Some(listeners) = of_set {
+                let ls = serde_json::from_value(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "ListenerSet",
+                    "metadata": { "name": "ls", "namespace": namespace, "generation": 1 },
+                    "spec": {
+                        "parentRef": { "name": "gw", "namespace": "infra" },
+                        "listeners": listeners,
+                    },
+                }))
+                .unwrap();
+                let (state, _, _) = listener_set::evaluate_listener_set(
+                    &ls,
+                    &f.store,
+                    &std::collections::BTreeMap::new(),
+                );
+                f.store.listener_sets.insert(key(namespace, "ls"), state);
+                (parent_kind, parent_name) = (ParentKind::ListenerSet, "ls");
+            }
             f.store.tls_routes.insert(
-                key("infra", "route"),
+                key(namespace, "route"),
                 TLSRouteState {
-                    namespace: "infra".into(),
+                    namespace: namespace.into(),
                     hostnames: vec!["localhost".into()],
                     parent_refs: vec![ParentRefState {
-                        parent_kind: ParentKind::Gateway,
-                        gateway_namespace: "infra".into(),
-                        gateway_name: "gw".into(),
+                        parent_kind,
+                        gateway_namespace: namespace.into(),
+                        gateway_name: parent_name.into(),
                         section_name: Some("tls".into()),
                         port: None,
                         accepted: true,
@@ -12876,7 +13177,7 @@ mod tests {
                         reject_reason: None,
                     }],
                     backend_refs: vec![BackendRefState {
-                        namespace: "infra".into(),
+                        namespace: namespace.into(),
                         name: "backend".into(),
                         port: 9443,
                         weight: 1,

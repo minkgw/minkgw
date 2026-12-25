@@ -1121,10 +1121,12 @@ pub(crate) fn evaluate_gateway_with_policy(
     (gateway_state, per_listener_conditions, gc_accepted)
 }
 
-/// Count accepted `TLSRoute`s in `store` attached to `listener` on `gateway_key`.
+/// Count accepted `TLSRoute`s in `store` attached to `listener` of the Gateway
+/// or ListenerSet `parent`.
 pub(crate) fn count_attached_tls_routes(
     store: &ConfigStore,
-    gateway_key: &NamespacedName,
+    parent_kind: crate::store::ParentKind,
+    parent: &NamespacedName,
     listener: &crate::store::ListenerState,
 ) -> i64 {
     store
@@ -1134,15 +1136,16 @@ pub(crate) fn count_attached_tls_routes(
             let route = entry.value();
             let route_ns_labels = store.cached_namespace_labels(&route.namespace);
             route.parent_refs.iter().any(|pr| {
-                pr.gateway_namespace == gateway_key.namespace
-                    && pr.gateway_name == gateway_key.name
+                pr.parent_kind == parent_kind
+                    && pr.gateway_namespace == parent.namespace
+                    && pr.gateway_name == parent.name
                     && pr.accepted
                     && crate::reconcilers::tls_route::tls_listener_allows_route(
                         listener,
                         pr.section_name.as_deref(),
                         pr.port,
                         &route.namespace,
-                        &gateway_key.namespace,
+                        &parent.namespace,
                         route_ns_labels.as_ref(),
                         &route.hostnames,
                     )
@@ -1753,7 +1756,14 @@ pub(crate) fn reconcile_gateway_post(
 
             // Also count TLS routes attached to this listener
             let attached_tls = listener_info
-                .map(|li| count_attached_tls_routes(store, gateway_key, li))
+                .map(|li| {
+                    count_attached_tls_routes(
+                        store,
+                        crate::store::ParentKind::Gateway,
+                        gateway_key,
+                        li,
+                    )
+                })
                 .unwrap_or(0);
 
             // Also count TCP and UDP routes attached to this listener. Every
@@ -3955,14 +3965,14 @@ mlMFuOUI1YNH4Hyldg8G3cWE
 
         // Terminate listener should have 1 attached route (tls.example.com only)
         assert_eq!(
-            count_attached_tls_routes(&store, &gw_key, &listener_terminate),
+            count_attached_tls_routes(&store, ParentKind::Gateway, &gw_key, &listener_terminate),
             1,
             "Terminate listener (tls.example.com) should have 1 attached route"
         );
 
         // Passthrough listener should have 1 attached route (abc.example.com only)
         assert_eq!(
-            count_attached_tls_routes(&store, &gw_key, &listener_passthrough),
+            count_attached_tls_routes(&store, ParentKind::Gateway, &gw_key, &listener_passthrough),
             1,
             "Passthrough listener (abc.example.com) should have 1 attached route"
         );
@@ -4095,15 +4105,36 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         );
 
         assert_eq!(
-            count_attached_tls_routes(&store, &gw_key, &listener),
+            count_attached_tls_routes(&store, ParentKind::Gateway, &gw_key, &listener),
             1,
             "only route matching sectionName, port, and Selector must count"
+        );
+
+        // A ListenerSet with the Gateway's namespace and name is another parent.
+        let count_of_set =
+            || count_attached_tls_routes(&store, ParentKind::ListenerSet, &gw_key, &listener);
+        assert_eq!(count_of_set(), 0);
+        let route_key = NamespacedName {
+            namespace: "ns-blue".to_string(),
+            name: "ok-route".to_string(),
+        };
+        let mut on_set = store.tls_routes.get(&route_key).unwrap().clone();
+        on_set.parent_refs[0].parent_kind = ParentKind::ListenerSet;
+        let set_route_key = NamespacedName {
+            name: "set-route".to_string(),
+            ..route_key
+        };
+        store.tls_routes.insert(set_route_key, on_set);
+        assert_eq!(count_of_set(), 1);
+        assert_eq!(
+            count_attached_tls_routes(&store, ParentKind::Gateway, &gw_key, &listener),
+            1
         );
 
         // Unaccepted listener must count zero routes
         listener.accepted = false;
         assert_eq!(
-            count_attached_tls_routes(&store, &gw_key, &listener),
+            count_attached_tls_routes(&store, ParentKind::Gateway, &gw_key, &listener),
             0,
             "unaccepted listener must report zero attached routes"
         );

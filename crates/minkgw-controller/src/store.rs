@@ -3197,9 +3197,9 @@ pub struct ParentRefState {
     pub reject_reason: Option<String>,
 }
 
-/// Parent resource kind for a route's parentRef. Only HTTP-class parents are
-/// modeled at the state level; TCP/TLS still go through their own paths.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+/// Parent resource kind for a route's parentRef. `TCPRoute` and `UDPRoute` bind
+/// only to Gateways.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum ParentKind {
     #[default]
     Gateway,

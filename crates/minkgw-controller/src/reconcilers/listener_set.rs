@@ -749,8 +749,9 @@ pub async fn reconcile_listener_set(
     // Write status. AttachedRoutes count is intentionally computed from the
     // store cache right before patching.
 
-    // Count HTTPRoutes (+ GRPCRoutes) attached to each ListenerSet listener.
-    // A route is attached when:
+    // Count the TLSRoutes, or HTTPRoutes and GRPCRoutes, attached to each
+    // ListenerSet listener.
+    // An HTTPRoute or GRPCRoute is attached when:
     //   * pref.parent_kind == ListenerSet AND gateway_name/ns match this LS
     //   * pref.accepted
     //   * (section_name is None OR matches listener name)
@@ -761,6 +762,10 @@ pub async fn reconcile_listener_set(
     //     (Selector mode uses the route-ns labels cache)
     let ls_namespace = namespace.clone();
     let ls_name = name.clone();
+    let ls_key = NamespacedName {
+        namespace: namespace.clone(),
+        name: name.clone(),
+    };
     let listener_by_name: std::collections::HashMap<String, &crate::store::ListenerState> =
         state_listeners
             .iter()
@@ -771,6 +776,14 @@ pub async fn reconcile_listener_set(
             Some(l) => l,
             None => return 0,
         };
+        if listener.protocol == "TLS" {
+            return super::gateway::count_attached_tls_routes(
+                &ctx.store,
+                crate::store::ParentKind::ListenerSet,
+                &ls_key,
+                listener,
+            );
+        }
         let accepts_http = matches!(listener.protocol.as_str(), "HTTP" | "HTTPS");
         let matches_pref = |pref: &crate::store::ParentRefState| -> bool {
             if pref.parent_kind != crate::store::ParentKind::ListenerSet {
