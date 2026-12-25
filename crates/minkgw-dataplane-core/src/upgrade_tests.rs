@@ -47,6 +47,8 @@ async fn a_blocked_write_times_out_and_a_partial_one_restarts_the_timeout() {
     backend.accept(0);
     let (session, mut clock) = start(&client, &backend, Some(IDLE)).await;
     client.send(b"ping");
+    // The read counts from here, so later only the write moves the deadline.
+    clock.settle().await;
     clock.advance(IDLE - MS).await;
     backend.accept(2);
     clock.settle().await;

@@ -27,7 +27,7 @@ How it works now:
   fires, and reads the clock once per wakeup and once per read or write of bytes.
   This was not measured: `make perf-gate` has no WebSocket scenario.
 
-Tests, all on the paused clock:
+Tests, on the paused clock except the last:
 
 - `upgrade_tests.rs` in the core, with the scripted ends of the L4 idle tests:
   the exact deadline, traffic in each direction, a blocked and a partial write, a
@@ -35,6 +35,7 @@ Tests, all on the paused clock:
 - `upgrade_tests.rs` in `minkgw-dataplane`: a WebSocket through the HTTP server
   and the proxy over in-memory connections. The idle one is closed on both sides
   and ends the drain; without a timeout it stays open.
+- `tests/drain.rs`, in real time: the process applies the environment variable.
 
 `TCPRoute` and `TLSRoute` sessions do not have this gap. They already close after
 `L4_IDLE_TIMEOUT_SECS` without bytes (3600 by default). Two differences remain,
