@@ -23,7 +23,7 @@ fn sequences<T: Copy>(choices: &[T], len: usize) -> Vec<Vec<T>> {
     all
 }
 
-/// Run each replay on a task of its own, and name the one that fails.
+/// Run each replay on a task of its own, and name the one that fails or stalls.
 async fn replay_all<T: Debug, F>(scenario: &str, bounds: &str, all: Vec<T>, run: impl Fn(&T) -> F)
 where
     F: Future<Output = usize> + Send + 'static,
@@ -31,7 +31,7 @@ where
     let started = Instant::now();
     let mut edges = 0;
     for (n, replay) in all.iter().enumerate() {
-        let steps = tokio::spawn(run(replay)).await;
+        let steps = tokio::spawn(soon("a replay", run(replay))).await;
         edges += steps.unwrap_or_else(|_| {
             let verdict = format!("replays={n} verdict=FAIL");
             println!("dp_model scenario=\"{scenario}\" {bounds} {verdict}");
@@ -72,7 +72,8 @@ enum Exchanged {
     BodyFails,
     /// The whole response comes before the end of the upload.
     EarlyResponse,
-    /// The response has `connection: close`.
+    /// The response has `connection: close`, and the peer leaves the closing to
+    /// the client.
     LastResponse,
     /// The peer closes the connection once it is idle.
     ClosedWhenIdle,
@@ -215,7 +216,12 @@ async fn replay_h1(exchanges: Vec<Exchanged>) -> usize {
                 assert_eq!(pool.idle(), 1);
                 idle = peer;
             }
-            Exchanged::LastResponse | Exchanged::ClosedWhenIdle => drop(peer),
+            // The pool may keep the connection until the next request finds it closed.
+            Exchanged::LastResponse => retired.extend(peer.map(|peer| (exchange, peer))),
+            Exchanged::ClosedWhenIdle => {
+                assert_eq!(pool.idle(), 1);
+                drop(peer);
+            }
             _ => {
                 assert_eq!(pool.idle(), 0, "request {nth} is incomplete");
                 retired.extend(peer.map(|peer| (exchange, peer)));
@@ -235,7 +241,7 @@ async fn replay_h1(exchanges: Vec<Exchanged>) -> usize {
         } else {
             let mut rest = Vec::new();
             let _ = soon("the close", peer.read_to_end(&mut rest)).await;
-            assert!(rest.is_empty(), "an abandoned connection got {rest:?}");
+            assert!(rest.is_empty(), "a retired connection got {rest:?}");
         }
     }
     exchanges.len()

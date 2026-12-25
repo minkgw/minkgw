@@ -1886,7 +1886,7 @@ mod tests {
     struct Open {
         ends: Ends,
         sent: tokio::task::JoinHandle<Result<Response, BoxError>>,
-        _upload: h2::RecvStream,
+        upload: h2::RecvStream,
         reply: h2::server::SendResponse<Bytes>,
         /// Lets the upload fail.
         fail: tokio::sync::oneshot::Sender<()>,
@@ -1910,6 +1910,11 @@ mod tests {
                     return;
                 }
                 Ends::CancelledBeforeHeaders | Ends::CancelledDuringUpload => {
+                    if ends == Ends::CancelledDuringUpload {
+                        let part = soon("the upload", self.upload.data()).await;
+                        assert_eq!(part.unwrap().unwrap(), "part");
+                        assert!(!self.upload.is_end_stream(), "the upload goes on");
+                    }
                     self.sent.abort();
                     assert!(self.sent.await.unwrap_err().is_cancelled());
                 }
@@ -1968,7 +1973,7 @@ mod tests {
             open.push(Some(Open {
                 ends,
                 sent,
-                _upload: seen.into_body(),
+                upload: seen.into_body(),
                 reply,
                 fail,
             }));
