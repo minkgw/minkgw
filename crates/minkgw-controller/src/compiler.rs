@@ -580,6 +580,44 @@ impl Parents {
     }
 }
 
+/// The ListenerSet listeners, by set and name, that lose their hostname or their
+/// port's protocol to a listener with precedence. `listener_sets` are in order of
+/// precedence. The claims are those of the ListenerSet reconciler, which rejects
+/// such a listener, but until it has run the listener is still accepted.
+fn superseded_listeners<'a>(
+    gateways: &'a [(NamespacedName, GatewayState)],
+    listener_sets: &'a [(NamespacedName, crate::store::ListenerSetState)],
+) -> std::collections::HashSet<(&'a NamespacedName, &'a str)> {
+    let mut superseded = std::collections::HashSet::new();
+    if listener_sets.is_empty() {
+        return superseded;
+    }
+    let mut hostnames = std::collections::HashSet::new();
+    let mut protocols = HashMap::new();
+    for (gateway, gw) in gateways {
+        for l in &gw.listeners {
+            hostnames.insert((gateway, l.port, l.hostname.as_deref().unwrap_or_default()));
+            protocols.insert((gateway, l.port), l.protocol.as_str());
+        }
+    }
+    for (key, set) in listener_sets {
+        let gateway = &set.parent_gateway;
+        for l in set.listeners.iter().filter(|l| !l.conflicted) {
+            let hostname = (gateway, l.port, l.hostname.as_deref().unwrap_or_default());
+            let port = (gateway, l.port);
+            if hostnames.contains(&hostname)
+                || protocols.get(&port).is_some_and(|p| *p != l.protocol)
+            {
+                superseded.insert((key, l.name.as_str()));
+            } else {
+                hostnames.insert(hostname);
+                protocols.entry(port).or_insert(&l.protocol);
+            }
+        }
+    }
+    superseded
+}
+
 fn compile_parents(
     store: &ConfigStore,
     parents: Parents,
@@ -1019,6 +1057,7 @@ fn compile_parents(
 
     // Compile Routes from gRPC routes. Same per-(parent_ref, listener) model
     // as HTTP so each compiled RouteConfig carries its listener's hostname.
+    let superseded = superseded_listeners(&gateways, &listener_sets);
     for (_, gr) in &grpc_routes {
         // Track backend keys ONCE per GRPCRoute
         for rule in &gr.rules {
@@ -1068,6 +1107,11 @@ fn compile_parents(
 
             for listener in &parent_listeners {
                 if !listener.accepted {
+                    continue;
+                }
+                if parent_ref.parent_kind == crate::store::ParentKind::ListenerSet
+                    && superseded.contains(&(&parent_key, listener.name.as_str()))
+                {
                     continue;
                 }
                 if !matches!(listener.protocol.as_str(), "HTTP" | "HTTPS") {
@@ -3033,6 +3077,241 @@ mod tests {
         assert_eq!(gm.match_type, "Exact");
         // Path derived from gRPC service/method
         assert_eq!(route.paths[0].path, "/mypackage.MyService/DoThing");
+    }
+
+    /// Listener names are unique only within their parent, and a ListenerSet may
+    /// be called like its Gateway.
+    #[test]
+    fn test_compile_grpc_route_on_listener_sets_scoped_to_the_owning_gateways() {
+        let store = empty_store();
+        let key = |namespace: &str, name: &str| NamespacedName {
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+        };
+        let listener =
+            |hostname: &str, port: u16| make_listener_on_port("grpc", Some(hostname), port);
+        for (name, hostname) in [("gw", "gw.test"), ("other", "other.test")] {
+            store.gateways.insert(
+                key("infra", name),
+                GatewayState {
+                    name: name.to_string(),
+                    namespace: "infra".to_string(),
+                    listeners: vec![listener(hostname, 80)],
+                    generation: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        // Lost its hostname to another listener.
+        let mut conflicted = listener("conflicted.test", 8080);
+        conflicted.name = "conflicted".to_string();
+        conflicted.accepted = false;
+        for (namespace, name, gateway, listeners) in [
+            (
+                "apps",
+                "a",
+                "gw",
+                vec![listener("a.test", 8080), conflicted],
+            ),
+            ("infra", "gw", "other", vec![listener("b.test", 8080)]),
+        ] {
+            store.listener_sets.insert(
+                key(namespace, name),
+                crate::store::ListenerSetState {
+                    name: name.to_string(),
+                    namespace: namespace.to_string(),
+                    parent_gateway: key("infra", gateway),
+                    listeners,
+                    accepted: true,
+                    generation: 1,
+                    not_accepted_reason: None,
+                    creation_timestamp: 0,
+                },
+            );
+        }
+        let parent = |namespace: &str, name: &str| ParentRefState {
+            parent_kind: ParentKind::ListenerSet,
+            gateway_namespace: namespace.to_string(),
+            gateway_name: name.to_string(),
+            section_name: None,
+            port: None,
+            accepted: true,
+            resolved_refs: true,
+            reject_reason: None,
+        };
+        // The listeners admit only the routes of their set's namespace, so
+        // `infra/route` is not on `apps/a`, although its Gateway is in `infra`.
+        for namespace in ["apps", "infra"] {
+            store.grpc_routes.insert(
+                key(namespace, "route"),
+                GRPCRouteState {
+                    namespace: namespace.to_string(),
+                    hostnames: vec![],
+                    parent_refs: vec![parent("apps", "a"), parent("infra", "gw")],
+                    rules: vec![GRPCRouteRuleState {
+                        matches: vec![],
+                        filters: vec![],
+                        backend_refs: vec![BackendRefState {
+                            namespace: "backends".to_string(),
+                            name: format!("{namespace}-backend"),
+                            port: 80,
+                            weight: 1,
+                            filters: vec![],
+                        }],
+                    }],
+                    generation: 1,
+                    creation_timestamp: None,
+                },
+            );
+        }
+        let grant = crate::store::ReferenceGrantState {
+            namespace: "backends".to_string(),
+            from: ["apps", "infra"]
+                .map(|namespace| crate::store::ReferenceGrantFrom {
+                    group: "gateway.networking.k8s.io".to_string(),
+                    kind: "GRPCRoute".to_string(),
+                    namespace: namespace.to_string(),
+                })
+                .to_vec(),
+            to: vec![crate::store::ReferenceGrantTo {
+                group: String::new(),
+                kind: "Service".to_string(),
+                name: None,
+            }],
+        };
+        store.reference_grants.insert(key("backends", "g"), grant);
+        let entries = |gateway: &str| -> Vec<(String, u32, String)> {
+            let slice = scope_config(&compile_config(&store), "infra", gateway);
+            assert!(slice.routes.iter().all(|r| r.protocol == "GRPC"));
+            slice
+                .routes
+                .into_iter()
+                .map(|r| (r.host, r.listener_port, r.service_name))
+                .collect()
+        };
+        let entry = |host: &str, backend: &str| (host.to_string(), 8080, backend.to_string());
+        assert_eq!(entries("gw"), [entry("a.test", "apps-backend")]);
+        assert_eq!(entries("other"), [entry("b.test", "infra-backend")]);
+
+        // Revoked, and the route has not reconciled.
+        store.reference_grants.clear();
+        assert_eq!(entries("gw"), [entry("a.test", "")]);
+
+        // The Gateway stops admitting the set. The route has not reconciled.
+        let set = key("apps", "a");
+        store.listener_sets.get_mut(&set).unwrap().accepted = false;
+        assert_eq!(entries("gw"), []);
+    }
+
+    /// Until a ListenerSet that lost a hostname or a port's protocol reconciles,
+    /// its listener is still accepted. Its routes must not get the winner's
+    /// requests.
+    #[test]
+    fn test_compile_grpc_routes_only_for_the_listener_set_with_precedence() {
+        let store = empty_store();
+        let key = |name: &str| NamespacedName {
+            namespace: "infra".to_string(),
+            name: name.to_string(),
+        };
+        let listener = |protocol: &str, hostname: &str, port: u16| ListenerState {
+            protocol: protocol.to_string(),
+            ..make_listener_on_port(&format!("{hostname}-{port}"), Some(hostname), port)
+        };
+        store.gateways.insert(
+            key("gw"),
+            GatewayState {
+                name: "gw".to_string(),
+                namespace: "infra".to_string(),
+                listeners: vec![listener("HTTP", "gw.test", 80)],
+                generation: 1,
+                ..Default::default()
+            },
+        );
+        // The older set comes last by name.
+        for (name, creation_timestamp, listeners) in [
+            (
+                "older",
+                1,
+                vec![
+                    listener("HTTP", "gw.test", 80),
+                    listener("HTTPS", "tls.test", 80),
+                    listener("HTTP", "a.test", 80),
+                    listener("HTTPS", "a.test", 8443),
+                ],
+            ),
+            (
+                "newer",
+                2,
+                vec![
+                    listener("HTTP", "a.test", 80),
+                    listener("HTTP", "b.test", 80),
+                    listener("HTTP", "b.test", 8443),
+                    listener("HTTPS", "c.test", 8443),
+                    // The older set lost this one, so it claims nothing.
+                    listener("HTTP", "tls.test", 80),
+                ],
+            ),
+        ] {
+            store.listener_sets.insert(
+                key(name),
+                crate::store::ListenerSetState {
+                    name: name.to_string(),
+                    namespace: "infra".to_string(),
+                    parent_gateway: key("gw"),
+                    listeners,
+                    accepted: true,
+                    generation: 1,
+                    not_accepted_reason: None,
+                    creation_timestamp,
+                },
+            );
+            store.grpc_routes.insert(
+                key(name),
+                GRPCRouteState {
+                    namespace: "infra".to_string(),
+                    hostnames: vec![],
+                    parent_refs: vec![ParentRefState {
+                        parent_kind: ParentKind::ListenerSet,
+                        gateway_namespace: "infra".to_string(),
+                        gateway_name: name.to_string(),
+                        section_name: None,
+                        port: None,
+                        accepted: true,
+                        resolved_refs: true,
+                        reject_reason: None,
+                    }],
+                    rules: vec![GRPCRouteRuleState {
+                        matches: vec![],
+                        filters: vec![],
+                        backend_refs: vec![BackendRefState {
+                            namespace: "infra".to_string(),
+                            name: name.to_string(),
+                            port: 80,
+                            weight: 1,
+                            filters: vec![],
+                        }],
+                    }],
+                    generation: 1,
+                    creation_timestamp: None,
+                },
+            );
+        }
+        let served: Vec<_> = compile_config(&store)
+            .routes
+            .into_iter()
+            .map(|r| (r.service_name, r.host, r.listener_port))
+            .collect();
+        let on = |set: &str, host: &str, port: u32| (set.to_string(), host.to_string(), port);
+        assert_eq!(
+            served,
+            [
+                on("newer", "b.test", 80),
+                on("newer", "c.test", 8443),
+                on("newer", "tls.test", 80),
+                on("older", "a.test", 80),
+                on("older", "a.test", 8443),
+            ]
+        );
     }
 
     #[test]
