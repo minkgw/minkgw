@@ -62,6 +62,7 @@ use minkgw_dataplane_core::router::{
     access_log_enabled, should_retry_status,
 };
 use minkgw_dataplane_core::types::BackendProtocol;
+use minkgw_dataplane_core::upgrade::copy_upgraded;
 
 use super::client::{Upstream, UpstreamTarget};
 #[cfg(all(test, not(coverage)))]
@@ -125,6 +126,8 @@ pub struct ProxyService {
     ext_authz: Arc<ExtAuthzClient>,
     /// Runs upgraded connections, which outlive the HTTP connection.
     upgrades: Executor,
+    /// How long an upgraded connection may carry no bytes; `None` is no limit.
+    upgrade_idle: Option<Duration>,
 }
 
 impl ProxyService {
@@ -141,13 +144,16 @@ impl ProxyService {
             client,
             ext_authz: Arc::new(ExtAuthzClient::new()),
             upgrades: Executor::default(),
+            upgrade_idle: None,
         }
     }
 
-    /// Run upgraded connections on `exec`. If it is graceful, so is this
-    /// service: the drain waits until both are gone.
-    pub fn with_upgrades(mut self, exec: Executor) -> Self {
+    /// Run upgraded connections on `exec`, and close one that has carried no
+    /// bytes for `idle`. If `exec` is graceful, so is this service: the drain
+    /// waits until both are gone.
+    pub fn with_upgrades(mut self, exec: Executor, idle: Option<Duration>) -> Self {
         self.upgrades = exec;
+        self.upgrade_idle = idle;
         self
     }
 
@@ -1163,10 +1169,11 @@ impl ProxyService {
         {
             let upstream = handle_upgrade(&response);
             let service = plan.service_name.clone();
+            let idle = self.upgrade_idle;
             self.upgrades.spawn_task(async move {
                 match tokio::join!(downstream, upstream) {
                     (Ok(mut down), Ok(mut up)) => {
-                        if let Err(e) = tokio::io::copy_bidirectional(&mut down, &mut up).await {
+                        if let Err(e) = copy_upgraded(&mut down, &mut up, idle).await {
                             log::debug!("upgraded connection to {service} ended: {e}");
                         }
                     }

@@ -72,7 +72,7 @@ fn l4_idle_timeout() -> std::time::Duration {
 const MAX_L4_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 365 * 86_400);
 
 /// The idle deadline that both directions of a session share, on Tokio's clock.
-struct IdleDeadline {
+pub(crate) struct IdleDeadline {
     idle: std::time::Duration,
     start: tokio::time::Instant,
     /// When bytes last moved in either direction, in milliseconds since `start`.
@@ -80,7 +80,7 @@ struct IdleDeadline {
 }
 
 impl IdleDeadline {
-    fn new(idle: std::time::Duration) -> Self {
+    pub(crate) fn new(idle: std::time::Duration) -> Self {
         Self {
             idle: idle.min(MAX_L4_IDLE_TIMEOUT),
             start: tokio::time::Instant::now(),
@@ -88,13 +88,13 @@ impl IdleDeadline {
         }
     }
 
-    fn touch(&self) {
+    pub(crate) fn touch(&self) {
         let now = tokio::time::Instant::now().saturating_duration_since(self.start);
         self.last_activity
             .store(now.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn get(&self) -> tokio::time::Instant {
+    pub(crate) fn get(&self) -> tokio::time::Instant {
         let last = self
             .last_activity
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -104,7 +104,7 @@ impl IdleDeadline {
     /// Run `op` until the session has been idle for too long. `timer` may still
     /// be set to an older deadline: it moves only when it fires, not with every
     /// read and write.
-    async fn bound<T>(
+    pub(crate) async fn bound<T>(
         &self,
         mut timer: std::pin::Pin<&mut tokio::time::Sleep>,
         op: impl Future<Output = std::io::Result<T>>,
@@ -114,7 +114,7 @@ impl IdleDeadline {
         let timed_out = || {
             Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "L4 session idle timeout",
+                "session idle timeout",
             )))
         };
         let mut op = std::pin::pin!(op);

@@ -39,3 +39,4 @@ pub mod stop;
 pub mod tls;
 pub mod types;
 pub mod udp_proxy;
+pub mod upgrade;

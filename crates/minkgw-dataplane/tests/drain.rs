@@ -33,6 +33,8 @@ const WATCH: Duration = Duration::from_millis(200);
 /// `MINKGW_DRAIN_SECONDS` where every session ends in time, and where one does not.
 const LONG_DRAIN: Duration = Duration::from_secs(60);
 const SHORT_DRAIN: Duration = Duration::from_secs(2);
+/// No idle timeout for WebSockets.
+const NEVER_IDLE: Duration = Duration::ZERO;
 /// How late the process may exit after the limit on a slow machine.
 const SLACK: Duration = Duration::from_secs(8);
 /// How long before the limit the last reply to an active session may be.
@@ -248,7 +250,11 @@ fn config([http, tcp, udp]: [u16; 3], backends: [SocketAddr; 3]) -> CompiledConf
 
 /// Start the process with a controller that has `config`. The second value tells
 /// when the process has asked for it.
-async fn spawn(config: Option<CompiledConfig>, drain: Duration) -> (Child, Arc<Notify>) {
+async fn spawn(
+    config: Option<CompiledConfig>,
+    drain: Duration,
+    web_socket_idle: Duration,
+) -> (Child, Arc<Notify>) {
     let controller = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let controller_addr = controller.local_addr().unwrap();
     let asked = Arc::new(Notify::new());
@@ -270,6 +276,10 @@ async fn spawn(config: Option<CompiledConfig>, drain: Duration) -> (Child, Arc<N
         .env("GATEWAY_NAMESPACE", "ns")
         .env("GATEWAY_NAME", "gw")
         .env("MINKGW_DRAIN_SECONDS", drain.as_secs().to_string())
+        .env(
+            "MINKGW_WEBSOCKET_IDLE_TIMEOUT_SECONDS",
+            web_socket_idle.as_secs().to_string(),
+        )
         .env("UDP_IDLE_TIMEOUT_SECS", UDP_IDLE.as_secs().to_string())
         .env("RUST_LOG", "info")
         .stderr(Stdio::piped())
@@ -307,7 +317,7 @@ struct Dataplane {
 
 impl Dataplane {
     /// Start the process and wait until it is ready and has bound its ports.
-    async fn start(drain: Duration) -> Self {
+    async fn start(drain: Duration, web_socket_idle: Duration) -> Self {
         let local = (Ipv4Addr::LOCALHOST, 0);
         let web = TcpListener::bind(local).await.unwrap();
         let tcp = TcpListener::bind(local).await.unwrap();
@@ -319,7 +329,7 @@ impl Dataplane {
         tokio::spawn(Arc::clone(&backend).serve_udp(udp));
 
         let ports = [(); 3].map(|()| free_port());
-        let (mut process, _) = spawn(Some(config(ports, backends)), drain).await;
+        let (mut process, _) = spawn(Some(config(ports, backends)), drain, web_socket_idle).await;
         let [http, tcp, udp] = ports.map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
         eventually("the dataplane is ready", async || {
             let exited = process.try_wait().unwrap();
@@ -460,7 +470,7 @@ async fn drain(protocols: &[Protocol], end: End) {
         End::Normal => LONG_DRAIN,
         End::TimedOut(_) => SHORT_DRAIN,
     };
-    let mut dataplane = Dataplane::start(limit).await;
+    let mut dataplane = Dataplane::start(limit, NEVER_IDLE).await;
     let mut sessions = Vec::new();
     for &protocol in protocols {
         let mut session = dataplane.open(protocol).await;
@@ -602,11 +612,23 @@ async fn one_active_session_of_all_is_cut_at_the_limit_with_status_1() {
     drain(&[Tcp, WebSocket, Udp], End::TimedOut(WebSocket)).await;
 }
 
+/// The process applies `MINKGW_WEBSOCKET_IDLE_TIMEOUT_SECONDS`. The exact deadline
+/// is tested on the paused clock.
+#[tokio::test]
+async fn an_idle_web_socket_is_closed_after_the_configured_timeout() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let mut dataplane = Dataplane::start(LONG_DRAIN, Duration::from_secs(1)).await;
+    let mut session = dataplane.open(WebSocket).await;
+    let closed = timeout(PATIENCE, session.closed()).await;
+    closed.expect("the idle session is closed in time");
+    assert!(dataplane.process.try_wait().unwrap().is_none());
+}
+
 /// Nothing is served yet, so there is nothing to drain.
 #[tokio::test]
 async fn a_process_without_a_config_exits_with_0() {
     let _serial = ONE_AT_A_TIME.lock().await;
-    let (mut process, asked) = spawn(None, LONG_DRAIN).await;
+    let (mut process, asked) = spawn(None, LONG_DRAIN, NEVER_IDLE).await;
     let asked = timeout(PATIENCE, asked.notified()).await;
     asked.expect("the process asks for a config");
     sigterm(&process).await;

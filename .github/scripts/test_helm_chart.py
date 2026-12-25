@@ -115,6 +115,7 @@ class HelmStaticContractTests(unittest.TestCase):
             "preStopSeconds: 5",
             "drainSeconds: 25",
             "backendConnectTimeoutSeconds: 10",
+            "websocketIdleTimeoutSeconds: 3600",
             "manageReplicas: true",
             "autoscaling:",
             "enabled: false",
@@ -213,6 +214,7 @@ class HelmStaticContractTests(unittest.TestCase):
         self.assertEqual(
             dp_props["backendConnectTimeoutSeconds"], {"type": "integer", "minimum": 0}
         )
+        self.assertEqual(dp_props["websocketIdleTimeoutSeconds"], {"type": "integer", "minimum": 0})
 
         pdb_props = dp_props["pdb"]["properties"]
         self.assertEqual(pdb_props["enabled"], {"type": "boolean"})
@@ -308,6 +310,7 @@ class HelmStaticContractTests(unittest.TestCase):
             "MINKGW_DATAPLANE_PRE_STOP_SECONDS",
             "MINKGW_DATAPLANE_DRAIN_SECONDS",
             "MINKGW_DATAPLANE_BACKEND_CONNECT_TIMEOUT_SECONDS",
+            "MINKGW_DATAPLANE_WEBSOCKET_IDLE_TIMEOUT_SECONDS",
             "MINKGW_DATAPLANE_PDB_ENABLED",
             "MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE",
             "MINKGW_DATAPLANE_TOPOLOGY_SPREAD_ENABLED",
@@ -326,6 +329,7 @@ class HelmStaticContractTests(unittest.TestCase):
             r"preStopSeconds\s*\|\s*default",
             r"drainSeconds\s*\|\s*default",
             r"backendConnectTimeoutSeconds\s*\|\s*default",
+            r"websocketIdleTimeoutSeconds\s*\|\s*default",
             r"\$pdb\.enabled\s*\|\s*default",
             r"\$pdb\.maxUnavailable\s*\|\s*default",
             r"\$ts\.enabled\s*\|\s*default",
@@ -446,6 +450,7 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         self.assertEqual(defaults["MINKGW_DATAPLANE_PRE_STOP_SECONDS"], "5")
         self.assertEqual(defaults["MINKGW_DATAPLANE_DRAIN_SECONDS"], "25")
         self.assertEqual(defaults["MINKGW_DATAPLANE_BACKEND_CONNECT_TIMEOUT_SECONDS"], "10")
+        self.assertEqual(defaults["MINKGW_DATAPLANE_WEBSOCKET_IDLE_TIMEOUT_SECONDS"], "3600")
         self.assertEqual(defaults["MINKGW_DATAPLANE_PDB_ENABLED"], "true")
         self.assertEqual(defaults["MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE"], "1")
         self.assertEqual(defaults["MINKGW_DATAPLANE_TOPOLOGY_SPREAD_ENABLED"], "true")
@@ -471,6 +476,8 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             "--set",
             "dataplane.backendConnectTimeoutSeconds=0",
             "--set",
+            "dataplane.websocketIdleTimeoutSeconds=0",
+            "--set",
             "dataplane.pdb.enabled=false",
             "--set",
             "dataplane.topologySpread.enabled=false",
@@ -479,6 +486,7 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         self.assertEqual(zero_false["MINKGW_DATAPLANE_PRE_STOP_SECONDS"], "0")
         self.assertEqual(zero_false["MINKGW_DATAPLANE_DRAIN_SECONDS"], "0")
         self.assertEqual(zero_false["MINKGW_DATAPLANE_BACKEND_CONNECT_TIMEOUT_SECONDS"], "0")
+        self.assertEqual(zero_false["MINKGW_DATAPLANE_WEBSOCKET_IDLE_TIMEOUT_SECONDS"], "0")
         self.assertEqual(zero_false["MINKGW_DATAPLANE_PDB_ENABLED"], "false")
         self.assertEqual(zero_false["MINKGW_DATAPLANE_TOPOLOGY_SPREAD_ENABLED"], "false")
 
@@ -727,6 +735,8 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             "--set",
             "dataplane.backendConnectTimeoutSeconds=3",
             "--set",
+            "dataplane.websocketIdleTimeoutSeconds=90",
+            "--set",
             "dataplane.pdb.maxUnavailable=25%",
             "--set",
             "dataplane.topologySpread.whenUnsatisfiable=DoNotSchedule",
@@ -753,6 +763,7 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         self.assertEqual(custom["MINKGW_DATAPLANE_PRE_STOP_SECONDS"], "8")
         self.assertEqual(custom["MINKGW_DATAPLANE_DRAIN_SECONDS"], "30")
         self.assertEqual(custom["MINKGW_DATAPLANE_BACKEND_CONNECT_TIMEOUT_SECONDS"], "3")
+        self.assertEqual(custom["MINKGW_DATAPLANE_WEBSOCKET_IDLE_TIMEOUT_SECONDS"], "90")
         self.assertEqual(custom["MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE"], "25%")
         self.assertEqual(
             custom["MINKGW_DATAPLANE_TOPOLOGY_SPREAD_WHEN_UNSATISFIABLE"],
@@ -858,6 +869,8 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             ("--set", "dataplane.backendConnectTimeoutSeconds=-1"),
             ("--set", "dataplane.backendConnectTimeoutSeconds=2.5"),
             ("--set-string", "dataplane.backendConnectTimeoutSeconds=10s"),
+            ("--set", "dataplane.websocketIdleTimeoutSeconds=-1"),
+            ("--set-string", "dataplane.websocketIdleTimeoutSeconds=1h"),
             ("--set", "dataplane.preStopSeconds=true"),
             ("--set", "dataplane.pdb.maxUnavailable=1.9"),
             ("--set", "dataplane.pdb.maxUnavailable=0"),

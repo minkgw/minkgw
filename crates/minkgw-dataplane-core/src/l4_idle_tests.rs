@@ -70,7 +70,7 @@ impl Peer {
     }
 
     /// Accepts everything.
-    fn open() -> Self {
+    pub(crate) fn open() -> Self {
         Self::new(Wire {
             window: usize::MAX,
             finishes: true,
@@ -91,19 +91,19 @@ impl Peer {
         wakers.into_iter().for_each(Waker::wake);
     }
 
-    fn send(&self, bytes: &[u8]) {
+    pub(crate) fn send(&self, bytes: &[u8]) {
         self.update(|wire| wire.inbox.extend(bytes));
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         self.update(|wire| wire.eof = true);
     }
 
-    fn accept(&self, bytes: usize) {
+    pub(crate) fn accept(&self, bytes: usize) {
         self.update(|wire| wire.window = bytes);
     }
 
-    fn received(&self) -> String {
+    pub(crate) fn received(&self) -> String {
         String::from_utf8(self.wire().received.clone()).expect("the tests send text")
     }
 
@@ -270,22 +270,22 @@ impl AsyncWrite for Gated {
 }
 
 /// The paused clock. It fails the test if time moves by itself.
-struct Clock(Instant);
+pub(crate) struct Clock(Instant);
 
 impl Clock {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         Self(Instant::now())
     }
 
     /// Let every task run until it waits. Yielding keeps the runtime busy.
-    async fn settle(&self) {
+    pub(crate) async fn settle(&self) {
         for _ in 0..64 {
             tokio::task::yield_now().await;
         }
         assert_eq!(Instant::now(), self.0, "the clock moved by itself");
     }
 
-    async fn advance(&mut self, by: Duration) {
+    pub(crate) async fn advance(&mut self, by: Duration) {
         tokio::time::advance(by).await;
         self.0 += by;
         self.settle().await;
@@ -304,7 +304,7 @@ fn secs(secs: u64) -> Duration {
     Duration::from_secs(secs)
 }
 
-type Session = JoinHandle<io::Result<(u64, u64)>>;
+pub(crate) type Session = JoinHandle<io::Result<(u64, u64)>>;
 
 async fn start(client: &Peer, backend: &Peer) -> (Session, Clock) {
     let clock = Clock::start();
@@ -316,7 +316,7 @@ async fn start(client: &Peer, backend: &Peer) -> (Session, Clock) {
 
 /// The session is open one millisecond before `after` has passed and has timed
 /// out right then.
-async fn assert_times_out_after(session: Session, clock: &mut Clock, after: Duration) {
+pub(crate) async fn assert_times_out_after(session: Session, clock: &mut Clock, after: Duration) {
     clock.advance(after - MS).await;
     assert!(!session.is_finished(), "closed before the deadline");
     clock.advance(MS).await;

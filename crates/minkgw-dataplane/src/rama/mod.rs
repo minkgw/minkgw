@@ -30,8 +30,11 @@ mod request_effects_tests;
 mod reuse_tests;
 mod serve;
 mod tls;
+#[cfg(test)]
+mod upgrade_tests;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use log::{error, info};
 use rama::graceful::ShutdownGuard;
@@ -76,7 +79,12 @@ pub fn run(boot: Bootstrap, stop: StopSignal) -> ! {
         let shutdown = rama::graceful::Shutdown::new(stop.requested());
         let plain = Executor::default();
         let (readiness, metrics) = (boot.readiness.clone(), boot.metrics.clone());
-        serve_gateway(boot, shutdown.guard());
+        let upgrade_idle = parse_websocket_idle_timeout(
+            std::env::var("MINKGW_WEBSOCKET_IDLE_TIMEOUT_SECONDS")
+                .ok()
+                .as_deref(),
+        );
+        serve_gateway(boot, shutdown.guard(), upgrade_idle);
         info!("rama: HTTP and HTTPS proxies accepting connections handed off by the listener manager");
 
         // Health and metrics on their own ports, bound here like every stack.
@@ -105,7 +113,7 @@ pub fn run(boot: Bootstrap, stop: StopSignal) -> ! {
         }
         // The pod's terminationGracePeriodSeconds must exceed this.
         let drain = parse_drain_seconds(std::env::var("MINKGW_DRAIN_SECONDS").ok().as_deref());
-        match shutdown.shutdown_with_limit(std::time::Duration::from_secs(drain)).await {
+        match shutdown.shutdown_with_limit(Duration::from_secs(drain)).await {
             Ok(elapsed) => {
                 info!("rama: drained in {elapsed:?}, exiting");
                 0
@@ -122,8 +130,9 @@ pub fn run(boot: Bootstrap, stop: StopSignal) -> ! {
 /// Serve the connections that the listener manager hands off, until `guard` is
 /// cancelled. Its clones are held by the accept loops, the HTTP connections, the
 /// connections upgraded from them, and [`drain_listeners`] for TCP, TLSRoute and
-/// UDP sessions.
-fn serve_gateway(boot: Bootstrap, guard: ShutdownGuard) {
+/// UDP sessions. An upgraded connection without traffic for `upgrade_idle` is
+/// closed.
+fn serve_gateway(boot: Bootstrap, guard: ShutdownGuard, upgrade_idle: Option<Duration>) {
     let exec = Executor::graceful(guard.clone());
     // An HTTP/1.1 + HTTP/2 (prior knowledge or ALPN) server with the
     // windows every stack advertises.
@@ -146,7 +155,7 @@ fn serve_gateway(boot: Bootstrap, guard: ShutdownGuard) {
 
     let upstream = client::Upstream::new(Executor::default());
     let proxy = ProxyService::new(boot.snapshot, boot.metrics, boot.outliers, upstream);
-    let proxy = Arc::new(proxy.with_upgrades(exec.clone()));
+    let proxy = Arc::new(proxy.with_upgrades(exec.clone(), upgrade_idle));
     let http = http_server(exec.clone()).service(proxy.clone());
     let https = PortTlsAcceptor::new(boot.tls, http_server(exec.clone()).service(proxy));
     exec.spawn_task(serve::handoff_loop(
@@ -192,6 +201,23 @@ pub(crate) fn parse_drain_seconds(raw: Option<&str>) -> u64 {
     }
 }
 
+/// Seconds without traffic after which a WebSocket is closed. Override with
+/// `MINKGW_WEBSOCKET_IDLE_TIMEOUT_SECONDS`; `0` turns the timeout off.
+const WEBSOCKET_IDLE_TIMEOUT_SECONDS: u64 = 3600;
+
+fn parse_websocket_idle_timeout(raw: Option<&str>) -> Option<Duration> {
+    let secs = match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => WEBSOCKET_IDLE_TIMEOUT_SECONDS,
+        Some(v) => v.parse().unwrap_or_else(|e| {
+            log::warn!(
+                "invalid MINKGW_WEBSOCKET_IDLE_TIMEOUT_SECONDS={v:?} ({e}); falling back to {WEBSOCKET_IDLE_TIMEOUT_SECONDS}"
+            );
+            WEBSOCKET_IDLE_TIMEOUT_SECONDS
+        }),
+    };
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +232,18 @@ mod tests {
         assert_eq!(parse_drain_seconds(Some(" 45 ")), 45);
         assert_eq!(parse_drain_seconds(Some("-1")), DRAIN_SECONDS);
         assert_eq!(parse_drain_seconds(Some("invalid")), DRAIN_SECONDS);
+    }
+
+    #[test]
+    fn parse_websocket_idle_timeout_is_off_at_zero_and_falls_back_on_invalid() {
+        let hour = Some(Duration::from_secs(3600));
+        for raw in [None, Some(""), Some("  "), Some("-1"), Some("1h")] {
+            assert_eq!(parse_websocket_idle_timeout(raw), hour, "{raw:?}");
+        }
+        assert_eq!(parse_websocket_idle_timeout(Some("0")), None);
+        assert_eq!(
+            parse_websocket_idle_timeout(Some(" 90 ")),
+            Some(Duration::from_secs(90))
+        );
     }
 }
