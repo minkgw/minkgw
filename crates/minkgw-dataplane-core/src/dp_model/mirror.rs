@@ -302,6 +302,7 @@ impl MirrorHarness {
             .pop()
             .ok_or_else(|| Inconclusive("no mirror selected".into()))?;
         mirror.limits = Limits {
+            connect: mirror.limits.connect,
             step: STEP,
             queued_bytes: scenario.queued_bytes(),
         };

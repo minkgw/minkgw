@@ -15,6 +15,7 @@ pub mod bootstrap;
 pub mod choice;
 pub mod clock;
 pub mod config_receiver;
+pub mod connect;
 #[cfg(all(test, not(coverage)))]
 mod dp_model;
 pub mod drain;

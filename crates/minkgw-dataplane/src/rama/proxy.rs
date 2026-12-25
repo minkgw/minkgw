@@ -41,6 +41,7 @@ use rama::tls::rustls::client::RustlsServerCertVerifier;
 
 use minkgw_dataplane_core::choice::{Choices, WorkerChoices};
 use minkgw_dataplane_core::clock;
+use minkgw_dataplane_core::connect::ConnectTimeout;
 use minkgw_dataplane_core::ext_authz::{
     AuthCheckInput, AuthDecision, AuthPhase, ExtAuthzClient, ExternalAuthFilter, HeaderMutationOp,
     apply_header_mutation_ops, record_body_too_large,
@@ -182,7 +183,8 @@ struct Incoming {
 
 #[derive(Debug, PartialEq)]
 enum AttemptError {
-    /// Nothing reached the backend (dial, TLS handshake).
+    /// Nothing reached the backend: the dial or the TLS handshake failed, or
+    /// they took longer than the `ConnectLimit`.
     Connect(String),
     /// The upstream closed or reset the TCP/HTTP connection before sending response headers.
     ConnectionReset(String),
@@ -1262,7 +1264,14 @@ impl ProxyService {
             }
             None => fut.await,
         };
-        result.map_err(|e| classify(&e))
+        result.map_err(|e| match classify(&e) {
+            // The connect limit can end together with the route's timeout, and
+            // then the client gets the status that Gateway API defines.
+            AttemptError::Connect(_) if deadline.is_some_and(|dl| clock::now() >= dl) => {
+                AttemptError::Timeout
+            }
+            error => error,
+        })
     }
 
     /// The request one attempt sends and where it goes: same method and
@@ -1457,6 +1466,9 @@ fn classify(err: &BoxError) -> AttemptError {
                 }
                 _ => AttemptError::Exchange(ce.to_string()),
             };
+        }
+        if e.downcast_ref::<ConnectTimeout>().is_some() {
+            return AttemptError::Connect(e.to_string());
         }
         if e.downcast_ref::<tokio::time::error::Elapsed>().is_some() {
             return AttemptError::Timeout;
