@@ -2053,6 +2053,53 @@ fn converges_reference_grant_cross_namespace() {
     assert_converges(&check(sim, &h, MAX_STATES));
 }
 
+/// A `GRPCRoute` on a `ListenerSet`: either side, or the Gateway, may come and go.
+#[test]
+fn converges_grpc_route_on_a_listener_set() {
+    use super::world::{http_gateway_object, listener_set_object, ls_key};
+    let h = Harness::new();
+    let route_key = ("grpcroutes".into(), "apps".into(), "gr".into());
+    let route = json!({
+        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "GRPCRoute",
+        "metadata": {"name": "gr", "namespace": "apps", "generation": 1},
+        "spec": {
+            "parentRefs": [{"kind": "ListenerSet", "name": "ls", "namespace": "infra"}],
+            "hostnames": ["ls.example.com"],
+            "rules": [{"backendRefs": [{"name": "backend", "port": 80}]}]
+        }
+    });
+    let objects = [
+        (gw_key(), http_gateway_object("gw", "*.example.com", true)),
+        (ls_key(), listener_set_object()),
+        (route_key, route),
+    ];
+    let world = || {
+        let mut world = World::listener_set();
+        world.kinds = vec![Kind::Gateway, Kind::ListenerSet, Kind::GrpcRoute];
+        world.templates = BTreeMap::from(objects.clone());
+        world
+    };
+    let sim = settled_world_in(&h, world(), &objects, budget(1));
+    let status = |i: usize| &sim.cluster.objects[&objects[i].0]["status"];
+    assert_eq!(status(1)["listeners"][0]["attachedRoutes"], 1);
+    assert_eq!(status(0)["listeners"][0]["attachedRoutes"], 0);
+    let parent = &status(2)["parents"][0];
+    assert_eq!(parent["parentRef"]["kind"], "ListenerSet");
+    assert_eq!(parent["conditions"][0]["type"], "Accepted");
+    assert_eq!(parent["conditions"][0]["status"], "True");
+
+    for (key, _) in &objects {
+        let mut sim = sim.fork();
+        sim.allowed_actions = vec![UserAction::delete(key.clone())];
+        assert_converges(&check(sim, &h, MAX_STATES));
+
+        let others: Vec<_> = objects.iter().filter(|(k, _)| k != key).cloned().collect();
+        let mut sim = settled_world_in(&h, world(), &others, budget(1));
+        sim.allowed_actions = vec![UserAction::create(key.clone())];
+        assert_converges(&check(sim, &h, MAX_STATES));
+    }
+}
+
 #[test]
 fn converges_listener_set() {
     use super::world::{

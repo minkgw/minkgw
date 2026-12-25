@@ -30,8 +30,8 @@ use std::sync::Arc;
 pub(crate) enum TlsListenerMatch {
     /// Listener does not match the `parentRef`'s `sectionName` or `port`.
     ParentMismatch,
-    /// Listener matched `sectionName`/`port`, but its protocol is not `TLS`.
-    ProtocolMismatch,
+    /// Listener matched `sectionName`/`port`, but its protocol or `allowedRoutes.kinds` forbids `TLSRoute`.
+    KindMismatch,
     /// Listener speaks `TLS`, but its hostname does not intersect the route's hostnames.
     HostnameMismatch,
     /// Listener speaks `TLS` and matches hostnames, but `allowedRoutes` forbids the route's namespace.
@@ -47,8 +47,8 @@ pub(crate) enum TlsListenerMatch {
 ///
 /// Shared across TLSRoute reconciliation, config compilation, and
 /// `attachedRoutes` status counting so all three enforce identical
-/// `sectionName`, `port`, protocol, hostname intersection, cached-label
-/// `allowedRoutes.namespaces`, and listener acceptance checks.
+/// `sectionName`, `port`, route kind, hostname intersection, cached-label
+/// and `allowedRoutes.namespaces` checks. Counting ignores `ListenerNotAccepted`.
 pub(crate) fn evaluate_tls_listener(
     listener: &crate::store::ListenerState,
     section_name: Option<&str>,
@@ -64,8 +64,8 @@ pub(crate) fn evaluate_tls_listener(
     if port.is_some_and(|p| p != listener.port) {
         return TlsListenerMatch::ParentMismatch;
     }
-    if listener.protocol != "TLS" {
-        return TlsListenerMatch::ProtocolMismatch;
+    if !listener.admits_kind(RouteKind::Tls) {
+        return TlsListenerMatch::KindMismatch;
     }
     if let Some(ref lh) = listener.hostname
         && !route_hostnames.is_empty()
@@ -179,7 +179,7 @@ fn bind_to_parents_tls(
 
         let mut accepted = false;
         let mut has_parent_match = false;
-        let mut has_protocol_match = false;
+        let mut has_kind_match = false;
         let mut has_hostname_match = false;
 
         for l in &listeners {
@@ -193,21 +193,21 @@ fn bind_to_parents_tls(
                 route_hostnames,
             ) {
                 TlsListenerMatch::ParentMismatch => continue,
-                TlsListenerMatch::ProtocolMismatch => {
+                TlsListenerMatch::KindMismatch => {
                     has_parent_match = true;
                 }
                 TlsListenerMatch::HostnameMismatch => {
                     has_parent_match = true;
-                    has_protocol_match = true;
+                    has_kind_match = true;
                 }
                 TlsListenerMatch::NamespaceNotAllowed | TlsListenerMatch::ListenerNotAccepted => {
                     has_parent_match = true;
-                    has_protocol_match = true;
+                    has_kind_match = true;
                     has_hostname_match = true;
                 }
                 TlsListenerMatch::Allowed => {
                     has_parent_match = true;
-                    has_protocol_match = true;
+                    has_kind_match = true;
                     has_hostname_match = true;
                     accepted = true;
                     break;
@@ -219,7 +219,7 @@ fn bind_to_parents_tls(
             None
         } else if !has_parent_match {
             Some("NoMatchingParent".to_string())
-        } else if has_protocol_match && !has_hostname_match {
+        } else if has_kind_match && !has_hostname_match {
             Some("NoMatchingListenerHostname".to_string())
         } else {
             Some("NotAllowedByListeners".to_string())
@@ -541,6 +541,7 @@ mod tests {
             allowed_routes: AllowedRoutesState {
                 namespaces_from: "All".to_string(),
                 namespace_selector: None,
+                kinds: None,
             },
             tls_cert_refs: vec![],
             tls_mode: None,
@@ -1419,6 +1420,7 @@ mod tests {
                 match_labels: Some(BTreeMap::from([("team".to_string(), "blue".to_string())])),
                 match_expressions: None,
             }),
+            kinds: None,
         };
 
         store.gateways.insert(
@@ -2544,6 +2546,7 @@ mod tests {
         let bind = |store: &ConfigStore| {
             let parent = listener_set_ref(None, None);
             let http = crate::reconcilers::http_route::bind_to_parents(
+                RouteKind::Http,
                 std::slice::from_ref(&parent),
                 "apps",
                 None,

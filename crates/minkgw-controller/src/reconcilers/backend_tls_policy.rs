@@ -2078,6 +2078,7 @@ mod tests {
         let allow_same = AllowedRoutesState {
             namespaces_from: "Same".to_string(),
             namespace_selector: None,
+            kinds: None,
         };
         store.gateways.insert(
             NamespacedName {
@@ -2475,6 +2476,7 @@ mod tests {
                     allowed_routes: AllowedRoutesState {
                         namespaces_from: "All".to_string(),
                         namespace_selector: None,
+                        kinds: None,
                     },
                     tls_cert_refs: vec![],
                     tls_mode: None,
@@ -2509,6 +2511,7 @@ mod tests {
                     allowed_routes: AllowedRoutesState {
                         namespaces_from: "All".to_string(),
                         namespace_selector: None,
+                        kinds: None,
                     },
                     tls_cert_refs: vec![],
                     tls_mode: None,
@@ -2547,6 +2550,7 @@ mod tests {
                     allowed_routes: AllowedRoutesState {
                         namespaces_from: "All".to_string(),
                         namespace_selector: None,
+                        kinds: None,
                     },
                     tls_cert_refs: vec![],
                     tls_mode: None,
@@ -2584,6 +2588,7 @@ mod tests {
                     allowed_routes: AllowedRoutesState {
                         namespaces_from: "All".to_string(),
                         namespace_selector: None,
+                        kinds: None,
                     },
                     tls_cert_refs: vec![],
                     tls_mode: None,
@@ -2756,6 +2761,7 @@ mod tests {
                         allowed_routes: AllowedRoutesState {
                             namespaces_from: "All".into(),
                             namespace_selector: None,
+                            kinds: None,
                         },
                         tls_cert_refs: vec![],
                         tls_mode: None,
