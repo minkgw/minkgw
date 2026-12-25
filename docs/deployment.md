@@ -112,6 +112,7 @@ The stream between controller and dataplanes carries the compiled routing config
 | `dataplane.staleConfigGraceSeconds` | `0` | Seconds after a gRPC stream disconnect before dataplane `/readyz` turns `503` (`0` = unbounded default; positive values opt into fail-closed readiness shedding) |
 | `dataplane.preStopSeconds` | `5` | `lifecycle.preStop.sleep` duration in seconds before `SIGTERM` (`0` omits `lifecycle.preStop`; raise behind cloud load balancers with >5s deregistration windows) |
 | `dataplane.drainSeconds` | `25` | Seconds to drain in-flight requests and open TCP, TLS, UDP and WebSocket sessions after `SIGTERM` (`terminationGracePeriodSeconds` is `preStopSeconds + drainSeconds + 5`) |
+| `dataplane.websocketIdleTimeoutSeconds` | `3600` | Seconds after which a WebSocket that has carried no bytes in either direction is closed (`0` = never) |
 | `dataplane.pdb.enabled` / `.maxUnavailable` | `true` / `1` | Per-Gateway dataplane `PodDisruptionBudget` (`maxUnavailable: 1` when `replicasPerGateway >= 2` or `autoscaling.minReplicas >= 2`) |
 | `dataplane.topologySpread.enabled` / `.whenUnsatisfiable` / `.constraints` | `true` / `ScheduleAnyway` / `[]` | Default soft zone + hostname spreading per Gateway (`constraints` overrides the default constraints) |
 | `dataplane.nodeSelector` / `.tolerations` / `.priorityClassName` | `{}` / `[]` / `""` | Optional Pod scheduling and priority overrides for per-Gateway dataplane Deployments |
@@ -230,6 +231,7 @@ The controller hardcodes the gRPC listen address to `[::]:50051`. This is not co
 | `UDP_IDLE_TIMEOUT_SECS` | `60` | Idle timeout for UDPRoute client sessions (one per client source address per listener port). A client that stays quiet this long gets a fresh backend choice on its next datagram. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | OTLP/gRPC collector; set turns tracing on. The other standard `OTEL_*` variables apply too: see [Tracing](#tracing). |
 | `MINKGW_DRAIN_SECONDS` | `25` | How long a dataplane pod keeps serving requests already in flight and open TCP, TLS, UDP and WebSocket sessions after `SIGTERM`. The provisioner sets `terminationGracePeriodSeconds` to `preStopSeconds + drainSeconds + 5` (default `35`). |
+| `MINKGW_WEBSOCKET_IDLE_TIMEOUT_SECONDS` | `3600` | Idle timeout for WebSocket and other upgraded HTTP/1 connections. One that has carried no bytes in either direction for this long is closed on both sides, without a WebSocket close frame; ping and pong frames count as traffic. On HTTPS listeners and TLS backends, bytes count when the TLS stream accepts them. `0` turns the timeout off. The provisioner sets it from `dataplane.websocketIdleTimeoutSeconds`. |
 | `MINKGW_STALE_CONFIG_GRACE_SECS` | `0` | Seconds after a gRPC stream disconnect before a dataplane pod marks `/readyz` unready (`0` = unbounded; setting a positive value opts into fail-closed readiness shedding). |
 
 ## Health Checks

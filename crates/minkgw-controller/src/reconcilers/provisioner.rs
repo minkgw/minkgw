@@ -117,6 +117,8 @@ pub struct DataplaneTemplate {
     pub pre_stop_seconds: u64,
     /// Seconds the dataplane drains in-flight connections after SIGTERM.
     pub drain_seconds: u64,
+    /// Seconds without traffic after which the dataplane closes a WebSocket (`0` = never).
+    pub websocket_idle_timeout_seconds: u64,
     /// Whether to provision/keep a per-Gateway `PodDisruptionBudget`.
     pub pdb_enabled: bool,
     /// `maxUnavailable` used by the PDB when `replicas >= 2` (integer >= 1 or percentage).
@@ -455,6 +457,13 @@ impl DataplaneTemplate {
                     .ok()
                     .as_deref(),
                 25,
+            ),
+            websocket_idle_timeout_seconds: parse_u64_with_default(
+                "MINKGW_DATAPLANE_WEBSOCKET_IDLE_TIMEOUT_SECONDS",
+                std::env::var("MINKGW_DATAPLANE_WEBSOCKET_IDLE_TIMEOUT_SECONDS")
+                    .ok()
+                    .as_deref(),
+                3600,
             ),
             pdb_enabled: parse_bool_with_default(
                 "MINKGW_DATAPLANE_PDB_ENABLED",
@@ -1023,6 +1032,10 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
             &tpl.stale_config_grace_secs.to_string(),
         ),
         env("MINKGW_DRAIN_SECONDS", &tpl.drain_seconds.to_string()),
+        env(
+            "MINKGW_WEBSOCKET_IDLE_TIMEOUT_SECONDS",
+            &tpl.websocket_idle_timeout_seconds.to_string(),
+        ),
         env("CONTROLLER_ADDR", &tpl.controller_addr),
         env("GATEWAY_NAMESPACE", &gw.namespace),
         env("GATEWAY_NAME", &gw.name),
@@ -1930,6 +1943,7 @@ pub(super) mod tests {
             stale_config_grace_secs: 0,
             pre_stop_seconds: 5,
             drain_seconds: 25,
+            websocket_idle_timeout_seconds: 3600,
             pdb_enabled: true,
             pdb_max_unavailable: IntOrString::Int(1),
             topology_spread: TopologySpreadMode::Default {
@@ -2855,6 +2869,19 @@ pub(super) mod tests {
         assert_eq!(parse_stale_config_grace_secs(Some("")), 0);
         assert_eq!(parse_stale_config_grace_secs(Some("180")), 180);
         assert_eq!(parse_stale_config_grace_secs(Some("bad")), 0);
+    }
+
+    #[test]
+    fn desired_deployment_sets_the_websocket_idle_timeout() {
+        for seconds in [3600, 0, 90] {
+            let mut tpl = tpl();
+            tpl.websocket_idle_timeout_seconds = seconds;
+            let envs = pod_env(desired_deployment(&gw(), &tpl));
+            assert_eq!(
+                envs.get("MINKGW_WEBSOCKET_IDLE_TIMEOUT_SECONDS"),
+                Some(&seconds.to_string())
+            );
+        }
     }
 
     #[test]
