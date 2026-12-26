@@ -1,7 +1,12 @@
 {{- /*
 Optional starter ConfigMap holding tlsPolicy.yaml for GatewayClass TLS policy
 (MIP-0002). Deliberately unreferenced by controller and dataplane Deployment
-pod specs so helm upgrade or kubectl patch configmap causes zero pod restarts.
+pod specs so helm upgrade causes zero pod restarts. Edits to this
+chart-managed ConfigMap belong in the tlsPolicy.yaml Helm value (a later
+helm upgrade overwrites data["tlsPolicy.yaml"]); to manage policy out-of-band
+with kubectl apply / kubectl patch, point controller.parametersRef at a
+separate unmanaged ConfigMap. Only audit: rules are accepted until Phase 2
+dataplane enforcement lands (enforce: is rejected with InvalidParameters).
 If controller.parametersRef is explicitly set to a different ConfigMap, this
 starter ConfigMap is still rendered when tlsPolicy.enabled is true.
 */ -}}
