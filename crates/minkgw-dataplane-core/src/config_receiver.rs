@@ -360,23 +360,23 @@ pub fn evaluate_tls_crypto_policy_support(
             None => None,
         };
         if let (Some(enforce), Some(audit)) = (&canonical_enforce, &canonical_audit) {
-            if !enforce.exempt_frontend && !audit.exempt_frontend {
-                let effective = crate::tls_policy::intersect_rule_sets(enforce, audit);
-                if let Err(err) = minkgw_types::validate_and_canonicalize_rule_set(&effective) {
-                    return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
-                        "invalid frontend enforce ∩ audit TLS policy for {}/{}: {err}",
-                        policy.gateway_namespace, policy.gateway_name
-                    ));
-                }
+            if !enforce.exempt_frontend
+                && !audit.exempt_frontend
+                && let Err(err) = crate::tls_policy::intersect_rule_sets(enforce, audit)
+            {
+                return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
+                    "invalid frontend enforce ∩ audit TLS policy for {}/{}: {err}",
+                    policy.gateway_namespace, policy.gateway_name
+                ));
             }
-            if !enforce.exempt_backend && !audit.exempt_backend {
-                let effective = crate::tls_policy::intersect_rule_sets(enforce, audit);
-                if let Err(err) = minkgw_types::validate_and_canonicalize_rule_set(&effective) {
-                    return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
-                        "invalid backend enforce ∩ audit TLS policy for {}/{}: {err}",
-                        policy.gateway_namespace, policy.gateway_name
-                    ));
-                }
+            if !enforce.exempt_backend
+                && !audit.exempt_backend
+                && let Err(err) = crate::tls_policy::intersect_rule_sets(enforce, audit)
+            {
+                return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
+                    "invalid backend enforce ∩ audit TLS policy for {}/{}: {err}",
+                    policy.gateway_namespace, policy.gateway_name
+                ));
             }
         }
         if let Err(err) = crate::tls_policy::CompiledTlsPolicy::compile_from_proto(policy) {
