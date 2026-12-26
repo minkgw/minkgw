@@ -180,7 +180,7 @@ impl Report {
 pub struct Mirror {
     pub(crate) service: Arc<str>,
     addr: SocketAddr,
-    tls: Option<(ServerName<'static>, TlsConnector)>,
+    tls: Option<(ServerName<'static>, crate::tls::CachedBackendTlsConfig)>,
     /// The request line and headers, without framing.
     head: Vec<u8>,
     /// The client sent `Content-Length`, which an empty body then repeats.
@@ -264,7 +264,10 @@ pub fn select_mirrors_with_choices<H: RequestHeaders + ?Sized>(
         .collect()
 }
 
-type Destination = (SocketAddr, Option<(ServerName<'static>, TlsConnector)>);
+type Destination = (
+    SocketAddr,
+    Option<(ServerName<'static>, crate::tls::CachedBackendTlsConfig)>,
+);
 
 fn resolve(target: &MirrorTarget, snap: &ProxySnapshot) -> Result<Destination, Failure> {
     let (namespace, service, port) = (
@@ -291,18 +294,29 @@ fn resolve(target: &MirrorTarget, snap: &ProxySnapshot) -> Result<Destination, F
     let Some(info) = policy else {
         return Ok((addr, None));
     };
+    if snap.backend_client_cert_blocked {
+        return Err(Failure::InvalidTls(
+            "Gateway backend client certificate is blocked by TLS crypto policy".to_string(),
+        ));
+    }
+    let enforce = snap
+        .tls_policy
+        .as_deref()
+        .and_then(|p| p.enforce_backend.as_ref());
     // `apply_config` prebuilds the client config once per snapshot. Only
     // hand-made snapshots in tests lack it.
     let config = match snap.lookup_mirror_tls_config(namespace, service, port) {
         Some(cached) => cached,
-        None => {
-            crate::tls::build_mirror_tls_client_config(info, snap.backend_client_cert.as_deref())
-                .map_err(|e| Failure::InvalidTls(e.to_string()))?
-        }
+        None => crate::tls::build_mirror_tls_client_config_for_policy(
+            info,
+            snap.backend_client_cert.as_deref(),
+            enforce,
+        )
+        .map_err(|e| Failure::InvalidTls(e.to_string()))?,
     };
     let name = ServerName::try_from(info.hostname.to_string())
         .map_err(|e| Failure::InvalidTls(format!("hostname '{}': {e}", info.hostname)))?;
-    Ok((addr, Some((name, TlsConnector::from(config)))))
+    Ok((addr, Some((name, config))))
 }
 
 /// `name: value`, without the line breaks that could start another field.
@@ -521,8 +535,22 @@ impl Mirror {
             Ok(tcp)
         };
         Some(match self.tls.clone() {
-            Some((name, connector)) => {
-                let tls = async move { connector.connect(name, tcp.await?).await };
+            Some((name, cached)) => {
+                let (client_cfg, withheld) = cached.for_dial();
+                let connector = TlsConnector::from(client_cfg);
+                let tls = async move {
+                    let stream = connector.connect(name, tcp.await?).await?;
+                    if let Some(flag) = withheld
+                        && flag.load(Ordering::Acquire)
+                    {
+                        drop(stream);
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "Gateway backend client identity withheld by TLS crypto policy",
+                        ));
+                    }
+                    Ok(stream)
+                };
                 self.start(framing, limit.run(addr, tls), slot, failures)
             }
             None => self.start(framing, limit.run(addr, tcp), slot, failures),
@@ -857,5 +885,278 @@ mod tests {
         let ended = tokio::time::timeout(Duration::from_secs(5), task.task).await;
         ended.expect("the mirror ends").unwrap();
         assert_eq!(failures("idle"), before + 1);
+    }
+
+    #[tokio::test]
+    async fn mirror_enforces_p256_cert_blocked_and_withheld_dial1_and_dial2() {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384,
+        };
+        use rustls::pki_types::CertificateDer;
+        use rustls::pki_types::PrivateKeyDer;
+        use rustls::pki_types::pem::PemObject;
+        use tokio::io::AsyncReadExt;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let issue = |alg: &'static rcgen::SignatureAlgorithm, cn: &str, client_auth: bool| {
+            let mut ca_p = CertificateParams::new(Vec::<String>::new()).unwrap();
+            ca_p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            ca_p.distinguished_name.push(DnType::CommonName, "ca");
+            let ca_k = KeyPair::generate_for(alg).unwrap();
+            let ca_c = ca_p.self_signed(&ca_k).unwrap();
+            let mut lf_p = CertificateParams::new(vec![cn.to_string()]).unwrap();
+            lf_p.distinguished_name.push(DnType::CommonName, cn);
+            lf_p.extended_key_usages = vec![if client_auth {
+                ExtendedKeyUsagePurpose::ClientAuth
+            } else {
+                ExtendedKeyUsagePurpose::ServerAuth
+            }];
+            let lf_k = KeyPair::generate_for(alg).unwrap();
+            let lf_c = lf_p.signed_by(&lf_k, &Issuer::new(ca_p, &ca_k)).unwrap();
+            (
+                ca_c.der().to_vec(),
+                lf_c.der().to_vec(),
+                PrivateKeyDer::from_pem_slice(lf_k.serialize_pem().as_bytes())
+                    .unwrap()
+                    .secret_der()
+                    .to_vec(),
+                lf_k.serialize_pem(),
+            )
+        };
+
+        let (p256_ca, p256_cert, _p256_key, p256_key_pem) =
+            issue(&PKCS_ECDSA_P256_SHA256, "shadow.test", false);
+        let (p384_ca, p384_cert, _p384_key, p384_key_pem) =
+            issue(&PKCS_ECDSA_P384_SHA384, "shadow.test", false);
+        let (cli_ca, cli_cert, cli_key, _cli_key_pem) =
+            issue(&rcgen::PKCS_ED25519, "gw-client", true);
+
+        struct EmptyHeaders;
+        impl RequestHeaders for EmptyHeaders {
+            fn get(&self, _name: &str) -> Option<&[u8]> {
+                None
+            }
+            fn for_each(&self, _f: &mut dyn FnMut(&str, &[u8])) {}
+        }
+
+        let metrics = shared_metrics();
+        let make_target = || MirrorTarget {
+            service_namespace: Arc::from("ns"),
+            service_name: Arc::from("shadow-policy"),
+            port: 8443,
+            numerator: 1,
+            denominator: 1,
+        };
+        let hdrs = EmptyHeaders;
+        let fail_count = |reason| {
+            metrics
+                .mirror_failures_total
+                .with_label_values(&["shadow-policy", reason])
+                .get()
+        };
+
+        // 1. cert_blocked fails closed BEFORE dialing (0 TCP accepts).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let srv_handle = tokio::spawn(async move {
+            while let Ok((_s, _)) = listener.accept().await {
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let btls_p384 = Arc::new(crate::router::BackendTlsInfo {
+            ca_certs_der: Arc::new(vec![p384_ca.clone()]),
+            hostname: Arc::from("shadow.test"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        });
+        let mut snap = ProxySnapshot::default();
+        snap.namespaced_lbs.insert(
+            (Arc::from("ns"), Arc::from("shadow-policy"), 8443),
+            Arc::new(crate::pool::Pool::new([addr])),
+        );
+        snap.backend_tls.insert(
+            (Arc::from("ns"), Arc::from("shadow-policy"), 8443),
+            BackendTlsEntry::Valid(Arc::clone(&btls_p384)),
+        );
+        snap.backend_client_cert_blocked = true;
+        let before_invalid = fail_count("invalid_tls");
+        let chosen = select_mirrors(
+            &[make_target()],
+            "GET",
+            "/x",
+            "shadow.test",
+            &hdrs,
+            &snap,
+            metrics,
+        );
+        assert!(
+            chosen.is_empty(),
+            "cert_blocked mirror must fail closed before dialing"
+        );
+        assert_eq!(fail_count("invalid_tls"), before_invalid + 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(accepts.load(Ordering::SeqCst), 0);
+        srv_handle.abort();
+
+        // 2. P-256 mirror backend is rejected under enforce (block P-256).
+        let block_p256 = Arc::new(
+            crate::tls_policy::CompiledTlsPolicy::compile_from_proto(
+                &minkgw_types::GatewayTlsCryptoPolicy {
+                    gateway_namespace: "ns".into(),
+                    gateway_name: "gw".into(),
+                    enforce_policy_digest: "enf-p256".into(),
+                    enforce: Some(minkgw_types::TlsCryptoRuleSet {
+                        min_tls_version: "TLS1_2".into(),
+                        blocked_key_algorithms: vec!["P-256".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let mut snap_p256 = ProxySnapshot::default();
+        snap_p256.namespaced_lbs.insert(
+            (Arc::from("ns"), Arc::from("shadow-policy"), 8443),
+            Arc::new(crate::pool::Pool::new([addr])),
+        );
+        snap_p256.backend_tls.insert(
+            (Arc::from("ns"), Arc::from("shadow-policy"), 8443),
+            BackendTlsEntry::Valid(Arc::new(crate::router::BackendTlsInfo {
+                ca_certs_der: Arc::new(vec![p256_ca]),
+                hostname: Arc::from("shadow.test"),
+                subject_alt_names: Arc::new(Vec::new()),
+                stack: Default::default(),
+            })),
+        );
+        snap_p256.tls_policy = Some(block_p256);
+        let before_invalid = fail_count("invalid_tls");
+        assert!(
+            select_mirrors(
+                &[make_target()],
+                "GET",
+                "/x",
+                "shadow.test",
+                &hdrs,
+                &snap_p256,
+                metrics
+            )
+            .is_empty(),
+            "P-256 mirror CA must fail closed under enforce"
+        );
+        assert_eq!(fail_count("invalid_tls"), before_invalid + 1);
+        let _ = (p256_cert, p256_key_pem);
+
+        // 3. client_identity_withheld drops connection on dial 1 AND dial 2 before writing any bytes.
+        let mut cli_roots = rustls::RootCertStore::empty();
+        cli_roots.add(CertificateDer::from(cli_ca)).unwrap();
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(cli_roots),
+            crate::tls::crypto_provider(),
+        )
+        .allow_unauthenticated()
+        .build()
+        .unwrap();
+        let mut srv_cfg =
+            rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .unwrap()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(
+                    vec![CertificateDer::from(p384_cert)],
+                    PrivateKeyDer::from_pem_slice(p384_key_pem.as_bytes()).unwrap(),
+                )
+                .unwrap();
+        srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        srv_cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(64);
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = listener.local_addr().unwrap();
+        let received_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let received_srv = Arc::clone(&received_bytes);
+        let srv_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (sock, _) = listener.accept().await.unwrap();
+                if let Ok(mut tls) = acceptor.accept(sock).await {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = tls.read(&mut buf).await {
+                        received_srv.fetch_add(n, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+
+        let p384_sig_only = Arc::new(
+            crate::tls_policy::CompiledTlsPolicy::compile_from_proto(
+                &minkgw_types::GatewayTlsCryptoPolicy {
+                    gateway_namespace: "ns".into(),
+                    gateway_name: "gw".into(),
+                    enforce_policy_digest: "enf-p384-sig".into(),
+                    enforce: Some(minkgw_types::TlsCryptoRuleSet {
+                        min_tls_version: "TLS1_2".into(),
+                        signature_algorithms: vec!["ecdsa_secp384r1_sha384".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let cached_mirror = crate::tls::build_mirror_tls_client_config_for_policy(
+            &btls_p384,
+            Some(&crate::router::ClientIdentity::new(vec![cli_cert], cli_key)),
+            p384_sig_only.enforce_backend.as_ref(),
+        )
+        .unwrap();
+        let mut snap_withheld = ProxySnapshot::default();
+        snap_withheld.namespaced_lbs.insert(
+            (Arc::from("ns"), Arc::from("shadow-policy"), 8443),
+            Arc::new(crate::pool::Pool::new([tls_addr])),
+        );
+        snap_withheld.backend_tls.insert(
+            (Arc::from("ns"), Arc::from("shadow-policy"), 8443),
+            BackendTlsEntry::Valid(btls_p384),
+        );
+        snap_withheld.mirror_tls_configs.insert(
+            (Arc::from("ns"), Arc::from("shadow-policy"), 8443),
+            cached_mirror,
+        );
+        snap_withheld.tls_policy = Some(p384_sig_only);
+
+        let before_connect = fail_count("connect");
+        for dial in 1..=2 {
+            let mirrors = select_mirrors(
+                &[make_target()],
+                "POST",
+                "/shadow",
+                "shadow.test",
+                &hdrs,
+                &snap_withheld,
+                metrics,
+            );
+            assert_eq!(mirrors.len(), 1, "dial {dial}: mirror selected");
+            let mut feed = mirror_stream(&mirrors, Some(4), metrics);
+            feed.data(&Bytes::from_static(b"body"));
+            feed.end(None);
+            for target in feed.targets {
+                target.task.await.unwrap();
+            }
+        }
+        srv_task.await.unwrap();
+        assert_eq!(
+            received_bytes.load(Ordering::SeqCst),
+            0,
+            "zero request bytes may reach mirror backend when client_identity_withheld fires on dial 1 or dial 2"
+        );
+        assert_eq!(
+            fail_count("connect"),
+            before_connect + 2,
+            "both dial 1 and dial 2 must record mirror connect failure"
+        );
     }
 }

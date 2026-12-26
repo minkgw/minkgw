@@ -42,7 +42,7 @@ use crate::plan::{HeaderSink, Reply, is_proxy_owned_header};
 use crate::router::{
     BackendTlsEntry, BackendTlsInfo, ClientIdentity, ProxySnapshot, RequestHeaders,
 };
-use crate::tls::build_grpc_tls_client_config;
+use crate::tls::build_grpc_tls_client_config_for_policy;
 
 /// Default gRPC `ext_authz` timeout when `MINKGW_EXT_AUTHZ_TIMEOUT_MS` is unset.
 const DEFAULT_EXT_AUTHZ_TIMEOUT_MS: u64 = 5000;
@@ -274,12 +274,15 @@ pub fn record_body_too_large(metrics: &ProxyMetrics, phase: AuthPhase) {
 struct CachedChannel {
     channel: Channel,
     last_used: tokio::time::Instant,
+    is_tls: bool,
+    policy_key: u64,
 }
 
 /// Persistent, TLS-aware gRPC client for Envoy `ext_authz` v3 `Authorization`.
 pub struct ExtAuthzClient {
     channels: DashMap<(SocketAddr, u64), CachedChannel>,
     default_timeout: Duration,
+    active_policy_key: std::sync::atomic::AtomicU64,
 }
 
 impl Default for ExtAuthzClient {
@@ -302,6 +305,19 @@ impl ExtAuthzClient {
         Self {
             channels: DashMap::new(),
             default_timeout: default_timeout.max(Duration::from_millis(1)),
+            active_policy_key: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Evict cached TLS gRPC channels established under a superseded backend
+    /// TLS policy key. Plaintext channels are unaffected.
+    pub fn evict_superseded_policy(&self, policy_key: u64) {
+        let prev = self
+            .active_policy_key
+            .swap(policy_key, std::sync::atomic::Ordering::AcqRel);
+        if prev != policy_key {
+            self.channels
+                .retain(|_, v| !v.is_tls || v.policy_key == policy_key);
         }
     }
 
@@ -311,6 +327,8 @@ impl ExtAuthzClient {
         let cached = CachedChannel {
             channel,
             last_used: tokio::time::Instant::now(),
+            is_tls: false,
+            policy_key: 0,
         };
         self.channels.insert((addr, 0), cached);
         self
@@ -401,11 +419,30 @@ impl ExtAuthzClient {
             }
             None => None,
         };
+        let policy_key = snap.backend_tls_policy_key();
+        self.evict_superseded_policy(policy_key);
+
+        if tls_info.is_some() && snap.backend_client_cert_blocked {
+            warn!(
+                "Gateway backend client certificate is blocked by TLS crypto policy; failing closed with 502 for ext_authz backend {}/{}:{}",
+                filter.service_namespace, filter.service_name, filter.port
+            );
+            return ("error", AuthDecision::Deny(Reply::empty(502)));
+        }
         let client_identity = if tls_info.is_some() {
             snap.backend_client_cert.as_deref()
         } else {
             None
         };
+        let enforce = snap
+            .tls_policy
+            .as_deref()
+            .and_then(|p| p.enforce_backend.as_ref());
+        let enforce_digest = snap
+            .tls_policy
+            .as_deref()
+            .filter(|p| p.enforce_backend.is_some())
+            .map(|p| p.backend_enforce_digest());
 
         let now = clock::now();
         if let Some(dl) = overall_deadline
@@ -425,10 +462,25 @@ impl ExtAuthzClient {
         let remaining = deadline.saturating_duration_since(now);
         let tokio_deadline = tokio::time::Instant::from_std(deadline);
 
-        let cache_key = (addr, tls_fingerprint(tls_info.as_deref(), client_identity));
+        let cache_key = (
+            addr,
+            tls_fingerprint(
+                tls_info.as_deref(),
+                client_identity,
+                enforce_digest,
+                snap.backend_client_cert_blocked,
+            ),
+        );
         let channel = match tokio::time::timeout_at(
             tokio_deadline,
-            self.get_or_connect_channel(addr, cache_key, tls_info.as_deref(), client_identity),
+            self.get_or_connect_channel(
+                addr,
+                cache_key,
+                policy_key,
+                tls_info.as_deref(),
+                client_identity,
+                enforce,
+            ),
         )
         .await
         {
@@ -524,22 +576,32 @@ impl ExtAuthzClient {
         &self,
         addr: SocketAddr,
         cache_key: (SocketAddr, u64),
+        policy_key: u64,
         tls_info: Option<&BackendTlsInfo>,
         client_identity: Option<&ClientIdentity>,
+        enforce: Option<&Arc<crate::tls_policy::CompiledRuleSet>>,
     ) -> Result<Channel, String> {
         let now = tokio::time::Instant::now();
         if let Some(mut cached) = self.channels.get_mut(&cache_key) {
-            cached.last_used = now;
-            return Ok(cached.channel.clone());
+            if !cached.is_tls || cached.policy_key == policy_key {
+                cached.last_used = now;
+                return Ok(cached.channel.clone());
+            }
+            drop(cached);
+            self.channels.remove(&cache_key);
         }
         if self.channels.len() > CHANNEL_PRUNE_THRESHOLD {
-            self.channels
-                .retain(|_, v| now.saturating_duration_since(v.last_used) <= CHANNEL_IDLE_TTL);
+            self.channels.retain(|_, v| {
+                (!v.is_tls || v.policy_key == policy_key)
+                    && now.saturating_duration_since(v.last_used) <= CHANNEL_IDLE_TTL
+            });
         }
 
+        let is_tls = tls_info.is_some();
         let channel = match tls_info {
             Some(info) => {
-                let client_cfg = build_grpc_tls_client_config(info, client_identity)?;
+                let cached_cfg =
+                    build_grpc_tls_client_config_for_policy(info, client_identity, enforce)?;
                 let sni_str = info.hostname.to_string();
                 let server_name = ServerName::try_from(sni_str.clone()).map_err(|e| {
                     format!("invalid BackendTLSPolicy hostname {:?}: {e}", info.hostname)
@@ -551,15 +613,27 @@ impl ExtAuthzClient {
                 let endpoint = Endpoint::from_shared(origin)
                     .or_else(|_| Endpoint::from_shared(format!("http://{addr}")))
                     .map_err(|e| format!("invalid gRPC TLS endpoint URI: {e}"))?;
-                let connector = TlsConnector::from(client_cfg);
                 endpoint
                     .connect_with_connector(tower::service_fn(
                         move |_uri: tonic::transport::Uri| {
-                            let connector = connector.clone();
+                            let cached_cfg = cached_cfg.clone();
                             let server_name = server_name.clone();
                             async move {
+                                // Obtain a fresh per-dial `client_identity_withheld`
+                                // flag for every connection attempt.
+                                let (client_cfg, withheld) = cached_cfg.for_dial();
+                                let connector = TlsConnector::from(client_cfg);
                                 let tcp = TcpStream::connect(addr).await?;
                                 let tls_stream = connector.connect(server_name, tcp).await?;
+                                if let Some(flag) = withheld
+                                    && flag.load(std::sync::atomic::Ordering::Acquire)
+                                {
+                                    drop(tls_stream);
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::PermissionDenied,
+                                        "Gateway backend client identity withheld by TLS crypto policy",
+                                    ));
+                                }
                                 Ok::<_, std::io::Error>(TokioIo::new(tls_stream))
                             }
                         },
@@ -579,13 +653,20 @@ impl ExtAuthzClient {
             CachedChannel {
                 channel: channel.clone(),
                 last_used: tokio::time::Instant::now(),
+                is_tls,
+                policy_key,
             },
         );
         Ok(channel)
     }
 }
 
-fn tls_fingerprint(tls: Option<&BackendTlsInfo>, client_id: Option<&ClientIdentity>) -> u64 {
+fn tls_fingerprint(
+    tls: Option<&BackendTlsInfo>,
+    client_id: Option<&ClientIdentity>,
+    enforce_digest: Option<&str>,
+    client_cert_blocked: bool,
+) -> u64 {
     let Some(info) = tls else {
         return 0;
     };
@@ -600,6 +681,8 @@ fn tls_fingerprint(tls: Option<&BackendTlsInfo>, client_id: Option<&ClientIdenti
     } else {
         false.hash(&mut hasher);
     }
+    enforce_digest.hash(&mut hasher);
+    client_cert_blocked.hash(&mut hasher);
     hasher.finish() | (1u64 << 63)
 }
 
@@ -1011,6 +1094,8 @@ mod tests {
             backend_tls,
             mirror_tls_configs: HashMap::new(),
             backend_client_cert: None,
+            tls_policy: None,
+            backend_client_cert_blocked: false,
             lb_signatures: HashMap::new(),
             namespaced_lb_signatures: HashMap::new(),
         }
@@ -2297,6 +2382,8 @@ mod tests {
             let cached = CachedChannel {
                 channel: Endpoint::from_static("http://auth").connect_lazy(),
                 last_used: tokio::time::Instant::now(),
+                is_tls: false,
+                policy_key: 0,
             };
             client.channels.insert((addr, 0), cached);
         };
@@ -2307,7 +2394,7 @@ mod tests {
         let refusing = tokio::net::TcpSocket::new_v4().unwrap();
         refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = refusing.local_addr().unwrap();
-        let connect = || client.get_or_connect_channel(addr, (addr, 0), None, None);
+        let connect = || client.get_or_connect_channel(addr, (addr, 0), 0, None, None, None);
 
         tokio::time::advance(CHANNEL_IDLE_TTL - Duration::from_secs(1)).await;
         assert!(connect().await.is_err());
@@ -2315,5 +2402,272 @@ mod tests {
         tokio::time::advance(Duration::from_millis(1)).await;
         assert!(connect().await.is_err());
         assert_eq!(client.channels.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ext_authz_enforces_p256_cert_blocked_withheld_and_evicts_superseded_channels() {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_ED25519,
+        };
+        use rustls::pki_types::CertificateDer;
+        use rustls::pki_types::PrivateKeyDer;
+        use rustls::pki_types::pem::PemObject;
+        use tokio::io::AsyncReadExt;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let issue = |alg: &'static rcgen::SignatureAlgorithm, cn: &str, client_auth: bool| {
+            let mut ca_p = CertificateParams::new(Vec::<String>::new()).unwrap();
+            ca_p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            ca_p.distinguished_name.push(DnType::CommonName, "ca");
+            let ca_k = KeyPair::generate_for(alg).unwrap();
+            let ca_c = ca_p.self_signed(&ca_k).unwrap();
+            let mut lf_p = CertificateParams::new(vec![cn.to_string()]).unwrap();
+            lf_p.distinguished_name.push(DnType::CommonName, cn);
+            lf_p.extended_key_usages = vec![if client_auth {
+                ExtendedKeyUsagePurpose::ClientAuth
+            } else {
+                ExtendedKeyUsagePurpose::ServerAuth
+            }];
+            let lf_k = KeyPair::generate_for(alg).unwrap();
+            let lf_c = lf_p.signed_by(&lf_k, &Issuer::new(ca_p, &ca_k)).unwrap();
+            (
+                ca_c.der().to_vec(),
+                lf_c.der().to_vec(),
+                PrivateKeyDer::from_pem_slice(lf_k.serialize_pem().as_bytes())
+                    .unwrap()
+                    .secret_der()
+                    .to_vec(),
+                lf_k.serialize_pem(),
+            )
+        };
+
+        let (p256_ca, _p256_cert, _p256_key, _p256_pem) =
+            issue(&PKCS_ECDSA_P256_SHA256, "auth.test", false);
+        let (p384_ca, p384_cert, _p384_key, p384_pem) =
+            issue(&PKCS_ECDSA_P384_SHA384, "auth.test", false);
+        let (cli_ca, cli_cert, cli_key, _cli_pem) = issue(&PKCS_ED25519, "gw-client", true);
+
+        let btls_p256 = Arc::new(BackendTlsInfo {
+            ca_certs_der: Arc::new(vec![p256_ca]),
+            hostname: Arc::from("auth.test"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        });
+        let btls_p384 = Arc::new(BackendTlsInfo {
+            ca_certs_der: Arc::new(vec![p384_ca]),
+            hostname: Arc::from("auth.test"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        });
+
+        // 1. tls_fingerprint distinguishes enforce_digest and cert_blocked.
+        let fp_none = tls_fingerprint(Some(&btls_p384), None, None, false);
+        let fp_enf_a = tls_fingerprint(Some(&btls_p384), None, Some("enf-a"), false);
+        let fp_enf_b = tls_fingerprint(Some(&btls_p384), None, Some("enf-b"), false);
+        let fp_blocked = tls_fingerprint(Some(&btls_p384), None, Some("enf-a"), true);
+        assert_ne!(fp_none, fp_enf_a);
+        assert_ne!(fp_enf_a, fp_enf_b);
+        assert_ne!(fp_enf_a, fp_blocked);
+
+        // 2. evict_superseded_policy drops stale TLS channels while preserving plaintext.
+        let client = ExtAuthzClient::with_timeout(Duration::from_millis(500));
+        let ch = Endpoint::from_static("http://auth").connect_lazy();
+        client.channels.insert(
+            ("10.0.0.1:50051".parse().unwrap(), 0),
+            CachedChannel {
+                channel: ch.clone(),
+                last_used: tokio::time::Instant::now(),
+                is_tls: false,
+                policy_key: 0,
+            },
+        );
+        client.channels.insert(
+            ("10.0.0.1:50052".parse().unwrap(), fp_enf_a),
+            CachedChannel {
+                channel: ch,
+                last_used: tokio::time::Instant::now(),
+                is_tls: true,
+                policy_key: 11,
+            },
+        );
+        client.evict_superseded_policy(22);
+        assert_eq!(client.channels.len(), 1);
+        assert!(
+            client
+                .channels
+                .contains_key(&("10.0.0.1:50051".parse().unwrap(), 0))
+        );
+
+        // 3. cert_blocked fails closed with 502 BEFORE dialing (0 TCP accepts).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let accept_task = tokio::spawn(async move {
+            while let Ok((_s, _)) = listener.accept().await {
+                accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let make_filter = |ns: &str, name: &str, port: u16| ExternalAuthFilter {
+            protocol: Arc::from("GRPC"),
+            service_namespace: Arc::from(ns),
+            service_name: Arc::from(name),
+            port,
+            allow_all_request_headers: false,
+            allowed_request_headers: Vec::new(),
+            forward_body_max_size: 0,
+            fail_closed_invalid: false,
+        };
+        let filter = make_filter("ns", "auth", addr.port());
+        let metrics = test_metrics();
+        let headers = TestHeaders(Vec::new());
+        let input = base_input(&headers);
+        let mut snap = snapshot_with_backend(
+            "ns",
+            "auth",
+            addr.port(),
+            Some(addr),
+            Some(BackendTlsEntry::Valid(Arc::clone(&btls_p384))),
+        );
+        snap.backend_client_cert_blocked = true;
+        match client
+            .check(&filter, AuthPhase::PreRouting, &input, &snap, metrics)
+            .await
+        {
+            AuthDecision::Deny(reply) => assert_eq!(reply.status, 502),
+            other => panic!("expected 502 Deny for cert_blocked, got {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        accept_task.abort();
+
+        // 4. P-256 ext_authz CA fails closed with 502 under enforce (block P-256).
+        let block_p256 = Arc::new(
+            crate::tls_policy::CompiledTlsPolicy::compile_from_proto(
+                &minkgw_types::GatewayTlsCryptoPolicy {
+                    gateway_namespace: "ns".into(),
+                    gateway_name: "gw".into(),
+                    enforce_policy_digest: "enf-p256".into(),
+                    enforce: Some(minkgw_types::TlsCryptoRuleSet {
+                        min_tls_version: "TLS1_2".into(),
+                        blocked_key_algorithms: vec!["P-256".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let mut snap_p256 = snapshot_with_backend(
+            "ns",
+            "auth",
+            addr.port(),
+            Some(addr),
+            Some(BackendTlsEntry::Valid(btls_p256)),
+        );
+        snap_p256.tls_policy = Some(block_p256);
+        match client
+            .check(&filter, AuthPhase::PreRouting, &input, &snap_p256, metrics)
+            .await
+        {
+            AuthDecision::Deny(reply) => assert_eq!(reply.status, 502),
+            other => panic!("expected 502 Deny for P-256 ext_authz CA, got {other:?}"),
+        }
+
+        // 5. client_identity_withheld fails closed with 502 on BOTH dial 1 and dial 2
+        // against an optional-client-auth TLS 1.2 gRPC server with 0 bytes received.
+        let mut cli_roots = rustls::RootCertStore::empty();
+        cli_roots.add(CertificateDer::from(cli_ca)).unwrap();
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(cli_roots),
+            crate::tls::crypto_provider(),
+        )
+        .allow_unauthenticated()
+        .build()
+        .unwrap();
+        let mut srv_cfg =
+            rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .unwrap()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(
+                    vec![CertificateDer::from(p384_cert)],
+                    PrivateKeyDer::from_pem_slice(p384_pem.as_bytes()).unwrap(),
+                )
+                .unwrap();
+        srv_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        srv_cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(64);
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = listener.local_addr().unwrap();
+        let received_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let received_srv = Arc::clone(&received_bytes);
+        let srv_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (sock, _) = listener.accept().await.unwrap();
+                if let Ok(mut tls) = acceptor.accept(sock).await {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = tls.read(&mut buf).await {
+                        received_srv.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+
+        let p384_sig_only = Arc::new(
+            crate::tls_policy::CompiledTlsPolicy::compile_from_proto(
+                &minkgw_types::GatewayTlsCryptoPolicy {
+                    gateway_namespace: "ns".into(),
+                    gateway_name: "gw".into(),
+                    enforce_policy_digest: "enf-p384-sig".into(),
+                    enforce: Some(minkgw_types::TlsCryptoRuleSet {
+                        min_tls_version: "TLS1_2".into(),
+                        signature_algorithms: vec!["ecdsa_secp384r1_sha384".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let filter_tls = make_filter("ns", "auth", tls_addr.port());
+        let mut snap_withheld = snapshot_with_backend(
+            "ns",
+            "auth",
+            tls_addr.port(),
+            Some(tls_addr),
+            Some(BackendTlsEntry::Valid(btls_p384)),
+        );
+        snap_withheld.backend_client_cert =
+            Some(Arc::new(ClientIdentity::new(vec![cli_cert], cli_key)));
+        snap_withheld.tls_policy = Some(p384_sig_only);
+
+        let client2 = ExtAuthzClient::with_timeout(Duration::from_millis(2000));
+        for dial in 1..=2 {
+            match client2
+                .check(
+                    &filter_tls,
+                    AuthPhase::PreRouting,
+                    &input,
+                    &snap_withheld,
+                    metrics,
+                )
+                .await
+            {
+                AuthDecision::Deny(reply) => {
+                    assert_eq!(reply.status, 502, "dial {dial}: must fail closed with 502")
+                }
+                other => panic!("dial {dial}: expected 502 Deny, got {other:?}"),
+            }
+        }
+        srv_task.await.unwrap();
+        assert_eq!(
+            received_bytes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "zero gRPC bytes may reach ext_authz server when client_identity_withheld fires on dial 1 or dial 2"
+        );
     }
 }

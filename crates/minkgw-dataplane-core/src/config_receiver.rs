@@ -1066,16 +1066,22 @@ pub fn build_backend_tls_map_from_proto(
     tls_map
 }
 
-/// Prebuild HTTP/1.1 `rustls::ClientConfig`s once per snapshot for every unique
-/// `RequestMirror` target governed by a valid `BackendTLSPolicy`, so mirrored
-/// requests reuse the cached config instead of rebuilding trust roots and client
-/// credentials on the primary request path.
+/// Prebuild HTTP/1.1 [`crate::tls::CachedBackendTlsConfig`]s once per snapshot
+/// for every unique `RequestMirror` target governed by a valid `BackendTLSPolicy`,
+/// so mirrored requests reuse the cached config instead of rebuilding trust roots
+/// and client credentials on the primary request path.
 pub fn build_mirror_tls_configs_from_proto(
     routes: &[minkgw_types::RouteConfig],
     backend_tls: &HashMap<crate::router::NamespacedBackendKey, crate::router::BackendTlsEntry>,
     client_identity: Option<&crate::router::ClientIdentity>,
-) -> HashMap<crate::router::NamespacedBackendKey, Arc<rustls::ClientConfig>> {
+    enforce: Option<&Arc<crate::tls_policy::CompiledRuleSet>>,
+    client_cert_blocked: bool,
+) -> HashMap<crate::router::NamespacedBackendKey, crate::tls::CachedBackendTlsConfig> {
     use crate::router::BackendTlsEntry;
+
+    if client_cert_blocked {
+        return HashMap::new();
+    }
 
     let mut configs = HashMap::new();
     for route in routes {
@@ -1104,7 +1110,11 @@ pub fn build_mirror_tls_configs_from_proto(
             let Some(BackendTlsEntry::Valid(info)) = entry else {
                 continue;
             };
-            match crate::tls::build_mirror_tls_client_config(info, client_identity) {
+            match crate::tls::build_mirror_tls_client_config_for_policy(
+                info,
+                client_identity,
+                enforce,
+            ) {
                 Ok(cfg) => {
                     configs.insert(key, cfg);
                 }
@@ -1990,14 +2000,20 @@ fn publish_config(
     let new_backend_tls = new_l4.backend_tls.clone();
     let new_backend_client_cert = build_backend_client_cert_from_proto(config, gateway);
     let new_backend_client_cert_blocked = is_backend_client_cert_blocked(config, gateway);
+    let gateway_tls_policy = lookup_gateway_policy(&tls_policies, gateway.0, gateway.1).cloned();
+    let backend_enforce = gateway_tls_policy
+        .as_deref()
+        .and_then(|p| p.enforce_backend.as_ref());
     let new_mirror_tls_configs = build_mirror_tls_configs_from_proto(
         &config.routes,
         &new_backend_tls,
         new_backend_client_cert.as_deref(),
+        backend_enforce,
+        new_backend_client_cert_blocked,
     );
     new_l4.client_identity = new_backend_client_cert.clone();
     new_l4.client_cert_blocked = new_backend_client_cert_blocked;
-    new_l4.tls_policy = lookup_gateway_policy(&tls_policies, gateway.0, gateway.1).cloned();
+    new_l4.tls_policy = gateway_tls_policy.clone();
     state.lbs.store(Arc::new(new_lbs.clone()));
     #[cfg(test)]
     publication_tests::after_store(publication_tests::Stored::Lbs);
@@ -2010,6 +2026,8 @@ fn publish_config(
         backend_tls: new_backend_tls,
         mirror_tls_configs: new_mirror_tls_configs,
         backend_client_cert: new_backend_client_cert,
+        tls_policy: gateway_tls_policy,
+        backend_client_cert_blocked: new_backend_client_cert_blocked,
         lb_signatures: new_lb_signatures,
         namespaced_lb_signatures: new_namespaced_lb_signatures,
     }));

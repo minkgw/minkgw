@@ -24,8 +24,8 @@ use std::sync::{Arc, LazyLock};
 
 use crate::config_receiver::{ClientValidationMode, PortClientValidation, PortTls, ServerCert};
 use crate::tls_policy::{
-    CertKeyInfo, CompiledRuleSet, PolicyClientCertVerifier, PolicyServerCertVerifier,
-    PolicySigningKey,
+    CertKeyInfo, CompiledRuleSet, NoChainCheckVerifier, PolicyClientCertVerifier,
+    PolicyServerCertVerifier, PolicySigningKey,
 };
 
 /// Time for a whole TLS handshake, however many bytes trickle in. A peer that
@@ -1182,13 +1182,16 @@ impl rustls::client::ResolvesClientCert for StaticClientCertResolver {
 /// Prebuilt components for an outbound dial governed by both backend `enforce`
 /// policy and a Gateway backend client identity, so each dial gets an isolated
 /// `AtomicBool` `client_identity_withheld` flag without reparsing certs or roots.
+#[derive(Clone)]
 struct PerDialMtls {
     base_config: rustls::ClientConfig,
     cert_chain: Vec<CertificateDer<'static>>,
     base_signing_key: PolicySigningKey,
 }
 
-/// Cached backend TLS client configuration for a `(namespace, service, port)`.
+/// Cached backend TLS client configuration for a `(namespace, service, port)`
+/// or upstream target key.
+#[derive(Clone)]
 pub struct CachedBackendTlsConfig {
     config: Arc<rustls::ClientConfig>,
     per_dial_mtls: Option<Arc<PerDialMtls>>,
@@ -1223,6 +1226,127 @@ impl CachedBackendTlsConfig {
             }
         }
     }
+
+    /// Return a copy pinned to `alpn_protocols` (e.g. `vec![b"h2".to_vec()]`).
+    pub fn with_alpn(self, alpn_protocols: Vec<Vec<u8>>) -> Self {
+        let mut cfg = Arc::unwrap_or_clone(self.config);
+        cfg.alpn_protocols = alpn_protocols.clone();
+        let per_dial_mtls = self.per_dial_mtls.map(|mtls| {
+            let mut inner = Arc::unwrap_or_clone(mtls);
+            inner.base_config.alpn_protocols = alpn_protocols;
+            Arc::new(inner)
+        });
+        Self {
+            config: Arc::new(cfg),
+            per_dial_mtls,
+        }
+    }
+}
+
+fn client_config_builder(
+    provider: Arc<CryptoProvider>,
+    enforce: Option<&Arc<CompiledRuleSet>>,
+) -> Result<ConfigBuilder<rustls::ClientConfig, WantsVerifier>, String> {
+    match enforce {
+        Some(rs) => rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(rs.protocol_versions)
+            .map_err(|e| format!("failed to configure TLS protocol versions: {e}")),
+        None => rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("failed to configure TLS protocol versions: {e}")),
+    }
+}
+
+fn finish_backend_client_config(
+    with_verifier: ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>,
+    client_identity: Option<&crate::router::ClientIdentity>,
+    enforce: Option<&Arc<CompiledRuleSet>>,
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<CachedBackendTlsConfig, String> {
+    match (client_identity, enforce) {
+        (Some(id), Some(rs)) => {
+            let cert_chain: Vec<CertificateDer<'static>> = id
+                .cert_chain_der
+                .iter()
+                .map(|d| CertificateDer::from(d.clone()))
+                .collect();
+            let key_info = CertKeyInfo::from_chain_der(&cert_chain).map_err(|e| {
+                format!("Gateway backend client certificate could not be classified: {e}")
+            })?;
+            if let Some(reason) = key_info.first_blocked_by(rs) {
+                return Err(format!(
+                    "Gateway backend client certificate blocked by TLS crypto policy: {reason}"
+                ));
+            }
+            let private_key = PrivateKeyDer::try_from(id.key_der.clone())
+                .map_err(|e| format!("invalid Gateway backend client private key: {e}"))?;
+            let raw_signing_key = rs
+                .provider
+                .key_provider
+                .load_private_key(private_key)
+                .map_err(|e| format!("unsupported Gateway backend client private key: {e}"))?;
+            let base_signing_key = PolicySigningKey::new(raw_signing_key, rs, None);
+            let default_ck = Arc::new(CertifiedKey::new(
+                cert_chain.clone(),
+                Arc::new(
+                    base_signing_key
+                        .with_client_identity_withheld(Arc::new(AtomicBool::new(false))),
+                ),
+            ));
+            let mut base_config = with_verifier
+                .with_client_cert_resolver(Arc::new(StaticClientCertResolver(default_ck)));
+            // Disable all session resumption (TLS 1.2 and TLS 1.3) when both
+            // backend `enforce` and a client identity are active so a withheld
+            // handshake against an optional-client-auth backend never seeds a
+            // resumable anonymous ticket for the next dial.
+            base_config.resumption = rustls::client::Resumption::disabled();
+            base_config.alpn_protocols = alpn_protocols;
+            let placeholder = Arc::new(base_config.clone());
+            Ok(CachedBackendTlsConfig {
+                config: placeholder,
+                per_dial_mtls: Some(Arc::new(PerDialMtls {
+                    base_config,
+                    cert_chain,
+                    base_signing_key,
+                })),
+            })
+        }
+        (Some(id), None) => {
+            let cert_chain: Vec<CertificateDer<'static>> = id
+                .cert_chain_der
+                .iter()
+                .map(|d| CertificateDer::from(d.clone()))
+                .collect();
+            let private_key = PrivateKeyDer::try_from(id.key_der.clone())
+                .map_err(|e| format!("invalid Gateway backend client private key: {e}"))?;
+            let mut cfg = with_verifier
+                .with_client_auth_cert(cert_chain, private_key)
+                .map_err(|e| format!("failed to attach Gateway backend client certificate: {e}"))?;
+            cfg.alpn_protocols = alpn_protocols;
+            Ok(CachedBackendTlsConfig {
+                config: Arc::new(cfg),
+                per_dial_mtls: None,
+            })
+        }
+        (None, Some(_)) => {
+            let mut cfg = with_verifier.with_no_client_auth();
+            cfg.resumption = rustls::client::Resumption::default()
+                .tls12_resumption(rustls::client::Tls12Resumption::Disabled);
+            cfg.alpn_protocols = alpn_protocols;
+            Ok(CachedBackendTlsConfig {
+                config: Arc::new(cfg),
+                per_dial_mtls: None,
+            })
+        }
+        (None, None) => {
+            let mut cfg = with_verifier.with_no_client_auth();
+            cfg.alpn_protocols = alpn_protocols;
+            Ok(CachedBackendTlsConfig {
+                config: Arc::new(cfg),
+                per_dial_mtls: None,
+            })
+        }
+    }
 }
 
 /// Build a `rustls::ClientConfig` for originating TLS to a backend governed by
@@ -1248,8 +1372,8 @@ pub fn build_backend_tls_client_config(
 /// - `client_identity` is pre-classified via `CertKeyInfo::from_chain_der` and
 ///   wrapped in [`PolicySigningKey`], using a fresh per-dial `AtomicBool` in
 ///   [`CachedBackendTlsConfig::for_dial`].
-/// - TLS 1.2 session resumption is disabled (`Tls12Resumption::Disabled`) so
-///   subsequent dials re-run certificate and client-identity policy checks.
+/// - Session resumption is disabled so subsequent dials re-run certificate and
+///   client-identity policy checks.
 pub fn build_backend_tls_client_config_for_policy(
     info: &crate::router::BackendTlsInfo,
     client_identity: Option<&crate::router::ClientIdentity>,
@@ -1292,14 +1416,7 @@ pub fn build_backend_tls_client_config_for_policy(
         None => (crypto_provider(), unfiltered_roots.clone()),
     };
 
-    let base = match enforce {
-        Some(rs) => rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
-            .with_protocol_versions(rs.protocol_versions)
-            .map_err(|e| format!("failed to configure TLS protocol versions: {e}"))?,
-        None => rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| format!("failed to configure TLS protocol versions: {e}"))?,
-    };
+    let base = client_config_builder(Arc::clone(&provider), enforce)?;
 
     let with_verifier = match enforce {
         None if info.subject_alt_names.is_empty() => {
@@ -1343,94 +1460,118 @@ pub fn build_backend_tls_client_config_for_policy(
         }
     };
 
-    match (client_identity, enforce) {
-        (Some(id), Some(rs)) => {
-            let cert_chain: Vec<CertificateDer<'static>> = id
-                .cert_chain_der
-                .iter()
-                .map(|d| CertificateDer::from(d.clone()))
-                .collect();
-            let key_info = CertKeyInfo::from_chain_der(&cert_chain).map_err(|e| {
-                format!("Gateway backend client certificate could not be classified: {e}")
-            })?;
-            if let Some(reason) = key_info.first_blocked_by(rs) {
-                return Err(format!(
-                    "Gateway backend client certificate blocked by TLS crypto policy: {reason}"
-                ));
+    finish_backend_client_config(with_verifier, client_identity, enforce, Vec::new())
+}
+
+/// Build a [`CachedBackendTlsConfig`] for `upstream_tls` backends with
+/// `verify_cert == false` (no `BackendTLSPolicy`).
+///
+/// Wraps [`NoChainCheckVerifier`] inside [`PolicyServerCertVerifier::no_chain_check`]
+/// when `enforce` is active so key exchange, signature algorithms, presented
+/// server SPKIs, and Gateway client identity policy are still enforced.
+pub fn build_unverified_backend_tls_client_config(
+    client_identity: Option<&crate::router::ClientIdentity>,
+    enforce: Option<&Arc<CompiledRuleSet>>,
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<CachedBackendTlsConfig, String> {
+    let provider = enforce
+        .map(|rs| Arc::clone(&rs.provider))
+        .unwrap_or_else(crypto_provider);
+    let base = client_config_builder(Arc::clone(&provider), enforce)?;
+    let inner: Arc<dyn rustls::client::danger::ServerCertVerifier> =
+        Arc::new(NoChainCheckVerifier::new(provider));
+    let verifier = match enforce {
+        Some(rs) => Arc::new(PolicyServerCertVerifier::no_chain_check(
+            inner,
+            Arc::clone(rs),
+        )) as Arc<dyn rustls::client::danger::ServerCertVerifier>,
+        None => inner,
+    };
+    let with_verifier = base.dangerous().with_custom_certificate_verifier(verifier);
+    finish_backend_client_config(with_verifier, client_identity, enforce, alpn_protocols)
+}
+
+/// Build a [`CachedBackendTlsConfig`] for `upstream_tls` backends with
+/// `verify_cert == true` and no `BackendTLSPolicy`, using `roots` (typically
+/// the native / bundled WebPKI root store).
+pub fn build_verified_roots_backend_tls_client_config(
+    roots: &rustls::RootCertStore,
+    client_identity: Option<&crate::router::ClientIdentity>,
+    enforce: Option<&Arc<CompiledRuleSet>>,
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<CachedBackendTlsConfig, String> {
+    let (provider, effective_roots) = match enforce {
+        Some(rs) => {
+            let (compliant, _excluded) = rs.filter_root_store(roots);
+            if compliant.is_empty() {
+                return Err(
+                    "no default CA trust anchors remain after applying TLS crypto policy"
+                        .to_string(),
+                );
             }
-            let private_key = PrivateKeyDer::try_from(id.key_der.clone())
-                .map_err(|e| format!("invalid Gateway backend client private key: {e}"))?;
-            let raw_signing_key = rs
-                .provider
-                .key_provider
-                .load_private_key(private_key)
-                .map_err(|e| format!("unsupported Gateway backend client private key: {e}"))?;
-            let base_signing_key = PolicySigningKey::new(raw_signing_key, rs, None);
-            let default_ck = Arc::new(CertifiedKey::new(
-                cert_chain.clone(),
-                Arc::new(
-                    base_signing_key
-                        .with_client_identity_withheld(Arc::new(AtomicBool::new(false))),
-                ),
+            (Arc::clone(&rs.provider), compliant)
+        }
+        None => (crypto_provider(), roots.clone()),
+    };
+    let base = client_config_builder(Arc::clone(&provider), enforce)?;
+    let with_verifier = match enforce {
+        Some(rs) => {
+            let delegate = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(effective_roots),
+                provider,
+            )
+            .build()
+            .map_err(|e| format!("failed to build WebPKI server verifier: {e}"))?;
+            let verifier = Arc::new(PolicyServerCertVerifier::verified(
+                delegate,
+                roots,
+                Arc::clone(rs),
             ));
-            let mut base_config = with_verifier
-                .with_client_cert_resolver(Arc::new(StaticClientCertResolver(default_ck)));
-            base_config.resumption = rustls::client::Resumption::default()
-                .tls12_resumption(rustls::client::Tls12Resumption::Disabled);
-            let placeholder = Arc::new(base_config.clone());
-            Ok(CachedBackendTlsConfig {
-                config: placeholder,
-                per_dial_mtls: Some(Arc::new(PerDialMtls {
-                    base_config,
-                    cert_chain,
-                    base_signing_key,
-                })),
-            })
+            base.dangerous().with_custom_certificate_verifier(verifier)
         }
-        (Some(id), None) => {
-            let cert_chain: Vec<CertificateDer<'static>> = id
-                .cert_chain_der
-                .iter()
-                .map(|d| CertificateDer::from(d.clone()))
-                .collect();
-            let private_key = PrivateKeyDer::try_from(id.key_der.clone())
-                .map_err(|e| format!("invalid Gateway backend client private key: {e}"))?;
-            let cfg = with_verifier
-                .with_client_auth_cert(cert_chain, private_key)
-                .map_err(|e| format!("failed to attach Gateway backend client certificate: {e}"))?;
-            Ok(CachedBackendTlsConfig {
-                config: Arc::new(cfg),
-                per_dial_mtls: None,
-            })
-        }
-        (None, Some(_)) => {
-            let mut cfg = with_verifier.with_no_client_auth();
-            cfg.resumption = rustls::client::Resumption::default()
-                .tls12_resumption(rustls::client::Tls12Resumption::Disabled);
-            Ok(CachedBackendTlsConfig {
-                config: Arc::new(cfg),
-                per_dial_mtls: None,
-            })
-        }
-        (None, None) => Ok(CachedBackendTlsConfig {
-            config: Arc::new(with_verifier.with_no_client_auth()),
-            per_dial_mtls: None,
-        }),
-    }
+        None => base.with_root_certificates(Arc::new(effective_roots)),
+    };
+    finish_backend_client_config(with_verifier, client_identity, enforce, alpn_protocols)
+}
+
+/// Build a policy-aware HTTP/1.1 [`CachedBackendTlsConfig`] for fire-and-forget
+/// `RequestMirror` connections governed by a valid `BackendTLSPolicy` (`info`)
+/// and optional Gateway backend mTLS `client_identity`.
+pub fn build_mirror_tls_client_config_for_policy(
+    info: &crate::router::BackendTlsInfo,
+    client_identity: Option<&crate::router::ClientIdentity>,
+    enforce: Option<&Arc<CompiledRuleSet>>,
+) -> Result<CachedBackendTlsConfig, String> {
+    Ok(
+        build_backend_tls_client_config_for_policy(info, client_identity, enforce)?
+            .with_alpn(vec![b"http/1.1".to_vec()]),
+    )
 }
 
 /// Build an HTTP/1.1 `rustls::ClientConfig` for fire-and-forget `RequestMirror`
 /// connections governed by a valid `BackendTLSPolicy` (`info`) and optional
-/// Gateway backend mTLS `client_identity`. Cached per snapshot on
-/// [`crate::router::ProxySnapshot`] so mirrored requests never rebuild trust
-/// roots or client credentials on the primary request path.
+/// Gateway backend mTLS `client_identity`.
 pub fn build_mirror_tls_client_config(
     info: &crate::router::BackendTlsInfo,
     client_identity: Option<&crate::router::ClientIdentity>,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
-    let mut cfg = Arc::unwrap_or_clone(build_backend_tls_client_config(info, client_identity)?);
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Arc::new(cfg))
+    let (cfg, _withheld) =
+        build_mirror_tls_client_config_for_policy(info, client_identity, None)?.for_dial();
+    Ok(cfg)
+}
+
+/// Build a policy-aware HTTP/2 (`h2`) [`CachedBackendTlsConfig`] for gRPC
+/// `ext_authz` connections governed by a valid `BackendTLSPolicy` (`info`) and
+/// optional Gateway backend mTLS `client_identity`.
+pub fn build_grpc_tls_client_config_for_policy(
+    info: &crate::router::BackendTlsInfo,
+    client_identity: Option<&crate::router::ClientIdentity>,
+    enforce: Option<&Arc<CompiledRuleSet>>,
+) -> Result<CachedBackendTlsConfig, String> {
+    Ok(
+        build_backend_tls_client_config_for_policy(info, client_identity, enforce)?
+            .with_alpn(vec![b"h2".to_vec()]),
+    )
 }
 
 /// Build an HTTP/2 (`h2`) `rustls::ClientConfig` for gRPC `ext_authz` connections
@@ -1440,9 +1581,9 @@ pub fn build_grpc_tls_client_config(
     info: &crate::router::BackendTlsInfo,
     client_identity: Option<&crate::router::ClientIdentity>,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
-    let mut cfg = Arc::unwrap_or_clone(build_backend_tls_client_config(info, client_identity)?);
-    cfg.alpn_protocols = vec![b"h2".to_vec()];
-    Ok(Arc::new(cfg))
+    let (cfg, _withheld) =
+        build_grpc_tls_client_config_for_policy(info, client_identity, None)?.for_dial();
+    Ok(cfg)
 }
 
 // ---------------------------------------------------------------------------
@@ -3708,5 +3849,346 @@ pub(crate) mod port_config_tests {
         let strict = table.handshake_for_port(8443).unwrap();
         assert!(strict.client_cert_validates(&[]));
         assert!(strict.client_cert_validates(&compliant_p384_chain));
+    }
+
+    // -----------------------------------------------------------------------
+    // MIP-0002 Phase 2 (PR 2c) backend TLS policy tests
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn backend_policy_unverified_and_verified_roots_block_p256_and_client_spki() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let pem_to_der = |pem: &str| -> Vec<Vec<u8>> {
+            CertificateDer::pem_slice_iter(pem.as_bytes())
+                .map(|r| r.unwrap().to_vec())
+                .collect()
+        };
+        let (p256_ca_pem, p256_cert_pem, p256_key_pem) = typed_ca_and_leaf(
+            "backend.test",
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            false,
+            false,
+        );
+        let (p384_ca_pem, p384_cert_pem, p384_key_pem) = typed_ca_and_leaf(
+            "backend.test",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            false,
+            false,
+        );
+        let p256_key_der = PrivateKeyDer::from_pem_slice(p256_key_pem.as_bytes())
+            .unwrap()
+            .secret_der()
+            .to_vec();
+        let p256_identity =
+            crate::router::ClientIdentity::new(pem_to_der(&p256_cert_pem), p256_key_der);
+
+        let policy = compiled_policy(Some(block_alg_rule("P-256")), None, "enf-p256", "none");
+        let enforce = policy.enforce_backend.as_ref();
+
+        let p384_info = |sans: Vec<(String, String)>| crate::router::BackendTlsInfo {
+            ca_certs_der: Arc::new(pem_to_der(&p384_ca_pem)),
+            hostname: Arc::from("backend.test"),
+            subject_alt_names: Arc::new(sans),
+            stack: Default::default(),
+        };
+        let p256_info = |sans: Vec<(String, String)>| crate::router::BackendTlsInfo {
+            ca_certs_der: Arc::new(pem_to_der(&p256_ca_pem)),
+            hostname: Arc::from("backend.test"),
+            subject_alt_names: Arc::new(sans),
+            stack: Default::default(),
+        };
+
+        // 1. P-256 client identity is rejected BEFORE dialing across all 3 modes.
+        assert!(
+            build_backend_tls_client_config_for_policy(
+                &p384_info(vec![]),
+                Some(&p256_identity),
+                enforce
+            )
+            .is_err(),
+            "BackendTLSPolicy (empty SANs) must reject P-256 client identity"
+        );
+        assert!(
+            build_backend_tls_client_config_for_policy(
+                &p384_info(vec![("Hostname".into(), "backend.test".into())]),
+                Some(&p256_identity),
+                enforce
+            )
+            .is_err(),
+            "BackendTLSPolicy (non-empty SANs) must reject P-256 client identity"
+        );
+        assert!(
+            build_unverified_backend_tls_client_config(Some(&p256_identity), enforce, vec![])
+                .is_err(),
+            "unverified backend must reject P-256 client identity"
+        );
+        let mut p384_roots = rustls::RootCertStore::empty();
+        for c in CertificateDer::pem_slice_iter(p384_ca_pem.as_bytes()) {
+            p384_roots.add(c.unwrap()).unwrap();
+        }
+        assert!(
+            build_verified_roots_backend_tls_client_config(
+                &p384_roots,
+                Some(&p256_identity),
+                enforce,
+                vec![]
+            )
+            .is_err(),
+            "verified-roots backend must reject P-256 client identity"
+        );
+
+        // 2. BackendTLSPolicy (empty & non-empty SANs) rejects P-256 CA.
+        assert!(
+            build_backend_tls_client_config_for_policy(&p256_info(vec![]), None, enforce).is_err()
+        );
+        assert!(
+            build_backend_tls_client_config_for_policy(
+                &p256_info(vec![("Hostname".into(), "backend.test".into())]),
+                None,
+                enforce
+            )
+            .is_err()
+        );
+
+        // 3. Unverified (`NoChainCheckVerifier` inside `PolicyServerCertVerifier`)
+        // rejects a P-256 server cert and accepts a P-384 server cert.
+        let (unverified_cfg, _) =
+            build_unverified_backend_tls_client_config(None, enforce, vec![b"http/1.1".to_vec()])
+                .unwrap()
+                .for_dial();
+        let p256_srv = Arc::new(
+            build_https_tls_config(Arc::new(SniCertResolver::new(
+                Arc::new(load_certified_key_from_pem(&p256_cert_pem, &p256_key_pem).unwrap()),
+                BTreeMap::new(),
+            )))
+            .unwrap(),
+        );
+        let p384_srv = Arc::new(
+            build_https_tls_config(Arc::new(SniCertResolver::new(
+                Arc::new(load_certified_key_from_pem(&p384_cert_pem, &p384_key_pem).unwrap()),
+                BTreeMap::new(),
+            )))
+            .unwrap(),
+        );
+        let handshake_server = |srv_cfg: Arc<ServerConfig>, cli_cfg: Arc<rustls::ClientConfig>| async move {
+            let (s, c) = tokio::io::duplex(32 * 1024);
+            let acc = tokio_rustls::TlsAcceptor::from(srv_cfg);
+            let con = tokio_rustls::TlsConnector::from(cli_cfg);
+            let srv_task = tokio::spawn(async move { acc.accept(s).await.is_ok() });
+            let cli_ok = con
+                .connect(
+                    rustls_pki_types::ServerName::try_from("backend.test".to_string()).unwrap(),
+                    c,
+                )
+                .await
+                .is_ok();
+            let _ = srv_task.await;
+            cli_ok
+        };
+        assert!(
+            !handshake_server(Arc::clone(&p256_srv), Arc::clone(&unverified_cfg)).await,
+            "unverified backend under enforce must reject P-256 server cert"
+        );
+        assert!(
+            handshake_server(Arc::clone(&p384_srv), unverified_cfg).await,
+            "unverified backend under enforce must accept P-384 server cert"
+        );
+
+        // 4. Verified-roots rejects a P-256-only root store and accepts P-384.
+        let mut p256_roots = rustls::RootCertStore::empty();
+        for c in CertificateDer::pem_slice_iter(p256_ca_pem.as_bytes()) {
+            p256_roots.add(c.unwrap()).unwrap();
+        }
+        assert!(
+            build_verified_roots_backend_tls_client_config(&p256_roots, None, enforce, vec![])
+                .is_err()
+        );
+        let (verified_roots_cfg, _) =
+            build_verified_roots_backend_tls_client_config(&p384_roots, None, enforce, vec![])
+                .unwrap()
+                .for_dial();
+        assert!(
+            handshake_server(p384_srv, verified_roots_cfg).await,
+            "verified-roots backend under enforce must accept compliant P-384 server"
+        );
+    }
+
+    #[tokio::test]
+    async fn backend_client_identity_withheld_fails_closed_tls12_and_tls13_dial1_and_dial2() {
+        use std::sync::atomic::Ordering;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let pem_to_der = |pem: &str| -> Vec<Vec<u8>> {
+            CertificateDer::pem_slice_iter(pem.as_bytes())
+                .map(|r| r.unwrap().to_vec())
+                .collect()
+        };
+        let (srv_ca, srv_cert, srv_key) = typed_ca_and_leaf(
+            "backend.test",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            false,
+            false,
+        );
+        let (cli_ca, cli_cert, cli_key) = typed_ca_and_leaf(
+            "client.test",
+            &rcgen::PKCS_ED25519,
+            &rcgen::PKCS_ED25519,
+            true,
+            false,
+        );
+        let cli_key_der = PrivateKeyDer::from_pem_slice(cli_key.as_bytes())
+            .unwrap()
+            .secret_der()
+            .to_vec();
+        let identity = crate::router::ClientIdentity::new(pem_to_der(&cli_cert), cli_key_der);
+
+        // Policy allows P-384 server verification while restricting signature
+        // algorithms to ecdsa_secp384r1_sha384 so the Ed25519 client identity's
+        // PolicySigningKey::choose_scheme returns None and sets withheld.
+        let rule = minkgw_types::TlsCryptoRuleSet {
+            min_tls_version: "TLS1_2".to_string(),
+            signature_algorithms: vec!["ecdsa_secp384r1_sha384".to_string()],
+            ..Default::default()
+        };
+        let policy = compiled_policy(Some(rule), None, "enf-p384-sig-only", "none");
+        let enforce = policy.enforce_backend.as_ref();
+
+        for (label, proto) in [
+            ("TLS 1.2", &rustls::version::TLS12),
+            ("TLS 1.3", &rustls::version::TLS13),
+        ] {
+            // Optional-client-auth server that accepts anonymous connections
+            // AND caches sessions / issues TLS 1.3 tickets.
+            let mut client_roots = rustls::RootCertStore::empty();
+            for c in CertificateDer::pem_slice_iter(cli_ca.as_bytes()) {
+                client_roots.add(c.unwrap()).unwrap();
+            }
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(client_roots),
+                crypto_provider(),
+            )
+            .allow_unauthenticated()
+            .build()
+            .unwrap();
+            let mut srv_cfg = ServerConfig::builder_with_provider(crypto_provider())
+                .with_protocol_versions(&[proto])
+                .unwrap()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(
+                    pem_to_der(&srv_cert)
+                        .into_iter()
+                        .map(CertificateDer::from)
+                        .collect(),
+                    PrivateKeyDer::from_pem_slice(srv_key.as_bytes()).unwrap(),
+                )
+                .unwrap();
+            srv_cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(64);
+            let srv_cfg = Arc::new(srv_cfg);
+
+            // Use unverified mode so the P-384 server cert passes peer check and
+            // we isolate the client_identity_withheld path on both dials.
+            let cached = build_unverified_backend_tls_client_config(
+                Some(&identity),
+                enforce,
+                vec![b"http/1.1".to_vec()],
+            )
+            .unwrap();
+
+            for dial in [1, 2] {
+                let (cfg, withheld) = cached.for_dial();
+                let withheld = withheld.expect("enforce + client_identity must track withheld");
+                let (s, c) = tokio::io::duplex(32 * 1024);
+                let acc = tokio_rustls::TlsAcceptor::from(Arc::clone(&srv_cfg));
+                let con = tokio_rustls::TlsConnector::from(cfg);
+                let srv_task = tokio::spawn(async move { acc.accept(s).await });
+                let cli_res = con
+                    .connect(
+                        rustls_pki_types::ServerName::try_from("backend.test".to_string()).unwrap(),
+                        c,
+                    )
+                    .await;
+                let _ = srv_task.await;
+                assert!(
+                    cli_res.is_ok(),
+                    "{label} dial {dial}: optional-client-auth handshake completes before withheld check"
+                );
+                assert!(
+                    withheld.load(Ordering::Acquire),
+                    "{label} dial {dial}: client_identity_withheld must be true (resumption disabled)"
+                );
+            }
+        }
+        let _ = srv_ca;
+    }
+
+    #[tokio::test]
+    async fn control_plane_grpc_tls_negotiates_tls13_x25519() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let pem_to_der = |pem: &str| -> Vec<CertificateDer<'static>> {
+            CertificateDer::pem_slice_iter(pem.as_bytes())
+                .map(|r| r.unwrap().into_owned())
+                .collect()
+        };
+        let (ca_pem, cert_pem, key_pem) = typed_ca_and_leaf(
+            "minkgw-controller",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            false,
+            false,
+        );
+        let mut srv_cfg = ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                pem_to_der(&cert_pem),
+                PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap(),
+            )
+            .unwrap();
+        srv_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let srv_cfg = Arc::new(srv_cfg);
+
+        let mut roots = rustls::RootCertStore::empty();
+        for c in pem_to_der(&ca_pem) {
+            roots.add(c).unwrap();
+        }
+        let mut cli_cfg = rustls::ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cli_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let cli_cfg = Arc::new(cli_cfg);
+
+        let (s, c) = tokio::io::duplex(32 * 1024);
+        let srv_task = tokio::spawn({
+            let acc = tokio_rustls::TlsAcceptor::from(srv_cfg);
+            async move { acc.accept(s).await.unwrap() }
+        });
+        let cli = tokio_rustls::TlsConnector::from(cli_cfg)
+            .connect(
+                rustls_pki_types::ServerName::try_from("minkgw-controller".to_string()).unwrap(),
+                c,
+            )
+            .await
+            .unwrap();
+        let _srv = srv_task.await.unwrap();
+        let conn = cli.get_ref().1;
+        assert_eq!(
+            conn.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(conn.alpn_protocol(), Some(b"h2".as_slice()));
+        let kx = conn.negotiated_key_exchange_group().unwrap().name();
+        assert!(
+            matches!(
+                kx,
+                rustls::NamedGroup::X25519 | rustls::NamedGroup::X25519MLKEM768
+            ),
+            "expected X25519-based key exchange, got {kx:?}"
+        );
     }
 }

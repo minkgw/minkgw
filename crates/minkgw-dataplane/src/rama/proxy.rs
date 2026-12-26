@@ -30,14 +30,12 @@ use rama::http::{
     Version,
 };
 use rama::net::Protocol;
-use rama::net::address::{Authority, Host};
+use rama::net::address::Authority;
 use rama::net::client::{ConnectionError, ConnectionErrorDomain};
 use rama::net::stream::SocketInfo;
 use rama::net::uri::Uri;
 use rama::rt::Executor;
 use rama::tls::SecureTransport;
-use rama::tls::client::{ServerVerifyMode, TlsClientAuth, TlsServerName, TlsServerVerify};
-use rama::tls::rustls::client::RustlsServerCertVerifier;
 
 use minkgw_dataplane_core::choice::{Choices, WorkerChoices};
 use minkgw_dataplane_core::clock;
@@ -64,10 +62,12 @@ use minkgw_dataplane_core::router::{
 use minkgw_dataplane_core::types::BackendProtocol;
 use minkgw_dataplane_core::upgrade::copy_upgraded;
 
-use super::client::{Upstream, UpstreamTarget};
+use super::client::{
+    TlsPolicyError, Upstream, UpstreamTarget, UpstreamTlsMode, UpstreamTlsRequest,
+};
 #[cfg(all(test, not(coverage)))]
 use super::dp_model::{self, Mutation};
-use super::tls::{upstream_identity_for, upstream_tls_for};
+use super::tls::{backend_tls_key, client_identity_key};
 
 /// Request bodies up to this size are buffered when the route allows retries,
 /// so a failed attempt can be replayed. Larger bodies stream and get one
@@ -194,6 +194,10 @@ enum AttemptError {
     Exchange(String),
     /// The request body grew past the route's limit while streaming.
     BodyTooLarge,
+    /// Backend TLS policy rejected the dial (`cert_blocked`, blocked SPKI,
+    /// invalid SNI, or `client_identity_withheld`); fail closed with 502
+    /// without retrying or ejecting the endpoint.
+    TlsPolicy(String),
 }
 
 fn socket_addr_from_rama(addr: rama::net::address::SocketAddress) -> SocketAddr {
@@ -606,6 +610,9 @@ impl ProxyService {
         };
 
         let snap = &self.snapshot.load();
+        let active_policy_key = snap.backend_tls_policy_key();
+        self.client.sync_policy(active_policy_key);
+        self.ext_authz.evict_superseded_policy(active_policy_key);
 
         // 1. Resolve listener + enforce SNI/Host 421 Misdirected Request FIRST
         // (before running any pre-routing ExternalAuth filter).
@@ -1188,6 +1195,10 @@ impl ProxyService {
                     warn!("upstream exchange with {} failed: {why}", plan.service_name);
                     break (status_response(StatusCode::BAD_GATEWAY), None);
                 }
+                Err(AttemptError::TlsPolicy(why)) => {
+                    warn!("upstream TLS policy rejected {}: {why}", plan.service_name);
+                    break (status_response(StatusCode::BAD_GATEWAY), None);
+                }
                 Err(AttemptError::BodyTooLarge) => {
                     let mut resp = status_response(StatusCode::PAYLOAD_TOO_LARGE);
                     // The unread remainder of the body would otherwise be
@@ -1392,39 +1403,36 @@ impl ProxyService {
                 .map(|b| b.hostname.as_ref())
                 .unwrap_or(plan.upstream_sni.as_ref());
             sni.hash(&mut hasher);
-            if !sni.is_empty()
-                && let Ok(host) = Host::try_from(sni)
-            {
-                ext.insert(TlsServerName(host));
-            }
-            match plan.backend_tls.as_deref() {
+            let mode = match plan.backend_tls.as_ref() {
                 Some(btls) => {
-                    let view = upstream_tls_for(btls);
-                    ext.insert(view.trust.clone());
-                    if let Some(verifier) = &view.verifier {
-                        ext.insert(RustlsServerCertVerifier(Arc::clone(verifier)));
-                    }
                     1u8.hash(&mut hasher);
-                    view.key.hash(&mut hasher);
+                    backend_tls_key(btls).hash(&mut hasher);
+                    UpstreamTlsMode::BackendPolicy(Arc::clone(btls))
                 }
                 None if !plan.upstream_verify => {
-                    ext.insert(TlsServerVerify(ServerVerifyMode::Disable));
                     2u8.hash(&mut hasher);
+                    UpstreamTlsMode::Unverified
                 }
                 None => {
                     3u8.hash(&mut hasher);
+                    UpstreamTlsMode::DefaultRoots
                 }
-            }
+            };
             if let Some(identity) = plan.client_identity.as_ref() {
-                let view = upstream_identity_for(identity);
-                if let Some(auth) = &view.auth {
-                    ext.insert(TlsClientAuth(auth.clone()));
-                }
                 1u8.hash(&mut hasher);
-                view.key.hash(&mut hasher);
+                client_identity_key(identity).hash(&mut hasher);
             } else {
                 0u8.hash(&mut hasher);
             }
+            plan.backend_tls_policy_key.hash(&mut hasher);
+            ext.insert(UpstreamTlsRequest {
+                server_name: sni.to_string(),
+                mode,
+                client_identity: plan.client_identity.clone(),
+                enforce: plan.enforce_backend.clone(),
+                policy_key: plan.backend_tls_policy_key,
+                client_cert_blocked: false,
+            });
             // Plaintext and TLS never share a key even when nothing else differs.
             tls_key = hasher.finish() | (1 << 63);
         }
@@ -1494,6 +1502,9 @@ fn classify(err: &BoxError) -> AttemptError {
     let mut connection_reset: Option<String> = None;
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
     while let Some(e) = cur {
+        if let Some(policy_err) = e.downcast_ref::<TlsPolicyError>() {
+            return AttemptError::TlsPolicy(policy_err.0.clone());
+        }
         if let Some(ce) = e.downcast_ref::<ConnectionError>() {
             return match ce.domain() {
                 ConnectionErrorDomain::Transport | ConnectionErrorDomain::Application => {
@@ -1929,6 +1940,8 @@ mod tests {
             pool: Some(Arc::new(Pool::new([addr]))),
             backend_tls: None,
             client_identity: None,
+            enforce_backend: None,
+            backend_tls_policy_key: 0,
             upstream_tls: false,
             upstream_sni: Arc::from(""),
             upstream_verify: false,
@@ -3144,6 +3157,8 @@ mod tests {
             pool: Some(Arc::new(Pool::new([refused_addr, healthy_addr]))),
             backend_tls: None,
             client_identity: None,
+            enforce_backend: None,
+            backend_tls_policy_key: 0,
             upstream_tls: false,
             upstream_sni: Arc::from(""),
             upstream_verify: false,
@@ -3195,6 +3210,8 @@ mod tests {
                 pool: Some(Arc::clone(&reset_pool)),
                 backend_tls: None,
                 client_identity: None,
+                enforce_backend: None,
+                backend_tls_policy_key: 0,
                 upstream_tls: false,
                 upstream_sni: Arc::from(""),
                 upstream_verify: false,
@@ -3425,6 +3442,8 @@ mod tests {
             pool: Some(Arc::new(Pool::new([refused_addr, ok_addr]))),
             backend_tls: None,
             client_identity: None,
+            enforce_backend: None,
+            backend_tls_policy_key: 0,
             upstream_tls: false,
             upstream_sni: Arc::from(""),
             upstream_verify: false,
@@ -3505,6 +3524,8 @@ mod tests {
             pool: Some(Arc::new(Pool::new([reset_addr, healthy_addr]))),
             backend_tls: None,
             client_identity: None,
+            enforce_backend: None,
+            backend_tls_policy_key: 0,
             upstream_tls: false,
             upstream_sni: Arc::from(""),
             upstream_verify: false,
@@ -6461,16 +6482,16 @@ mod tests {
         assert_eq!(
             req_abc_1
                 .extensions()
-                .get_ref::<TlsServerName>()
-                .map(|s| s.0.to_string()),
-            Some("abc.example.com".to_string())
+                .get_ref::<UpstreamTlsRequest>()
+                .map(|r| r.server_name.as_str()),
+            Some("abc.example.com")
         );
         assert_eq!(
             req_other
                 .extensions()
-                .get_ref::<TlsServerName>()
-                .map(|s| s.0.to_string()),
-            Some("other.example.com".to_string())
+                .get_ref::<UpstreamTlsRequest>()
+                .map(|r| r.server_name.as_str()),
+            Some("other.example.com")
         );
 
         // 2. Plain upstream_tls without BackendTLSPolicy: distinct upstream_sni must differ.

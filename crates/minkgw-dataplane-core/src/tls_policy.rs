@@ -548,6 +548,7 @@ pub struct CompiledTlsPolicy {
     pub audit_backend: Option<Arc<CompiledRuleSet>>,
     pub enforce_digest: String,
     pub audit_digest: String,
+    enforce_backend_key: u64,
 }
 
 impl CompiledTlsPolicy {
@@ -668,6 +669,15 @@ impl CompiledTlsPolicy {
             None => None,
         };
 
+        let enforce_backend_key = if enforce_backend.is_some() {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            enforce_digest.hash(&mut hasher);
+            hasher.finish() | 1
+        } else {
+            0
+        };
+
         Ok(Self {
             enforce_frontend,
             enforce_backend,
@@ -675,6 +685,7 @@ impl CompiledTlsPolicy {
             audit_backend,
             enforce_digest,
             audit_digest,
+            enforce_backend_key,
         })
     }
 
@@ -684,6 +695,24 @@ impl CompiledTlsPolicy {
             && self.enforce_backend.is_none()
             && self.audit_frontend.is_none()
             && self.audit_backend.is_none()
+    }
+
+    /// Canonical digest representing the active backend enforcement state.
+    /// Returns [`DIGEST_DEFAULT`] when backend enforcement is inactive.
+    #[inline]
+    pub fn backend_enforce_digest(&self) -> &str {
+        if self.enforce_backend.is_some() {
+            &self.enforce_digest
+        } else {
+            DIGEST_DEFAULT
+        }
+    }
+
+    /// Precomputed non-zero hash key for the active backend `enforce` digest,
+    /// or `0` when backend enforcement is inactive.
+    #[inline]
+    pub fn backend_enforce_key(&self) -> u64 {
+        self.enforce_backend_key
     }
 }
 
@@ -699,6 +728,7 @@ impl CompiledTlsPolicy {
 /// into `ClientAuthDetails::Empty` rather than aborting, so the dial path checks
 /// this flag immediately after the handshake and drops the connection before
 /// writing request bytes.
+#[derive(Clone)]
 pub struct PolicySigningKey {
     inner: Arc<dyn SigningKey>,
     allowed_schemes: Vec<SignatureScheme>,
