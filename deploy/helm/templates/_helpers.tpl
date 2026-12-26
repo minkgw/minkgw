@@ -87,6 +87,21 @@ other name makes an upgrade generate a new CA instead of reusing that key.
 {{- end }}
 
 {{/*
+Name of the optional starter ConfigMap holding tlsPolicy.yaml for GatewayClass
+TLS policy (MIP-0002): tlsPolicy.configMapName when set, otherwise
+<fullname>-tls-policy.
+*/}}
+{{- define "minkgw.tlsPolicyConfigMapName" -}}
+{{- $tp := .Values.tlsPolicy | default dict -}}
+{{- if not (kindIs "invalid" $tp.configMapName) -}}
+{{- if not (kindIs "string" $tp.configMapName) -}}
+{{- fail (printf "tlsPolicy.configMapName must be a string, got %s (%v)" (kindOf $tp.configMapName) $tp.configMapName) -}}
+{{- end -}}
+{{- end -}}
+{{- default (printf "%s-tls-policy" (include "minkgw.fullname" .)) $tp.configMapName -}}
+{{- end }}
+
+{{/*
 Validate and render a whole integer >= min without coerced string or
 fractional truncation (`int64 "25s"` or `int64 1.9`).
 Accepts (list "<field>" <val> <min>).

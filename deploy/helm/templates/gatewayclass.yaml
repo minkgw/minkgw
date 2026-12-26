@@ -1,3 +1,49 @@
+{{- $ref := .Values.controller.parametersRef | default dict -}}
+{{- $refGroup := "" -}}
+{{- if not (kindIs "invalid" $ref.group) -}}
+  {{- if not (kindIs "string" $ref.group) -}}
+    {{- fail (printf "controller.parametersRef.group must be a string, got %s (%v)" (kindOf $ref.group) $ref.group) -}}
+  {{- end -}}
+  {{- $refGroup = $ref.group -}}
+{{- end -}}
+{{- $refKind := "" -}}
+{{- if not (kindIs "invalid" $ref.kind) -}}
+  {{- if not (kindIs "string" $ref.kind) -}}
+    {{- fail (printf "controller.parametersRef.kind must be a string, got %s (%v)" (kindOf $ref.kind) $ref.kind) -}}
+  {{- end -}}
+  {{- $refKind = $ref.kind -}}
+{{- end -}}
+{{- $refNamespace := "" -}}
+{{- if not (kindIs "invalid" $ref.namespace) -}}
+  {{- if not (kindIs "string" $ref.namespace) -}}
+    {{- fail (printf "controller.parametersRef.namespace must be a string, got %s (%v)" (kindOf $ref.namespace) $ref.namespace) -}}
+  {{- end -}}
+  {{- $refNamespace = $ref.namespace -}}
+{{- end -}}
+{{- $refName := "" -}}
+{{- if not (kindIs "invalid" $ref.name) -}}
+  {{- if not (kindIs "string" $ref.name) -}}
+    {{- fail (printf "controller.parametersRef.name must be a string, got %s (%v)" (kindOf $ref.name) $ref.name) -}}
+  {{- end -}}
+  {{- $refName = $ref.name -}}
+{{- end -}}
+{{- $hasExplicitRef := or (ne $refGroup "") (ne $refKind "") (ne $refNamespace "") (ne $refName "") -}}
+{{- if $hasExplicitRef -}}
+  {{- if ne $refGroup "" -}}
+    {{- fail (printf "controller.parametersRef.group must be empty (core API group) for ConfigMap, got %q" $refGroup) -}}
+  {{- end -}}
+  {{- if ne $refKind "ConfigMap" -}}
+    {{- fail (printf "controller.parametersRef.kind must be \"ConfigMap\", got %q" $refKind) -}}
+  {{- end -}}
+  {{- if eq (trim $refNamespace) "" -}}
+    {{- fail "controller.parametersRef.namespace is required when controller.parametersRef is set" -}}
+  {{- end -}}
+  {{- if eq (trim $refName) "" -}}
+    {{- fail "controller.parametersRef.name is required when controller.parametersRef is set" -}}
+  {{- end -}}
+{{- end -}}
+{{- $tp := .Values.tlsPolicy | default dict -}}
+{{- $tpEnabled := eq (include "minkgw.boolOrDefault" (list "tlsPolicy.enabled" $tp.enabled false)) "true" -}}
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass
 metadata:
@@ -6,3 +52,16 @@ metadata:
     {{- include "minkgw.labels" . | nindent 4 }}
 spec:
   controllerName: {{ .Values.controller.controllerName }}
+  {{- if $hasExplicitRef }}
+  parametersRef:
+    group: ""
+    kind: ConfigMap
+    namespace: {{ $refNamespace | quote }}
+    name: {{ $refName | quote }}
+  {{- else if $tpEnabled }}
+  parametersRef:
+    group: ""
+    kind: ConfigMap
+    namespace: {{ .Release.Namespace | quote }}
+    name: {{ include "minkgw.tlsPolicyConfigMapName" . | quote }}
+  {{- end }}

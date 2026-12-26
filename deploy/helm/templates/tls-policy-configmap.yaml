@@ -1,0 +1,32 @@
+{{- /*
+Optional starter ConfigMap holding tlsPolicy.yaml for GatewayClass TLS policy
+(MIP-0002). Deliberately unreferenced by controller and dataplane Deployment
+pod specs so helm upgrade or kubectl patch configmap causes zero pod restarts.
+If controller.parametersRef is explicitly set to a different ConfigMap, this
+starter ConfigMap is still rendered when tlsPolicy.enabled is true.
+*/ -}}
+{{- $tp := .Values.tlsPolicy | default dict -}}
+{{- $enabled := eq (include "minkgw.boolOrDefault" (list "tlsPolicy.enabled" $tp.enabled false)) "true" -}}
+{{- if $enabled -}}
+{{- $yaml := "" -}}
+{{- if not (kindIs "invalid" $tp.yaml) -}}
+  {{- if not (kindIs "string" $tp.yaml) -}}
+    {{- fail (printf "tlsPolicy.yaml must be a string, got %s (%v)" (kindOf $tp.yaml) $tp.yaml) -}}
+  {{- end -}}
+  {{- $yaml = $tp.yaml -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "minkgw.tlsPolicyConfigMapName" . | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "minkgw.labels" . | nindent 4 }}
+data:
+  {{- if eq (trim $yaml) "" }}
+  tlsPolicy.yaml: ""
+  {{- else }}
+  tlsPolicy.yaml: |
+    {{- $yaml | trimSuffix "\n" | nindent 4 }}
+  {{- end }}
+{{- end }}

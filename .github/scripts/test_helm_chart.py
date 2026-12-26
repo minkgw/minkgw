@@ -18,6 +18,8 @@ CONTROLLER_DEPLOY_YAML = CHART_DIR / "templates" / "controller-deployment.yaml"
 CONTROLLER_SERVICE_YAML = CHART_DIR / "templates" / "controller-service.yaml"
 CONTROLLER_PDB_YAML = CHART_DIR / "templates" / "controller-pdb.yaml"
 CONTROLLER_RBAC_YAML = CHART_DIR / "templates" / "controller-rbac.yaml"
+GATEWAYCLASS_YAML = CHART_DIR / "templates" / "gatewayclass.yaml"
+TLS_POLICY_CM_YAML = CHART_DIR / "templates" / "tls-policy-configmap.yaml"
 HELPERS_TPL = CHART_DIR / "templates" / "_helpers.tpl"
 
 
@@ -390,6 +392,98 @@ metadata:
             )
         )
         self.assertEqual(len(_find_docs_by_source(docs, "controller-service.yaml")), 1)
+
+    def test_values_yaml_exposes_phase4_tls_policy_defaults(self) -> None:
+        text = VALUES_YAML.read_text(encoding="utf-8")
+        for expected in (
+            "parametersRef:",
+            'group: ""',
+            'kind: ""',
+            'namespace: ""',
+            'name: ""',
+            "tlsPolicy:",
+            "enabled: false",
+            'configMapName: ""',
+            'yaml: ""',
+        ):
+            self.assertIn(expected, text, f"missing {expected!r} in deploy/helm/values.yaml")
+
+        # grpcTls section must warn that generated certs are RSA-2048 so users
+        # enforcing blockedKeyAlgorithms/minRsaBits supply grpcTls.secretName.
+        grpc_section = text.split("\ngrpcTls:\n", 1)[1].split("\n\n", 1)[0]
+        for expected in ("RSA-2048", "genSignedCert", "blockedKeyAlgorithms", "minRsaBits", "grpcTls.secretName"):
+            self.assertIn(expected, grpc_section, f"missing {expected!r} in grpcTls comment")
+
+    def test_values_schema_validates_phase4_tls_policy_types(self) -> None:
+        schema = json.loads(VALUES_SCHEMA.read_text(encoding="utf-8"))
+        ctrl_props = schema["properties"]["controller"]["properties"]
+        self.assertEqual(
+            ctrl_props["parametersRef"],
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "group": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "namespace": {"type": "string"},
+                    "name": {"type": "string"},
+                },
+            },
+        )
+        self.assertEqual(
+            schema["properties"]["tlsPolicy"],
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "enabled": {"type": "boolean"},
+                    "configMapName": {"type": "string"},
+                    "yaml": {"type": "string"},
+                },
+            },
+        )
+
+    def test_tls_policy_templates_are_decoupled_from_controller_pod_spec(self) -> None:
+        helpers = HELPERS_TPL.read_text(encoding="utf-8")
+        gc_text = GATEWAYCLASS_YAML.read_text(encoding="utf-8")
+        self.assertTrue(
+            TLS_POLICY_CM_YAML.is_file(),
+            "missing deploy/helm/templates/tls-policy-configmap.yaml",
+        )
+        cm_text = TLS_POLICY_CM_YAML.read_text(encoding="utf-8")
+        deploy_text = CONTROLLER_DEPLOY_YAML.read_text(encoding="utf-8")
+
+        self.assertIn('define "minkgw.tlsPolicyConfigMapName"', helpers)
+        self.assertIn('include "minkgw.tlsPolicyConfigMapName"', gc_text)
+        self.assertIn('include "minkgw.boolOrDefault"', gc_text)
+        self.assertIn("parametersRef:", gc_text)
+        self.assertIn('ne $refKind "ConfigMap"', gc_text)
+        self.assertIn('ne $refGroup ""', gc_text)
+        self.assertIn("fail ", gc_text)
+
+        self.assertIn("kind: ConfigMap", cm_text)
+        self.assertIn('include "minkgw.tlsPolicyConfigMapName"', cm_text)
+        self.assertIn('include "minkgw.boolOrDefault"', cm_text)
+        self.assertIn("tlsPolicy.yaml:", cm_text)
+        self.assertIn('trimSuffix "\\n" | nindent 4', cm_text)
+        self.assertIsNone(
+            re.search(r"\$tp\.enabled\s*\|\s*default", gc_text + "\n" + cm_text),
+            "Helm templates must not use Sprig default filter on tlsPolicy.enabled",
+        )
+
+        # ConfigMap must stay decoupled from Deployment pod specs so policy updates
+        # trigger zero pod restarts.
+        for forbidden in (
+            "tlsPolicy",
+            "tls-policy-configmap",
+            "tlsPolicyConfigMapName",
+            "parametersRef",
+        ):
+            self.assertNotIn(
+                forbidden,
+                deploy_text,
+                f"controller-deployment.yaml must not reference {forbidden!r}",
+            )
 
 
 class HelmTemplateMatrixTests(unittest.TestCase):
@@ -1009,6 +1103,226 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             ("--set", "dataplane.autoscaling.bogus=1"),
             ("--set", "controller.pdb.bogus=1"),
             ("--set", "controller.leaderSelector.bogus=true"),
+        )
+        for bad_args in schema_only_bad_cases:
+            with self.subTest(args=bad_args, schema_validation=True):
+                self._assert_template_fails(*bad_args)
+
+    def test_gatewayclass_parameters_ref_and_tls_policy_configmap(self) -> None:
+        # 1. Default omits both parametersRef and starter ConfigMap.
+        default_docs = self._template_full_docs()
+        default_gc = _find_doc_by_source(default_docs, "gatewayclass.yaml")
+        default_dep = _find_doc_by_source(default_docs, "controller-deployment.yaml")
+        self.assertIsNotNone(default_gc)
+        self.assertIsNotNone(default_dep)
+        self.assertNotIn("parametersRef:", default_gc)
+        self.assertIsNone(_find_doc_by_source(default_docs, "tls-policy-configmap.yaml"))
+
+        # 2. Explicit controller.parametersRef renders without creating a ConfigMap.
+        explicit_docs = self._template_full_docs(
+            "--set",
+            "controller.parametersRef.kind=ConfigMap",
+            "--set",
+            "controller.parametersRef.namespace=security",
+            "--set",
+            "controller.parametersRef.name=my-tls-policy",
+        )
+        explicit_gc = _find_doc_by_source(explicit_docs, "gatewayclass.yaml")
+        self.assertIsNotNone(explicit_gc)
+        self.assertIn("parametersRef:", explicit_gc)
+        self.assertIn('group: ""', explicit_gc)
+        self.assertIn("kind: ConfigMap", explicit_gc)
+        self.assertIn('namespace: "security"', explicit_gc)
+        self.assertIn('name: "my-tls-policy"', explicit_gc)
+        self.assertIsNone(_find_doc_by_source(explicit_docs, "tls-policy-configmap.yaml"))
+
+        # 3. Starter ConfigMap enabled with default name & empty yaml auto-wires GatewayClass.
+        starter_docs = self._template_full_docs("--set", "tlsPolicy.enabled=true")
+        starter_gc = _find_doc_by_source(starter_docs, "gatewayclass.yaml")
+        starter_cm = _find_doc_by_source(starter_docs, "tls-policy-configmap.yaml")
+        starter_dep = _find_doc_by_source(starter_docs, "controller-deployment.yaml")
+        self.assertIsNotNone(starter_gc)
+        self.assertIsNotNone(starter_cm)
+        self.assertEqual(starter_dep, default_dep)
+        self.assertIn("kind: ConfigMap", starter_cm)
+        self.assertIn('name: "minkgw-tls-policy"', starter_cm)
+        self.assertIn('namespace: "default"', starter_cm)
+        self.assertIn('tlsPolicy.yaml: ""', starter_cm)
+        self.assertIn("parametersRef:", starter_gc)
+        self.assertIn('group: ""', starter_gc)
+        self.assertIn("kind: ConfigMap", starter_gc)
+        self.assertIn('namespace: "default"', starter_gc)
+        self.assertIn('name: "minkgw-tls-policy"', starter_gc)
+
+        # 4. Custom name, namespace, and multi-line yaml; changing yaml keeps Deployment byte-identical.
+        values_a = (
+            "tlsPolicy:\n"
+            "  enabled: true\n"
+            "  configMapName: custom-policy\n"
+            "  yaml: |\n"
+            "    audit:\n"
+            '      minTlsVersion: "1.3"\n'
+            "      blockedKeyAlgorithms:\n"
+            '        - "RSA"\n'
+        )
+        values_b = (
+            "tlsPolicy:\n"
+            "  enabled: true\n"
+            "  configMapName: custom-policy\n"
+            "  yaml: |\n"
+            "    enforce:\n"
+            '      minTlsVersion: "1.3"\n'
+        )
+        values_ws = (
+            "tlsPolicy:\n"
+            "  enabled: true\n"
+            "  yaml: \"   \\n\"\n"
+        )
+        paths: list[str] = []
+        try:
+            for content in (values_a, values_b, values_ws):
+                with tempfile.NamedTemporaryFile(
+                    "w", suffix=".yaml", encoding="utf-8", delete=False
+                ) as tf:
+                    tf.write(content)
+                    paths.append(tf.name)
+            docs_a = self._template_full_docs("-n", "custom-ns", "-f", paths[0])
+            docs_b = self._template_full_docs("-n", "custom-ns", "-f", paths[1])
+            docs_ws = self._template_full_docs("-f", paths[2])
+        finally:
+            for p in paths:
+                os.unlink(p)
+
+        cm_a = _find_doc_by_source(docs_a, "tls-policy-configmap.yaml")
+        gc_a = _find_doc_by_source(docs_a, "gatewayclass.yaml")
+        dep_a = _find_doc_by_source(docs_a, "controller-deployment.yaml")
+        dep_b = _find_doc_by_source(docs_b, "controller-deployment.yaml")
+        cm_ws = _find_doc_by_source(docs_ws, "tls-policy-configmap.yaml")
+
+        self.assertIsNotNone(cm_a)
+        self.assertIsNotNone(gc_a)
+        self.assertIsNotNone(dep_a)
+        self.assertIsNotNone(dep_b)
+        self.assertIsNotNone(cm_ws)
+        self.assertEqual(dep_a, dep_b)
+        self.assertIn('name: "custom-policy"', cm_a)
+        self.assertIn('namespace: "custom-ns"', cm_a)
+        self.assertIn(
+            '  tlsPolicy.yaml: |\n'
+            '    audit:\n'
+            '      minTlsVersion: "1.3"\n'
+            '      blockedKeyAlgorithms:\n'
+            '        - "RSA"',
+            cm_a,
+        )
+        self.assertIn('namespace: "custom-ns"', gc_a)
+        self.assertIn('name: "custom-policy"', gc_a)
+        self.assertIn('tlsPolicy.yaml: ""', cm_ws)
+
+        # 5. Explicit controller.parametersRef overrides auto-wiring even when tlsPolicy.enabled=true.
+        both_docs = self._template_full_docs(
+            "--set",
+            "tlsPolicy.enabled=true",
+            "--set",
+            "controller.parametersRef.kind=ConfigMap",
+            "--set",
+            "controller.parametersRef.namespace=other-ns",
+            "--set",
+            "controller.parametersRef.name=other-cm",
+        )
+        both_gc = _find_doc_by_source(both_docs, "gatewayclass.yaml")
+        both_cm = _find_doc_by_source(both_docs, "tls-policy-configmap.yaml")
+        self.assertIsNotNone(both_gc)
+        self.assertIsNotNone(both_cm)
+        self.assertIn('namespace: "other-ns"', both_gc)
+        self.assertIn('name: "other-cm"', both_gc)
+        self.assertIn('name: "minkgw-tls-policy"', both_cm)
+
+    def test_invalid_parameters_ref_and_tls_policy_fail_validation(self) -> None:
+        bad_cases = (
+            (
+                "--set",
+                "controller.parametersRef.group=example.com",
+                "--set",
+                "controller.parametersRef.kind=ConfigMap",
+                "--set",
+                "controller.parametersRef.namespace=default",
+                "--set",
+                "controller.parametersRef.name=my-cm",
+            ),
+            (
+                "--set",
+                "controller.parametersRef.kind=Secret",
+                "--set",
+                "controller.parametersRef.namespace=default",
+                "--set",
+                "controller.parametersRef.name=my-secret",
+            ),
+            ("--set", "controller.parametersRef.kind=ConfigMap"),
+            (
+                "--set",
+                "controller.parametersRef.kind=ConfigMap",
+                "--set",
+                "controller.parametersRef.namespace=default",
+            ),
+            (
+                "--set",
+                "controller.parametersRef.kind=ConfigMap",
+                "--set",
+                "controller.parametersRef.name=my-cm",
+            ),
+            ("--set", "controller.parametersRef.name=my-cm"),
+            ("--set", "controller.parametersRef.namespace=default"),
+            ("--set", "controller.parametersRef.group=example.com"),
+            (
+                "--set",
+                "tlsPolicy.enabled=true",
+                "--set",
+                "controller.parametersRef.name=my-cm",
+            ),
+            ("--set", "controller.parametersRef.kind=123"),
+            ("--set", "tlsPolicy.enabled=yes"),
+        )
+        for bad_args in bad_cases:
+            with self.subTest(args=bad_args, schema_validation=True):
+                self._assert_template_fails(*bad_args)
+            with self.subTest(args=bad_args, schema_validation=False):
+                self._assert_template_fails("--skip-schema-validation", *bad_args)
+
+        # Whitespace-only namespace/name via YAML file so Helm preserves spaces.
+        ws_cases = (
+            (
+                "controller:\n"
+                "  parametersRef:\n"
+                '    kind: "ConfigMap"\n'
+                '    namespace: "   "\n'
+                '    name: "my-cm"\n'
+            ),
+            (
+                "controller:\n"
+                "  parametersRef:\n"
+                '    kind: "ConfigMap"\n'
+                '    namespace: "default"\n'
+                '    name: "   "\n'
+            ),
+        )
+        for content in ws_cases:
+            with tempfile.NamedTemporaryFile(
+                "w", suffix=".yaml", encoding="utf-8", delete=False
+            ) as tf:
+                tf.write(content)
+                ws_path = tf.name
+            try:
+                with self.subTest(values=content, schema_validation=True):
+                    self._assert_template_fails("-f", ws_path)
+                with self.subTest(values=content, schema_validation=False):
+                    self._assert_template_fails("--skip-schema-validation", "-f", ws_path)
+            finally:
+                os.unlink(ws_path)
+
+        schema_only_bad_cases = (
+            ("--set", "controller.parametersRef.bogus=1"),
+            ("--set", "tlsPolicy.bogus=1"),
         )
         for bad_args in schema_only_bad_cases:
             with self.subTest(args=bad_args, schema_validation=True):
