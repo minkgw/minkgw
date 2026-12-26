@@ -37,6 +37,7 @@ pub mod runtime;
 pub mod stack;
 pub mod stop;
 pub mod tls;
+pub mod tls_policy;
 pub mod types;
 pub mod udp_proxy;
 pub mod upgrade;

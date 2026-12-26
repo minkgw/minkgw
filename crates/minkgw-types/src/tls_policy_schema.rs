@@ -271,7 +271,8 @@ pub fn validate_and_canonicalize_rule_set(
         exempt_backend: rs.exempt_backend,
     };
 
-    if effective_kx_groups(&canonical).is_empty() {
+    let kx_groups = effective_kx_groups(&canonical);
+    if kx_groups.is_empty() {
         return Err(RuleSetValidationError::EmptyAlgorithms(
             "no valid key exchange groups remain after intersecting kxGroups with blockedKeyAlgorithms"
                 .to_string(),
@@ -279,26 +280,113 @@ pub fn validate_and_canonicalize_rule_set(
     }
 
     let sigs = effective_signature_algorithms(&canonical);
-    let sig_ok = if canonical.min_tls_version == TLS1_3 {
-        sigs.iter().any(|s| is_tls13_usable_sig_alg(s))
-    } else {
-        !sigs.is_empty()
-    };
-    if !sig_ok {
-        return Err(RuleSetValidationError::EmptyAlgorithms(
-            "no valid signature algorithms remain for configured minTlsVersion and blockedKeyAlgorithms"
-                .to_string(),
-        ));
-    }
-
-    if effective_cipher_suites(&canonical).is_empty() {
+    let suites = effective_cipher_suites(&canonical);
+    if suites.is_empty() {
         return Err(RuleSetValidationError::EmptyAlgorithms(
             "no valid cipher suites remain for configured minTlsVersion, blockedKeyAlgorithms, and cipherSuites"
                 .to_string(),
         ));
     }
 
+    let has_tls12_kx = kx_groups.iter().any(|g| g != "X25519MLKEM768");
+    let has_tls13_kx = !kx_groups.is_empty();
+
+    let tls13_ok = has_tls13_kx
+        && suites.iter().any(|s| is_tls13_cipher_suite(s))
+        && sigs.iter().any(|s| is_tls13_usable_sig_alg(s));
+    let tls12_rsa_ok = has_tls12_kx
+        && suites.iter().any(|s| s.starts_with("TLS_ECDHE_RSA_"))
+        && sigs.iter().any(|s| s.starts_with("rsa_"));
+    let tls12_ecdsa_ok = has_tls12_kx
+        && suites.iter().any(|s| s.starts_with("TLS_ECDHE_ECDSA_"))
+        && sigs
+            .iter()
+            .any(|s| s.starts_with("ecdsa_") || s == "ed25519");
+
+    let compat_ok = if canonical.min_tls_version == TLS1_3 {
+        tls13_ok
+    } else {
+        tls13_ok || tls12_rsa_ok || tls12_ecdsa_ok
+    };
+    if !compat_ok {
+        return Err(RuleSetValidationError::EmptyAlgorithms(
+            "no compatible (TLS version, kxGroups, cipherSuites, signatureAlgorithms) combination remains for configured policy"
+                .to_string(),
+        ));
+    }
+
     Ok(canonical)
+}
+
+fn intersect_allowlist(
+    field: &str,
+    enforce: &[String],
+    audit: &[String],
+) -> Result<Vec<String>, RuleSetValidationError> {
+    match (enforce.is_empty(), audit.is_empty()) {
+        (true, true) => Ok(Vec::new()),
+        (false, true) => Ok(enforce.to_vec()),
+        (true, false) => Ok(audit.to_vec()),
+        (false, false) => {
+            let intersection: Vec<String> = enforce
+                .iter()
+                .filter(|item| audit.contains(item))
+                .cloned()
+                .collect();
+            if intersection.is_empty() {
+                return Err(RuleSetValidationError::EmptyAlgorithms(format!(
+                    "enforce and audit {field} allowlists have no common entries"
+                )));
+            }
+            Ok(intersection)
+        }
+    }
+}
+
+/// Compute the effective `enforce ∩ audit` rule set and validate that the
+/// intersection remains satisfiable.
+///
+/// Rejects disjoint non-empty `kxGroups`, `signatureAlgorithms`, or
+/// `cipherSuites` allowlists instead of returning an empty `Vec` (which would
+/// silently widen to unrestricted defaults).
+pub fn intersect_rule_sets(
+    enforce: &TlsCryptoRuleSet,
+    audit: &TlsCryptoRuleSet,
+) -> Result<TlsCryptoRuleSet, RuleSetValidationError> {
+    let enforce = validate_and_canonicalize_rule_set(enforce)?;
+    let audit = validate_and_canonicalize_rule_set(audit)?;
+
+    let min_tls_version = if enforce.min_tls_version == TLS1_3 || audit.min_tls_version == TLS1_3 {
+        TLS1_3.to_string()
+    } else {
+        TLS1_2.to_string()
+    };
+
+    let mut blocked_key_algorithms = enforce.blocked_key_algorithms.clone();
+    blocked_key_algorithms.extend(audit.blocked_key_algorithms.iter().cloned());
+    blocked_key_algorithms.sort();
+    blocked_key_algorithms.dedup();
+
+    let min_rsa_bits = enforce.min_rsa_bits.max(audit.min_rsa_bits);
+    let kx_groups = intersect_allowlist("kxGroups", &enforce.kx_groups, &audit.kx_groups)?;
+    let signature_algorithms = intersect_allowlist(
+        "signatureAlgorithms",
+        &enforce.signature_algorithms,
+        &audit.signature_algorithms,
+    )?;
+    let cipher_suites =
+        intersect_allowlist("cipherSuites", &enforce.cipher_suites, &audit.cipher_suites)?;
+
+    validate_and_canonicalize_rule_set(&TlsCryptoRuleSet {
+        min_tls_version,
+        blocked_key_algorithms,
+        min_rsa_bits,
+        kx_groups,
+        signature_algorithms,
+        cipher_suites,
+        exempt_frontend: audit.exempt_frontend,
+        exempt_backend: audit.exempt_backend,
+    })
 }
 
 #[cfg(test)]
@@ -417,6 +505,199 @@ mod tests {
         };
         assert!(matches!(
             validate_and_canonicalize_rule_set(&bad_sigs),
+            Err(RuleSetValidationError::EmptyAlgorithms(_))
+        ));
+    }
+
+    #[test]
+    fn intersect_rule_sets_rejects_disjoint_allowlists_and_unsatisfiable_combos() {
+        let disjoint_kx = intersect_rule_sets(
+            &TlsCryptoRuleSet {
+                kx_groups: vec!["X25519".into()],
+                ..Default::default()
+            },
+            &TlsCryptoRuleSet {
+                kx_groups: vec!["secp384r1".into()],
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            disjoint_kx,
+            Err(RuleSetValidationError::EmptyAlgorithms(_))
+        ));
+
+        let disjoint_sigs = intersect_rule_sets(
+            &TlsCryptoRuleSet {
+                signature_algorithms: vec!["ed25519".into()],
+                ..Default::default()
+            },
+            &TlsCryptoRuleSet {
+                signature_algorithms: vec!["ecdsa_secp384r1_sha384".into()],
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            disjoint_sigs,
+            Err(RuleSetValidationError::EmptyAlgorithms(_))
+        ));
+
+        let disjoint_ciphers = intersect_rule_sets(
+            &TlsCryptoRuleSet {
+                cipher_suites: vec!["TLS13_AES_256_GCM_SHA384".into()],
+                ..Default::default()
+            },
+            &TlsCryptoRuleSet {
+                cipher_suites: vec!["TLS13_CHACHA20_POLY1305_SHA256".into()],
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            disjoint_ciphers,
+            Err(RuleSetValidationError::EmptyAlgorithms(_))
+        ));
+
+        let tls13_vs_tls12_cipher = intersect_rule_sets(
+            &TlsCryptoRuleSet {
+                min_tls_version: "1.3".into(),
+                ..Default::default()
+            },
+            &TlsCryptoRuleSet {
+                min_tls_version: "1.2".into(),
+                cipher_suites: vec!["TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384".into()],
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            tls13_vs_tls12_cipher,
+            Err(RuleSetValidationError::EmptyAlgorithms(_))
+        ));
+
+        let kx_blocked = intersect_rule_sets(
+            &TlsCryptoRuleSet {
+                kx_groups: vec!["X25519".into()],
+                ..Default::default()
+            },
+            &TlsCryptoRuleSet {
+                blocked_key_algorithms: vec!["X25519".into()],
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            kx_blocked,
+            Err(RuleSetValidationError::EmptyAlgorithms(_))
+        ));
+
+        let ok = intersect_rule_sets(
+            &TlsCryptoRuleSet {
+                kx_groups: vec!["secp384r1".into(), "X25519MLKEM768".into(), "X25519".into()],
+                ..Default::default()
+            },
+            &TlsCryptoRuleSet {
+                kx_groups: vec!["X25519".into(), "secp384r1".into()],
+                ..Default::default()
+            },
+        )
+        .expect("overlapping kxGroups should succeed");
+        assert_eq!(ok.kx_groups, vec!["secp384r1", "X25519"]);
+
+        // Single rule set with minTlsVersion 1.2, TLS 1.3-only cipher, and PKCS#1-only sig fails.
+        let single_incompatible = validate_and_canonicalize_rule_set(&TlsCryptoRuleSet {
+            min_tls_version: "1.2".into(),
+            cipher_suites: vec!["TLS13_AES_256_GCM_SHA384".into()],
+            signature_algorithms: vec!["rsa_pkcs1_sha256".into()],
+            ..Default::default()
+        });
+        assert!(matches!(
+            single_incompatible,
+            Err(RuleSetValidationError::EmptyAlgorithms(_))
+        ));
+
+        // Intersection producing the same combination also fails.
+        let intersected_incompatible = intersect_rule_sets(
+            &TlsCryptoRuleSet {
+                min_tls_version: "1.2".into(),
+                cipher_suites: vec!["TLS13_AES_256_GCM_SHA384".into()],
+                ..Default::default()
+            },
+            &TlsCryptoRuleSet {
+                min_tls_version: "1.2".into(),
+                signature_algorithms: vec!["rsa_pkcs1_sha256".into()],
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            intersected_incompatible,
+            Err(RuleSetValidationError::EmptyAlgorithms(_))
+        ));
+
+        // Replacing rsa_pkcs1_sha256 with rsa_pss_rsae_sha256 works under TLS 1.3.
+        assert!(
+            intersect_rule_sets(
+                &TlsCryptoRuleSet {
+                    min_tls_version: "1.2".into(),
+                    cipher_suites: vec!["TLS13_AES_256_GCM_SHA384".into()],
+                    ..Default::default()
+                },
+                &TlsCryptoRuleSet {
+                    min_tls_version: "1.2".into(),
+                    signature_algorithms: vec!["rsa_pss_rsae_sha256".into()],
+                    ..Default::default()
+                },
+            )
+            .is_ok()
+        );
+
+        // TLS 1.2 RSA-only cipher suite with ECDSA-only signature scheme fails.
+        let tls12_key_mismatch = validate_and_canonicalize_rule_set(&TlsCryptoRuleSet {
+            min_tls_version: "1.2".into(),
+            cipher_suites: vec!["TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384".into()],
+            signature_algorithms: vec!["ecdsa_secp384r1_sha384".into()],
+            ..Default::default()
+        });
+        assert!(matches!(
+            tls12_key_mismatch,
+            Err(RuleSetValidationError::EmptyAlgorithms(_))
+        ));
+
+        // Hybrid-only X25519MLKEM768 with TLS 1.2-only cipher suites cannot negotiate.
+        for suite in [
+            "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+        ] {
+            let hybrid_only = validate_and_canonicalize_rule_set(&TlsCryptoRuleSet {
+                kx_groups: vec!["X25519MLKEM768".into()],
+                cipher_suites: vec![suite.into()],
+                ..Default::default()
+            });
+            assert!(
+                matches!(hybrid_only, Err(RuleSetValidationError::EmptyAlgorithms(_))),
+                "expected EmptyAlgorithms for hybrid-only with {suite}"
+            );
+
+            let with_x25519 = validate_and_canonicalize_rule_set(&TlsCryptoRuleSet {
+                kx_groups: vec!["X25519MLKEM768".into(), "X25519".into()],
+                cipher_suites: vec![suite.into()],
+                ..Default::default()
+            });
+            assert!(
+                with_x25519.is_ok(),
+                "adding standalone X25519 should allow {suite}"
+            );
+        }
+
+        // Intersection of hybrid-only enforce with TLS 1.2-only audit is rejected.
+        let hybrid_x_tls12 = intersect_rule_sets(
+            &TlsCryptoRuleSet {
+                kx_groups: vec!["X25519MLKEM768".into()],
+                ..Default::default()
+            },
+            &TlsCryptoRuleSet {
+                cipher_suites: vec!["TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384".into()],
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            hybrid_x_tls12,
             Err(RuleSetValidationError::EmptyAlgorithms(_))
         ));
     }

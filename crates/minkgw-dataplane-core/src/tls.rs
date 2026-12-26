@@ -268,8 +268,8 @@ pub fn build_https_tls_config(resolver: Arc<SniCertResolver>) -> Result<ServerCo
 /// certificate (so mTLS-capable clients present one) but the handshake
 /// continues without one, or with one that does not chain to the configured
 /// CAs. Invalid certificates are logged and treated as absent.
-struct InsecureFallbackVerifier {
-    inner: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+pub(crate) struct InsecureFallbackVerifier {
+    pub(crate) inner: Arc<dyn rustls::server::danger::ClientCertVerifier>,
 }
 
 impl fmt::Debug for InsecureFallbackVerifier {

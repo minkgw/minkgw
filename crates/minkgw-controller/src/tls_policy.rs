@@ -209,80 +209,22 @@ impl CanonicalTlsPolicy {
     }
 
     /// Compute the effective `enforce ∩ audit` rule set on the requested side
-    /// when `audit` applies to that side.
+    /// when `audit` applies to that side. Returns `None` if `audit` does not
+    /// apply or if the intersection is unsatisfiable.
     pub fn effective_audit_rule_set(&self, is_frontend: bool) -> Option<CanonicalRuleSet> {
         let audit = self.audit.as_ref().filter(|r| r.applies_to(is_frontend))?;
         let Some(enforce) = self.enforce.as_ref().filter(|r| r.applies_to(is_frontend)) else {
             return Some(audit.clone());
         };
-
-        let min_tls_version = if enforce.min_tls_version == minkgw_types::TLS1_3
-            || audit.min_tls_version == minkgw_types::TLS1_3
-        {
-            minkgw_types::TLS1_3.to_string()
-        } else {
-            minkgw_types::TLS1_2.to_string()
-        };
-
-        let mut blocked = enforce.blocked_key_algorithms.clone();
-        blocked.extend(audit.blocked_key_algorithms.iter().cloned());
-        blocked.sort();
-        blocked.dedup();
-
-        let min_rsa_bits = enforce.min_rsa_bits.max(audit.min_rsa_bits);
-
-        let kx_groups = match (enforce.kx_groups.is_empty(), audit.kx_groups.is_empty()) {
-            (true, true) => Vec::new(),
-            (false, true) => enforce.kx_groups.clone(),
-            (true, false) => audit.kx_groups.clone(),
-            (false, false) => enforce
-                .kx_groups
-                .iter()
-                .filter(|g| audit.kx_groups.contains(g))
-                .cloned()
-                .collect(),
-        };
-
-        let signature_algorithms = match (
-            enforce.signature_algorithms.is_empty(),
-            audit.signature_algorithms.is_empty(),
-        ) {
-            (true, true) => Vec::new(),
-            (false, true) => enforce.signature_algorithms.clone(),
-            (true, false) => audit.signature_algorithms.clone(),
-            (false, false) => enforce
-                .signature_algorithms
-                .iter()
-                .filter(|s| audit.signature_algorithms.contains(s))
-                .cloned()
-                .collect(),
-        };
-
-        let cipher_suites = match (
-            enforce.cipher_suites.is_empty(),
-            audit.cipher_suites.is_empty(),
-        ) {
-            (true, true) => Vec::new(),
-            (false, true) => enforce.cipher_suites.clone(),
-            (true, false) => audit.cipher_suites.clone(),
-            (false, false) => enforce
-                .cipher_suites
-                .iter()
-                .filter(|c| audit.cipher_suites.contains(c))
-                .cloned()
-                .collect(),
-        };
-
-        Some(CanonicalRuleSet {
-            min_tls_version,
-            blocked_key_algorithms: blocked,
-            min_rsa_bits,
-            kx_groups,
-            signature_algorithms,
-            cipher_suites,
-            exempt_frontend: audit.exempt_frontend,
-            exempt_backend: audit.exempt_backend,
-        })
+        let intersected = minkgw_types::intersect_rule_sets(&enforce.to_proto(), &audit.to_proto())
+            .inspect_err(|err| {
+                log::warn!(
+                    "effective audit rule set (enforce ∩ audit) is empty on {}: {err}",
+                    if is_frontend { "frontend" } else { "backend" }
+                );
+            })
+            .ok()?;
+        Some(CanonicalRuleSet::from(&intersected))
     }
 }
 
@@ -402,6 +344,20 @@ pub fn validate_tls_policy_yaml_with_support(
         .map(|rs| validate_yaml_rule_set("audit", rs))
         .transpose()?;
 
+    if let (Some(e), Some(a)) = (&enforce, &audit) {
+        let e_proto = e.to_proto();
+        let a_proto = a.to_proto();
+        for (is_frontend, side) in [(true, "frontend"), (false, "backend")] {
+            if e.applies_to(is_frontend) && a.applies_to(is_frontend) {
+                minkgw_types::intersect_rule_sets(&e_proto, &a_proto).map_err(|err| {
+                    TlsPolicyError::EmptyAlgorithms(format!(
+                        "effective {side} audit rule set (enforce ∩ audit): {err}"
+                    ))
+                })?;
+            }
+        }
+    }
+
     match CanonicalTlsPolicy::from_rule_sets(enforce, audit) {
         Some(policy) => Ok(ValidatedTlsPolicy::Active(Box::new(policy))),
         None => Ok(ValidatedTlsPolicy::Default),
@@ -412,163 +368,25 @@ pub fn validate_tls_policy_yaml_with_support(
 // X.509 SPKI inspection (Secrets & CA ConfigMaps)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CertKeyAlgorithm {
-    P256,
-    P384,
-    P521,
-    Rsa(u32),
-    Ed25519,
-    Other(String),
-}
-
-impl CertKeyAlgorithm {
-    pub fn canonical_label(&self) -> String {
-        match self {
-            Self::P256 => "P-256".to_string(),
-            Self::P384 => "P-384".to_string(),
-            Self::P521 => "P-521".to_string(),
-            Self::Rsa(bits) => format!("RSA-{bits}"),
-            Self::Ed25519 => "Ed25519".to_string(),
-            Self::Other(oid) => oid.clone(),
-        }
-    }
-}
-
-fn rsa_modulus_bits(modulus: &[u8]) -> u32 {
-    let trimmed = match modulus.iter().position(|&b| b != 0) {
-        Some(idx) => &modulus[idx..],
-        None => return 0,
-    };
-    let leading_zeros = trimmed[0].leading_zeros();
-    (trimmed.len() as u32)
-        .saturating_mul(8)
-        .saturating_sub(leading_zeros)
-}
-
-pub fn inspect_der_certificate_spki(der: &[u8]) -> Result<CertKeyAlgorithm, String> {
-    use x509_parser::public_key::PublicKey;
-
-    let (_, cert) = x509_parser::parse_x509_certificate(der)
-        .map_err(|e| format!("failed to parse X.509 certificate: {e}"))?;
-    let spki = cert.public_key();
-    let alg_oid = spki.algorithm.algorithm.to_id_string();
-    match alg_oid.as_str() {
-        // rsaEncryption / id-RSASSA-PSS
-        "1.2.840.113549.1.1.1" | "1.2.840.113549.1.1.10" => match spki.parsed() {
-            Ok(PublicKey::RSA(rsa)) => Ok(CertKeyAlgorithm::Rsa(rsa_modulus_bits(rsa.modulus))),
-            Ok(_) => Err("SPKI OID is RSA but key failed to decode as RSA".to_string()),
-            Err(e) => Err(format!("failed to decode RSA SPKI: {e}")),
-        },
-        // id-ecPublicKey
-        "1.2.840.10045.2.1" => {
-            let curve_oid = spki
-                .algorithm
-                .parameters
-                .as_ref()
-                .and_then(|any| any.as_oid().ok())
-                .map(|oid| oid.to_id_string())
-                .ok_or_else(|| "EC public key SPKI is missing named curve OID".to_string())?;
-            match curve_oid.as_str() {
-                "1.2.840.10045.3.1.7" => Ok(CertKeyAlgorithm::P256),
-                "1.3.132.0.34" => Ok(CertKeyAlgorithm::P384),
-                "1.3.132.0.35" => Ok(CertKeyAlgorithm::P521),
-                other => Ok(CertKeyAlgorithm::Other(format!("EC({other})"))),
-            }
-        }
-        // id-Ed25519
-        "1.3.101.112" => Ok(CertKeyAlgorithm::Ed25519),
-        _ => Ok(CertKeyAlgorithm::Other(alg_oid)),
-    }
-}
-
-pub fn inspect_pem_certificates(pem_str: &str) -> Result<Vec<CertKeyAlgorithm>, String> {
-    let mut algs = Vec::new();
-    for item in x509_parser::pem::Pem::iter_from_buffer(pem_str.as_bytes()) {
-        let pem = item.map_err(|e| format!("malformed PEM block: {e}"))?;
-        if pem.label == "CERTIFICATE" {
-            algs.push(inspect_der_certificate_spki(&pem.contents)?);
-        }
-    }
-    if algs.is_empty() {
-        return Err("no CERTIFICATE PEM blocks found".to_string());
-    }
-    Ok(algs)
-}
+pub use minkgw_types::spki::{
+    CaBundleAudit, CertKeyAlgorithm, inspect_der_certificate_spki, inspect_pem_certificates,
+    inspect_spki_der,
+};
 
 /// Return a human-readable violation label if `rs` blocks key algorithm `alg`.
 pub fn rule_set_blocks_key(rs: &CanonicalRuleSet, alg: &CertKeyAlgorithm) -> Option<String> {
-    match alg {
-        CertKeyAlgorithm::P256 => rs
-            .blocked_key_algorithms
-            .iter()
-            .any(|a| a == "P-256")
-            .then(|| "P-256".to_string()),
-        CertKeyAlgorithm::P384 => rs
-            .blocked_key_algorithms
-            .iter()
-            .any(|a| a == "P-384")
-            .then(|| "P-384".to_string()),
-        CertKeyAlgorithm::P521 => rs
-            .blocked_key_algorithms
-            .iter()
-            .any(|a| a == "P-521")
-            .then(|| "P-521".to_string()),
-        CertKeyAlgorithm::Ed25519 => rs
-            .blocked_key_algorithms
-            .iter()
-            .any(|a| a == "Ed25519")
-            .then(|| "Ed25519".to_string()),
-        CertKeyAlgorithm::Rsa(bits) => {
-            if rs.blocked_key_algorithms.iter().any(|a| a == "RSA") {
-                Some(format!("RSA-{bits}"))
-            } else if rs.min_rsa_bits > 0 && *bits < rs.min_rsa_bits {
-                Some(format!("RSA-{bits} (< minRsaBits {})", rs.min_rsa_bits))
-            } else {
-                None
-            }
-        }
-        CertKeyAlgorithm::Other(_) => None,
-    }
+    minkgw_types::spki::rule_set_blocks_key(&rs.to_proto(), alg)
 }
 
 /// Check every certificate in `pem` (leaf + intermediates); returns the first
 /// blocked key algorithm label if any cert violates `rs`.
 pub fn first_blocked_cert_in_pem(pem: &str, rs: &CanonicalRuleSet) -> Option<String> {
-    let algs = inspect_pem_certificates(pem).ok()?;
-    for alg in &algs {
-        if let Some(reason) = rule_set_blocks_key(rs, alg) {
-            return Some(reason);
-        }
-    }
-    None
+    minkgw_types::spki::first_blocked_cert_in_pem(pem, &rs.to_proto())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CaBundleAudit {
-    pub total_certs: usize,
-    pub compliant_certs: usize,
-    pub blocked_algorithms: Vec<String>,
-}
-
+/// Audit every certificate in a PEM-encoded CA bundle against `rs`.
 pub fn audit_ca_bundle_pem(pem: &str, rs: &CanonicalRuleSet) -> Result<CaBundleAudit, String> {
-    let algs = inspect_pem_certificates(pem)?;
-    let mut compliant_certs = 0usize;
-    let mut blocked_algorithms = Vec::new();
-    for alg in &algs {
-        if let Some(blocked) = rule_set_blocks_key(rs, alg) {
-            if !blocked_algorithms.contains(&blocked) {
-                blocked_algorithms.push(blocked);
-            }
-        } else {
-            compliant_certs += 1;
-        }
-    }
-    Ok(CaBundleAudit {
-        total_certs: algs.len(),
-        compliant_certs,
-        blocked_algorithms,
-    })
+    minkgw_types::spki::audit_ca_bundle_pem(pem, &rs.to_proto())
 }
 
 // ---------------------------------------------------------------------------
@@ -1455,6 +1273,46 @@ audit:
         assert_eq!(eff.min_tls_version, "TLS1_3");
         assert_eq!(eff.blocked_key_algorithms, vec!["P-256", "RSA"]);
         assert_eq!(eff.min_rsa_bits, 3072);
+
+        // Disjoint allowlists or unsatisfiable cross-field intersections are rejected.
+        for bad_yaml in [
+            "enforce:\n  kxGroups: [\"X25519\"]\naudit:\n  kxGroups: [\"secp384r1\"]\n",
+            "enforce:\n  signatureAlgorithms: [\"ed25519\"]\naudit:\n  signatureAlgorithms: [\"ecdsa_secp384r1_sha384\"]\n",
+            "enforce:\n  cipherSuites: [\"TLS13_AES_256_GCM_SHA384\"]\naudit:\n  cipherSuites: [\"TLS13_CHACHA20_POLY1305_SHA256\"]\n",
+            "enforce:\n  minTlsVersion: \"1.3\"\naudit:\n  cipherSuites: [\"TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384\"]\n",
+            "enforce:\n  kxGroups: [\"X25519\"]\naudit:\n  blockedKeyAlgorithms: [\"X25519\"]\n",
+            "enforce:\n  cipherSuites: [\"TLS13_AES_256_GCM_SHA384\"]\naudit:\n  signatureAlgorithms: [\"rsa_pkcs1_sha256\"]\n",
+            "enforce:\n  cipherSuites: [\"TLS13_AES_256_GCM_SHA384\"]\n  signatureAlgorithms: [\"rsa_pkcs1_sha256\"]\n",
+            "enforce:\n  kxGroups: [\"X25519MLKEM768\"]\n  cipherSuites: [\"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384\"]\n",
+            "enforce:\n  kxGroups: [\"X25519MLKEM768\"]\n  cipherSuites: [\"TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384\"]\n",
+            "enforce:\n  kxGroups: [\"X25519MLKEM768\"]\naudit:\n  cipherSuites: [\"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384\"]\n",
+        ] {
+            assert!(
+                matches!(
+                    validate_tls_policy_yaml_with_support(bad_yaml, true),
+                    Err(TlsPolicyError::EmptyAlgorithms(_))
+                ),
+                "expected EmptyAlgorithms for:\n{bad_yaml}"
+            );
+        }
+
+        // Non-overlapping scopes do not intersect and remain valid.
+        let disjoint_scopes = r#"
+enforce:
+  kxGroups: ["X25519"]
+  scope:
+    frontend: true
+    backend: false
+audit:
+  kxGroups: ["secp384r1"]
+  scope:
+    frontend: false
+    backend: true
+"#;
+        assert!(matches!(
+            validate_tls_policy_yaml_with_support(disjoint_scopes, true),
+            Ok(ValidatedTlsPolicy::Active(_))
+        ));
     }
 
     #[test]
