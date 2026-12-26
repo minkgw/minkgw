@@ -44,6 +44,17 @@ Modeled after the [MIP-0004 Phase 1](./mip-0004-phase1-notes.md) and
     Commit `6f2ac56` remains pinned in
     [`scripts/ci/mixed-versions.sh`](../scripts/ci/mixed-versions.sh) for
     schema-`4.0.0` major-version rejection tests.
+    - **Test setup note for `2d`:** `previous_dataplane` in
+      [`mixed_version_tests.rs`](../crates/minkgw-dataplane/src/rama/mixed_version_tests.rs)
+      (lines 117–127) sets `GRPC_TLS_INSECURE` without `GRPC_TOKEN_PATH`,
+      whereas the `v0.8.0` receiver requires a token even over plaintext and
+      otherwise never dials. Reuse the `TokenFile` fixture (from
+      [`grant_tests.rs`](../crates/minkgw-dataplane/src/rama/grant_tests.rs))
+      for the `v0.8.0` child, use `Tap` to confirm an accepted stream, a
+      baseline ACK, and delivery of the `enforce` fingerprint before asserting
+      a missing ACK, then force a reconnect to verify
+      `last_applied_fingerprint == 0` while a traffic probe confirms the prior
+      policy still applies.
   - Controller ↔ dataplane config-stream auth uses per-Gateway Kubernetes
     **ServiceAccount bearer tokens** (verified via `TokenReview` in
     [`dataplane_auth.rs`](../crates/minkgw-controller/src/dataplane_auth.rs) and
