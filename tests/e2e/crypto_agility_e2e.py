@@ -1421,7 +1421,56 @@ def _stage3_live_enforce_cutover(
             flush=True,
         )
 
-    # Hold an active pre-flip secp256r1 HTTPS keep-alive connection to Pod A.
+    # Label Pod B and isolate only its egress to controller gRPC port 50051.
+    _run_cmd(
+        [
+            "kubectl",
+            "-n",
+            APP_NS,
+            "label",
+            "pod",
+            pod_b_name,
+            f"{ISOLATE_LABEL_KEY}={ISOLATE_LABEL_VALUE}",
+            "--overwrite",
+        ]
+    )
+    isolated_pod: str | None = pod_b_name
+    _kubectl_apply(render_isolate_pod_network_policy())
+
+    if verbose:
+        print(
+            f"    Waiting for isolated {pod_b_name} grpc_stream_connected == 0 "
+            f"(keepalive interval 15s + timeout 60s)...",
+            flush=True,
+        )
+
+    def check_pod_b_disconnected() -> None:
+        m = _fetch_pod_metrics(pod_b_ip)
+        conn_val = get_metric_value(m, "grpc_stream_connected", default=-1.0)
+        assert conn_val == 0.0, f"{pod_b_name}: expected grpc_stream_connected == 0, got {conn_val}"
+
+    assert_eventually(
+        f"{pod_b_name} disconnected from controller",
+        check_pod_b_disconnected,
+        timeout=150.0,
+        interval=2.0,
+    )
+
+    # Baseline violation & failure counters on Pod A before enforce flip.
+    pod_a_before = _fetch_pod_metrics(pod_a_ip)
+    rejected_before = sum_metric_values(
+        pod_a_before,
+        "minkgw_tls_policy_violations_total",
+        {"direction": "frontend", "action": "rejected", "reason": "kx_group"},
+    )
+    failures_before = sum_metric_values(
+        pod_a_before,
+        "minkgw_tls_handshake_failures_total",
+        {"direction": "frontend"},
+    )
+
+    # Hold an active pre-flip secp256r1 HTTPS keep-alive connection to Pod A
+    # opened only after Pod B disconnects so it cannot idle-close during the wait.
     p256_ctx = build_tls_client_context(certs.ca_cert_path, curve="prime256v1")
     pre_flip_conn = _SniHTTPSConnection(
         pod_a_ip,
@@ -1430,57 +1479,8 @@ def _stage3_live_enforce_cutover(
         context=p256_ctx,
         timeout=10.0,
     )
-    isolated_pod: str | None = None
     try:
         send_keepalive_get(pre_flip_conn)
-
-        # Label Pod B and isolate only its egress to controller gRPC port 50051.
-        _run_cmd(
-            [
-                "kubectl",
-                "-n",
-                APP_NS,
-                "label",
-                "pod",
-                pod_b_name,
-                f"{ISOLATE_LABEL_KEY}={ISOLATE_LABEL_VALUE}",
-                "--overwrite",
-            ]
-        )
-        isolated_pod = pod_b_name
-        _kubectl_apply(render_isolate_pod_network_policy())
-
-        if verbose:
-            print(
-                f"    Waiting for isolated {pod_b_name} grpc_stream_connected == 0 "
-                f"(keepalive interval 15s + timeout 60s)...",
-                flush=True,
-            )
-
-        def check_pod_b_disconnected() -> None:
-            m = _fetch_pod_metrics(pod_b_ip)
-            conn_val = get_metric_value(m, "grpc_stream_connected", default=-1.0)
-            assert conn_val == 0.0, f"{pod_b_name}: expected grpc_stream_connected == 0, got {conn_val}"
-
-        assert_eventually(
-            f"{pod_b_name} disconnected from controller",
-            check_pod_b_disconnected,
-            timeout=150.0,
-            interval=2.0,
-        )
-
-        # Baseline violation & failure counters on Pod A before enforce flip.
-        pod_a_before = _fetch_pod_metrics(pod_a_ip)
-        rejected_before = sum_metric_values(
-            pod_a_before,
-            "minkgw_tls_policy_violations_total",
-            {"direction": "frontend", "action": "rejected", "reason": "kx_group"},
-        )
-        failures_before = sum_metric_values(
-            pod_a_before,
-            "minkgw_tls_handshake_failures_total",
-            {"direction": "frontend"},
-        )
 
         # Flip policy from audit to enforce while Pod B is isolated and pre_flip_conn is open.
         _patch_policy_configmap(ENFORCE_BLOCK_P256_YAML)
