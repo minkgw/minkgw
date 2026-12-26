@@ -2545,8 +2545,15 @@ async fn stream_from_client<T: ConfigTransport>(
                 let Some(config) = config else {
                     return Ok(());
                 };
-                let installed =
-                    handle_config(config, state, readiness, metrics, applied, wall_now());
+                let installed = handle_config(
+                    config,
+                    (gateway_namespace, gateway_name),
+                    state,
+                    readiness,
+                    metrics,
+                    applied,
+                    wall_now(),
+                );
                 #[cfg(all(test, not(coverage)))]
                 crate::dp_model::record_identity(applied);
                 if installed {
@@ -2638,36 +2645,13 @@ async fn send_report<T: ConfigTransport>(
     false
 }
 
-/// Resolve the pod Gateway's active `enforce_policy_digest` before
-/// `apply_config` consumes `config`, matching `gateway_identity()` (with a
-/// single-entry fallback when `gateway_identity()` is empty in tests).
-fn active_enforce_digest(config: &minkgw_types::CompiledConfig) -> String {
-    if config.gateway_tls_crypto_policies.is_empty() {
-        return minkgw_types::DIGEST_DEFAULT.to_string();
-    }
-    let (gw_ns, gw_name) = gateway_identity();
-    let policy = config
-        .gateway_tls_crypto_policies
-        .iter()
-        .find(|p| p.gateway_namespace == gw_ns && p.gateway_name == gw_name)
-        .or_else(|| {
-            (gw_ns.is_empty()
-                && gw_name.is_empty()
-                && config.gateway_tls_crypto_policies.len() == 1)
-                .then(|| &config.gateway_tls_crypto_policies[0])
-        });
-    match policy.filter(|p| p.enforce.is_some() && !p.enforce_policy_digest.is_empty()) {
-        Some(p) => p.enforce_policy_digest.clone(),
-        None => minkgw_types::DIGEST_DEFAULT.to_string(),
-    }
-}
-
 /// Validate one received config and install it if this build supports it.
 /// Returns whether to report it and count the data plane as configured;
 /// `applied` holds what a reconnect may claim either way. `now` is the time of
 /// receipt on the wall clock.
 fn handle_config(
     config: minkgw_types::CompiledConfig,
+    gateway: (&str, &str),
     state: &ProxyState,
     readiness: &Readiness,
     metrics: &crate::metrics::ProxyMetrics,
@@ -2796,7 +2780,6 @@ fn handle_config(
     );
     let version = config.version;
     let fingerprint = config.fingerprint;
-    let active_enforce_digest = active_enforce_digest(&config);
     metrics.routes_loaded.set(config.routes.len() as i64);
     for group in &config.backends {
         metrics
@@ -2804,7 +2787,7 @@ fn handle_config(
             .with_label_values(&[group.service_name.as_str()])
             .set(group.endpoints.len() as i64);
     }
-    let result = apply_config(config, state);
+    let result = apply_config_inner(config, state, gateway);
     #[cfg(all(test, not(coverage)))]
     let result = result.or_else(|e| {
         let claimed = Mutation::ClaimFailedInstall.is_active();
@@ -2866,11 +2849,23 @@ fn handle_config(
         return false;
     }
 
+    // Read the digest straight from the installed snapshot so reported and
+    // installed policy can never diverge.
+    let installed_enforce_digest = state
+        .snapshot
+        .load()
+        .tls_policy
+        .as_ref()
+        .map(|p| p.enforce_digest.clone())
+        .unwrap_or_else(|| minkgw_types::DIGEST_DEFAULT.to_string());
     let (enforce_digest, audit_digest) = match &tls_policy_support {
-        TlsCryptoPolicySupport::UnsupportedAuditOnly(_) => (active_enforce_digest, String::new()),
-        TlsCryptoPolicySupport::Supported => {
-            (active_enforce_digest, minkgw_types::DIGEST_NONE.to_string())
+        TlsCryptoPolicySupport::UnsupportedAuditOnly(_) => {
+            (installed_enforce_digest, String::new())
         }
+        TlsCryptoPolicySupport::Supported => (
+            installed_enforce_digest,
+            minkgw_types::DIGEST_NONE.to_string(),
+        ),
         TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(_) => unreachable!(),
     };
 
@@ -10884,5 +10879,101 @@ mod tests {
         assert!(last_req.last_applied_audit_digest.is_empty());
 
         server_task.abort();
+    }
+
+    #[test]
+    fn test_handle_config_does_not_report_unmatched_gateway_enforce_digest() {
+        let cfg = |version: u64, fingerprint: u64| CompiledConfig {
+            version,
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            fingerprint,
+            listeners: vec![Listener {
+                name: "http".into(),
+                port: 80,
+                protocol: "HTTP".into(),
+                gateway_namespace: "ns".into(),
+                gateway_name: "gw".into(),
+                ..Default::default()
+            }],
+            routes: vec![RouteConfig {
+                host: "example.com".into(),
+                listener_name: "http".into(),
+                listener_port: 80,
+                gateway_namespace: "ns".into(),
+                gateway_name: "gw".into(),
+                service_namespace: "apps".into(),
+                service_name: "svc".into(),
+                port: 8080,
+                protocol: "HTTP".into(),
+                paths: vec![PathRule {
+                    path: "/".into(),
+                    match_type: "Prefix".into(),
+                }],
+                ..Default::default()
+            }],
+            backends: vec![BackendGroup {
+                service_namespace: "apps".into(),
+                service_name: "svc".into(),
+                port: 8080,
+                endpoints: vec![BackendEndpoint {
+                    address: "10.0.0.1".into(),
+                    port: 8080,
+                }],
+                ..Default::default()
+            }],
+            gateway_tls_crypto_policies: vec![minkgw_types::GatewayTlsCryptoPolicy {
+                gateway_namespace: "ns".into(),
+                gateway_name: "gw".into(),
+                enforce: Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: minkgw_types::TLS1_3.into(),
+                    ..Default::default()
+                }),
+                audit: None,
+                enforce_policy_digest: "deadbeef12345678".into(),
+                audit_policy_digest: minkgw_types::DIGEST_NONE.into(),
+            }],
+            ..Default::default()
+        };
+
+        let metrics = crate::metrics::shared_metrics();
+        let readiness = Readiness::default();
+
+        // Empty gateway identity ("", "") must NOT adopt a single unmatched policy
+        // or falsely report its enforce_digest.
+        let unmatched_state = empty_proxy_state();
+        let mut unmatched_applied = AppliedConfig::default();
+        assert!(handle_config(
+            cfg(1, 0xc001),
+            ("", ""),
+            &unmatched_state,
+            &readiness,
+            metrics,
+            &mut unmatched_applied,
+            SystemTime::UNIX_EPOCH,
+        ));
+        assert!(unmatched_state.snapshot.load().tls_policy.is_none());
+        assert!(unmatched_state.l4_config.load().tls_policy.is_none());
+        assert_eq!(
+            unmatched_applied.enforce_digest,
+            minkgw_types::DIGEST_DEFAULT
+        );
+        assert_eq!(unmatched_applied.audit_digest, minkgw_types::DIGEST_NONE);
+
+        // Matching identity ("ns", "gw") installs the policy and reports its exact digest.
+        let matched_state = empty_proxy_state();
+        let mut matched_applied = AppliedConfig::default();
+        assert!(handle_config(
+            cfg(2, 0xc002),
+            ("ns", "gw"),
+            &matched_state,
+            &readiness,
+            metrics,
+            &mut matched_applied,
+            SystemTime::UNIX_EPOCH,
+        ));
+        assert!(matched_state.snapshot.load().tls_policy.is_some());
+        assert!(matched_state.l4_config.load().tls_policy.is_some());
+        assert_eq!(matched_applied.enforce_digest, "deadbeef12345678");
+        assert_eq!(matched_applied.audit_digest, minkgw_types::DIGEST_NONE);
     }
 }
