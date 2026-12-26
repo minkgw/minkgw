@@ -327,10 +327,15 @@ pub fn evaluate_tls_crypto_policy_support(
             match minkgw_types::validate_and_canonicalize_rule_set(audit) {
                 Ok(_) => has_valid_audit = true,
                 Err(err) => {
-                    return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
-                        "invalid audit TLS policy for {}/{}: {err}",
-                        policy.gateway_namespace, policy.gateway_name
-                    ));
+                    if minkgw_types::validate_and_canonicalize_legacy_audit_rule_set(audit).is_ok()
+                    {
+                        has_valid_audit = true;
+                    } else {
+                        return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
+                            "invalid audit TLS policy for {}/{}: {err}",
+                            policy.gateway_namespace, policy.gateway_name
+                        ));
+                    }
                 }
             }
         }
@@ -7305,6 +7310,65 @@ mod tests {
                 TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(_)
             ));
         }
+    }
+
+    #[test]
+    fn test_legacy_v080_audit_rules_return_unsupported_audit_only() {
+        let legacy_audits = [
+            minkgw_types::TlsCryptoRuleSet {
+                min_tls_version: "TLS1_2".to_string(),
+                signature_algorithms: vec!["ecdsa_secp384r1_sha384".to_string()],
+                cipher_suites: vec!["TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384".to_string()],
+                ..Default::default()
+            },
+            minkgw_types::TlsCryptoRuleSet {
+                min_tls_version: "TLS1_2".to_string(),
+                signature_algorithms: vec!["rsa_pkcs1_sha256".to_string()],
+                cipher_suites: vec!["TLS13_AES_256_GCM_SHA384".to_string()],
+                ..Default::default()
+            },
+            minkgw_types::TlsCryptoRuleSet {
+                min_tls_version: "TLS1_2".to_string(),
+                kx_groups: vec!["X25519MLKEM768".to_string()],
+                cipher_suites: vec!["TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384".to_string()],
+                ..Default::default()
+            },
+        ];
+        for audit in legacy_audits {
+            let cfg = CompiledConfig {
+                gateway_tls_crypto_policies: vec![minkgw_types::GatewayTlsCryptoPolicy {
+                    gateway_namespace: "infra".to_string(),
+                    gateway_name: "edge".to_string(),
+                    audit: Some(audit),
+                    audit_policy_digest: "aaaabbbbccccdddd".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            assert!(matches!(
+                evaluate_tls_crypto_policy_support(&cfg),
+                TlsCryptoPolicySupport::UnsupportedAuditOnly(_)
+            ));
+        }
+
+        // Truly invalid audit rules remain UnsupportedEnforceOrInvalid.
+        let invalid = CompiledConfig {
+            gateway_tls_crypto_policies: vec![minkgw_types::GatewayTlsCryptoPolicy {
+                gateway_namespace: "infra".to_string(),
+                gateway_name: "edge".to_string(),
+                audit: Some(minkgw_types::TlsCryptoRuleSet {
+                    min_rsa_bits: 1024,
+                    ..Default::default()
+                }),
+                audit_policy_digest: "aaaabbbbccccdddd".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_tls_crypto_policy_support(&invalid),
+            TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(_)
+        ));
     }
 
     /// A controller that answers reports as scripted and sends configs at any time.

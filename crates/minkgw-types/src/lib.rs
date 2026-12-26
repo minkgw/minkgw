@@ -74,6 +74,12 @@ pub use proto::minkgw::config::v1::*;
 pub mod server_pair;
 pub use server_pair::load_server_pair;
 
+pub mod spki;
+pub use spki::{
+    CaBundleAudit, CertKeyAlgorithm, audit_ca_bundle_pem, first_blocked_cert_in_pem,
+    inspect_der_certificate_spki, inspect_pem_certificates, inspect_spki_der, rule_set_blocks_key,
+};
+
 pub mod tls_policy_schema;
 pub use tls_policy_schema::*;
 

@@ -2337,6 +2337,7 @@ dependencies = [
  "regex",
  "rustls",
  "rustls-pki-types",
+ "rustls-webpki",
  "serde",
  "tokio",
  "tokio-rustls",
