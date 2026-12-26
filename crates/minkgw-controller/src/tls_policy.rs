@@ -412,163 +412,25 @@ pub fn validate_tls_policy_yaml_with_support(
 // X.509 SPKI inspection (Secrets & CA ConfigMaps)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CertKeyAlgorithm {
-    P256,
-    P384,
-    P521,
-    Rsa(u32),
-    Ed25519,
-    Other(String),
-}
-
-impl CertKeyAlgorithm {
-    pub fn canonical_label(&self) -> String {
-        match self {
-            Self::P256 => "P-256".to_string(),
-            Self::P384 => "P-384".to_string(),
-            Self::P521 => "P-521".to_string(),
-            Self::Rsa(bits) => format!("RSA-{bits}"),
-            Self::Ed25519 => "Ed25519".to_string(),
-            Self::Other(oid) => oid.clone(),
-        }
-    }
-}
-
-fn rsa_modulus_bits(modulus: &[u8]) -> u32 {
-    let trimmed = match modulus.iter().position(|&b| b != 0) {
-        Some(idx) => &modulus[idx..],
-        None => return 0,
-    };
-    let leading_zeros = trimmed[0].leading_zeros();
-    (trimmed.len() as u32)
-        .saturating_mul(8)
-        .saturating_sub(leading_zeros)
-}
-
-pub fn inspect_der_certificate_spki(der: &[u8]) -> Result<CertKeyAlgorithm, String> {
-    use x509_parser::public_key::PublicKey;
-
-    let (_, cert) = x509_parser::parse_x509_certificate(der)
-        .map_err(|e| format!("failed to parse X.509 certificate: {e}"))?;
-    let spki = cert.public_key();
-    let alg_oid = spki.algorithm.algorithm.to_id_string();
-    match alg_oid.as_str() {
-        // rsaEncryption / id-RSASSA-PSS
-        "1.2.840.113549.1.1.1" | "1.2.840.113549.1.1.10" => match spki.parsed() {
-            Ok(PublicKey::RSA(rsa)) => Ok(CertKeyAlgorithm::Rsa(rsa_modulus_bits(rsa.modulus))),
-            Ok(_) => Err("SPKI OID is RSA but key failed to decode as RSA".to_string()),
-            Err(e) => Err(format!("failed to decode RSA SPKI: {e}")),
-        },
-        // id-ecPublicKey
-        "1.2.840.10045.2.1" => {
-            let curve_oid = spki
-                .algorithm
-                .parameters
-                .as_ref()
-                .and_then(|any| any.as_oid().ok())
-                .map(|oid| oid.to_id_string())
-                .ok_or_else(|| "EC public key SPKI is missing named curve OID".to_string())?;
-            match curve_oid.as_str() {
-                "1.2.840.10045.3.1.7" => Ok(CertKeyAlgorithm::P256),
-                "1.3.132.0.34" => Ok(CertKeyAlgorithm::P384),
-                "1.3.132.0.35" => Ok(CertKeyAlgorithm::P521),
-                other => Ok(CertKeyAlgorithm::Other(format!("EC({other})"))),
-            }
-        }
-        // id-Ed25519
-        "1.3.101.112" => Ok(CertKeyAlgorithm::Ed25519),
-        _ => Ok(CertKeyAlgorithm::Other(alg_oid)),
-    }
-}
-
-pub fn inspect_pem_certificates(pem_str: &str) -> Result<Vec<CertKeyAlgorithm>, String> {
-    let mut algs = Vec::new();
-    for item in x509_parser::pem::Pem::iter_from_buffer(pem_str.as_bytes()) {
-        let pem = item.map_err(|e| format!("malformed PEM block: {e}"))?;
-        if pem.label == "CERTIFICATE" {
-            algs.push(inspect_der_certificate_spki(&pem.contents)?);
-        }
-    }
-    if algs.is_empty() {
-        return Err("no CERTIFICATE PEM blocks found".to_string());
-    }
-    Ok(algs)
-}
+pub use minkgw_types::spki::{
+    CaBundleAudit, CertKeyAlgorithm, inspect_der_certificate_spki, inspect_pem_certificates,
+    inspect_spki_der,
+};
 
 /// Return a human-readable violation label if `rs` blocks key algorithm `alg`.
 pub fn rule_set_blocks_key(rs: &CanonicalRuleSet, alg: &CertKeyAlgorithm) -> Option<String> {
-    match alg {
-        CertKeyAlgorithm::P256 => rs
-            .blocked_key_algorithms
-            .iter()
-            .any(|a| a == "P-256")
-            .then(|| "P-256".to_string()),
-        CertKeyAlgorithm::P384 => rs
-            .blocked_key_algorithms
-            .iter()
-            .any(|a| a == "P-384")
-            .then(|| "P-384".to_string()),
-        CertKeyAlgorithm::P521 => rs
-            .blocked_key_algorithms
-            .iter()
-            .any(|a| a == "P-521")
-            .then(|| "P-521".to_string()),
-        CertKeyAlgorithm::Ed25519 => rs
-            .blocked_key_algorithms
-            .iter()
-            .any(|a| a == "Ed25519")
-            .then(|| "Ed25519".to_string()),
-        CertKeyAlgorithm::Rsa(bits) => {
-            if rs.blocked_key_algorithms.iter().any(|a| a == "RSA") {
-                Some(format!("RSA-{bits}"))
-            } else if rs.min_rsa_bits > 0 && *bits < rs.min_rsa_bits {
-                Some(format!("RSA-{bits} (< minRsaBits {})", rs.min_rsa_bits))
-            } else {
-                None
-            }
-        }
-        CertKeyAlgorithm::Other(_) => None,
-    }
+    minkgw_types::spki::rule_set_blocks_key(&rs.to_proto(), alg)
 }
 
 /// Check every certificate in `pem` (leaf + intermediates); returns the first
 /// blocked key algorithm label if any cert violates `rs`.
 pub fn first_blocked_cert_in_pem(pem: &str, rs: &CanonicalRuleSet) -> Option<String> {
-    let algs = inspect_pem_certificates(pem).ok()?;
-    for alg in &algs {
-        if let Some(reason) = rule_set_blocks_key(rs, alg) {
-            return Some(reason);
-        }
-    }
-    None
+    minkgw_types::spki::first_blocked_cert_in_pem(pem, &rs.to_proto())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CaBundleAudit {
-    pub total_certs: usize,
-    pub compliant_certs: usize,
-    pub blocked_algorithms: Vec<String>,
-}
-
+/// Audit every certificate in a PEM-encoded CA bundle against `rs`.
 pub fn audit_ca_bundle_pem(pem: &str, rs: &CanonicalRuleSet) -> Result<CaBundleAudit, String> {
-    let algs = inspect_pem_certificates(pem)?;
-    let mut compliant_certs = 0usize;
-    let mut blocked_algorithms = Vec::new();
-    for alg in &algs {
-        if let Some(blocked) = rule_set_blocks_key(rs, alg) {
-            if !blocked_algorithms.contains(&blocked) {
-                blocked_algorithms.push(blocked);
-            }
-        } else {
-            compliant_certs += 1;
-        }
-    }
-    Ok(CaBundleAudit {
-        total_certs: algs.len(),
-        compliant_certs,
-        blocked_algorithms,
-    })
+    minkgw_types::spki::audit_ca_bundle_pem(pem, &rs.to_proto())
 }
 
 // ---------------------------------------------------------------------------

@@ -27,6 +27,7 @@ http = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
+rustls-webpki = { version = "0.103", default-features = false, features = ["alloc", "aws-lc-rs", "std"] }
 x509-parser = { workspace = true }
 regex = { workspace = true }
 hashbrown = { workspace = true }
