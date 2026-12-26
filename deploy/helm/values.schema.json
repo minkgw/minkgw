@@ -6,6 +6,24 @@
     "controller": {
       "type": "object",
       "properties": {
+        "parametersRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "group": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "namespace": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          }
+        },
         "leaderSelector": {
           "type": "object",
           "additionalProperties": false,
@@ -226,6 +244,21 @@
               "type": "string"
             }
           }
+        }
+      }
+    },
+    "tlsPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "configMapName": {
+          "type": "string"
+        },
+        "yaml": {
+          "type": "string"
         }
       }
     }
