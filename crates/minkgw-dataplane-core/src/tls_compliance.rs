@@ -1,0 +1,1561 @@
+//! MIP-0002 Phase 3 dataplane TLS compliance telemetry, upfront `ClientHello`
+//! classification, failure attribution, rate-limited compliance logging, and
+//! linearizable stale-policy connection tracking.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::error::Error as StdError;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
+use minkgw_types::spki::CertKeyAlgorithm;
+use minkgw_types::tls_policy_schema::{DIGEST_DEFAULT, TLS1_3};
+use prometheus::IntGauge;
+use rustls::server::ClientHello;
+use rustls::{
+    CipherSuite, Error as TlsError, NamedGroup, PeerIncompatible, ProtocolVersion, SignatureScheme,
+};
+use tokio::time::Instant;
+
+use crate::metrics::{ProxyMetrics, TlsMetricsHandles};
+use crate::tls_policy::CompiledRuleSet;
+
+/// Structured compliance log target (MIP-0002 §4.2).
+pub const COMPLIANCE_LOG_TARGET: &str = "minkgw_dataplane::tls_compliance";
+
+/// Token-bucket burst size per `(direction, reason, algorithm)`.
+pub const LOG_BUCKET_BURST: u64 = 10;
+
+/// Token-bucket refill interval (1 token per second).
+pub const LOG_BUCKET_REFILL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// High bit marking a [`StalePolicyEpoch`] as superseded by a newer `enforce_policy_digest`.
+const STALE_BIT: u64 = 1 << 63;
+
+/// Maximum number of offered entries retained per `ClientHello` extension in [`ClientHelloSummary`].
+const MAX_SUMMARY_ITEMS: usize = 64;
+
+// ---------------------------------------------------------------------------
+// Bounded label enums
+// ---------------------------------------------------------------------------
+
+/// TLS connection direction for compliance metrics and logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TlsDirection {
+    Frontend,
+    Backend,
+}
+
+impl TlsDirection {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Frontend => "frontend",
+            Self::Backend => "backend",
+        }
+    }
+}
+
+/// Enforcement disposition for a recorded TLS policy violation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ComplianceAction {
+    Rejected,
+    Audited,
+}
+
+impl ComplianceAction {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rejected => "rejected",
+            Self::Audited => "audited",
+        }
+    }
+}
+
+/// Bounded reason label for `minkgw_tls_handshake_failures_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FailureReason {
+    KxGroup,
+    SignatureScheme,
+    TlsVersion,
+    CipherSuite,
+    ServerCertKey,
+    ClientCertKey,
+    BackendCertKey,
+    TrustAnchorKey,
+    NoClientCert,
+    PeerAlert,
+    Timeout,
+    Other,
+}
+
+impl FailureReason {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::KxGroup => "kx_group",
+            Self::SignatureScheme => "signature_scheme",
+            Self::TlsVersion => "tls_version",
+            Self::CipherSuite => "cipher_suite",
+            Self::ServerCertKey => "server_cert_key",
+            Self::ClientCertKey => "client_cert_key",
+            Self::BackendCertKey => "backend_cert_key",
+            Self::TrustAnchorKey => "trust_anchor_key",
+            Self::NoClientCert => "no_client_cert",
+            Self::PeerAlert => "peer_alert",
+            Self::Timeout => "timeout",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Bounded reason label for `minkgw_tls_policy_violations_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ViolationReason {
+    KxGroup,
+    SignatureScheme,
+    ServerCertKey,
+    ClientCertKey,
+    BackendCertKey,
+    TrustAnchorKey,
+    TlsVersion,
+    CipherSuite,
+}
+
+impl ViolationReason {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::KxGroup => "kx_group",
+            Self::SignatureScheme => "signature_scheme",
+            Self::ServerCertKey => "server_cert_key",
+            Self::ClientCertKey => "client_cert_key",
+            Self::BackendCertKey => "backend_cert_key",
+            Self::TrustAnchorKey => "trust_anchor_key",
+            Self::TlsVersion => "tls_version",
+            Self::CipherSuite => "cipher_suite",
+        }
+    }
+}
+
+/// Bounded role label for `minkgw_tls_noncompliant_certs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CertRole {
+    Listener,
+    BackendClient,
+    FrontendCa,
+    BackendCa,
+}
+
+impl CertRole {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Listener => "listener",
+            Self::BackendClient => "backend_client",
+            Self::FrontendCa => "frontend_ca",
+            Self::BackendCa => "backend_ca",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IANA & bounded algorithm label helpers
+// ---------------------------------------------------------------------------
+
+/// IANA protocol version label for Prometheus metrics and compliance logs.
+#[inline]
+pub fn protocol_version_label(version: ProtocolVersion) -> &'static str {
+    match version {
+        ProtocolVersion::TLSv1_3 => "TLSv1.3",
+        ProtocolVersion::TLSv1_2 => "TLSv1.2",
+        ProtocolVersion::TLSv1_1 => "TLSv1.1",
+        ProtocolVersion::TLSv1_0 => "TLSv1.0",
+        _ => "unknown",
+    }
+}
+
+/// Bounded IANA named group label for Prometheus metrics and compliance logs.
+#[inline]
+pub fn kx_group_label(group: NamedGroup) -> &'static str {
+    match group {
+        NamedGroup::X25519 => "X25519",
+        NamedGroup::secp256r1 => "secp256r1",
+        NamedGroup::secp384r1 => "secp384r1",
+        NamedGroup::secp521r1 => "secp521r1",
+        NamedGroup::X25519MLKEM768 => "X25519MLKEM768",
+        NamedGroup::MLKEM768 => "MLKEM768",
+        NamedGroup::MLKEM1024 => "MLKEM1024",
+        NamedGroup::FFDHE2048 => "ffdhe2048",
+        NamedGroup::FFDHE3072 => "ffdhe3072",
+        NamedGroup::FFDHE4096 => "ffdhe4096",
+        _ => "other",
+    }
+}
+
+/// Bounded IANA cipher suite label for Prometheus metrics and compliance logs.
+#[inline]
+pub fn cipher_suite_label(suite: CipherSuite) -> &'static str {
+    match suite {
+        CipherSuite::TLS13_AES_256_GCM_SHA384 => "TLS_AES_256_GCM_SHA384",
+        CipherSuite::TLS13_AES_128_GCM_SHA256 => "TLS_AES_128_GCM_SHA256",
+        CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => "TLS_CHACHA20_POLY1305_SHA256",
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 => {
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
+        }
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => {
+            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"
+        }
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 => {
+            "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"
+        }
+        CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => {
+            "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
+        }
+        CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 => {
+            "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+        }
+        CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => {
+            "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
+        }
+        _ => "other",
+    }
+}
+
+/// Bounded IANA signature scheme label for Prometheus metrics and compliance logs.
+#[inline]
+pub fn signature_scheme_label(scheme: SignatureScheme) -> &'static str {
+    match scheme {
+        SignatureScheme::ECDSA_NISTP256_SHA256 => "ecdsa_secp256r1_sha256",
+        SignatureScheme::ECDSA_NISTP384_SHA384 => "ecdsa_secp384r1_sha384",
+        SignatureScheme::ECDSA_NISTP521_SHA512 => "ecdsa_secp521r1_sha512",
+        SignatureScheme::RSA_PKCS1_SHA256 => "rsa_pkcs1_sha256",
+        SignatureScheme::RSA_PKCS1_SHA384 => "rsa_pkcs1_sha384",
+        SignatureScheme::RSA_PKCS1_SHA512 => "rsa_pkcs1_sha512",
+        SignatureScheme::RSA_PSS_SHA256 => "rsa_pss_rsae_sha256",
+        SignatureScheme::RSA_PSS_SHA384 => "rsa_pss_rsae_sha384",
+        SignatureScheme::RSA_PSS_SHA512 => "rsa_pss_rsae_sha512",
+        SignatureScheme::ED25519 => "ed25519",
+        SignatureScheme::ED448 => "ed448",
+        _ => "other",
+    }
+}
+
+/// Strictly bounded algorithm label for certificate key violations and gauges.
+#[inline]
+pub fn algorithm_label(alg: &CertKeyAlgorithm) -> &'static str {
+    match alg {
+        CertKeyAlgorithm::P256 => "p256",
+        CertKeyAlgorithm::P384 => "p384",
+        CertKeyAlgorithm::P521 => "p521",
+        CertKeyAlgorithm::Ed25519 => "ed25519",
+        CertKeyAlgorithm::Rsa(bits) => match *bits {
+            0..=2047 => "rsa_lt2048",
+            2048 => "rsa2048",
+            2049..=3071 => "rsa_lt3072",
+            3072 => "rsa3072",
+            3073..=4095 => "rsa_lt4096",
+            4096 => "rsa4096",
+            _ => "rsa_gt4096",
+        },
+        CertKeyAlgorithm::Other(_) => "other",
+    }
+}
+
+#[inline]
+fn is_tls13_suite(suite: CipherSuite) -> bool {
+    matches!(
+        suite,
+        CipherSuite::TLS13_AES_128_GCM_SHA256
+            | CipherSuite::TLS13_AES_256_GCM_SHA384
+            | CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+            | CipherSuite::TLS13_AES_128_CCM_SHA256
+            | CipherSuite::TLS13_AES_128_CCM_8_SHA256
+    )
+}
+
+/// Extract `(serial_hex, subject_cn)` from a DER-encoded X.509 certificate for
+/// compliance logs without invoking `webpki`.
+pub(crate) fn extract_cert_log_metadata(cert_der: &[u8]) -> (Option<String>, Option<String>) {
+    let Ok(([], cert)) = x509_parser::parse_x509_certificate(cert_der) else {
+        return (None, None);
+    };
+    let serial = Some(cert.tbs_certificate.raw_serial_as_string());
+    let cn = cert
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|attr| attr.as_str().ok())
+        .map(str::to_string);
+    (serial, cn)
+}
+
+// ---------------------------------------------------------------------------
+// Upfront ClientHello classification & audit evaluation
+// ---------------------------------------------------------------------------
+
+/// Bounded snapshot of a peer's TLS `ClientHello` captured before the handshake
+/// executes so compliance auditing and failure attribution remain accurate even
+/// if `rustls` drops the buffered hello on error.
+///
+/// `rustls 0.23` exposes no `supported_versions()` accessor on `ClientHello`, so
+/// `offers_tls13` is inferred from the presence of any TLS 1.3 cipher suite in
+/// `cipher_suites()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientHelloSummary {
+    pub sni: Option<String>,
+    pub named_groups: Vec<NamedGroup>,
+    pub signature_schemes: Vec<SignatureScheme>,
+    pub cipher_suites: Vec<CipherSuite>,
+    pub has_named_groups_ext: bool,
+    pub offers_tls13: bool,
+}
+
+impl ClientHelloSummary {
+    /// Construct a summary directly from offered protocol slices (useful for unit tests).
+    pub fn from_offered(
+        sni: Option<String>,
+        named_groups: Option<&[NamedGroup]>,
+        signature_schemes: &[SignatureScheme],
+        cipher_suites: &[CipherSuite],
+    ) -> Self {
+        let offers_tls13 = cipher_suites.iter().copied().any(is_tls13_suite);
+        let has_named_groups_ext = named_groups.is_some();
+        let groups = named_groups
+            .map(|g| {
+                g.iter()
+                    .copied()
+                    .take(MAX_SUMMARY_ITEMS)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Self {
+            sni,
+            named_groups: groups,
+            signature_schemes: signature_schemes
+                .iter()
+                .copied()
+                .take(MAX_SUMMARY_ITEMS)
+                .collect(),
+            cipher_suites: cipher_suites
+                .iter()
+                .copied()
+                .take(MAX_SUMMARY_ITEMS)
+                .collect(),
+            has_named_groups_ext,
+            offers_tls13,
+        }
+    }
+}
+
+/// Capture a bounded [`ClientHelloSummary`] from a `rustls::server::ClientHello`.
+pub fn classify_client_hello(client_hello: &ClientHello<'_>) -> ClientHelloSummary {
+    ClientHelloSummary::from_offered(
+        client_hello.server_name().map(str::to_string),
+        client_hello.named_groups(),
+        client_hello.signature_schemes(),
+        client_hello.cipher_suites(),
+    )
+}
+
+fn rule_set_allows_group(rs: &CompiledRuleSet, group: NamedGroup) -> bool {
+    rs.provider.kx_groups.iter().any(|g| g.name() == group)
+}
+
+fn rule_set_allows_cipher_suite(rs: &CompiledRuleSet, suite: CipherSuite) -> bool {
+    rs.provider.cipher_suites.iter().any(|s| s.suite() == suite)
+}
+
+/// Evaluate a [`ClientHelloSummary`] against an **effective `enforce ∩ audit`**
+/// [`CompiledRuleSet`].
+///
+/// Records a violation for a dimension **only when the offered set contains zero
+/// allowed members**: e.g. `[secp256r1, X25519]` is NOT flagged when `X25519` is
+/// permitted, while `secp256r1`-only IS flagged, and `[X25519, secp256r1]` IS
+/// flagged when `enforce` blocks `P-256` and `audit` blocks `X25519`.
+pub fn evaluate_client_hello_audit(
+    summary: &ClientHelloSummary,
+    audit_rule_set: &CompiledRuleSet,
+) -> Vec<(ViolationReason, &'static str)> {
+    let mut violations = Vec::new();
+
+    if audit_rule_set.rule_set.min_tls_version == TLS1_3 && !summary.offers_tls13 {
+        violations.push((ViolationReason::TlsVersion, "TLSv1.2"));
+    }
+
+    if summary.has_named_groups_ext
+        && !summary.named_groups.is_empty()
+        && !summary
+            .named_groups
+            .iter()
+            .copied()
+            .any(|g| rule_set_allows_group(audit_rule_set, g))
+    {
+        let label = summary
+            .named_groups
+            .iter()
+            .copied()
+            .find(|g| kx_group_label(*g) != "other")
+            .map(kx_group_label)
+            .unwrap_or("other");
+        violations.push((ViolationReason::KxGroup, label));
+    }
+
+    if !summary.signature_schemes.is_empty()
+        && !summary
+            .signature_schemes
+            .iter()
+            .copied()
+            .any(|s| audit_rule_set.allows_scheme(s))
+    {
+        let label = summary
+            .signature_schemes
+            .iter()
+            .copied()
+            .find(|s| signature_scheme_label(*s) != "other")
+            .map(signature_scheme_label)
+            .unwrap_or("other");
+        violations.push((ViolationReason::SignatureScheme, label));
+    }
+
+    if !summary.cipher_suites.is_empty()
+        && !summary
+            .cipher_suites
+            .iter()
+            .copied()
+            .any(|c| rule_set_allows_cipher_suite(audit_rule_set, c))
+    {
+        let label = summary
+            .cipher_suites
+            .iter()
+            .copied()
+            .find(|c| cipher_suite_label(*c) != "other")
+            .map(cipher_suite_label)
+            .unwrap_or("other");
+        violations.push((ViolationReason::CipherSuite, label));
+    }
+
+    violations
+}
+
+// ---------------------------------------------------------------------------
+// Frontend handshake error attribution
+// ---------------------------------------------------------------------------
+
+fn attribute_peer_incompatible(
+    incompat: &PeerIncompatible,
+    summary: Option<&ClientHelloSummary>,
+    enforce: Option<&CompiledRuleSet>,
+) -> FailureReason {
+    // Prefer TLS version mismatch when `enforce` requires TLS 1.3 and the client
+    // offered no TLS 1.3 suites (rustls often surfaces this as NoCipherSuitesInCommon).
+    if let (Some(summary), Some(enforce)) = (summary, enforce)
+        && enforce.rule_set.min_tls_version == TLS1_3
+        && !summary.offers_tls13
+    {
+        return FailureReason::TlsVersion;
+    }
+
+    match incompat {
+        PeerIncompatible::NoKxGroupsInCommon
+        | PeerIncompatible::NamedGroupsExtensionRequired
+        | PeerIncompatible::KeyShareExtensionRequired => FailureReason::KxGroup,
+        PeerIncompatible::NoSignatureSchemesInCommon
+        | PeerIncompatible::NoCertificateRequestSignatureSchemesInCommon
+        | PeerIncompatible::SignatureAlgorithmsExtensionRequired => FailureReason::SignatureScheme,
+        PeerIncompatible::NoCipherSuitesInCommon => FailureReason::CipherSuite,
+        PeerIncompatible::Tls12NotOffered
+        | PeerIncompatible::Tls12NotOfferedOrEnabled
+        | PeerIncompatible::Tls13RequiredForQuic
+        | PeerIncompatible::ServerDoesNotSupportTls12Or13
+        | PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig
+        | PeerIncompatible::SupportedVersionsExtensionRequired => FailureReason::TlsVersion,
+        _ => {
+            if let (Some(summary), Some(enforce)) = (summary, enforce) {
+                if summary.has_named_groups_ext
+                    && !summary.named_groups.is_empty()
+                    && !summary
+                        .named_groups
+                        .iter()
+                        .copied()
+                        .any(|g| rule_set_allows_group(enforce, g))
+                {
+                    return FailureReason::KxGroup;
+                }
+                if !summary.signature_schemes.is_empty()
+                    && !summary
+                        .signature_schemes
+                        .iter()
+                        .copied()
+                        .any(|s| enforce.allows_scheme(s))
+                {
+                    return FailureReason::SignatureScheme;
+                }
+                if !summary.cipher_suites.is_empty()
+                    && !summary
+                        .cipher_suites
+                        .iter()
+                        .copied()
+                        .any(|c| rule_set_allows_cipher_suite(enforce, c))
+                {
+                    return FailureReason::CipherSuite;
+                }
+            }
+            FailureReason::Other
+        }
+    }
+}
+
+/// Attribute a frontend TLS handshake failure to a bounded [`FailureReason`].
+pub fn attribute_frontend_handshake_error(
+    err: &(dyn StdError + 'static),
+    summary: Option<&ClientHelloSummary>,
+    enforce: Option<&CompiledRuleSet>,
+    sni_blocked: bool,
+) -> FailureReason {
+    if sni_blocked {
+        return FailureReason::ServerCertKey;
+    }
+
+    let mut current: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(e) = current {
+        if e.downcast_ref::<tokio::time::error::Elapsed>().is_some() {
+            return FailureReason::Timeout;
+        }
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::TimedOut {
+                return FailureReason::Timeout;
+            }
+            if let Some(inner) = io_err.get_ref() {
+                if let Some(tls_err) = inner.downcast_ref::<TlsError>() {
+                    return attribute_tls_error(tls_err, summary, enforce);
+                }
+                if inner
+                    .downcast_ref::<tokio::time::error::Elapsed>()
+                    .is_some()
+                {
+                    return FailureReason::Timeout;
+                }
+            }
+        }
+        if let Some(tls_err) = e.downcast_ref::<TlsError>() {
+            return attribute_tls_error(tls_err, summary, enforce);
+        }
+        current = e.source();
+    }
+
+    FailureReason::Other
+}
+
+fn attribute_tls_error(
+    tls_err: &TlsError,
+    summary: Option<&ClientHelloSummary>,
+    enforce: Option<&CompiledRuleSet>,
+) -> FailureReason {
+    match tls_err {
+        TlsError::NoCertificatesPresented => FailureReason::NoClientCert,
+        TlsError::AlertReceived(_) => FailureReason::PeerAlert,
+        TlsError::General(_) => FailureReason::ServerCertKey,
+        TlsError::PeerIncompatible(incompat) => {
+            attribute_peer_incompatible(incompat, summary, enforce)
+        }
+        _ => FailureReason::Other,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Structured compliance logging (token bucket clocked by tokio::time::Instant)
+// ---------------------------------------------------------------------------
+
+/// Structured payload emitted at `WARN` to target `minkgw_dataplane::tls_compliance`.
+/// Never contains private keys, PEM material, or request payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComplianceEvent {
+    pub direction: TlsDirection,
+    pub action: ComplianceAction,
+    pub reason: ViolationReason,
+    pub algorithm: &'static str,
+    pub listener_port: Option<u16>,
+    pub backend_service: Option<String>,
+    pub backend_port: Option<u16>,
+    pub sni: Option<String>,
+    pub peer_ip: Option<IpAddr>,
+    pub tls_version: Option<&'static str>,
+    pub kx_group: Option<&'static str>,
+    pub signature_scheme: Option<&'static str>,
+    pub cert_serial: Option<String>,
+    pub cert_subject_cn: Option<String>,
+}
+
+impl ComplianceEvent {
+    /// Construct a compliance event with all optional contextual fields unset.
+    pub fn new(
+        direction: TlsDirection,
+        action: ComplianceAction,
+        reason: ViolationReason,
+        algorithm: &'static str,
+    ) -> Self {
+        Self {
+            direction,
+            action,
+            reason,
+            algorithm,
+            listener_port: None,
+            backend_service: None,
+            backend_port: None,
+            sni: None,
+            peer_ip: None,
+            tls_version: None,
+            kx_group: None,
+            signature_scheme: None,
+            cert_serial: None,
+            cert_subject_cn: None,
+        }
+    }
+}
+
+/// Result of submitting a [`ComplianceEvent`] to [`ComplianceLogger`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogDecision {
+    /// The event was emitted at `WARN`, reporting `suppressed` previously dropped events.
+    Emitted { suppressed: u64 },
+    /// The event was suppressed by the token bucket; `suppressed_total` events are pending summary.
+    Suppressed { suppressed_total: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct BucketKey {
+    direction: TlsDirection,
+    reason: ViolationReason,
+    algorithm: &'static str,
+}
+
+#[derive(Debug)]
+struct TokenBucket {
+    tokens: u64,
+    last_refill: Instant,
+    suppressed: u64,
+}
+
+impl TokenBucket {
+    fn new(now: Instant, burst: u64) -> Self {
+        Self {
+            tokens: burst,
+            last_refill: now,
+            suppressed: 0,
+        }
+    }
+
+    fn refill(&mut self, now: Instant, burst: u64, refill_interval: Duration) {
+        if now <= self.last_refill || refill_interval.is_zero() {
+            return;
+        }
+        let elapsed_nanos = now.duration_since(self.last_refill).as_nanos();
+        let interval_nanos = refill_interval.as_nanos();
+        let gained = elapsed_nanos / interval_nanos;
+        if gained > 0 {
+            let gained_u64 = u64::try_from(gained).unwrap_or(u64::MAX);
+            self.tokens = self.tokens.saturating_add(gained_u64).min(burst);
+            let consumed_nanos = gained.saturating_mul(interval_nanos);
+            let advance = Duration::from_nanos(u64::try_from(consumed_nanos).unwrap_or(u64::MAX));
+            self.last_refill += advance;
+        }
+    }
+}
+
+/// Per-`(direction, reason, algorithm)` token-bucket rate limiter clocked
+/// strictly by `tokio::time::Instant` so paused-clock tests are deterministic.
+pub struct ComplianceLogger {
+    burst: u64,
+    refill_interval: Duration,
+    buckets: Mutex<HashMap<BucketKey, TokenBucket>>,
+}
+
+impl Default for ComplianceLogger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ComplianceLogger {
+    /// Create a logger with MIP-0002 default rate limiting (burst 10, refill 1/s).
+    pub fn new() -> Self {
+        Self::with_rate(LOG_BUCKET_BURST, LOG_BUCKET_REFILL_INTERVAL)
+    }
+
+    /// Create a logger with custom burst and refill interval.
+    pub fn with_rate(burst: u64, refill_interval: Duration) -> Self {
+        Self {
+            burst: burst.max(1),
+            refill_interval,
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Evaluate the rate limiter and emit a structured `WARN` log line to
+    /// `minkgw_dataplane::tls_compliance` when a token is available.
+    pub fn log(&self, event: &ComplianceEvent) -> LogDecision {
+        let now = Instant::now();
+        let key = BucketKey {
+            direction: event.direction,
+            reason: event.reason,
+            algorithm: event.algorithm,
+        };
+
+        let decision = {
+            let mut buckets = self
+                .buckets
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let bucket = buckets
+                .entry(key)
+                .or_insert_with(|| TokenBucket::new(now, self.burst));
+            bucket.refill(now, self.burst, self.refill_interval);
+            if bucket.tokens > 0 {
+                bucket.tokens -= 1;
+                let suppressed = std::mem::take(&mut bucket.suppressed);
+                LogDecision::Emitted { suppressed }
+            } else {
+                bucket.suppressed = bucket.suppressed.saturating_add(1);
+                LogDecision::Suppressed {
+                    suppressed_total: bucket.suppressed,
+                }
+            }
+        };
+
+        if let LogDecision::Emitted { suppressed } = decision {
+            log::warn!(
+                target: COMPLIANCE_LOG_TARGET,
+                "direction={} action={} reason={} algorithm={} suppressed={} listener_port={} backend_service={} backend_port={} sni={} peer_ip={} tls_version={} kx_group={} signature_scheme={} cert_serial={} cert_subject_cn={}",
+                event.direction.as_str(),
+                event.action.as_str(),
+                event.reason.as_str(),
+                event.algorithm,
+                suppressed,
+                event.listener_port.map(|p| p.to_string()).unwrap_or_default(),
+                event.backend_service.as_deref().unwrap_or(""),
+                event.backend_port.map(|p| p.to_string()).unwrap_or_default(),
+                event.sni.as_deref().unwrap_or(""),
+                event.peer_ip.map(|ip| ip.to_string()).unwrap_or_default(),
+                event.tls_version.unwrap_or(""),
+                event.kx_group.unwrap_or(""),
+                event.signature_scheme.unwrap_or(""),
+                event.cert_serial.as_deref().unwrap_or(""),
+                event.cert_subject_cn.as_deref().unwrap_or(""),
+            );
+        }
+
+        decision
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linearizable packed-atomic stale policy tracker
+// ---------------------------------------------------------------------------
+
+/// Single `enforce_policy_digest` generation using a packed `AtomicU64`
+/// (`STALE_BIT | live_count`).
+///
+/// The hot path (active non-stale epoch) performs only one atomic add on accept
+/// and one atomic sub on drop — zero locks and zero gauge updates. Once
+/// superseded by [`StalePolicyEpoch::mark_stale`], the cold-path `stale_mu`
+/// serializes gauge publishing with stale `inc`/`dec` updates so the exported
+/// Prometheus gauge never transiently dips below `0`.
+pub struct StalePolicyEpoch {
+    packed: AtomicU64,
+    gauge: IntGauge,
+    stale_mu: Mutex<()>,
+}
+
+impl StalePolicyEpoch {
+    /// Create a fresh active epoch bound to `gauge`.
+    pub fn new(gauge: IntGauge) -> Self {
+        Self {
+            packed: AtomicU64::new(0),
+            gauge,
+            stale_mu: Mutex::new(()),
+        }
+    }
+
+    /// Register one live connection on this epoch and return an RAII guard that
+    /// decrements it on drop.
+    pub fn acquire(self: &Arc<Self>) -> StalePolicyGuard {
+        let prev = self.packed.fetch_add(1, Ordering::AcqRel);
+        if (prev & STALE_BIT) != 0 {
+            let _guard = self
+                .stale_mu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.gauge.inc();
+        }
+        StalePolicyGuard {
+            epoch: Arc::clone(self),
+        }
+    }
+
+    /// Idempotently mark this epoch stale and add all currently active
+    /// connections to the Prometheus stale-policy gauge.
+    pub fn mark_stale(&self) {
+        let _guard = self
+            .stale_mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev = self.packed.fetch_or(STALE_BIT, Ordering::AcqRel);
+        if (prev & STALE_BIT) == 0 {
+            let live = i64::try_from(prev & !STALE_BIT).unwrap_or(i64::MAX);
+            if live > 0 {
+                self.gauge.add(live);
+            }
+        }
+    }
+}
+
+/// RAII guard tracking a single live TLS connection against its accept/connect
+/// [`StalePolicyEpoch`].
+pub struct StalePolicyGuard {
+    epoch: Arc<StalePolicyEpoch>,
+}
+
+impl Drop for StalePolicyGuard {
+    fn drop(&mut self) {
+        let prev = self.epoch.packed.fetch_sub(1, Ordering::AcqRel);
+        if (prev & STALE_BIT) != 0 {
+            let _guard = self
+                .epoch
+                .stale_mu
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.epoch.gauge.dec();
+        }
+    }
+}
+
+struct DirectionEpochState {
+    digest: String,
+    epoch: Arc<StalePolicyEpoch>,
+}
+
+struct DirectionTracker {
+    state: ArcSwap<DirectionEpochState>,
+    swap_mu: Mutex<()>,
+    gauge: IntGauge,
+}
+
+impl DirectionTracker {
+    fn new(gauge: IntGauge) -> Self {
+        let initial = Arc::new(DirectionEpochState {
+            digest: DIGEST_DEFAULT.to_string(),
+            epoch: Arc::new(StalePolicyEpoch::new(gauge.clone())),
+        });
+        Self {
+            state: ArcSwap::from(initial),
+            swap_mu: Mutex::new(()),
+            gauge,
+        }
+    }
+
+    fn track(&self) -> StalePolicyGuard {
+        let state = self.state.load();
+        state.epoch.acquire()
+    }
+
+    fn on_swap(&self, new_digest: &str) {
+        if self.state.load().digest == new_digest {
+            return;
+        }
+        let _guard = self
+            .swap_mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let old = self.state.load_full();
+        if old.digest == new_digest {
+            return;
+        }
+        let next = Arc::new(DirectionEpochState {
+            digest: new_digest.to_string(),
+            epoch: Arc::new(StalePolicyEpoch::new(self.gauge.clone())),
+        });
+        self.state.store(next);
+        old.epoch.mark_stale();
+    }
+}
+
+/// Tracks live TLS connections accepted or dialed under superseded
+/// `enforce_policy_digest` generations for both `frontend` and `backend`.
+pub struct StalePolicyTracker {
+    frontend: DirectionTracker,
+    backend: DirectionTracker,
+}
+
+impl StalePolicyTracker {
+    /// Construct a tracker bound to pre-resolved `stale_frontend` / `stale_backend` gauges.
+    pub fn new(handles: &TlsMetricsHandles) -> Self {
+        Self {
+            frontend: DirectionTracker::new(handles.stale_frontend.clone()),
+            backend: DirectionTracker::new(handles.stale_backend.clone()),
+        }
+    }
+
+    /// Rotate the active epoch for `direction` when `new_enforce_digest` changes.
+    /// Idempotent when `new_enforce_digest` matches the current digest.
+    pub fn on_enforce_policy_swap(&self, direction: TlsDirection, new_enforce_digest: &str) {
+        match direction {
+            TlsDirection::Frontend => self.frontend.on_swap(new_enforce_digest),
+            TlsDirection::Backend => self.backend.on_swap(new_enforce_digest),
+        }
+    }
+
+    /// Acquire a live-connection guard stamped with the current epoch for `direction`.
+    pub fn track_connection(&self, direction: TlsDirection) -> StalePolicyGuard {
+        match direction {
+            TlsDirection::Frontend => self.frontend.track(),
+            TlsDirection::Backend => self.backend.track(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified compliance recorder
+// ---------------------------------------------------------------------------
+
+/// Bundles pre-resolved [`TlsMetricsHandles`], a rate-limited [`ComplianceLogger`],
+/// and a [`StalePolicyTracker`] for one dataplane instance or isolated test fixture.
+pub struct TlsComplianceRecorder {
+    handles: TlsMetricsHandles,
+    logger: ComplianceLogger,
+    stale_tracker: StalePolicyTracker,
+    applied_policy: Mutex<Option<(String, String)>>,
+    active_noncompliant_labels: Mutex<BTreeSet<(CertRole, String)>>,
+}
+
+impl TlsComplianceRecorder {
+    /// Create a recorder registered against `metrics`.
+    pub fn new(metrics: &ProxyMetrics) -> Self {
+        Self::from_handles(TlsMetricsHandles::from_metrics(metrics))
+    }
+
+    /// Create a recorder from pre-resolved [`TlsMetricsHandles`].
+    pub fn from_handles(handles: TlsMetricsHandles) -> Self {
+        let stale_tracker = StalePolicyTracker::new(&handles);
+        Self {
+            handles,
+            logger: ComplianceLogger::new(),
+            stale_tracker,
+            applied_policy: Mutex::new(None),
+            active_noncompliant_labels: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    pub fn handles(&self) -> &TlsMetricsHandles {
+        &self.handles
+    }
+
+    pub fn logger(&self) -> &ComplianceLogger {
+        &self.logger
+    }
+
+    pub fn stale_tracker(&self) -> &StalePolicyTracker {
+        &self.stale_tracker
+    }
+
+    /// Record a **successful** TLS handshake using IANA labels.
+    pub fn record_handshake_success(
+        &self,
+        direction: TlsDirection,
+        protocol_version: ProtocolVersion,
+        kx_group: NamedGroup,
+        cipher_suite: CipherSuite,
+    ) {
+        let dir = direction.as_str();
+        self.handles
+            .handshake_counter(
+                dir,
+                protocol_version_label(protocol_version),
+                kx_group_label(kx_group),
+            )
+            .inc();
+        self.handles
+            .cipher_suite_counter(dir, cipher_suite_label(cipher_suite))
+            .inc();
+    }
+
+    /// Record a **failed** TLS handshake under its bounded [`FailureReason`].
+    pub fn record_handshake_failure(&self, direction: TlsDirection, reason: FailureReason) {
+        self.handles
+            .failure_counter(direction.as_str(), reason.as_str())
+            .inc();
+    }
+
+    /// Unconditionally increment `minkgw_tls_policy_violations_total` and submit
+    /// `event` to the token-bucket rate-limited compliance logger.
+    pub fn record_violation(&self, event: &ComplianceEvent) -> LogDecision {
+        self.handles
+            .violation_counter(
+                event.direction.as_str(),
+                event.action.as_str(),
+                event.reason.as_str(),
+                event.algorithm,
+            )
+            .inc();
+        self.logger.log(event)
+    }
+
+    /// Set `minkgw_tls_policy_applied_info{enforce_digest, audit_digest} = 1` and
+    /// remove the previous `(enforce_digest, audit_digest)` label set so stale
+    /// policy series never accumulate. Idempotent when unchanged.
+    pub fn set_applied_policy(&self, enforce_digest: &str, audit_digest: &str) {
+        let mut current = self
+            .applied_policy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((old_e, old_a)) = current.as_ref()
+            && old_e == enforce_digest
+            && old_a == audit_digest
+        {
+            return;
+        }
+        self.handles
+            .policy_applied_info
+            .with_label_values(&[enforce_digest, audit_digest])
+            .set(1);
+        if let Some((old_e, old_a)) =
+            current.replace((enforce_digest.to_string(), audit_digest.to_string()))
+        {
+            let _ = self
+                .handles
+                .policy_applied_info
+                .remove_label_values(&[old_e.as_str(), old_a.as_str()]);
+        }
+    }
+
+    /// Reconcile `minkgw_tls_noncompliant_certs`, updating current counts and
+    /// removing any `(role, algorithm)` label sets no longer present.
+    pub fn set_noncompliant_certs(&self, counts: &BTreeMap<(CertRole, String), i64>) {
+        let mut active = self
+            .active_noncompliant_labels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for ((role, alg), &count) in counts {
+            self.handles
+                .noncompliant_certs
+                .with_label_values(&[role.as_str(), alg.as_str()])
+                .set(count);
+        }
+        for (old_role, old_alg) in active.iter() {
+            if !counts.contains_key(&(*old_role, old_alg.clone())) {
+                let _ = self
+                    .handles
+                    .noncompliant_certs
+                    .remove_label_values(&[old_role.as_str(), old_alg.as_str()]);
+            }
+        }
+        *active = counts.keys().cloned().collect();
+    }
+
+    /// Rotate the stale-policy epoch for `direction` when `new_enforce_digest` changes.
+    pub fn on_enforce_policy_swap(&self, direction: TlsDirection, new_enforce_digest: &str) {
+        self.stale_tracker
+            .on_enforce_policy_swap(direction, new_enforce_digest);
+    }
+
+    /// Stamp a live TLS connection against the current enforce-policy epoch.
+    pub fn track_connection(&self, direction: TlsDirection) -> StalePolicyGuard {
+        self.stale_tracker.track_connection(direction)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use minkgw_types::TlsCryptoRuleSet;
+    use rustls::AlertDescription;
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    fn build_client_hello_record(
+        sni: &str,
+        cipher_suites: &[u16],
+        groups: &[u16],
+        sig_schemes: &[u16],
+        include_supported_versions_tls13: bool,
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        // legacy_version = TLS 1.2
+        body.extend_from_slice(&[0x03, 0x03]);
+        // random (32 bytes)
+        body.extend_from_slice(&[0x42; 32]);
+        // session_id length = 0
+        body.push(0x00);
+        // cipher_suites
+        let cs_len = (cipher_suites.len() * 2) as u16;
+        body.extend_from_slice(&cs_len.to_be_bytes());
+        for cs in cipher_suites {
+            body.extend_from_slice(&cs.to_be_bytes());
+        }
+        // compression_methods = [null]
+        body.extend_from_slice(&[0x01, 0x00]);
+
+        let mut exts = Vec::new();
+        // server_name
+        if !sni.is_empty() {
+            let sni_bytes = sni.as_bytes();
+            let list_len = (3 + sni_bytes.len()) as u16;
+            let ext_len = list_len + 2;
+            exts.extend_from_slice(&[0x00, 0x00]);
+            exts.extend_from_slice(&ext_len.to_be_bytes());
+            exts.extend_from_slice(&list_len.to_be_bytes());
+            exts.push(0x00);
+            exts.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
+            exts.extend_from_slice(sni_bytes);
+        }
+        // supported_groups
+        if !groups.is_empty() {
+            let list_len = (groups.len() * 2) as u16;
+            let ext_len = list_len + 2;
+            exts.extend_from_slice(&[0x00, 0x0a]);
+            exts.extend_from_slice(&ext_len.to_be_bytes());
+            exts.extend_from_slice(&list_len.to_be_bytes());
+            for g in groups {
+                exts.extend_from_slice(&g.to_be_bytes());
+            }
+        }
+        // signature_algorithms
+        if !sig_schemes.is_empty() {
+            let list_len = (sig_schemes.len() * 2) as u16;
+            let ext_len = list_len + 2;
+            exts.extend_from_slice(&[0x00, 0x0d]);
+            exts.extend_from_slice(&ext_len.to_be_bytes());
+            exts.extend_from_slice(&list_len.to_be_bytes());
+            for s in sig_schemes {
+                exts.extend_from_slice(&s.to_be_bytes());
+            }
+        }
+        // supported_versions
+        if include_supported_versions_tls13 {
+            exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03]);
+        }
+
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        let mut hs = Vec::with_capacity(4 + body.len());
+        hs.push(0x01); // ClientHello
+        let b_len = body.len() as u32;
+        hs.push(((b_len >> 16) & 0xff) as u8);
+        hs.push(((b_len >> 8) & 0xff) as u8);
+        hs.push((b_len & 0xff) as u8);
+        hs.extend_from_slice(&body);
+
+        let mut record = Vec::with_capacity(5 + hs.len());
+        record.extend_from_slice(&[0x16, 0x03, 0x01]);
+        record.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        record.extend_from_slice(&hs);
+        record
+    }
+
+    #[test]
+    fn classify_client_hello_parses_real_wire_record() {
+        let wire = build_client_hello_record(
+            "api.example.com",
+            &[0x1302, 0xc02c],
+            &[0x0017, 0x001d],
+            &[0x0503, 0x0805],
+            true,
+        );
+        let mut acceptor = rustls::server::Acceptor::default();
+        acceptor.read_tls(&mut wire.as_slice()).unwrap();
+        let accepted = acceptor.accept().unwrap().unwrap();
+        let summary = classify_client_hello(&accepted.client_hello());
+
+        assert_eq!(summary.sni.as_deref(), Some("api.example.com"));
+        assert_eq!(
+            summary.named_groups,
+            vec![NamedGroup::secp256r1, NamedGroup::X25519]
+        );
+        assert_eq!(
+            summary.signature_schemes,
+            vec![
+                SignatureScheme::ECDSA_NISTP384_SHA384,
+                SignatureScheme::RSA_PSS_SHA384,
+            ]
+        );
+        assert!(summary.has_named_groups_ext);
+        assert!(summary.offers_tls13);
+
+        // TLS 1.2-only hello inferred from cipher suites.
+        let tls12_wire =
+            build_client_hello_record("legacy.example.com", &[0xc02c], &[0x0017], &[0x0403], false);
+        let mut acceptor12 = rustls::server::Acceptor::default();
+        acceptor12.read_tls(&mut tls12_wire.as_slice()).unwrap();
+        let accepted12 = acceptor12.accept().unwrap().unwrap();
+        let summary12 = classify_client_hello(&accepted12.client_hello());
+        assert!(!summary12.offers_tls13);
+    }
+
+    #[test]
+    fn audit_client_hello_zero_allowed_semantics_and_intersection() {
+        // Policy blocking P-256 only.
+        let block_p256 = CompiledRuleSet::compile(&TlsCryptoRuleSet {
+            blocked_key_algorithms: vec!["P-256".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+
+        // [secp256r1, X25519] must NOT be flagged when X25519 is allowed.
+        let mixed = ClientHelloSummary::from_offered(
+            None,
+            Some(&[NamedGroup::secp256r1, NamedGroup::X25519]),
+            &[
+                SignatureScheme::ECDSA_NISTP256_SHA256,
+                SignatureScheme::ECDSA_NISTP384_SHA384,
+            ],
+            &[CipherSuite::TLS13_AES_256_GCM_SHA384],
+        );
+        assert!(evaluate_client_hello_audit(&mixed, &block_p256).is_empty());
+
+        // secp256r1-only IS flagged.
+        let p256_only = ClientHelloSummary::from_offered(
+            None,
+            Some(&[NamedGroup::secp256r1]),
+            &[SignatureScheme::ECDSA_NISTP256_SHA256],
+            &[CipherSuite::TLS13_AES_256_GCM_SHA384],
+        );
+        let v = evaluate_client_hello_audit(&p256_only, &block_p256);
+        assert_eq!(
+            v,
+            vec![
+                (ViolationReason::KxGroup, "secp256r1"),
+                (ViolationReason::SignatureScheme, "ecdsa_secp256r1_sha256"),
+            ]
+        );
+
+        // enforce: ["P-256"] + audit: ["X25519"] -> effective intersection blocks both!
+        let enforce = TlsCryptoRuleSet {
+            blocked_key_algorithms: vec!["P-256".to_string()],
+            ..Default::default()
+        };
+        let audit = TlsCryptoRuleSet {
+            blocked_key_algorithms: vec!["X25519".to_string()],
+            ..Default::default()
+        };
+        let effective = crate::tls_policy::intersect_rule_sets(&enforce, &audit).unwrap();
+        let compiled_effective = CompiledRuleSet::compile(&effective).unwrap();
+
+        let x25519_and_p256 = ClientHelloSummary::from_offered(
+            None,
+            Some(&[NamedGroup::X25519, NamedGroup::secp256r1]),
+            &[SignatureScheme::ECDSA_NISTP384_SHA384],
+            &[CipherSuite::TLS13_AES_256_GCM_SHA384],
+        );
+        let v = evaluate_client_hello_audit(&x25519_and_p256, &compiled_effective);
+        assert_eq!(v, vec![(ViolationReason::KxGroup, "X25519")]);
+
+        // TLS 1.3 requirement flags TLS 1.2-only hello.
+        let tls13 = CompiledRuleSet::compile(&TlsCryptoRuleSet {
+            min_tls_version: "TLS1_3".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let tls12_only = ClientHelloSummary::from_offered(
+            None,
+            Some(&[NamedGroup::X25519]),
+            &[SignatureScheme::ED25519],
+            &[CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384],
+        );
+        let v = evaluate_client_hello_audit(&tls12_only, &tls13);
+        assert!(v.contains(&(ViolationReason::TlsVersion, "TLSv1.2")));
+        assert!(v.contains(&(
+            ViolationReason::CipherSuite,
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
+        )));
+    }
+
+    #[test]
+    fn attribute_frontend_handshake_error_covers_all_variants() {
+        let dummy_io = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset");
+        assert_eq!(
+            attribute_frontend_handshake_error(&dummy_io, None, None, true),
+            FailureReason::ServerCertKey
+        );
+
+        let timeout_io = std::io::Error::new(std::io::ErrorKind::TimedOut, "deadline");
+        assert_eq!(
+            attribute_frontend_handshake_error(&timeout_io, None, None, false),
+            FailureReason::Timeout
+        );
+
+        let no_cert = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            TlsError::NoCertificatesPresented,
+        );
+        assert_eq!(
+            attribute_frontend_handshake_error(&no_cert, None, None, false),
+            FailureReason::NoClientCert
+        );
+
+        let alert = TlsError::AlertReceived(AlertDescription::AccessDenied);
+        assert_eq!(
+            attribute_frontend_handshake_error(&alert, None, None, false),
+            FailureReason::PeerAlert
+        );
+
+        let general = TlsError::General("no cert resolved".to_string());
+        assert_eq!(
+            attribute_frontend_handshake_error(&general, None, None, false),
+            FailureReason::ServerCertKey
+        );
+
+        let no_kx = TlsError::PeerIncompatible(PeerIncompatible::NoKxGroupsInCommon);
+        assert_eq!(
+            attribute_frontend_handshake_error(&no_kx, None, None, false),
+            FailureReason::KxGroup
+        );
+
+        let no_sig = TlsError::PeerIncompatible(PeerIncompatible::NoSignatureSchemesInCommon);
+        assert_eq!(
+            attribute_frontend_handshake_error(&no_sig, None, None, false),
+            FailureReason::SignatureScheme
+        );
+
+        let no_cs = TlsError::PeerIncompatible(PeerIncompatible::NoCipherSuitesInCommon);
+        assert_eq!(
+            attribute_frontend_handshake_error(&no_cs, None, None, false),
+            FailureReason::CipherSuite
+        );
+
+        // NoCipherSuitesInCommon re-attributed to TlsVersion when enforce requires TLS 1.3.
+        let tls13_enforce = CompiledRuleSet::compile(&TlsCryptoRuleSet {
+            min_tls_version: "TLS1_3".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let tls12_summary = ClientHelloSummary::from_offered(
+            None,
+            Some(&[NamedGroup::X25519]),
+            &[SignatureScheme::ED25519],
+            &[CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384],
+        );
+        assert_eq!(
+            attribute_frontend_handshake_error(
+                &no_cs,
+                Some(&tls12_summary),
+                Some(&tls13_enforce),
+                false
+            ),
+            FailureReason::TlsVersion
+        );
+
+        // Generic PeerIncompatible falls back to summary + enforce inspection.
+        let generic_incompat =
+            TlsError::PeerIncompatible(PeerIncompatible::EcPointsExtensionRequired);
+        let p256_enforce = CompiledRuleSet::compile(&TlsCryptoRuleSet {
+            blocked_key_algorithms: vec!["P-256".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        let p256_summary = ClientHelloSummary::from_offered(
+            None,
+            Some(&[NamedGroup::secp256r1]),
+            &[SignatureScheme::ECDSA_NISTP384_SHA384],
+            &[CipherSuite::TLS13_AES_256_GCM_SHA384],
+        );
+        assert_eq!(
+            attribute_frontend_handshake_error(
+                &generic_incompat,
+                Some(&p256_summary),
+                Some(&p256_enforce),
+                false
+            ),
+            FailureReason::KxGroup
+        );
+
+        assert_eq!(
+            attribute_frontend_handshake_error(&dummy_io, None, None, false),
+            FailureReason::Other
+        );
+    }
+
+    #[test]
+    fn applied_policy_and_noncompliant_certs_remove_stale_label_sets() {
+        let (metrics, registry) = ProxyMetrics::isolated();
+        let recorder = TlsComplianceRecorder::new(&metrics);
+
+        recorder.set_applied_policy("default", "none");
+        recorder.set_applied_policy("default", "none"); // idempotent
+        recorder.set_applied_policy("enf-1", "aud-1");
+
+        let applied_series: Vec<_> = registry
+            .gather()
+            .into_iter()
+            .find(|mf| mf.name() == "minkgw_tls_policy_applied_info")
+            .unwrap()
+            .get_metric()
+            .to_vec();
+        assert_eq!(applied_series.len(), 1);
+        let pairs: Vec<_> = applied_series[0]
+            .get_label()
+            .iter()
+            .map(|lp| (lp.name(), lp.value()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![("audit_digest", "aud-1"), ("enforce_digest", "enf-1")]
+        );
+        assert_eq!(applied_series[0].get_gauge().get_value(), 1.0);
+
+        let mut certs1 = BTreeMap::new();
+        certs1.insert((CertRole::Listener, "p256".to_string()), 2);
+        certs1.insert((CertRole::FrontendCa, "rsa2048".to_string()), 1);
+        recorder.set_noncompliant_certs(&certs1);
+
+        let mut certs2 = BTreeMap::new();
+        certs2.insert((CertRole::Listener, "p256".to_string()), 1);
+        recorder.set_noncompliant_certs(&certs2);
+
+        let cert_series: Vec<_> = registry
+            .gather()
+            .into_iter()
+            .find(|mf| mf.name() == "minkgw_tls_noncompliant_certs")
+            .unwrap()
+            .get_metric()
+            .to_vec();
+        assert_eq!(cert_series.len(), 1);
+        assert_eq!(cert_series[0].get_gauge().get_value(), 1.0);
+    }
+
+    #[test]
+    fn stale_policy_tracker_linearizability_stress_never_negative_and_returns_zero() {
+        let (metrics, _registry) = ProxyMetrics::isolated();
+        let handles = TlsMetricsHandles::from_metrics(&metrics);
+        let tracker = Arc::new(StalePolicyTracker::new(&handles));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let gauge = handles.stale_frontend.clone();
+        let stop_obs = Arc::clone(&stop);
+        let observer = thread::spawn(move || {
+            let mut min_seen = i64::MAX;
+            while !stop_obs.load(Ordering::Acquire) {
+                let v = gauge.get();
+                if v < min_seen {
+                    min_seen = v;
+                }
+                assert!(v >= 0, "stale gauge dipped negative: {v}");
+            }
+            min_seen
+        });
+
+        let mut workers = Vec::new();
+        for _ in 0..6 {
+            let t = Arc::clone(&tracker);
+            workers.push(thread::spawn(move || {
+                let mut held = Vec::new();
+                for i in 0..2_000 {
+                    let g = t.track_connection(TlsDirection::Frontend);
+                    if i % 3 == 0 {
+                        held.push(g);
+                        if held.len() > 8 {
+                            drop(held.remove(0));
+                        }
+                    } else {
+                        drop(g);
+                    }
+                }
+                drop(held);
+            }));
+        }
+
+        let swapper_tracker = Arc::clone(&tracker);
+        let swapper = thread::spawn(move || {
+            for round in 1..=200 {
+                let digest = format!("digest-{round}");
+                swapper_tracker.on_enforce_policy_swap(TlsDirection::Frontend, &digest);
+                // Duplicate swap on same digest must be idempotent.
+                swapper_tracker.on_enforce_policy_swap(TlsDirection::Frontend, &digest);
+                thread::yield_now();
+            }
+        });
+
+        for w in workers {
+            w.join().unwrap();
+        }
+        swapper.join().unwrap();
+        stop.store(true, Ordering::Release);
+        let min_seen = observer.join().unwrap();
+        assert!(min_seen >= 0);
+        assert_eq!(
+            handles.stale_frontend.get(),
+            0,
+            "stale gauge must return to exactly 0 after all guards drop"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn compliance_logger_token_bucket_burst_refill_and_suppressed_summary() {
+        let logger = ComplianceLogger::new();
+        let event = ComplianceEvent::new(
+            TlsDirection::Frontend,
+            ComplianceAction::Audited,
+            ViolationReason::KxGroup,
+            "secp256r1",
+        );
+
+        // First 10 events pass immediately (burst = 10).
+        for i in 0..10 {
+            assert_eq!(
+                logger.log(&event),
+                LogDecision::Emitted { suppressed: 0 },
+                "burst event {i} should emit"
+            );
+        }
+
+        // Next 5 events at the same instant are suppressed.
+        for i in 1..=5 {
+            assert_eq!(
+                logger.log(&event),
+                LogDecision::Suppressed {
+                    suppressed_total: i
+                }
+            );
+        }
+
+        // Independent key has its own bucket.
+        let other = ComplianceEvent::new(
+            TlsDirection::Backend,
+            ComplianceAction::Audited,
+            ViolationReason::BackendCertKey,
+            "p256",
+        );
+        assert_eq!(logger.log(&other), LogDecision::Emitted { suppressed: 0 });
+
+        // Advance 1s: 1 token refills and emitted event carries suppressed=5 summary.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(logger.log(&event), LogDecision::Emitted { suppressed: 5 });
+        // Immediately exhausted again.
+        assert_eq!(
+            logger.log(&event),
+            LogDecision::Suppressed {
+                suppressed_total: 1
+            }
+        );
+
+        // Advance 15s: refills capped at burst=10.
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assert_eq!(logger.log(&event), LogDecision::Emitted { suppressed: 1 });
+        for _ in 0..9 {
+            assert_eq!(logger.log(&event), LogDecision::Emitted { suppressed: 0 });
+        }
+        assert_eq!(
+            logger.log(&event),
+            LogDecision::Suppressed {
+                suppressed_total: 1
+            }
+        );
+    }
+}
