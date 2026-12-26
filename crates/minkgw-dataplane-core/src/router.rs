@@ -697,14 +697,21 @@ pub struct BackendTlsInfo {
 pub struct ClientIdentity {
     pub cert_chain_der: Vec<Vec<u8>>,
     pub key_der: Vec<u8>,
+    pub cert_info: Option<crate::tls_policy::CertKeyInfo>,
     pub stack: StackCache,
 }
 
 impl ClientIdentity {
     pub fn new(cert_chain_der: Vec<Vec<u8>>, key_der: Vec<u8>) -> Self {
+        let cert_ders: Vec<rustls_pki_types::CertificateDer<'_>> = cert_chain_der
+            .iter()
+            .map(|d| rustls_pki_types::CertificateDer::from(d.as_slice()))
+            .collect();
+        let cert_info = crate::tls_policy::CertKeyInfo::from_chain_der(&cert_ders).ok();
         Self {
             cert_chain_der,
             key_der,
+            cert_info,
             stack: StackCache::default(),
         }
     }

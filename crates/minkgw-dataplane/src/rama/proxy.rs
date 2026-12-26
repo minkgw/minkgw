@@ -1029,6 +1029,13 @@ impl ProxyService {
                 })
             && req.headers().contains_key(UPGRADE);
         let downstream_upgrade = is_upgrade.then(|| handle_upgrade(&req));
+        let frontend_stale_guard = if is_upgrade {
+            req.extensions()
+                .get_ref::<super::tls::FrontendStalePolicyGuard>()
+                .cloned()
+        } else {
+            None
+        };
 
         let (parts, body) = req.into_parts();
         // Content-Length bodies were checked when planning; this bounds the
@@ -1306,6 +1313,7 @@ impl ProxyService {
             let service = plan.service_name.clone();
             let idle = self.upgrade_idle;
             self.upgrades.spawn_task(async move {
+                let _frontend_stale = frontend_stale_guard;
                 match tokio::join!(downstream, upstream) {
                     (Ok(mut down), Ok(mut up)) => {
                         if let Err(e) = copy_upgraded(&mut down, &mut up, idle).await {
@@ -1514,13 +1522,17 @@ impl ProxyService {
                 0u8.hash(&mut hasher);
             }
             plan.backend_tls_policy_key.hash(&mut hasher);
+            plan.audit_backend_key.hash(&mut hasher);
             ext.insert(UpstreamTlsRequest {
                 server_name: sni.to_string(),
                 mode,
                 client_identity: plan.client_identity.clone(),
                 enforce: plan.enforce_backend.clone(),
+                audit: plan.audit_backend.clone(),
                 policy_key: plan.backend_tls_policy_key,
                 client_cert_blocked: false,
+                backend_service: Some(Arc::clone(&plan.service_name)),
+                backend_port: Some(plan.port),
             });
             // Plaintext and TLS never share a key even when nothing else differs.
             tls_key = hasher.finish() | (1 << 63);
@@ -2047,6 +2059,8 @@ mod tests {
             client_identity: None,
             enforce_backend: None,
             backend_tls_policy_key: 0,
+            audit_backend: None,
+            audit_backend_key: 0,
             upstream_tls: false,
             upstream_sni: Arc::from(""),
             upstream_verify: false,
@@ -3264,6 +3278,8 @@ mod tests {
             client_identity: None,
             enforce_backend: None,
             backend_tls_policy_key: 0,
+            audit_backend: None,
+            audit_backend_key: 0,
             upstream_tls: false,
             upstream_sni: Arc::from(""),
             upstream_verify: false,
@@ -3317,6 +3333,8 @@ mod tests {
                 client_identity: None,
                 enforce_backend: None,
                 backend_tls_policy_key: 0,
+                audit_backend: None,
+                audit_backend_key: 0,
                 upstream_tls: false,
                 upstream_sni: Arc::from(""),
                 upstream_verify: false,
@@ -3549,6 +3567,8 @@ mod tests {
             client_identity: None,
             enforce_backend: None,
             backend_tls_policy_key: 0,
+            audit_backend: None,
+            audit_backend_key: 0,
             upstream_tls: false,
             upstream_sni: Arc::from(""),
             upstream_verify: false,
@@ -3631,6 +3651,8 @@ mod tests {
             client_identity: None,
             enforce_backend: None,
             backend_tls_policy_key: 0,
+            audit_backend: None,
+            audit_backend_key: 0,
             upstream_tls: false,
             upstream_sni: Arc::from(""),
             upstream_verify: false,

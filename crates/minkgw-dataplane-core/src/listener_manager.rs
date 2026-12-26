@@ -73,6 +73,7 @@ pub(crate) struct SocketBinder {
     pub(crate) lbs: ServiceLbMap,
     pub(crate) handoffs: Handoffs,
     pub(crate) drain: Drain,
+    pub(crate) recorder: Option<Arc<crate::tls_compliance::TlsComplianceRecorder>>,
 }
 
 impl ListenerBinder for SocketBinder {
@@ -87,6 +88,7 @@ impl ListenerBinder for SocketBinder {
                 self.lbs.clone(),
                 self.handoffs.clone(),
                 self.drain.clone(),
+                self.recorder.clone(),
             )),
             Transport::Udp => tokio::spawn(udp_listener_loop(
                 Arc::new(listen::udp(port)?),
@@ -522,6 +524,8 @@ pub(crate) mod tests {
             cert: None,
             terminate_server_config: None,
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 0,
         });
@@ -547,6 +551,7 @@ pub(crate) mod tests {
             lbs: ServiceLbMap::default(),
             handoffs: Handoffs { http, https },
             drain: Drain::default(),
+            recorder: None,
         };
         (binder, http_rx)
     }

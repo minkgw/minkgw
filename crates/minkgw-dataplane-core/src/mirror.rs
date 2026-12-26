@@ -176,11 +176,22 @@ impl Report {
     }
 }
 
+#[derive(Clone)]
+struct MirrorTlsTelemetry {
+    backend_port: u16,
+    sni: String,
+    enforce: Option<Arc<crate::tls_policy::CompiledRuleSet>>,
+    audit: Option<Arc<crate::tls_policy::CompiledRuleSet>>,
+    client_identity_info: Option<crate::tls_policy::CertKeyInfo>,
+    client_identity_leaf_der: Option<Vec<u8>>,
+}
+
 /// A selected mirror, ready to be sent once the body is available.
 pub struct Mirror {
     pub(crate) service: Arc<str>,
     addr: SocketAddr,
     tls: Option<(ServerName<'static>, crate::tls::CachedBackendTlsConfig)>,
+    tls_telemetry: Option<MirrorTlsTelemetry>,
     /// The request line and headers, without framing.
     head: Vec<u8>,
     /// The client sent `Content-Length`, which an empty body then repeats.
@@ -244,13 +255,14 @@ pub fn select_mirrors_with_choices<H: RequestHeaders + ?Sized>(
         .iter()
         .filter(|target| target.should_mirror(choices))
         .filter_map(|target| {
-            let (addr, tls) = resolve(target, snap)
+            let (addr, tls, tls_telemetry) = resolve(target, snap, Some(&metrics.tls_compliance))
                 .map_err(|why| why.record(&target.service_name, &metrics.mirror_failures_total))
                 .ok()?;
             Some(Mirror {
                 service: Arc::clone(&target.service_name),
                 addr,
                 tls,
+                tls_telemetry,
                 head: request_head(method, path_and_query, host, headers),
                 has_length: headers.contains("content-length"),
                 trailer: headers.get("trailer").map(<[u8]>::to_vec),
@@ -267,9 +279,14 @@ pub fn select_mirrors_with_choices<H: RequestHeaders + ?Sized>(
 type Destination = (
     SocketAddr,
     Option<(ServerName<'static>, crate::tls::CachedBackendTlsConfig)>,
+    Option<MirrorTlsTelemetry>,
 );
 
-fn resolve(target: &MirrorTarget, snap: &ProxySnapshot) -> Result<Destination, Failure> {
+fn resolve(
+    target: &MirrorTarget,
+    snap: &ProxySnapshot,
+    recorder: Option<&Arc<crate::tls_compliance::TlsComplianceRecorder>>,
+) -> Result<Destination, Failure> {
     let (namespace, service, port) = (
         target.service_namespace.as_ref(),
         &target.service_name,
@@ -292,9 +309,15 @@ fn resolve(target: &MirrorTarget, snap: &ProxySnapshot) -> Result<Destination, F
         .and_then(|pool| pool.select())
         .ok_or(Failure::NoEndpoint)?;
     let Some(info) = policy else {
-        return Ok((addr, None));
+        return Ok((addr, None, None));
     };
     if snap.backend_client_cert_blocked {
+        if let Some(rec) = recorder {
+            rec.record_handshake_failure(
+                crate::tls_compliance::TlsDirection::Backend,
+                crate::tls_compliance::FailureReason::ClientCertKey,
+            );
+        }
         return Err(Failure::InvalidTls(
             "Gateway backend client certificate is blocked by TLS crypto policy".to_string(),
         ));
@@ -303,22 +326,42 @@ fn resolve(target: &MirrorTarget, snap: &ProxySnapshot) -> Result<Destination, F
         .tls_policy
         .as_deref()
         .and_then(|p| p.enforce_backend.as_ref());
+    let audit = snap
+        .tls_policy
+        .as_deref()
+        .and_then(|p| p.audit_backend.as_ref());
     // `apply_config` prebuilds the client config (or caches a prebuild error
     // under `enforce`) once per snapshot. Only hand-made snapshots in tests
     // lack an entry.
     let config = match snap.lookup_mirror_tls_config(namespace, service, port) {
         Some(Ok(cached)) => cached,
         Some(Err(reason)) => return Err(Failure::InvalidTls(reason)),
-        None => crate::tls::build_mirror_tls_client_config_for_policy(
+        None => crate::tls::build_mirror_tls_client_config_for_policy_with_audit(
             info,
             snap.backend_client_cert.as_deref(),
             enforce,
+            audit,
+            recorder,
         )
         .map_err(|e| Failure::InvalidTls(e.to_string()))?,
     };
     let name = ServerName::try_from(info.hostname.to_string())
         .map_err(|e| Failure::InvalidTls(format!("hostname '{}': {e}", info.hostname)))?;
-    Ok((addr, Some((name, config))))
+    let tel = MirrorTlsTelemetry {
+        backend_port: port,
+        sni: info.hostname.to_string(),
+        enforce: enforce.cloned(),
+        audit: audit.cloned(),
+        client_identity_info: snap
+            .backend_client_cert
+            .as_deref()
+            .and_then(|id| id.cert_info.clone()),
+        client_identity_leaf_der: snap
+            .backend_client_cert
+            .as_deref()
+            .and_then(|id| id.cert_chain_der.first().cloned()),
+    };
+    Ok((addr, Some((name, config)), Some(tel)))
 }
 
 /// `name: value`, without the line breaks that could start another field.
@@ -540,18 +583,69 @@ impl Mirror {
             Some((name, cached)) => {
                 let (client_cfg, withheld) = cached.for_dial();
                 let connector = TlsConnector::from(client_cfg);
+                let recorder = Arc::clone(&metrics.tls_compliance);
+                let service = Arc::clone(&self.service);
+                let tel = self.tls_telemetry.clone();
                 let tls = async move {
-                    let stream = connector.connect(name, tcp.await?).await?;
+                    let tcp = tcp.await?;
+                    let stream = match connector.connect(name, tcp).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let reason = crate::tls_compliance::attribute_backend_handshake_error(
+                                &e,
+                                tel.as_ref().and_then(|t| t.enforce.as_deref()),
+                            );
+                            recorder.record_handshake_failure(
+                                crate::tls_compliance::TlsDirection::Backend,
+                                reason,
+                            );
+                            return Err(e);
+                        }
+                    };
                     if let Some(flag) = withheld
                         && flag.load(Ordering::Acquire)
                     {
+                        recorder.record_handshake_failure(
+                            crate::tls_compliance::TlsDirection::Backend,
+                            crate::tls_compliance::FailureReason::SignatureScheme,
+                        );
                         drop(stream);
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
                             "Gateway backend client identity withheld by TLS crypto policy",
                         ));
                     }
-                    Ok(stream)
+                    let conn = stream.get_ref().1;
+                    let ver = conn.protocol_version();
+                    let kx = conn.negotiated_key_exchange_group().map(|g| g.name());
+                    let cs = conn.negotiated_cipher_suite().map(|c| c.suite());
+                    recorder.record_handshake_success_opt(
+                        crate::tls_compliance::TlsDirection::Backend,
+                        ver,
+                        kx,
+                        cs,
+                    );
+                    if let Some(t) = tel.as_ref()
+                        && let Some(audit) = t.audit.as_deref()
+                    {
+                        let ctx = crate::tls_compliance::BackendAuditContext {
+                            backend_service: Some(service.as_ref()),
+                            backend_port: Some(t.backend_port),
+                            sni: Some(&t.sni),
+                            peer_ip: Some(addr.ip()),
+                            client_identity_info: t.client_identity_info.as_ref(),
+                            client_identity_leaf_der: t.client_identity_leaf_der.as_deref(),
+                        };
+                        crate::tls_compliance::audit_negotiated_backend_params(
+                            audit, &recorder, ver, kx, cs, &ctx,
+                        );
+                    }
+                    let guard =
+                        recorder.track_connection(crate::tls_compliance::TlsDirection::Backend);
+                    Ok(crate::tls_compliance::TrackedTlsStream::new(
+                        stream,
+                        Some(guard),
+                    ))
                 };
                 self.start(framing, limit.run(addr, tls), slot, failures)
             }
@@ -758,6 +852,7 @@ mod tests {
             service: Arc::from("mirror-unit"),
             addr,
             tls: None,
+            tls_telemetry: None,
             head: b"POST / HTTP/1.1\r\n".to_vec(),
             has_length: false,
             trailer: None,

@@ -326,8 +326,12 @@ pub struct Forward {
     pub client_identity: Option<Arc<ClientIdentity>>,
     /// Active backend `enforce` crypto rule set for this Gateway, if any.
     pub enforce_backend: Option<Arc<crate::tls_policy::CompiledRuleSet>>,
+    /// Active backend effective `enforce ∩ audit` crypto rule set for this Gateway, if any.
+    pub audit_backend: Option<Arc<crate::tls_policy::CompiledRuleSet>>,
     /// Precomputed policy key summarizing backend `enforce` and `cert_blocked` (`0` when none).
     pub backend_tls_policy_key: u64,
+    /// Precomputed non-zero key for active backend `audit` digest (`0` when none).
+    pub audit_backend_key: u64,
     pub upstream_tls: bool,
     pub upstream_sni: Arc<str>,
     pub upstream_verify: bool,
@@ -710,6 +714,14 @@ pub fn plan_request_with_choices<H: RequestHeaders + ?Sized>(
         .tls_policy
         .as_deref()
         .and_then(|p| p.enforce_backend.clone());
+    let audit_backend = snap
+        .tls_policy
+        .as_deref()
+        .and_then(|p| p.audit_backend.clone());
+    let audit_backend_key = snap
+        .tls_policy
+        .as_deref()
+        .map_or(0, |p| p.audit_backend_key());
     let backend_tls_policy_key = snap.backend_tls_policy_key();
 
     let route_metrics = match &pool {
@@ -773,7 +785,9 @@ pub fn plan_request_with_choices<H: RequestHeaders + ?Sized>(
         backend_tls,
         client_identity,
         enforce_backend,
+        audit_backend,
         backend_tls_policy_key,
+        audit_backend_key,
         upstream_tls: pr.upstream_tls,
         upstream_sni: Arc::clone(&pr.upstream_sni),
         upstream_verify: pr.upstream_verify,

@@ -32,6 +32,7 @@ pub struct ProxyMetrics {
     pub tls_policy_violations_total: IntCounterVec,
     pub tls_noncompliant_certs: IntGaugeVec,
     pub tls_connections_stale_policy: IntGaugeVec,
+    pub tls_compliance: Arc<crate::tls_compliance::TlsComplianceRecorder>,
 }
 
 impl Default for ProxyMetrics {
@@ -55,6 +56,75 @@ impl ProxyMetrics {
     }
 
     fn register_in(registry: &Registry) -> Self {
+        let tls_policy_applied_info = register_int_gauge_vec_with_registry!(
+            "minkgw_tls_policy_applied_info",
+            "Set to 1 for the pod's currently installed (enforce_digest, audit_digest) pair",
+            &["enforce_digest", "audit_digest"],
+            registry
+        )
+        .expect("minkgw_tls_policy_applied_info metric registration failed (duplicate?)");
+        let tls_handshakes_total = register_int_counter_vec_with_registry!(
+            "minkgw_tls_handshakes_total",
+            "Total successful dataplane TLS handshakes by direction, protocol_version, and kx_group",
+            &["direction", "protocol_version", "kx_group"],
+            registry
+        )
+        .expect("minkgw_tls_handshakes_total metric registration failed (duplicate?)");
+        let tls_negotiated_cipher_suites_total = register_int_counter_vec_with_registry!(
+            "minkgw_tls_negotiated_cipher_suites_total",
+            "Total successful dataplane TLS negotiations by direction and IANA cipher_suite",
+            &["direction", "cipher_suite"],
+            registry
+        )
+        .expect(
+            "minkgw_tls_negotiated_cipher_suites_total metric registration failed (duplicate?)",
+        );
+        let tls_handshake_failures_total = register_int_counter_vec_with_registry!(
+            "minkgw_tls_handshake_failures_total",
+            "Total failed dataplane TLS handshakes by direction and reason",
+            &["direction", "reason"],
+            registry
+        )
+        .expect("minkgw_tls_handshake_failures_total metric registration failed (duplicate?)");
+        let tls_policy_violations_total = register_int_counter_vec_with_registry!(
+            "minkgw_tls_policy_violations_total",
+            "Total TLS crypto policy violations by direction, action, reason, and algorithm",
+            &["direction", "action", "reason", "algorithm"],
+            registry
+        )
+        .expect("minkgw_tls_policy_violations_total metric registration failed (duplicate?)");
+        let tls_noncompliant_certs = register_int_gauge_vec_with_registry!(
+            "minkgw_tls_noncompliant_certs",
+            "Number of non-compliant certificates or trust anchors loaded in the dataplane by role and algorithm",
+            &["role", "algorithm"],
+            registry
+        )
+        .expect("minkgw_tls_noncompliant_certs metric registration failed (duplicate?)");
+        let tls_connections_stale_policy = register_int_gauge_vec_with_registry!(
+            "minkgw_tls_connections_stale_policy",
+            "Live TLS connections accepted or dialed under an earlier enforce policy epoch (monotonic across policy swaps, including rollbacks)",
+            &["direction"],
+            registry
+        )
+        .expect("minkgw_tls_connections_stale_policy metric registration failed (duplicate?)");
+
+        let stale_frontend = tls_connections_stale_policy.with_label_values(&["frontend"]);
+        let stale_backend = tls_connections_stale_policy.with_label_values(&["backend"]);
+        let handles = TlsMetricsHandles {
+            policy_applied_info: tls_policy_applied_info.clone(),
+            handshakes_total: tls_handshakes_total.clone(),
+            negotiated_cipher_suites_total: tls_negotiated_cipher_suites_total.clone(),
+            handshake_failures_total: tls_handshake_failures_total.clone(),
+            policy_violations_total: tls_policy_violations_total.clone(),
+            noncompliant_certs: tls_noncompliant_certs.clone(),
+            connections_stale_policy: tls_connections_stale_policy.clone(),
+            stale_frontend,
+            stale_backend,
+        };
+        let tls_compliance = Arc::new(crate::tls_compliance::TlsComplianceRecorder::from_handles(
+            handles,
+        ));
+
         Self {
             request_total: register_int_counter_vec_with_registry!(
                 "proxy_requests_total",
@@ -154,55 +224,14 @@ impl ProxyMetrics {
                 registry
             )
             .expect("minkgw_ext_authz_duration_seconds metric registration failed (duplicate?)"),
-            tls_policy_applied_info: register_int_gauge_vec_with_registry!(
-                "minkgw_tls_policy_applied_info",
-                "Set to 1 for the pod's currently installed (enforce_digest, audit_digest) pair",
-                &["enforce_digest", "audit_digest"],
-                registry
-            )
-            .expect("minkgw_tls_policy_applied_info metric registration failed (duplicate?)"),
-            tls_handshakes_total: register_int_counter_vec_with_registry!(
-                "minkgw_tls_handshakes_total",
-                "Total successful dataplane TLS handshakes by direction, protocol_version, and kx_group",
-                &["direction", "protocol_version", "kx_group"],
-                registry
-            )
-            .expect("minkgw_tls_handshakes_total metric registration failed (duplicate?)"),
-            tls_negotiated_cipher_suites_total: register_int_counter_vec_with_registry!(
-                "minkgw_tls_negotiated_cipher_suites_total",
-                "Total successful dataplane TLS negotiations by direction and IANA cipher_suite",
-                &["direction", "cipher_suite"],
-                registry
-            )
-            .expect("minkgw_tls_negotiated_cipher_suites_total metric registration failed (duplicate?)"),
-            tls_handshake_failures_total: register_int_counter_vec_with_registry!(
-                "minkgw_tls_handshake_failures_total",
-                "Total failed dataplane TLS handshakes by direction and reason",
-                &["direction", "reason"],
-                registry
-            )
-            .expect("minkgw_tls_handshake_failures_total metric registration failed (duplicate?)"),
-            tls_policy_violations_total: register_int_counter_vec_with_registry!(
-                "minkgw_tls_policy_violations_total",
-                "Total TLS crypto policy violations by direction, action, reason, and algorithm",
-                &["direction", "action", "reason", "algorithm"],
-                registry
-            )
-            .expect("minkgw_tls_policy_violations_total metric registration failed (duplicate?)"),
-            tls_noncompliant_certs: register_int_gauge_vec_with_registry!(
-                "minkgw_tls_noncompliant_certs",
-                "Number of non-compliant certificates or trust anchors loaded in the dataplane by role and algorithm",
-                &["role", "algorithm"],
-                registry
-            )
-            .expect("minkgw_tls_noncompliant_certs metric registration failed (duplicate?)"),
-            tls_connections_stale_policy: register_int_gauge_vec_with_registry!(
-                "minkgw_tls_connections_stale_policy",
-                "Live TLS connections accepted or dialed under an earlier enforce policy epoch (monotonic across policy swaps, including rollbacks)",
-                &["direction"],
-                registry
-            )
-            .expect("minkgw_tls_connections_stale_policy metric registration failed (duplicate?)"),
+            tls_policy_applied_info,
+            tls_handshakes_total,
+            tls_negotiated_cipher_suites_total,
+            tls_handshake_failures_total,
+            tls_policy_violations_total,
+            tls_noncompliant_certs,
+            tls_connections_stale_policy,
+            tls_compliance,
         }
     }
 }

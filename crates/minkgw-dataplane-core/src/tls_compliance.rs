@@ -675,6 +675,65 @@ fn attribute_tls_error(
     }
 }
 
+/// Attribute a backend TLS handshake failure to a bounded [`FailureReason`].
+pub fn attribute_backend_handshake_error(
+    err: &(dyn StdError + 'static),
+    enforce: Option<&CompiledRuleSet>,
+) -> FailureReason {
+    let mut current: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(e) = current {
+        if e.downcast_ref::<tokio::time::error::Elapsed>().is_some() {
+            return FailureReason::Timeout;
+        }
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::TimedOut {
+                return FailureReason::Timeout;
+            }
+            if let Some(inner) = io_err.get_ref() {
+                if let Some(tls_err) = inner.downcast_ref::<TlsError>() {
+                    return attribute_backend_tls_error(tls_err, enforce);
+                }
+                if inner
+                    .downcast_ref::<tokio::time::error::Elapsed>()
+                    .is_some()
+                {
+                    return FailureReason::Timeout;
+                }
+            }
+        }
+        if let Some(tls_err) = e.downcast_ref::<TlsError>() {
+            return attribute_backend_tls_error(tls_err, enforce);
+        }
+        current = e.source();
+    }
+
+    FailureReason::Other
+}
+
+fn attribute_backend_tls_error(
+    tls_err: &TlsError,
+    enforce: Option<&CompiledRuleSet>,
+) -> FailureReason {
+    if let Some(reason) = crate::tls_policy::extract_tls_policy_rejection_reason(tls_err) {
+        return reason;
+    }
+    match tls_err {
+        TlsError::AlertReceived(_) => FailureReason::PeerAlert,
+        TlsError::PeerIncompatible(incompat) => {
+            attribute_peer_incompatible(incompat, None, enforce)
+        }
+        TlsError::General(msg) => {
+            if msg.contains("trust anchor") {
+                FailureReason::TrustAnchorKey
+            } else {
+                FailureReason::BackendCertKey
+            }
+        }
+        TlsError::InvalidCertificate(_) => FailureReason::BackendCertKey,
+        _ => FailureReason::Other,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Structured compliance logging (token bucket clocked by tokio::time::Instant)
 // ---------------------------------------------------------------------------
@@ -1119,6 +1178,30 @@ impl TlsComplianceRecorder {
             .inc();
     }
 
+    /// Record a **successful** TLS handshake when `rustls` yields optional
+    /// negotiated fields (using `"resumed"` when `kx_group` is `None`).
+    pub fn record_handshake_success_opt(
+        &self,
+        direction: TlsDirection,
+        protocol_version: Option<ProtocolVersion>,
+        kx_group: Option<NamedGroup>,
+        cipher_suite: Option<CipherSuite>,
+    ) {
+        let dir = direction.as_str();
+        let ver_label = protocol_version
+            .map(protocol_version_label)
+            .unwrap_or("unknown");
+        let kx_label = kx_group.map(kx_group_label).unwrap_or("resumed");
+        self.handles
+            .handshake_counter(dir, ver_label, kx_label)
+            .inc();
+        if let Some(suite) = cipher_suite {
+            self.handles
+                .cipher_suite_counter(dir, cipher_suite_label(suite))
+                .inc();
+        }
+    }
+
     /// Record a **failed** TLS handshake under its bounded [`FailureReason`].
     pub fn record_handshake_failure(&self, direction: TlsDirection, reason: FailureReason) {
         self.handles
@@ -1201,6 +1284,164 @@ impl TlsComplianceRecorder {
     /// Stamp a live TLS connection against the current enforce-policy epoch.
     pub fn track_connection(&self, direction: TlsDirection) -> StalePolicyGuard {
         self.stale_tracker.track_connection(direction)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared backend audit & tracked stream helpers
+// ---------------------------------------------------------------------------
+
+/// Context attached to backend audit violation events emitted by
+/// [`audit_negotiated_backend_params`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BackendAuditContext<'a> {
+    pub backend_service: Option<&'a str>,
+    pub backend_port: Option<u16>,
+    pub sni: Option<&'a str>,
+    pub peer_ip: Option<IpAddr>,
+    pub client_identity_info: Option<&'a crate::tls_policy::CertKeyInfo>,
+    pub client_identity_leaf_der: Option<&'a [u8]>,
+}
+
+/// Evaluate negotiated backend TLS parameters (`protocol_version`, `kx_group`,
+/// `cipher_suite`) and optional Gateway backend client certificate SPKIs
+/// against the effective `audit_backend` [`CompiledRuleSet`].
+pub fn audit_negotiated_backend_params(
+    audit: &CompiledRuleSet,
+    recorder: &TlsComplianceRecorder,
+    protocol_version: Option<ProtocolVersion>,
+    kx_group: Option<NamedGroup>,
+    cipher_suite: Option<CipherSuite>,
+    ctx: &BackendAuditContext<'_>,
+) {
+    let tls_version_label = protocol_version.map(protocol_version_label);
+    let kx_label = kx_group.map(kx_group_label);
+
+    let make_event = |reason: ViolationReason, algorithm: &'static str| -> ComplianceEvent {
+        let mut event = ComplianceEvent::new(
+            TlsDirection::Backend,
+            ComplianceAction::Audited,
+            reason,
+            algorithm,
+        );
+        event.backend_service = ctx.backend_service.map(str::to_string);
+        event.backend_port = ctx.backend_port;
+        event.sni = ctx.sni.map(str::to_string);
+        event.peer_ip = ctx.peer_ip;
+        event.tls_version = tls_version_label;
+        event.kx_group = kx_label;
+        event
+    };
+
+    if let Some(ver) = protocol_version
+        && audit.rule_set.min_tls_version == TLS1_3
+        && ver != ProtocolVersion::TLSv1_3
+    {
+        recorder.record_violation(&make_event(
+            ViolationReason::TlsVersion,
+            protocol_version_label(ver),
+        ));
+    }
+
+    if let Some(grp) = kx_group
+        && !rule_set_allows_group(audit, grp)
+    {
+        recorder.record_violation(&make_event(ViolationReason::KxGroup, kx_group_label(grp)));
+    }
+
+    if let Some(cs) = cipher_suite
+        && !rule_set_allows_cipher_suite(audit, cs)
+    {
+        recorder.record_violation(&make_event(
+            ViolationReason::CipherSuite,
+            cipher_suite_label(cs),
+        ));
+    }
+
+    if let Some(info) = ctx.client_identity_info {
+        if audit.blocks_key(&info.leaf).is_some() {
+            let mut event = make_event(ViolationReason::ClientCertKey, algorithm_label(&info.leaf));
+            if let Some(der) = ctx.client_identity_leaf_der {
+                let (serial, cn) = extract_cert_log_metadata(der);
+                event.cert_serial = serial;
+                event.cert_subject_cn = cn;
+            }
+            recorder.record_violation(&event);
+        }
+        for inter in &info.intermediates {
+            if audit.blocks_key(inter).is_some() {
+                let event = make_event(ViolationReason::ClientCertKey, algorithm_label(inter));
+                recorder.record_violation(&event);
+            }
+        }
+    }
+}
+
+/// Async I/O wrapper holding an optional [`StalePolicyGuard`] for the exact
+/// lifetime of an outbound TLS stream (used by `mirror` and `ext_authz`).
+pub struct TrackedTlsStream<S> {
+    inner: S,
+    _guard: Option<StalePolicyGuard>,
+}
+
+impl<S> TrackedTlsStream<S> {
+    /// Wrap `inner` with an optional stale-policy guard.
+    pub fn new(inner: S, guard: Option<StalePolicyGuard>) -> Self {
+        Self {
+            inner,
+            _guard: guard,
+        }
+    }
+
+    /// Borrow the wrapped stream.
+    pub fn get_ref(&self) -> &S {
+        &self.inner
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for TrackedTlsStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for TrackedTlsStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 }
 

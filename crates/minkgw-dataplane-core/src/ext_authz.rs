@@ -42,7 +42,6 @@ use crate::plan::{HeaderSink, Reply, is_proxy_owned_header};
 use crate::router::{
     BackendTlsEntry, BackendTlsInfo, ClientIdentity, ProxySnapshot, RequestHeaders,
 };
-use crate::tls::build_grpc_tls_client_config_for_policy;
 
 /// Default gRPC `ext_authz` timeout when `MINKGW_EXT_AUTHZ_TIMEOUT_MS` is unset.
 const DEFAULT_EXT_AUTHZ_TIMEOUT_MS: u64 = 5000;
@@ -398,7 +397,7 @@ impl ExtAuthzClient {
     ) -> AuthDecision {
         let start = Instant::now();
         let (decision_label, decision) = self
-            .check_inner(filter, phase, input, snap, overall_deadline)
+            .check_inner(filter, phase, input, snap, metrics, overall_deadline)
             .await;
         metrics
             .ext_authz_requests_total
@@ -417,6 +416,7 @@ impl ExtAuthzClient {
         phase: AuthPhase,
         input: &AuthCheckInput<'_, H>,
         snap: &ProxySnapshot,
+        metrics: &ProxyMetrics,
         overall_deadline: Option<Instant>,
     ) -> (&'static str, AuthDecision) {
         if filter.fail_closed_invalid {
@@ -464,6 +464,10 @@ impl ExtAuthzClient {
         self.evict_superseded_policy_at(policy_key, snap.policy_generation);
 
         if tls_info.is_some() && snap.backend_client_cert_blocked {
+            metrics.tls_compliance.record_handshake_failure(
+                crate::tls_compliance::TlsDirection::Backend,
+                crate::tls_compliance::FailureReason::ClientCertKey,
+            );
             warn!(
                 "Gateway backend client certificate is blocked by TLS crypto policy; failing closed with 502 for ext_authz backend {}/{}:{}",
                 filter.service_namespace, filter.service_name, filter.port
@@ -479,11 +483,20 @@ impl ExtAuthzClient {
             .tls_policy
             .as_deref()
             .and_then(|p| p.enforce_backend.as_ref());
+        let audit = snap
+            .tls_policy
+            .as_deref()
+            .and_then(|p| p.audit_backend.as_ref());
         let enforce_digest = snap
             .tls_policy
             .as_deref()
             .filter(|p| p.enforce_backend.is_some())
             .map(|p| p.backend_enforce_digest());
+        let audit_digest = snap
+            .tls_policy
+            .as_deref()
+            .filter(|p| p.audit_backend.is_some())
+            .map(|p| p.audit_digest.as_str());
 
         let now = clock::now();
         if let Some(dl) = overall_deadline
@@ -509,6 +522,7 @@ impl ExtAuthzClient {
                 tls_info.as_deref(),
                 client_identity,
                 enforce_digest,
+                audit_digest,
                 snap.backend_client_cert_blocked,
             ),
         );
@@ -518,9 +532,13 @@ impl ExtAuthzClient {
                 addr,
                 cache_key,
                 policy_key,
+                &filter.service_name,
+                filter.port,
                 tls_info.as_deref(),
                 client_identity,
                 enforce,
+                audit,
+                Arc::clone(&metrics.tls_compliance),
             ),
         )
         .await
@@ -535,6 +553,12 @@ impl ExtAuthzClient {
                 return ("error", AuthDecision::Deny(Reply::empty(502)));
             }
             Err(_) => {
+                if tls_info.is_some() {
+                    metrics.tls_compliance.record_handshake_failure(
+                        crate::tls_compliance::TlsDirection::Backend,
+                        crate::tls_compliance::FailureReason::Timeout,
+                    );
+                }
                 warn!(
                     "ext_authz connect timed out after {:?} for {}/{}:{} ({addr})",
                     remaining, filter.service_namespace, filter.service_name, filter.port
@@ -613,14 +637,19 @@ impl ExtAuthzClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn get_or_connect_channel(
         &self,
         addr: SocketAddr,
         cache_key: (SocketAddr, u64),
         policy_key: u64,
+        service_name: &str,
+        backend_port: u16,
         tls_info: Option<&BackendTlsInfo>,
         client_identity: Option<&ClientIdentity>,
         enforce: Option<&Arc<crate::tls_policy::CompiledRuleSet>>,
+        audit: Option<&Arc<crate::tls_policy::CompiledRuleSet>>,
+        recorder: Arc<crate::tls_compliance::TlsComplianceRecorder>,
     ) -> Result<Channel, String> {
         let now = tokio::time::Instant::now();
         if let Some(mut cached) = self.channels.get_mut(&cache_key) {
@@ -643,11 +672,32 @@ impl ExtAuthzClient {
         let channel = match tls_info {
             Some(info) => {
                 let cached_cfg =
-                    build_grpc_tls_client_config_for_policy(info, client_identity, enforce)?;
+                    match crate::tls::build_grpc_tls_client_config_for_policy_with_audit(
+                        info,
+                        client_identity,
+                        enforce,
+                        audit,
+                        Some(&recorder),
+                    ) {
+                        Ok(cfg) => cfg,
+                        Err(e) => {
+                            recorder.record_handshake_failure(
+                                crate::tls_compliance::TlsDirection::Backend,
+                                crate::tls_compliance::FailureReason::TrustAnchorKey,
+                            );
+                            return Err(e);
+                        }
+                    };
                 let sni_str = info.hostname.to_string();
                 let server_name = ServerName::try_from(sni_str.clone()).map_err(|e| {
                     format!("invalid BackendTLSPolicy hostname {:?}: {e}", info.hostname)
                 })?;
+                let enforce_owned = enforce.cloned();
+                let audit_owned = audit.cloned();
+                let service_owned = service_name.to_string();
+                let client_id_info = client_identity.and_then(|id| id.cert_info.clone());
+                let client_id_leaf_der =
+                    client_identity.and_then(|id| id.cert_chain_der.first().cloned());
                 // Use `http://` scheme so tonic's Connector does not reject the
                 // absence of tonic's own TLS config; our custom connector wraps
                 // the TCP socket directly in tokio_rustls::TlsConnector.
@@ -660,23 +710,80 @@ impl ExtAuthzClient {
                         move |_uri: tonic::transport::Uri| {
                             let cached_cfg = cached_cfg.clone();
                             let server_name = server_name.clone();
+                            let recorder = Arc::clone(&recorder);
+                            let enforce_owned = enforce_owned.clone();
+                            let audit_owned = audit_owned.clone();
+                            let service_owned = service_owned.clone();
+                            let sni_owned = sni_str.clone();
+                            let client_id_info = client_id_info.clone();
+                            let client_id_leaf_der = client_id_leaf_der.clone();
                             async move {
                                 // Obtain a fresh per-dial `client_identity_withheld`
                                 // flag for every connection attempt.
                                 let (client_cfg, withheld) = cached_cfg.for_dial();
                                 let connector = TlsConnector::from(client_cfg);
                                 let tcp = TcpStream::connect(addr).await?;
-                                let tls_stream = connector.connect(server_name, tcp).await?;
+                                let tls_stream = match connector.connect(server_name, tcp).await {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        let reason =
+                                            crate::tls_compliance::attribute_backend_handshake_error(
+                                                &e,
+                                                enforce_owned.as_deref(),
+                                            );
+                                        recorder.record_handshake_failure(
+                                            crate::tls_compliance::TlsDirection::Backend,
+                                            reason,
+                                        );
+                                        return Err(e);
+                                    }
+                                };
                                 if let Some(flag) = withheld
                                     && flag.load(std::sync::atomic::Ordering::Acquire)
                                 {
+                                    recorder.record_handshake_failure(
+                                        crate::tls_compliance::TlsDirection::Backend,
+                                        crate::tls_compliance::FailureReason::SignatureScheme,
+                                    );
                                     drop(tls_stream);
                                     return Err(std::io::Error::new(
                                         std::io::ErrorKind::PermissionDenied,
                                         "Gateway backend client identity withheld by TLS crypto policy",
                                     ));
                                 }
-                                Ok::<_, std::io::Error>(TokioIo::new(tls_stream))
+                                let conn = tls_stream.get_ref().1;
+                                let ver = conn.protocol_version();
+                                let kx = conn.negotiated_key_exchange_group().map(|g| g.name());
+                                let cs = conn.negotiated_cipher_suite().map(|c| c.suite());
+                                recorder.record_handshake_success_opt(
+                                    crate::tls_compliance::TlsDirection::Backend,
+                                    ver,
+                                    kx,
+                                    cs,
+                                );
+                                if let Some(audit_rs) = audit_owned.as_deref() {
+                                    let ctx = crate::tls_compliance::BackendAuditContext {
+                                        backend_service: Some(&service_owned),
+                                        backend_port: Some(backend_port),
+                                        sni: Some(&sni_owned),
+                                        peer_ip: Some(addr.ip()),
+                                        client_identity_info: client_id_info.as_ref(),
+                                        client_identity_leaf_der: client_id_leaf_der.as_deref(),
+                                    };
+                                    crate::tls_compliance::audit_negotiated_backend_params(
+                                        audit_rs,
+                                        &recorder,
+                                        ver,
+                                        kx,
+                                        cs,
+                                        &ctx,
+                                    );
+                                }
+                                let guard = recorder
+                                    .track_connection(crate::tls_compliance::TlsDirection::Backend);
+                                let tracked =
+                                    crate::tls_compliance::TrackedTlsStream::new(tls_stream, Some(guard));
+                                Ok::<_, std::io::Error>(TokioIo::new(tracked))
                             }
                         },
                     ))
@@ -734,6 +841,7 @@ fn tls_fingerprint(
     tls: Option<&BackendTlsInfo>,
     client_id: Option<&ClientIdentity>,
     enforce_digest: Option<&str>,
+    audit_digest: Option<&str>,
     client_cert_blocked: bool,
 ) -> u64 {
     let Some(info) = tls else {
@@ -751,6 +859,7 @@ fn tls_fingerprint(
         false.hash(&mut hasher);
     }
     enforce_digest.hash(&mut hasher);
+    audit_digest.hash(&mut hasher);
     client_cert_blocked.hash(&mut hasher);
     hasher.finish() | (1u64 << 63)
 }
@@ -2464,7 +2573,21 @@ mod tests {
         let refusing = tokio::net::TcpSocket::new_v4().unwrap();
         refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = refusing.local_addr().unwrap();
-        let connect = || client.get_or_connect_channel(addr, (addr, 0), 0, None, None, None);
+        let (test_metrics, _reg) = ProxyMetrics::isolated();
+        let connect = || {
+            client.get_or_connect_channel(
+                addr,
+                (addr, 0),
+                0,
+                "auth",
+                addr.port(),
+                None,
+                None,
+                None,
+                None,
+                Arc::clone(&test_metrics.tls_compliance),
+            )
+        };
 
         tokio::time::advance(CHANNEL_IDLE_TTL - Duration::from_secs(1)).await;
         assert!(connect().await.is_err());
@@ -2532,13 +2655,15 @@ mod tests {
             stack: Default::default(),
         });
 
-        // 1. tls_fingerprint distinguishes enforce_digest and cert_blocked.
-        let fp_none = tls_fingerprint(Some(&btls_p384), None, None, false);
-        let fp_enf_a = tls_fingerprint(Some(&btls_p384), None, Some("enf-a"), false);
-        let fp_enf_b = tls_fingerprint(Some(&btls_p384), None, Some("enf-b"), false);
-        let fp_blocked = tls_fingerprint(Some(&btls_p384), None, Some("enf-a"), true);
+        // 1. tls_fingerprint distinguishes enforce_digest, audit_digest, and cert_blocked.
+        let fp_none = tls_fingerprint(Some(&btls_p384), None, None, None, false);
+        let fp_enf_a = tls_fingerprint(Some(&btls_p384), None, Some("enf-a"), None, false);
+        let fp_enf_b = tls_fingerprint(Some(&btls_p384), None, Some("enf-b"), None, false);
+        let fp_aud_a = tls_fingerprint(Some(&btls_p384), None, Some("enf-a"), Some("aud-a"), false);
+        let fp_blocked = tls_fingerprint(Some(&btls_p384), None, Some("enf-a"), None, true);
         assert_ne!(fp_none, fp_enf_a);
         assert_ne!(fp_enf_a, fp_enf_b);
+        assert_ne!(fp_enf_a, fp_aud_a);
         assert_ne!(fp_enf_a, fp_blocked);
 
         // 2. evict_superseded_policy drops stale TLS channels while preserving plaintext.

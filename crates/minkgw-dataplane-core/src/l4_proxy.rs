@@ -335,10 +335,48 @@ pub async fn peek_client_hello(stream: &tokio::net::TcpStream) -> std::io::Resul
     peek_client_hello_within(stream, CLIENT_HELLO_DEADLINE).await
 }
 
+enum ClientHelloPeekWithSummary {
+    Complete(
+        Option<String>,
+        Option<crate::tls_compliance::ClientHelloSummary>,
+    ),
+    Incomplete,
+    NotTls,
+}
+
+async fn peek_client_hello_with_summary(
+    stream: &tokio::net::TcpStream,
+    capture_summary: bool,
+) -> std::io::Result<ClientHelloPeekWithSummary> {
+    peek_client_hello_within_with_summary(stream, CLIENT_HELLO_DEADLINE, capture_summary).await
+}
+
 async fn peek_client_hello_within(
     stream: &tokio::net::TcpStream,
     budget: std::time::Duration,
 ) -> std::io::Result<ClientHelloPeek> {
+    match peek_client_hello_within_with_summary(stream, budget, false).await? {
+        ClientHelloPeekWithSummary::Complete(sni, _) => Ok(ClientHelloPeek::Complete(sni)),
+        ClientHelloPeekWithSummary::Incomplete => Ok(ClientHelloPeek::Incomplete),
+        ClientHelloPeekWithSummary::NotTls => Ok(ClientHelloPeek::NotTls),
+    }
+}
+
+fn summarize_client_hello_buf(buf: &[u8]) -> Option<crate::tls_compliance::ClientHelloSummary> {
+    let mut acceptor = rustls::server::Acceptor::default();
+    let mut slice = buf;
+    acceptor.read_tls(&mut slice).ok()?;
+    let accepted = acceptor.accept().ok()??;
+    Some(crate::tls_compliance::classify_client_hello(
+        &accepted.client_hello(),
+    ))
+}
+
+async fn peek_client_hello_within_with_summary(
+    stream: &tokio::net::TcpStream,
+    budget: std::time::Duration,
+    capture_summary: bool,
+) -> std::io::Result<ClientHelloPeekWithSummary> {
     let mut buf = vec![0u8; CLIENT_HELLO_PEEK_BUF];
     let deadline = tokio::time::Instant::now() + budget;
     let mut last_n = 0usize;
@@ -346,7 +384,7 @@ async fn peek_client_hello_within(
     loop {
         let n = match tokio::time::timeout_at(deadline, stream.peek(&mut buf)).await {
             Ok(res) => res?,
-            Err(_) if last_n > 0 => return Ok(ClientHelloPeek::Incomplete),
+            Err(_) if last_n > 0 => return Ok(ClientHelloPeekWithSummary::Incomplete),
             Err(_) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
@@ -364,7 +402,7 @@ async fn peek_client_hello_within(
             ClientHelloPeek::Incomplete if n < buf.len() => {
                 let now = tokio::time::Instant::now();
                 if now >= deadline {
-                    return Ok(ClientHelloPeek::Incomplete);
+                    return Ok(ClientHelloPeekWithSummary::Incomplete);
                 }
                 if n == last_n {
                     let remaining = deadline.saturating_duration_since(now);
@@ -376,7 +414,14 @@ async fn peek_client_hello_within(
                 }
                 last_n = n;
             }
-            other => return Ok(other),
+            ClientHelloPeek::Complete(sni) => {
+                let summary = capture_summary
+                    .then(|| summarize_client_hello_buf(&buf[..n]))
+                    .flatten();
+                return Ok(ClientHelloPeekWithSummary::Complete(sni, summary));
+            }
+            ClientHelloPeek::Incomplete => return Ok(ClientHelloPeekWithSummary::Incomplete),
+            ClientHelloPeek::NotTls => return Ok(ClientHelloPeekWithSummary::NotTls),
         }
     }
 }
@@ -438,12 +483,13 @@ impl L4Config {
     /// optional per-dial `client_identity_withheld` flag when backend `enforce`
     /// and a client identity are both active) for a valid `BackendTLSPolicy`
     /// targeting `(namespace, service, port)`.
-    pub(crate) fn backend_tls_client_config(
+    pub(crate) fn backend_tls_client_config_with_recorder(
         &self,
         namespace: &str,
         service: &str,
         port: u16,
         info: &crate::router::BackendTlsInfo,
+        recorder: Option<&Arc<crate::tls_compliance::TlsComplianceRecorder>>,
     ) -> Result<
         (
             Arc<rustls::ClientConfig>,
@@ -465,10 +511,16 @@ impl L4Config {
             .tls_policy
             .as_deref()
             .and_then(|p| p.enforce_backend.as_ref());
-        let built = crate::tls::build_backend_tls_client_config_for_policy(
+        let audit = self
+            .tls_policy
+            .as_deref()
+            .and_then(|p| p.audit_backend.as_ref());
+        let built = crate::tls::build_backend_tls_client_config_for_policy_with_audit(
             info,
             self.client_identity.as_deref(),
             enforce,
+            audit,
+            recorder,
         )?;
         let dial = built.for_dial();
         self.tls_client_configs.insert(key, built);
@@ -628,6 +680,10 @@ pub struct TlsPassthroughListener {
     /// classification rejected it under `enforce`. Distinct from a malformed
     /// or missing certificate (`cert == None && !cert_blocked`).
     pub cert_blocked: bool,
+    /// Pre-classified SPKI info for `cert` (zero-ASN.1-parse frontend audit).
+    pub cert_info: Option<crate::tls_policy::CertKeyInfo>,
+    /// Compiled TLS crypto policy governing this listener (for frontend audit/reject).
+    pub policy: Option<Arc<crate::tls_policy::CompiledTlsPolicy>>,
     /// Equality key of `terminate_server_config` for reuse across endpoint-only
     /// config updates.
     pub(crate) terminate_config_key: Option<Arc<TerminateConfigKey>>,
@@ -666,6 +722,8 @@ pub enum MuxDecision {
         port: u16,
         cert: Arc<rustls::sign::CertifiedKey>,
         server_config: Option<Arc<rustls::ServerConfig>>,
+        cert_info: Option<crate::tls_policy::CertKeyInfo>,
+        policy: Option<Arc<crate::tls_policy::CompiledTlsPolicy>>,
     },
     /// Reject the connection (drop it). Used when SNI matches a TLS Passthrough listener
     /// hostname but no passthrough route exists for it, or when a Terminate listener's
@@ -721,6 +779,8 @@ fn sni_mux_decision_over<'a>(
                                 port: target.port,
                                 cert: cert.clone(),
                                 server_config: listener.terminate_server_config.clone(),
+                                cert_info: listener.cert_info.clone(),
+                                policy: listener.policy.clone(),
                             }
                         } else {
                             // Terminate mode but no cert — reject
@@ -895,16 +955,121 @@ pub struct Handoffs {
     pub https: Handoff,
 }
 
+/// Optional compliance telemetry context for a `TLSRoute` `Terminate` session.
+struct TerminateTelemetry {
+    recorder: Arc<crate::tls_compliance::TlsComplianceRecorder>,
+    listener_port: u16,
+    peer_ip: Option<std::net::IpAddr>,
+    sni: Option<String>,
+    client_hello: Option<crate::tls_compliance::ClientHelloSummary>,
+    cert_info: Option<crate::tls_policy::CertKeyInfo>,
+    frontend_enforce: Option<Arc<crate::tls_policy::CompiledRuleSet>>,
+    frontend_audit: Option<Arc<crate::tls_policy::CompiledRuleSet>>,
+    backend_service: String,
+    backend_port: u16,
+    backend_sni: Option<String>,
+    backend_enforce: Option<Arc<crate::tls_policy::CompiledRuleSet>>,
+    backend_audit: Option<Arc<crate::tls_policy::CompiledRuleSet>>,
+    client_identity_info: Option<crate::tls_policy::CertKeyInfo>,
+    client_identity_leaf_der: Option<Vec<u8>>,
+}
+
+fn record_terminate_frontend_audit(
+    tel: &TerminateTelemetry,
+    protocol_version: Option<rustls::ProtocolVersion>,
+    kx_group: Option<rustls::NamedGroup>,
+) {
+    let Some(audit) = tel.frontend_audit.as_deref() else {
+        return;
+    };
+    let tls_ver_label = protocol_version.map(crate::tls_compliance::protocol_version_label);
+    let kx_label = kx_group.map(crate::tls_compliance::kx_group_label);
+    let mut emitted_tls_version = false;
+
+    if let Some(summary) = tel.client_hello.as_ref() {
+        let mut summary = summary.clone();
+        if let Some(ver) = protocol_version {
+            summary.offers_tls13 = ver == rustls::ProtocolVersion::TLSv1_3;
+        }
+        let resolved_key_alg = tel
+            .cert_info
+            .as_ref()
+            .and_then(crate::tls_policy::CertKeyInfo::leaf_signature_algorithm);
+        for (reason, alg) in
+            crate::tls_compliance::evaluate_client_hello_audit(&summary, audit, resolved_key_alg)
+        {
+            if reason == crate::tls_compliance::ViolationReason::TlsVersion {
+                emitted_tls_version = true;
+            }
+            let mut ev = crate::tls_compliance::ComplianceEvent::new(
+                crate::tls_compliance::TlsDirection::Frontend,
+                crate::tls_compliance::ComplianceAction::Audited,
+                reason,
+                alg,
+            );
+            ev.listener_port = Some(tel.listener_port);
+            ev.sni = tel.sni.clone();
+            ev.peer_ip = tel.peer_ip;
+            ev.tls_version = tls_ver_label;
+            ev.kx_group = kx_label;
+            tel.recorder.record_violation(&ev);
+        }
+    }
+
+    if !emitted_tls_version
+        && protocol_version.is_some_and(|v| !audit.protocol_versions.iter().any(|pv| pv.version == v))
+    {
+        let ver_label = tls_ver_label.unwrap_or("TLSv1.2");
+        let mut ev = crate::tls_compliance::ComplianceEvent::new(
+            crate::tls_compliance::TlsDirection::Frontend,
+            crate::tls_compliance::ComplianceAction::Audited,
+            crate::tls_compliance::ViolationReason::TlsVersion,
+            ver_label,
+        );
+        ev.listener_port = Some(tel.listener_port);
+        ev.sni = tel.sni.clone();
+        ev.peer_ip = tel.peer_ip;
+        ev.tls_version = tls_ver_label;
+        ev.kx_group = kx_label;
+        tel.recorder.record_violation(&ev);
+    }
+
+    if let Some(info) = tel.cert_info.as_ref() {
+        if audit.blocks_key(&info.leaf).is_some() {
+            let mut ev = crate::tls_compliance::ComplianceEvent::new(
+                crate::tls_compliance::TlsDirection::Frontend,
+                crate::tls_compliance::ComplianceAction::Audited,
+                crate::tls_compliance::ViolationReason::ServerCertKey,
+                crate::tls_compliance::algorithm_label(&info.leaf),
+            );
+            ev.listener_port = Some(tel.listener_port);
+            ev.sni = tel.sni.clone();
+            ev.peer_ip = tel.peer_ip;
+            ev.tls_version = tls_ver_label;
+            ev.kx_group = kx_label;
+            tel.recorder.record_violation(&ev);
+        }
+        for inter in &info.intermediates {
+            if audit.blocks_key(inter).is_some() {
+                let mut ev = crate::tls_compliance::ComplianceEvent::new(
+                    crate::tls_compliance::TlsDirection::Frontend,
+                    crate::tls_compliance::ComplianceAction::Audited,
+                    crate::tls_compliance::ViolationReason::ServerCertKey,
+                    crate::tls_compliance::algorithm_label(inter),
+                );
+                ev.listener_port = Some(tel.listener_port);
+                ev.sni = tel.sni.clone();
+                ev.peer_ip = tel.peer_ip;
+                ev.tls_version = tls_ver_label;
+                ev.kx_group = kx_label;
+                tel.recorder.record_violation(&ev);
+            }
+        }
+    }
+}
+
 /// Perform TLS termination on a raw TCP stream and proxy to a backend,
 /// optionally re-encrypting the upstream leg according to a `BackendTLSPolicy`.
-///
-/// 1. Validate upstream `ServerName` when `backend_tls` is configured
-/// 2. Accept the downstream TLS handshake with the listener's cert
-/// 3. Connect to the backend over TCP, and originate TLS when `backend_tls` is `Some`
-/// 4. Copy bidirectionally between the decrypted downstream stream and the backend
-///
-/// The client's handshake must finish within `tls::TLS_HANDSHAKE_TIMEOUT`, and
-/// step 3 as a whole within the [`ConnectLimit`].
 async fn handle_tls_terminate(
     stream: tokio::net::TcpStream,
     server_config: Arc<rustls::ServerConfig>,
@@ -914,17 +1079,19 @@ async fn handle_tls_terminate(
         Arc<rustls::ClientConfig>,
         Option<Arc<std::sync::atomic::AtomicBool>>,
     )>,
+    telemetry: Option<TerminateTelemetry>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let limit = ConnectLimit::from_env();
     let connect = tokio::net::TcpStream::connect(backend_addr);
     end_session(
-        terminate_tls(
+        terminate_tls_with_telemetry(
             stream,
             server_config,
             backend_addr,
             limit,
             connect,
             backend_tls,
+            telemetry,
         )
         .await?,
     )
@@ -933,6 +1100,7 @@ async fn handle_tls_terminate(
 /// [`handle_tls_terminate`] over any transport. `connect` runs once the client
 /// has completed its handshake. Errors before the first copied byte are the
 /// outer ones; the inner result is how the session ended.
+#[cfg(test)]
 async fn terminate_tls<C, U>(
     stream: C,
     server_config: Arc<rustls::ServerConfig>,
@@ -944,6 +1112,35 @@ async fn terminate_tls<C, U>(
         Arc<rustls::ClientConfig>,
         Option<Arc<std::sync::atomic::AtomicBool>>,
     )>,
+) -> Result<std::io::Result<(u64, u64)>, Box<dyn std::error::Error>>
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    terminate_tls_with_telemetry(
+        stream,
+        server_config,
+        backend_addr,
+        limit,
+        connect,
+        backend_tls,
+        None,
+    )
+    .await
+}
+
+async fn terminate_tls_with_telemetry<C, U>(
+    stream: C,
+    server_config: Arc<rustls::ServerConfig>,
+    backend_addr: &str,
+    limit: ConnectLimit,
+    connect: impl std::future::Future<Output = std::io::Result<U>>,
+    backend_tls: Option<(
+        String,
+        Arc<rustls::ClientConfig>,
+        Option<Arc<std::sync::atomic::AtomicBool>>,
+    )>,
+    telemetry: Option<TerminateTelemetry>,
 ) -> Result<std::io::Result<(u64, u64)>, Box<dyn std::error::Error>>
 where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -961,20 +1158,107 @@ where
     };
 
     let acceptor = TlsAcceptor::from(server_config);
-    let tls_stream = crate::tls::limit_handshake("client", acceptor.accept(stream)).await?;
+    let tls_stream = match crate::tls::limit_handshake("client", acceptor.accept(stream)).await {
+        Ok(s) => s,
+        Err(e) => {
+            if let Some(tel) = telemetry.as_ref() {
+                let reason = crate::tls_compliance::attribute_frontend_handshake_error(
+                    &e,
+                    tel.client_hello.as_ref(),
+                    tel.frontend_enforce.as_deref(),
+                    false,
+                );
+                tel.recorder.record_handshake_failure(
+                    crate::tls_compliance::TlsDirection::Frontend,
+                    reason,
+                );
+            }
+            return Err(e.into());
+        }
+    };
+
+    let _frontend_stale = telemetry.as_ref().map(|tel| {
+        let conn = tls_stream.get_ref().1;
+        let ver = conn.protocol_version();
+        let kx = conn.negotiated_key_exchange_group().map(|g| g.name());
+        let cs = conn.negotiated_cipher_suite().map(|c| c.suite());
+        tel.recorder.record_handshake_success_opt(
+            crate::tls_compliance::TlsDirection::Frontend,
+            ver,
+            kx,
+            cs,
+        );
+        record_terminate_frontend_audit(tel, ver, kx);
+        tel.recorder
+            .track_connection(crate::tls_compliance::TlsDirection::Frontend)
+    });
+
     let idle = l4_idle_timeout();
     Ok(match upstream_tls_params {
         Some((server_name, connector, withheld)) => {
             let dial = async { connector.connect(server_name, connect.await?).await };
-            let upstream_tls = limit.run(backend_addr, dial).await?;
+            let upstream_tls = match limit.run(backend_addr, dial).await {
+                Ok(s) => s,
+                Err(e) => {
+                    if let Some(tel) = telemetry.as_ref() {
+                        let reason = crate::tls_compliance::attribute_backend_handshake_error(
+                            &e,
+                            tel.backend_enforce.as_deref(),
+                        );
+                        tel.recorder.record_handshake_failure(
+                            crate::tls_compliance::TlsDirection::Backend,
+                            reason,
+                        );
+                    }
+                    return Err(e.into());
+                }
+            };
             if let Some(flag) = withheld
                 && flag.load(std::sync::atomic::Ordering::Acquire)
             {
+                if let Some(tel) = telemetry.as_ref() {
+                    tel.recorder.record_handshake_failure(
+                        crate::tls_compliance::TlsDirection::Backend,
+                        crate::tls_compliance::FailureReason::SignatureScheme,
+                    );
+                }
                 return Err(format!(
                     "outbound TLS connection to {backend_addr} aborted: client identity withheld by TLS crypto policy"
                 )
                 .into());
             }
+            let _backend_stale = telemetry.as_ref().map(|tel| {
+                let conn = upstream_tls.get_ref().1;
+                let ver = conn.protocol_version();
+                let kx = conn.negotiated_key_exchange_group().map(|g| g.name());
+                let cs = conn.negotiated_cipher_suite().map(|c| c.suite());
+                tel.recorder.record_handshake_success_opt(
+                    crate::tls_compliance::TlsDirection::Backend,
+                    ver,
+                    kx,
+                    cs,
+                );
+                if let Some(audit) = tel.backend_audit.as_deref() {
+                    let ctx = crate::tls_compliance::BackendAuditContext {
+                        backend_service: Some(&tel.backend_service),
+                        backend_port: Some(tel.backend_port),
+                        sni: tel.backend_sni.as_deref(),
+                        peer_ip: tel.peer_ip,
+                        client_identity_info: tel.client_identity_info.as_ref(),
+                        client_identity_leaf_der: tel.client_identity_leaf_der.as_deref(),
+                    };
+                    crate::tls_compliance::audit_negotiated_backend_params(
+                        audit,
+                        &tel.recorder,
+                        ver,
+                        kx,
+                        cs,
+                        &ctx,
+                    );
+                }
+                tel.recorder
+                    .track_connection(crate::tls_compliance::TlsDirection::Backend)
+            });
             copy_bidirectional_idle(tls_stream, upstream_tls, idle).await
         }
         None => {
@@ -1055,6 +1339,7 @@ pub(crate) async fn accept_loop(
     lbs: ServiceLbMap,
     handoffs: Handoffs,
     drain: Drain,
+    recorder: Option<Arc<crate::tls_compliance::TlsComplianceRecorder>>,
 ) {
     let _hold = drain.hold();
     let mut draining = std::pin::pin!(drain.started());
@@ -1087,10 +1372,12 @@ pub(crate) async fn accept_loop(
         let cfg = l4_config.clone();
         let lb = lbs.clone();
         let handoffs = handoffs.clone();
+        let recorder = recorder.clone();
         let hold = drain.hold();
         tokio::spawn(async move {
             let _hold = hold;
-            let connection = handle_l4_connection(stream, peer, port, &cfg, &lb, &handoffs);
+            let connection =
+                handle_l4_connection(stream, peer, port, &cfg, &lb, &handoffs, recorder.as_ref());
             serve_connection(permit, peer, port, connection).await;
         });
     }
@@ -1109,29 +1396,23 @@ async fn serve_connection(
 }
 
 /// The dataplane's listener manager.
-///
-/// Binds every Gateway listener port in the current config - HTTP, HTTPS, TLS,
-/// TCP and UDP - and **follows config changes**: a listener on a new port is
-/// bound within a second of the controller programming it and released when it
-/// goes away. A failed bind is retried every second while the port is wanted.
-/// Health and metrics ports are never touched. Each pass is one
-/// `ListenerManager::tick`.
-///
-/// For each incoming connection:
-/// - port has a TCPRoute: pick a weighted backend and proxy raw bytes
-/// - UDP port: `udp_proxy::udp_listener_loop` (per-client sessions)
-/// - HTTP-only port: hand the socket to the stack's HTTP service untouched
-/// - otherwise: peek the ClientHello, decide per SNI - TLS passthrough,
-///   TLSRoute terminate, HTTPS hand-off to the stack, or reject
-///
-/// Once `drain` starts, nothing is bound any more and every TCP listener is
-/// closed. Returns when the last session has ended: the sessions are tasks on
-/// the caller's runtime, which has to live as long as they do.
 pub async fn run_l4_proxy(
     l4_config: L4ConfigSlot,
     lbs: ServiceLbMap,
     handoffs: Handoffs,
     drain: Drain,
+) {
+    run_l4_proxy_with_recorder(l4_config, lbs, handoffs, drain, None).await;
+}
+
+/// [`run_l4_proxy`] with an optional [`crate::tls_compliance::TlsComplianceRecorder`]
+/// attached to `TLSRoute` `Terminate` connections.
+pub async fn run_l4_proxy_with_recorder(
+    l4_config: L4ConfigSlot,
+    lbs: ServiceLbMap,
+    handoffs: Handoffs,
+    drain: Drain,
+    recorder: Option<Arc<crate::tls_compliance::TlsComplianceRecorder>>,
 ) {
     let hold = drain.hold();
     let mut manager = ListenerManager::new();
@@ -1140,6 +1421,7 @@ pub async fn run_l4_proxy(
         lbs,
         handoffs,
         drain: drain.clone(),
+        recorder,
     };
     let passes = async {
         loop {
@@ -1168,6 +1450,7 @@ async fn handle_l4_connection(
     l4_config: &L4ConfigSlot,
     lbs: &ServiceLbMap,
     handoffs: &Handoffs,
+    recorder: Option<&Arc<crate::tls_compliance::TlsComplianceRecorder>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = l4_config.load();
 
@@ -1195,20 +1478,19 @@ async fn handle_l4_connection(
             Ok(())
         }
         PortRole::Tls => {
-            // Peek the ClientHello without consuming bytes from the socket,
-            // waiting for segmented hellos to arrive in full so SNI routing
-            // sees the real name.
-            let sni = match peek_client_hello(&stream).await? {
-                ClientHelloPeek::Complete(sni) => sni,
-                ClientHelloPeek::Incomplete => {
-                    log::debug!(
-                        "L4 proxy: ClientHello from {} incomplete after deadline",
-                        peer
-                    );
-                    None
-                }
-                ClientHelloPeek::NotTls => None,
-            };
+            let capture_summary = recorder.is_some();
+            let (sni, client_hello) =
+                match peek_client_hello_with_summary(&stream, capture_summary).await? {
+                    ClientHelloPeekWithSummary::Complete(sni, summary) => (sni, summary),
+                    ClientHelloPeekWithSummary::Incomplete => {
+                        log::debug!(
+                            "L4 proxy: ClientHello from {} incomplete after deadline",
+                            peer
+                        );
+                        (None, None)
+                    }
+                    ClientHelloPeekWithSummary::NotTls => (None, None),
+                };
             match sni_mux_decision_for_port(&cfg, sni.as_deref(), port) {
                 MuxDecision::Passthrough {
                     namespace,
@@ -1233,6 +1515,8 @@ async fn handle_l4_connection(
                     port: backend_port,
                     cert: _,
                     server_config,
+                    cert_info,
+                    policy,
                 } => {
                     let Some(server_config) = server_config else {
                         warn!(
@@ -1244,6 +1528,7 @@ async fn handle_l4_connection(
                         )
                         .into());
                     };
+                    let mut backend_sni: Option<String> = None;
                     let backend_tls = match crate::router::lookup_backend_tls_entry(
                         &cfg.backend_tls,
                         &namespace,
@@ -1263,14 +1548,35 @@ async fn handle_l4_connection(
                             .into());
                         }
                         Some(crate::router::BackendTlsEntry::Valid(info)) => {
-                            let (client_config, withheld) = cfg
-                                .backend_tls_client_config(&namespace, &service, backend_port, info)
-                                .map_err(|e| {
-                                    format!(
+                            backend_sni = Some(info.hostname.to_string());
+                            let (client_config, withheld) = match cfg
+                                .backend_tls_client_config_with_recorder(
+                                    &namespace,
+                                    &service,
+                                    backend_port,
+                                    info,
+                                    recorder,
+                                ) {
+                                Ok(pair) => pair,
+                                Err(e) => {
+                                    if let Some(rec) = recorder {
+                                        let reason = if cfg.client_cert_blocked {
+                                            crate::tls_compliance::FailureReason::ClientCertKey
+                                        } else {
+                                            crate::tls_compliance::FailureReason::TrustAnchorKey
+                                        };
+                                        rec.record_handshake_failure(
+                                            crate::tls_compliance::TlsDirection::Backend,
+                                            reason,
+                                        );
+                                    }
+                                    return Err(format!(
                                         "failed to build BackendTLSPolicy client config for {}/{}:{}: {}",
                                         namespace, service, backend_port, e
                                     )
-                                })?;
+                                    .into());
+                                }
+                            };
                             Some((info.hostname.to_string(), client_config, withheld))
                         }
                     };
@@ -1289,7 +1595,39 @@ async fn handle_l4_connection(
                         addr,
                         backend_tls.is_some()
                     );
-                    handle_tls_terminate(stream, server_config, &addr, backend_tls).await?;
+                    let telemetry = recorder.map(|rec| TerminateTelemetry {
+                        recorder: Arc::clone(rec),
+                        listener_port: port,
+                        peer_ip: Some(peer.ip()),
+                        sni: sni.clone(),
+                        client_hello,
+                        cert_info,
+                        frontend_enforce: policy
+                            .as_deref()
+                            .and_then(|p| p.enforce_frontend.clone()),
+                        frontend_audit: policy.as_deref().and_then(|p| p.audit_frontend.clone()),
+                        backend_service: service.clone(),
+                        backend_port,
+                        backend_sni,
+                        backend_enforce: cfg
+                            .tls_policy
+                            .as_deref()
+                            .and_then(|p| p.enforce_backend.clone()),
+                        backend_audit: cfg
+                            .tls_policy
+                            .as_deref()
+                            .and_then(|p| p.audit_backend.clone()),
+                        client_identity_info: cfg
+                            .client_identity
+                            .as_deref()
+                            .and_then(|id| id.cert_info.clone()),
+                        client_identity_leaf_der: cfg
+                            .client_identity
+                            .as_deref()
+                            .and_then(|id| id.cert_chain_der.first().cloned()),
+                    });
+                    handle_tls_terminate(stream, server_config, &addr, backend_tls, telemetry)
+                        .await?;
                 }
                 MuxDecision::Terminate => {
                     if cfg.https_ports.contains(&port) {
@@ -1311,7 +1649,7 @@ async fn handle_l4_connection(
                     }
                 }
                 MuxDecision::Reject => {
-                    if let Some(deny_cfg) =
+                    if let Some((deny_cfg, has_policy_enforce)) =
                         blocked_terminate_server_config(&cfg, sni.as_deref(), port)
                     {
                         warn!(
@@ -1320,6 +1658,24 @@ async fn handle_l4_connection(
                             peer,
                             port
                         );
+                        if let Some(rec) = recorder {
+                            rec.record_handshake_failure(
+                                crate::tls_compliance::TlsDirection::Frontend,
+                                crate::tls_compliance::FailureReason::ServerCertKey,
+                            );
+                            if has_policy_enforce {
+                                let mut ev = crate::tls_compliance::ComplianceEvent::new(
+                                    crate::tls_compliance::TlsDirection::Frontend,
+                                    crate::tls_compliance::ComplianceAction::Rejected,
+                                    crate::tls_compliance::ViolationReason::ServerCertKey,
+                                    "other",
+                                );
+                                ev.listener_port = Some(port);
+                                ev.sni = sni.clone();
+                                ev.peer_ip = Some(peer.ip());
+                                rec.record_violation(&ev);
+                            }
+                        }
                         let acceptor = tokio_rustls::TlsAcceptor::from(deny_cfg);
                         let _ =
                             crate::tls::limit_handshake("client", acceptor.accept(stream)).await;
@@ -1383,13 +1739,12 @@ pub fn sni_mux_decision_for_port(cfg: &L4Config, sni: Option<&str>, port: u16) -
 
 /// If `sni` on `port` matches a `TLSRoute` `Terminate` listener whose
 /// certificate is explicitly blocked (`cert_blocked == true`), return its
-/// prebuilt deny-all `ServerConfig` so the peer receives a fatal
-/// `access_denied` TLS alert.
+/// prebuilt deny-all `ServerConfig` and whether frontend `enforce` is active.
 fn blocked_terminate_server_config(
     cfg: &L4Config,
     sni: Option<&str>,
     port: u16,
-) -> Option<Arc<rustls::ServerConfig>> {
+) -> Option<(Arc<rustls::ServerConfig>, bool)> {
     let hostname = sni
         .map(|h| h.strip_suffix('.').unwrap_or(h))
         .filter(|h| !h.is_empty())?;
@@ -1400,7 +1755,14 @@ fn blocked_terminate_server_config(
     let best = find_best_matching_listener(hostname, on_port)?;
     if best.tls_mode == TlsMode::Terminate && best.cert_blocked {
         lookup_route_in_listener(hostname, &best.routes)?;
-        return best.terminate_server_config.clone();
+        let has_enforce = best
+            .policy
+            .as_deref()
+            .is_some_and(|p| p.enforce_frontend.is_some());
+        return best
+            .terminate_server_config
+            .clone()
+            .map(|c| (c, has_enforce));
     }
     None
 }
@@ -1502,6 +1864,8 @@ mod tests {
             cert: None,
             terminate_server_config: None,
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 8443,
         });
@@ -1531,6 +1895,8 @@ mod tests {
             cert: None,
             terminate_server_config: None,
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 8443,
         });
@@ -1567,7 +1933,7 @@ mod tests {
         let (accepted, peer) = front.accept().await.unwrap();
         client.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
 
-        handle_l4_connection(accepted, peer, 8080, &slot, &lbs, &handoffs)
+        handle_l4_connection(accepted, peer, 8080, &slot, &lbs, &handoffs, None)
             .await
             .unwrap();
         let handed = http_rx
@@ -1766,6 +2132,8 @@ mod tests {
             cert: None,
             terminate_server_config: None,
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 0,
         });
@@ -1913,6 +2281,8 @@ mod tests {
             cert: None,
             terminate_server_config: None,
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 8443,
         });
@@ -1957,6 +2327,8 @@ mod tests {
                         cert: None,
                         terminate_server_config: None,
                         cert_blocked: false,
+                        cert_info: None,
+                        policy: None,
                         terminate_config_key: None,
                         listener_port: wanted,
                     })
@@ -2030,6 +2402,8 @@ mod tests {
             cert: None,
             terminate_server_config: None,
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 0,
         });
@@ -2082,6 +2456,8 @@ mod tests {
             cert: None,
             terminate_server_config: None,
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 0,
         });
@@ -2095,6 +2471,8 @@ mod tests {
             cert: None,
             terminate_server_config: None,
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 0,
         });
@@ -2157,6 +2535,8 @@ mod tests {
             cert: None,
             terminate_server_config: None,
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 443,
         };
@@ -2222,6 +2602,8 @@ mod tests {
             cert: None,
             terminate_server_config: None,
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 0,
         });
@@ -2268,6 +2650,8 @@ mod tests {
             cert: None,
             terminate_server_config: None,
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 0,
         });
@@ -2304,6 +2688,8 @@ mod tests {
             cert: None,
             terminate_server_config: None,
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 0,
         });
@@ -2345,6 +2731,8 @@ mod tests {
                 crate::tls::build_tls_terminate_server_config(Arc::new(ck), None).unwrap(),
             ),
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 8443,
         });
@@ -2392,6 +2780,8 @@ mod tests {
             cert: None, // No cert
             terminate_server_config: None,
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 8443,
         });
@@ -2423,6 +2813,8 @@ mod tests {
             cert: None,
             terminate_server_config: None,
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 443,
         });
@@ -2439,6 +2831,8 @@ mod tests {
                 crate::tls::build_tls_terminate_server_config(Arc::new(ck), None).unwrap(),
             ),
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 8443,
         });
@@ -2483,6 +2877,8 @@ mod tests {
                 crate::tls::build_tls_terminate_server_config(Arc::new(ck), None).unwrap(),
             ),
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 8883,
         });
@@ -2496,6 +2892,8 @@ mod tests {
             cert: None,
             terminate_server_config: None,
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 8883,
         });
@@ -2538,6 +2936,8 @@ mod tests {
                 cert: None,
                 terminate_server_config: None,
                 cert_blocked: false,
+                cert_info: None,
+                policy: None,
                 terminate_config_key: None,
                 listener_port: 443,
             },
@@ -2548,6 +2948,8 @@ mod tests {
                 cert: None,
                 terminate_server_config: None,
                 cert_blocked: false,
+                cert_info: None,
+                policy: None,
                 terminate_config_key: None,
                 listener_port: 443,
             },
@@ -2570,6 +2972,8 @@ mod tests {
                 cert: None,
                 terminate_server_config: None,
                 cert_blocked: false,
+                cert_info: None,
+                policy: None,
                 terminate_config_key: None,
                 listener_port: 443,
             },
@@ -2580,6 +2984,8 @@ mod tests {
                 cert: None,
                 terminate_server_config: None,
                 cert_blocked: false,
+                cert_info: None,
+                policy: None,
                 terminate_config_key: None,
                 listener_port: 443,
             },
@@ -2601,6 +3007,8 @@ mod tests {
                 cert: None,
                 terminate_server_config: None,
                 cert_blocked: false,
+                cert_info: None,
+                policy: None,
                 terminate_config_key: None,
                 listener_port: 443,
             },
@@ -2611,6 +3019,8 @@ mod tests {
                 cert: None,
                 terminate_server_config: None,
                 cert_blocked: false,
+                cert_info: None,
+                policy: None,
                 terminate_config_key: None,
                 listener_port: 443,
             },
@@ -2680,6 +3090,8 @@ mod tests {
                 crate::tls::build_tls_terminate_server_config(Arc::new(ck), None).unwrap(),
             ),
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 8883,
         });
@@ -2695,6 +3107,8 @@ mod tests {
             cert: None,
             terminate_server_config: None,
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 8883,
         });
@@ -3527,7 +3941,7 @@ mod tests {
 
         let task = tokio::spawn(async move {
             let (sock, peer) = front.accept().await.map_err(|e| e.to_string())?;
-            handle_l4_connection(sock, peer, front_addr.port(), &slot, &lbs, &handoffs)
+            handle_l4_connection(sock, peer, front_addr.port(), &slot, &lbs, &handoffs, None)
                 .await
                 .map_err(|e| e.to_string())
         });
@@ -3570,6 +3984,8 @@ mod tests {
                                     .unwrap()
                             }),
                         cert_blocked: false,
+                        cert_info: None,
+                        policy: None,
                         terminate_config_key: None,
                         listener_port: addr.port(),
                     });
@@ -3604,7 +4020,8 @@ mod tests {
             }
             let start = tokio::time::Instant::now();
             let lbs = ServiceLbMap::default();
-            let served = handle_l4_connection(accepted, peer, addr.port(), &slot, &lbs, &handoffs);
+            let served =
+                handle_l4_connection(accepted, peer, addr.port(), &slot, &lbs, &handoffs, None);
             let error = served.await.unwrap_err().to_string();
             assert_eq!(start.elapsed().as_secs(), 10, "{case}");
             assert!(error.contains(&backend.addr.to_string()), "{case}: {error}");
@@ -3644,6 +4061,8 @@ mod tests {
                 crate::tls::build_tls_terminate_server_config(gw_ck, None).unwrap(),
             ),
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 0,
         });
@@ -3690,6 +4109,8 @@ mod tests {
                     crate::tls::build_tls_terminate_server_config(Arc::clone(c), None).unwrap()
                 }),
                 cert_blocked: false,
+                cert_info: None,
+                policy: None,
                 terminate_config_key: None,
                 listener_port: 0,
             });
@@ -3802,6 +4223,8 @@ mod tests {
                 crate::tls::build_tls_terminate_server_config(gw_ck, None).unwrap(),
             ),
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 0,
         });
@@ -3972,6 +4395,8 @@ mod tests {
                 crate::tls::build_tls_terminate_server_config(gw_ck, None).unwrap(),
             ),
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 0,
         });
@@ -4417,6 +4842,8 @@ mod tests {
                     .unwrap(),
                 ),
                 cert_blocked: false,
+                cert_info: None,
+                policy: None,
                 terminate_config_key: None,
                 listener_port: 0,
             });
@@ -4647,6 +5074,8 @@ mod tests {
                 .unwrap(),
             ),
             cert_blocked: false,
+            cert_info: None,
+            policy: None,
             terminate_config_key: None,
             listener_port: 0,
         });

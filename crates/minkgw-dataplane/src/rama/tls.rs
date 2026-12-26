@@ -23,11 +23,43 @@ use minkgw_dataplane_core::ext_authz::url_encode_cert_der_as_pem;
 use minkgw_dataplane_core::router::{BackendTlsInfo, ClientIdentity};
 use minkgw_dataplane_core::tls::{PortHandshake, PortServerConfigs, limit_handshake};
 
+use std::net::IpAddr;
+use std::sync::OnceLock;
+
+use minkgw_dataplane_core::tls::SniLookupResult;
+use minkgw_dataplane_core::tls_compliance::{
+    ClientHelloSummary, ComplianceAction, ComplianceEvent, FailureReason, StalePolicyGuard,
+    TlsComplianceRecorder, TlsDirection, ViolationReason, algorithm_label,
+    attribute_frontend_handshake_error, classify_client_hello, evaluate_client_hello_audit,
+    kx_group_label, protocol_version_label,
+};
+use minkgw_dataplane_core::tls_policy::{CertKeyInfo, CompiledRuleSet};
+
 /// Verified frontend leaf client certificate encoded as Envoy URL-escaped PEM.
 #[derive(Clone, Debug)]
 pub struct FrontendClientCert(pub Arc<str>);
 
 impl rama::extensions::Extension for FrontendClientCert {}
+
+/// Stale-policy RAII guard attached to frontend HTTPS connections so upgraded
+/// WebSocket tasks can extend its lifetime until `copy_upgraded` exits.
+#[derive(Clone)]
+pub struct FrontendStalePolicyGuard(#[allow(dead_code)] pub Arc<StalePolicyGuard>);
+
+impl std::fmt::Debug for FrontendStalePolicyGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FrontendStalePolicyGuard")
+    }
+}
+
+impl rama::extensions::Extension for FrontendStalePolicyGuard {}
+
+struct ClientHelloCapture {
+    summary: ClientHelloSummary,
+    enforce: Option<Arc<CompiledRuleSet>>,
+    audit: Option<Arc<CompiledRuleSet>>,
+    sni_lookup: SniLookupResult,
+}
 
 /// Terminates TLS with the `ServerConfig` the core holds for the port the
 /// connection arrived on (certificates and client validation are per port) and
@@ -46,6 +78,214 @@ impl<S> PortTlsAcceptor<S> {
     }
 }
 
+struct HandshakeTelemetry {
+    recorder: Arc<TlsComplianceRecorder>,
+    capture: Arc<OnceLock<ClientHelloCapture>>,
+    port: Option<u16>,
+    peer_ip: Option<IpAddr>,
+}
+
+fn record_frontend_audit_on_accept(
+    tel: &HandshakeTelemetry,
+    protocol_version: Option<rustls::ProtocolVersion>,
+    kx_group: Option<rustls::NamedGroup>,
+) {
+    let Some(captured) = tel.capture.get() else {
+        return;
+    };
+    let Some(audit) = captured.audit.as_deref() else {
+        return;
+    };
+    let tls_ver_label = protocol_version.map(protocol_version_label);
+    let kx_label = kx_group.map(kx_group_label);
+    let mut emitted_tls_version = false;
+
+    let mut summary = captured.summary.clone();
+    if let Some(ver) = protocol_version {
+        summary.offers_tls13 = ver == rustls::ProtocolVersion::TLSv1_3;
+    }
+    let resolved_key_alg = match &captured.sni_lookup {
+        SniLookupResult::Cert(info) => info.leaf_signature_algorithm(),
+        _ => None,
+    };
+
+    for (reason, alg) in evaluate_client_hello_audit(&summary, audit, resolved_key_alg) {
+        if reason == ViolationReason::TlsVersion {
+            emitted_tls_version = true;
+        }
+        let mut ev = ComplianceEvent::new(
+            TlsDirection::Frontend,
+            ComplianceAction::Audited,
+            reason,
+            alg,
+        );
+        ev.listener_port = tel.port;
+        ev.sni = captured.summary.sni.clone();
+        ev.peer_ip = tel.peer_ip;
+        ev.tls_version = tls_ver_label;
+        ev.kx_group = kx_label;
+        tel.recorder.record_violation(&ev);
+    }
+
+    if !emitted_tls_version
+        && protocol_version.is_some_and(|v| !audit.protocol_versions.iter().any(|pv| pv.version == v))
+    {
+        let ver_label = tls_ver_label.unwrap_or("TLSv1.2");
+        let mut ev = ComplianceEvent::new(
+            TlsDirection::Frontend,
+            ComplianceAction::Audited,
+            ViolationReason::TlsVersion,
+            ver_label,
+        );
+        ev.listener_port = tel.port;
+        ev.sni = captured.summary.sni.clone();
+        ev.peer_ip = tel.peer_ip;
+        ev.tls_version = tls_ver_label;
+        ev.kx_group = kx_label;
+        tel.recorder.record_violation(&ev);
+    }
+
+    if let SniLookupResult::Cert(info) = &captured.sni_lookup {
+        record_served_cert_audit(
+            info,
+            audit,
+            tel,
+            &captured.summary.sni,
+            tls_ver_label,
+            kx_label,
+        );
+    }
+}
+
+fn record_served_cert_audit(
+    info: &CertKeyInfo,
+    audit: &CompiledRuleSet,
+    tel: &HandshakeTelemetry,
+    sni: &Option<String>,
+    tls_ver_label: Option<&'static str>,
+    kx_label: Option<&'static str>,
+) {
+    if audit.blocks_key(&info.leaf).is_some() {
+        let mut ev = ComplianceEvent::new(
+            TlsDirection::Frontend,
+            ComplianceAction::Audited,
+            ViolationReason::ServerCertKey,
+            algorithm_label(&info.leaf),
+        );
+        ev.listener_port = tel.port;
+        ev.sni = sni.clone();
+        ev.peer_ip = tel.peer_ip;
+        ev.tls_version = tls_ver_label;
+        ev.kx_group = kx_label;
+        tel.recorder.record_violation(&ev);
+    }
+    for inter in &info.intermediates {
+        if audit.blocks_key(inter).is_some() {
+            let mut ev = ComplianceEvent::new(
+                TlsDirection::Frontend,
+                ComplianceAction::Audited,
+                ViolationReason::ServerCertKey,
+                algorithm_label(inter),
+            );
+            ev.listener_port = tel.port;
+            ev.sni = sni.clone();
+            ev.peer_ip = tel.peer_ip;
+            ev.tls_version = tls_ver_label;
+            ev.kx_group = kx_label;
+            tel.recorder.record_violation(&ev);
+        }
+    }
+}
+
+fn record_frontend_handshake_error(
+    tel: &HandshakeTelemetry,
+    err: &(dyn std::error::Error + 'static),
+) {
+    let captured = tel.capture.get();
+    let sni_blocked = captured.is_some_and(|c| {
+        matches!(
+            c.sni_lookup,
+            SniLookupResult::PolicyBlocked(_) | SniLookupResult::Malformed
+        )
+    });
+    let reason = attribute_frontend_handshake_error(
+        err,
+        captured.map(|c| &c.summary),
+        captured.and_then(|c| c.enforce.as_deref()),
+        sni_blocked,
+    );
+    tel.recorder
+        .record_handshake_failure(TlsDirection::Frontend, reason);
+
+    let Some(captured) = captured else {
+        return;
+    };
+    let sni = captured.summary.sni.clone();
+    match &captured.sni_lookup {
+        SniLookupResult::PolicyBlocked(alg) => {
+            let mut ev = ComplianceEvent::new(
+                TlsDirection::Frontend,
+                ComplianceAction::Rejected,
+                ViolationReason::ServerCertKey,
+                alg.unwrap_or("other"),
+            );
+            ev.listener_port = tel.port;
+            ev.sni = sni;
+            ev.peer_ip = tel.peer_ip;
+            tel.recorder.record_violation(&ev);
+            return;
+        }
+        // Policy-free malformed / blocked schema 5.0.0 tombstone: count failure only.
+        SniLookupResult::Malformed => return,
+        SniLookupResult::Cert(_) | SniLookupResult::None => {}
+    }
+
+    if captured.enforce.is_some() {
+        let violation = match reason {
+            FailureReason::KxGroup => Some((
+                ViolationReason::KxGroup,
+                captured
+                    .summary
+                    .named_groups
+                    .iter()
+                    .copied()
+                    .find(|g| kx_group_label(*g) != "other")
+                    .map(kx_group_label)
+                    .unwrap_or("other"),
+            )),
+            FailureReason::TlsVersion => Some((ViolationReason::TlsVersion, "TLSv1.2")),
+            FailureReason::CipherSuite => Some((
+                ViolationReason::CipherSuite,
+                captured
+                    .summary
+                    .cipher_suites
+                    .iter()
+                    .copied()
+                    .find(|c| {
+                        minkgw_dataplane_core::tls_compliance::cipher_suite_label(*c) != "other"
+                    })
+                    .map(minkgw_dataplane_core::tls_compliance::cipher_suite_label)
+                    .unwrap_or("other"),
+            )),
+            // SignatureScheme, ClientCertKey, and TrustAnchorKey rejections are
+            // already recorded directly inside PolicySigningKey / PolicyClientCertVerifier.
+            _ => None,
+        };
+        if let Some((vreason, alg)) = violation {
+            let mut ev = ComplianceEvent::new(
+                TlsDirection::Frontend,
+                ComplianceAction::Rejected,
+                vreason,
+                alg,
+            );
+            ev.listener_port = tel.port;
+            ev.sni = sni;
+            ev.peer_ip = tel.peer_ip;
+            tel.recorder.record_violation(&ev);
+        }
+    }
+}
+
 /// Passes the client's certificate on to the request path, if the handshake
 /// got one that validates under the policy of `handshake`.
 #[derive(Clone)]
@@ -53,6 +293,7 @@ struct PeerCertExtractor<S> {
     inner: S,
     /// What the handshake ran with; without it no certificate is passed on.
     handshake: Option<PortHandshake>,
+    telemetry: Option<Arc<HandshakeTelemetry>>,
 }
 
 impl<S> Service<TlsStream<TcpStream>> for PeerCertExtractor<S>
@@ -64,28 +305,45 @@ where
 
     async fn serve(&self, stream: TlsStream<TcpStream>) -> Result<Self::Output, Self::Error> {
         let raw: rama::tls::rustls::dep::tokio_rustls::server::TlsStream<TcpStream> = stream.into();
-        let peer_certs = raw
-            .get_ref()
-            .1
-            .peer_certificates()
-            .filter(|certs| !certs.is_empty())
-            .filter(|certs| {
-                let valid = self
-                    .handshake
-                    .as_ref()
-                    .is_some_and(|h| h.client_cert_validates(certs));
-                if !valid {
-                    debug!("rama: not passing on a client certificate that did not validate");
-                }
-                valid
-            })
-            .map(|certs| {
-                certs
-                    .iter()
-                    .map(|c| c.clone().into_owned())
-                    .collect::<Vec<CertificateDer<'static>>>()
-            });
+        let (peer_certs, ver, kx, cs) = {
+            let conn = raw.get_ref().1;
+            let certs = conn
+                .peer_certificates()
+                .filter(|certs| !certs.is_empty())
+                .filter(|certs| {
+                    let valid = self
+                        .handshake
+                        .as_ref()
+                        .is_some_and(|h| h.client_cert_validates(certs));
+                    if !valid {
+                        debug!("rama: not passing on a client certificate that did not validate");
+                    }
+                    valid
+                })
+                .map(|certs| {
+                    certs
+                        .iter()
+                        .map(|c| c.clone().into_owned())
+                        .collect::<Vec<CertificateDer<'static>>>()
+                });
+            (
+                certs,
+                conn.protocol_version(),
+                conn.negotiated_key_exchange_group().map(|g| g.name()),
+                conn.negotiated_cipher_suite().map(|c| c.suite()),
+            )
+        };
         let stream = TlsStream::new(raw);
+        let _stale_guard = self.telemetry.as_ref().map(|tel| {
+            tel.recorder
+                .record_handshake_success_opt(TlsDirection::Frontend, ver, kx, cs);
+            record_frontend_audit_on_accept(tel, ver, kx);
+            let guard = Arc::new(tel.recorder.track_connection(TlsDirection::Frontend));
+            stream
+                .extensions()
+                .insert(FrontendStalePolicyGuard(Arc::clone(&guard)));
+            guard
+        });
         if let Some(certs) = peer_certs {
             let encoded = url_encode_cert_der_as_pem(certs[0].as_ref());
             stream
@@ -125,27 +383,44 @@ where
     type Error = BoxError;
 
     async fn serve(&self, stream: TcpStream) -> Result<Self::Output, Self::Error> {
-        let port = stream
-            .extensions()
-            .get_ref::<SocketInfo>()
-            .and_then(|s| s.local_addr())
-            .map(|a| a.port);
+        let sock = stream.extensions().get_ref::<SocketInfo>();
+        let port = sock.and_then(|s| s.local_addr()).map(|a| a.port);
+        let peer_ip = sock.map(|s| s.peer_addr().ip_addr);
         let selected = Arc::new(OnceLock::new());
+        let telemetry = self.tls.compliance_recorder().map(|rec| {
+            Arc::new(HandshakeTelemetry {
+                recorder: Arc::clone(rec),
+                capture: Arc::new(OnceLock::new()),
+                port,
+                peer_ip,
+            })
+        });
+        let capture = telemetry.as_ref().map(|t| Arc::clone(&t.capture));
         let provider = PortConfig {
             tls: Arc::clone(&self.tls),
             port,
             selected: Arc::clone(&selected),
+            capture,
         };
         let tls_config = TlsServerConfig::new().with_dynamic_config(Arc::new(provider));
         let acceptor = TlsAcceptorService::new(tls_config, Handshaken, true);
-        let stream = limit_handshake("client", acceptor.serve(stream))
-            .await
-            .inspect_err(|e| debug!("rama: TLS handshake failed: {e}"))?;
-        let extractor = PeerCertExtractor {
+        let stream = match limit_handshake("client", acceptor.serve(stream)).await {
+            Ok(s) => s,
+            Err(e) => {
+                debug!("rama: TLS handshake failed: {e}");
+                if let Some(tel) = telemetry.as_ref() {
+                    record_frontend_handshake_error(tel, e.as_ref());
+                }
+                return Err(e);
+            }
+        };
+        PeerCertExtractor {
             inner: self.inner.clone(),
             handshake: selected.get().cloned(),
-        };
-        extractor.serve(stream).await
+            telemetry,
+        }
+        .serve(stream)
+        .await
     }
 }
 
@@ -157,6 +432,7 @@ struct PortConfig {
     port: Option<u16>,
     /// What the handshake of this connection runs with, once chosen.
     selected: Arc<OnceLock<PortHandshake>>,
+    capture: Option<Arc<OnceLock<ClientHelloCapture>>>,
 }
 
 #[cfg(test)]
@@ -169,13 +445,23 @@ thread_local! {
 impl DynamicConfigProvider for PortConfig {
     async fn get_config(
         &self,
-        _client_hello: rustls::server::ClientHello<'_>,
+        client_hello: rustls::server::ClientHello<'_>,
     ) -> Result<Arc<ServerConfig>, BoxError> {
-        let handshake = self.port.and_then(|port| self.tls.handshake_for_port(port));
-        let config = handshake.as_ref().map(|h| Arc::clone(&h.config));
-        if let Some(handshake) = handshake {
+        let entry = self.port.and_then(|port| self.tls.entry_for_port(port));
+        if let (Some(entry), Some(capture)) = (&entry, &self.capture) {
+            let summary = classify_client_hello(&client_hello);
+            let sni_lookup = entry.resolver.lookup_entry(client_hello.server_name());
+            let _ = capture.set(ClientHelloCapture {
+                summary,
+                enforce: entry.enforce.clone(),
+                audit: entry.audit.clone(),
+                sni_lookup,
+            });
+        }
+        let config = entry.as_ref().map(|e| Arc::clone(&e.handshake.config));
+        if let Some(entry) = entry {
             // One handshake per connection: a second value would be another's.
-            let _ = self.selected.set(handshake);
+            let _ = self.selected.set(entry.handshake);
         }
         #[cfg(test)]
         if let Some(config) = &config {

@@ -191,8 +191,8 @@ grpcTls:
 # helm upgrade overwrites data["tlsPolicy.yaml"]); to manage policy out-of-band
 # with kubectl apply / kubectl patch, point controller.parametersRef at a
 # separate unmanaged ConfigMap. Both enforce: and audit: rules are accepted
-# (enforce: is enforced by the data plane; audit: dry-run telemetry lands in
-# Phase 3).
+# (enforce: is enforced by the data plane; audit: emits dry-run compliance
+# metrics and logs without rejecting connections).
 # When enabled is true and controller.parametersRef is empty, GatewayClass
 # spec.parametersRef automatically points at this ConfigMap in the release
 # namespace.
