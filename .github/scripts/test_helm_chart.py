@@ -464,7 +464,7 @@ metadata:
         self.assertIn("kind: ConfigMap", cm_text)
         self.assertIn('include "minkgw.tlsPolicyConfigMapName"', cm_text)
         self.assertIn('include "minkgw.boolOrDefault"', cm_text)
-        self.assertIn("tlsPolicy.yaml:", cm_text)
+        self.assertIn("tlsPolicy.yaml: |2", cm_text)
         self.assertIn('trimSuffix "\\n" | nindent 4', cm_text)
         self.assertIsNone(
             re.search(r"\$tp\.enabled\s*\|\s*default", gc_text + "\n" + cm_text),
@@ -1176,19 +1176,32 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         values_ws = (
             "tlsPolicy:\n"
             "  enabled: true\n"
+            '  configMapName: "   "\n'
             "  yaml: \"   \\n\"\n"
         )
+        indented_comment_policy = "  # comment\naudit:\n  minRsaBits: 3072\n"
         paths: list[str] = []
         try:
-            for content in (values_a, values_b, values_ws):
+            for content, suffix in (
+                (values_a, ".yaml"),
+                (values_b, ".yaml"),
+                (values_ws, ".yaml"),
+                (indented_comment_policy, ".yaml"),
+            ):
                 with tempfile.NamedTemporaryFile(
-                    "w", suffix=".yaml", encoding="utf-8", delete=False
+                    "w", suffix=suffix, encoding="utf-8", delete=False
                 ) as tf:
                     tf.write(content)
                     paths.append(tf.name)
             docs_a = self._template_full_docs("-n", "custom-ns", "-f", paths[0])
             docs_b = self._template_full_docs("-n", "custom-ns", "-f", paths[1])
             docs_ws = self._template_full_docs("-f", paths[2])
+            docs_comment = self._template_full_docs(
+                "--set",
+                "tlsPolicy.enabled=true",
+                "--set-file",
+                f"tlsPolicy.yaml={paths[3]}",
+            )
         finally:
             for p in paths:
                 os.unlink(p)
@@ -1198,17 +1211,21 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         dep_a = _find_doc_by_source(docs_a, "controller-deployment.yaml")
         dep_b = _find_doc_by_source(docs_b, "controller-deployment.yaml")
         cm_ws = _find_doc_by_source(docs_ws, "tls-policy-configmap.yaml")
+        gc_ws = _find_doc_by_source(docs_ws, "gatewayclass.yaml")
+        cm_comment = _find_doc_by_source(docs_comment, "tls-policy-configmap.yaml")
 
         self.assertIsNotNone(cm_a)
         self.assertIsNotNone(gc_a)
         self.assertIsNotNone(dep_a)
         self.assertIsNotNone(dep_b)
         self.assertIsNotNone(cm_ws)
+        self.assertIsNotNone(gc_ws)
+        self.assertIsNotNone(cm_comment)
         self.assertEqual(dep_a, dep_b)
         self.assertIn('name: "custom-policy"', cm_a)
         self.assertIn('namespace: "custom-ns"', cm_a)
         self.assertIn(
-            '  tlsPolicy.yaml: |\n'
+            '  tlsPolicy.yaml: |2\n'
             '    audit:\n'
             '      minTlsVersion: "1.3"\n'
             '      blockedKeyAlgorithms:\n'
@@ -1217,7 +1234,16 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         )
         self.assertIn('namespace: "custom-ns"', gc_a)
         self.assertIn('name: "custom-policy"', gc_a)
+        self.assertIn('name: "minkgw-tls-policy"', cm_ws)
+        self.assertIn('name: "minkgw-tls-policy"', gc_ws)
         self.assertIn('tlsPolicy.yaml: ""', cm_ws)
+        self.assertIn(
+            '  tlsPolicy.yaml: |2\n'
+            '      # comment\n'
+            '    audit:\n'
+            '      minRsaBits: 3072',
+            cm_comment,
+        )
 
         # 5. Explicit controller.parametersRef overrides auto-wiring even when tlsPolicy.enabled=true.
         both_docs = self._template_full_docs(
@@ -1237,6 +1263,28 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         self.assertIn('namespace: "other-ns"', both_gc)
         self.assertIn('name: "other-cm"', both_gc)
         self.assertIn('name: "minkgw-tls-policy"', both_cm)
+
+        # 6. Padded explicit parametersRef namespace/name are trimmed on output.
+        padded_values = (
+            "controller:\n"
+            "  parametersRef:\n"
+            '    kind: "ConfigMap"\n'
+            '    namespace: "  padded-ns  "\n'
+            '    name: "  padded-cm  "\n'
+        )
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".yaml", encoding="utf-8", delete=False
+        ) as tf:
+            tf.write(padded_values)
+            padded_path = tf.name
+        try:
+            padded_docs = self._template_full_docs("-f", padded_path)
+        finally:
+            os.unlink(padded_path)
+        padded_gc = _find_doc_by_source(padded_docs, "gatewayclass.yaml")
+        self.assertIsNotNone(padded_gc)
+        self.assertIn('namespace: "padded-ns"', padded_gc)
+        self.assertIn('name: "padded-cm"', padded_gc)
 
     def test_invalid_parameters_ref_and_tls_policy_fail_validation(self) -> None:
         bad_cases = (

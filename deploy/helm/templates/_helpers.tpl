@@ -93,12 +93,14 @@ TLS policy (MIP-0002): tlsPolicy.configMapName when set, otherwise
 */}}
 {{- define "minkgw.tlsPolicyConfigMapName" -}}
 {{- $tp := .Values.tlsPolicy | default dict -}}
+{{- $raw := "" -}}
 {{- if not (kindIs "invalid" $tp.configMapName) -}}
 {{- if not (kindIs "string" $tp.configMapName) -}}
 {{- fail (printf "tlsPolicy.configMapName must be a string, got %s (%v)" (kindOf $tp.configMapName) $tp.configMapName) -}}
 {{- end -}}
+{{- $raw = trim $tp.configMapName -}}
 {{- end -}}
-{{- default (printf "%s-tls-policy" (include "minkgw.fullname" .)) $tp.configMapName -}}
+{{- default (printf "%s-tls-policy" (include "minkgw.fullname" .)) $raw -}}
 {{- end }}
 
 {{/*

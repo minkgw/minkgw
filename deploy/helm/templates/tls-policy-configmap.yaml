@@ -26,7 +26,7 @@ data:
   {{- if eq (trim $yaml) "" }}
   tlsPolicy.yaml: ""
   {{- else }}
-  tlsPolicy.yaml: |
+  tlsPolicy.yaml: |2
     {{- $yaml | trimSuffix "\n" | nindent 4 }}
   {{- end }}
 {{- end }}

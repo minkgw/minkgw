@@ -174,7 +174,7 @@ grpcTls:
 # namespace.
 tlsPolicy:
   enabled: false
-  configMapName: ""  # defaults to <release>-minkgw-tls-policy when empty
+  configMapName: ""  # defaults to <fullname>-tls-policy when empty
   yaml: ""           # written to ConfigMap data["tlsPolicy.yaml"]
 
 serviceAccount:
