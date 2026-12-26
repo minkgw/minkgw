@@ -381,16 +381,24 @@ impl CompiledRuleSet {
             &rule_set.blocked_key_algorithms,
         )?;
         let allowed_signature_schemes = webpki_algs.supported_schemes();
-        let tls13_ok = cipher_suites
+        let has_tls13_kx = kx_groups
             .iter()
-            .any(|s| s.version() == &rustls::version::TLS13)
+            .any(|g| g.usable_for_version(rustls::ProtocolVersion::TLSv1_3));
+        let has_tls12_kx = kx_groups
+            .iter()
+            .any(|g| g.usable_for_version(rustls::ProtocolVersion::TLSv1_2));
+        let tls13_ok = has_tls13_kx
+            && cipher_suites
+                .iter()
+                .any(|s| s.version() == &rustls::version::TLS13)
             && allowed_signature_schemes
                 .iter()
                 .copied()
                 .any(is_tls13_usable_scheme);
-        let tls12_rsa_ok = cipher_suites
-            .iter()
-            .any(|s| matches!(s, rustls::SupportedCipherSuite::Tls12(cs) if matches!(cs.common.suite, rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256)))
+        let tls12_rsa_ok = has_tls12_kx
+            && cipher_suites
+                .iter()
+                .any(|s| matches!(s, rustls::SupportedCipherSuite::Tls12(cs) if matches!(cs.common.suite, rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256)))
             && allowed_signature_schemes.iter().any(|s| {
                 matches!(
                     s,
@@ -402,9 +410,10 @@ impl CompiledRuleSet {
                         | SignatureScheme::RSA_PSS_SHA512
                 )
             });
-        let tls12_ecdsa_ok = cipher_suites
-            .iter()
-            .any(|s| matches!(s, rustls::SupportedCipherSuite::Tls12(cs) if matches!(cs.common.suite, rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256)))
+        let tls12_ecdsa_ok = has_tls12_kx
+            && cipher_suites
+                .iter()
+                .any(|s| matches!(s, rustls::SupportedCipherSuite::Tls12(cs) if matches!(cs.common.suite, rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256)))
             && allowed_signature_schemes.iter().any(|s| {
                 matches!(
                     s,
@@ -421,7 +430,7 @@ impl CompiledRuleSet {
         };
         if !compat_ok {
             return Err(
-                "no compatible (TLS version, cipherSuites, signatureAlgorithms) combination remains after applying policy"
+                "no compatible (TLS version, kxGroups, cipherSuites, signatureAlgorithms) combination remains after applying policy"
                     .to_string(),
             );
         }
@@ -2585,6 +2594,59 @@ mod tests {
             ..intersected_bad
         };
         assert!(CompiledTlsPolicy::compile_from_proto(&intersected_ok).is_ok());
+
+        // Hybrid-only X25519MLKEM768 with TLS 1.2-only cipher suites cannot negotiate.
+        for suite in [
+            "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+        ] {
+            let hybrid_only = TlsCryptoRuleSet {
+                kx_groups: vec!["X25519MLKEM768".to_string()],
+                cipher_suites: vec![suite.to_string()],
+                ..Default::default()
+            };
+            assert!(
+                CompiledRuleSet::compile(&hybrid_only).is_err(),
+                "hybrid-only X25519MLKEM768 must reject {suite}"
+            );
+
+            let with_x25519 = TlsCryptoRuleSet {
+                kx_groups: vec!["X25519MLKEM768".to_string(), "X25519".to_string()],
+                cipher_suites: vec![suite.to_string()],
+                ..Default::default()
+            };
+            assert!(
+                CompiledRuleSet::compile(&with_x25519).is_ok(),
+                "adding standalone X25519 must allow {suite}"
+            );
+        }
+
+        // Intersection of hybrid-only enforce with TLS 1.2-only audit fails closed.
+        let hybrid_x_tls12 = GatewayTlsCryptoPolicy {
+            gateway_namespace: "infra".to_string(),
+            gateway_name: "edge".to_string(),
+            enforce: Some(TlsCryptoRuleSet {
+                kx_groups: vec!["X25519MLKEM768".to_string()],
+                ..Default::default()
+            }),
+            audit: Some(TlsCryptoRuleSet {
+                cipher_suites: vec!["TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384".to_string()],
+                ..Default::default()
+            }),
+            enforce_policy_digest: "1111222233334444".to_string(),
+            audit_policy_digest: "aaaabbbbccccdddd".to_string(),
+        };
+        assert!(CompiledTlsPolicy::compile_from_proto(&hybrid_x_tls12).is_err());
+
+        // Adding standalone X25519 to enforce makes the intersection valid.
+        let hybrid_plus_x25519_x_tls12 = GatewayTlsCryptoPolicy {
+            enforce: Some(TlsCryptoRuleSet {
+                kx_groups: vec!["X25519MLKEM768".to_string(), "X25519".to_string()],
+                ..Default::default()
+            }),
+            ..hybrid_x_tls12
+        };
+        assert!(CompiledTlsPolicy::compile_from_proto(&hybrid_plus_x25519_x_tls12).is_ok());
     }
 
     #[tokio::test]

@@ -1283,6 +1283,9 @@ audit:
             "enforce:\n  kxGroups: [\"X25519\"]\naudit:\n  blockedKeyAlgorithms: [\"X25519\"]\n",
             "enforce:\n  cipherSuites: [\"TLS13_AES_256_GCM_SHA384\"]\naudit:\n  signatureAlgorithms: [\"rsa_pkcs1_sha256\"]\n",
             "enforce:\n  cipherSuites: [\"TLS13_AES_256_GCM_SHA384\"]\n  signatureAlgorithms: [\"rsa_pkcs1_sha256\"]\n",
+            "enforce:\n  kxGroups: [\"X25519MLKEM768\"]\n  cipherSuites: [\"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384\"]\n",
+            "enforce:\n  kxGroups: [\"X25519MLKEM768\"]\n  cipherSuites: [\"TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384\"]\n",
+            "enforce:\n  kxGroups: [\"X25519MLKEM768\"]\naudit:\n  cipherSuites: [\"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384\"]\n",
         ] {
             assert!(
                 matches!(

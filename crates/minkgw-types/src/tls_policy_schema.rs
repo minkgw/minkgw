@@ -271,7 +271,8 @@ pub fn validate_and_canonicalize_rule_set(
         exempt_backend: rs.exempt_backend,
     };
 
-    if effective_kx_groups(&canonical).is_empty() {
+    let kx_groups = effective_kx_groups(&canonical);
+    if kx_groups.is_empty() {
         return Err(RuleSetValidationError::EmptyAlgorithms(
             "no valid key exchange groups remain after intersecting kxGroups with blockedKeyAlgorithms"
                 .to_string(),
@@ -287,11 +288,17 @@ pub fn validate_and_canonicalize_rule_set(
         ));
     }
 
-    let tls13_ok = suites.iter().any(|s| is_tls13_cipher_suite(s))
+    let has_tls12_kx = kx_groups.iter().any(|g| g != "X25519MLKEM768");
+    let has_tls13_kx = !kx_groups.is_empty();
+
+    let tls13_ok = has_tls13_kx
+        && suites.iter().any(|s| is_tls13_cipher_suite(s))
         && sigs.iter().any(|s| is_tls13_usable_sig_alg(s));
-    let tls12_rsa_ok = suites.iter().any(|s| s.starts_with("TLS_ECDHE_RSA_"))
+    let tls12_rsa_ok = has_tls12_kx
+        && suites.iter().any(|s| s.starts_with("TLS_ECDHE_RSA_"))
         && sigs.iter().any(|s| s.starts_with("rsa_"));
-    let tls12_ecdsa_ok = suites.iter().any(|s| s.starts_with("TLS_ECDHE_ECDSA_"))
+    let tls12_ecdsa_ok = has_tls12_kx
+        && suites.iter().any(|s| s.starts_with("TLS_ECDHE_ECDSA_"))
         && sigs
             .iter()
             .any(|s| s.starts_with("ecdsa_") || s == "ed25519");
@@ -303,7 +310,7 @@ pub fn validate_and_canonicalize_rule_set(
     };
     if !compat_ok {
         return Err(RuleSetValidationError::EmptyAlgorithms(
-            "no compatible (TLS version, cipherSuites, signatureAlgorithms) combination remains for configured policy"
+            "no compatible (TLS version, kxGroups, cipherSuites, signatureAlgorithms) combination remains for configured policy"
                 .to_string(),
         ));
     }
@@ -649,6 +656,48 @@ mod tests {
         });
         assert!(matches!(
             tls12_key_mismatch,
+            Err(RuleSetValidationError::EmptyAlgorithms(_))
+        ));
+
+        // Hybrid-only X25519MLKEM768 with TLS 1.2-only cipher suites cannot negotiate.
+        for suite in [
+            "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+        ] {
+            let hybrid_only = validate_and_canonicalize_rule_set(&TlsCryptoRuleSet {
+                kx_groups: vec!["X25519MLKEM768".into()],
+                cipher_suites: vec![suite.into()],
+                ..Default::default()
+            });
+            assert!(
+                matches!(hybrid_only, Err(RuleSetValidationError::EmptyAlgorithms(_))),
+                "expected EmptyAlgorithms for hybrid-only with {suite}"
+            );
+
+            let with_x25519 = validate_and_canonicalize_rule_set(&TlsCryptoRuleSet {
+                kx_groups: vec!["X25519MLKEM768".into(), "X25519".into()],
+                cipher_suites: vec![suite.into()],
+                ..Default::default()
+            });
+            assert!(
+                with_x25519.is_ok(),
+                "adding standalone X25519 should allow {suite}"
+            );
+        }
+
+        // Intersection of hybrid-only enforce with TLS 1.2-only audit is rejected.
+        let hybrid_x_tls12 = intersect_rule_sets(
+            &TlsCryptoRuleSet {
+                kx_groups: vec!["X25519MLKEM768".into()],
+                ..Default::default()
+            },
+            &TlsCryptoRuleSet {
+                cipher_suites: vec!["TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384".into()],
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            hybrid_x_tls12,
             Err(RuleSetValidationError::EmptyAlgorithms(_))
         ));
     }
