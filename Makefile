@@ -40,7 +40,7 @@ DATAPLANE_TAG    ?= dev
 DATAPLANE_IMAGE  := $(DATAPLANE_REPO):$(DATAPLANE_TAG)
 
 .PHONY: all k3d-up k3d-down build-controller build-dataplane build deploy deploy-cluster conformance-image conformance-run conformance-clean \
-       ext-authz-e2e ha-dataplane-e2e perf-gate gateway-api-crds clean disk-check disk-report disk-prune
+       ext-authz-e2e ha-dataplane-e2e crypto-agility-e2e perf-gate gateway-api-crds clean disk-check disk-report disk-prune
 
 all: k3d-up build deploy
 
@@ -231,6 +231,9 @@ ext-authz-e2e:
 
 ha-dataplane-e2e:
 	$(PYTHON) -W error tests/e2e/ha_dataplane_smoke.py --verbose --cleanup
+
+crypto-agility-e2e:
+	$(PYTHON) -W error tests/e2e/crypto_agility_e2e.py --verbose --cleanup
 
 # Instruction counts of the hot paths compared with the merge base with
 # origin/main, as in CI, or with an older commit PERF_BASE, for which accepted
