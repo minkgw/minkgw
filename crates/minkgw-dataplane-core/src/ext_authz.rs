@@ -311,7 +311,15 @@ impl ExtAuthzClient {
 
     /// Evict cached TLS gRPC channels established under a superseded backend
     /// TLS policy key. Plaintext channels are unaffected.
+    #[inline]
     pub fn evict_superseded_policy(&self, policy_key: u64) {
+        if self
+            .active_policy_key
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == policy_key
+        {
+            return;
+        }
         let prev = self
             .active_policy_key
             .swap(policy_key, std::sync::atomic::Ordering::AcqRel);
