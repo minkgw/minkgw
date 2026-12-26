@@ -77,3 +77,18 @@ All tests use `ProxyMetrics::isolated()` for parallel/process isolation:
 2. `websocket_upgrade_over_https_holds_frontend_stale_policy_guard_until_closed`
 3. `audit_only_mode_covers_mtls_upstream_tlsroute_mirror_ext_authz_and_noncompliant_certs`
 4. `applied_policy_info_label_swap_and_bootstrap_exclusion`
+
+## Performance Gate (vs `9db811d`, callgrind 3-run median)
+
+Measured split across `minkgw-dataplane-core` (`761791666bbf9803` vs `108dc2a3b46e991b`) and `minkgw-controller` (`92a9d0ff18049d8a` vs `38faea0ea64a458b`, `perf-gate.py` `measure()`):
+
+| Crate | Scenario | Baseline (`9db811d`) | Current (`81e8486`) | Delta | Budget | Verdict |
+|---|---|---:|---:|---:|---:|---|
+| `minkgw-controller` | `compile_config` | `73,092,125` | `73,019,674` | `-0.10%` | `≤ +5%` | PASS |
+| `minkgw-dataplane-core` | `plan_request_exact` | `1,571,011` | `1,617,011` | `+2.93%` | `≤ +5%` | PASS |
+| `minkgw-dataplane-core` | `plan_request_prefix_scan` | `4,638,011` | `4,652,011` | `+0.30%` | `≤ +5%` | PASS |
+| `minkgw-dataplane-core` | `plan_request_no_match` | `3,448,011` | `3,442,011` | `-0.17%` | `≤ +5%` | PASS |
+| `minkgw-dataplane-core` | `apply_config_cold` | `38,876,191` | `38,901,375` | `+0.06%` | `≤ +5%` | PASS |
+| `minkgw-dataplane-core` | `apply_config_endpoint_update` | `50,712,401` | `50,746,760` | `+0.07%` | `≤ +5%` | PASS |
+| `minkgw-dataplane-core` | `frontend_tls_select` | `1,290,011` | `1,305,011` | `+1.16%` | `≤ +5%` | PASS |
+| `minkgw-dataplane-core` | `listener_manager_idle_100_ticks` | `5,030,481` | `5,043,481` | `+0.26%` | `≤ +5%` | PASS |
