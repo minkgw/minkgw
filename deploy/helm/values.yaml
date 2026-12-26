@@ -28,6 +28,17 @@ controller:
   logLevel: info
   gatewayClassName: minkgw
   controllerName: "github.com/minkgw/minkgw"
+  # Optional GatewayClass.spec.parametersRef pointing at a core ConfigMap
+  # containing a tlsPolicy.yaml key (MIP-0002). Empty/disabled by default so
+  # default and conformance installs render identically. When tlsPolicy.enabled
+  # is true and parametersRef is empty, the chart points parametersRef at the
+  # starter ConfigMap in the release namespace; setting parametersRef explicitly
+  # overrides that reference.
+  parametersRef:
+    group: ""
+    kind: ""        # set to "ConfigMap" to attach
+    namespace: ""
+    name: ""
   # Route controller Service traffic strictly to the active leader Pod once
   # all Gateways run Phase 1+ dataplanes. Stage 2 defaults to true; set to
   # false for Stage 1 upgrades from v0.5.0 (automatically selects Recreate).
@@ -148,9 +159,23 @@ grpcTls:
   # Bring your own Secret (ca.crt, tls.crt, tls.key) instead of the generated
   # one. Its server certificate must name the controller Service
   # (<release>-minkgw-controller.<namespace>) or dataplane.controllerUrl.
+  # Note: templates/grpc-tls-secret.yaml generates an RSA-2048 secret by default
+  # (genSignedCert), so deployments enforcing blockedKeyAlgorithms: ["RSA"] or
+  # minRsaBits: 3072 should supply grpcTls.secretName.
   secretName: ""
   # Upgrading from 0.7.1 or older: issue it from a NEW CA (docs/deployment.md).
   # enabled: false sends everything, tokens included, in plaintext; local development only.
+
+# Optional starter ConfigMap holding tlsPolicy.yaml for GatewayClass TLS policy
+# (MIP-0002). Deliberately decoupled from controller and dataplane Deployment
+# pod specs so helm upgrade or kubectl patch configmap causes zero pod restarts.
+# When enabled is true and controller.parametersRef is empty, GatewayClass
+# spec.parametersRef automatically points at this ConfigMap in the release
+# namespace.
+tlsPolicy:
+  enabled: false
+  configMapName: ""  # defaults to <fullname>-tls-policy when empty
+  yaml: ""           # written to ConfigMap data["tlsPolicy.yaml"]
 
 serviceAccount:
   create: true
