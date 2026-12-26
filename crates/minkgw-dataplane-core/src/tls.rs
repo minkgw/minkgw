@@ -19,9 +19,14 @@ use rustls::sign::CertifiedKey;
 use rustls::{ConfigBuilder, ServerConfig, WantsVerifier};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock};
 
 use crate::config_receiver::{ClientValidationMode, PortClientValidation, PortTls, ServerCert};
+use crate::tls_policy::{
+    CertKeyInfo, CompiledRuleSet, PolicyClientCertVerifier, PolicyServerCertVerifier,
+    PolicySigningKey,
+};
 
 /// Time for a whole TLS handshake, however many bytes trickle in. A peer that
 /// stalls would otherwise hold its socket, and in a TLSRoute Terminate session
@@ -48,30 +53,38 @@ pub async fn limit_handshake<T, E: From<std::io::Error>>(
 // SniCertResolver
 // ---------------------------------------------------------------------------
 
+/// Entry stored per hostname in [`SniCertResolver`].
+/// `None` is an explicit tombstone denying the handshake; `Some(certs)` holds
+/// one or more pre-classified certificates (MIP-0002 §8.2, currently selecting `[0]`).
+pub type SniCertEntry = Option<Vec<(CertKeyInfo, Arc<CertifiedKey>)>>;
+
 /// SNI certificate selection for one HTTPS port.
 ///
 /// The most specific listener that matches decides: the exact hostname, then a
 /// wildcard (RFC 6125: `*.example.com` covers exactly one more label), then the
 /// listener without a hostname, which is also where a client without SNI
 /// starts. `None` there denies the handshake; no less specific listener is
-/// consulted. Only a name no listener matches gets the fallback certificate.
+/// consulted. Only a name no listener matches gets the fallback certificate
+/// (which itself may be `None` when the internal bootstrap cert is blocked by
+/// an active frontend `enforce` policy).
 pub struct SniCertResolver {
-    /// Exact hostname → cert (e.g., "minkgw.example.com")
+    /// Exact hostname → cert(s) (e.g., "minkgw.example.com")
     exact: ServerNames,
-    /// Parent domain → cert (e.g., "example.com" for "*.example.com")
+    /// Parent domain → cert(s) (e.g., "example.com" for "*.example.com")
     wildcard: ServerNames,
     /// The listener without a hostname, if it has an entry.
-    unnamed: Option<Option<Arc<CertifiedKey>>>,
-    fallback: Arc<CertifiedKey>,
+    unnamed: Option<SniCertEntry>,
+    /// Fallback certificate, or `None` when blocked by frontend `enforce` policy.
+    fallback: Option<Arc<CertifiedKey>>,
 }
 
-/// Name → its certificate, `None` to deny the name. Sorted by length, then
-/// name: most ports have few hostnames, where a binary search that seldom has
-/// to compare the names themselves costs less than hashing the SNI.
-struct ServerNames(Vec<(String, Option<Arc<CertifiedKey>>)>);
+/// Name → its certificate entry, `None` to deny the name. Sorted by length,
+/// then name: most ports have few hostnames, where a binary search that seldom
+/// has to compare the names themselves costs less than hashing the SNI.
+struct ServerNames(Vec<(String, SniCertEntry)>);
 
 impl ServerNames {
-    fn new(mut names: Vec<(String, Option<Arc<CertifiedKey>>)>) -> Self {
+    fn new(mut names: Vec<(String, SniCertEntry)>) -> Self {
         names.sort_by(|(a, _), (b, _)| Self::order(a, b));
         Self(names)
     }
@@ -80,7 +93,7 @@ impl ServerNames {
         a.len().cmp(&b.len()).then_with(|| a.cmp(b))
     }
 
-    fn get(&self, name: &str) -> Option<&Option<Arc<CertifiedKey>>> {
+    fn get(&self, name: &str) -> Option<&SniCertEntry> {
         let i = self
             .0
             .binary_search_by(|(entry, _)| Self::order(entry, name))
@@ -94,15 +107,36 @@ impl SniCertResolver {
     /// certificate to present or to `None` to deny the handshake.
     pub fn new(
         fallback: Arc<CertifiedKey>,
-        mut listeners: BTreeMap<String, Option<Arc<CertifiedKey>>>,
+        listeners: BTreeMap<String, Option<Arc<CertifiedKey>>>,
+    ) -> Self {
+        let entries = listeners
+            .into_iter()
+            .map(|(hostname, cert)| {
+                let entry = cert.and_then(|ck| {
+                    CertKeyInfo::from_chain_der(&ck.cert)
+                        .ok()
+                        .map(|info| vec![(info, ck)])
+                });
+                (hostname, entry)
+            })
+            .collect();
+        Self::new_with_entries(Some(fallback), entries)
+    }
+
+    /// Build a resolver from pre-classified multi-cert-ready entries and an
+    /// optional fallback certificate (`None` denies unmatched SNIs, e.g. when
+    /// the bootstrap certificate is blocked by frontend `enforce` policy).
+    pub fn new_with_entries(
+        fallback: Option<Arc<CertifiedKey>>,
+        mut listeners: BTreeMap<String, SniCertEntry>,
     ) -> Self {
         let unnamed = listeners.remove("");
         let mut exact = Vec::new();
         let mut wildcard = Vec::new();
-        for (hostname, key) in listeners {
+        for (hostname, entry) in listeners {
             match hostname.strip_prefix("*.") {
-                Some(parent) => wildcard.push((parent.to_string(), key)),
-                None => exact.push((hostname, key)),
+                Some(parent) => wildcard.push((parent.to_string(), entry)),
+                None => exact.push((hostname, entry)),
             }
         }
         Self {
@@ -118,13 +152,14 @@ impl SniCertResolver {
             .and_then(|name| self.named(name))
             .or(self.unnamed.as_ref())
         {
-            Some(cert) => cert.clone(),
-            None => Some(Arc::clone(&self.fallback)),
+            Some(Some(certs)) => certs.first().map(|(_, ck)| Arc::clone(ck)),
+            Some(None) => None,
+            None => self.fallback.clone(),
         }
     }
 
     /// The entry of the listener whose hostname matches `name`.
-    fn named(&self, name: &str) -> Option<&Option<Arc<CertifiedKey>>> {
+    fn named(&self, name: &str) -> Option<&SniCertEntry> {
         let name = name.strip_suffix('.').unwrap_or(name);
         self.exact.get(name).or_else(|| {
             // Labels are short: a plain loop beats the setup of `str::find`.
@@ -147,6 +182,59 @@ impl ResolvesServerCert for SniCertResolver {
     fn resolve(&self, client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         self.select(client_hello.server_name())
     }
+}
+
+/// A cert resolver that always returns the same certificate.
+pub(crate) struct SingleCertResolver(pub(crate) Arc<CertifiedKey>);
+
+impl fmt::Debug for SingleCertResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SingleCertResolver")
+    }
+}
+
+impl ResolvesServerCert for SingleCertResolver {
+    fn resolve(&self, _client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+/// A cert resolver that denies every handshake (`resolve() -> None`), causing
+/// `rustls` to emit a fatal `access_denied` alert.
+struct DenyAllCertResolver;
+
+impl fmt::Debug for DenyAllCertResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DenyAllCertResolver")
+    }
+}
+
+impl ResolvesServerCert for DenyAllCertResolver {
+    fn resolve(&self, _client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        None
+    }
+}
+
+/// Classify a server certificate chain via `x509-parser` (`CertKeyInfo`).
+/// When `enforce` is active, returns `Err` if any certificate in the chain is
+/// blocked; otherwise wraps the signing key in [`PolicySigningKey`].
+pub(crate) fn classify_and_wrap_server_key(
+    ck: CertifiedKey,
+    enforce: Option<&CompiledRuleSet>,
+) -> Result<(CertKeyInfo, Arc<CertifiedKey>), String> {
+    let info = CertKeyInfo::from_chain_der(&ck.cert)?;
+    let wrapped = match enforce {
+        Some(rs) => {
+            if let Some(reason) = info.first_blocked_by(rs) {
+                return Err(format!("blocked by TLS crypto policy: {reason}"));
+            }
+            let signing_key: Arc<dyn rustls::sign::SigningKey> =
+                Arc::new(PolicySigningKey::new(Arc::clone(&ck.key), rs, None));
+            Arc::new(CertifiedKey::new(ck.cert, signing_key))
+        }
+        None => Arc::new(ck),
+    };
+    Ok((info, wrapped))
 }
 
 // ---------------------------------------------------------------------------
@@ -234,30 +322,86 @@ pub fn crypto_provider() -> Arc<CryptoProvider> {
     Arc::clone(&PROVIDER)
 }
 
-/// `ServerConfig` builder for the HTTPS listeners: [`crypto_provider`] with
-/// TLS 1.2 and TLS 1.3.
-fn https_server_config_builder() -> Result<ConfigBuilder<ServerConfig, WantsVerifier>, String> {
-    ServerConfig::builder_with_provider(crypto_provider())
-        .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
-        .map_err(|e| format!("failed to enable TLS 1.2 and 1.3 for the HTTPS listeners: {e}"))
+/// `ServerConfig` builder for listeners: uses `enforce`'s provider and
+/// protocol versions when active, or [`crypto_provider`] with TLS 1.2 and 1.3.
+fn server_config_builder(
+    enforce: Option<&CompiledRuleSet>,
+    label: &str,
+) -> Result<ConfigBuilder<ServerConfig, WantsVerifier>, String> {
+    match enforce {
+        Some(rs) => ServerConfig::builder_with_provider(Arc::clone(&rs.provider))
+            .with_protocol_versions(rs.protocol_versions)
+            .map_err(|e| format!("failed to configure TLS protocol versions for {label}: {e}")),
+        None => ServerConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+            .map_err(|e| format!("failed to enable TLS 1.2 and 1.3 for {label}: {e}")),
+    }
+}
+
+/// Replace both TLS 1.2 session-ID storage and TLS 1.3 / RFC 5077 ticket keys
+/// with fresh instances so no pre-flip session can resume across a policy or
+/// certificate reload.
+fn fresh_resumption_state(config: &mut ServerConfig) -> Result<(), String> {
+    config.session_storage = rustls::server::ServerSessionMemoryCache::new(256);
+    config.ticketer = rustls::crypto::aws_lc_rs::Ticketer::new()
+        .map_err(|e| format!("failed to initialize TLS session ticketer: {e}"))?;
+    Ok(())
 }
 
 /// Finish an HTTPS listener `ServerConfig`: certificates from `resolver`,
-/// HTTP/2 and HTTP/1.1 offered over ALPN.
+/// HTTP/2 and HTTP/1.1 offered over ALPN, and fresh resumption state.
 fn finish_https_server_config(
     builder: ConfigBuilder<ServerConfig, WantsServerCert>,
     resolver: Arc<SniCertResolver>,
-) -> ServerConfig {
+) -> Result<ServerConfig, String> {
     let mut config = builder.with_cert_resolver(resolver);
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    config
+    fresh_resumption_state(&mut config)?;
+    Ok(config)
 }
 
 /// Build the `ServerConfig` of an HTTPS port that does not ask for client
 /// certificates.
 pub fn build_https_tls_config(resolver: Arc<SniCertResolver>) -> Result<ServerConfig, String> {
-    let builder = https_server_config_builder()?.with_no_client_auth();
-    Ok(finish_https_server_config(builder, resolver))
+    build_https_tls_config_with_policy(resolver, None)
+}
+
+/// Build the `ServerConfig` of an HTTPS port that does not ask for client
+/// certificates, applying `enforce` when present.
+pub fn build_https_tls_config_with_policy(
+    resolver: Arc<SniCertResolver>,
+    enforce: Option<&CompiledRuleSet>,
+) -> Result<ServerConfig, String> {
+    let builder = server_config_builder(enforce, "the HTTPS listeners")?.with_no_client_auth();
+    finish_https_server_config(builder, resolver)
+}
+
+/// Build a prebuilt `ServerConfig` for a `TLSRoute` `Terminate` listener (no
+/// ALPN, fresh resumption state, optional frontend `enforce` policy).
+pub fn build_tls_terminate_server_config(
+    cert: Arc<CertifiedKey>,
+    enforce: Option<&CompiledRuleSet>,
+) -> Result<Arc<ServerConfig>, String> {
+    let mut config = server_config_builder(enforce, "TLSRoute Terminate listener")?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(SingleCertResolver(cert)));
+    config.alpn_protocols = Vec::new();
+    fresh_resumption_state(&mut config)?;
+    Ok(Arc::new(config))
+}
+
+/// Build a deny-all `ServerConfig` (`resolve() -> None`, emitting TLS fatal
+/// `access_denied`) for a `TLSRoute` `Terminate` listener whose certificate is
+/// blocked by `enforce` policy.
+pub fn build_deny_all_server_config(
+    enforce: Option<&CompiledRuleSet>,
+) -> Result<Arc<ServerConfig>, String> {
+    let mut config = server_config_builder(enforce, "blocked TLSRoute Terminate listener")?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(DenyAllCertResolver));
+    config.alpn_protocols = Vec::new();
+    fresh_resumption_state(&mut config)?;
+    Ok(Arc::new(config))
 }
 
 // ---------------------------------------------------------------------------
@@ -374,6 +518,19 @@ pub mod reject_all_observer {
         VERIFIER.set(Some(Arc::clone(verifier)));
     }
 
+    /// If `inner` was the last created reject-all verifier and `outer` wraps it
+    /// strictly (`AllowValidOnly`), follow the wrapper so `built` recognizes it.
+    pub(super) fn wrapped(
+        inner: &Arc<dyn ClientCertVerifier>,
+        outer: &Arc<dyn ClientCertVerifier>,
+    ) {
+        VERIFIER.with_borrow_mut(|slot| {
+            if slot.as_ref().is_some_and(|last| Arc::ptr_eq(last, inner)) {
+                *slot = Some(Arc::clone(outer));
+            }
+        });
+    }
+
     /// `config` for `port` was built with `verifier`.
     pub(super) fn built(
         port: u16,
@@ -456,13 +613,31 @@ impl rustls::server::danger::ClientCertVerifier for RejectAllClientCerts {
 pub fn build_client_cert_verifier(
     spec: &PortClientValidation,
 ) -> Arc<dyn rustls::server::danger::ClientCertVerifier> {
-    let provider = crypto_provider();
-    let mut roots = rustls::RootCertStore::empty();
+    build_client_cert_verifier_with_policy(spec, None)
+}
+
+/// Build the rustls client certificate verifier for one port's policy,
+/// optionally enforcing a frontend [`CompiledRuleSet`].
+///
+/// When `enforce` is active:
+/// - Trust anchors blocked by `enforce` are excluded from the `RootCertStore`
+///   used to construct `WebPkiClientVerifier`.
+/// - When zero compliant anchors remain, `RejectAllClientCerts` receives the
+///   policy-filtered `CryptoProvider` so disallowed algorithms are never
+///   advertised.
+/// - `PolicyClientCertVerifier` wraps **outside** `InsecureFallbackVerifier`
+///   (and receives the unfiltered anchors under `AllowInsecureFallback` so
+///   policy-only failures reject instead of downgrading to anonymous).
+pub fn build_client_cert_verifier_with_policy(
+    spec: &PortClientValidation,
+    enforce: Option<&Arc<CompiledRuleSet>>,
+) -> Arc<dyn rustls::server::danger::ClientCertVerifier> {
+    let mut unfiltered_roots = rustls::RootCertStore::empty();
     for pem in &spec.ca_cert_pems {
         for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
             match cert {
                 Ok(der) => {
-                    if let Err(e) = roots.add(der) {
+                    if let Err(e) = unfiltered_roots.add(der) {
                         error!(
                             "port {}: skipping CA certificate that is not a valid trust anchor: {e}",
                             spec.port
@@ -473,15 +648,36 @@ pub fn build_client_cert_verifier(
             }
         }
     }
-    let strict: Arc<dyn rustls::server::danger::ClientCertVerifier> = if roots.is_empty() {
-        error!(
-            "port {}: client certificate validation has no usable CA certificate; no client certificate will validate",
-            spec.port
-        );
-        RejectAllClientCerts::verifier(provider)
+    let (provider, effective_roots) = match enforce {
+        Some(rs) => {
+            let (compliant, excluded) = rs.filter_root_store(&unfiltered_roots);
+            if excluded > 0 {
+                warn!(
+                    "port {}: excluded {excluded} client CA trust anchor(s) blocked by TLS crypto policy",
+                    spec.port
+                );
+            }
+            (Arc::clone(&rs.provider), compliant)
+        }
+        None => (crypto_provider(), unfiltered_roots.clone()),
+    };
+    let strict: Arc<dyn rustls::server::danger::ClientCertVerifier> = if effective_roots.is_empty()
+    {
+        if enforce.is_some() && !unfiltered_roots.is_empty() {
+            error!(
+                "port {}: all client CA certificates are blocked by TLS crypto policy; no client certificate will validate",
+                spec.port
+            );
+        } else {
+            error!(
+                "port {}: client certificate validation has no usable CA certificate; no client certificate will validate",
+                spec.port
+            );
+        }
+        RejectAllClientCerts::verifier(Arc::clone(&provider))
     } else {
         match rustls::server::WebPkiClientVerifier::builder_with_provider(
-            Arc::new(roots),
+            Arc::new(effective_roots),
             Arc::clone(&provider),
         )
         .build()
@@ -492,15 +688,35 @@ pub fn build_client_cert_verifier(
                     "port {}: failed to build client certificate verifier ({e}); rejecting all client certificates",
                     spec.port
                 );
-                RejectAllClientCerts::verifier(provider)
+                RejectAllClientCerts::verifier(Arc::clone(&provider))
             }
         }
     };
-    match spec.mode {
-        ClientValidationMode::AllowValidOnly => strict,
-        ClientValidationMode::AllowInsecureFallback => {
-            Arc::new(InsecureFallbackVerifier { inner: strict })
+    let allow_insecure_fallback = matches!(spec.mode, ClientValidationMode::AllowInsecureFallback);
+    let mode_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> =
+        if allow_insecure_fallback {
+            Arc::new(InsecureFallbackVerifier {
+                inner: strict.clone(),
+            })
+        } else {
+            Arc::clone(&strict)
+        };
+    match enforce {
+        Some(rs) => {
+            let outer: Arc<dyn rustls::server::danger::ClientCertVerifier> =
+                Arc::new(PolicyClientCertVerifier::from_root_store(
+                    mode_verifier,
+                    &unfiltered_roots,
+                    Arc::clone(rs),
+                    allow_insecure_fallback,
+                ));
+            #[cfg(any(test, feature = "test-support"))]
+            if !allow_insecure_fallback {
+                reject_all_observer::wrapped(&strict, &outer);
+            }
+            outer
         }
+        None => mode_verifier,
     }
 }
 
@@ -510,68 +726,148 @@ pub fn build_client_auth_tls_config(
     resolver: Arc<SniCertResolver>,
     verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
 ) -> Result<ServerConfig, String> {
-    let builder = https_server_config_builder()?.with_client_cert_verifier(verifier);
-    Ok(finish_https_server_config(builder, resolver))
+    build_client_auth_tls_config_with_policy(resolver, verifier, None)
 }
 
-/// Build the `ServerConfig` of one HTTPS port: its certificates and its client
-/// validation policy together. A hostname whose certificate is blocked or does
-/// not load is denied; a port left without any certificate presents `bootstrap`
-/// for the other names. Every config starts with resumption state of its own,
-/// so no session outlives the policy it was established under. Also returns the
-/// earliest expiry among the certificates that loaded.
+/// Build the `ServerConfig` of an HTTPS port that requests client certificates
+/// and validates them with `verifier`, applying `enforce` when present.
+pub fn build_client_auth_tls_config_with_policy(
+    resolver: Arc<SniCertResolver>,
+    verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    enforce: Option<&CompiledRuleSet>,
+) -> Result<ServerConfig, String> {
+    let builder =
+        server_config_builder(enforce, "the HTTPS listeners")?.with_client_cert_verifier(verifier);
+    finish_https_server_config(builder, resolver)
+}
+
+/// Build the `ServerConfig` of one HTTPS port: its certificates, client
+/// validation policy, and optional frontend `enforce` policy together. A
+/// hostname whose certificate is blocked, violates `enforce`, or does not load
+/// gets an explicit tombstone (`None`); a port left without any certificate
+/// presents `bootstrap` unless `enforce` blocks `bootstrap`'s key algorithm (in
+/// which case unmatched SNIs are denied). Every config starts with fresh
+/// `session_storage` and `ticketer`, so no session outlives the policy it was
+/// established under. Also returns the earliest expiry among the certificates
+/// that loaded.
 fn build_port_config(
     port: u16,
     tls: &PortTls,
     bootstrap: &Arc<CertifiedKey>,
+    bootstrap_info: Option<&CertKeyInfo>,
 ) -> Result<(Arc<ServerConfig>, Option<f64>), String> {
-    let listeners: BTreeMap<String, Option<Arc<CertifiedKey>>> = tls
+    let enforce = tls
+        .tls_policy
+        .as_deref()
+        .and_then(|p| p.enforce_frontend.as_ref());
+    let listeners: BTreeMap<String, SniCertEntry> = tls
         .certs
         .iter()
         .filter_map(|(hostname, cert)| {
-            let key = match cert {
+            let entry = match cert {
                 ServerCert::Missing => return None,
                 ServerCert::Blocked => {
-                    warn!("HTTPS port {port}: denying hostname '{hostname}': its certificate is blocked");
+                    warn!(
+                        "HTTPS port {port}: denying hostname '{hostname}': its certificate is blocked"
+                    );
                     None
                 }
                 ServerCert::Pair(cert) => {
-                    load_certified_key_from_pem(&cert.cert_pem, &cert.key_pem)
-                        .map(Arc::new)
-                        .inspect_err(|e| {
-                            error!("HTTPS port {port}: denying hostname '{hostname}': its certificate cannot be served: {e}");
-                        })
-                        .ok()
+                    match load_certified_key_from_pem(&cert.cert_pem, &cert.key_pem) {
+                        Ok(ck) => {
+                            match classify_and_wrap_server_key(ck, enforce.map(Arc::as_ref)) {
+                                Ok(pair) => Some(vec![pair]),
+                                Err(e) => {
+                                    warn!(
+                                        "HTTPS port {port}: denying hostname '{hostname}': {e}"
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            error!(
+                                "HTTPS port {port}: denying hostname '{hostname}': its certificate cannot be served: {e}"
+                            );
+                            None
+                        }
+                    }
                 }
             };
-            Some((hostname.clone(), key))
+            Some((hostname.clone(), entry))
         })
         .collect();
-    let expiry = earliest_expiry(listeners.values().flatten().map(Arc::as_ref));
-    let fallback = tls
+    let expiry = earliest_expiry(
+        listeners
+            .values()
+            .flatten()
+            .flat_map(|certs| certs.iter().map(|(_, ck)| Arc::as_ref(ck))),
+    );
+    let selected_fallback = tls
         .fallback
         .as_ref()
         .and_then(|hostname| listeners.get(hostname)?.as_ref())
-        .or_else(|| listeners.values().flatten().next())
-        .unwrap_or_else(|| {
-            warn!("HTTPS port {port}: no certificate, using the self-signed bootstrap certificate");
-            bootstrap
-        });
-    let resolver = Arc::new(SniCertResolver::new(
-        Arc::clone(fallback),
-        listeners.clone(),
-    ));
+        .and_then(|certs| certs.first())
+        .or_else(|| listeners.values().flatten().find_map(|certs| certs.first()))
+        .map(|(_, ck)| Arc::clone(ck));
+
+    let fallback = match selected_fallback {
+        Some(ck) => Some(ck),
+        None => match enforce {
+            Some(rs) => match bootstrap_info {
+                Some(info) => match info.first_blocked_by(rs) {
+                    Some(reason) => {
+                        warn!(
+                            "HTTPS port {port}: no certificate and bootstrap certificate is blocked by TLS crypto policy ({reason}); denying unmatched SNIs"
+                        );
+                        None
+                    }
+                    None => {
+                        warn!(
+                            "HTTPS port {port}: no certificate, using the self-signed bootstrap certificate"
+                        );
+                        let signing_key: Arc<dyn rustls::sign::SigningKey> =
+                            Arc::new(PolicySigningKey::new(Arc::clone(&bootstrap.key), rs, None));
+                        Some(Arc::new(CertifiedKey::new(
+                            bootstrap.cert.clone(),
+                            signing_key,
+                        )))
+                    }
+                },
+                None => {
+                    warn!(
+                        "HTTPS port {port}: no certificate and bootstrap certificate could not be classified under TLS crypto policy; denying unmatched SNIs"
+                    );
+                    None
+                }
+            },
+            None => {
+                warn!(
+                    "HTTPS port {port}: no certificate, using the self-signed bootstrap certificate"
+                );
+                Some(Arc::clone(bootstrap))
+            }
+        },
+    };
+    let resolver = Arc::new(SniCertResolver::new_with_entries(fallback, listeners));
     let config = match &tls.client_validation {
         Some(spec) => {
-            let verifier = build_client_cert_verifier(spec);
+            let verifier = build_client_cert_verifier_with_policy(spec, enforce);
             #[cfg(any(test, feature = "test-support"))]
             let observed = Arc::clone(&verifier);
-            let config = Arc::new(build_client_auth_tls_config(resolver, verifier)?);
+            let config = Arc::new(build_client_auth_tls_config_with_policy(
+                resolver,
+                verifier,
+                enforce.map(Arc::as_ref),
+            )?);
             #[cfg(any(test, feature = "test-support"))]
             reject_all_observer::built(port, &observed, &config);
             config
         }
-        None => Arc::new(build_https_tls_config(resolver)?),
+        None => Arc::new(build_https_tls_config_with_policy(
+            resolver,
+            enforce.map(Arc::as_ref),
+        )?),
     };
     Ok((config, expiry))
 }
@@ -586,6 +882,9 @@ fn build_port_config(
 pub struct PortServerConfigs {
     /// Presented by ports that have no certificate of their own.
     bootstrap: Arc<CertifiedKey>,
+    /// Pre-classified SPKI info for `bootstrap` so frontend `enforce` can deny
+    /// presenting it when blocked.
+    bootstrap_info: Option<CertKeyInfo>,
     table: ArcSwap<PortTable>,
     /// Makes [`Self::install`] fail, which no input can.
     #[cfg(test)]
@@ -604,8 +903,10 @@ struct PortTable {
 impl PortServerConfigs {
     /// An empty table; `bootstrap` is what ports without a certificate present.
     pub fn new(bootstrap: CertifiedKey) -> Self {
+        let bootstrap_info = CertKeyInfo::from_chain_der(&bootstrap.cert).ok();
         Self {
             bootstrap: Arc::new(bootstrap),
+            bootstrap_info,
             table: ArcSwap::default(),
             #[cfg(test)]
             fail_install: Default::default(),
@@ -636,7 +937,8 @@ impl PortServerConfigs {
         let mut configs = hashbrown::HashMap::with_capacity(inputs.len());
         let mut cert_expiry: Option<f64> = None;
         for (port, tls) in &inputs {
-            let (config, expiry) = build_port_config(*port, tls, &self.bootstrap)?;
+            let (config, expiry) =
+                build_port_config(*port, tls, &self.bootstrap, self.bootstrap_info.as_ref())?;
             configs.insert(*port, config);
             cert_expiry = cert_expiry.into_iter().chain(expiry).reduce(f64::min);
         }
@@ -673,14 +975,18 @@ impl PortServerConfigs {
 // Self-signed bootstrap cert
 // ---------------------------------------------------------------------------
 
-/// Generate a self-signed TLS certificate: the placeholder an HTTPS port
+/// Generate a self-signed P-384 TLS certificate: the placeholder an HTTPS port
 /// presents while its listeners have no certificate.
 ///
+/// Uses ECDSA P-384 (rather than P-256) so strict policies blocking P-256 can
+/// still use the bootstrap placeholder on ports without a certificate yet.
 /// Returns (cert_pem, key_pem) as strings.
 pub fn generate_self_signed_cert() -> Result<(String, String), Box<dyn std::error::Error>> {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
-    let cert_pem = cert.cert.pem();
-    let key_pem = cert.signing_key.serialize_pem();
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)?;
+    let cert =
+        rcgen::CertificateParams::new(vec!["localhost".to_string()])?.self_signed(&key_pair)?;
+    let cert_pem = cert.pem();
+    let key_pem = key_pair.serialize_pem();
     Ok((cert_pem, key_pem))
 }
 
@@ -791,6 +1097,75 @@ pub fn san_matches(cert_der: &[u8], required: &[(String, String)]) -> bool {
         .any(|(t, v)| cert_sans.iter().any(|(ct, cv)| ct == t && cv == v))
 }
 
+/// A client cert resolver that always returns the same `CertifiedKey`.
+struct StaticClientCertResolver(Arc<CertifiedKey>);
+
+impl fmt::Debug for StaticClientCertResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StaticClientCertResolver")
+    }
+}
+
+impl rustls::client::ResolvesClientCert for StaticClientCertResolver {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[rustls::SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+/// Prebuilt components for an outbound dial governed by both backend `enforce`
+/// policy and a Gateway backend client identity, so each dial gets an isolated
+/// `AtomicBool` `client_identity_withheld` flag without reparsing certs or roots.
+struct PerDialMtls {
+    base_config: rustls::ClientConfig,
+    cert_chain: Vec<CertificateDer<'static>>,
+    base_signing_key: PolicySigningKey,
+}
+
+/// Cached backend TLS client configuration for a `(namespace, service, port)`.
+pub(crate) struct CachedBackendTlsConfig {
+    config: Arc<rustls::ClientConfig>,
+    per_dial_mtls: Option<Arc<PerDialMtls>>,
+}
+
+impl fmt::Debug for CachedBackendTlsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedBackendTlsConfig")
+            .field("per_dial_mtls", &self.per_dial_mtls.is_some())
+            .finish()
+    }
+}
+
+impl CachedBackendTlsConfig {
+    /// Return a `ClientConfig` ready for one outbound dial and, when backend
+    /// `enforce` and a client identity are both active, a fresh per-dial
+    /// `client_identity_withheld` flag to inspect immediately after the
+    /// handshake before writing any application bytes.
+    pub(crate) fn for_dial(&self) -> (Arc<rustls::ClientConfig>, Option<Arc<AtomicBool>>) {
+        match &self.per_dial_mtls {
+            None => (Arc::clone(&self.config), None),
+            Some(mtls) => {
+                let withheld = Arc::new(AtomicBool::new(false));
+                let signing_key: Arc<dyn rustls::sign::SigningKey> = Arc::new(
+                    mtls.base_signing_key
+                        .with_client_identity_withheld(Arc::clone(&withheld)),
+                );
+                let ck = Arc::new(CertifiedKey::new(mtls.cert_chain.clone(), signing_key));
+                let mut cfg = mtls.base_config.clone();
+                cfg.client_auth_cert_resolver = Arc::new(StaticClientCertResolver(ck));
+                (Arc::new(cfg), Some(withheld))
+            }
+        }
+    }
+}
+
 /// Build a `rustls::ClientConfig` for originating TLS to a backend governed by
 /// a valid `BackendTLSPolicy` (`info`) and optional Gateway backend mTLS
 /// `client_identity`. Fails closed (returns `Err`) if no usable CA certificate
@@ -799,59 +1174,215 @@ pub fn build_backend_tls_client_config(
     info: &crate::router::BackendTlsInfo,
     client_identity: Option<&crate::router::ClientIdentity>,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
-    let provider = crypto_provider();
-    let mut roots = rustls::RootCertStore::empty();
+    build_backend_tls_client_config_with_policy(info, client_identity, None, None)
+}
+
+/// Build a `rustls::ClientConfig` for originating TLS to a backend governed by
+/// a valid `BackendTLSPolicy` (`info`), optional Gateway backend mTLS
+/// `client_identity`, optional backend `enforce` [`CompiledRuleSet`], and an
+/// optional per-dial `client_identity_withheld` flag.
+pub fn build_backend_tls_client_config_with_policy(
+    info: &crate::router::BackendTlsInfo,
+    client_identity: Option<&crate::router::ClientIdentity>,
+    enforce: Option<&Arc<CompiledRuleSet>>,
+    client_identity_withheld: Option<Arc<AtomicBool>>,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    let cached = build_backend_tls_client_config_for_policy(info, client_identity, enforce)?;
+    match (&cached.per_dial_mtls, client_identity_withheld) {
+        (Some(mtls), Some(flag)) => {
+            let signing_key: Arc<dyn rustls::sign::SigningKey> =
+                Arc::new(mtls.base_signing_key.with_client_identity_withheld(flag));
+            let ck = Arc::new(CertifiedKey::new(mtls.cert_chain.clone(), signing_key));
+            let mut cfg = mtls.base_config.clone();
+            cfg.client_auth_cert_resolver = Arc::new(StaticClientCertResolver(ck));
+            Ok(Arc::new(cfg))
+        }
+        (Some(mtls), None) => Ok(Arc::new(mtls.base_config.clone())),
+        (None, _) => Ok(cached.config),
+    }
+}
+
+/// Build a [`CachedBackendTlsConfig`] for originating TLS to a backend governed
+/// by a valid `BackendTLSPolicy` (`info`), optional Gateway backend mTLS
+/// `client_identity`, and optional backend `enforce` [`CompiledRuleSet`].
+///
+/// Under an active `enforce` rule set:
+/// - Blocked trust anchors are excluded from `RootCertStore` (failing closed if
+///   zero compliant anchors remain).
+/// - `PolicyServerCertVerifier::verified` wraps `WebPkiServerVerifier` or
+///   `SanCheckingVerifier`.
+/// - `client_identity` is pre-classified via `CertKeyInfo::from_chain_der` and
+///   wrapped in [`PolicySigningKey`], using a fresh per-dial `AtomicBool` in
+///   [`CachedBackendTlsConfig::for_dial`].
+/// - TLS 1.2 session resumption is disabled (`Tls12Resumption::Disabled`) so
+///   subsequent dials re-run certificate and client-identity policy checks.
+pub(crate) fn build_backend_tls_client_config_for_policy(
+    info: &crate::router::BackendTlsInfo,
+    client_identity: Option<&crate::router::ClientIdentity>,
+    enforce: Option<&Arc<CompiledRuleSet>>,
+) -> Result<CachedBackendTlsConfig, String> {
+    let mut unfiltered_roots = rustls::RootCertStore::empty();
     for der in info.ca_certs_der.iter() {
-        let cert = rustls_pki_types::CertificateDer::from(der.clone());
-        if let Err(e) = roots.add(cert) {
+        let cert = CertificateDer::from(der.clone());
+        if let Err(e) = unfiltered_roots.add(cert) {
             error!(
                 "BackendTLSPolicy ({}): skipping invalid CA trust anchor: {e}",
                 info.hostname
             );
         }
     }
-    if roots.is_empty() {
+    if unfiltered_roots.is_empty() {
         return Err(format!(
             "BackendTLSPolicy ({}) has no usable CA trust anchors",
             info.hostname
         ));
     }
 
-    let base = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("failed to configure TLS protocol versions: {e}"))?;
-
-    let with_verifier = if info.subject_alt_names.is_empty() {
-        base.with_root_certificates(Arc::new(roots))
-    } else {
-        let delegate =
-            rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
-                .build()
-                .map_err(|e| format!("failed to build WebPKI server verifier: {e}"))?;
-        let verifier = Arc::new(SanCheckingVerifier::new(
-            delegate,
-            Arc::clone(&info.subject_alt_names),
-        ));
-        base.dangerous().with_custom_certificate_verifier(verifier)
+    let (provider, effective_roots) = match enforce {
+        Some(rs) => {
+            let (compliant, excluded) = rs.filter_root_store(&unfiltered_roots);
+            if excluded > 0 {
+                warn!(
+                    "BackendTLSPolicy ({}): excluded {excluded} CA trust anchor(s) blocked by TLS crypto policy",
+                    info.hostname
+                );
+            }
+            if compliant.is_empty() {
+                return Err(format!(
+                    "BackendTLSPolicy ({}) has no CA trust anchors permitted by TLS crypto policy",
+                    info.hostname
+                ));
+            }
+            (Arc::clone(&rs.provider), compliant)
+        }
+        None => (crypto_provider(), unfiltered_roots.clone()),
     };
 
-    let client_config = match client_identity {
-        Some(id) => {
-            let cert_chain: Vec<rustls_pki_types::CertificateDer<'static>> = id
+    let base = match enforce {
+        Some(rs) => rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(rs.protocol_versions)
+            .map_err(|e| format!("failed to configure TLS protocol versions: {e}"))?,
+        None => rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("failed to configure TLS protocol versions: {e}"))?,
+    };
+
+    let with_verifier = match enforce {
+        None if info.subject_alt_names.is_empty() => {
+            base.with_root_certificates(Arc::new(effective_roots))
+        }
+        None => {
+            let delegate = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(effective_roots),
+                provider,
+            )
+            .build()
+            .map_err(|e| format!("failed to build WebPKI server verifier: {e}"))?;
+            let verifier = Arc::new(SanCheckingVerifier::new(
+                delegate,
+                Arc::clone(&info.subject_alt_names),
+            ));
+            base.dangerous().with_custom_certificate_verifier(verifier)
+        }
+        Some(rs) => {
+            let delegate = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(effective_roots),
+                provider,
+            )
+            .build()
+            .map_err(|e| format!("failed to build WebPKI server verifier: {e}"))?;
+            let inner: Arc<dyn rustls::client::danger::ServerCertVerifier> =
+                if info.subject_alt_names.is_empty() {
+                    delegate
+                } else {
+                    Arc::new(SanCheckingVerifier::new(
+                        delegate,
+                        Arc::clone(&info.subject_alt_names),
+                    ))
+                };
+            let verifier = Arc::new(PolicyServerCertVerifier::verified(
+                inner,
+                &unfiltered_roots,
+                Arc::clone(rs),
+            ));
+            base.dangerous().with_custom_certificate_verifier(verifier)
+        }
+    };
+
+    match (client_identity, enforce) {
+        (Some(id), Some(rs)) => {
+            let cert_chain: Vec<CertificateDer<'static>> = id
                 .cert_chain_der
                 .iter()
-                .map(|d| rustls_pki_types::CertificateDer::from(d.clone()))
+                .map(|d| CertificateDer::from(d.clone()))
                 .collect();
-            let private_key = rustls_pki_types::PrivateKeyDer::try_from(id.key_der.clone())
+            let key_info = CertKeyInfo::from_chain_der(&cert_chain).map_err(|e| {
+                format!("Gateway backend client certificate could not be classified: {e}")
+            })?;
+            if let Some(reason) = key_info.first_blocked_by(rs) {
+                return Err(format!(
+                    "Gateway backend client certificate blocked by TLS crypto policy: {reason}"
+                ));
+            }
+            let private_key = PrivateKeyDer::try_from(id.key_der.clone())
                 .map_err(|e| format!("invalid Gateway backend client private key: {e}"))?;
-            with_verifier
-                .with_client_auth_cert(cert_chain, private_key)
-                .map_err(|e| format!("failed to attach Gateway backend client certificate: {e}"))?
+            let raw_signing_key = rs
+                .provider
+                .key_provider
+                .load_private_key(private_key)
+                .map_err(|e| format!("unsupported Gateway backend client private key: {e}"))?;
+            let base_signing_key = PolicySigningKey::new(raw_signing_key, rs, None);
+            let default_ck = Arc::new(CertifiedKey::new(
+                cert_chain.clone(),
+                Arc::new(
+                    base_signing_key
+                        .with_client_identity_withheld(Arc::new(AtomicBool::new(false))),
+                ),
+            ));
+            let mut base_config = with_verifier
+                .with_client_cert_resolver(Arc::new(StaticClientCertResolver(default_ck)));
+            base_config.resumption = rustls::client::Resumption::default()
+                .tls12_resumption(rustls::client::Tls12Resumption::Disabled);
+            let placeholder = Arc::new(base_config.clone());
+            Ok(CachedBackendTlsConfig {
+                config: placeholder,
+                per_dial_mtls: Some(Arc::new(PerDialMtls {
+                    base_config,
+                    cert_chain,
+                    base_signing_key,
+                })),
+            })
         }
-        None => with_verifier.with_no_client_auth(),
-    };
-
-    Ok(Arc::new(client_config))
+        (Some(id), None) => {
+            let cert_chain: Vec<CertificateDer<'static>> = id
+                .cert_chain_der
+                .iter()
+                .map(|d| CertificateDer::from(d.clone()))
+                .collect();
+            let private_key = PrivateKeyDer::try_from(id.key_der.clone())
+                .map_err(|e| format!("invalid Gateway backend client private key: {e}"))?;
+            let cfg = with_verifier
+                .with_client_auth_cert(cert_chain, private_key)
+                .map_err(|e| format!("failed to attach Gateway backend client certificate: {e}"))?;
+            Ok(CachedBackendTlsConfig {
+                config: Arc::new(cfg),
+                per_dial_mtls: None,
+            })
+        }
+        (None, Some(_)) => {
+            let mut cfg = with_verifier.with_no_client_auth();
+            cfg.resumption = rustls::client::Resumption::default()
+                .tls12_resumption(rustls::client::Tls12Resumption::Disabled);
+            Ok(CachedBackendTlsConfig {
+                config: Arc::new(cfg),
+                per_dial_mtls: None,
+            })
+        }
+        (None, None) => Ok(CachedBackendTlsConfig {
+            config: Arc::new(with_verifier.with_no_client_auth()),
+            per_dial_mtls: None,
+        }),
+    }
 }
 
 /// Build an HTTP/1.1 `rustls::ClientConfig` for fire-and-forget `RequestMirror`
@@ -1481,6 +2012,7 @@ pub(crate) mod port_config_tests {
                 .map(|(hostname, _)| hostname.to_string()),
             certs,
             client_validation,
+            tls_policy: None,
         }
     }
 
@@ -1962,5 +2494,652 @@ pub(crate) mod port_config_tests {
         let identity = crate::router::ClientIdentity::new(cert_der, key.secret_der().to_vec());
         let cfg_mtls = build_grpc_tls_client_config(&info, Some(&identity)).unwrap();
         assert_eq!(cfg_mtls.alpn_protocols, vec![b"h2".to_vec()]);
+    }
+
+    // -----------------------------------------------------------------------
+    // MIP-0002 Phase 2 (PR 2b) frontend HTTPS & resumption tests
+    // -----------------------------------------------------------------------
+
+    fn typed_ca_and_leaf(
+        cn: &str,
+        ca_alg: &'static rcgen::SignatureAlgorithm,
+        leaf_alg: &'static rcgen::SignatureAlgorithm,
+        client_auth: bool,
+        expired: bool,
+    ) -> (String, String, String) {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair,
+        };
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, format!("{cn} CA"));
+        let ca_key = KeyPair::generate_for(ca_alg).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_pem = ca_cert.pem();
+        let issuer = Issuer::new(ca_params, ca_key);
+
+        let mut leaf = CertificateParams::new(vec![cn.to_string()]).unwrap();
+        leaf.distinguished_name
+            .push(DnType::CommonName, cn.to_string());
+        if expired {
+            leaf.not_before = rcgen::date_time_ymd(2020, 1, 1);
+            leaf.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        }
+        leaf.extended_key_usages = vec![if client_auth {
+            ExtendedKeyUsagePurpose::ClientAuth
+        } else {
+            ExtendedKeyUsagePurpose::ServerAuth
+        }];
+        let leaf_key = KeyPair::generate_for(leaf_alg).unwrap();
+        let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
+        (ca_pem, leaf_cert.pem(), leaf_key.serialize_pem())
+    }
+
+    fn p384_leaf_with_p256_intermediate(cn: &str) -> (String, String, String) {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair,
+        };
+        let mut root_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        root_params
+            .distinguished_name
+            .push(DnType::CommonName, "P-384 Root CA");
+        let root_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let root_cert = root_params.self_signed(&root_key).unwrap();
+        let root_issuer = Issuer::new(root_params, root_key);
+
+        let mut inter_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        inter_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        inter_params
+            .distinguished_name
+            .push(DnType::CommonName, "P-256 Intermediate CA");
+        let inter_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let inter_cert = inter_params.signed_by(&inter_key, &root_issuer).unwrap();
+        let inter_issuer = Issuer::new(inter_params, inter_key);
+
+        let mut leaf_params = CertificateParams::new(vec![cn.to_string()]).unwrap();
+        leaf_params
+            .distinguished_name
+            .push(DnType::CommonName, cn.to_string());
+        leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &inter_issuer).unwrap();
+        (
+            root_cert.pem(),
+            format!("{}{}", leaf_cert.pem(), inter_cert.pem()),
+            leaf_key.serialize_pem(),
+        )
+    }
+
+    fn compiled_policy(
+        enforce: Option<minkgw_types::TlsCryptoRuleSet>,
+        audit: Option<minkgw_types::TlsCryptoRuleSet>,
+        enforce_digest: &str,
+        audit_digest: &str,
+    ) -> Arc<crate::tls_policy::CompiledTlsPolicy> {
+        Arc::new(
+            crate::tls_policy::CompiledTlsPolicy::compile_from_proto(
+                &minkgw_types::GatewayTlsCryptoPolicy {
+                    gateway_namespace: "infra".to_string(),
+                    gateway_name: "gw".to_string(),
+                    enforce,
+                    audit,
+                    enforce_policy_digest: enforce_digest.to_string(),
+                    audit_policy_digest: audit_digest.to_string(),
+                },
+            )
+            .unwrap(),
+        )
+    }
+
+    fn block_alg_rule(alg: &str) -> minkgw_types::TlsCryptoRuleSet {
+        minkgw_types::TlsCryptoRuleSet {
+            min_tls_version: "TLS1_2".to_string(),
+            blocked_key_algorithms: vec![alg.to_string()],
+            ..Default::default()
+        }
+    }
+
+    fn handshake_expect_alert(
+        server_config: Arc<ServerConfig>,
+        server_ca_pem: &str,
+        sni: &str,
+    ) -> rustls::Error {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut roots = rustls::RootCertStore::empty();
+        for c in CertificateDer::pem_slice_iter(server_ca_pem.as_bytes()) {
+            roots.add(c.unwrap()).unwrap();
+        }
+        let client_config = Arc::new(
+            rustls::ClientConfig::builder_with_provider(crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+            let connector = tokio_rustls::TlsConnector::from(client_config);
+            let name = rustls_pki_types::ServerName::try_from(sni.to_string()).unwrap();
+            let server = tokio::spawn(async move { acceptor.accept(server_io).await });
+            let client_err = connector.connect(name, client_io).await.unwrap_err();
+            let _ = server.await;
+            client_err
+                .into_inner()
+                .and_then(|e| e.downcast::<rustls::Error>().ok())
+                .map(|b| *b)
+                .expect("expected rustls::Error from peer alert")
+        })
+    }
+
+    #[test]
+    fn bootstrap_cert_is_p384_and_denied_when_p384_is_blocked() {
+        let (cert_pem, key_pem) = generate_self_signed_cert().unwrap();
+        let ck = load_certified_key_from_pem(&cert_pem, &key_pem).unwrap();
+        let info = CertKeyInfo::from_chain_der(&ck.cert).unwrap();
+        assert_eq!(info.leaf, minkgw_types::spki::CertKeyAlgorithm::P384);
+
+        let table = PortServerConfigs::with_bootstrap_cert().unwrap();
+        let block_p256 = compiled_policy(Some(block_alg_rule("P-256")), None, "d1", "none");
+        table
+            .install(BTreeMap::from([(
+                443,
+                PortTls {
+                    tls_policy: Some(block_p256),
+                    ..Default::default()
+                },
+            )]))
+            .unwrap();
+        let cfg_p256_blocked = table.config_for_port(443).unwrap();
+        assert!(
+            leaf(&cfg_p256_blocked, Some("localhost")).is_some(),
+            "P-384 bootstrap cert must remain usable when only P-256 is blocked"
+        );
+
+        let block_p384 = compiled_policy(Some(block_alg_rule("P-384")), None, "d2", "none");
+        table
+            .install(BTreeMap::from([(
+                443,
+                PortTls {
+                    tls_policy: Some(block_p384),
+                    ..Default::default()
+                },
+            )]))
+            .unwrap();
+        let cfg_p384_blocked = table.config_for_port(443).unwrap();
+        assert!(
+            leaf(&cfg_p384_blocked, Some("localhost")).is_none(),
+            "P-384 bootstrap cert must be denied when enforce blocks P-384"
+        );
+        let err = handshake_expect_alert(cfg_p384_blocked, &cert_pem, "localhost");
+        assert!(
+            matches!(
+                err,
+                rustls::Error::AlertReceived(rustls::AlertDescription::AccessDenied)
+            ),
+            "expected AccessDenied alert, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn frontend_enforce_blocks_p256_leaf_intermediate_and_server_cert_blocked_without_fallthrough()
+    {
+        let (p384_ca, wc_cert, wc_key) = typed_ca_and_leaf(
+            "*.example.com",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            false,
+            false,
+        );
+        let (_, unnamed_cert, unnamed_key) = typed_ca_and_leaf(
+            "other.test",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            false,
+            false,
+        );
+        let (_, p256_leaf_cert, p256_leaf_key) = typed_ca_and_leaf(
+            "leaf.example.com",
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            false,
+            false,
+        );
+        let (_, p256_inter_chain, p256_inter_key) =
+            p384_leaf_with_p256_intermediate("inter.example.com");
+
+        let table = PortServerConfigs::with_bootstrap_cert().unwrap();
+        let policy = compiled_policy(Some(block_alg_rule("P-256")), None, "p256blk", "none");
+        let certs = BTreeMap::from([
+            ("blocked.example.com".to_string(), ServerCert::Blocked),
+            (
+                "leaf.example.com".to_string(),
+                ServerCert::Pair(ListenerCert {
+                    cert_pem: p256_leaf_cert,
+                    key_pem: p256_leaf_key,
+                }),
+            ),
+            (
+                "inter.example.com".to_string(),
+                ServerCert::Pair(ListenerCert {
+                    cert_pem: p256_inter_chain,
+                    key_pem: p256_inter_key,
+                }),
+            ),
+            (
+                "*.example.com".to_string(),
+                ServerCert::Pair(ListenerCert {
+                    cert_pem: wc_cert.clone(),
+                    key_pem: wc_key,
+                }),
+            ),
+            (
+                String::new(),
+                ServerCert::Pair(ListenerCert {
+                    cert_pem: unnamed_cert.clone(),
+                    key_pem: unnamed_key,
+                }),
+            ),
+        ]);
+        table
+            .install(BTreeMap::from([(
+                443,
+                PortTls {
+                    certs,
+                    fallback: Some(String::new()),
+                    client_validation: None,
+                    tls_policy: Some(policy),
+                },
+            )]))
+            .unwrap();
+        let cfg = table.config_for_port(443).unwrap();
+
+        for denied in [
+            "blocked.example.com",
+            "leaf.example.com",
+            "inter.example.com",
+        ] {
+            assert_eq!(leaf(&cfg, Some(denied)), None, "{denied} must be denied");
+            let err = handshake_expect_alert(Arc::clone(&cfg), &p384_ca, denied);
+            assert!(
+                matches!(
+                    err,
+                    rustls::Error::AlertReceived(rustls::AlertDescription::AccessDenied)
+                ),
+                "{denied}: expected AccessDenied alert, got {err:?}"
+            );
+        }
+        assert_eq!(leaf(&cfg, Some("ok.example.com")), der(&wc_cert));
+        assert_eq!(leaf(&cfg, Some("other.test")), der(&unnamed_cert));
+    }
+
+    #[test]
+    fn frontend_client_validation_allow_valid_only_zero_compliant_anchors_uses_policy_reject_all() {
+        let (server_ca, server_cert, server_key) = typed_ca_and_leaf(
+            "localhost",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            false,
+            false,
+        );
+        let (p256_ca, p256_client_cert, p256_client_key) = typed_ca_and_leaf(
+            "client",
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            true,
+            false,
+        );
+        let (_, p384_client_cert, p384_client_key) = typed_ca_and_leaf(
+            "client",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            true,
+            false,
+        );
+
+        let policy = compiled_policy(Some(block_alg_rule("P-256")), None, "d1", "none");
+        let verifier = build_client_cert_verifier_with_policy(
+            &spec(
+                443,
+                vec![p256_ca.clone()],
+                ClientValidationMode::AllowValidOnly,
+            ),
+            policy.enforce_frontend.as_ref(),
+        );
+        assert!(
+            !verifier
+                .supported_verify_schemes()
+                .contains(&rustls::SignatureScheme::ECDSA_NISTP256_SHA256),
+            "RejectAllClientCerts must use the policy-filtered provider"
+        );
+
+        let _ = reject_all_observer::take_configs(443);
+        let table = PortServerConfigs::with_bootstrap_cert().unwrap();
+        table
+            .install(BTreeMap::from([(
+                443,
+                PortTls {
+                    tls_policy: Some(policy),
+                    ..port_tls(
+                        Some((&server_cert, &server_key)),
+                        Some(spec(
+                            443,
+                            vec![p256_ca],
+                            ClientValidationMode::AllowValidOnly,
+                        )),
+                    )
+                },
+            )]))
+            .unwrap();
+        let observed = reject_all_observer::take_configs(443);
+        assert_eq!(
+            observed.len(),
+            1,
+            "zero compliant anchors must record RejectAllClientCerts"
+        );
+        let cfg = table.config_for_port(443).unwrap();
+        assert!(handshake(Arc::clone(&cfg), &server_ca, None).is_err());
+        assert!(
+            handshake(
+                Arc::clone(&cfg),
+                &server_ca,
+                Some((&p256_client_cert, &p256_client_key))
+            )
+            .is_err()
+        );
+        assert!(handshake(cfg, &server_ca, Some((&p384_client_cert, &p384_client_key))).is_err());
+    }
+
+    #[test]
+    fn frontend_client_validation_allow_insecure_fallback_under_enforce_via_build_port_config() {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair,
+        };
+        let (server_ca, server_cert, server_key) = typed_ca_and_leaf(
+            "localhost",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            false,
+            false,
+        );
+        let (p384_ca, p384_client_cert, p384_client_key) = typed_ca_and_leaf(
+            "client-p384",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            true,
+            false,
+        );
+        // Blocked P-256 CA + P-384 leaf signed by that blocked P-256 CA
+        let mut p256_ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        p256_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        p256_ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "Blocked P-256 CA");
+        let p256_ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let p256_ca_pem = p256_ca_params.self_signed(&p256_ca_key).unwrap().pem();
+        let p256_issuer = Issuer::new(p256_ca_params, p256_ca_key);
+        let mut leaf_p384_params = CertificateParams::new(vec!["p384-under-p256".into()]).unwrap();
+        leaf_p384_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let leaf_p384_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let leaf_p384_under_p256_pem = leaf_p384_params
+            .signed_by(&leaf_p384_key, &p256_issuer)
+            .unwrap()
+            .pem();
+        let leaf_p384_under_p256_key = leaf_p384_key.serialize_pem();
+
+        // Untrusted expired P-256 leaf
+        let (_, p256_expired_cert, p256_expired_key) = typed_ca_and_leaf(
+            "expired-p256",
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            true,
+            true,
+        );
+        // Untrusted P-384 leaf from unknown CA (ordinary trust failure -> fallback allowed)
+        let (_, unknown_p384_cert, unknown_p384_key) = typed_ca_and_leaf(
+            "unknown-p384",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            true,
+            false,
+        );
+
+        let policy = compiled_policy(Some(block_alg_rule("P-256")), None, "d-fb", "none");
+        let fb_spec = spec(
+            443,
+            vec![p384_ca, p256_ca_pem],
+            ClientValidationMode::AllowInsecureFallback,
+        );
+        // Outcome 3a: if a non-conforming client actually presents an untrusted expired
+        // P-256 leaf, the verifier built for the port MUST reject it before reaching
+        // InsecureFallbackVerifier.
+        let built_verifier =
+            build_client_cert_verifier_with_policy(&fb_spec, policy.enforce_frontend.as_ref());
+        let p256_expired_der =
+            CertificateDer::from_pem_slice(p256_expired_cert.as_bytes()).unwrap();
+        assert!(
+            built_verifier
+                .verify_client_cert(&p256_expired_der, &[], rustls_pki_types::UnixTime::now())
+                .is_err(),
+            "presented expired untrusted P-256 client cert must be rejected before InsecureFallbackVerifier"
+        );
+
+        let table = PortServerConfigs::with_bootstrap_cert().unwrap();
+        table
+            .install(BTreeMap::from([(
+                443,
+                PortTls {
+                    tls_policy: Some(policy),
+                    ..port_tls(Some((&server_cert, &server_key)), Some(fb_spec))
+                },
+            )]))
+            .unwrap();
+        let cfg = table.config_for_port(443).unwrap();
+
+        // Outcome 1: no client cert -> anonymous accepted
+        assert_eq!(handshake(Arc::clone(&cfg), &server_ca, None), Ok(false));
+        // Outcome 2: compliant client cert -> accepted with cert
+        assert_eq!(
+            handshake(
+                Arc::clone(&cfg),
+                &server_ca,
+                Some((&p384_client_cert, &p384_client_key))
+            ),
+            Ok(true)
+        );
+        // Outcome 3b: a conforming P-256-only rustls client sees P-256 stripped from
+        // CertificateRequest, sends no cert, and is accepted strictly as anonymous.
+        assert_eq!(
+            handshake(
+                Arc::clone(&cfg),
+                &server_ca,
+                Some((&p256_expired_cert, &p256_expired_key))
+            ),
+            Ok(false),
+            "conforming P-256 client must send no cert and be accepted only as anonymous"
+        );
+        // Outcome 4: P-384 leaf signed by blocked P-256 CA -> REJECTED (unfiltered_anchors check)
+        assert!(
+            handshake(
+                Arc::clone(&cfg),
+                &server_ca,
+                Some((&leaf_p384_under_p256_pem, &leaf_p384_under_p256_key))
+            )
+            .is_err(),
+            "P-384 leaf signed by blocked P-256 CA must reject instead of downgrading to anonymous"
+        );
+        // Outcome 5: ordinary trust failure on compliant P-384 key -> accepted via fallback
+        assert_eq!(
+            handshake(
+                cfg,
+                &server_ca,
+                Some((&unknown_p384_cert, &unknown_p384_key))
+            ),
+            Ok(true)
+        );
+    }
+
+    fn handshake_with_client(
+        server_config: Arc<ServerConfig>,
+        client_config: Arc<rustls::ClientConfig>,
+    ) -> Result<Option<rustls::HandshakeKind>, String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+            let connector = tokio_rustls::TlsConnector::from(client_config);
+            let name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                let res = async {
+                    let mut s = acceptor
+                        .accept(server_io)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let mut buf = [0u8; 1];
+                    tokio::io::AsyncReadExt::read_exact(&mut s, &mut buf)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok::<_, String>(s.get_ref().1.handshake_kind())
+                }
+                .await;
+                let _ = done_tx.send(());
+                res
+            });
+            let client = tokio::spawn(async move {
+                let mut c = connector
+                    .connect(name, client_io)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                tokio::io::AsyncWriteExt::write_all(&mut c, b"r")
+                    .await
+                    .map_err(|e| e.to_string())?;
+                // Drain post-handshake NewSessionTicket messages on TLS 1.3.
+                let _ = done_rx.await;
+                let mut discard = [0u8; 16];
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(20),
+                    tokio::io::AsyncReadExt::read(&mut c, &mut discard),
+                )
+                .await;
+                Ok::<(), String>(())
+            });
+            let (sr, cr) = tokio::join!(server, client);
+            match (sr.unwrap(), cr.unwrap()) {
+                (Ok(kind), _) => Ok(kind),
+                (Err(s), Err(c)) => Err(format!("server: {s}; client: {c}")),
+                (Err(s), Ok(())) => Err(format!("server: {s}")),
+            }
+        })
+    }
+
+    #[test]
+    fn pre_flip_tls12_session_id_and_tls13_ticket_rejected_after_enforce_upgrade_and_resumed_when_unchanged()
+     {
+        let (server_ca, server_cert, server_key) = typed_ca_and_leaf(
+            "localhost",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            false,
+            false,
+        );
+        let audit_only = compiled_policy(None, Some(block_alg_rule("P-256")), "default", "aud1");
+        let enforce = compiled_policy(Some(block_alg_rule("P-256")), None, "enf1", "none");
+
+        for (label, version, tls12_mode) in [
+            (
+                "TLS 1.2 session ID",
+                &rustls::version::TLS12,
+                rustls::client::Tls12Resumption::SessionIdOnly,
+            ),
+            (
+                "TLS 1.3 ticket",
+                &rustls::version::TLS13,
+                rustls::client::Tls12Resumption::SessionIdOrTickets,
+            ),
+        ] {
+            let mut roots = rustls::RootCertStore::empty();
+            for c in CertificateDer::pem_slice_iter(server_ca.as_bytes()) {
+                roots.add(c.unwrap()).unwrap();
+            }
+            let mut client_cfg = rustls::ClientConfig::builder_with_provider(crypto_provider())
+                .with_protocol_versions(&[version])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            client_cfg.resumption =
+                rustls::client::Resumption::in_memory_sessions(16).tls12_resumption(tls12_mode);
+            let client_cfg = Arc::new(client_cfg);
+
+            let table = PortServerConfigs::with_bootstrap_cert().unwrap();
+            let make_input = |pol: Arc<crate::tls_policy::CompiledTlsPolicy>| {
+                BTreeMap::from([(
+                    443,
+                    PortTls {
+                        tls_policy: Some(pol),
+                        ..port_tls(Some((&server_cert, &server_key)), None)
+                    },
+                )])
+            };
+            table.install(make_input(Arc::clone(&audit_only))).unwrap();
+            let old_cfg = table.config_for_port(443).unwrap();
+
+            // Full handshake #1
+            assert_eq!(
+                handshake_with_client(Arc::clone(&old_cfg), Arc::clone(&client_cfg)).unwrap(),
+                Some(rustls::HandshakeKind::Full),
+                "{label}: first handshake should be full"
+            );
+            // Unchanged policy digest keeps exact ServerConfig and resumes cleanly
+            table.install(make_input(Arc::clone(&audit_only))).unwrap();
+            assert!(Arc::ptr_eq(&old_cfg, &table.config_for_port(443).unwrap()));
+            assert_eq!(
+                handshake_with_client(Arc::clone(&old_cfg), Arc::clone(&client_cfg)).unwrap(),
+                Some(rustls::HandshakeKind::Resumed),
+                "{label}: unchanged policy must allow resumption"
+            );
+
+            // Upgrade audit -> enforce: fresh session_storage and ticketer, no resumption!
+            table.install(make_input(Arc::clone(&enforce))).unwrap();
+            let new_cfg = table.config_for_port(443).unwrap();
+            assert!(
+                !Arc::ptr_eq(&old_cfg, &new_cfg),
+                "{label}: must rebuild ServerConfig"
+            );
+            assert!(
+                !Arc::ptr_eq(&old_cfg.session_storage, &new_cfg.session_storage),
+                "{label}: must use fresh session_storage"
+            );
+            assert!(
+                !Arc::ptr_eq(&old_cfg.ticketer, &new_cfg.ticketer),
+                "{label}: must use fresh ticketer"
+            );
+            assert_eq!(
+                handshake_with_client(Arc::clone(&new_cfg), Arc::clone(&client_cfg)).unwrap(),
+                Some(rustls::HandshakeKind::Full),
+                "{label}: pre-flip session must NOT resume across audit -> enforce upgrade"
+            );
+            // Subsequent handshake under unchanged enforce policy resumes cleanly
+            table.install(make_input(Arc::clone(&enforce))).unwrap();
+            assert!(Arc::ptr_eq(&new_cfg, &table.config_for_port(443).unwrap()));
+            assert_eq!(
+                handshake_with_client(new_cfg, client_cfg).unwrap(),
+                Some(rustls::HandshakeKind::Resumed),
+                "{label}: post-flip unchanged enforce policy should resume"
+            );
+        }
     }
 }
