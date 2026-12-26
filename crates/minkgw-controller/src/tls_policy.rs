@@ -441,7 +441,7 @@ pub fn parse_lkg_record(raw: &str, expected_class: &str) -> Result<LkgPolicyReco
         .audit
         .as_ref()
         .map(|rs| {
-            minkgw_types::validate_and_canonicalize_rule_set(&rs.to_proto())
+            minkgw_types::validate_and_canonicalize_legacy_audit_rule_set(&rs.to_proto())
                 .map(|c| CanonicalRuleSet::from(&c))
                 .map_err(|e| format!("corrupt LKG audit rules: {e}"))
         })
@@ -1426,6 +1426,69 @@ audit:
         long_rec.gateway_class = long_class.clone();
         let long_json = serde_json::to_string(&long_rec).unwrap();
         assert_eq!(parse_lkg_record(&long_json, &long_class).unwrap(), long_rec);
+    }
+
+    #[test]
+    fn legacy_v080_audit_lkg_records_parse_cleanly() {
+        let cases = [
+            CanonicalRuleSet {
+                min_tls_version: "TLS1_2".into(),
+                blocked_key_algorithms: vec![],
+                min_rsa_bits: 0,
+                kx_groups: vec![],
+                signature_algorithms: vec!["ecdsa_secp384r1_sha384".into()],
+                cipher_suites: vec!["TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384".into()],
+                exempt_frontend: false,
+                exempt_backend: false,
+            },
+            CanonicalRuleSet {
+                min_tls_version: "TLS1_2".into(),
+                blocked_key_algorithms: vec![],
+                min_rsa_bits: 0,
+                kx_groups: vec![],
+                signature_algorithms: vec!["rsa_pkcs1_sha256".into()],
+                cipher_suites: vec!["TLS13_AES_256_GCM_SHA384".into()],
+                exempt_frontend: false,
+                exempt_backend: false,
+            },
+            CanonicalRuleSet {
+                min_tls_version: "TLS1_2".into(),
+                blocked_key_algorithms: vec![],
+                min_rsa_bits: 0,
+                kx_groups: vec!["X25519MLKEM768".into()],
+                signature_algorithms: vec![],
+                cipher_suites: vec!["TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384".into()],
+                exempt_frontend: false,
+                exempt_backend: false,
+            },
+        ];
+        for audit in cases {
+            let policy = CanonicalTlsPolicy::from_rule_sets(None, Some(audit)).unwrap();
+            let rec = LkgPolicyRecord {
+                version: LkgPolicyRecord::CURRENT_VERSION,
+                gateway_class: "minkgw".into(),
+                cm_namespace: "minkgw".into(),
+                cm_name: "minkgw-tls-policy".into(),
+                cm_rv: "7".into(),
+                policy,
+            };
+            let json = serde_json::to_string(&rec).unwrap();
+            assert_eq!(parse_lkg_record(&json, "minkgw").unwrap(), rec);
+
+            // Enforce LKG records remain strict.
+            let enforce_policy =
+                CanonicalTlsPolicy::from_rule_sets(rec.policy.audit.clone(), None).unwrap();
+            let enforce_rec = LkgPolicyRecord {
+                policy: enforce_policy,
+                ..rec
+            };
+            let enforce_json = serde_json::to_string(&enforce_rec).unwrap();
+            assert!(
+                parse_lkg_record(&enforce_json, "minkgw")
+                    .unwrap_err()
+                    .contains("corrupt LKG enforce rules")
+            );
+        }
     }
 
     #[test]

@@ -358,17 +358,6 @@ impl CompiledRuleSet {
             return Err("no cipher suites remain after policy filtering".to_string());
         }
 
-        // Protocol versions.
-        const TLS13_ONLY: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
-        const TLS12_AND_13: &[&SupportedProtocolVersion] =
-            &[&rustls::version::TLS12, &rustls::version::TLS13];
-        let protocol_versions: &'static [&'static SupportedProtocolVersion] =
-            if rule_set.min_tls_version == TLS1_3 {
-                TLS13_ONLY
-            } else {
-                TLS12_AND_13
-            };
-
         // Signature schemes and `public_key_alg_id()`-filtered WebPki algorithms.
         let sig_names = effective_signature_algorithms(&rule_set);
         let mut requested_schemes = Vec::with_capacity(sig_names.len());
@@ -423,17 +412,24 @@ impl CompiledRuleSet {
                         | SignatureScheme::ED25519
                 )
             });
-        let compat_ok = if rule_set.min_tls_version == TLS1_3 {
-            tls13_ok
-        } else {
-            tls13_ok || tls12_rsa_ok || tls12_ecdsa_ok
+        let tls12_ok = rule_set.min_tls_version != TLS1_3 && (tls12_rsa_ok || tls12_ecdsa_ok);
+        const TLS12_ONLY: &[&SupportedProtocolVersion] = &[&rustls::version::TLS12];
+        const TLS13_ONLY: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
+        const TLS12_AND_13: &[&SupportedProtocolVersion] =
+            &[&rustls::version::TLS12, &rustls::version::TLS13];
+        let protocol_versions: &'static [&'static SupportedProtocolVersion] = match (
+            tls12_ok, tls13_ok,
+        ) {
+            (true, true) => TLS12_AND_13,
+            (false, true) => TLS13_ONLY,
+            (true, false) => TLS12_ONLY,
+            (false, false) => {
+                return Err(
+                        "no compatible (TLS version, kxGroups, cipherSuites, signatureAlgorithms) combination remains after applying policy"
+                            .to_string(),
+                    );
+            }
         };
-        if !compat_ok {
-            return Err(
-                "no compatible (TLS version, kxGroups, cipherSuites, signatureAlgorithms) combination remains after applying policy"
-                    .to_string(),
-            );
-        }
 
         let mut provider = (*base_provider).clone();
         provider.kx_groups = kx_groups;
@@ -2766,5 +2762,136 @@ mod tests {
         let (srv, cli) = run_duplex_handshake(p384_server_cfg, wrapped_client, "localhost").await;
         assert!(srv.is_ok() && cli.is_ok());
         assert_eq!(tls13_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn pkcs1_only_policy_caps_server_at_tls12_for_default_client() {
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!(
+            "minkgw-rsa-pkcs1-test-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca_key = dir.join("ca.key");
+        let ca_cert = dir.join("ca.crt");
+        let leaf_key = dir.join("leaf.key");
+        let leaf_csr = dir.join("leaf.csr");
+        let leaf_cert = dir.join("leaf.crt");
+        let ext_file = dir.join("leaf.ext");
+        std::fs::write(
+            &ext_file,
+            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost\n",
+        )
+        .unwrap();
+
+        let run = |args: &[&str]| {
+            let status = Command::new("openssl")
+                .args(args)
+                .status()
+                .expect("openssl is installed");
+            assert!(status.success(), "openssl failed for {args:?}");
+        };
+        run(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:3072",
+            "-keyout",
+            ca_key.to_str().unwrap(),
+            "-out",
+            ca_cert.to_str().unwrap(),
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=RSA Test CA",
+        ]);
+        run(&[
+            "req",
+            "-newkey",
+            "rsa:3072",
+            "-keyout",
+            leaf_key.to_str().unwrap(),
+            "-out",
+            leaf_csr.to_str().unwrap(),
+            "-nodes",
+            "-subj",
+            "/CN=localhost",
+        ]);
+        run(&[
+            "x509",
+            "-req",
+            "-in",
+            leaf_csr.to_str().unwrap(),
+            "-CA",
+            ca_cert.to_str().unwrap(),
+            "-CAkey",
+            ca_key.to_str().unwrap(),
+            "-CAcreateserial",
+            "-out",
+            leaf_cert.to_str().unwrap(),
+            "-days",
+            "1",
+            "-extfile",
+            ext_file.to_str().unwrap(),
+        ]);
+
+        let ca_der = CertificateDer::from_pem_slice(&std::fs::read(&ca_cert).unwrap()).unwrap();
+        let leaf_der = CertificateDer::from_pem_slice(&std::fs::read(&leaf_cert).unwrap()).unwrap();
+        let leaf_key_der =
+            PrivateKeyDer::from_pem_slice(&std::fs::read(&leaf_key).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let enforce = Arc::new(
+            CompiledRuleSet::compile(&TlsCryptoRuleSet {
+                signature_algorithms: vec![
+                    "rsa_pkcs1_sha256".to_string(),
+                    "rsa_pkcs1_sha384".to_string(),
+                ],
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        assert_eq!(enforce.protocol_versions, &[&rustls::version::TLS12]);
+
+        let server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(Arc::clone(&enforce.provider))
+                .with_protocol_versions(enforce.protocol_versions)
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![leaf_der], leaf_key_der)
+                .unwrap(),
+        );
+        let client_cfg = Arc::new(
+            ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(root_store(std::slice::from_ref(&ca_der)))
+                .with_no_client_auth(),
+        );
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let acceptor = TlsAcceptor::from(server_cfg);
+        let connector = TlsConnector::from(client_cfg);
+        let name = ServerName::try_from("localhost".to_string()).unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut stream = acceptor.accept(server_io).await.unwrap();
+            let proto = stream.get_ref().1.protocol_version();
+            stream.write_all(b"ok").await.unwrap();
+            stream.shutdown().await.unwrap();
+            proto
+        });
+
+        let mut client_stream = connector.connect(name, client_io).await.unwrap();
+        let client_proto = client_stream.get_ref().1.protocol_version();
+        let mut buf = [0u8; 2];
+        client_stream.read_exact(&mut buf).await.unwrap();
+        let server_proto = server_task.await.unwrap();
+
+        assert_eq!(server_proto, Some(rustls::ProtocolVersion::TLSv1_2));
+        assert_eq!(client_proto, Some(rustls::ProtocolVersion::TLSv1_2));
     }
 }

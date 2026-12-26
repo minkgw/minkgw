@@ -2705,4 +2705,136 @@ mod tests {
         assert_eq!(ts_of("Accepted"), t2.to_string());
         assert_eq!(ts_of("SupportedVersion"), t1.to_string());
     }
+
+    #[tokio::test]
+    async fn legacy_v080_audit_lkg_retains_instead_of_unresolved() {
+        use crate::tls_policy::{CanonicalRuleSet, CanonicalTlsPolicy, LkgPolicyRecord};
+        use k8s_openapi::ByteString;
+        use kube::client::Body;
+        use std::collections::BTreeMap;
+        use std::sync::Arc as StdArc;
+
+        let lkg_ns = "minkgw";
+        let cases = [
+            (
+                "legacy-rsa-ecdsa",
+                CanonicalRuleSet {
+                    min_tls_version: "TLS1_2".into(),
+                    blocked_key_algorithms: vec![],
+                    min_rsa_bits: 0,
+                    kx_groups: vec![],
+                    signature_algorithms: vec!["ecdsa_secp384r1_sha384".into()],
+                    cipher_suites: vec!["TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384".into()],
+                    exempt_frontend: false,
+                    exempt_backend: false,
+                },
+            ),
+            (
+                "legacy-tls13-pkcs1",
+                CanonicalRuleSet {
+                    min_tls_version: "TLS1_2".into(),
+                    blocked_key_algorithms: vec![],
+                    min_rsa_bits: 0,
+                    kx_groups: vec![],
+                    signature_algorithms: vec!["rsa_pkcs1_sha256".into()],
+                    cipher_suites: vec!["TLS13_AES_256_GCM_SHA384".into()],
+                    exempt_frontend: false,
+                    exempt_backend: false,
+                },
+            ),
+            (
+                "legacy-hybrid-tls12",
+                CanonicalRuleSet {
+                    min_tls_version: "TLS1_2".into(),
+                    blocked_key_algorithms: vec![],
+                    min_rsa_bits: 0,
+                    kx_groups: vec!["X25519MLKEM768".into()],
+                    signature_algorithms: vec![],
+                    cipher_suites: vec!["TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384".into()],
+                    exempt_frontend: false,
+                    exempt_backend: false,
+                },
+            ),
+        ];
+
+        for (class_name, audit) in cases {
+            let store = StdArc::new(ConfigStore::new());
+            let policy = CanonicalTlsPolicy::from_rule_sets(None, Some(audit)).unwrap();
+            let rec = LkgPolicyRecord {
+                version: LkgPolicyRecord::CURRENT_VERSION,
+                gateway_class: class_name.into(),
+                cm_namespace: "minkgw".into(),
+                cm_name: "missing-cm".into(),
+                cm_rv: "11".into(),
+                policy,
+            };
+            let rec_bytes = serde_json::to_vec(&rec).unwrap();
+            let mut lkg_secret = k8s_openapi::api::core::v1::Secret::default();
+            lkg_secret.metadata.namespace = Some(lkg_ns.to_string());
+            lkg_secret.metadata.name = Some(LKG_SECRET_NAME.to_string());
+            lkg_secret.metadata.resource_version = Some("1".to_string());
+            lkg_secret.data = Some(BTreeMap::from([(
+                class_name.to_string(),
+                ByteString(rec_bytes),
+            )]));
+            crate::reconcilers::secret::reconcile_inner(&lkg_secret, &store).unwrap();
+
+            let svc = tower::service_fn(move |req: http::Request<Body>| async move {
+                let (parts, body) = req.into_parts();
+                let path = parts.uri.path().to_string();
+                let method = parts.method;
+                let bytes = body.collect_bytes().await.unwrap();
+                if method == http::Method::PATCH && path.ends_with("/status") {
+                    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    let gc_name = path.split('/').nth_back(1).unwrap_or("unknown");
+                    let resp = json!({
+                        "apiVersion": "gateway.networking.k8s.io/v1",
+                        "kind": "GatewayClass",
+                        "metadata": { "name": gc_name, "generation": 1 },
+                        "spec": { "controllerName": CONTROLLER_NAME },
+                        "status": body["status"],
+                    });
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                        http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from(serde_json::to_vec(&resp).unwrap()))
+                            .unwrap(),
+                    );
+                }
+                panic!("unexpected HTTP call: {method} {path}");
+            });
+            let ctx = StdArc::new(ReconcileContext {
+                store: StdArc::clone(&store),
+                client: kube::Client::new(svc, "default"),
+            });
+            let gc: GatewayClass = serde_json::from_value(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "GatewayClass",
+                "metadata": { "name": class_name, "generation": 1 },
+                "spec": {
+                    "controllerName": CONTROLLER_NAME,
+                    "parametersRef": { "group": "", "kind": "ConfigMap", "namespace": "minkgw", "name": "missing-cm" }
+                }
+            }))
+            .unwrap();
+            reconcile_gateway_class_with_support(StdArc::new(gc), ctx, lkg_ns, false)
+                .await
+                .unwrap();
+
+            let state = store.gateway_classes.get(class_name).unwrap();
+            assert!(
+                matches!(
+                    &state.policy_state,
+                    GatewayClassPolicyState::Retained {
+                        policy: Some(_),
+                        cm_rv: Some(rv),
+                        ..
+                    } if rv == "11"
+                ),
+                "{class_name}: expected Retained from legacy v0.8.0 audit LKG, got {:?}",
+                state.policy_state
+            );
+        }
+    }
 }

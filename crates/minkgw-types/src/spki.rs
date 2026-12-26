@@ -153,15 +153,31 @@ pub fn rule_set_blocks_key(rs: &TlsCryptoRuleSet, alg: &CertKeyAlgorithm) -> Opt
 }
 
 /// Check every certificate in `pem` (leaf + intermediates); returns the first
-/// blocked key algorithm label if any cert violates `rs`.
+/// blocked key algorithm label if any cert violates `rs`, or an
+/// `"uninspectable certificate: ..."` reason if a certificate block fails
+/// strict SPKI parsing and no earlier/later block is explicitly blocked.
 pub fn first_blocked_cert_in_pem(pem: &str, rs: &TlsCryptoRuleSet) -> Option<String> {
-    let algs = inspect_pem_certificates(pem).ok()?;
-    for alg in &algs {
-        if let Some(reason) = rule_set_blocks_key(rs, alg) {
-            return Some(reason);
+    let mut first_uninspectable: Option<String> = None;
+    for item in x509_parser::pem::Pem::iter_from_buffer(pem.as_bytes()) {
+        let Ok(block) = item else {
+            return None;
+        };
+        if block.label != "CERTIFICATE" {
+            continue;
+        }
+        match inspect_der_certificate_spki(&block.contents) {
+            Ok(alg) => {
+                if let Some(reason) = rule_set_blocks_key(rs, &alg) {
+                    return Some(reason);
+                }
+            }
+            Err(e) => {
+                first_uninspectable
+                    .get_or_insert_with(|| format!("uninspectable certificate: {e}"));
+            }
         }
     }
-    None
+    first_uninspectable
 }
 
 /// Summary of auditing a PEM-encoded CA bundle against a `TlsCryptoRuleSet`.
@@ -173,21 +189,44 @@ pub struct CaBundleAudit {
 }
 
 /// Audit every certificate in a PEM-encoded CA bundle against `rs`.
+///
+/// Uninspectable certificates (such as DER with trailing bytes) are counted in
+/// `total_certs`, never counted as compliant, and recorded under
+/// `"uninspectable"` in `blocked_algorithms` so the rest of the bundle is still
+/// audited.
 pub fn audit_ca_bundle_pem(pem: &str, rs: &TlsCryptoRuleSet) -> Result<CaBundleAudit, String> {
-    let algs = inspect_pem_certificates(pem)?;
+    let mut total_certs = 0usize;
     let mut compliant_certs = 0usize;
     let mut blocked_algorithms = Vec::new();
-    for alg in &algs {
-        if let Some(blocked) = rule_set_blocks_key(rs, alg) {
-            if !blocked_algorithms.contains(&blocked) {
-                blocked_algorithms.push(blocked);
+    for item in x509_parser::pem::Pem::iter_from_buffer(pem.as_bytes()) {
+        let block = item.map_err(|e| format!("malformed PEM block: {e}"))?;
+        if block.label != "CERTIFICATE" {
+            continue;
+        }
+        total_certs += 1;
+        match inspect_der_certificate_spki(&block.contents) {
+            Ok(alg) => {
+                if let Some(blocked) = rule_set_blocks_key(rs, &alg) {
+                    if !blocked_algorithms.contains(&blocked) {
+                        blocked_algorithms.push(blocked);
+                    }
+                } else {
+                    compliant_certs += 1;
+                }
             }
-        } else {
-            compliant_certs += 1;
+            Err(_) => {
+                let label = "uninspectable".to_string();
+                if !blocked_algorithms.contains(&label) {
+                    blocked_algorithms.push(label);
+                }
+            }
         }
     }
+    if total_certs == 0 {
+        return Err("no CERTIFICATE PEM blocks found".to_string());
+    }
     Ok(CaBundleAudit {
-        total_certs: algs.len(),
+        total_certs,
         compliant_certs,
         blocked_algorithms,
     })
@@ -505,5 +544,32 @@ mod tests {
                 .contains("no CERTIFICATE")
         );
         assert_eq!(first_blocked_cert_in_pem("not pem", &rs), None);
+
+        // (a) P-256 cert with 1 trailing DER byte must NOT return None.
+        let mut trailing_der = build_cert_der(
+            spki_ec_curve(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]),
+            false,
+            false,
+        );
+        trailing_der.push(0x00);
+        let trailing_pem = pem_wrap(&trailing_der);
+        let reason = first_blocked_cert_in_pem(&trailing_pem, &rs)
+            .expect("trailing-byte cert must not silently return None");
+        assert!(reason.contains("uninspectable certificate"), "{reason}");
+
+        // (b) CA bundle [trailing-byte cert, valid P-256 CA] keeps auditing both.
+        let bundle_with_p256 = format!("{trailing_pem}{p256_pem}");
+        let audit_b = audit_ca_bundle_pem(&bundle_with_p256, &rs).unwrap();
+        assert_eq!(audit_b.total_certs, 2);
+        assert_eq!(audit_b.compliant_certs, 0);
+        assert_eq!(audit_b.blocked_algorithms, vec!["uninspectable", "P-256"]);
+
+        // (c) CA bundle [trailing-byte cert, valid P-384 CA] counts P-384 compliant
+        //     and flags the uninspectable entry without aborting.
+        let bundle_with_p384 = format!("{trailing_pem}{p384_pem}");
+        let audit_c = audit_ca_bundle_pem(&bundle_with_p384, &rs).unwrap();
+        assert_eq!(audit_c.total_certs, 2);
+        assert_eq!(audit_c.compliant_certs, 1);
+        assert_eq!(audit_c.blocked_algorithms, vec!["uninspectable"]);
     }
 }

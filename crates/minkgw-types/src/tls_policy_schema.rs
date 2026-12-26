@@ -212,6 +212,23 @@ pub fn effective_cipher_suites(rs: &TlsCryptoRuleSet) -> Vec<String> {
 pub fn validate_and_canonicalize_rule_set(
     rs: &TlsCryptoRuleSet,
 ) -> Result<TlsCryptoRuleSet, RuleSetValidationError> {
+    validate_and_canonicalize_rule_set_impl(rs, true)
+}
+
+/// Canonicalize and validate a `TlsCryptoRuleSet` using `v0.8.0` rules, skipping
+/// only the cross-version `(version, kxGroups, cipherSuites, signatureAlgorithms)`
+/// compatibility check. Used exclusively for upgrading previously accepted
+/// `audit`-only LKG records and preserving `UnsupportedAuditOnly` skew behavior.
+pub fn validate_and_canonicalize_legacy_audit_rule_set(
+    rs: &TlsCryptoRuleSet,
+) -> Result<TlsCryptoRuleSet, RuleSetValidationError> {
+    validate_and_canonicalize_rule_set_impl(rs, false)
+}
+
+fn validate_and_canonicalize_rule_set_impl(
+    rs: &TlsCryptoRuleSet,
+    require_cross_version_compat: bool,
+) -> Result<TlsCryptoRuleSet, RuleSetValidationError> {
     let min_tls_version = canonicalize_min_tls_version(&rs.min_tls_version)
         .map_err(RuleSetValidationError::ParseError)?
         .to_string();
@@ -281,6 +298,27 @@ pub fn validate_and_canonicalize_rule_set(
 
     let sigs = effective_signature_algorithms(&canonical);
     let suites = effective_cipher_suites(&canonical);
+    if !require_cross_version_compat {
+        let sig_ok = if canonical.min_tls_version == TLS1_3 {
+            sigs.iter().any(|s| is_tls13_usable_sig_alg(s))
+        } else {
+            !sigs.is_empty()
+        };
+        if !sig_ok {
+            return Err(RuleSetValidationError::EmptyAlgorithms(
+                "no valid signature algorithms remain for configured minTlsVersion and blockedKeyAlgorithms"
+                    .to_string(),
+            ));
+        }
+        if suites.is_empty() {
+            return Err(RuleSetValidationError::EmptyAlgorithms(
+                "no valid cipher suites remain for configured minTlsVersion, blockedKeyAlgorithms, and cipherSuites"
+                    .to_string(),
+            ));
+        }
+        return Ok(canonical);
+    }
+
     if suites.is_empty() {
         return Err(RuleSetValidationError::EmptyAlgorithms(
             "no valid cipher suites remain for configured minTlsVersion, blockedKeyAlgorithms, and cipherSuites"
