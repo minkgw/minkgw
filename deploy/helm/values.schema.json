@@ -23,6 +23,15 @@
             "Recreate"
           ]
         },
+        "networkPolicy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
         "pdb": {
           "type": "object",
           "additionalProperties": false,

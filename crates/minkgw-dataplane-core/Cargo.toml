@@ -17,7 +17,7 @@ test-support = []
 minkgw-types = { path = "../minkgw-types" }
 arc-swap = { workspace = true }
 tonic = { workspace = true, features = ["tls-webpki-roots"] }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["fs"] }
 tokio-util = { workspace = true, features = ["rt"] }
 prometheus = { workspace = true }
 log = { workspace = true }

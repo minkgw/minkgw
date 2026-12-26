@@ -66,12 +66,18 @@ rules:
       - horizontalpodautoscalers
     verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
   # Secrets: read for Gateway TLS certificates (the kube-rs informer cache
-  # needs cluster-wide list+watch); write for the per-Gateway copies of the
-  # gRPC TLS Secret the provisioner owns.
+  # needs cluster-wide list+watch); write for the per-Gateway Secrets with
+  # the config stream's CA that the provisioner owns.
   - apiGroups: [""]
     resources:
       - secrets
     verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
+  # TokenReviews: check which Gateway a dataplane pod serves before it gets
+  # that Gateway's config.
+  - apiGroups: ["authentication.k8s.io"]
+    resources:
+      - tokenreviews
+    verbs: ["create"]
   # ConfigMaps (for BackendTLSPolicy CA certificate references)
   - apiGroups: [""]
     resources:

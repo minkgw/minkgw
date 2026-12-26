@@ -31,7 +31,9 @@ minkgw has three trust domains with different threat exposure:
 
 **Controller (trusted).** Runs inside the Kubernetes cluster with RBAC-scoped access to Gateway API CRDs. It watches Gateways, HTTPRoutes, GRPCRoutes, TLSRoutes, TCPRoutes and UDPRoutes, reconciles them into a compiled configuration, and pushes that config to the dataplane over a gRPC stream. The controller is trusted infrastructure -- compromise of the controller means compromise of the routing configuration.
 
-**gRPC config stream (must be secured).** The config stream between controller and dataplane carries the full compiled routing configuration, including backend addresses and TLS certificates/keys. It runs over mTLS by default: the Helm chart generates a CA and a controller certificate on first install (`grpcTls.secretName` swaps in your own), the controller presents the certificate and requires client certificates signed by the CA, and it copies the Secret into each Gateway's namespace for the dataplane pods it provisions. `grpcTls.enabled=false` sends the stream in plaintext, which is only acceptable for local development.
+**gRPC config stream (must be secured).** The config stream between controller and dataplane carries the full compiled routing configuration, including backend addresses and TLS certificates/keys. It runs over TLS by default: the Helm chart generates a CA and a controller certificate on first install (`grpcTls.secretName` swaps in your own), and the controller copies only the CA certificate into each Gateway's namespace. Each dataplane pod authenticates with a short-lived ServiceAccount token whose audience names its Gateway. The controller has the Kubernetes API server review the token and requires that it belongs to a pod in the Gateway's namespace. `grpcTls.enabled=false` sends the stream and the tokens in plaintext, which is only acceptable for local development.
+
+**Namespaces separate tenants, Gateways do not.** Whoever can create pods in a Gateway's namespace, or tokens for its ServiceAccounts, can read the config of every Gateway in that namespace, including private keys. Tenants that must not see each other's keys need separate namespaces.
 
 **Dataplane (untrusted input).** The dataplane proxy handles external traffic from the internet. It is the primary attack surface. All request parsing, path matching, header inspection, and upstream routing happens here. The dataplane trusts only the compiled config it receives from the controller -- it does not access the Kubernetes API directly.
 
@@ -40,10 +42,10 @@ minkgw has three trust domains with different threat exposure:
 
 ## Deployment Hardening Checklist
 
-- **Keep gRPC mTLS on.** `grpcTls.enabled` defaults to `true`; leave it. To use your own CA, set `grpcTls.secretName` to a Secret with `ca.crt`, `tls.crt`, `tls.key` whose certificate names the controller Service.
+- **Keep gRPC TLS on.** `grpcTls.enabled` defaults to `true`; leave it. To use your own CA, set `grpcTls.secretName` to a Secret with `ca.crt`, `tls.crt`, `tls.key` whose certificate names the controller Service. Use a CA that signs nothing else.
 - **Never set `GRPC_TLS_INSECURE=true` in production.** This flag disables TLS certificate verification on the gRPC stream. It exists for local development only.
 - **Never run with `RUST_LOG=trace` in production.** The HTTP stack's trace-level logs include request headers, which can include `Authorization` headers and other credentials.
-- **Restrict access to controller port 50051.** Use a Kubernetes NetworkPolicy to ensure only dataplane pods can reach the controller's gRPC port.
+- **Restrict access to controller port 50051.** Set `controller.networkPolicy.enabled=true` if your network plugin enforces NetworkPolicies.
 - **Use ReferenceGrants for cross-namespace references.** Do not rely on namespace boundaries alone -- create explicit ReferenceGrant resources to control which routes can reference which backends and secrets.
 - **Monitor `proxy_tls_cert_expiry_seconds`.** This metric tracks time until TLS certificate expiration on each listener. Alert before certificates expire.
 

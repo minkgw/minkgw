@@ -61,11 +61,15 @@ A single test with output (temporary `eprintln!("DBG ...")` traces help find the
 cargo test -p minkgw-controller -- test_name --nocapture
 ```
 
+## Branch Names
+
+Always name branches `<agent>/<short-description>`, for example `claude/esr-replay-default-mode`. Never use a randomly generated name, even if the session's setup assigns one.
+
 ## Build & Deploy (Conformance Testing)
 
 **Disk first.** A full disk has repeatedly corrupted Docker's store and the k3s datastore, forcing a cluster re-create. The `make` image build/import targets run `make disk-check` (20 GiB free minimum); raw `docker build` does not, so run it yourself first. When short, run `make disk-prune` (drops our stale image tags on the host and in the k3d node, dangling images and old BuildKit records; keeps the cargo/go cache mounts and the images the chart runs) and `make disk-report` to see the rest. `rm -rf target` costs one rebuild. Never `docker builder prune` without a filter: it deletes the cache mounts and the next build is ~30 min cold.
 
-The k3d cluster is `minkgw-local` (`make k3d-up`); the helm release is `minkgw` in namespace `minkgw`. gRPC mTLS stays on (the chart generates the Secret and the controller copies it into each Gateway's namespace). The controller provisions a dataplane Deployment + Service + PDB per Gateway.
+The k3d cluster is `minkgw-local` (`make k3d-up`); the helm release is `minkgw` in namespace `minkgw`. gRPC TLS stays on (the chart generates the Secret, the controller copies only `ca.crt` into each Gateway's namespace, and dataplanes authenticate with a ServiceAccount token). The controller provisions a dataplane Deployment + Service + PDB per Gateway.
 
 For fast iteration use the `.dev` Dockerfiles (debug profile); `make build` builds the release ones. Give each build a new tag so that the pods roll.
 

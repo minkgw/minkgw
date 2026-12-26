@@ -42,6 +42,10 @@ controller:
     # Mutually exclusive with maxUnavailable: set minAvailable: null when specifying maxUnavailable.
     minAvailable: 1
     maxUnavailable: null
+  networkPolicy:
+    # Admit only dataplane pods (of any namespace) to the config stream port.
+    # Needs a network plugin that enforces NetworkPolicies.
+    enabled: false
   # Empty defaults to soft hostname spreading when controller.replicas >= 2.
   topologySpreadConstraints: []
   affinity: {}
@@ -133,18 +137,20 @@ dataplane:
     # Service.spec.loadBalancerIP.
     loadBalancerIpAnnotation: ""
 
-# mTLS on the controller -> dataplane config stream. It carries the compiled
+# TLS on the controller -> dataplane config stream. It carries the compiled
 # routing config and Gateway TLS private keys, so it is on by default: the chart
 # generates a CA and a certificate for the controller Service on first install
-# and keeps them across upgrades. The controller copies the Secret into every
-# Gateway's namespace for its dataplane pods.
+# and keeps them across upgrades. The controller copies only ca.crt into every
+# Gateway's namespace. Dataplane pods prove which Gateway they serve with a
+# ServiceAccount token, also when TLS is off.
 grpcTls:
   enabled: true
   # Bring your own Secret (ca.crt, tls.crt, tls.key) instead of the generated
   # one. Its server certificate must name the controller Service
   # (<release>-minkgw-controller.<namespace>) or dataplane.controllerUrl.
   secretName: ""
-  # enabled: false sends everything in plaintext; local development only.
+  # Upgrading from 0.7.1 or older: issue it from a NEW CA (docs/deployment.md).
+  # enabled: false sends everything, tokens included, in plaintext; local development only.
 
 serviceAccount:
   create: true

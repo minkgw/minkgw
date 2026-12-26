@@ -12,9 +12,10 @@ use tokio::sync::watch;
 use tokio_rustls::client::TlsStream;
 
 use minkgw_controller::compiler::scope_config;
+use minkgw_controller::dataplane_auth::{fake, gateway_audience};
 use minkgw_controller::grant_fixture::{Fixture, Owner, Pair};
 use minkgw_controller::grpc_server::ConfigServer;
-use minkgw_controller::store::ConfigStore;
+use minkgw_controller::store::{ConfigStore, NamespacedName};
 use minkgw_dataplane_core::config_receiver::{NodeIdentity, ProxyState, stream_configs};
 use minkgw_dataplane_core::metrics::ProxyMetrics;
 use minkgw_dataplane_core::readiness::Readiness;
@@ -35,6 +36,8 @@ use super::proxy::ext_authz_test_metrics;
 
 pub(super) const HOST: &str = "localhost";
 pub(super) const NODE: &str = "dp";
+/// How its controller knows it.
+pub(super) const NODE_KEY: &str = "infra/dp";
 /// The gauge behind [`Ack::cert_expiry`] is shared by the whole process.
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -44,6 +47,27 @@ pub(super) fn node() -> NodeIdentity {
         node_id: NODE.into(),
         gateway_namespace: "infra".into(),
         gateway_name: "gw".into(),
+    }
+}
+
+/// The mounted token of [`node`].
+pub(super) struct TokenFile(pub(super) std::path::PathBuf);
+
+impl TokenFile {
+    pub(super) fn new() -> Self {
+        static FILES: AtomicUsize = AtomicUsize::new(0);
+        let n = FILES.fetch_add(1, Ordering::Relaxed);
+        let file = format!("minkgw-grant-token-{}-{n}", std::process::id());
+        let path = std::env::temp_dir().join(file);
+        let token = fake::token("infra", NODE, &gateway_audience("infra", "gw"));
+        std::fs::write(&path, token).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TokenFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -182,6 +206,9 @@ pub(super) struct Pod {
     pub(super) auth: SocketAddr,
     /// Requests that reached the authorization server and the backend.
     pub(super) calls: [Arc<AtomicUsize>; 2],
+    token: std::path::PathBuf,
+    /// The API server fails this many of the next TokenReviews.
+    failing_reviews: Arc<AtomicUsize>,
 }
 
 impl Pod {
@@ -213,11 +240,20 @@ impl Pod {
         let (configs, _) = watch::channel(CompiledConfig::default());
         let store = Arc::new(ConfigStore::new());
         let (acks, metrics) = (Arc::default(), ext_authz_test_metrics());
+        let failing_reviews = Arc::<AtomicUsize>::default();
+        let failing = Arc::clone(&failing_reviews);
+        let (reviews, _) = fake::answering(move |token, audiences| {
+            let less = |n: usize| n.checked_sub(1);
+            let fails = failing.try_update(Ordering::SeqCst, Ordering::SeqCst, less);
+            let code = if fails.is_ok() { 503 } else { 201 };
+            (code, fake::review(token.trim_end_matches('+'), audiences))
+        });
         let controller = ConfigDistributionServer::new(Controller {
             server: ConfigServer {
                 tx: configs.clone(),
                 store: Arc::clone(&store),
                 shutdown: Default::default(),
+                auth: reviews,
             },
             state: Arc::clone(&proxy.state),
             metrics: Arc::clone(&metrics),
@@ -240,7 +276,10 @@ impl Pod {
                 "http://{addr}"
             ))?)
         };
-        let receiver = stream_configs(endpoint, &addr, &node, &state, &readiness, &metrics);
+        let token = TokenFile::new();
+        let receiver = stream_configs(
+            endpoint, &token.0, &addr, &node, &state, &readiness, &metrics,
+        );
         let mut pod = Self {
             fixture,
             proxy,
@@ -251,11 +290,19 @@ impl Pod {
             trust,
             auth,
             calls: [auth_calls, app_calls],
+            token: token.0.clone(),
+            failing_reviews,
         };
         tokio::select! {
             () = receiver => unreachable!("the receiver never returns"),
             () = steps(&mut pod) => {}
         }
+    }
+
+    /// Mount a new token of the same pod, as the kubelet does.
+    fn rotate_token(&self) {
+        let token = std::fs::read_to_string(&self.token).unwrap();
+        std::fs::write(&self.token, token + "+").unwrap();
     }
 
     /// The full config that the controller compiles now.
@@ -275,7 +322,7 @@ impl Pod {
         let ack = tokio::time::timeout(IN_TIME, async {
             loop {
                 // The report counts once the controller has recorded it.
-                let recorded = self.store.data_plane_applied.get(NODE);
+                let recorded = self.store.data_plane_applied.get(NODE_KEY);
                 if recorded.is_some_and(|applied| applied.fingerprint == fingerprint) {
                     return self.acks.lock().unwrap().pop();
                 }
@@ -392,4 +439,33 @@ async fn revoked_certificate_is_withdrawn_from_a_warm_pod() {
 #[tokio::test]
 async fn revoked_primary_certificate_is_not_replaced_by_the_secondary() {
     revoked_certificate_is_withdrawn(true).await;
+}
+
+/// A TokenReview that fails once must not leave the Gateway unprogrammed until
+/// its next change.
+#[tokio::test]
+async fn gateway_is_programmed_after_a_failed_review_without_another_config() {
+    Pod::run(Owner::ALL[0], async |pod| {
+        pod.fixture.reconcile(false);
+        pod.deliver(pod.compiled()).await;
+
+        pod.fixture.add_auth_service(pod.auth);
+        pod.fixture.reconcile(false);
+        let config = pod.compiled();
+        let gateway = NamespacedName {
+            namespace: "infra".into(),
+            name: "gw".into(),
+        };
+        let slice = scope_config(&config, "infra", "gw").fingerprint;
+        pod.store.compiled_fingerprint.store(1, Ordering::Release);
+        pod.store.set_compiled_slice(&gateway, slice);
+        assert!(!pod.store.is_programmed_for(&gateway));
+
+        pod.rotate_token();
+        pod.failing_reviews.store(1, Ordering::SeqCst);
+        pod.deliver(config).await;
+        assert_eq!(pod.failing_reviews.load(Ordering::SeqCst), 0);
+        assert!(pod.store.is_programmed_for(&gateway));
+    })
+    .await;
 }

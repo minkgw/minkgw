@@ -94,6 +94,7 @@ fn is_allowed_provisioned_spec_default(resource_kind: &str, rel_path: &str, val:
             "template.spec.dnsPolicy" => val.as_str() == Some("ClusterFirst"),
             "template.spec.restartPolicy" => val.as_str() == Some("Always"),
             "template.spec.schedulerName" => val.as_str() == Some("default-scheduler"),
+            "template.spec.volumes[0].projected.defaultMode" => val.as_u64() == Some(0o644),
             "template.spec.containers[0].terminationMessagePath" => {
                 val.as_str() == Some("/dev/termination-log")
             }
@@ -1596,7 +1597,7 @@ mod tests {
                 ),
                 (
                     "deployments infra/minkgw-gw".into(),
-                    json!({"template": {"spec": {"containers": [{"name": "dp", "livenessProbe": {"httpGet": {"port": 9090}}, "readinessProbe": {"httpGet": {"port": 9090}}}]}}}),
+                    json!({"template": {"spec": {"containers": [{"name": "dp", "livenessProbe": {"httpGet": {"port": 9090}}, "readinessProbe": {"httpGet": {"port": 9090}}}], "volumes": [{"name": "controller-token", "projected": {"sources": []}}]}}}),
                 ),
             ]),
             generations: BTreeMap::new(),
@@ -1656,6 +1657,10 @@ mod tests {
                                 "successThreshold": 1,
                             },
                         }],
+                        "volumes": [{
+                            "name": "controller-token",
+                            "projected": {"sources": [], "defaultMode": 420},
+                        }],
                     }
                 }
             }),
@@ -1699,6 +1704,14 @@ mod tests {
                 .any(|e| e.contains("allocateLoadBalancerNodePorts")),
             "{errs:?}"
         );
+
+        let mut wrong_mode = norm_real.clone();
+        wrong_mode
+            .provisioned_specs
+            .get_mut("deployments infra/minkgw-gw")
+            .unwrap()["template"]["spec"]["volumes"][0]["projected"]["defaultMode"] = json!(0o777);
+        let errs = compare_observables(&norm_model, &wrong_mode).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("defaultMode")), "{errs:?}");
 
         // Unallowlisted extra key must fail.
         let mut unallowlisted = norm_real.clone();

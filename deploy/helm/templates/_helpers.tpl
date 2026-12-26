@@ -72,16 +72,18 @@ version pins the images it was released with.
 {{- end }}
 
 {{/*
-The controller's gRPC Service name and the mTLS Secret for the config stream:
+The controller's gRPC Service name and the TLS Secret for the config stream:
 the user's Secret when grpcTls.secretName is set, otherwise the one the chart
-generates (templates/grpc-tls-secret.yaml).
+generates (templates/grpc-tls-secret.yaml). Up to 0.7.1 that one was named
+"-grpc-tls" and its private key was copied into every Gateway's namespace. The
+other name makes an upgrade generate a new CA instead of reusing that key.
 */}}
 {{- define "minkgw.controllerServiceName" -}}
 {{- printf "%s-controller" (include "minkgw.fullname" .) }}
 {{- end }}
 
 {{- define "minkgw.grpcTlsSecretName" -}}
-{{- default (printf "%s-grpc-tls" (include "minkgw.fullname" .)) .Values.grpcTls.secretName }}
+{{- default (printf "%s-config-stream-tls" (include "minkgw.fullname" .)) .Values.grpcTls.secretName }}
 {{- end }}
 
 {{/*

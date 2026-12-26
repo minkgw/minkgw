@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::clock::{MonotonicClock, MonotonicInstant, TokioClock, timeout};
 use crate::health::ControllerHealth;
 use crate::status::{API_WRITE_TIMEOUT, api_code, api_write_timeout_error};
-use crate::tls::{GrpcTlsPaths, ValidatedGrpcTls, preflight_grpc_tls};
+use crate::tls::{GrpcTlsPaths, preflight_grpc_tls};
 
 mod lease_protocol;
 pub use lease_protocol::{LeaseObservation, LeaseTiming};
@@ -436,7 +436,7 @@ async fn ensure_self_label_clean(
 #[derive(Clone, Debug)]
 pub struct LeaseAcquisition {
     pub acquired_at: MonotonicInstant,
-    pub grpc_tls: Option<ValidatedGrpcTls>,
+    pub grpc_tls: Option<tonic::transport::ServerTlsConfig>,
 }
 
 /// Stateful Kubernetes Lease election client consolidating acquisition,

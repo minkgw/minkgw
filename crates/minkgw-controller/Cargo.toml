@@ -11,7 +11,7 @@ categories = ["network-programming"]
 
 [features]
 # Fixtures for the tests of other crates.
-test-support = []
+test-support = ["dep:http", "dep:tower"]
 
 [dependencies]
 minkgw-types = { path = "../minkgw-types" }
@@ -35,6 +35,8 @@ rustls = { workspace = true }
 serde-saphyr = { workspace = true }
 x509-parser = { workspace = true }
 sha2 = { workspace = true }
+http = { workspace = true, optional = true }
+tower = { workspace = true, optional = true }
 
 [dev-dependencies]
 minkgw-dataplane-core = { path = "../minkgw-dataplane-core" }

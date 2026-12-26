@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use minkgw_controller::compiler;
+use minkgw_controller::dataplane_auth::DataPlaneAuthenticator;
 use minkgw_controller::descriptors;
 use minkgw_controller::grpc_server;
 use minkgw_controller::health;
@@ -62,7 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `status::with_write_timeout`.
     let mut kube_config = kube::Config::infer().await?;
     kube_config.read_timeout = Some(std::time::Duration::from_secs(295));
-    let client = kube::Client::try_from(kube_config)?;
+    let client = kube::Client::try_from(kube_config.clone())?;
 
     // --- Leader election: wait interruptibly until this instance holds the Lease ---
     let leader_config = LeaderElectionConfig::from_env()?;
@@ -386,20 +387,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
 
+                // Its own client: connections of the shared one would end with
+                // this runtime while the Lease still has to be released.
+                let review_client = match kube::Client::try_from(kube_config) {
+                    Ok(client) => client,
+                    Err(e) => {
+                        let _ = grpc_done_tx.send(Err(format!(
+                            "failed to build the TokenReview client: {e}"
+                        )));
+                        return;
+                    }
+                };
                 let server = grpc_server::ConfigServer {
                     tx,
                     store: grpc_store,
                     shutdown: grpc_server_shutdown.clone(),
+                    auth: Arc::new(DataPlaneAuthenticator::new(review_client)),
                 };
                 let mut builder = tonic::transport::Server::builder()
                     .http2_keepalive_interval(Some(std::time::Duration::from_secs(15)))
                     .http2_keepalive_timeout(Some(std::time::Duration::from_secs(60)))
                     .http2_adaptive_window(Some(true));
 
-                // SEC-1 / SEC-2: Optional pre-validated TLS/mTLS on gRPC server.
+                // SEC-1: Optional pre-validated TLS on gRPC server.
                 if let Some(tls) = grpc_tls {
-                    let mtls = tls.mtls_enabled;
-                    builder = match builder.tls_config(tls.tls_config) {
+                    builder = match builder.tls_config(tls) {
                         Ok(b) => b,
                         Err(e) => {
                             let _ = grpc_done_tx.send(Err(format!(
@@ -408,12 +420,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             return;
                         }
                     };
-                    if mtls {
-                        log::info!("gRPC server mTLS enabled (client certs required)");
-                    }
                     log::info!("gRPC server TLS enabled");
                 } else {
-                    log::error!("gRPC server running WITHOUT TLS — TLS private keys and auth credentials will transit in plaintext. Set GRPC_TLS_CERT and GRPC_TLS_KEY to enable.");
+                    log::error!("gRPC server running WITHOUT TLS — TLS private keys and data plane tokens will transit in plaintext. Set GRPC_TLS_CERT and GRPC_TLS_KEY to enable.");
                 }
 
                 log::info!("controller gRPC server listening on {} (dedicated runtime)", addr);

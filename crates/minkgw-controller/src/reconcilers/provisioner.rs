@@ -2,9 +2,8 @@
 //!
 //! Every accepted Gateway gets its own dataplane `Deployment`, a `Service`
 //! exposing exactly its listener ports, a `PodDisruptionBudget` and, when the
-//! config stream runs over mTLS, a copy of the controller's TLS `Secret` in
-//! the Gateway's namespace (a pod can only mount Secrets from its own
-//! namespace), all owned by the Gateway (garbage-collected with it). The
+//! config stream runs over TLS, a `Secret` with the CA of the controller's
+//! certificate, all owned by the Gateway (garbage-collected with it). The
 //! Service's address is what the Gateway reports in `status.addresses`, so two
 //! Gateways never share an
 //! address and each dataplane only ever runs its own Gateway's config
@@ -14,6 +13,7 @@
 //! The builders here are pure (spec in, object out) so they can be tested
 //! without a cluster; `apply` performs the server-side-apply writes.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use k8s_openapi::api::apps::v1::{
@@ -25,9 +25,10 @@ use k8s_openapi::api::autoscaling::v2::{
 };
 use k8s_openapi::api::core::v1::{
     Capabilities, Container, ContainerPort, EnvVar, HTTPGetAction, Lifecycle, LifecycleHandler,
-    PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ResourceRequirements, Secret,
-    SecretVolumeSource, SecurityContext, Service, ServicePort, ServiceSpec, SleepAction,
-    Toleration, TopologySpreadConstraint, Volume, VolumeMount,
+    PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ProjectedVolumeSource,
+    ResourceRequirements, Secret, SecretVolumeSource, SecurityContext, Service,
+    ServiceAccountTokenProjection, ServicePort, ServiceSpec, SleepAction, Toleration,
+    TopologySpreadConstraint, Volume, VolumeMount, VolumeProjection,
 };
 use k8s_openapi::api::policy::v1::{PodDisruptionBudget, PodDisruptionBudgetSpec};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
@@ -35,6 +36,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta, 
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::api::{Api, DeleteParams, Patch, PatchParams, PostParams, Preconditions};
 
+use crate::dataplane_auth::gateway_audience;
 use crate::gateway_types::{Gateway, GatewayAddress};
 use crate::status::{api_code, with_write_timeout};
 
@@ -93,9 +95,9 @@ pub struct DataplaneTemplate {
     pub controller_addr: String,
     /// Namespace the controller runs in: where `grpc_tls_secret` lives.
     pub controller_namespace: String,
-    /// Secret in `controller_namespace` with `ca.crt`, `tls.crt`, `tls.key`
-    /// for the gRPC stream, copied into every Gateway's namespace; None =
-    /// plaintext (`GRPC_TLS_INSECURE=true`, dev only).
+    /// Secret in `controller_namespace` with the controller's certificate for
+    /// the gRPC stream. Only its `ca.crt` goes to every Gateway's namespace;
+    /// None = plaintext (`GRPC_TLS_INSECURE=true`, dev only).
     pub grpc_tls_secret: Option<String>,
     pub log_level: String,
     /// Emit one access-log line per request (`MINKGW_ACCESS_LOG` on the pods).
@@ -547,15 +549,19 @@ impl DataplaneTemplate {
             .map_or(self.replicas, |hpa| hpa.min_replicas)
     }
 
-    /// Whether the Secret `namespace/name` is the gRPC TLS material every
-    /// Gateway's dataplane runs with; a change to it re-provisions them all.
+    /// Whether the Secret `namespace/name` holds the CA every Gateway's
+    /// dataplane trusts on the config stream; a change re-provisions them all.
     pub fn is_grpc_tls_source(&self, namespace: &str, name: &str) -> bool {
         self.grpc_tls_secret.as_deref() == Some(name) && self.controller_namespace == namespace
     }
 }
 
-/// The TLS Secret keys the config stream needs, copied verbatim per Gateway.
-const GRPC_TLS_KEYS: [&str; 3] = ["ca.crt", "tls.crt", "tls.key"];
+/// The one key of the controller's TLS Secret that leaves its namespace.
+const GRPC_CA_KEY: &str = "ca.crt";
+/// Where the dataplane finds the token that proves which Gateway it serves.
+const TOKEN_DIR: &str = "/var/run/secrets/minkgw.dev/controller";
+/// The kubelet replaces the token well before it expires.
+const TOKEN_EXPIRATION_SECS: i64 = 3600;
 
 /// Why a Gateway could not be provisioned.
 #[derive(Debug, thiserror::Error)]
@@ -568,10 +574,12 @@ pub enum ProvisionError {
         name: String,
         key: &'static str,
     },
-    #[error("dataplane PDB {namespace}/{name} is missing uid or resourceVersion preconditions")]
-    MissingPdbPreconditions { namespace: String, name: String },
-    #[error("dataplane HPA {namespace}/{name} is missing uid or resourceVersion preconditions")]
-    MissingHpaPreconditions { namespace: String, name: String },
+    #[error("dataplane {kind} {namespace}/{name} is missing uid or resourceVersion preconditions")]
+    MissingPreconditions {
+        kind: Cow<'static, str>,
+        namespace: String,
+        name: String,
+    },
     #[error(
         "dataplane Deployment {namespace}/{name} is missing resourceVersion for replicas handoff"
     )]
@@ -593,25 +601,30 @@ pub enum ProvisionError {
     },
 }
 
-/// The Gateway-owned copy of the controller's gRPC TLS Secret: only the three
-/// keys the dataplane mounts, so unrelated data in the source never spreads.
-pub fn desired_tls_secret(gw: &GatewayRef, source: &Secret) -> Result<Secret, ProvisionError> {
-    let data = source.data.as_ref();
-    let mut copied = BTreeMap::new();
-    for key in GRPC_TLS_KEYS {
-        let value =
-            data.and_then(|d| d.get(key))
-                .ok_or_else(|| ProvisionError::TlsSecretKeyMissing {
-                    namespace: source.metadata.namespace.clone().unwrap_or_default(),
-                    name: source.metadata.name.clone().unwrap_or_default(),
-                    key,
-                })?;
-        copied.insert(key.to_string(), value.clone());
-    }
+/// Name of the Secret with the config stream's CA for a Gateway's dataplane.
+/// Up to 0.7.1 the Secret named [`object_name`] also held the controller's
+/// private key; its type cannot change, so the CA gets a Secret of its own.
+/// The prefix keeps the two names apart also where they are truncated.
+fn ca_secret_name(gw: &GatewayRef) -> String {
+    prefixed_name("mgw-ca-", &gw.name, &gw.uid)
+}
+
+/// The Gateway-owned Secret with the CA of the controller's gRPC certificate.
+/// Nothing else of the source may leave the controller's namespace.
+pub fn desired_ca_secret(gw: &GatewayRef, source: &Secret) -> Result<Secret, ProvisionError> {
+    let ca = source
+        .data
+        .as_ref()
+        .and_then(|data| data.get(GRPC_CA_KEY))
+        .ok_or_else(|| ProvisionError::TlsSecretKeyMissing {
+            namespace: source.metadata.namespace.clone().unwrap_or_default(),
+            name: source.metadata.name.clone().unwrap_or_default(),
+            key: GRPC_CA_KEY,
+        })?;
     Ok(Secret {
-        metadata: metadata(gw, BTreeMap::new()),
-        type_: Some("kubernetes.io/tls".into()),
-        data: Some(copied),
+        metadata: metadata_with_name(gw, ca_secret_name(gw), BTreeMap::new()),
+        type_: Some("Opaque".into()),
+        data: Some(BTreeMap::from([(GRPC_CA_KEY.to_string(), ca.clone())])),
         ..Default::default()
     })
 }
@@ -791,16 +804,39 @@ pub fn is_encoded_gateway_label(label: &str) -> bool {
     label.contains('_')
 }
 
-/// Name of the generated Secret, Deployment, and PodDisruptionBudget for a
-/// Gateway: `minkgw-<name>-<uid prefix>`.
+/// Name of the generated Deployment, PodDisruptionBudget and
+/// HorizontalPodAutoscaler for a Gateway: `minkgw-<name>-<uid prefix>`.
 ///
 /// The UID suffix makes a deleted-and-recreated Gateway get fresh object
 /// names. Bounded to 63 chars and valid as an RFC 1123 DNS subdomain, preserving
 /// dots in existing Gateway names so upgrading from earlier versions reuses
-/// already-provisioned Secrets, Deployments, and PDBs without creating
+/// already-provisioned Deployments and PDBs without creating
 /// duplicates. Services require RFC 1035 DNS labels (no dots) and use
 /// [`service_object_name`].
 pub fn object_name(gateway_name: &str, uid: &str) -> String {
+    prefixed_name("minkgw-", gateway_name, uid)
+}
+
+/// Whether `s` can be the name of a namespace (RFC 1123 label).
+pub(crate) fn is_dns_label(s: &str) -> bool {
+    s.len() <= 63 && is_dns_part(s)
+}
+
+/// Whether `s` can be the name of an object (RFC 1123 subdomain). As in
+/// Kubernetes, only its whole length is limited, not that of its parts.
+pub(crate) fn is_dns_subdomain(s: &str) -> bool {
+    s.len() <= 253 && s.split('.').all(is_dns_part)
+}
+
+fn is_dns_part(s: &str) -> bool {
+    let alphanumeric = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let bytes = s.as_bytes();
+    bytes.first().is_some_and(alphanumeric)
+        && bytes.last().is_some_and(alphanumeric)
+        && bytes.iter().all(|b| alphanumeric(b) || *b == b'-')
+}
+
+fn prefixed_name(prefix: &str, gateway_name: &str, uid: &str) -> String {
     let suffix: String = uid
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -812,7 +848,7 @@ pub fn object_name(gateway_name: &str, uid: &str) -> String {
         suffix.to_ascii_lowercase()
     };
     let max_base = 63 - suffix.len() - 1;
-    let mut base = format!("minkgw-{}", gateway_name.to_ascii_lowercase());
+    let mut base = format!("{prefix}{}", gateway_name.to_ascii_lowercase());
     if base.len() > max_base {
         base.truncate(max_base);
     }
@@ -1073,17 +1109,34 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
             envs.push(env("OTEL_TRACES_SAMPLER_ARG", arg));
         }
     }
-    let mut volumes = Vec::new();
-    let mut mounts = Vec::new();
+    envs.push(env("GRPC_TOKEN_PATH", &format!("{TOKEN_DIR}/token")));
+    let mut volumes = vec![Volume {
+        name: "controller-token".into(),
+        projected: Some(ProjectedVolumeSource {
+            sources: Some(vec![VolumeProjection {
+                service_account_token: Some(ServiceAccountTokenProjection {
+                    audience: Some(gateway_audience(&gw.namespace, &gw.name)),
+                    expiration_seconds: Some(TOKEN_EXPIRATION_SECS),
+                    path: "token".into(),
+                }),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }];
+    let mut mounts = vec![VolumeMount {
+        name: "controller-token".into(),
+        mount_path: TOKEN_DIR.into(),
+        read_only: Some(true),
+        ..Default::default()
+    }];
     if tpl.grpc_tls_secret.is_some() {
         envs.push(env("GRPC_TLS_CA", "/etc/grpc-tls/ca.crt"));
-        envs.push(env("GRPC_TLS_CERT", "/etc/grpc-tls/tls.crt"));
-        envs.push(env("GRPC_TLS_KEY", "/etc/grpc-tls/tls.key"));
-        // The Gateway-owned copy `apply` writes next to the Deployment.
         volumes.push(Volume {
             name: "grpc-tls".into(),
             secret: Some(SecretVolumeSource {
-                secret_name: Some(object_name(&gw.name, &gw.uid)),
+                secret_name: Some(ca_secret_name(gw)),
                 ..Default::default()
             }),
             ..Default::default()
@@ -1126,11 +1179,7 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
         image_pull_policy: Some(tpl.image_pull_policy.clone()),
         ports: Some(container_ports),
         env: Some(envs),
-        volume_mounts: if mounts.is_empty() {
-            None
-        } else {
-            Some(mounts)
-        },
+        volume_mounts: Some(mounts),
         // Poll readiness once a second from one second in. A dataplane serves
         // traffic within ~1 s of its first config, and the conformance suite
         // gates every test on *all* pods in the Gateway's namespace being
@@ -1262,11 +1311,7 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
                     tolerations: (!tpl.tolerations.is_empty()).then(|| tpl.tolerations.clone()),
                     priority_class_name: tpl.priority_class_name.clone(),
                     containers: vec![container],
-                    volumes: if volumes.is_empty() {
-                        None
-                    } else {
-                        Some(volumes)
-                    },
+                    volumes: Some(volumes),
                     ..Default::default()
                 }),
             },
@@ -1574,14 +1619,14 @@ async fn apply_deployment(
     gw: &GatewayRef,
     tpl: &DataplaneTemplate,
     pp: &PatchParams,
-) -> Result<(), ProvisionError> {
+) -> Result<Deployment, ProvisionError> {
     if tpl.manages_deployment_replicas() {
-        with_write_timeout(
+        let applied = with_write_timeout(
             "dataplane Deployment apply",
             deployments.patch(name, pp, &Patch::Apply(desired_deployment(gw, tpl))),
         )
         .await?;
-        return Ok(());
+        return Ok(applied);
     }
 
     for attempt in 0..MAX_REPLICAS_HANDOFF_ATTEMPTS {
@@ -1603,12 +1648,12 @@ async fn apply_deployment(
             .await
             {
                 Ok(_) => {
-                    with_write_timeout(
+                    let applied = with_write_timeout(
                         "dataplane Deployment template apply",
                         deployments.patch(name, pp, &Patch::Apply(desired_deployment(gw, tpl))),
                     )
                     .await?;
-                    return Ok(());
+                    return Ok(applied);
                 }
                 Err(e)
                     if api_code(&e) == Some(409) && attempt + 1 < MAX_REPLICAS_HANDOFF_ATTEMPTS =>
@@ -1664,12 +1709,12 @@ async fn apply_deployment(
 
         // Step B: Drop minkgw-provisioner's f:spec.f:replicas field ownership while
         // co-ownership keeps live spec.replicas intact on the server.
-        with_write_timeout(
+        let applied = with_write_timeout(
             "dataplane Deployment apply",
             deployments.patch(name, pp, &Patch::Apply(desired_deployment(gw, tpl))),
         )
         .await?;
-        return Ok(());
+        return Ok(applied);
     }
 
     unreachable!("apply_deployment loop returns on success or final error")
@@ -1722,7 +1767,7 @@ pub(crate) async fn apply_with_store_delete_wait(
 /// Server-side-apply the generated objects for a Gateway and return the
 /// Service as the API server now has it (for address reporting). The Service is
 /// applied first so an unusable static ClusterIP fails fast without creating
-/// unused dataplane workloads, and the TLS Secret copy is written before the
+/// unused dataplane workloads, and the CA Secret is written before the
 /// Deployment so the pods never start against a missing volume.
 pub async fn apply(
     client: &kube::Client,
@@ -1768,20 +1813,28 @@ async fn apply_inner(
     ))
     .await?;
 
+    let secrets: Api<Secret> = Api::namespaced(client.clone(), ns);
     if let Some(source_name) = &tpl.grpc_tls_secret {
         let source: Api<Secret> = Api::namespaced(client.clone(), &tpl.controller_namespace);
         let source = with_write_timeout("gRPC TLS Secret get", source.get(source_name)).await?;
-        let copy = desired_tls_secret(gw, &source)?;
-        let secrets: Api<Secret> = Api::namespaced(client.clone(), ns);
         with_write_timeout(
-            "gRPC TLS Secret apply",
-            secrets.patch(&name, &pp, &Patch::Apply(copy)),
+            "gRPC CA Secret apply",
+            secrets.patch(
+                &ca_secret_name(gw),
+                &pp,
+                &Patch::Apply(desired_ca_secret(gw, &source)?),
+            ),
         )
         .await?;
     }
 
     let deployments: Api<Deployment> = Api::namespaced(client.clone(), ns);
-    apply_deployment(&deployments, ns, &name, gw, tpl, &pp).await?;
+    let deployment = apply_deployment(&deployments, ns, &name, gw, tpl, &pp).await?;
+    // A pod of 0.7.1 or older that restarts still mounts the old Secret.
+    if only_current_pods(&deployment) {
+        // Up to 0.7.1 it held a copy of the controller's private key.
+        cleanup_owned_resource(&secrets, ns, &name, gw).await?;
+    }
 
     let pdbs: Api<PodDisruptionBudget> = Api::namespaced(client.clone(), ns);
     if let Some(pdb) = desired_pdb(gw, tpl) {
@@ -1791,7 +1844,7 @@ async fn apply_inner(
         )
         .await?;
     } else {
-        cleanup_owned_pdb(&pdbs, ns, &name, gw).await?;
+        cleanup_owned_resource(&pdbs, ns, &name, gw).await?;
     }
 
     let hpas: Api<HorizontalPodAutoscaler> = Api::namespaced(client.clone(), ns);
@@ -1802,13 +1855,13 @@ async fn apply_inner(
         )
         .await?;
     } else {
-        cleanup_owned_hpa(&hpas, ns, &name, gw).await?;
+        cleanup_owned_resource(&hpas, ns, &name, gw).await?;
     }
 
     Ok(svc)
 }
 
-const MAX_PDB_CLEANUP_ATTEMPTS: usize = 3;
+const MAX_CLEANUP_ATTEMPTS: usize = 3;
 
 pub(super) fn is_controlled_by_gateway(meta: &ObjectMeta, gw: &GatewayRef) -> bool {
     meta.owner_references.as_ref().is_some_and(|refs| {
@@ -1821,47 +1874,43 @@ pub(super) fn is_controlled_by_gateway(meta: &ObjectMeta, gw: &GatewayRef) -> bo
     })
 }
 
-async fn cleanup_owned_resource<K, FMeta, FErr>(
+/// Delete the generated object `name` that `gw` no longer needs, if there is
+/// one and it belongs to `gw`.
+async fn cleanup_owned_resource<K>(
     api: &Api<K>,
+    ns: &str,
     name: &str,
     gw: &GatewayRef,
-    get_label: &'static str,
-    delete_label: &'static str,
-    meta_fn: FMeta,
-    missing_preconditions_err: FErr,
 ) -> Result<(), ProvisionError>
 where
     K: kube::Resource<DynamicType = ()> + Clone + std::fmt::Debug + serde::de::DeserializeOwned,
-    FMeta: Fn(&K) -> &ObjectMeta,
-    FErr: Fn() -> ProvisionError,
 {
-    for attempt in 0..MAX_PDB_CLEANUP_ATTEMPTS {
-        let Some(existing) = with_write_timeout(get_label, api.get_opt(name)).await? else {
+    let missing = || ProvisionError::MissingPreconditions {
+        kind: K::kind(&()),
+        namespace: ns.to_string(),
+        name: name.to_string(),
+    };
+    for attempt in 0..MAX_CLEANUP_ATTEMPTS {
+        let existing = with_write_timeout("generated object get", api.get_opt(name)).await?;
+        let Some(existing) = existing else {
             return Ok(());
         };
-        let meta = meta_fn(&existing);
+        let meta = existing.meta();
         if !is_controlled_by_gateway(meta, gw) {
             return Ok(());
         }
-        let uid = meta
-            .uid
-            .clone()
-            .filter(|v| !v.is_empty())
-            .ok_or_else(&missing_preconditions_err)?;
-        let resource_version = meta
-            .resource_version
-            .clone()
-            .filter(|v| !v.is_empty())
-            .ok_or_else(&missing_preconditions_err)?;
+        let present = |value: &Option<String>| value.clone().filter(|v| !v.is_empty());
+        let uid = present(&meta.uid).ok_or_else(missing)?;
+        let resource_version = present(&meta.resource_version).ok_or_else(missing)?;
         let dp = DeleteParams::default().preconditions(Preconditions {
             uid: Some(uid),
             resource_version: Some(resource_version),
         });
-        match with_write_timeout(delete_label, api.delete(name, &dp)).await {
+        match with_write_timeout("generated object delete", api.delete(name, &dp)).await {
             Ok(_) => return Ok(()),
             Err(err) if api_code(&err) == Some(404) => return Ok(()),
             Err(err) if matches!(api_code(&err), Some(409 | 412)) => {
-                if attempt + 1 == MAX_PDB_CLEANUP_ATTEMPTS {
+                if attempt + 1 == MAX_CLEANUP_ATTEMPTS {
                     return Err(err.into());
                 }
             }
@@ -1871,46 +1920,19 @@ where
     Ok(())
 }
 
-async fn cleanup_owned_pdb(
-    pdbs: &Api<PodDisruptionBudget>,
-    ns: &str,
-    name: &str,
-    gw: &GatewayRef,
-) -> Result<(), ProvisionError> {
-    cleanup_owned_resource(
-        pdbs,
-        name,
-        gw,
-        "dataplane PDB get",
-        "dataplane PDB delete",
-        |pdb| &pdb.metadata,
-        || ProvisionError::MissingPdbPreconditions {
-            namespace: ns.to_string(),
-            name: name.to_string(),
-        },
-    )
-    .await
-}
-
-async fn cleanup_owned_hpa(
-    hpas: &Api<HorizontalPodAutoscaler>,
-    ns: &str,
-    name: &str,
-    gw: &GatewayRef,
-) -> Result<(), ProvisionError> {
-    cleanup_owned_resource(
-        hpas,
-        name,
-        gw,
-        "dataplane HPA get",
-        "dataplane HPA delete",
-        |hpa| &hpa.metadata,
-        || ProvisionError::MissingHpaPreconditions {
-            namespace: ns.to_string(),
-            name: name.to_string(),
-        },
-    )
-    .await
+/// Whether the Deployment has no pods of an older template left. Without a
+/// status for the current generation, there may be some.
+fn only_current_pods(deployment: &Deployment) -> bool {
+    #[cfg(all(test, not(coverage)))]
+    if crate::esr_model::mutations::withdraw_key_before_rollout() {
+        return true;
+    }
+    let status = deployment.status.as_ref();
+    let observed = status.and_then(|s| s.observed_generation);
+    let replicas = |count: Option<i32>| count.unwrap_or(0);
+    deployment.metadata.generation.is_some()
+        && observed >= deployment.metadata.generation
+        && status.is_some_and(|s| replicas(s.replicas) == replicas(s.updated_replicas))
 }
 
 /// `GatewayRef` from a live Gateway object plus the ports the store knows
@@ -2157,14 +2179,14 @@ pub(super) mod tests {
         assert_eq!(envs["GRPC_TLS_CA"], "/etc/grpc-tls/ca.crt");
         assert!(!envs.contains_key("GRPC_TLS_INSECURE"));
         assert_eq!(
-            pod.volumes.unwrap()[0]
+            pod.volumes.unwrap()[1]
                 .secret
                 .as_ref()
                 .unwrap()
                 .secret_name
                 .as_deref(),
-            Some("minkgw-same-namespace-uid123"),
-            "mounts the Gateway-owned copy in its own namespace, not the controller's Secret"
+            Some("mgw-ca-same-namespace-uid123"),
+            "mounts the Gateway-owned CA in its own namespace, not the controller's Secret"
         );
         let names: Vec<String> = c
             .ports
@@ -2205,7 +2227,45 @@ pub(super) mod tests {
             .collect();
         assert!(envs.contains(&"GRPC_TLS_INSECURE".to_string()));
         assert!(!envs.contains(&"GRPC_TLS_CA".to_string()));
-        assert!(pod.volumes.is_none());
+        assert!(pod.volumes.unwrap().iter().all(|v| v.secret.is_none()));
+    }
+
+    #[test]
+    fn dataplane_proves_its_gateway_with_a_short_lived_token() {
+        for tls_secret in [Some("minkgw-grpc-tls".to_string()), None] {
+            let mut t = tpl();
+            t.grpc_tls_secret = tls_secret;
+            let dep = desired_deployment(&gw(), &t);
+            let pod = dep.spec.clone().unwrap().template.spec.unwrap();
+            assert_eq!(
+                pod.automount_service_account_token,
+                Some(false),
+                "no credential for the Kubernetes API"
+            );
+            let volumes = pod.volumes.unwrap();
+            let sources = volumes[0].projected.clone().unwrap().sources.unwrap();
+            let [source] = sources.as_slice() else {
+                panic!("one source");
+            };
+            let token = source.service_account_token.as_ref().unwrap();
+            assert_eq!(
+                token.audience.as_deref(),
+                Some("minkgw.dev/gateway/infra/same-namespace")
+            );
+            assert_eq!(token.expiration_seconds, Some(3600));
+            let mount = &pod.containers[0].volume_mounts.as_ref().unwrap()[0];
+            assert_eq!(mount.name, volumes[0].name);
+            assert_eq!(
+                pod_env(dep)["GRPC_TOKEN_PATH"],
+                format!("{}/{}", mount.mount_path, token.path)
+            );
+        }
+    }
+
+    #[test]
+    fn no_client_certificate_reaches_the_dataplane() {
+        let envs = pod_env(desired_deployment(&gw(), &tpl()));
+        assert!(!envs.contains_key("GRPC_TLS_CERT") && !envs.contains_key("GRPC_TLS_KEY"));
     }
 
     fn source_secret(data: &[(&str, &str)]) -> Secret {
@@ -2231,44 +2291,162 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn tls_secret_copy_carries_only_the_stream_material_and_is_owned_by_the_gateway() {
+    fn ca_secret_carries_no_key_and_is_owned_by_the_gateway() {
         let src = source_secret(&[
             ("ca.crt", "CA"),
             ("tls.crt", "CERT"),
             ("tls.key", "KEY"),
             ("unrelated", "x"),
         ]);
-        let copy = desired_tls_secret(&gw(), &src).unwrap();
+        let secret = desired_ca_secret(&gw(), &src).unwrap();
         assert_eq!(
-            copy.metadata.name.as_deref(),
-            Some("minkgw-same-namespace-uid123"),
-            "same name as the Deployment it feeds"
+            secret.metadata.name.as_deref(),
+            Some("mgw-ca-same-namespace-uid123"),
+            "not the name of the Secret that held the key up to 0.7.1"
         );
         assert_eq!(
-            copy.metadata.namespace.as_deref(),
+            secret.metadata.namespace.as_deref(),
             Some("infra"),
             "lives where the dataplane pods run"
         );
-        assert_eq!(copy.metadata.owner_references.unwrap()[0].uid, "uid-123");
-        assert_eq!(copy.type_.as_deref(), Some("kubernetes.io/tls"));
-        let data = copy.data.unwrap();
+        assert_eq!(secret.metadata.owner_references.unwrap()[0].uid, "uid-123");
+        assert_eq!(secret.type_.as_deref(), Some("Opaque"));
+        let data = secret.data.unwrap();
+        assert_eq!(data.keys().collect::<Vec<_>>(), ["ca.crt"]);
+        assert_eq!(data["ca.crt"].0, b"CA");
         assert_eq!(
-            data.len(),
-            3,
-            "unrelated keys are not spread into other namespaces"
+            secret.metadata.labels.unwrap()[LABEL_COMPONENT],
+            "dataplane"
         );
-        assert_eq!(data["tls.key"].0, b"KEY");
-        assert_eq!(copy.metadata.labels.unwrap()[LABEL_COMPONENT], "dataplane");
     }
 
     #[test]
-    fn tls_secret_copy_refuses_a_source_missing_a_key() {
-        let src = source_secret(&[("ca.crt", "CA"), ("tls.crt", "CERT")]);
-        let err = desired_tls_secret(&gw(), &src).unwrap_err().to_string();
+    fn ca_secret_refuses_a_source_without_a_ca() {
+        let src = source_secret(&[("tls.crt", "CERT"), ("tls.key", "KEY")]);
+        let err = desired_ca_secret(&gw(), &src).unwrap_err().to_string();
         assert_eq!(
             err,
-            "gRPC TLS Secret minkgw/minkgw-grpc-tls has no `tls.key` key"
+            "gRPC TLS Secret minkgw/minkgw-grpc-tls has no `ca.crt` key"
         );
+    }
+
+    #[test]
+    fn old_pods_are_gone_only_once_the_status_says_so() {
+        let deployment = |generation, status: Option<serde_json::Value>| -> Deployment {
+            serde_json::from_value(serde_json::json!({
+                "metadata": {"generation": generation},
+                "status": status,
+            }))
+            .unwrap()
+        };
+        let status = |observed, replicas, updated| {
+            Some(serde_json::json!({
+                "observedGeneration": observed,
+                "replicas": replicas,
+                "updatedReplicas": updated,
+            }))
+        };
+        for (case, deployment, expected) in [
+            ("no status", deployment(Some(2), None), false),
+            ("no generation", deployment(None, status(2, 2, 2)), false),
+            ("older status", deployment(Some(3), status(2, 2, 2)), false),
+            ("rolling", deployment(Some(2), status(2, 3, 1)), false),
+            ("surging", deployment(Some(2), status(2, 3, 2)), false),
+            ("done", deployment(Some(2), status(2, 2, 2)), true),
+            (
+                "scaled to zero",
+                deployment(Some(2), Some(serde_json::json!({"observedGeneration": 2}))),
+                true,
+            ),
+        ] {
+            assert_eq!(only_current_pods(&deployment), expected, "{case}");
+        }
+    }
+
+    /// The upgrade from 0.7.1: its Secret with the controller's key goes away,
+    /// but not while a pod may need it, and never someone else's.
+    #[tokio::test]
+    async fn apply_deletes_the_shared_key_after_the_rollout() {
+        use std::sync::{Arc, Mutex};
+
+        const NAME: &str = "minkgw-same-namespace-uid123";
+        let secret = |owner_uid: &str| {
+            serde_json::json!({
+                "apiVersion": "v1", "kind": "Secret",
+                "metadata": {
+                    "name": NAME, "namespace": "infra", "uid": "s-1", "resourceVersion": "7",
+                    "ownerReferences": [{
+                        "apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+                        "name": "same-namespace", "uid": owner_uid, "controller": true
+                    }]
+                }
+            })
+        };
+        for (case, updated, owner, deleted) in [
+            ("rolling out", 1, "uid-123", false),
+            ("rolled out", 2, "uid-123", true),
+            ("not ours", 2, "someone", false),
+        ] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let (seen, old) = (Arc::clone(&calls), secret(owner));
+            let mut service = desired_service(&gw(), &tpl());
+            service.metadata.uid = Some("svc-1".into());
+            service.metadata.resource_version = Some("1".into());
+            let api = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+                let (seen, old, service) = (Arc::clone(&seen), old.clone(), service.clone());
+                async move {
+                    let (method, path) = (req.method().clone(), req.uri().path().to_string());
+                    let body = req.into_body().collect_bytes().await.unwrap();
+                    let mut answer = serde_json::from_slice(&body).unwrap_or_default();
+                    if path.contains("/secrets/") {
+                        seen.lock().unwrap().push(format!("{method} {path}"));
+                        if method == http::Method::PATCH {
+                            assert!(!String::from_utf8_lossy(&body).contains("tls."));
+                        } else if path.starts_with("/api/v1/namespaces/minkgw/") {
+                            let keys = [("ca.crt", "CA"), ("tls.crt", "CERT"), ("tls.key", "KEY")];
+                            answer = serde_json::to_value(source_secret(&keys)).unwrap();
+                        } else {
+                            if method == http::Method::DELETE {
+                                assert_eq!(answer["preconditions"]["uid"], "s-1");
+                            }
+                            answer = old;
+                        }
+                    } else if path.contains("/services/") && method == http::Method::GET {
+                        answer = serde_json::to_value(service).unwrap();
+                    } else if path.contains("/horizontalpodautoscalers/") {
+                        let missing = serde_json::json!({
+                            "kind": "Status", "apiVersion": "v1", "status": "Failure",
+                            "reason": "NotFound", "message": "no such HPA", "code": 404
+                        });
+                        let body = kube::client::Body::from(serde_json::to_vec(&missing).unwrap());
+                        let response = http::Response::builder().status(404).body(body);
+                        return Ok::<_, std::convert::Infallible>(response.unwrap());
+                    } else if path.contains("/deployments/") {
+                        answer["metadata"]["generation"] = 2.into();
+                        answer["status"] = serde_json::json!({
+                            "observedGeneration": 2, "replicas": 2, "updatedReplicas": updated
+                        });
+                    }
+                    let body = kube::client::Body::from(serde_json::to_vec(&answer).unwrap());
+                    Ok(http::Response::new(body))
+                }
+            });
+            let client = kube::Client::new(api, "minkgw");
+            let mut t = tpl();
+            t.pdb_enabled = true;
+            apply(&client, &gw(), &t)
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+
+            let calls = calls.lock().unwrap();
+            assert_eq!(
+                calls[1],
+                "PATCH /api/v1/namespaces/infra/secrets/mgw-ca-same-namespace-uid123".to_string(),
+                "{case}"
+            );
+            let delete = format!("DELETE /api/v1/namespaces/infra/secrets/{NAME}");
+            assert_eq!(calls.contains(&delete), deleted, "{case}: {calls:?}");
+        }
     }
 
     #[test]
@@ -2545,6 +2723,23 @@ pub(super) mod tests {
         assert_eq!(object_name("gw", ""), "minkgw-gw-nouid");
     }
 
+    /// Else the upgrade from 0.7.1 would patch its Secret, whose type cannot
+    /// change, and the cleanup would delete the CA that the pods mount.
+    #[test]
+    fn the_ca_secret_never_has_the_name_of_the_old_key_secret() {
+        let src = source_secret(&[("ca.crt", "CA")]);
+        for name in ["gw".to_string(), "ca-".repeat(15) + "ca", "a".repeat(253)] {
+            let gw = GatewayRef {
+                name,
+                uid: "3f9c2d1e-aaaa-bbbb-cccc-000000000000".into(),
+                ..gw()
+            };
+            let ca = desired_ca_secret(&gw, &src).unwrap().metadata.name.unwrap();
+            assert_ne!(ca, object_name(&gw.name, &gw.uid));
+            assert!(ca.len() <= 63 && is_dns_subdomain(&ca), "{ca}");
+        }
+    }
+
     #[test]
     fn addresses_prefer_load_balancer_ingress_then_cluster_ip() {
         use k8s_openapi::api::core::v1::{LoadBalancerIngress, LoadBalancerStatus, ServiceStatus};
@@ -2609,28 +2804,6 @@ pub(super) mod tests {
             && bytes
                 .iter()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-    }
-
-    fn is_valid_rfc1123_subdomain(v: &str) -> bool {
-        if v.is_empty() || v.len() > 253 {
-            return false;
-        }
-        v.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && label
-                    .as_bytes()
-                    .first()
-                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                && label
-                    .as_bytes()
-                    .last()
-                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                && label
-                    .as_bytes()
-                    .iter()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-        })
     }
 
     #[test]
@@ -2712,8 +2885,8 @@ pub(super) mod tests {
         let svc = desired_service(&g, &t);
         let dep = desired_deployment(&g, &t);
         let pdb = desired_pdb(&g, &t).unwrap();
-        let src = source_secret(&[("ca.crt", "CA"), ("tls.crt", "CERT"), ("tls.key", "KEY")]);
-        let secret = desired_tls_secret(&g, &src).unwrap();
+        let src = source_secret(&[("ca.crt", "CA")]);
+        let secret = desired_ca_secret(&g, &src).unwrap();
 
         let expected_label = label_gateway_name(&max_name);
         assert!(is_valid_k8s_label_value(&expected_label));
@@ -2731,8 +2904,8 @@ pub(super) mod tests {
         ] {
             let name = meta.name.as_deref().unwrap();
             assert!(
-                name.len() <= 63 && is_valid_rfc1123_subdomain(name),
-                "{kind} metadata.name must be a valid RFC 1123 subdomain <= 63 chars: {name}"
+                name.len() <= 63 && is_dns_subdomain(name),
+                "{kind} metadata.name must be a valid RFC 1123 subdomain: {name}"
             );
         }
 
@@ -2805,11 +2978,10 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn dotted_gateway_upgrade_preserves_existing_secret_deployment_pdb_names_and_sanitizes_service()
-    {
-        // Earlier versions could already have created the Secret, Deployment, and PDB
+    fn dotted_gateway_upgrade_preserves_existing_deployment_pdb_names_and_sanitizes_service() {
+        // Earlier versions could already have created the Deployment and PDB
         // for a dotted Gateway (e.g. `api.prod.example`) before the Service failed
-        // RFC 1035 validation. Upgrading must reuse the existing Secret/Deployment/PDB
+        // RFC 1035 validation. Upgrading must reuse the existing Deployment/PDB
         // names (no duplicates) while giving the Service a valid RFC 1035 name.
         let mut g = gw();
         g.name = "api.prod.example".into();
@@ -2817,20 +2989,18 @@ pub(super) mod tests {
 
         let dep = desired_deployment(&g, &t);
         let pdb = desired_pdb(&g, &t).unwrap();
-        let src = source_secret(&[("ca.crt", "CA"), ("tls.crt", "CERT"), ("tls.key", "KEY")]);
-        let secret = desired_tls_secret(&g, &src).unwrap();
+        let src = source_secret(&[("ca.crt", "CA")]);
+        let secret = desired_ca_secret(&g, &src).unwrap();
         let svc = desired_service(&g, &t);
 
         let expected_existing_name = "minkgw-api.prod.example-uid123";
-        assert_eq!(
-            secret.metadata.name.as_deref(),
-            Some(expected_existing_name)
-        );
+        let ca_name = "mgw-ca-api.prod.example-uid123";
+        assert_eq!(secret.metadata.name.as_deref(), Some(ca_name));
         assert_eq!(dep.metadata.name.as_deref(), Some(expected_existing_name));
         assert_eq!(pdb.metadata.name.as_deref(), Some(expected_existing_name));
-        assert!(is_valid_rfc1123_subdomain(expected_existing_name));
+        assert!(is_dns_subdomain(expected_existing_name));
 
-        // Deployment mounts the same preserved TLS Secret name.
+        // The Deployment mounts that CA Secret.
         let volumes = dep
             .spec
             .as_ref()
@@ -2843,8 +3013,8 @@ pub(super) mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(
-            volumes[0].secret.as_ref().unwrap().secret_name.as_deref(),
-            Some(expected_existing_name)
+            volumes[1].secret.as_ref().unwrap().secret_name.as_deref(),
+            Some(ca_name)
         );
 
         // Service name replaces dots with dashes and selects the exact same pods.
@@ -3650,7 +3820,7 @@ pub(super) mod tests {
         }
         actions.lock().unwrap().clear();
 
-        // 7. Missing uid or resourceVersion refuses unconditional delete with MissingPdbPreconditions.
+        // 7. Missing uid or resourceVersion refuses unconditional delete with MissingPreconditions.
         let mut missing_uid = controlled_pdb("temp", "30");
         missing_uid["metadata"]
             .as_object_mut()
@@ -3665,8 +3835,8 @@ pub(super) mod tests {
             state.lock().unwrap().live = Some(incomplete.clone());
             let err = apply(&client, &g, &t).await.unwrap_err();
             assert!(
-                matches!(err, ProvisionError::MissingPdbPreconditions { .. }),
-                "expected MissingPdbPreconditions, got {err:?}"
+                matches!(&err, ProvisionError::MissingPreconditions { kind, .. } if kind == "PodDisruptionBudget"),
+                "expected MissingPreconditions, got {err:?}"
             );
             assert!(matches!(
                 actions.lock().unwrap().as_slice(),
@@ -3676,7 +3846,7 @@ pub(super) mod tests {
             actions.lock().unwrap().clear();
         }
 
-        // 8. Repeated 409 conflict exhaustion fails closed after MAX_PDB_CLEANUP_ATTEMPTS.
+        // 8. Repeated 409 conflict exhaustion fails closed after MAX_CLEANUP_ATTEMPTS.
         {
             let mut st = state.lock().unwrap();
             st.live = Some(controlled_pdb("pdb-uid-5", "40"));
@@ -3690,7 +3860,7 @@ pub(super) mod tests {
         }
         {
             let recorded = actions.lock().unwrap();
-            assert_eq!(recorded.len(), MAX_PDB_CLEANUP_ATTEMPTS * 2);
+            assert_eq!(recorded.len(), MAX_CLEANUP_ATTEMPTS * 2);
             assert!(state.lock().unwrap().live.is_some());
         }
     }
@@ -4431,7 +4601,7 @@ pub(super) mod tests {
         apply(&client, &g, &t).await.unwrap();
         assert_eq!(state.lock().unwrap().live_hpa.as_ref(), Some(&foreign_hpa));
 
-        // Owned HPA missing UID fails closed with MissingHpaPreconditions.
+        // Owned HPA missing UID fails closed with MissingPreconditions.
         let mut owned_missing_uid = serde_json::to_value(
             desired_hpa(&g, &{
                 let mut h = tpl();
@@ -4449,10 +4619,7 @@ pub(super) mod tests {
         owned_missing_uid["metadata"]["resourceVersion"] = serde_json::json!("52");
         state.lock().unwrap().live_hpa = Some(owned_missing_uid);
         let err = apply(&client, &g, &t).await.unwrap_err();
-        assert!(matches!(
-            err,
-            ProvisionError::MissingHpaPreconditions { .. }
-        ));
+        assert!(matches!(err, ProvisionError::MissingPreconditions { .. }));
     }
 
     #[test]

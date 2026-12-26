@@ -100,6 +100,12 @@ pub(crate) enum Mutation {
     ConfigureBeforeReport,
     /// Wait for the answer to a report without a limit.
     WaitForReport,
+    /// Never send a failed report again.
+    ReportOnce,
+    /// Do not report again after a reconnect.
+    SilentAfterReconnect,
+    /// Keep retrying the report of a config that may no longer be claimed.
+    RetryWithdrawnReport,
     /// Do not reset the reconnect backoff when a stream ends cleanly.
     KeepBackoffAfterCleanEnd,
     /// Restart the grace period with each failed reconnect.

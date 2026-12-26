@@ -383,12 +383,17 @@ impl Link {
                 self.0.borrow_mut().waits = Waits::Backoff;
             }
         }
-        self.controller.borrow_mut().waits = waits;
         let _leave = Leave(&self.controller);
         // The harness polls after every change, so no waker is needed.
-        poll_fn(|_| match take(&mut self.controller.borrow_mut()) {
-            Some(value) => Poll::Ready(value),
-            None => Poll::Pending,
+        poll_fn(|_| {
+            let mut controller = self.controller.borrow_mut();
+            // While a report is retried, the receiver polls both the stream
+            // and then the report.
+            controller.waits = waits;
+            match take(&mut controller) {
+                Some(value) => Poll::Ready(value),
+                None => Poll::Pending,
+            }
         })
         .await
     }
@@ -463,18 +468,69 @@ fn claim(config: Config) -> Claim {
 enum Receiver {
     Connecting,
     Listening,
-    Reporting { deadline: u64 },
-    BackingOff { until: u64 },
+    /// Holds back the config until its first report is over.
+    Reporting {
+        deadline: u64,
+    },
+    /// Listens and reports again at `at`.
+    Owing {
+        at: u64,
+        backoff: u64,
+    },
+    /// Listens while the report is sent again.
+    Retrying {
+        deadline: u64,
+        backoff: u64,
+    },
+    BackingOff {
+        until: u64,
+    },
     Dead,
 }
 
 impl Receiver {
     fn deadline(self) -> Option<u64> {
         match self {
-            Self::Reporting { deadline } => Some(deadline),
+            Self::Reporting { deadline } | Self::Retrying { deadline, .. } => Some(deadline),
+            Self::Owing { at, .. } => Some(at),
             Self::BackingOff { until } => Some(until),
-            _ => None,
+            Self::Connecting | Self::Listening | Self::Dead => None,
         }
+    }
+
+    /// The same with its deadline relative to `now`.
+    fn relative_to(self, now: u64) -> Self {
+        let left = |at: u64| at.saturating_sub(now);
+        match self {
+            Self::Reporting { deadline } => Self::Reporting {
+                deadline: left(deadline),
+            },
+            Self::Owing { at, backoff } => Self::Owing {
+                at: left(at),
+                backoff,
+            },
+            Self::Retrying { deadline, backoff } => Self::Retrying {
+                deadline: left(deadline),
+                backoff,
+            },
+            Self::BackingOff { until } => Self::BackingOff { until: left(until) },
+            Self::Connecting | Self::Listening | Self::Dead => self,
+        }
+    }
+
+    /// Whether it reads the stream.
+    fn listens(self) -> bool {
+        self == Self::Listening || self.retries()
+    }
+
+    /// Whether a report is still owed.
+    fn retries(self) -> bool {
+        matches!(self, Self::Owing { .. } | Self::Retrying { .. })
+    }
+
+    /// Whether a report awaits its answer.
+    fn reports(self) -> bool {
+        matches!(self, Self::Reporting { .. } | Self::Retrying { .. })
     }
 }
 
@@ -510,6 +566,19 @@ impl Spec {
             disconnected_at: Some(0),
             last_config_time: 0,
         }
+    }
+
+    /// The claim on connect may have found no room, so it is reported as well.
+    fn connect(&mut self, now: u64) {
+        self.disconnected_at = None;
+        self.receiver = if self.claimed.0 == 0 {
+            Receiver::Listening
+        } else {
+            Receiver::Owing {
+                at: now + 1_000,
+                backoff: 1_000,
+            }
+        };
     }
 
     fn fail_connection(&mut self, now: u64) {
@@ -555,7 +624,7 @@ impl Spec {
         let tls_changes = config.https_ports() != self.https_ports();
         if config == Config::Enforce || (install_fails && tls_changes) {
             self.live = (0, 0);
-            self.claimed = Claim::default();
+            self.withdraw();
             if self.configured && config == Config::Enforce {
                 self.last_config_time = unix;
             }
@@ -565,13 +634,14 @@ impl Spec {
         self.installs += 1;
         self.live = (fingerprint, version);
         if config == Config::UnsupportedAuth {
-            self.claimed = Claim::default();
+            self.withdraw();
             self.last_config_time = unix;
             return;
         }
         self.claimed = claim(config);
         if fingerprint == 0 {
             self.configure(now);
+            self.receiver = Receiver::Listening;
         } else {
             self.receiver = Receiver::Reporting {
                 deadline: now + REPORT_LIMIT,
@@ -579,11 +649,50 @@ impl Spec {
         }
     }
 
-    /// The report is over, whatever its outcome.
+    /// Nothing may be claimed any more, so no report is owed either.
+    fn withdraw(&mut self) {
+        self.claimed = Claim::default();
+        self.receiver = Receiver::Listening;
+    }
+
+    /// A report is over. The first one of a config counts as its installation,
+    /// whatever the outcome. A failed one is sent again until it succeeds.
+    fn finish_report(&mut self, ok: bool, now: u64) {
+        let backoff = match self.receiver {
+            Receiver::Retrying { backoff, .. } => (2 * backoff).min(5_000),
+            _ => {
+                self.configure(now);
+                1_000
+            }
+        };
+        self.receiver = if ok {
+            Receiver::Listening
+        } else {
+            Receiver::Owing {
+                at: now + backoff,
+                backoff,
+            }
+        };
+    }
+
+    fn fire_timer(&mut self, now: u64) {
+        match self.receiver {
+            Receiver::Reporting { .. } | Receiver::Retrying { .. } => {
+                self.finish_report(false, now);
+            }
+            Receiver::Owing { backoff, .. } => {
+                self.receiver = Receiver::Retrying {
+                    deadline: now + REPORT_LIMIT,
+                    backoff,
+                };
+            }
+            _ => self.receiver = Receiver::Connecting,
+        }
+    }
+
     fn configure(&mut self, now: u64) {
         self.configured = true;
         self.last_config_time = EPOCH + now / 1_000;
-        self.receiver = Receiver::Listening;
     }
 
     fn https_ports(&self) -> BTreeSet<u16> {
@@ -610,6 +719,7 @@ pub(super) struct StartupKey {
     pub(super) phase: Phase,
     now: Option<u64>,
     poll_due: bool,
+    tick_due: bool,
     receiver: Receiver,
     /// Failures as specified. They determine the expected backoff.
     failures: u32,
@@ -656,6 +766,8 @@ pub(super) struct StartupHarness {
     gate_start: Instant,
     phase: Phase,
     poll_due: bool,
+    /// A retried report moved the clock since the last tick.
+    tick_due: bool,
     now: u64,
     queued: Option<Incoming>,
     listeners: Listeners,
@@ -750,7 +862,7 @@ impl World for Startup {
                     steps.push(StartupStep::Refuse);
                 }
             }
-            Receiver::Reporting { .. } => {
+            Receiver::Reporting { .. } | Receiver::Retrying { .. } => {
                 steps.push(StartupStep::Answer { ok: true });
                 if budget.fail_report > 0 {
                     steps.push(StartupStep::Answer { ok: false });
@@ -758,10 +870,7 @@ impl World for Startup {
             }
             _ => {}
         }
-        let streaming = matches!(
-            key.receiver,
-            Receiver::Listening | Receiver::Reporting { .. }
-        );
+        let streaming = key.receiver.listens() || key.receiver.reports();
         if streaming && key.queued.is_none() {
             if budget.deliver > 0 {
                 for &config in &self.configs {
@@ -787,7 +896,7 @@ impl World for Startup {
             steps.push(StartupStep::Drain);
         }
 
-        if key.receiver == Receiver::Listening && key.queued.is_some() {
+        if key.receiver.listens() && key.queued.is_some() {
             steps.push(StartupStep::Receive);
         }
         // Deadlines in the key are relative, so a due one is zero.
@@ -807,8 +916,10 @@ impl World for Startup {
             Phase::Waiting | Phase::Exited => {}
             Phase::Running => {
                 let grace = self.grace_secs * 1_000;
+                // Reports are retried for ever, but not without the listener
+                // manager, which ticks every second.
                 let in_grace = key.disconnected_for.is_some_and(|ms| ms < grace);
-                if !timer_due && (key.receiver.deadline().is_some() || in_grace) {
+                if !timer_due && !key.tick_due && (key.receiver.deadline().is_some() || in_grace) {
                     steps.push(StartupStep::Advance);
                 }
                 steps.extend(
@@ -894,6 +1005,7 @@ impl StartupHarness {
             gate_start,
             phase: Phase::Waiting,
             poll_due: false,
+            tick_due: false,
             now: 0,
             queued: None,
             listeners: Listeners::new(ReleaseDelay::default()),
@@ -914,7 +1026,6 @@ impl StartupHarness {
 
     fn key(&self) -> StartupKey {
         let _guard = self.runtime.enter();
-        let relative = |at: u64| at.saturating_sub(self.now);
         let identity = IDENTITY.with_borrow(|i| {
             let claim = (
                 i.fingerprint,
@@ -928,15 +1039,8 @@ impl StartupHarness {
             phase: self.phase,
             now: (self.phase == Phase::Waiting).then_some(self.now),
             poll_due: self.poll_due,
-            receiver: match self.spec.receiver {
-                Receiver::Reporting { deadline } => Receiver::Reporting {
-                    deadline: relative(deadline),
-                },
-                Receiver::BackingOff { until } => Receiver::BackingOff {
-                    until: relative(until),
-                },
-                other => other,
-            },
+            tick_due: self.tick_due,
+            receiver: self.spec.receiver.relative_to(self.now),
             // More failures no longer change the backoff.
             failures: self.spec.failures.min(3),
             backoff_ms: BACKOFF.get(),
@@ -1078,6 +1182,11 @@ impl StartupHarness {
         self.controller.borrow_mut().incoming = Some(incoming);
         self.run_receiver()?;
         self.spec.receive(incoming, self.now);
+        // The same poll goes on to a retry that is due, or due to be given up.
+        let receiver = self.spec.receiver;
+        if receiver.listens() && receiver.deadline() == Some(self.now) {
+            self.spec.fire_timer(self.now);
+        }
         Ok(())
     }
 
@@ -1124,8 +1233,7 @@ impl StartupHarness {
                 self.controller.borrow_mut().accept = Some(accept);
                 self.run_receiver()?;
                 if accept {
-                    self.spec.disconnected_at = None;
-                    self.spec.receiver = Receiver::Listening;
+                    self.spec.connect(self.now);
                 } else {
                     spend(&mut self.budget.disconnect);
                     self.spec.fail_connection(self.now);
@@ -1141,7 +1249,7 @@ impl StartupHarness {
                     }
                     Incoming::End(_) => spend(&mut self.budget.disconnect),
                 }
-                if self.spec.receiver == Receiver::Listening {
+                if self.spec.receiver.listens() {
                     self.receive(*incoming)?;
                 } else {
                     self.queued = Some(*incoming);
@@ -1157,14 +1265,11 @@ impl StartupHarness {
                 }
                 self.controller.borrow_mut().answer = Some(*ok);
                 self.run_receiver()?;
-                self.spec.configure(self.now);
+                self.spec.finish_report(*ok, self.now);
             }
             StartupStep::Timer => {
                 self.run_receiver()?;
-                match self.spec.receiver {
-                    Receiver::Reporting { .. } => self.spec.configure(self.now),
-                    _ => self.spec.receiver = Receiver::Connecting,
-                }
+                self.spec.fire_timer(self.now);
             }
             StartupStep::ReceiverDies => {
                 spend(&mut self.budget.die);
@@ -1178,11 +1283,15 @@ impl StartupHarness {
                 self.readiness.start_draining();
                 self.spec.draining = true;
             }
-            StartupStep::Advance => self.advance(&mut effects)?,
+            StartupStep::Advance => {
+                self.advance(&mut effects)?;
+                self.tick_due = self.phase == Phase::Running && self.spec.receiver.retries();
+            }
             StartupStep::Poll => self.poll_gate(&mut effects),
             StartupStep::Tick { failing } => {
                 let spent = u8::try_from(failing.len()).unwrap_or(u8::MAX);
                 self.budget.fail_bind = self.budget.fail_bind.saturating_sub(spent);
+                self.tick_due = false;
                 self.listeners.tick(&self.state.l4_config, failing)?;
                 effects = self.listeners.take_effects();
             }
@@ -1210,8 +1319,7 @@ impl StartupHarness {
             }
         }
 
-        let reports = matches!(self.spec.receiver, Receiver::Reporting { .. })
-            && self.spec.receiver != before.receiver;
+        let reports = self.spec.receiver.reports() && self.spec.receiver != before.receiver;
         let connects =
             self.spec.receiver == Receiver::Connecting && before.receiver != Receiver::Connecting;
         self.check(&mut effects, reports.then_some(before.configured), connects);
@@ -1291,8 +1399,8 @@ impl StartupHarness {
 
         let expected = match spec.receiver {
             Receiver::Connecting => Waits::Accept,
-            Receiver::Listening => Waits::Message,
-            Receiver::Reporting { .. } => Waits::Answer,
+            Receiver::Listening | Receiver::Owing { .. } => Waits::Message,
+            Receiver::Reporting { .. } | Receiver::Retrying { .. } => Waits::Answer,
             Receiver::BackingOff { .. } | Receiver::Dead => Waits::Backoff,
         };
         expect(effects, "receiver", expected, waits);

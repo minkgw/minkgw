@@ -272,6 +272,11 @@ async fn spawn(
         .env("CONTROLLER_ADDR", controller_addr.to_string())
         .env("GRPC_TLS_INSECURE", "true")
         .env_remove("GRPC_TLS_CA")
+        // The controller of this test accepts any token.
+        .env(
+            "GRPC_TOKEN_PATH",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/drain-token"),
+        )
         .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
         .env("GATEWAY_NAMESPACE", "ns")
         .env("GATEWAY_NAME", "gw")
