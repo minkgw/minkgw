@@ -30,7 +30,7 @@ use minkgw_types::spki::{
     CertKeyAlgorithm, inspect_der_certificate_spki, inspect_spki_der, rule_set_blocks_key,
 };
 use minkgw_types::tls_policy_schema::{
-    DIGEST_DEFAULT, DIGEST_NONE, TLS1_2, TLS1_3, effective_cipher_suites, effective_kx_groups,
+    DIGEST_DEFAULT, DIGEST_NONE, TLS1_3, effective_cipher_suites, effective_kx_groups,
     effective_signature_algorithms, validate_and_canonicalize_rule_set,
 };
 use minkgw_types::{GatewayTlsCryptoPolicy, TlsCryptoRuleSet};
@@ -489,77 +489,14 @@ fn wrap_der_sequence(contents: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Compute the effective `enforce ∩ audit` rule set matching the controller's
-/// `CanonicalTlsPolicy::effective_audit_rule_set`.
+/// Compute the effective `enforce ∩ audit` rule set via the shared
+/// `minkgw_types::tls_policy_schema::intersect_rule_sets` helper, rejecting
+/// disjoint allowlists or unsatisfiable intersections instead of widening.
 pub fn intersect_rule_sets(
     enforce: &TlsCryptoRuleSet,
     audit: &TlsCryptoRuleSet,
-) -> TlsCryptoRuleSet {
-    let min_tls_version = if enforce.min_tls_version == TLS1_3 || audit.min_tls_version == TLS1_3 {
-        TLS1_3.to_string()
-    } else {
-        TLS1_2.to_string()
-    };
-
-    let mut blocked_key_algorithms = enforce.blocked_key_algorithms.clone();
-    blocked_key_algorithms.extend(audit.blocked_key_algorithms.iter().cloned());
-    blocked_key_algorithms.sort();
-    blocked_key_algorithms.dedup();
-
-    let min_rsa_bits = enforce.min_rsa_bits.max(audit.min_rsa_bits);
-
-    let kx_groups = match (enforce.kx_groups.is_empty(), audit.kx_groups.is_empty()) {
-        (true, true) => Vec::new(),
-        (false, true) => enforce.kx_groups.clone(),
-        (true, false) => audit.kx_groups.clone(),
-        (false, false) => enforce
-            .kx_groups
-            .iter()
-            .filter(|g| audit.kx_groups.contains(g))
-            .cloned()
-            .collect(),
-    };
-
-    let signature_algorithms = match (
-        enforce.signature_algorithms.is_empty(),
-        audit.signature_algorithms.is_empty(),
-    ) {
-        (true, true) => Vec::new(),
-        (false, true) => enforce.signature_algorithms.clone(),
-        (true, false) => audit.signature_algorithms.clone(),
-        (false, false) => enforce
-            .signature_algorithms
-            .iter()
-            .filter(|s| audit.signature_algorithms.contains(s))
-            .cloned()
-            .collect(),
-    };
-
-    let cipher_suites = match (
-        enforce.cipher_suites.is_empty(),
-        audit.cipher_suites.is_empty(),
-    ) {
-        (true, true) => Vec::new(),
-        (false, true) => enforce.cipher_suites.clone(),
-        (true, false) => audit.cipher_suites.clone(),
-        (false, false) => enforce
-            .cipher_suites
-            .iter()
-            .filter(|c| audit.cipher_suites.contains(c))
-            .cloned()
-            .collect(),
-    };
-
-    TlsCryptoRuleSet {
-        min_tls_version,
-        blocked_key_algorithms,
-        min_rsa_bits,
-        kx_groups,
-        signature_algorithms,
-        cipher_suites,
-        exempt_frontend: audit.exempt_frontend,
-        exempt_backend: audit.exempt_backend,
-    }
+) -> Result<TlsCryptoRuleSet, String> {
+    minkgw_types::tls_policy_schema::intersect_rule_sets(enforce, audit).map_err(|e| e.to_string())
 }
 
 /// Per-Gateway compiled cryptographic policy carrying independent frontend and
@@ -647,7 +584,12 @@ impl CompiledTlsPolicy {
         let audit_frontend = match canonical_audit.as_ref().filter(|r| !r.exempt_frontend) {
             Some(audit) => {
                 let effective = match canonical_enforce.as_ref().filter(|r| !r.exempt_frontend) {
-                    Some(enforce) => intersect_rule_sets(enforce, audit),
+                    Some(enforce) => intersect_rule_sets(enforce, audit).map_err(|e| {
+                        format!(
+                            "Gateway {}/{} invalid effective audit frontend rule set: {e}",
+                            policy.gateway_namespace, policy.gateway_name
+                        )
+                    })?,
                     None => audit.clone(),
                 };
                 Some(compile_side(
@@ -660,7 +602,12 @@ impl CompiledTlsPolicy {
         let audit_backend = match canonical_audit.as_ref().filter(|r| !r.exempt_backend) {
             Some(audit) => {
                 let effective = match canonical_enforce.as_ref().filter(|r| !r.exempt_backend) {
-                    Some(enforce) => intersect_rule_sets(enforce, audit),
+                    Some(enforce) => intersect_rule_sets(enforce, audit).map_err(|e| {
+                        format!(
+                            "Gateway {}/{} invalid effective audit backend rule set: {e}",
+                            policy.gateway_namespace, policy.gateway_name
+                        )
+                    })?,
                     None => audit.clone(),
                 };
                 Some(compile_side(
@@ -1041,11 +988,11 @@ impl ClientCertVerifier for PolicyClientCertVerifier {
             return Ok(ClientCertVerified::assertion());
         }
 
-        // AllowInsecureFallback: reject any presented cert/intermediate whose
-        // SPKI violates policy BEFORE delegating to InsecureFallbackVerifier —
-        // even if the cert is expired or signed by an untrusted CA.
-        check_chain_spkis_only(end_entity, intermediates, &self.enforce)?;
-
+        // AllowInsecureFallback: try policy-filtered path verification first so a
+        // compliant cross-signed chain succeeds even if an unused blocked-SPKI
+        // intermediate is also attached (matching AllowValidOnly). Only on
+        // failure inspect presented SPKIs and unfiltered trust to separate
+        // policy rejections from ordinary trust errors (expiry, unknown CA).
         match verify_path_policy(
             end_entity,
             intermediates,
@@ -1058,6 +1005,10 @@ impl ClientCertVerifier for PolicyClientCertVerifier {
                 .inner
                 .verify_client_cert(end_entity, intermediates, now),
             Err(policy_err) => {
+                // Reject any presented cert/intermediate whose SPKI violates
+                // policy or fails to parse — even if expired or untrusted.
+                check_chain_spkis_only(end_entity, intermediates, &self.enforce)?;
+
                 // If the chain would have validated against the unfiltered trust
                 // store with stock algorithms, it failed specifically due to
                 // policy (e.g., blocked trust anchor or blocked issuer signature
@@ -1597,8 +1548,8 @@ mod tests {
         assert_eq!(names, vec![NamedGroup::X25519]);
     }
 
-    #[test]
-    fn compile_from_proto_intersects_enforce_and_audit_and_handles_exemptions() {
+    #[tokio::test]
+    async fn compile_from_proto_intersects_enforce_and_audit_and_handles_exemptions() {
         let policy = GatewayTlsCryptoPolicy {
             gateway_namespace: "infra".to_string(),
             gateway_name: "edge".to_string(),
@@ -1637,7 +1588,36 @@ mod tests {
 
         // Frontend has both -> audit_frontend is enforce ∩ audit.
         let ef = compiled.enforce_frontend.as_ref().unwrap();
-        assert_eq!(ef.protocol_versions.len(), 1); // TLS 1.3 only
+        assert_eq!(ef.protocol_versions, &[&rustls::version::TLS13]);
+        assert!(
+            ef.provider
+                .cipher_suites
+                .iter()
+                .all(|s| s.version() == &rustls::version::TLS13),
+            "minTlsVersion: 1.3 must exclude all TLS 1.2 cipher suites"
+        );
+        let p384_ca = TestCa::new("TLS13 CA", &PKCS_ECDSA_P384_SHA384);
+        let p384_srv = p384_ca.issue_leaf("localhost", &PKCS_ECDSA_P384_SHA384, false);
+        let tls13_server = Arc::new(
+            ServerConfig::builder_with_provider(Arc::clone(&ef.provider))
+                .with_protocol_versions(ef.protocol_versions)
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![p384_srv.cert_der], p384_srv.key_der)
+                .unwrap(),
+        );
+        let tls12_client = Arc::new(
+            ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .unwrap()
+                .with_root_certificates(root_store(&[p384_ca.cert_der]))
+                .with_no_client_auth(),
+        );
+        let (srv, cli) = run_duplex_handshake(tls13_server, tls12_client, "localhost").await;
+        assert!(
+            srv.is_err() && cli.is_err(),
+            "TLS 1.3-only enforce policy must reject TLS 1.2 handshake"
+        );
         let af = compiled.audit_frontend.as_ref().unwrap();
         assert_eq!(af.rule_set.min_tls_version, "TLS1_3");
         assert_eq!(af.rule_set.blocked_key_algorithms, vec!["P-256", "RSA"]);
@@ -2340,5 +2320,156 @@ mod tests {
         let (srv, cli) = run_duplex_handshake(mtls_server_cfg, mtls_client, "localhost").await;
         assert_eq!(srv, Ok(true));
         assert!(cli.is_ok());
+    }
+
+    #[test]
+    fn disjoint_allowlists_in_compile_from_proto_fail_closed() {
+        for (enforce, audit) in [
+            (
+                TlsCryptoRuleSet {
+                    kx_groups: vec!["X25519".to_string()],
+                    ..Default::default()
+                },
+                TlsCryptoRuleSet {
+                    kx_groups: vec!["secp384r1".to_string()],
+                    ..Default::default()
+                },
+            ),
+            (
+                TlsCryptoRuleSet {
+                    signature_algorithms: vec!["ed25519".to_string()],
+                    ..Default::default()
+                },
+                TlsCryptoRuleSet {
+                    signature_algorithms: vec!["ecdsa_secp384r1_sha384".to_string()],
+                    ..Default::default()
+                },
+            ),
+            (
+                TlsCryptoRuleSet {
+                    cipher_suites: vec!["TLS13_AES_256_GCM_SHA384".to_string()],
+                    ..Default::default()
+                },
+                TlsCryptoRuleSet {
+                    cipher_suites: vec!["TLS13_CHACHA20_POLY1305_SHA256".to_string()],
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let policy = GatewayTlsCryptoPolicy {
+                gateway_namespace: "infra".to_string(),
+                gateway_name: "edge".to_string(),
+                enforce: Some(enforce.clone()),
+                audit: Some(audit.clone()),
+                enforce_policy_digest: "1111222233334444".to_string(),
+                audit_policy_digest: "aaaabbbbccccdddd".to_string(),
+            };
+            assert!(intersect_rule_sets(&enforce, &audit).is_err());
+            assert!(CompiledTlsPolicy::compile_from_proto(&policy).is_err());
+        }
+    }
+
+    #[test]
+    fn allow_insecure_fallback_accepts_cross_signed_chain_with_unused_p256_inter() {
+        let p256_root = TestCa::new("P256 Root", &PKCS_ECDSA_P256_SHA256);
+        let p384_root = TestCa::new("P384 Root", &PKCS_ECDSA_P384_SHA384);
+
+        // Compliant P-384 intermediate cross-signed by both P-256 and P-384 roots.
+        let mut inter_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        inter_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        inter_params
+            .distinguished_name
+            .push(DnType::CommonName, "Cross Inter");
+        let inter_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let compliant_inter = inter_params
+            .signed_by(
+                &inter_key,
+                &Issuer::new(p384_root.params.clone(), &p384_root.key),
+            )
+            .unwrap();
+
+        // Separate unused P-256 intermediate issued under P-256 root.
+        let (unused_p256_inter, _) =
+            p256_root.issue_intermediate("Unused P256 Inter", &PKCS_ECDSA_P256_SHA256);
+
+        let inter_ca = TestCa {
+            params: inter_params,
+            key: inter_key,
+            cert_der: compliant_inter.der().clone().into_owned(),
+        };
+        let client_leaf = inter_ca.issue_leaf("client.local", &PKCS_ECDSA_P384_SHA384, true);
+
+        let enforce = Arc::new(CompiledRuleSet::compile(&p256_blocked_rule_set()).unwrap());
+        let raw_roots = root_store(&[p256_root.cert_der.clone(), p384_root.cert_der.clone()]);
+        let strict_inner = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(raw_roots.clone()),
+            crate::tls::crypto_provider(),
+        )
+        .allow_unauthenticated()
+        .build()
+        .unwrap();
+        let fallback_inner = Arc::new(crate::tls::InsecureFallbackVerifier {
+            inner: strict_inner,
+        });
+        let verifier = PolicyClientCertVerifier::from_root_store(
+            fallback_inner,
+            &raw_roots,
+            Arc::clone(&enforce),
+            true,
+        );
+
+        // Compliant cross-signed chain MUST succeed even with an unused P-256 intermediate attached.
+        assert!(
+            verifier
+                .verify_client_cert(
+                    &client_leaf.cert_der,
+                    &[
+                        unused_p256_inter,
+                        compliant_inter.der().clone().into_owned(),
+                    ],
+                    UnixTime::now(),
+                )
+                .is_ok(),
+            "AllowInsecureFallback must accept compliant VerifiedPath despite unused blocked intermediate"
+        );
+
+        // Unparseable leaf DER must still be rejected rather than falling back to anonymous.
+        let bogus_leaf = CertificateDer::from(b"not-valid-x509-der".to_vec());
+        assert!(
+            verifier
+                .verify_client_cert(&bogus_leaf, &[], UnixTime::now())
+                .is_err(),
+            "unparseable DER leaf must be rejected under AllowInsecureFallback"
+        );
+    }
+
+    #[test]
+    fn wrap_der_sequence_handles_all_length_encodings_and_rejects_oversize() {
+        let short = wrap_der_sequence(&[0xaa; 10]).unwrap();
+        assert_eq!(&short[..2], &[0x30, 10]);
+        assert_eq!(short.len(), 12);
+
+        let len_128 = wrap_der_sequence(&[0xbb; 128]).unwrap();
+        assert_eq!(&len_128[..3], &[0x30, 0x81, 128]);
+        assert_eq!(len_128.len(), 131);
+
+        let len_255 = wrap_der_sequence(&[0xbb; 255]).unwrap();
+        assert_eq!(&len_255[..3], &[0x30, 0x81, 255]);
+        assert_eq!(len_255.len(), 258);
+
+        let len_256 = wrap_der_sequence(&[0xcc; 256]).unwrap();
+        assert_eq!(&len_256[..4], &[0x30, 0x82, 0x01, 0x00]);
+        assert_eq!(len_256.len(), 260);
+
+        let len_65536 = wrap_der_sequence(&vec![0xdd; 65_536]).unwrap();
+        assert_eq!(&len_65536[..5], &[0x30, 0x83, 0x01, 0x00, 0x00]);
+        assert_eq!(len_65536.len(), 65_541);
+
+        let oversize = vec![0u8; 0x100_0000];
+        assert!(
+            wrap_der_sequence(&oversize)
+                .unwrap_err()
+                .contains("exceeds 24-bit DER limit")
+        );
     }
 }

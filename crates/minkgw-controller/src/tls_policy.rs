@@ -209,80 +209,22 @@ impl CanonicalTlsPolicy {
     }
 
     /// Compute the effective `enforce ∩ audit` rule set on the requested side
-    /// when `audit` applies to that side.
+    /// when `audit` applies to that side. Returns `None` if `audit` does not
+    /// apply or if the intersection is unsatisfiable.
     pub fn effective_audit_rule_set(&self, is_frontend: bool) -> Option<CanonicalRuleSet> {
         let audit = self.audit.as_ref().filter(|r| r.applies_to(is_frontend))?;
         let Some(enforce) = self.enforce.as_ref().filter(|r| r.applies_to(is_frontend)) else {
             return Some(audit.clone());
         };
-
-        let min_tls_version = if enforce.min_tls_version == minkgw_types::TLS1_3
-            || audit.min_tls_version == minkgw_types::TLS1_3
-        {
-            minkgw_types::TLS1_3.to_string()
-        } else {
-            minkgw_types::TLS1_2.to_string()
-        };
-
-        let mut blocked = enforce.blocked_key_algorithms.clone();
-        blocked.extend(audit.blocked_key_algorithms.iter().cloned());
-        blocked.sort();
-        blocked.dedup();
-
-        let min_rsa_bits = enforce.min_rsa_bits.max(audit.min_rsa_bits);
-
-        let kx_groups = match (enforce.kx_groups.is_empty(), audit.kx_groups.is_empty()) {
-            (true, true) => Vec::new(),
-            (false, true) => enforce.kx_groups.clone(),
-            (true, false) => audit.kx_groups.clone(),
-            (false, false) => enforce
-                .kx_groups
-                .iter()
-                .filter(|g| audit.kx_groups.contains(g))
-                .cloned()
-                .collect(),
-        };
-
-        let signature_algorithms = match (
-            enforce.signature_algorithms.is_empty(),
-            audit.signature_algorithms.is_empty(),
-        ) {
-            (true, true) => Vec::new(),
-            (false, true) => enforce.signature_algorithms.clone(),
-            (true, false) => audit.signature_algorithms.clone(),
-            (false, false) => enforce
-                .signature_algorithms
-                .iter()
-                .filter(|s| audit.signature_algorithms.contains(s))
-                .cloned()
-                .collect(),
-        };
-
-        let cipher_suites = match (
-            enforce.cipher_suites.is_empty(),
-            audit.cipher_suites.is_empty(),
-        ) {
-            (true, true) => Vec::new(),
-            (false, true) => enforce.cipher_suites.clone(),
-            (true, false) => audit.cipher_suites.clone(),
-            (false, false) => enforce
-                .cipher_suites
-                .iter()
-                .filter(|c| audit.cipher_suites.contains(c))
-                .cloned()
-                .collect(),
-        };
-
-        Some(CanonicalRuleSet {
-            min_tls_version,
-            blocked_key_algorithms: blocked,
-            min_rsa_bits,
-            kx_groups,
-            signature_algorithms,
-            cipher_suites,
-            exempt_frontend: audit.exempt_frontend,
-            exempt_backend: audit.exempt_backend,
-        })
+        let intersected = minkgw_types::intersect_rule_sets(&enforce.to_proto(), &audit.to_proto())
+            .inspect_err(|err| {
+                log::warn!(
+                    "effective audit rule set (enforce ∩ audit) is empty on {}: {err}",
+                    if is_frontend { "frontend" } else { "backend" }
+                );
+            })
+            .ok()?;
+        Some(CanonicalRuleSet::from(&intersected))
     }
 }
 
@@ -401,6 +343,20 @@ pub fn validate_tls_policy_yaml_with_support(
         .audit
         .map(|rs| validate_yaml_rule_set("audit", rs))
         .transpose()?;
+
+    if let (Some(e), Some(a)) = (&enforce, &audit) {
+        let e_proto = e.to_proto();
+        let a_proto = a.to_proto();
+        for (is_frontend, side) in [(true, "frontend"), (false, "backend")] {
+            if e.applies_to(is_frontend) && a.applies_to(is_frontend) {
+                minkgw_types::intersect_rule_sets(&e_proto, &a_proto).map_err(|err| {
+                    TlsPolicyError::EmptyAlgorithms(format!(
+                        "effective {side} audit rule set (enforce ∩ audit): {err}"
+                    ))
+                })?;
+            }
+        }
+    }
 
     match CanonicalTlsPolicy::from_rule_sets(enforce, audit) {
         Some(policy) => Ok(ValidatedTlsPolicy::Active(Box::new(policy))),
@@ -1317,6 +1273,41 @@ audit:
         assert_eq!(eff.min_tls_version, "TLS1_3");
         assert_eq!(eff.blocked_key_algorithms, vec!["P-256", "RSA"]);
         assert_eq!(eff.min_rsa_bits, 3072);
+
+        // Disjoint allowlists or unsatisfiable cross-field intersections are rejected.
+        for bad_yaml in [
+            "enforce:\n  kxGroups: [\"X25519\"]\naudit:\n  kxGroups: [\"secp384r1\"]\n",
+            "enforce:\n  signatureAlgorithms: [\"ed25519\"]\naudit:\n  signatureAlgorithms: [\"ecdsa_secp384r1_sha384\"]\n",
+            "enforce:\n  cipherSuites: [\"TLS13_AES_256_GCM_SHA384\"]\naudit:\n  cipherSuites: [\"TLS13_CHACHA20_POLY1305_SHA256\"]\n",
+            "enforce:\n  minTlsVersion: \"1.3\"\naudit:\n  cipherSuites: [\"TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384\"]\n",
+            "enforce:\n  kxGroups: [\"X25519\"]\naudit:\n  blockedKeyAlgorithms: [\"X25519\"]\n",
+        ] {
+            assert!(
+                matches!(
+                    validate_tls_policy_yaml_with_support(bad_yaml, true),
+                    Err(TlsPolicyError::EmptyAlgorithms(_))
+                ),
+                "expected EmptyAlgorithms for:\n{bad_yaml}"
+            );
+        }
+
+        // Non-overlapping scopes do not intersect and remain valid.
+        let disjoint_scopes = r#"
+enforce:
+  kxGroups: ["X25519"]
+  scope:
+    frontend: true
+    backend: false
+audit:
+  kxGroups: ["secp384r1"]
+  scope:
+    frontend: false
+    backend: true
+"#;
+        assert!(matches!(
+            validate_tls_policy_yaml_with_support(disjoint_scopes, true),
+            Ok(ValidatedTlsPolicy::Active(_))
+        ));
     }
 
     #[test]
