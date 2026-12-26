@@ -83,8 +83,10 @@ pub(super) async fn allow_all() -> (SocketAddr, Arc<AtomicUsize>) {
 /// What the data plane has installed when its report arrives.
 pub(super) struct Ack {
     fingerprint: u64,
-    /// What the port presents for `localhost`.
-    pub(super) leaf: CertificateDer<'static>,
+    applied_enforce_digest: String,
+    applied_audit_digest: String,
+    /// What the port presents for `localhost`, or `None` when blocked fail-closed.
+    pub(super) leaf: Option<CertificateDer<'static>>,
     /// Zero as long as no listener certificate is installed.
     cert_expiry: f64,
 }
@@ -115,8 +117,11 @@ impl ConfigDistribution for Controller {
     ) -> Result<tonic::Response<AppliedAck>, tonic::Status> {
         let installed = self.state.frontend_tls.config_for_port(self.port);
         let installed = installed.expect("the port has a TLS configuration at the ACK");
+        let report = request.get_ref();
         let ack = Ack {
-            fingerprint: request.get_ref().fingerprint,
+            fingerprint: report.fingerprint,
+            applied_enforce_digest: report.applied_enforce_digest.clone(),
+            applied_audit_digest: report.applied_audit_digest.clone(),
             leaf: presented(installed).await,
             cert_expiry: self.metrics.tls_cert_expiry_seconds.get(),
         };
@@ -166,8 +171,9 @@ impl ServerCertVerifier for AnyCertificate {
     }
 }
 
-/// The leaf that `server` presents in a handshake in memory.
-async fn presented(server: Arc<rustls::ServerConfig>) -> CertificateDer<'static> {
+/// The leaf that `server` presents in a handshake in memory, or `None` when
+/// the listener fails closed with a blocked certificate tombstone.
+async fn presented(server: Arc<rustls::ServerConfig>) -> Option<CertificateDer<'static>> {
     let (near, far) = tokio::io::duplex(1 << 14);
     let name = ServerName::try_from(HOST).unwrap();
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -181,8 +187,19 @@ async fn presented(server: Arc<rustls::ServerConfig>) -> CertificateDer<'static>
         tokio_rustls::TlsAcceptor::from(server).accept(far),
         tokio_rustls::TlsConnector::from(Arc::new(client)).connect(name, near),
     );
-    accepted.expect("the port accepts a handshake");
-    leaf(&connected.expect("the client accepts every certificate"))
+    match accepted {
+        Ok(_) => Some(leaf(
+            &connected.expect("the client accepts every certificate"),
+        )),
+        Err(err)
+            if err
+                .to_string()
+                .contains("no server certificate chain resolved") =>
+        {
+            None
+        }
+        Err(err) => panic!("the port accepts a handshake: {err:?}"),
+    }
 }
 
 /// The certificate of a full handshake.
@@ -362,7 +379,7 @@ impl Pod {
         self.fixture.grant_c_to(owner.kind(), owner.namespace());
         self.fixture.reconcile(secondary);
         let ack = self.deliver(self.compiled()).await;
-        assert!(ack.leaf == c && ack.cert_expiry > 0.0);
+        assert!(ack.leaf.as_ref() == Some(&c) && ack.cert_expiry > 0.0);
         let (leaf, response, calls) = self.visit().await;
         assert!(leaf == c, "{owner:?}: C is served");
         assert_ok(response, "a request while C is permitted");
@@ -380,7 +397,10 @@ impl Pod {
     async fn assert_withdraws_c(&mut self, config: CompiledConfig, case: &str) {
         let bootstrap = certs(&self.proxy.bootstrap_cert).remove(0);
         let ack = self.deliver(config).await;
-        assert!(ack.leaf == bootstrap, "{case}: the ACK came too early");
+        assert!(
+            ack.leaf.as_ref() == Some(&bootstrap),
+            "{case}: the ACK came too early"
+        );
         assert_eq!(ack.cert_expiry, 0.0, "{case}: a certificate is installed");
         let (leaf, response, calls) = self.visit().await;
         assert!(leaf == bootstrap, "{case}: not the bootstrap certificate");
@@ -468,4 +488,124 @@ async fn gateway_is_programmed_after_a_failed_review_without_another_config() {
         assert!(pod.store.is_programmed_for(&gateway));
     })
     .await;
+}
+
+#[tokio::test]
+async fn enforce_policy_applied_over_sockets_for_gateway_and_listener_set() {
+    use minkgw_controller::store::GatewayClassState;
+    use minkgw_controller::tls_policy::{ValidatedTlsPolicy, validate_tls_policy_yaml};
+    use minkgw_dataplane_core::tls::crypto_provider;
+
+    let parse_policy = |yaml: &str| {
+        let ValidatedTlsPolicy::Active(policy) =
+            validate_tls_policy_yaml(yaml).expect("valid enforce policy")
+        else {
+            panic!("expected Active policy");
+        };
+        policy
+    };
+    let tls13_allow_ecdsa =
+        parse_policy("enforce:\n  minTlsVersion: \"1.3\"\n  blockedKeyAlgorithms: [RSA]\n");
+    let block_p256 = parse_policy("enforce:\n  blockedKeyAlgorithms: [P-256]\n");
+
+    for owner in Owner::ALL {
+        Pod::run(owner, async |pod| {
+            let c = certs(&pod.fixture.c.cert).remove(0);
+            pod.fixture.add_auth_service(pod.auth);
+            pod.fixture.grant_c_to(owner.kind(), owner.namespace());
+
+            // 1. Active enforce requiring TLS 1.3 (P-256 certs allowed).
+            pod.fixture.store.gateway_classes.insert(
+                "minkgw".into(),
+                GatewayClassState {
+                    accepted: true,
+                    policy_state: minkgw_controller::store::GatewayClassPolicyState::Active {
+                        policy: (*tls13_allow_ecdsa).clone(),
+                        cm_namespace: "minkgw".into(),
+                        cm_name: "tls-policy".into(),
+                        cm_rv: "1".into(),
+                    },
+                    ..Default::default()
+                },
+            );
+            pod.fixture.reconcile(false);
+            let ack = pod.deliver(pod.compiled()).await;
+            assert_eq!(
+                ack.applied_enforce_digest, tls13_allow_ecdsa.enforce_digest,
+                "{owner:?}: ACK must report active enforce digest"
+            );
+            assert_eq!(
+                ack.applied_audit_digest,
+                minkgw_types::DIGEST_NONE,
+                "{owner:?}: ACK must report DIGEST_NONE when no audit policy is active"
+            );
+            assert!(
+                ack.leaf.as_ref() == Some(&c) && ack.cert_expiry > 0.0,
+                "{owner:?}"
+            );
+
+            // TLS 1.3 client succeeds over the real socket.
+            let (leaf_cert, response, calls) = pod.visit().await;
+            assert!(
+                leaf_cert == c,
+                "{owner:?}: C is served under TLS 1.3 enforce"
+            );
+            assert_ok(response, "TLS 1.3 request under enforce");
+            assert_eq!(calls, [1, 1]);
+
+            // TLS 1.2-only client must be rejected by the enforced TLS 1.3 policy.
+            let tls12_only = Arc::new(
+                rustls::ClientConfig::builder_with_provider(crypto_provider())
+                    .with_protocol_versions(&[&rustls::version::TLS12])
+                    .unwrap()
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(AnyCertificate))
+                    .with_no_client_auth(),
+            );
+            let tcp = pod.proxy.connect(pod.fixture.port).await;
+            let tls12_res = pod.proxy.handshake(tcp, &tls12_only, HOST).await;
+            assert!(
+                tls12_res.is_err(),
+                "{owner:?}: TLS 1.2 client must be rejected under minTlsVersion=1.3"
+            );
+
+            // 2. Active enforce blocking P-256 installs a fail-closed tombstone.
+            pod.fixture.remove_auth_service();
+            pod.fixture.store.gateway_classes.insert(
+                "minkgw".into(),
+                GatewayClassState {
+                    accepted: true,
+                    policy_state: minkgw_controller::store::GatewayClassPolicyState::Active {
+                        policy: (*block_p256).clone(),
+                        cm_namespace: "minkgw".into(),
+                        cm_name: "tls-policy".into(),
+                        cm_rv: "2".into(),
+                    },
+                    ..Default::default()
+                },
+            );
+            pod.fixture.reconcile(false);
+            let blocked_ack = pod.deliver(pod.compiled()).await;
+            assert_eq!(
+                blocked_ack.applied_enforce_digest, block_p256.enforce_digest,
+                "{owner:?}: ACK must report blocking enforce digest"
+            );
+            assert_eq!(
+                blocked_ack.applied_audit_digest,
+                minkgw_types::DIGEST_NONE,
+                "{owner:?}"
+            );
+            assert!(
+                blocked_ack.leaf.is_none(),
+                "{owner:?}: blocked cert must fail closed without serving a certificate"
+            );
+            let tcp = pod.proxy.connect(pod.fixture.port).await;
+            let blocked_res = pod.proxy.handshake(tcp, &pod.trust, HOST).await;
+            assert!(
+                blocked_res.is_err(),
+                "{owner:?}: real socket handshake must fail closed when cert is blocked by enforce"
+            );
+        })
+        .await;
+    }
 }

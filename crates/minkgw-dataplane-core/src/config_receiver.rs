@@ -283,7 +283,7 @@ pub fn has_unsupported_external_auth(config: &minkgw_types::CompiledConfig) -> b
     })
 }
 
-/// Phase-1 capability check outcome for TLS cryptographic policy fields in a
+/// Capability check outcome for TLS cryptographic policy fields in a
 /// `CompiledConfig`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TlsCryptoPolicySupport {
@@ -293,55 +293,58 @@ pub enum TlsCryptoPolicySupport {
 }
 
 /// Evaluate whether this dataplane build supports all `GatewayTlsCryptoPolicy`
-/// rules and blocked-certificate wire markers carried in `config`. Of the
-/// markers, only that of an HTTPS listener is enforced.
+/// rules and blocked-certificate wire markers carried in `config`.
+///
+/// Phase 2 enforces `enforce` rule sets and blocked-certificate markers on
+/// `HTTPS` and `TLS` listeners, `TlsPassthroughRoute` entries in `Terminate`
+/// mode, and `GatewayBackendTls` entries. Valid `audit` rule sets are not yet
+/// inspected (Phase 3), so configs carrying `audit` return
+/// [`TlsCryptoPolicySupport::UnsupportedAuditOnly`] while still applying any
+/// valid `enforce` rules.
 pub fn evaluate_tls_crypto_policy_support(
     config: &minkgw_types::CompiledConfig,
 ) -> TlsCryptoPolicySupport {
     if let Some(l) = config
         .listeners
         .iter()
-        .find(|l| l.tls_cert_blocked && l.protocol != "HTTPS")
+        .find(|l| l.tls_cert_blocked && l.protocol != "HTTPS" && l.protocol != "TLS")
     {
         return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
-            "listener '{}' on port {} carries a blocked certificate marker (tls_cert_blocked=true), which this dataplane enforces only for HTTPS listeners, not {}",
+            "listener '{}' on port {} carries a blocked certificate marker (tls_cert_blocked=true), which this dataplane enforces only for HTTPS and TLS listeners, not {}",
             l.name, l.port, l.protocol
         ));
     }
-    if config
+    if let Some(r) = config
         .tls_passthrough_routes
         .iter()
-        .any(|r| r.tls_cert_blocked)
+        .find(|r| r.tls_cert_blocked && r.tls_mode != "Terminate")
     {
-        return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(
-            "compiled config carries blocked TLSRoute certificate marker (tls_cert_blocked=true) requiring Phase 2 dataplane enforcement"
-                .to_string(),
-        );
-    }
-    if config.gateway_backend_tls.iter().any(|g| g.cert_blocked) {
-        return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(
-            "compiled config carries blocked backend client certificate marker (cert_blocked=true) requiring Phase 2 dataplane enforcement"
-                .to_string(),
-        );
+        return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
+            "TLSRoute on listener '{}' carries a blocked certificate marker (tls_cert_blocked=true) for unsupported tls_mode '{}'",
+            r.listener_name, r.tls_mode
+        ));
     }
 
     let mut has_valid_audit = false;
     for policy in &config.gateway_tls_crypto_policies {
-        if let Some(enforce) = policy.enforce.as_ref() {
-            if let Err(err) = minkgw_types::validate_and_canonicalize_rule_set(enforce) {
-                return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
-                    "invalid enforce TLS policy for {}/{}: {err}",
-                    policy.gateway_namespace, policy.gateway_name
-                ));
-            }
-            return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
-                "Gateway {}/{} carries enforce TLS policy which Phase 1 dataplane does not enforce yet",
-                policy.gateway_namespace, policy.gateway_name
-            ));
-        }
-        if let Some(audit) = policy.audit.as_ref() {
-            match minkgw_types::validate_and_canonicalize_rule_set(audit) {
-                Ok(_) => has_valid_audit = true,
+        let canonical_enforce = match policy.enforce.as_ref() {
+            Some(enforce) => match minkgw_types::validate_and_canonicalize_rule_set(enforce) {
+                Ok(c) => Some(c),
+                Err(err) => {
+                    return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
+                        "invalid enforce TLS policy for {}/{}: {err}",
+                        policy.gateway_namespace, policy.gateway_name
+                    ));
+                }
+            },
+            None => None,
+        };
+        let canonical_audit = match policy.audit.as_ref() {
+            Some(audit) => match minkgw_types::validate_and_canonicalize_rule_set(audit) {
+                Ok(c) => {
+                    has_valid_audit = true;
+                    Some(c)
+                }
                 Err(err) => {
                     if minkgw_types::validate_and_canonicalize_legacy_audit_rule_set(audit).is_ok()
                     {
@@ -353,13 +356,37 @@ pub fn evaluate_tls_crypto_policy_support(
                         ));
                     }
                 }
+            },
+            None => None,
+        };
+        if let (Some(enforce), Some(audit)) = (&canonical_enforce, &canonical_audit) {
+            if !enforce.exempt_frontend && !audit.exempt_frontend {
+                let effective = crate::tls_policy::intersect_rule_sets(enforce, audit);
+                if let Err(err) = minkgw_types::validate_and_canonicalize_rule_set(&effective) {
+                    return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
+                        "invalid frontend enforce ∩ audit TLS policy for {}/{}: {err}",
+                        policy.gateway_namespace, policy.gateway_name
+                    ));
+                }
             }
+            if !enforce.exempt_backend && !audit.exempt_backend {
+                let effective = crate::tls_policy::intersect_rule_sets(enforce, audit);
+                if let Err(err) = minkgw_types::validate_and_canonicalize_rule_set(&effective) {
+                    return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
+                        "invalid backend enforce ∩ audit TLS policy for {}/{}: {err}",
+                        policy.gateway_namespace, policy.gateway_name
+                    ));
+                }
+            }
+        }
+        if let Err(err) = crate::tls_policy::CompiledTlsPolicy::compile_from_proto(policy) {
+            return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(err);
         }
     }
 
     if has_valid_audit {
         TlsCryptoPolicySupport::UnsupportedAuditOnly(
-            "compiled config carries audit TLS policy which Phase 1 dataplane does not inspect yet"
+            "compiled config carries audit TLS policy which this dataplane does not inspect yet"
                 .to_string(),
         )
     } else {
@@ -2611,6 +2638,30 @@ async fn send_report<T: ConfigTransport>(
     false
 }
 
+/// Resolve the pod Gateway's active `enforce_policy_digest` before
+/// `apply_config` consumes `config`, matching `gateway_identity()` (with a
+/// single-entry fallback when `gateway_identity()` is empty in tests).
+fn active_enforce_digest(config: &minkgw_types::CompiledConfig) -> String {
+    if config.gateway_tls_crypto_policies.is_empty() {
+        return minkgw_types::DIGEST_DEFAULT.to_string();
+    }
+    let (gw_ns, gw_name) = gateway_identity();
+    let policy = config
+        .gateway_tls_crypto_policies
+        .iter()
+        .find(|p| p.gateway_namespace == gw_ns && p.gateway_name == gw_name)
+        .or_else(|| {
+            (gw_ns.is_empty()
+                && gw_name.is_empty()
+                && config.gateway_tls_crypto_policies.len() == 1)
+                .then(|| &config.gateway_tls_crypto_policies[0])
+        });
+    match policy.filter(|p| p.enforce.is_some() && !p.enforce_policy_digest.is_empty()) {
+        Some(p) => p.enforce_policy_digest.clone(),
+        None => minkgw_types::DIGEST_DEFAULT.to_string(),
+    }
+}
+
 /// Validate one received config and install it if this build supports it.
 /// Returns whether to report it and count the data plane as configured;
 /// `applied` holds what a reconnect may claim either way. `now` is the time of
@@ -2723,8 +2774,8 @@ fn handle_config(
         }
         TlsCryptoPolicySupport::UnsupportedAuditOnly(reason) => {
             log::warn!(
-                "config v{} (fingerprint {:#x}) {}; continuing to serve under default crypto \
-                 settings with applied_audit_digest left unset",
+                "config v{} (fingerprint {:#x}) {}; applying config (including any valid enforce \
+                 rules) with applied_audit_digest left unset",
                 config.version,
                 config.fingerprint,
                 reason
@@ -2745,6 +2796,7 @@ fn handle_config(
     );
     let version = config.version;
     let fingerprint = config.fingerprint;
+    let active_enforce_digest = active_enforce_digest(&config);
     metrics.routes_loaded.set(config.routes.len() as i64);
     for group in &config.backends {
         metrics
@@ -2815,13 +2867,10 @@ fn handle_config(
     }
 
     let (enforce_digest, audit_digest) = match &tls_policy_support {
-        TlsCryptoPolicySupport::UnsupportedAuditOnly(_) => {
-            (minkgw_types::DIGEST_DEFAULT.to_string(), String::new())
+        TlsCryptoPolicySupport::UnsupportedAuditOnly(_) => (active_enforce_digest, String::new()),
+        TlsCryptoPolicySupport::Supported => {
+            (active_enforce_digest, minkgw_types::DIGEST_NONE.to_string())
         }
-        TlsCryptoPolicySupport::Supported => (
-            minkgw_types::DIGEST_DEFAULT.to_string(),
-            minkgw_types::DIGEST_NONE.to_string(),
-        ),
         TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(_) => unreachable!(),
     };
 
@@ -7528,7 +7577,7 @@ mod tests {
     /// Only the marker of an HTTPS listener is enforced; any other one must
     /// still make the data plane refuse the config.
     #[test]
-    fn test_blocked_certificate_marker_is_supported_on_https_listeners_only() {
+    fn test_blocked_certificate_marker_is_supported_on_phase2_surfaces() {
         let listener = |protocol: &str| CompiledConfig {
             listeners: vec![minkgw_types::Listener {
                 protocol: protocol.to_string(),
@@ -7541,14 +7590,22 @@ mod tests {
             evaluate_tls_crypto_policy_support(&listener("HTTPS")),
             TlsCryptoPolicySupport::Supported
         );
-        let route = CompiledConfig {
+        assert_eq!(
+            evaluate_tls_crypto_policy_support(&listener("TLS")),
+            TlsCryptoPolicySupport::Supported
+        );
+        let route_terminate = CompiledConfig {
             tls_passthrough_routes: vec![TlsPassthroughRoute {
                 tls_mode: "Terminate".to_string(),
                 tls_cert_blocked: true,
                 ..Default::default()
             }],
-            ..listener("HTTPS")
+            ..listener("TLS")
         };
+        assert_eq!(
+            evaluate_tls_crypto_policy_support(&route_terminate),
+            TlsCryptoPolicySupport::Supported
+        );
         let backend = CompiledConfig {
             gateway_backend_tls: vec![minkgw_types::GatewayBackendTls {
                 cert_blocked: true,
@@ -7556,11 +7613,33 @@ mod tests {
             }],
             ..listener("HTTPS")
         };
-        for unsupported in [listener("TLS"), route, backend] {
-            assert!(matches!(
-                evaluate_tls_crypto_policy_support(&unsupported),
-                TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(_)
-            ));
+        assert_eq!(
+            evaluate_tls_crypto_policy_support(&backend),
+            TlsCryptoPolicySupport::Supported
+        );
+
+        let route_passthrough = CompiledConfig {
+            tls_passthrough_routes: vec![TlsPassthroughRoute {
+                listener_name: "bad-mode".to_string(),
+                tls_mode: "Passthrough".to_string(),
+                tls_cert_blocked: true,
+                ..Default::default()
+            }],
+            ..listener("TLS")
+        };
+        for unsupported in [
+            listener("HTTP"),
+            listener("TCP"),
+            listener("UDP"),
+            route_passthrough,
+        ] {
+            assert!(
+                matches!(
+                    evaluate_tls_crypto_policy_support(&unsupported),
+                    TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(_)
+                ),
+                "expected rejection for {unsupported:?}"
+            );
         }
     }
 
@@ -7619,6 +7698,96 @@ mod tests {
         };
         assert!(matches!(
             evaluate_tls_crypto_policy_support(&invalid),
+            TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(_)
+        ));
+    }
+
+    #[test]
+    fn test_evaluate_tls_crypto_policy_support_enforce_and_audit_intersection() {
+        let valid_enforce = CompiledConfig {
+            gateway_tls_crypto_policies: vec![minkgw_types::GatewayTlsCryptoPolicy {
+                gateway_namespace: "ns".into(),
+                gateway_name: "gw".into(),
+                enforce: Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: minkgw_types::TLS1_3.into(),
+                    blocked_key_algorithms: vec!["P-256".into()],
+                    ..Default::default()
+                }),
+                audit: None,
+                enforce_policy_digest: "deadbeef12345678".into(),
+                audit_policy_digest: minkgw_types::DIGEST_NONE.into(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_tls_crypto_policy_support(&valid_enforce),
+            TlsCryptoPolicySupport::Supported
+        );
+
+        let valid_both = CompiledConfig {
+            gateway_tls_crypto_policies: vec![minkgw_types::GatewayTlsCryptoPolicy {
+                gateway_namespace: "ns".into(),
+                gateway_name: "gw".into(),
+                enforce: Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: minkgw_types::TLS1_2.into(),
+                    blocked_key_algorithms: vec!["P-256".into()],
+                    ..Default::default()
+                }),
+                audit: Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: minkgw_types::TLS1_3.into(),
+                    ..Default::default()
+                }),
+                enforce_policy_digest: "deadbeef12345678".into(),
+                audit_policy_digest: "0123456789abcdef".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_tls_crypto_policy_support(&valid_both),
+            TlsCryptoPolicySupport::UnsupportedAuditOnly(_)
+        ));
+
+        // Missing enforce_policy_digest is rejected by compile_from_proto.
+        let missing_digest = CompiledConfig {
+            gateway_tls_crypto_policies: vec![minkgw_types::GatewayTlsCryptoPolicy {
+                gateway_namespace: "ns".into(),
+                gateway_name: "gw".into(),
+                enforce: Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: minkgw_types::TLS1_3.into(),
+                    ..Default::default()
+                }),
+                audit: None,
+                enforce_policy_digest: String::new(),
+                audit_policy_digest: minkgw_types::DIGEST_NONE.into(),
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_tls_crypto_policy_support(&missing_digest),
+            TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(_)
+        ));
+
+        // Empty effective enforce ∩ audit (no TLS 1.3-usable sig algs left) is rejected.
+        let empty_intersection = CompiledConfig {
+            gateway_tls_crypto_policies: vec![minkgw_types::GatewayTlsCryptoPolicy {
+                gateway_namespace: "ns".into(),
+                gateway_name: "gw".into(),
+                enforce: Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: minkgw_types::TLS1_3.into(),
+                    blocked_key_algorithms: vec!["P-256".into()],
+                    ..Default::default()
+                }),
+                audit: Some(minkgw_types::TlsCryptoRuleSet {
+                    signature_algorithms: vec!["ecdsa_secp256r1_sha256".into()],
+                    ..Default::default()
+                }),
+                enforce_policy_digest: "deadbeef12345678".into(),
+                audit_policy_digest: "0123456789abcdef".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_tls_crypto_policy_support(&empty_intersection),
             TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(_)
         ));
     }
@@ -10489,6 +10658,23 @@ mod tests {
             ..Default::default()
         };
 
+        let invalid_policy_cfg = |ver: u64, fp: u64| {
+            let mut c = base_cfg(ver, fp, "invalid.example.com");
+            c.gateway_tls_crypto_policies
+                .push(minkgw_types::GatewayTlsCryptoPolicy {
+                    gateway_namespace: "ns".into(),
+                    gateway_name: "gw".into(),
+                    enforce: Some(minkgw_types::TlsCryptoRuleSet {
+                        min_tls_version: "TLS0_9".into(),
+                        ..Default::default()
+                    }),
+                    audit: None,
+                    enforce_policy_digest: "deadbeef00000000".into(),
+                    audit_policy_digest: minkgw_types::DIGEST_NONE.into(),
+                });
+            c
+        };
+
         let enforce_policy_cfg = |ver: u64, fp: u64| {
             let mut c = base_cfg(ver, fp, "enforce.example.com");
             c.gateway_tls_crypto_policies
@@ -10507,19 +10693,22 @@ mod tests {
             c
         };
 
-        let audit_policy_cfg = |ver: u64, fp: u64| {
+        let enforce_and_audit_policy_cfg = |ver: u64, fp: u64| {
             let mut c = base_cfg(ver, fp, "audit.example.com");
             c.gateway_tls_crypto_policies
                 .push(minkgw_types::GatewayTlsCryptoPolicy {
                     gateway_namespace: "ns".into(),
                     gateway_name: "gw".into(),
-                    enforce: None,
-                    audit: Some(minkgw_types::TlsCryptoRuleSet {
+                    enforce: Some(minkgw_types::TlsCryptoRuleSet {
                         min_tls_version: minkgw_types::TLS1_2.into(),
                         blocked_key_algorithms: vec!["P-256".into()],
                         ..Default::default()
                     }),
-                    enforce_policy_digest: minkgw_types::DIGEST_DEFAULT.into(),
+                    audit: Some(minkgw_types::TlsCryptoRuleSet {
+                        min_tls_version: minkgw_types::TLS1_3.into(),
+                        ..Default::default()
+                    }),
+                    enforce_policy_digest: "deadbeef12345678".into(),
                     audit_policy_digest: "0123456789abcdef".into(),
                 });
             c
@@ -10555,7 +10744,7 @@ mod tests {
         let mut client = with_token(client, &token);
         let metrics = crate::metrics::shared_metrics();
 
-        // 1. Fresh pod receiving unsupported `enforce` remains unready and sends zero ReportApplied.
+        // 1. Fresh pod receiving invalid policy remains unready and sends zero ReportApplied.
         let fresh_state = Arc::new(empty_proxy_state());
         let fresh_readiness = Arc::new(Readiness::default());
         let mut fresh_applied = AppliedConfig::default();
@@ -10565,7 +10754,7 @@ mod tests {
             .get();
 
         tx_fresh
-            .send(Ok(enforce_policy_cfg(1, 0xaaaa)))
+            .send(Ok(invalid_policy_cfg(1, 0xaaaa)))
             .await
             .unwrap();
         drop(tx_fresh);
@@ -10599,8 +10788,9 @@ mod tests {
             before_enf + 1
         );
 
-        // 2. Serving pod: supported baseline (fp=0xbbb1) -> unsupported enforce (retained intact + reset ACK)
-        //    -> rollback (fp=0xbbb1 re-ACKs) -> audit-only (applied_enforce_digest="default", applied_audit_digest="").
+        // 2. Serving pod: baseline (fp=0xbbb1) -> valid enforce (fp=0xbbb2, actual enforce digest)
+        //    -> invalid policy (retained intact + reset ACK) -> rollback (fp=0xbbb1 re-ACKs)
+        //    -> valid enforce+audit (fp=0xbbb5, actual enforce digest + empty audit digest).
         let srv_state = Arc::new(empty_proxy_state());
         let srv_readiness = Arc::new(Readiness::default());
         let mut srv_applied = AppliedConfig::default();
@@ -10614,14 +10804,21 @@ mod tests {
             .await
             .unwrap();
         tx_srv1
-            .send(Ok(base_cfg(3, 0xbbb1, "serving.example.com")))
+            .send(Ok(invalid_policy_cfg(3, 0xbbb3)))
+            .await
+            .unwrap();
+        tx_srv1
+            .send(Ok(base_cfg(4, 0xbbb1, "serving.example.com")))
             .await
             .unwrap();
         let before_aud = metrics
             .watcher_errors_total
             .with_label_values(&["unsupported_tls_crypto_audit"])
             .get();
-        tx_srv1.send(Ok(audit_policy_cfg(4, 0xbbb4))).await.unwrap();
+        tx_srv1
+            .send(Ok(enforce_and_audit_policy_cfg(5, 0xbbb5)))
+            .await
+            .unwrap();
         drop(tx_srv1);
 
         stream_from_client(
@@ -10640,19 +10837,23 @@ mod tests {
 
         assert!(srv_readiness.is_ready());
         let rep = reports.lock().await.clone();
-        // Should have ACKed: v1 (0xbbb1 default/none), v3 rollback (0xbbb1 default/none), v4 audit-only (0xbbb4 default/"")
         assert_eq!(
             rep.len(),
-            3,
-            "expected 3 ACKs (v1, rollback v3, audit-only v4), got {rep:?}"
+            4,
+            "expected 4 ACKs (v1 baseline, v2 enforce, v4 rollback, v5 enforce+audit), got {rep:?}"
         );
         assert_eq!(rep[0].fingerprint, 0xbbb1);
         assert_eq!(rep[0].applied_enforce_digest, "default");
         assert_eq!(rep[0].applied_audit_digest, "none");
-        assert_eq!(rep[1].fingerprint, 0xbbb1);
-        assert_eq!(rep[2].fingerprint, 0xbbb4);
+        assert_eq!(rep[1].fingerprint, 0xbbb2);
+        assert_eq!(rep[1].applied_enforce_digest, "deadbeef12345678");
+        assert_eq!(rep[1].applied_audit_digest, "none");
+        assert_eq!(rep[2].fingerprint, 0xbbb1);
         assert_eq!(rep[2].applied_enforce_digest, "default");
-        assert!(rep[2].applied_audit_digest.is_empty());
+        assert_eq!(rep[2].applied_audit_digest, "none");
+        assert_eq!(rep[3].fingerprint, 0xbbb5);
+        assert_eq!(rep[3].applied_enforce_digest, "deadbeef12345678");
+        assert!(rep[3].applied_audit_digest.is_empty());
         assert_eq!(
             metrics
                 .watcher_errors_total
@@ -10661,7 +10862,7 @@ mod tests {
             before_aud + 1
         );
 
-        // Reconnect sends last_applied_enforce_digest="default" and empty last_applied_audit_digest.
+        // Reconnect sends last_applied_enforce_digest="deadbeef12345678" and empty last_applied_audit_digest.
         drop(tx_srv2);
         stream_from_client(
             &mut client,
@@ -10678,8 +10879,8 @@ mod tests {
         .unwrap();
         let reqs = connect_requests.lock().await;
         let last_req = reqs.last().unwrap();
-        assert_eq!(last_req.last_applied_fingerprint, 0xbbb4);
-        assert_eq!(last_req.last_applied_enforce_digest, "default");
+        assert_eq!(last_req.last_applied_fingerprint, 0xbbb5);
+        assert_eq!(last_req.last_applied_enforce_digest, "deadbeef12345678");
         assert!(last_req.last_applied_audit_digest.is_empty());
 
         server_task.abort();
