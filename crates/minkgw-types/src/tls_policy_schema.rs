@@ -279,21 +279,31 @@ pub fn validate_and_canonicalize_rule_set(
     }
 
     let sigs = effective_signature_algorithms(&canonical);
-    let sig_ok = if canonical.min_tls_version == TLS1_3 {
-        sigs.iter().any(|s| is_tls13_usable_sig_alg(s))
-    } else {
-        !sigs.is_empty()
-    };
-    if !sig_ok {
+    let suites = effective_cipher_suites(&canonical);
+    if suites.is_empty() {
         return Err(RuleSetValidationError::EmptyAlgorithms(
-            "no valid signature algorithms remain for configured minTlsVersion and blockedKeyAlgorithms"
+            "no valid cipher suites remain for configured minTlsVersion, blockedKeyAlgorithms, and cipherSuites"
                 .to_string(),
         ));
     }
 
-    if effective_cipher_suites(&canonical).is_empty() {
+    let tls13_ok = suites.iter().any(|s| is_tls13_cipher_suite(s))
+        && sigs.iter().any(|s| is_tls13_usable_sig_alg(s));
+    let tls12_rsa_ok = suites.iter().any(|s| s.starts_with("TLS_ECDHE_RSA_"))
+        && sigs.iter().any(|s| s.starts_with("rsa_"));
+    let tls12_ecdsa_ok = suites.iter().any(|s| s.starts_with("TLS_ECDHE_ECDSA_"))
+        && sigs
+            .iter()
+            .any(|s| s.starts_with("ecdsa_") || s == "ed25519");
+
+    let compat_ok = if canonical.min_tls_version == TLS1_3 {
+        tls13_ok
+    } else {
+        tls13_ok || tls12_rsa_ok || tls12_ecdsa_ok
+    };
+    if !compat_ok {
         return Err(RuleSetValidationError::EmptyAlgorithms(
-            "no valid cipher suites remain for configured minTlsVersion, blockedKeyAlgorithms, and cipherSuites"
+            "no compatible (TLS version, cipherSuites, signatureAlgorithms) combination remains for configured policy"
                 .to_string(),
         ));
     }
@@ -582,5 +592,64 @@ mod tests {
         )
         .expect("overlapping kxGroups should succeed");
         assert_eq!(ok.kx_groups, vec!["secp384r1", "X25519"]);
+
+        // Single rule set with minTlsVersion 1.2, TLS 1.3-only cipher, and PKCS#1-only sig fails.
+        let single_incompatible = validate_and_canonicalize_rule_set(&TlsCryptoRuleSet {
+            min_tls_version: "1.2".into(),
+            cipher_suites: vec!["TLS13_AES_256_GCM_SHA384".into()],
+            signature_algorithms: vec!["rsa_pkcs1_sha256".into()],
+            ..Default::default()
+        });
+        assert!(matches!(
+            single_incompatible,
+            Err(RuleSetValidationError::EmptyAlgorithms(_))
+        ));
+
+        // Intersection producing the same combination also fails.
+        let intersected_incompatible = intersect_rule_sets(
+            &TlsCryptoRuleSet {
+                min_tls_version: "1.2".into(),
+                cipher_suites: vec!["TLS13_AES_256_GCM_SHA384".into()],
+                ..Default::default()
+            },
+            &TlsCryptoRuleSet {
+                min_tls_version: "1.2".into(),
+                signature_algorithms: vec!["rsa_pkcs1_sha256".into()],
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            intersected_incompatible,
+            Err(RuleSetValidationError::EmptyAlgorithms(_))
+        ));
+
+        // Replacing rsa_pkcs1_sha256 with rsa_pss_rsae_sha256 works under TLS 1.3.
+        assert!(
+            intersect_rule_sets(
+                &TlsCryptoRuleSet {
+                    min_tls_version: "1.2".into(),
+                    cipher_suites: vec!["TLS13_AES_256_GCM_SHA384".into()],
+                    ..Default::default()
+                },
+                &TlsCryptoRuleSet {
+                    min_tls_version: "1.2".into(),
+                    signature_algorithms: vec!["rsa_pss_rsae_sha256".into()],
+                    ..Default::default()
+                },
+            )
+            .is_ok()
+        );
+
+        // TLS 1.2 RSA-only cipher suite with ECDSA-only signature scheme fails.
+        let tls12_key_mismatch = validate_and_canonicalize_rule_set(&TlsCryptoRuleSet {
+            min_tls_version: "1.2".into(),
+            cipher_suites: vec!["TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384".into()],
+            signature_algorithms: vec!["ecdsa_secp384r1_sha384".into()],
+            ..Default::default()
+        });
+        assert!(matches!(
+            tls12_key_mismatch,
+            Err(RuleSetValidationError::EmptyAlgorithms(_))
+        ));
     }
 }

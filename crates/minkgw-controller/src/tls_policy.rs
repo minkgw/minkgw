@@ -1281,6 +1281,8 @@ audit:
             "enforce:\n  cipherSuites: [\"TLS13_AES_256_GCM_SHA384\"]\naudit:\n  cipherSuites: [\"TLS13_CHACHA20_POLY1305_SHA256\"]\n",
             "enforce:\n  minTlsVersion: \"1.3\"\naudit:\n  cipherSuites: [\"TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384\"]\n",
             "enforce:\n  kxGroups: [\"X25519\"]\naudit:\n  blockedKeyAlgorithms: [\"X25519\"]\n",
+            "enforce:\n  cipherSuites: [\"TLS13_AES_256_GCM_SHA384\"]\naudit:\n  signatureAlgorithms: [\"rsa_pkcs1_sha256\"]\n",
+            "enforce:\n  cipherSuites: [\"TLS13_AES_256_GCM_SHA384\"]\n  signatureAlgorithms: [\"rsa_pkcs1_sha256\"]\n",
         ] {
             assert!(
                 matches!(

@@ -381,14 +381,48 @@ impl CompiledRuleSet {
             &rule_set.blocked_key_algorithms,
         )?;
         let allowed_signature_schemes = webpki_algs.supported_schemes();
-        if rule_set.min_tls_version == TLS1_3
-            && !allowed_signature_schemes
+        let tls13_ok = cipher_suites
+            .iter()
+            .any(|s| s.version() == &rustls::version::TLS13)
+            && allowed_signature_schemes
                 .iter()
                 .copied()
-                .any(is_tls13_usable_scheme)
-        {
+                .any(is_tls13_usable_scheme);
+        let tls12_rsa_ok = cipher_suites
+            .iter()
+            .any(|s| matches!(s, rustls::SupportedCipherSuite::Tls12(cs) if matches!(cs.common.suite, rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 | rustls::CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256)))
+            && allowed_signature_schemes.iter().any(|s| {
+                matches!(
+                    s,
+                    SignatureScheme::RSA_PKCS1_SHA256
+                        | SignatureScheme::RSA_PKCS1_SHA384
+                        | SignatureScheme::RSA_PKCS1_SHA512
+                        | SignatureScheme::RSA_PSS_SHA256
+                        | SignatureScheme::RSA_PSS_SHA384
+                        | SignatureScheme::RSA_PSS_SHA512
+                )
+            });
+        let tls12_ecdsa_ok = cipher_suites
+            .iter()
+            .any(|s| matches!(s, rustls::SupportedCipherSuite::Tls12(cs) if matches!(cs.common.suite, rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 | rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256)))
+            && allowed_signature_schemes.iter().any(|s| {
+                matches!(
+                    s,
+                    SignatureScheme::ECDSA_NISTP256_SHA256
+                        | SignatureScheme::ECDSA_NISTP384_SHA384
+                        | SignatureScheme::ECDSA_NISTP521_SHA512
+                        | SignatureScheme::ED25519
+                )
+            });
+        let compat_ok = if rule_set.min_tls_version == TLS1_3 {
+            tls13_ok
+        } else {
+            tls13_ok || tls12_rsa_ok || tls12_ecdsa_ok
+        };
+        if !compat_ok {
             return Err(
-                "no TLS 1.3-usable signature schemes remain after applying policy".to_string(),
+                "no compatible (TLS version, cipherSuites, signatureAlgorithms) combination remains after applying policy"
+                    .to_string(),
             );
         }
 
@@ -1142,7 +1176,12 @@ enum ServerVerifyMode {
     Verified {
         compliant_anchors: Vec<TrustAnchor<'static>>,
     },
-    NoChainCheck,
+    NoChainCheck {
+        /// Skip delegating `verify_tls12/13_signature` when wrapping our own
+        /// `NoChainCheckVerifier`, which would only re-verify the same
+        /// signature against the unfiltered provider algorithms.
+        skip_inner_sig_verify: bool,
+    },
 }
 
 /// Composed `ServerCertVerifier` enforcing a [`CompiledRuleSet`] over
@@ -1171,9 +1210,22 @@ impl PolicyServerCertVerifier {
         }
     }
 
-    /// Compose over a no-chain-check delegate ([`NoChainCheckVerifier`]) for
-    /// `upstream_tls` backends without a `BackendTLSPolicy`: enforces key
-    /// exchange, handshake signature schemes, and presented cert SPKIs.
+    /// Build a policy-enforcing verifier for `upstream_tls` backends without a
+    /// `BackendTLSPolicy` (`verify_cert == false`). Verifies handshake signatures
+    /// once against the policy-filtered `WebPkiSupportedAlgorithms`.
+    pub fn with_no_chain_check(enforce: Arc<CompiledRuleSet>) -> Self {
+        Self {
+            inner: Arc::new(NoChainCheckVerifier::default()),
+            enforce,
+            mode: ServerVerifyMode::NoChainCheck {
+                skip_inner_sig_verify: true,
+            },
+        }
+    }
+
+    /// Compose over an arbitrary no-chain-check delegate for `upstream_tls`
+    /// backends without a `BackendTLSPolicy`: enforces key exchange, handshake
+    /// signature schemes, presented cert SPKIs, and the delegate's own checks.
     pub fn no_chain_check(
         inner: Arc<dyn ServerCertVerifier>,
         enforce: Arc<CompiledRuleSet>,
@@ -1181,7 +1233,9 @@ impl PolicyServerCertVerifier {
         Self {
             inner,
             enforce,
-            mode: ServerVerifyMode::NoChainCheck,
+            mode: ServerVerifyMode::NoChainCheck {
+                skip_inner_sig_verify: false,
+            },
         }
     }
 }
@@ -1194,9 +1248,12 @@ impl fmt::Debug for PolicyServerCertVerifier {
                 .field("mode", &"verified")
                 .field("compliant_anchor_count", &compliant_anchors.len())
                 .finish(),
-            ServerVerifyMode::NoChainCheck => f
+            ServerVerifyMode::NoChainCheck {
+                skip_inner_sig_verify,
+            } => f
                 .debug_struct("PolicyServerCertVerifier")
                 .field("mode", &"no_chain_check")
+                .field("skip_inner_sig_verify", skip_inner_sig_verify)
                 .finish(),
         }
     }
@@ -1230,7 +1287,7 @@ impl ServerCertVerifier for PolicyServerCertVerifier {
                 )?;
                 Ok(ServerCertVerified::assertion())
             }
-            ServerVerifyMode::NoChainCheck => {
+            ServerVerifyMode::NoChainCheck { .. } => {
                 self.inner.verify_server_cert(
                     end_entity,
                     intermediates,
@@ -1251,7 +1308,16 @@ impl ServerCertVerifier for PolicyServerCertVerifier {
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
         check_handshake_scheme_and_spki(cert, dss.scheme, &self.enforce)?;
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.enforce.webpki_algs)?;
+        let valid =
+            rustls::crypto::verify_tls12_signature(message, cert, dss, &self.enforce.webpki_algs)?;
+        if matches!(
+            self.mode,
+            ServerVerifyMode::NoChainCheck {
+                skip_inner_sig_verify: true
+            }
+        ) {
+            return Ok(valid);
+        }
         self.inner.verify_tls12_signature(message, cert, dss)
     }
 
@@ -1262,7 +1328,16 @@ impl ServerCertVerifier for PolicyServerCertVerifier {
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
         check_handshake_scheme_and_spki(cert, dss.scheme, &self.enforce)?;
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.enforce.webpki_algs)?;
+        let valid =
+            rustls::crypto::verify_tls13_signature(message, cert, dss, &self.enforce.webpki_algs)?;
+        if matches!(
+            self.mode,
+            ServerVerifyMode::NoChainCheck {
+                skip_inner_sig_verify: true
+            }
+        ) {
+            return Ok(valid);
+        }
         self.inner.verify_tls13_signature(message, cert, dss)
     }
 
@@ -2471,5 +2546,163 @@ mod tests {
                 .unwrap_err()
                 .contains("exceeds 24-bit DER limit")
         );
+    }
+
+    #[test]
+    fn cross_version_cipher_and_sig_mismatch_rejected() {
+        let single_bad = TlsCryptoRuleSet {
+            min_tls_version: "TLS1_2".to_string(),
+            cipher_suites: vec!["TLS13_AES_256_GCM_SHA384".to_string()],
+            signature_algorithms: vec!["rsa_pkcs1_sha256".to_string()],
+            ..Default::default()
+        };
+        assert!(CompiledRuleSet::compile(&single_bad).is_err());
+
+        let intersected_bad = GatewayTlsCryptoPolicy {
+            gateway_namespace: "infra".to_string(),
+            gateway_name: "edge".to_string(),
+            enforce: Some(TlsCryptoRuleSet {
+                min_tls_version: "TLS1_2".to_string(),
+                cipher_suites: vec!["TLS13_AES_256_GCM_SHA384".to_string()],
+                ..Default::default()
+            }),
+            audit: Some(TlsCryptoRuleSet {
+                min_tls_version: "TLS1_2".to_string(),
+                signature_algorithms: vec!["rsa_pkcs1_sha256".to_string()],
+                ..Default::default()
+            }),
+            enforce_policy_digest: "1111222233334444".to_string(),
+            audit_policy_digest: "aaaabbbbccccdddd".to_string(),
+        };
+        assert!(CompiledTlsPolicy::compile_from_proto(&intersected_bad).is_err());
+
+        let intersected_ok = GatewayTlsCryptoPolicy {
+            audit: Some(TlsCryptoRuleSet {
+                min_tls_version: "TLS1_2".to_string(),
+                signature_algorithms: vec!["rsa_pss_rsae_sha256".to_string()],
+                ..Default::default()
+            }),
+            ..intersected_bad
+        };
+        assert!(CompiledTlsPolicy::compile_from_proto(&intersected_ok).is_ok());
+    }
+
+    #[tokio::test]
+    async fn with_no_chain_check_enforces_policy_and_delegate_still_runs() {
+        #[derive(Debug)]
+        struct CountingDelegate {
+            inner: NoChainCheckVerifier,
+            tls13_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl ServerCertVerifier for CountingDelegate {
+            fn verify_server_cert(
+                &self,
+                end_entity: &CertificateDer<'_>,
+                intermediates: &[CertificateDer<'_>],
+                server_name: &ServerName<'_>,
+                ocsp_response: &[u8],
+                now: UnixTime,
+            ) -> Result<ServerCertVerified, TlsError> {
+                self.inner.verify_server_cert(
+                    end_entity,
+                    intermediates,
+                    server_name,
+                    ocsp_response,
+                    now,
+                )
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, TlsError> {
+                self.inner.verify_tls12_signature(message, cert, dss)
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, TlsError> {
+                self.tls13_calls.fetch_add(1, Ordering::AcqRel);
+                self.inner.verify_tls13_signature(message, cert, dss)
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                self.inner.supported_verify_schemes()
+            }
+        }
+
+        let p384_ca = TestCa::new("P384 CA", &PKCS_ECDSA_P384_SHA384);
+        let p256_ca = TestCa::new("P256 CA", &PKCS_ECDSA_P256_SHA256);
+        let p384_srv = p384_ca.issue_leaf("localhost", &PKCS_ECDSA_P384_SHA384, false);
+        let p256_srv = p256_ca.issue_leaf("localhost", &PKCS_ECDSA_P256_SHA256, false);
+
+        let enforce = Arc::new(CompiledRuleSet::compile(&p256_blocked_rule_set()).unwrap());
+
+        // Built-in `with_no_chain_check` allows P-384 and rejects P-256.
+        let direct = Arc::new(PolicyServerCertVerifier::with_no_chain_check(Arc::clone(
+            &enforce,
+        )));
+        let direct_client = Arc::new(
+            ClientConfig::builder_with_provider(Arc::clone(&enforce.provider))
+                .with_protocol_versions(enforce.protocol_versions)
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(direct)
+                .with_no_client_auth(),
+        );
+        let p384_server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![p384_srv.cert_der.clone()],
+                    p384_srv.key_der.clone_key(),
+                )
+                .unwrap(),
+        );
+        let p256_server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![p256_srv.cert_der], p256_srv.key_der)
+                .unwrap(),
+        );
+        let (srv, cli) = run_duplex_handshake(
+            Arc::clone(&p384_server_cfg),
+            Arc::clone(&direct_client),
+            "localhost",
+        )
+        .await;
+        assert!(srv.is_ok() && cli.is_ok());
+
+        let (srv, cli) = run_duplex_handshake(p256_server_cfg, direct_client, "localhost").await;
+        assert!(srv.is_err() && cli.is_err());
+
+        // Arbitrary delegate passed to `no_chain_check` still runs its own signature verify.
+        let tls13_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let delegate = Arc::new(CountingDelegate {
+            inner: NoChainCheckVerifier::default(),
+            tls13_calls: Arc::clone(&tls13_calls),
+        });
+        let wrapped = Arc::new(PolicyServerCertVerifier::no_chain_check(delegate, enforce));
+        let wrapped_client = Arc::new(
+            ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(wrapped)
+                .with_no_client_auth(),
+        );
+        let (srv, cli) = run_duplex_handshake(p384_server_cfg, wrapped_client, "localhost").await;
+        assert!(srv.is_ok() && cli.is_ok());
+        assert_eq!(tls13_calls.load(Ordering::Acquire), 1);
     }
 }
