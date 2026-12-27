@@ -6225,7 +6225,7 @@ mod tests {
             );
         }
         let slice = crate::compiler::scope_config(&compile_config(&store), "infra", "gw");
-        let l4 = build_l4_config_from_proto(&slice);
+        let l4 = build_l4_config_from_proto(&slice).unwrap();
         let backend = |sni: &str| match sni_mux_decision_for_port(&l4, Some(sni), 443) {
             MuxDecision::Passthrough { service, .. } => Some(service),
             // No route on the listener, or no TLS listener for the name.

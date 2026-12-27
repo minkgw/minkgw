@@ -56,7 +56,7 @@ pub async fn limit_handshake<T, E: From<std::io::Error>>(
 /// Entry stored per hostname in [`SniCertResolver`].
 /// `None` is an explicit tombstone denying the handshake; `Some(certs)` holds
 /// one or more pre-classified certificates (MIP-0002 §8.2, currently selecting `[0]`).
-pub type SniCertEntry = Option<Vec<(CertKeyInfo, Arc<CertifiedKey>)>>;
+pub type SniCertEntry = Option<Vec<(Option<CertKeyInfo>, Arc<CertifiedKey>)>>;
 
 /// SNI certificate selection for one HTTPS port.
 ///
@@ -111,14 +111,7 @@ impl SniCertResolver {
     ) -> Self {
         let entries = listeners
             .into_iter()
-            .map(|(hostname, cert)| {
-                let entry = cert.and_then(|ck| {
-                    CertKeyInfo::from_chain_der(&ck.cert)
-                        .ok()
-                        .map(|info| vec![(info, ck)])
-                });
-                (hostname, entry)
-            })
+            .map(|(hostname, cert)| (hostname, cert.map(|ck| vec![(None, ck)])))
             .collect();
         Self::new_with_entries(Some(fallback), entries)
     }
@@ -215,26 +208,30 @@ impl ResolvesServerCert for DenyAllCertResolver {
     }
 }
 
-/// Classify a server certificate chain via `x509-parser` (`CertKeyInfo`).
-/// When `enforce` is active, returns `Err` if any certificate in the chain is
-/// blocked; otherwise wraps the signing key in [`PolicySigningKey`].
+/// Classify a server certificate chain via `x509-parser` (`CertKeyInfo`) when
+/// `enforce` is active. Returns `Err` if any certificate in the chain cannot be
+/// classified or is blocked under `enforce`; otherwise wraps the signing key in
+/// [`PolicySigningKey`]. When `enforce` is `None`, skips SPKI classification so
+/// unclassifiable certificates keep working without a policy.
 pub(crate) fn classify_and_wrap_server_key(
     ck: CertifiedKey,
     enforce: Option<&CompiledRuleSet>,
-) -> Result<(CertKeyInfo, Arc<CertifiedKey>), String> {
-    let info = CertKeyInfo::from_chain_der(&ck.cert)?;
-    let wrapped = match enforce {
+) -> Result<(Option<CertKeyInfo>, Arc<CertifiedKey>), String> {
+    match enforce {
         Some(rs) => {
+            let info = CertKeyInfo::from_chain_der(&ck.cert)?;
             if let Some(reason) = info.first_blocked_by(rs) {
                 return Err(format!("blocked by TLS crypto policy: {reason}"));
             }
             let signing_key: Arc<dyn rustls::sign::SigningKey> =
                 Arc::new(PolicySigningKey::new(Arc::clone(&ck.key), rs, None));
-            Arc::new(CertifiedKey::new(ck.cert, signing_key))
+            Ok((
+                Some(info),
+                Arc::new(CertifiedKey::new(ck.cert, signing_key)),
+            ))
         }
-        None => Arc::new(ck),
-    };
-    Ok((info, wrapped))
+        None => Ok((None, Arc::new(ck))),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1130,7 +1127,7 @@ struct PerDialMtls {
 }
 
 /// Cached backend TLS client configuration for a `(namespace, service, port)`.
-pub(crate) struct CachedBackendTlsConfig {
+pub struct CachedBackendTlsConfig {
     config: Arc<rustls::ClientConfig>,
     per_dial_mtls: Option<Arc<PerDialMtls>>,
 }
@@ -1148,7 +1145,7 @@ impl CachedBackendTlsConfig {
     /// `enforce` and a client identity are both active, a fresh per-dial
     /// `client_identity_withheld` flag to inspect immediately after the
     /// handshake before writing any application bytes.
-    pub(crate) fn for_dial(&self) -> (Arc<rustls::ClientConfig>, Option<Arc<AtomicBool>>) {
+    pub fn for_dial(&self) -> (Arc<rustls::ClientConfig>, Option<Arc<AtomicBool>>) {
         match &self.per_dial_mtls {
             None => (Arc::clone(&self.config), None),
             Some(mtls) => {
@@ -1174,32 +1171,7 @@ pub fn build_backend_tls_client_config(
     info: &crate::router::BackendTlsInfo,
     client_identity: Option<&crate::router::ClientIdentity>,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
-    build_backend_tls_client_config_with_policy(info, client_identity, None, None)
-}
-
-/// Build a `rustls::ClientConfig` for originating TLS to a backend governed by
-/// a valid `BackendTLSPolicy` (`info`), optional Gateway backend mTLS
-/// `client_identity`, optional backend `enforce` [`CompiledRuleSet`], and an
-/// optional per-dial `client_identity_withheld` flag.
-pub fn build_backend_tls_client_config_with_policy(
-    info: &crate::router::BackendTlsInfo,
-    client_identity: Option<&crate::router::ClientIdentity>,
-    enforce: Option<&Arc<CompiledRuleSet>>,
-    client_identity_withheld: Option<Arc<AtomicBool>>,
-) -> Result<Arc<rustls::ClientConfig>, String> {
-    let cached = build_backend_tls_client_config_for_policy(info, client_identity, enforce)?;
-    match (&cached.per_dial_mtls, client_identity_withheld) {
-        (Some(mtls), Some(flag)) => {
-            let signing_key: Arc<dyn rustls::sign::SigningKey> =
-                Arc::new(mtls.base_signing_key.with_client_identity_withheld(flag));
-            let ck = Arc::new(CertifiedKey::new(mtls.cert_chain.clone(), signing_key));
-            let mut cfg = mtls.base_config.clone();
-            cfg.client_auth_cert_resolver = Arc::new(StaticClientCertResolver(ck));
-            Ok(Arc::new(cfg))
-        }
-        (Some(mtls), None) => Ok(Arc::new(mtls.base_config.clone())),
-        (None, _) => Ok(cached.config),
-    }
+    build_backend_tls_client_config_for_policy(info, client_identity, None).map(|c| c.config)
 }
 
 /// Build a [`CachedBackendTlsConfig`] for originating TLS to a backend governed
@@ -1216,7 +1188,7 @@ pub fn build_backend_tls_client_config_with_policy(
 ///   [`CachedBackendTlsConfig::for_dial`].
 /// - TLS 1.2 session resumption is disabled (`Tls12Resumption::Disabled`) so
 ///   subsequent dials re-run certificate and client-identity policy checks.
-pub(crate) fn build_backend_tls_client_config_for_policy(
+pub fn build_backend_tls_client_config_for_policy(
     info: &crate::router::BackendTlsInfo,
     client_identity: Option<&crate::router::ClientIdentity>,
     enforce: Option<&Arc<CompiledRuleSet>>,
@@ -3141,5 +3113,439 @@ pub(crate) mod port_config_tests {
                 "{label}: post-flip unchanged enforce policy should resume"
             );
         }
+    }
+
+    /// Generate `(root_ca_pem, leaf_plus_inter_chain_pem, leaf_key_pem)` for a
+    /// P-256 leaf bundled with an `id-RSASSA-PSS` RSA-3072 intermediate CA.
+    /// (The leaf is signed by `root_ca_pem` because `rustls-webpki 0.103` rejects
+    /// `id-RSASSA-PSS` issuer SPKI OIDs during client-side chain verification;
+    /// `CertKeyInfo::from_chain_der` still classifies and enforces `min_rsa_bits`
+    /// on the bundled intermediate.)
+    pub(crate) fn p256_leaf_with_rsassa_pss_3072_intermediate(
+        cn: &str,
+    ) -> (String, String, String) {
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!(
+            "minkgw-pss-inter-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let status = Command::new("openssl")
+                .args(args)
+                .status()
+                .expect("openssl is installed");
+            assert!(status.success(), "openssl failed for {args:?}");
+        };
+
+        let root_key = dir.join("root.key");
+        let root_crt = dir.join("root.crt");
+        let inter_key = dir.join("inter.key");
+        let inter_csr = dir.join("inter.csr");
+        let inter_crt = dir.join("inter.crt");
+        let inter_ext = dir.join("inter.ext");
+        let leaf_key = dir.join("leaf.key");
+        let leaf_csr = dir.join("leaf.csr");
+        let leaf_crt = dir.join("leaf.crt");
+        let leaf_ext = dir.join("leaf.ext");
+
+        std::fs::write(
+            &inter_ext,
+            "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &leaf_ext,
+            format!(
+                "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:{cn}\n"
+            ),
+        )
+        .unwrap();
+
+        run(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-384",
+            "-keyout",
+            root_key.to_str().unwrap(),
+            "-out",
+            root_crt.to_str().unwrap(),
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=Test P-384 Root",
+        ]);
+        run(&[
+            "genpkey",
+            "-algorithm",
+            "RSA-PSS",
+            "-pkeyopt",
+            "rsa_keygen_bits:3072",
+            "-out",
+            inter_key.to_str().unwrap(),
+        ]);
+        run(&[
+            "req",
+            "-new",
+            "-key",
+            inter_key.to_str().unwrap(),
+            "-out",
+            inter_csr.to_str().unwrap(),
+            "-subj",
+            "/CN=Test RSASSA-PSS 3072 Intermediate",
+        ]);
+        run(&[
+            "x509",
+            "-req",
+            "-in",
+            inter_csr.to_str().unwrap(),
+            "-CA",
+            root_crt.to_str().unwrap(),
+            "-CAkey",
+            root_key.to_str().unwrap(),
+            "-CAcreateserial",
+            "-out",
+            inter_crt.to_str().unwrap(),
+            "-days",
+            "1",
+            "-extfile",
+            inter_ext.to_str().unwrap(),
+        ]);
+        run(&[
+            "genpkey",
+            "-algorithm",
+            "EC",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-out",
+            leaf_key.to_str().unwrap(),
+        ]);
+        run(&[
+            "req",
+            "-new",
+            "-key",
+            leaf_key.to_str().unwrap(),
+            "-out",
+            leaf_csr.to_str().unwrap(),
+            "-subj",
+            &format!("/CN={cn}"),
+        ]);
+        run(&[
+            "x509",
+            "-req",
+            "-in",
+            leaf_csr.to_str().unwrap(),
+            "-CA",
+            root_crt.to_str().unwrap(),
+            "-CAkey",
+            root_key.to_str().unwrap(),
+            "-CAcreateserial",
+            "-out",
+            leaf_crt.to_str().unwrap(),
+            "-days",
+            "1",
+            "-extfile",
+            leaf_ext.to_str().unwrap(),
+        ]);
+
+        let root_pem = std::fs::read_to_string(&root_crt).unwrap();
+        let inter_pem = std::fs::read_to_string(&inter_crt).unwrap();
+        let leaf_pem = std::fs::read_to_string(&leaf_crt).unwrap();
+        let leaf_key_pem = std::fs::read_to_string(&leaf_key).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Sanity: the intermediate SPKI really uses id-RSASSA-PSS (RSA-3072).
+        let algs = minkgw_types::spki::inspect_pem_certificates(&inter_pem).unwrap();
+        assert_eq!(algs, vec![minkgw_types::spki::CertKeyAlgorithm::Rsa(3072)]);
+
+        (root_pem, format!("{leaf_pem}{inter_pem}"), leaf_key_pem)
+    }
+
+    /// Generate `(root_ca_pem, leaf_plus_unclassifiable_inter_pem, leaf_key_pem)`
+    /// where the leaf is signed directly by `root_ca_pem` and the bundled extra
+    /// intermediate is valid X.509 DER (accepted by `load_certified_key_from_pem`)
+    /// with an `id-ecPublicKey` SPKI missing a named curve OID (rejected by
+    /// `CertKeyInfo::from_chain_der`).
+    pub(crate) fn p256_leaf_with_unclassifiable_intermediate(cn: &str) -> (String, String, String) {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair,
+        };
+        let mut root_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        root_params
+            .distinguished_name
+            .push(DnType::CommonName, "P-256 Root CA");
+        let root_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let root_cert = root_params.self_signed(&root_key).unwrap();
+        let root_issuer = Issuer::new(root_params, root_key);
+
+        let mut leaf_params = CertificateParams::new(vec![cn.to_string()]).unwrap();
+        leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &root_issuer).unwrap();
+
+        // Build a minimal, valid-DER X.509 v1 certificate whose SPKI uses
+        // id-ecPublicKey (1.2.840.10045.2.1) with NULL instead of a named curve OID.
+        fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            let len = content.len();
+            if len < 0x80 {
+                out.push(len as u8);
+            } else if len <= 0xff {
+                out.push(0x81);
+                out.push(len as u8);
+            } else {
+                let [hi, lo] = (len as u16).to_be_bytes();
+                out.push(0x82);
+                out.push(hi);
+                out.push(lo);
+            }
+            out.extend_from_slice(content);
+            out
+        }
+        let alg_ecdsa_sha256 = der_tlv(
+            0x30,
+            &der_tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]),
+        );
+        let name = der_tlv(
+            0x30,
+            &der_tlv(
+                0x31,
+                &der_tlv(
+                    0x30,
+                    &[
+                        der_tlv(0x06, &[0x55, 0x04, 0x03]),
+                        der_tlv(0x0c, b"Unclassifiable Inter"),
+                    ]
+                    .concat(),
+                ),
+            ),
+        );
+        let validity = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x17, b"250101000000Z"),
+                der_tlv(0x17, b"350101000000Z"),
+            ]
+            .concat(),
+        );
+        // id-ecPublicKey with omitted parameters -> classify_parsed_spki rejects.
+        let bad_spki = der_tlv(
+            0x30,
+            &[
+                der_tlv(
+                    0x30,
+                    &der_tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]),
+                ),
+                der_tlv(0x03, &[0x00, 0x04]),
+            ]
+            .concat(),
+        );
+        let tbs = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x02, &[0x01]),
+                alg_ecdsa_sha256.clone(),
+                name.clone(),
+                validity,
+                name,
+                bad_spki,
+            ]
+            .concat(),
+        );
+        let inter_der = der_tlv(
+            0x30,
+            &[tbs, alg_ecdsa_sha256, der_tlv(0x03, &[0x00, 0x00])].concat(),
+        );
+        let b64 = {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in inter_der.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+                let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+                out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    TABLE[((n >> 6) & 0x3f) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    TABLE[(n & 0x3f) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        };
+        let wrapped_inter =
+            format!("-----BEGIN CERTIFICATE-----\n{b64}\n-----END CERTIFICATE-----\n");
+        let chain = format!("{}{}", leaf_cert.pem(), wrapped_inter);
+        // Must still be accepted by load_certified_key_from_pem while failing CertKeyInfo.
+        let ck = load_certified_key_from_pem(&chain, &leaf_key.serialize_pem())
+            .expect("load_certified_key_from_pem accepts valid-DER unclassifiable intermediate");
+        let err = CertKeyInfo::from_chain_der(&ck.cert)
+            .expect_err("CertKeyInfo must fail on EC SPKI missing named curve OID");
+        assert!(err.contains("missing named curve OID"), "{err}");
+        (root_cert.pem(), chain, leaf_key.serialize_pem())
+    }
+
+    #[test]
+    fn https_rsassa_pss_3072_intermediate_enforced_by_min_rsa_bits() {
+        let (root_ca, chain_pem, key_pem) =
+            p256_leaf_with_rsassa_pss_3072_intermediate("localhost");
+        let table = PortServerConfigs::with_bootstrap_cert().unwrap();
+
+        let cases = [
+            ("no policy", None, true),
+            (
+                "enforce min_rsa_bits 3072",
+                Some(compiled_policy(
+                    Some(minkgw_types::TlsCryptoRuleSet {
+                        min_tls_version: "TLS1_2".to_string(),
+                        min_rsa_bits: 3072,
+                        ..Default::default()
+                    }),
+                    None,
+                    "rsa3072",
+                    "none",
+                )),
+                true,
+            ),
+            (
+                "enforce min_rsa_bits 4096",
+                Some(compiled_policy(
+                    Some(minkgw_types::TlsCryptoRuleSet {
+                        min_tls_version: "TLS1_2".to_string(),
+                        min_rsa_bits: 4096,
+                        ..Default::default()
+                    }),
+                    None,
+                    "rsa4096",
+                    "none",
+                )),
+                false,
+            ),
+        ];
+
+        for (label, policy, expect_ok) in cases {
+            table
+                .install(BTreeMap::from([(
+                    443,
+                    PortTls {
+                        tls_policy: policy,
+                        ..port_tls(Some((&chain_pem, &key_pem)), None)
+                    },
+                )]))
+                .unwrap();
+            let cfg = table.config_for_port(443).unwrap();
+            let res = handshake(cfg, &root_ca, None);
+            assert_eq!(res.is_ok(), expect_ok, "{label}: {res:?}");
+        }
+    }
+
+    #[test]
+    fn https_unclassifiable_intermediate_served_without_policy_and_denied_under_enforce() {
+        let (root_ca, chain_pem, key_pem) = p256_leaf_with_unclassifiable_intermediate("localhost");
+        let table = PortServerConfigs::with_bootstrap_cert().unwrap();
+
+        // No policy: serves cleanly even though CertKeyInfo fails on the intermediate.
+        table
+            .install(BTreeMap::from([(
+                443,
+                port_tls(Some((&chain_pem, &key_pem)), None),
+            )]))
+            .unwrap();
+        let cfg_none = table.config_for_port(443).unwrap();
+        assert_eq!(
+            handshake(cfg_none, &root_ca, None),
+            Ok(false),
+            "no-policy HTTPS listener must serve unclassifiable intermediate"
+        );
+
+        // Even permissive enforce policy fails closed on unclassifiable intermediate.
+        let permissive = compiled_policy(
+            Some(minkgw_types::TlsCryptoRuleSet {
+                min_tls_version: "TLS1_2".to_string(),
+                ..Default::default()
+            }),
+            None,
+            "perm",
+            "none",
+        );
+        table
+            .install(BTreeMap::from([(
+                443,
+                PortTls {
+                    tls_policy: Some(permissive),
+                    ..port_tls(Some((&chain_pem, &key_pem)), None)
+                },
+            )]))
+            .unwrap();
+        let cfg_enf = table.config_for_port(443).unwrap();
+        assert!(
+            handshake(cfg_enf, &root_ca, None).is_err(),
+            "enforce HTTPS listener must deny unclassifiable intermediate"
+        );
+    }
+
+    #[test]
+    fn backend_tls_for_dial_returns_withheld_flag_only_under_enforced_mtls() {
+        let (ca_pem, _) = generate_self_signed_cert().unwrap();
+        let (client_cert_pem, client_key_pem) = generate_self_signed_cert().unwrap();
+        let pem_to_der = |pem: &str| -> Vec<Vec<u8>> {
+            CertificateDer::pem_slice_iter(pem.as_bytes())
+                .map(|r| r.unwrap().to_vec())
+                .collect()
+        };
+        let info = crate::router::BackendTlsInfo {
+            ca_certs_der: Arc::new(pem_to_der(&ca_pem)),
+            hostname: Arc::from("backend.example.com"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        };
+        let key = PrivateKeyDer::from_pem_slice(client_key_pem.as_bytes()).unwrap();
+        let identity = crate::router::ClientIdentity::new(
+            pem_to_der(&client_cert_pem),
+            key.secret_der().to_vec(),
+        );
+        let enforce = Arc::new(
+            CompiledRuleSet::compile(&minkgw_types::TlsCryptoRuleSet {
+                min_tls_version: "TLS1_2".to_string(),
+                blocked_key_algorithms: vec!["P-256".to_string()],
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+
+        let no_policy =
+            build_backend_tls_client_config_for_policy(&info, Some(&identity), None).unwrap();
+        assert!(no_policy.for_dial().1.is_none());
+
+        let enforced_no_mtls =
+            build_backend_tls_client_config_for_policy(&info, None, Some(&enforce)).unwrap();
+        assert!(enforced_no_mtls.for_dial().1.is_none());
+
+        let enforced_mtls =
+            build_backend_tls_client_config_for_policy(&info, Some(&identity), Some(&enforce))
+                .unwrap();
+        let (_, flag1) = enforced_mtls.for_dial();
+        let (_, flag2) = enforced_mtls.for_dial();
+        let flag1 = flag1.expect("for_dial must return withheld flag under enforced mTLS");
+        let flag2 = flag2.expect("for_dial must return fresh withheld flag per dial");
+        assert!(
+            !Arc::ptr_eq(&flag1, &flag2),
+            "each for_dial call must allocate an isolated withheld flag"
+        );
     }
 }

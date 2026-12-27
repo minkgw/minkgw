@@ -1327,7 +1327,7 @@ pub fn build_backend_client_cert_from_proto(
     }
     if entry.cert_blocked {
         warn!(
-            "Gateway {}/{}: backend client certificate is blocked by TLS crypto policy (cert_blocked=true); outbound TLS dials will fail closed",
+            "Gateway {}/{}: backend client certificate is blocked by TLS crypto policy (cert_blocked=true); omitting client identity (TLSRoute upstream dials will fail closed)",
             gateway.0, gateway.1
         );
         return None;
@@ -1368,7 +1368,9 @@ pub fn parse_client_cert_key(cert_pem: &str, key_pem: &str) -> Result<ClientIden
 /// SNI scoping. Each listener gets its own route table so the SNI mux can
 /// find the most specific matching listener and route within it.
 /// Supports both Passthrough and Terminate TLS modes.
-pub fn build_l4_config_from_proto(config: &minkgw_types::CompiledConfig) -> L4Config {
+pub fn build_l4_config_from_proto(
+    config: &minkgw_types::CompiledConfig,
+) -> Result<L4Config, String> {
     let namespaced_lbs = build_namespaced_lb_map_from_proto(&config.backends);
     build_l4_config_from_proto_with_reuse(config, namespaced_lbs, &L4Config::default())
 }
@@ -1381,12 +1383,14 @@ pub fn build_l4_config_from_proto_with_reuse(
     config: &minkgw_types::CompiledConfig,
     namespaced_lbs: HashMap<crate::router::NamespacedBackendKey, Arc<Pool>>,
     previous: &L4Config,
-) -> L4Config {
-    let policies = compile_gateway_tls_policies(config).unwrap_or_else(|e| {
-        warn!("failed to compile Gateway TLS crypto policies for L4 config: {e}");
-        HashMap::new()
-    });
-    build_l4_config_from_proto_with_reuse_and_policies(config, namespaced_lbs, previous, &policies)
+) -> Result<L4Config, String> {
+    let policies = compile_gateway_tls_policies(config)?;
+    Ok(build_l4_config_from_proto_with_reuse_and_policies(
+        config,
+        namespaced_lbs,
+        previous,
+        &policies,
+    ))
 }
 
 /// Like [`build_l4_config_from_proto_with_reuse`], using pre-compiled
@@ -1462,18 +1466,18 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies(
                         "listener '{}' on port {listener_port}: denying TLS connections (access_denied): its certificate is blocked",
                         tls_route.listener_name
                     );
+                    entry.cert_blocked = true;
+                    entry.cert = None;
+                    entry.terminate_config_key = None;
+                    entry.terminate_server_config = build_deny_all_server_config(enforce)
+                        .inspect_err(|e| {
+                            warn!(
+                                "listener '{}' on port {listener_port}: failed to build deny-all ServerConfig: {e}",
+                                tls_route.listener_name
+                            );
+                        })
+                        .ok();
                 }
-                entry.cert_blocked = true;
-                entry.cert = None;
-                entry.terminate_config_key = None;
-                entry.terminate_server_config = build_deny_all_server_config(enforce)
-                    .inspect_err(|e| {
-                        warn!(
-                            "listener '{}' on port {listener_port}: failed to build deny-all ServerConfig: {e}",
-                            tls_route.listener_name
-                        );
-                    })
-                    .ok();
             } else if !entry.cert_blocked
                 && entry.cert.is_none()
                 && !tls_route.cert_pem.is_empty()
@@ -6592,7 +6596,7 @@ mod tests {
             ..Default::default()
         };
 
-        let l4 = build_l4_config_from_proto(&config);
+        let l4 = build_l4_config_from_proto(&config).unwrap();
 
         // Should have 2 TLS listeners
         assert_eq!(
@@ -7954,7 +7958,8 @@ mod tests {
                     ..Default::default()
                 }],
                 ..Default::default()
-            });
+            })
+            .unwrap();
             (l4, pair_loads() - before)
         };
 
@@ -8505,14 +8510,39 @@ mod tests {
         assert!(parse_client_cert_key(&cert_pem, "garbage").is_err());
     }
 
+    static GATEWAY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct GatewayEnvGuard<'a> {
+        _lock: std::sync::MutexGuard<'a, ()>,
+    }
+
+    impl<'a> GatewayEnvGuard<'a> {
+        fn set(namespace: &str, name: &str) -> Self {
+            let lock = GATEWAY_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            unsafe {
+                std::env::set_var("GATEWAY_NAMESPACE", namespace);
+                std::env::set_var("GATEWAY_NAME", name);
+            }
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for GatewayEnvGuard<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::remove_var("GATEWAY_NAMESPACE");
+                std::env::remove_var("GATEWAY_NAME");
+            }
+        }
+    }
+
     #[test]
     fn test_apply_config_populates_backend_client_cert_snapshot() {
         let (cert_pem, key_pem) = crate::tls::generate_self_signed_cert().unwrap();
         // apply_config resolves the Gateway from the environment.
-        unsafe {
-            std::env::set_var("GATEWAY_NAMESPACE", "ns");
-            std::env::set_var("GATEWAY_NAME", "gw");
-        }
+        let _env = GatewayEnvGuard::set("ns", "gw");
         let state = empty_proxy_state();
         let config = CompiledConfig {
             schema_version: "1.0.0".to_string(),
@@ -8528,11 +8558,164 @@ mod tests {
             ..Default::default()
         };
         apply_config(config, &state).unwrap();
-        unsafe {
-            std::env::remove_var("GATEWAY_NAMESPACE");
-            std::env::remove_var("GATEWAY_NAME");
-        }
         assert!(state.snapshot.load().backend_client_cert.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_apply_config_wires_tls_policy_and_backend_cert_blocked() {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair,
+        };
+        let mint = |alg: &'static rcgen::SignatureAlgorithm| {
+            let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            ca_params
+                .distinguished_name
+                .push(DnType::CommonName, "Test CA");
+            let ca_key = KeyPair::generate_for(alg).unwrap();
+            let ca_pem = ca_params.self_signed(&ca_key).unwrap().pem();
+            let issuer = Issuer::new(ca_params, ca_key);
+
+            let mut leaf = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+            let leaf_key = KeyPair::generate_for(alg).unwrap();
+            let leaf_pem = leaf.signed_by(&leaf_key, &issuer).unwrap().pem();
+            (ca_pem, leaf_pem, leaf_key.serialize_pem())
+        };
+
+        let (p256_ca, p256_cert, p256_key) = mint(&rcgen::PKCS_ECDSA_P256_SHA256);
+        let (p384_ca, p384_cert, p384_key) = mint(&rcgen::PKCS_ECDSA_P384_SHA384);
+        let (client_cert_pem, client_key_pem) = crate::tls::generate_self_signed_cert().unwrap();
+
+        let _env = GatewayEnvGuard::set("ns", "gw");
+        let state = empty_proxy_state();
+        let make_config = |cert_pem: &str, key_pem: &str| CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            version: 1,
+            listeners: vec![Listener {
+                name: "https".to_string(),
+                port: 443,
+                protocol: "HTTPS".to_string(),
+                gateway_namespace: "ns".to_string(),
+                gateway_name: "gw".to_string(),
+                tls_cert_ref: Some(TlsCertRef {
+                    cert_pem: cert_pem.to_string(),
+                    key_pem: key_pem.to_string(),
+                }),
+                tls_cert_blocked: false,
+                ..Default::default()
+            }],
+            gateway_tls_crypto_policies: vec![minkgw_types::GatewayTlsCryptoPolicy {
+                gateway_namespace: "ns".to_string(),
+                gateway_name: "gw".to_string(),
+                enforce: Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: minkgw_types::TLS1_2.to_string(),
+                    blocked_key_algorithms: vec!["P-256".to_string()],
+                    ..Default::default()
+                }),
+                enforce_policy_digest: "deadbeef12345678".to_string(),
+                audit_policy_digest: minkgw_types::DIGEST_NONE.to_string(),
+                ..Default::default()
+            }],
+            gateway_backend_tls: vec![minkgw_types::GatewayBackendTls {
+                gateway_namespace: "ns".to_string(),
+                gateway_name: "gw".to_string(),
+                cert_pem: client_cert_pem.clone(),
+                key_pem: client_key_pem.clone(),
+                cert_blocked: true,
+            }],
+            ..Default::default()
+        };
+
+        let duplex_tls = |server_cfg: Arc<rustls::ServerConfig>, ca_pem: String| async move {
+            let mut roots = rustls::RootCertStore::empty();
+            for c in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+                roots.add(c.unwrap()).unwrap();
+            }
+            let client_cfg = Arc::new(
+                rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            );
+            let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_cfg);
+            let connector = tokio_rustls::TlsConnector::from(client_cfg);
+            let name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+            let server_task = tokio::spawn(async move { acceptor.accept(server_io).await });
+            let client_res = connector.connect(name, client_io).await;
+            let server_res = server_task.await.unwrap();
+            (server_res.is_ok(), client_res.is_ok())
+        };
+
+        // 1. P-256 HTTPS listener is denied under enforce blocking P-256.
+        apply_config(make_config(&p256_cert, &p256_key), &state).unwrap();
+        let sc_p256 = state.frontend_tls.config_for_port(443).unwrap();
+        let (srv_ok, cli_ok) = duplex_tls(sc_p256, p256_ca).await;
+        assert!(!srv_ok && !cli_ok, "P-256 listener must fail handshake");
+
+        // Verify L4 and snapshot wiring.
+        let l4 = state.l4_config.load();
+        assert!(l4.client_cert_blocked);
+        assert!(l4.client_identity.is_none());
+        let policy = l4.tls_policy.as_ref().expect("l4.tls_policy must be set");
+        assert_eq!(policy.enforce_digest, "deadbeef12345678");
+        assert!(policy.enforce_frontend.is_some());
+        assert!(policy.enforce_backend.is_some());
+        assert!(state.snapshot.load().backend_client_cert.is_none());
+
+        // 2. Follow-up config with P-384 HTTPS listener succeeds over real TLS.
+        apply_config(make_config(&p384_cert, &p384_key), &state).unwrap();
+        let sc_p384 = state.frontend_tls.config_for_port(443).unwrap();
+        let (srv_ok, cli_ok) = duplex_tls(sc_p384, p384_ca).await;
+        assert!(srv_ok && cli_ok, "P-384 listener must succeed handshake");
+    }
+
+    #[test]
+    fn test_build_l4_config_propagates_policy_compilation_error() {
+        let (cert_pem, key_pem) = crate::tls::generate_self_signed_cert().unwrap();
+        let config = CompiledConfig {
+            tls_passthrough_routes: vec![TlsPassthroughRoute {
+                sni_hostnames: vec!["term.example.com".to_string()],
+                backend_namespace: "app".to_string(),
+                backend_service: "svc".to_string(),
+                backend_port: 8443,
+                listener_name: "tls-term".to_string(),
+                listener_hostname: "term.example.com".to_string(),
+                tls_mode: "Terminate".to_string(),
+                cert_pem,
+                key_pem,
+                listener_port: 8443,
+                gateway_namespace: "ns".to_string(),
+                gateway_name: "gw".to_string(),
+                ..Default::default()
+            }],
+            gateway_tls_crypto_policies: vec![minkgw_types::GatewayTlsCryptoPolicy {
+                gateway_namespace: "ns".to_string(),
+                gateway_name: "gw".to_string(),
+                enforce: Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: minkgw_types::TLS1_2.to_string(),
+                    blocked_key_algorithms: vec!["P-256".to_string()],
+                    ..Default::default()
+                }),
+                enforce_policy_digest: String::new(), // invalid: missing digest
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err1 = build_l4_config_from_proto(&config)
+            .expect_err("build_l4_config_from_proto must propagate policy error");
+        assert!(err1.contains("missing enforce_policy_digest"), "{err1}");
+
+        let err2 = build_l4_config_from_proto_with_reuse(
+            &config,
+            HashMap::new(),
+            &crate::l4_proxy::L4Config::default(),
+        )
+        .expect_err("build_l4_config_from_proto_with_reuse must propagate policy error");
+        assert!(err2.contains("missing enforce_policy_digest"), "{err2}");
     }
 
     #[test]
@@ -8788,7 +8971,7 @@ mod tests {
             backends,
             ..Default::default()
         };
-        let l4 = build_l4_config_from_proto(&cfg);
+        let l4 = build_l4_config_from_proto(&cfg).unwrap();
         let target = crate::l4_proxy::TlsBackendTarget::new("ipv6-ns", "tls-backend", 443);
         let selected = l4
             .namespaced_lbs
@@ -8952,7 +9135,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let l4_exact = build_l4_config_from_proto(&cfg_exact);
+        let l4_exact = build_l4_config_from_proto(&cfg_exact).unwrap();
         match sni_mux_decision(&l4_exact, Some("abc.example.com")) {
             MuxDecision::Passthrough { service, .. } => {
                 assert_eq!(service, "tls-backend-newer-exact");
@@ -8993,7 +9176,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let l4_wc = build_l4_config_from_proto(&cfg_wc);
+        let l4_wc = build_l4_config_from_proto(&cfg_wc).unwrap();
         match sni_mux_decision(&l4_wc, Some("abc.example.com")) {
             MuxDecision::Passthrough { service, .. } => {
                 assert_eq!(service, "tls-backend-more-specific");
@@ -9033,7 +9216,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let l4_tie = build_l4_config_from_proto(&cfg_tie);
+        let l4_tie = build_l4_config_from_proto(&cfg_tie).unwrap();
         match sni_mux_decision(&l4_tie, Some("abc.example.com")) {
             MuxDecision::Passthrough { service, .. } => {
                 assert_eq!(service, "tls-oldest");
@@ -9114,7 +9297,7 @@ mod tests {
             ..Default::default()
         };
 
-        let l4 = build_l4_config_from_proto(&config);
+        let l4 = build_l4_config_from_proto(&config).unwrap();
 
         match sni_mux_decision_for_port(&l4, Some("abc.example.com"), 443) {
             MuxDecision::Passthrough { service, .. } => assert_eq!(service, "svc-443-wild"),

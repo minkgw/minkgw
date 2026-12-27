@@ -3920,7 +3920,7 @@ mod tests {
             ..Default::default()
         };
 
-        let cfg = build_l4_config_from_proto(&compiled);
+        let cfg = build_l4_config_from_proto(&compiled).unwrap();
 
         // Route A hits ns-a/backend:8443 verified against CA-A + svc-a.internal.
         let (front_a, task_a) = spawn_l4_front(cfg.clone()).await;
@@ -4115,7 +4115,8 @@ mod tests {
             &make_compiled("10.0.0.1", vec![]),
             HashMap::new(),
             &L4Config::default(),
-        );
+        )
+        .unwrap();
         let sc1 = cfg1.tls_listeners[0]
             .terminate_server_config
             .clone()
@@ -4126,7 +4127,8 @@ mod tests {
             &make_compiled("10.0.0.2", vec![]),
             HashMap::new(),
             &cfg1,
-        );
+        )
+        .unwrap();
         let sc2 = cfg2.tls_listeners[0]
             .terminate_server_config
             .clone()
@@ -4153,7 +4155,8 @@ mod tests {
             &make_compiled("10.0.0.2", vec![enf.clone()]),
             HashMap::new(),
             &cfg2,
-        );
+        )
+        .unwrap();
         let sc3 = cfg3.tls_listeners[0]
             .terminate_server_config
             .clone()
@@ -4167,7 +4170,8 @@ mod tests {
             &make_compiled("10.0.0.3", vec![enf]),
             HashMap::new(),
             &cfg3,
-        );
+        )
+        .unwrap();
         let sc4 = cfg4.tls_listeners[0]
             .terminate_server_config
             .clone()
@@ -4215,11 +4219,32 @@ mod tests {
         let malformed_cfg = build_l4_config_from_proto(&CompiledConfig {
             tls_passthrough_routes: vec![malformed_route],
             ..Default::default()
-        });
+        })
+        .unwrap();
         let ml = &malformed_cfg.tls_listeners[0];
         assert!(!ml.cert_blocked);
         assert!(ml.cert.is_none());
         assert!(ml.terminate_server_config.is_none());
+
+        // Two blocked routes sharing one Terminate listener retain both routes
+        // and build a single deny-all tombstone ServerConfig.
+        let blocked_route_2 = TlsPassthroughRoute {
+            sni_hostnames: vec!["other.blocked.example.com".into()],
+            backend_service: "svc-2".into(),
+            ..blocked_route.clone()
+        };
+        let multi_blocked = build_l4_config_from_proto(&CompiledConfig {
+            tls_passthrough_routes: vec![blocked_route.clone(), blocked_route_2],
+            ..Default::default()
+        })
+        .unwrap();
+        let mbl = &multi_blocked.tls_listeners[0];
+        assert!(mbl.cert_blocked);
+        assert!(mbl.cert.is_none());
+        assert!(mbl.terminate_server_config.is_some());
+        assert_eq!(mbl.routes.len(), 2);
+        assert_eq!(mbl.routes["blocked.example.com"].service, "svc");
+        assert_eq!(mbl.routes["other.blocked.example.com"].service, "svc-2");
 
         // Blocked tombstone wins in BOTH orders against a healthy route on the same listener
         for routes in [
@@ -4229,7 +4254,8 @@ mod tests {
             let blocked_cfg = build_l4_config_from_proto(&CompiledConfig {
                 tls_passthrough_routes: routes,
                 ..Default::default()
-            });
+            })
+            .unwrap();
             let bl = &blocked_cfg.tls_listeners[0];
             assert!(bl.cert_blocked, "tombstone flag must be set");
             assert!(bl.cert.is_none());
@@ -4317,7 +4343,8 @@ mod tests {
                 "none",
             )],
             ..Default::default()
-        });
+        })
+        .unwrap();
         let l = &cfg.tls_listeners[0];
         assert!(l.cert_blocked);
         assert!(l.cert.is_none());
@@ -4678,5 +4705,191 @@ mod tests {
             0,
             "zero application bytes may reach backend when client identity is withheld"
         );
+    }
+
+    #[tokio::test]
+    async fn tls_route_terminate_rsassa_pss_3072_intermediate_and_unclassifiable_intermediate() {
+        use crate::config_receiver::build_l4_config_from_proto;
+        use crate::tls::port_config_tests::{
+            p256_leaf_with_rsassa_pss_3072_intermediate, p256_leaf_with_unclassifiable_intermediate,
+        };
+        use minkgw_types::{CompiledConfig, TlsPassthroughRoute};
+        use rustls_pki_types::pem::PemObject;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let run_case = |cn: &str,
+                        root_ca: &str,
+                        chain_pem: &str,
+                        key_pem: &str,
+                        policies: Vec<minkgw_types::GatewayTlsCryptoPolicy>,
+                        expect_ok: bool,
+                        label: &str| {
+            let root_ca = root_ca.to_string();
+            let chain_pem = chain_pem.to_string();
+            let key_pem = key_pem.to_string();
+            let cn = cn.to_string();
+            let label = label.to_string();
+            async move {
+                let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let backend_addr = backend_listener.local_addr().unwrap();
+                let be_task = tokio::spawn(async move {
+                    if expect_ok {
+                        let (mut sock, _) = backend_listener.accept().await.unwrap();
+                        let mut buf = [0u8; 4];
+                        sock.read_exact(&mut buf).await.unwrap();
+                        sock.write_all(b"ok").await.unwrap();
+                        let _ = sock.shutdown().await;
+                    }
+                });
+
+                let mut cfg = build_l4_config_from_proto(&CompiledConfig {
+                    tls_passthrough_routes: vec![TlsPassthroughRoute {
+                        sni_hostnames: vec![cn.clone()],
+                        backend_namespace: "app".into(),
+                        backend_service: "svc".into(),
+                        backend_port: 8443,
+                        listener_name: "tls-term".into(),
+                        listener_hostname: cn.clone(),
+                        tls_mode: "Terminate".into(),
+                        cert_pem: chain_pem,
+                        key_pem,
+                        listener_port: 0,
+                        gateway_namespace: "infra".into(),
+                        gateway_name: "gw".into(),
+                        ..Default::default()
+                    }],
+                    gateway_tls_crypto_policies: policies,
+                    ..Default::default()
+                })
+                .unwrap();
+                cfg.namespaced_lbs.insert(
+                    (Arc::from("app"), Arc::from("svc"), 8443),
+                    Arc::new(crate::pool::Pool::new([backend_addr])),
+                );
+                let (front_addr, front_task) = spawn_l4_front(cfg).await;
+
+                let mut roots = rustls::RootCertStore::empty();
+                for c in rustls_pki_types::CertificateDer::pem_slice_iter(root_ca.as_bytes()) {
+                    roots.add(c.unwrap()).unwrap();
+                }
+                let client_cfg = Arc::new(
+                    rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+                        .with_safe_default_protocol_versions()
+                        .unwrap()
+                        .with_root_certificates(roots)
+                        .with_no_client_auth(),
+                );
+                let tcp = tokio::net::TcpStream::connect(front_addr).await.unwrap();
+                let name = rustls_pki_types::ServerName::try_from(cn).unwrap();
+                let handshake = tokio_rustls::TlsConnector::from(client_cfg)
+                    .connect(name, tcp)
+                    .await;
+                if expect_ok {
+                    let mut tls = handshake.unwrap_or_else(|e| panic!("{label}: {e}"));
+                    tls.write_all(b"ping").await.unwrap();
+                    tls.flush().await.unwrap();
+                    let mut reply = Vec::new();
+                    tls.read_to_end(&mut reply).await.unwrap();
+                    drop(tls);
+                    assert_eq!(reply, b"ok", "{label}");
+                    front_task.await.unwrap().unwrap();
+                } else {
+                    assert!(handshake.is_err(), "{label}: expected handshake denial");
+                    drop(handshake);
+                    let _ = front_task.await;
+                }
+                be_task.abort();
+            }
+        };
+
+        // 1. RSASSA-PSS 3072 intermediate
+        let (pss_ca, pss_chain, pss_key) =
+            p256_leaf_with_rsassa_pss_3072_intermediate("pss.example.com");
+        run_case(
+            "pss.example.com",
+            &pss_ca,
+            &pss_chain,
+            &pss_key,
+            vec![],
+            true,
+            "RSASSA-PSS 3072 no policy",
+        )
+        .await;
+        run_case(
+            "pss.example.com",
+            &pss_ca,
+            &pss_chain,
+            &pss_key,
+            vec![policy_proto(
+                "infra",
+                "gw",
+                Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: "TLS1_2".into(),
+                    min_rsa_bits: 3072,
+                    ..Default::default()
+                }),
+                None,
+                "rsa3072",
+                "none",
+            )],
+            true,
+            "RSASSA-PSS 3072 min_rsa_bits 3072",
+        )
+        .await;
+        run_case(
+            "pss.example.com",
+            &pss_ca,
+            &pss_chain,
+            &pss_key,
+            vec![policy_proto(
+                "infra",
+                "gw",
+                Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: "TLS1_2".into(),
+                    min_rsa_bits: 4096,
+                    ..Default::default()
+                }),
+                None,
+                "rsa4096",
+                "none",
+            )],
+            false,
+            "RSASSA-PSS 3072 min_rsa_bits 4096",
+        )
+        .await;
+
+        // 2. Unclassifiable trailing-byte intermediate
+        let (bad_ca, bad_chain, bad_key) =
+            p256_leaf_with_unclassifiable_intermediate("unclass.example.com");
+        run_case(
+            "unclass.example.com",
+            &bad_ca,
+            &bad_chain,
+            &bad_key,
+            vec![],
+            true,
+            "unclassifiable intermediate no policy",
+        )
+        .await;
+        run_case(
+            "unclass.example.com",
+            &bad_ca,
+            &bad_chain,
+            &bad_key,
+            vec![policy_proto(
+                "infra",
+                "gw",
+                Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: "TLS1_2".into(),
+                    ..Default::default()
+                }),
+                None,
+                "perm",
+                "none",
+            )],
+            false,
+            "unclassifiable intermediate permissive enforce",
+        )
+        .await;
     }
 }

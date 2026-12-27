@@ -10002,7 +10002,7 @@ mod tests {
             };
             let observe = || {
                 let slice = scope_config(&compile_config(&store), "infra", "gw");
-                let l4 = build_l4_config_from_proto(&slice);
+                let l4 = build_l4_config_from_proto(&slice).unwrap();
                 let decide =
                     |host, port| format!("{:?}", sni_mux_decision_for_port(&l4, Some(host), port));
                 let decisions = [
@@ -10089,7 +10089,7 @@ mod tests {
             };
             let served = || {
                 let slice = scope_config(&compile_config(&store), "infra", "gw");
-                let l4 = build_l4_config_from_proto(&slice);
+                let l4 = build_l4_config_from_proto(&slice).unwrap();
                 match sni_mux_decision_for_port(&l4, Some("app.example.com"), 443) {
                     MuxDecision::Passthrough { service, .. } => Some(service),
                     _ => None,
