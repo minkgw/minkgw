@@ -182,6 +182,7 @@ mod tests {
         looks: u32,
         /// How many handoffs find a newer version of the class.
         conflicts: u32,
+        handoffs: u32,
     }
 
     impl Api {
@@ -216,9 +217,10 @@ mod tests {
                 }
                 _ => {
                     let class = self.class.as_mut().unwrap();
-                    if self.conflicts > 0 {
-                        self.conflicts -= 1;
-                        class["metadata"]["resourceVersion"] = json!(self.conflicts.to_string());
+                    self.handoffs += 1;
+                    if self.handoffs <= self.conflicts {
+                        let version = format!("1{}", self.handoffs);
+                        class["metadata"]["resourceVersion"] = json!(version);
                     }
                     let patch: Value = serde_json::from_slice(body).unwrap();
                     let metadata = &patch["metadata"];
@@ -289,6 +291,7 @@ mod tests {
             seconds(35).await;
             shutdown.cancel();
             let api = api.lock().unwrap();
+            assert_eq!(api.handoffs, conflicts + 1);
             assert_eq!(
                 api.class.as_ref().unwrap()["metadata"]["managedFields"],
                 json!([{ "manager": "helm", "operation": "Apply", "fieldsV1": { "f:spec": {} } }]),
