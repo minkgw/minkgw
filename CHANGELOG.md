@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.8.1] - 2026-12-27
 
-> **Security release:** upgrade every installation of `0.8.0` or earlier. Most urgent are `BackendTLSPolicy` resources with several `targetRefs`, Gateways that use `ExternalAuth`, and Gateways shared between namespaces. See the Security section below.
+> **Security release:** upgrade every installation of `0.8.0` or earlier. Most urgent are `BackendTLSPolicy` resources with several `targetRefs`, Gateways that use `ExternalAuth`, and Gateways shared between namespaces. See the Security section below and [GHSA-857j-x8cc-cvwp](https://github.com/minkgw/minkgw/security/advisories/GHSA-857j-x8cc-cvwp).
 
 > **Upgrade notes:** the config stream schema and the chart's values are unchanged from `0.8.0`. Both images must be updated, because some fixes are in the controller and some in the dataplane. The chart sets their tags independently: update or remove **both** `controller.image.tag` and `dataplane.image.tag` if your values pin them, including values carried over by `--reuse-values`. A `0.8.0` controller works with `0.8.1` dataplanes, and the other way round, without an error and without the other half of the fixes. After the upgrade, check that the controller pods and every Gateway's dataplane pods run `0.8.1`:
 >
