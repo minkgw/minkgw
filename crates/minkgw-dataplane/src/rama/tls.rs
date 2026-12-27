@@ -7,27 +7,21 @@ use std::sync::{Arc, OnceLock};
 
 use log::debug;
 use rama::Service;
-use rama::crypto::pki_types::{CertificateDer, PrivateKeyDer};
+use rama::crypto::pki_types::CertificateDer;
 use rama::error::BoxError;
 use rama::extensions::ExtensionsRef;
 use rama::net::stream::SocketInfo;
 use rama::tcp::TcpStream;
-use rama::tls::client::{
-    ClientAuth, ClientAuthData, NegotiatedTlsParameters, TlsServerTrust, TlsServerTrustAnchors,
-};
+use rama::tls::client::NegotiatedTlsParameters;
 use rama::tls::rustls::server::{
     DynamicConfigProvider, RustlsServerConfigExt, TlsAcceptorService, TlsStream,
 };
 use rama::tls::server::TlsServerConfig;
-use rustls::client::WebPkiServerVerifier;
-use rustls::client::danger::ServerCertVerifier;
-use rustls::{RootCertStore, ServerConfig};
+use rustls::ServerConfig;
 
 use minkgw_dataplane_core::ext_authz::url_encode_cert_der_as_pem;
 use minkgw_dataplane_core::router::{BackendTlsInfo, ClientIdentity};
-use minkgw_dataplane_core::tls::{
-    PortHandshake, PortServerConfigs, SanCheckingVerifier, crypto_provider, limit_handshake,
-};
+use minkgw_dataplane_core::tls::{PortHandshake, PortServerConfigs, limit_handshake};
 
 /// Verified frontend leaf client certificate encoded as Envoy URL-escaped PEM.
 #[derive(Clone, Debug)]
@@ -197,104 +191,50 @@ impl DynamicConfigProvider for PortConfig {
     }
 }
 
-/// What a BackendTLSPolicy becomes for Rama's client: trust anchors, an
-/// optional required-SANs verifier and a key that keeps pooled connections
-/// verified under one policy from serving another. Built once per policy
-/// object and cached on it.
-pub struct UpstreamTls {
-    pub trust: TlsServerTrust,
-    pub verifier: Option<Arc<dyn ServerCertVerifier>>,
-    pub key: u64,
+struct BackendTlsKey(u64);
+
+/// Cached content hash for a [`BackendTlsInfo`] (`ca_certs_der`, `hostname`,
+/// `subject_alt_names`) so pooled connections verified under one policy never
+/// serve another without re-hashing on every request.
+pub fn backend_tls_key(info: &BackendTlsInfo) -> u64 {
+    info.stack
+        .get_or_init(|| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            for der in info.ca_certs_der.iter() {
+                der.hash(&mut hasher);
+            }
+            info.hostname.hash(&mut hasher);
+            info.subject_alt_names.hash(&mut hasher);
+            BackendTlsKey(hasher.finish())
+        })
+        .0
 }
 
-pub fn upstream_tls_for(info: &BackendTlsInfo) -> Arc<UpstreamTls> {
-    info.stack.get_or_init(|| build_upstream_tls(info))
-}
+struct ClientIdentityKey(u64);
 
-fn build_upstream_tls(info: &BackendTlsInfo) -> UpstreamTls {
-    let certs: Vec<CertificateDer<'static>> = info
-        .ca_certs_der
-        .iter()
-        .map(|der| CertificateDer::from(der.clone()))
-        .collect();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for der in info.ca_certs_der.iter() {
-        der.hash(&mut hasher);
-    }
-    info.hostname.hash(&mut hasher);
-    info.subject_alt_names.hash(&mut hasher);
-    let key = hasher.finish();
-
-    let verifier = if info.subject_alt_names.is_empty() {
-        None
-    } else {
-        let mut roots = RootCertStore::empty();
-        for cert in &certs {
-            let _ = roots.add(cert.clone());
-        }
-        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), crypto_provider())
-            .build()
-            .ok()
-            .map(|delegate| {
-                Arc::new(SanCheckingVerifier::new(
-                    delegate,
-                    Arc::clone(&info.subject_alt_names),
-                )) as Arc<dyn ServerCertVerifier>
-            })
-    };
-    let trust = match TlsServerTrustAnchors::try_new(certs) {
-        Ok(anchors) => TlsServerTrust::custom(anchors),
-        // An empty bundle never reaches here (the config receiver maps it to
-        // BackendTlsEntry::Invalid), but if it did the default roots are the safe answer.
-        Err(_) => TlsServerTrust::default_roots(),
-    };
-    UpstreamTls {
-        trust,
-        verifier,
-        key,
-    }
-}
-
-/// The Gateway's backend client certificate for Rama's client, and a key that
-/// keeps connections authenticated with one certificate from serving another.
-/// The key follows the content, because every applied config parses the
-/// certificate again. Built once per identity and cached on it.
-pub struct UpstreamIdentity {
-    /// None if the private key is unusable.
-    pub auth: Option<ClientAuth>,
-    pub key: u64,
-}
-
-pub fn upstream_identity_for(identity: &ClientIdentity) -> Arc<UpstreamIdentity> {
-    identity.stack.get_or_init(|| {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        identity.cert_chain_der.hash(&mut hasher);
-        identity.key_der.hash(&mut hasher);
-        let auth = PrivateKeyDer::try_from(identity.key_der.clone())
-            .ok()
-            .map(|private_key| {
-                ClientAuth::Single(ClientAuthData {
-                    private_key,
-                    cert_chain: identity
-                        .cert_chain_der
-                        .iter()
-                        .map(|d| CertificateDer::from(d.clone()))
-                        .collect(),
-                })
-            });
-        UpstreamIdentity {
-            auth,
-            key: hasher.finish(),
-        }
-    })
+/// Cached content hash for a [`ClientIdentity`] so connections authenticated
+/// with one client certificate never serve another, following certificate
+/// content rather than allocation address.
+pub fn client_identity_key(identity: &ClientIdentity) -> u64 {
+    identity
+        .stack
+        .get_or_init(|| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            identity.cert_chain_der.hash(&mut hasher);
+            identity.key_der.hash(&mut hasher);
+            ClientIdentityKey(hasher.finish())
+        })
+        .0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use minkgw_dataplane_core::tls::{
-        TLS_HANDSHAKE_TIMEOUT, generate_self_signed_cert, san_matches,
+        TLS_HANDSHAKE_TIMEOUT, crypto_provider, generate_self_signed_cert, san_matches,
     };
+    use rustls::RootCertStore;
+    use rustls::pki_types::PrivateKeyDer;
     use rustls::pki_types::pem::PemObject;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -335,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn upstream_tls_views_are_cached_and_keyed_by_policy_content() {
+    fn upstream_tls_keys_are_cached_and_keyed_by_policy_content() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (chain, key) = self_signed_der();
         let a = BackendTlsInfo {
@@ -356,25 +296,22 @@ mod tests {
             subject_alt_names: Arc::new(vec![]),
             stack: Default::default(),
         };
-        let va = upstream_tls_for(&a);
-        assert!(Arc::ptr_eq(&va, &upstream_tls_for(&a)));
-        assert!(va.verifier.is_some(), "required SANs install the verifier");
-        let vb = upstream_tls_for(&b);
-        assert!(vb.verifier.is_none());
+        let ka = backend_tls_key(&a);
+        assert_eq!(ka, backend_tls_key(&a));
+        let kb = backend_tls_key(&b);
         assert_ne!(
-            va.key, vb.key,
+            ka, kb,
             "different SAN requirements never share a pooled connection"
         );
-        let vc = upstream_tls_for(&vc_host);
+        let kc = backend_tls_key(&vc_host);
         assert_ne!(
-            vb.key, vc.key,
+            kb, kc,
             "different SNI hostnames never share a pooled connection"
         );
 
         let id = ClientIdentity::new(chain, key);
-        let view = upstream_identity_for(&id);
-        assert!(view.auth.is_some());
-        assert!(Arc::ptr_eq(&view, &upstream_identity_for(&id)));
+        let kid = client_identity_key(&id);
+        assert_eq!(kid, client_identity_key(&id));
     }
 
     /// `PortTlsAcceptor` in front of `inner`, serving a fresh connection on
