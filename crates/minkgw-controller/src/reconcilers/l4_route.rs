@@ -243,8 +243,6 @@ pub fn reconcile_l4_route_inner<K: L4Route>(
                 continue;
             }
 
-            // The Service must exist: seen by the Service reconciler (ports) or
-            // by the EndpointSlice reconciler (endpoints).
             let svc_exists = store.service_exists(ns, &bref.name);
             if !svc_exists {
                 all_resolved = false;

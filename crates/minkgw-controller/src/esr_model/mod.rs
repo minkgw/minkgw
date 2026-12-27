@@ -238,7 +238,7 @@ pub(crate) mod mutations {
     }
 
     /// A Service that the controller has not seen gets the endpoints of its
-    /// slices, as up to `0.8.1`.
+    /// slices, as up to `0.8.2`.
     pub(crate) fn slices_stand_for_their_service() -> bool {
         SLICES_STAND_FOR_THEIR_SERVICE.with(Cell::get)
     }
