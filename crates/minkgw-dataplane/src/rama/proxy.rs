@@ -6581,4 +6581,216 @@ mod tests {
         // The first one, parsed again.
         assert_eq!(key(Some(&Arc::new(identity(0)))), first);
     }
+
+    #[tokio::test]
+    async fn backend_policy_blocked_intermediate_returns_502_without_retry_or_ejection() {
+        use minkgw_dataplane_core::outlier::OutlierConfig;
+        use minkgw_dataplane_core::router::BackendTlsInfo;
+        use minkgw_dataplane_core::tls_policy::CompiledTlsPolicy;
+        use rama::Service;
+        use rama::http::server::HttpServer;
+        use rama::service::service_fn;
+        use rama::tls::rustls::server::{
+            DynamicConfigProvider, RustlsServerConfigExt, TlsAcceptorService,
+        };
+        use rama::tls::server::TlsServerConfig;
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384,
+        };
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        // Mint chain: P-384 root CA -> P-256 intermediate CA -> P-384 leaf ("backend.test").
+        let mut root_p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        root_p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        root_p
+            .distinguished_name
+            .push(DnType::CommonName, "root-p384");
+        let root_k = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let root_c = root_p.self_signed(&root_k).unwrap();
+        let root_issuer = Issuer::new(root_p, &root_k);
+
+        let mut int_p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        int_p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        int_p
+            .distinguished_name
+            .push(DnType::CommonName, "int-p256");
+        let int_k = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let int_c = int_p.signed_by(&int_k, &root_issuer).unwrap();
+        let int_issuer = Issuer::new(int_p, &int_k);
+
+        let mut leaf_p = CertificateParams::new(vec!["backend.test".to_string()]).unwrap();
+        leaf_p
+            .distinguished_name
+            .push(DnType::CommonName, "backend.test");
+        leaf_p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_k = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let leaf_c = leaf_p.signed_by(&leaf_k, &int_issuer).unwrap();
+
+        let server_chain = vec![
+            CertificateDer::from(leaf_c.der().to_vec()),
+            CertificateDer::from(int_c.der().to_vec()),
+        ];
+        let server_key = PrivateKeyDer::from_pem_slice(leaf_k.serialize_pem().as_bytes()).unwrap();
+        let mut server_tls = rustls::ServerConfig::builder_with_provider(
+            minkgw_dataplane_core::tls::crypto_provider(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(server_chain, server_key)
+        .unwrap();
+        server_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let server_tls = Arc::new(server_tls);
+
+        struct FixedServerConfig(Arc<rustls::ServerConfig>);
+        impl DynamicConfigProvider for FixedServerConfig {
+            async fn get_config(
+                &self,
+                _client_hello: rustls::server::ClientHello<'_>,
+            ) -> Result<Arc<rustls::ServerConfig>, BoxError> {
+                Ok(Arc::clone(&self.0))
+            }
+        }
+
+        let backend_svc =
+            HttpServer::auto(Executor::default()).service(service_fn(|_req: Request| async move {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(200)
+                        .body(Body::from("ok"))
+                        .unwrap(),
+                )
+            }));
+        let tls_svc = TlsAcceptorService::new(
+            TlsServerConfig::new().with_dynamic_config(Arc::new(FixedServerConfig(server_tls))),
+            backend_svc,
+            false,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let svc = tls_svc.clone();
+                tokio::spawn(async move {
+                    let _ = svc.serve(rama::tcp::TcpStream::new(sock)).await;
+                });
+            }
+        });
+
+        let metrics = ext_authz_test_metrics();
+        let outliers = Arc::new(Outliers::new(OutlierConfig {
+            consecutive_5xx: 1,
+            ..OutlierConfig::default()
+        }));
+        let proxy = ProxyService::new(
+            Default::default(),
+            metrics,
+            outliers,
+            Upstream::new(Executor::default()),
+        );
+        let pool = Arc::new(minkgw_dataplane_core::pool::Pool::new([addr]));
+        let btls = Arc::new(BackendTlsInfo {
+            ca_certs_der: Arc::new(vec![root_c.der().to_vec()]),
+            hostname: Arc::from("backend.test"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        });
+        let block_p256 = Arc::new(
+            CompiledTlsPolicy::compile_from_proto(&minkgw_types::GatewayTlsCryptoPolicy {
+                gateway_namespace: "ns".into(),
+                gateway_name: "gw".into(),
+                enforce_policy_digest: "enf-block-p256-int".into(),
+                enforce: Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: "TLS1_2".into(),
+                    blocked_key_algorithms: vec!["P-256".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let allow_all = Arc::new(
+            CompiledTlsPolicy::compile_from_proto(&minkgw_types::GatewayTlsCryptoPolicy {
+                gateway_namespace: "ns".into(),
+                gateway_name: "gw".into(),
+                enforce_policy_digest: "enf-allow-all".into(),
+                enforce: Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: "TLS1_2".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+
+        let svc_name = "int-policy-svc";
+        let (_, mut plan) = test_proxy_and_plan(addr, None, None, 2, vec![]);
+        plan.service_name = Arc::from(svc_name);
+        plan.pool = Some(Arc::clone(&pool));
+        plan.backend_tls = Some(btls);
+        plan.enforce_backend = block_p256.enforce_backend.clone();
+        plan.backend_tls_policy_key = block_p256.backend_enforce_key();
+
+        let ejections_before = proxy
+            .metrics
+            .upstream_ejections_total
+            .with_label_values(&[svc_name])
+            .get();
+        let connect_errs_before = proxy
+            .metrics
+            .upstream_connect_errors_total
+            .with_label_values(&[svc_name])
+            .get();
+
+        // 1. Blocked P-256 intermediate -> 502, exactly 1 TCP accept (no retry), no ejection.
+        let req = Request::builder()
+            .uri("http://backend.test/")
+            .body(Body::empty())
+            .unwrap();
+        let resp = proxy.forward(req, &plan, None, None).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            accepts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "typed TlsPolicyRejection must not trigger retries"
+        );
+        assert_eq!(
+            proxy
+                .metrics
+                .upstream_ejections_total
+                .with_label_values(&[svc_name])
+                .get(),
+            ejections_before,
+            "typed TlsPolicyRejection must not eject endpoint"
+        );
+        assert_eq!(
+            proxy
+                .metrics
+                .upstream_connect_errors_total
+                .with_label_values(&[svc_name])
+                .get(),
+            connect_errs_before,
+            "typed TlsPolicyRejection must not be counted as connect error"
+        );
+
+        // 2. Swap policy to allow P-256 -> next request immediately succeeds with 200 OK.
+        plan.enforce_backend = allow_all.enforce_backend.clone();
+        plan.backend_tls_policy_key = allow_all.backend_enforce_key();
+        proxy.client.sync_policy(plan.backend_tls_policy_key);
+        let req2 = Request::builder()
+            .uri("http://backend.test/")
+            .body(Body::empty())
+            .unwrap();
+        let resp2 = proxy.forward(req2, &plan, None, None).await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+    }
 }

@@ -811,6 +811,53 @@ impl SigningKey for PolicySigningKey {
 // Shared peer chain & signature policy helpers
 // ---------------------------------------------------------------------------
 
+/// Typed error marker embedded in `rustls::Error` when a certificate chain,
+/// SPKI, or signature scheme is rejected specifically by TLS crypto policy
+/// (distinct from ordinary trust/expiry/hostname errors).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsPolicyRejection(pub String);
+
+impl fmt::Display for TlsPolicyRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TlsPolicyRejection {}
+
+fn policy_cert_tls_error(msg: impl Into<String>) -> TlsError {
+    TlsError::InvalidCertificate(rustls::CertificateError::Other(rustls::OtherError(
+        Arc::new(TlsPolicyRejection(msg.into())),
+    )))
+}
+
+/// Walk an error chain (including `std::io::Error::get_ref`) to extract a
+/// [`TlsPolicyRejection`] message embedded in a `rustls::Error`, if present.
+pub fn extract_tls_policy_rejection(err: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(rejection) = e.downcast_ref::<TlsPolicyRejection>() {
+            return Some(rejection.0.clone());
+        }
+        if let Some(
+            TlsError::InvalidCertificate(rustls::CertificateError::Other(other))
+            | TlsError::Other(other),
+        ) = e.downcast_ref::<TlsError>()
+            && let Some(rejection) = other.0.downcast_ref::<TlsPolicyRejection>()
+        {
+            return Some(rejection.0.clone());
+        }
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io_err.get_ref()
+            && let Some(found) = extract_tls_policy_rejection(inner)
+        {
+            return Some(found);
+        }
+        cur = e.source();
+    }
+    None
+}
+
 fn check_chain_spkis_only(
     end_entity: &CertificateDer<'_>,
     intermediates: &[CertificateDer<'_>],
@@ -819,12 +866,12 @@ fn check_chain_spkis_only(
     match enforce.blocks_cert_der(end_entity.as_ref()) {
         Ok(None) => {}
         Ok(Some(reason)) => {
-            return Err(TlsError::General(format!(
+            return Err(policy_cert_tls_error(format!(
                 "peer leaf certificate rejected by TLS crypto policy: {reason}"
             )));
         }
         Err(e) => {
-            return Err(TlsError::General(format!(
+            return Err(policy_cert_tls_error(format!(
                 "peer leaf certificate SPKI could not be inspected: {e}"
             )));
         }
@@ -833,13 +880,13 @@ fn check_chain_spkis_only(
         match enforce.blocks_cert_der(inter.as_ref()) {
             Ok(None) => {}
             Ok(Some(reason)) => {
-                return Err(TlsError::General(format!(
+                return Err(policy_cert_tls_error(format!(
                     "peer intermediate certificate {} rejected by TLS crypto policy: {reason}",
                     idx + 1
                 )));
             }
             Err(e) => {
-                return Err(TlsError::General(format!(
+                return Err(policy_cert_tls_error(format!(
                     "peer intermediate certificate {} SPKI could not be inspected: {e}",
                     idx + 1
                 )));
@@ -858,7 +905,7 @@ fn verify_path_policy(
     usage: impl webpki::ExtendedKeyUsageValidator,
 ) -> Result<(), TlsError> {
     let ee = webpki::EndEntityCert::try_from(end_entity).map_err(|e| {
-        TlsError::General(format!(
+        policy_cert_tls_error(format!(
             "peer certificate rejected during TLS crypto policy check: {e}"
         ))
     })?;
@@ -917,11 +964,11 @@ fn verify_path_policy(
         Ok(_verified_path) => Ok(()),
         Err(e) => {
             if let Some(reason) = last_rejection.into_inner() {
-                Err(TlsError::General(format!(
+                Err(policy_cert_tls_error(format!(
                     "certificate chain rejected by TLS crypto policy: {reason}"
                 )))
             } else {
-                Err(TlsError::General(format!(
+                Err(policy_cert_tls_error(format!(
                     "certificate chain rejected by TLS crypto policy: {e}"
                 )))
             }
@@ -935,16 +982,16 @@ fn check_handshake_scheme_and_spki(
     enforce: &CompiledRuleSet,
 ) -> Result<(), TlsError> {
     if !enforce.allows_scheme(scheme) {
-        return Err(TlsError::PeerIncompatible(
-            rustls::PeerIncompatible::NoSignatureSchemesInCommon,
-        ));
+        return Err(policy_cert_tls_error(format!(
+            "peer handshake signature scheme {scheme:?} rejected by TLS crypto policy"
+        )));
     }
     match enforce.blocks_cert_der(cert.as_ref()) {
         Ok(None) => Ok(()),
-        Ok(Some(reason)) => Err(TlsError::General(format!(
+        Ok(Some(reason)) => Err(policy_cert_tls_error(format!(
             "peer handshake signing key rejected by TLS crypto policy: {reason}"
         ))),
-        Err(e) => Err(TlsError::General(format!(
+        Err(e) => Err(policy_cert_tls_error(format!(
             "peer handshake signing key SPKI could not be inspected: {e}"
         ))),
     }
@@ -1221,6 +1268,7 @@ impl ServerCertVerifier for NoChainCheckVerifier {
 enum ServerVerifyMode {
     Verified {
         compliant_anchors: Vec<TrustAnchor<'static>>,
+        unfiltered_anchors: Vec<TrustAnchor<'static>>,
     },
     NoChainCheck {
         /// Skip delegating `verify_tls12/13_signature` when wrapping our own
@@ -1252,6 +1300,7 @@ impl PolicyServerCertVerifier {
             enforce,
             mode: ServerVerifyMode::Verified {
                 compliant_anchors: compliant_store.roots,
+                unfiltered_anchors: raw_roots.roots.clone(),
             },
         }
     }
@@ -1289,10 +1338,14 @@ impl PolicyServerCertVerifier {
 impl fmt::Debug for PolicyServerCertVerifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.mode {
-            ServerVerifyMode::Verified { compliant_anchors } => f
+            ServerVerifyMode::Verified {
+                compliant_anchors,
+                unfiltered_anchors,
+            } => f
                 .debug_struct("PolicyServerCertVerifier")
                 .field("mode", &"verified")
                 .field("compliant_anchor_count", &compliant_anchors.len())
+                .field("unfiltered_anchor_count", &unfiltered_anchors.len())
                 .finish(),
             ServerVerifyMode::NoChainCheck {
                 skip_inner_sig_verify,
@@ -1315,14 +1368,35 @@ impl ServerCertVerifier for PolicyServerCertVerifier {
         now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
         match &self.mode {
-            ServerVerifyMode::Verified { compliant_anchors } => {
-                self.inner.verify_server_cert(
+            ServerVerifyMode::Verified {
+                compliant_anchors,
+                unfiltered_anchors,
+            } => {
+                if let Err(inner_err) = self.inner.verify_server_cert(
                     end_entity,
                     intermediates,
                     server_name,
                     ocsp_response,
                     now,
-                )?;
+                ) {
+                    // 1. Blocked leaf/intermediate SPKIs are always policy rejections.
+                    check_chain_spkis_only(end_entity, intermediates, &self.enforce)?;
+                    // 2. A chain that validates without policy (e.g. blocked root
+                    //    anchor excluded from `inner`) is also a policy rejection.
+                    if chain_valid_without_policy(
+                        end_entity,
+                        intermediates,
+                        now,
+                        unfiltered_anchors,
+                        webpki::KeyUsage::server_auth(),
+                    ) {
+                        return Err(policy_cert_tls_error(format!(
+                            "certificate chain rejected by TLS crypto policy: {inner_err}"
+                        )));
+                    }
+                    // 3. Ordinary trust/expiry/hostname errors stay non-policy errors.
+                    return Err(inner_err);
+                }
                 verify_path_policy(
                     end_entity,
                     intermediates,

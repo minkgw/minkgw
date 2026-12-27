@@ -55,7 +55,7 @@ use minkgw_dataplane_core::tls::{
     CachedBackendTlsConfig, build_backend_tls_client_config_for_policy,
     build_unverified_backend_tls_client_config, build_verified_roots_backend_tls_client_config,
 };
-use minkgw_dataplane_core::tls_policy::CompiledRuleSet;
+use minkgw_dataplane_core::tls_policy::{CompiledRuleSet, extract_tls_policy_rejection};
 
 #[cfg(all(test, not(coverage)))]
 pub(super) use tests::BudgetProbe;
@@ -275,6 +275,9 @@ struct Pool {
     shards: DashMap<UpstreamTarget, VecDeque<Idle>>,
     /// Places taken in the pod's budget, see [`Pool::reserve`].
     idle_total: AtomicUsize,
+    /// Shared active backend TLS policy key so `Pool::put` drops late returns
+    /// of superseded TLS connections instead of re-pooling them.
+    active_policy_key: Arc<AtomicU64>,
     /// `proxy_upstream_pool_events_total{event}`: every decision the pool
     /// takes, so connection churn is visible on :9090 instead of in `ss`.
     events: IntCounterVec,
@@ -285,7 +288,7 @@ struct Pool {
 }
 
 impl Pool {
-    fn new() -> Self {
+    fn new(active_policy_key: Arc<AtomicU64>) -> Self {
         let events = IntCounterVec::new(
             Opts::new(
                 "proxy_upstream_pool_events_total",
@@ -300,6 +303,7 @@ impl Pool {
         Self {
             shards: DashMap::new(),
             idle_total: AtomicUsize::new(0),
+            active_policy_key,
             reuse: events.with_label_values(&["reuse"]),
             returned: events.with_label_values(&["returned"]),
             h2_reuse: events.with_label_values(&["h2_reuse"]),
@@ -440,6 +444,10 @@ impl Pool {
     /// Return a connection; when the pod's budget is full the oldest idle
     /// connection makes room, and a full target drops it.
     fn put(&self, target: UpstreamTarget, conn: Arc<Conn>) {
+        if target.tls && conn.policy_key != self.active_policy_key.load(Ordering::Acquire) {
+            self.event("return_dropped_policy_retired");
+            return;
+        }
         let mut evictions = 0;
         while !self.reserve() {
             // Nobody else's connection should go for one that is dropped below.
@@ -478,6 +486,12 @@ impl Pool {
             }
         }
         let mut shard = self.shards.entry(target).or_default();
+        if target.tls && conn.policy_key != self.active_policy_key.load(Ordering::Acquire) {
+            drop(shard);
+            self.idle_total.fetch_sub(1, Ordering::Relaxed);
+            self.event("return_dropped_policy_retired");
+            return;
+        }
         if shard.len() >= MAX_IDLE_PER_TARGET {
             drop(shard);
             #[cfg(all(test, not(coverage)))]
@@ -810,6 +824,8 @@ pub struct Upstream {
     tls_configs: Arc<DashMap<(u64, bool), CachedBackendTlsConfig>>,
     active_policy_key: Arc<AtomicU64>,
     has_superseded_h2: Arc<AtomicBool>,
+    #[cfg(test)]
+    sync_policy_scans: AtomicUsize,
     connect_limit: ConnectLimit,
     exec: Executor,
     pool: Arc<Pool>,
@@ -840,7 +856,7 @@ impl Upstream {
         let tls_configs = Arc::new(DashMap::new());
         let active_policy_key = Arc::new(AtomicU64::new(initial_policy_key));
         let has_superseded_h2 = Arc::new(AtomicBool::new(false));
-        let pool = Arc::new(Pool::new());
+        let pool = Arc::new(Pool::new(Arc::clone(&active_policy_key)));
         let h2 = Arc::new(H2Sets::new());
         {
             let (sweeper, h2_sets, policy_key) = (
@@ -891,6 +907,8 @@ impl Upstream {
             tls_configs,
             active_policy_key,
             has_superseded_h2,
+            #[cfg(test)]
+            sync_policy_scans: AtomicUsize::new(0),
             connect_limit: ConnectLimit::from_env(),
             exec,
             pool,
@@ -901,12 +919,15 @@ impl Upstream {
 
     /// Synchronize the active backend TLS policy key on the request path.
     /// Single relaxed load when unchanged; immediately retires superseded idle
-    /// HTTP/1 and HTTP/2 connections when rotated.
+    /// HTTP/1 and HTTP/2 connections when rotated. Follow-up draining scans
+    /// for in-flight superseded HTTP/2 streams are handled solely by the
+    /// background policy watcher so requests never scan the pool on steady
+    /// state.
     #[inline]
     pub fn sync_policy(&self, policy_key: u64) {
-        if self.active_policy_key.load(Ordering::Relaxed) != policy_key
-            || self.has_superseded_h2.load(Ordering::Relaxed)
-        {
+        if self.active_policy_key.load(Ordering::Relaxed) != policy_key {
+            #[cfg(test)]
+            self.sync_policy_scans.fetch_add(1, Ordering::Relaxed);
             retire_policy_state(
                 policy_key,
                 &self.active_policy_key,
@@ -1009,10 +1030,13 @@ impl Upstream {
                 Some((server_name, cached)) => {
                     let (client_cfg, withheld) = cached.for_dial();
                     let connector = TlsConnector::from(client_cfg);
-                    let tls_stream = connector
-                        .connect(server_name, tcp)
-                        .await
-                        .map_err(|e| ConnectionError::application(e, ConnectionErrorKind::Other))?;
+                    let tls_stream = connector.connect(server_name, tcp).await.map_err(|e| {
+                        if let Some(reason) = extract_tls_policy_rejection(&e) {
+                            Box::new(TlsPolicyError(reason)) as BoxError
+                        } else {
+                            ConnectionError::application(e, ConnectionErrorKind::Other).into()
+                        }
+                    })?;
                     if let Some(flag) = withheld
                         && flag.load(Ordering::Acquire)
                     {
@@ -1223,7 +1247,7 @@ mod tests {
 
     /// The production handshake and driver over `io`, ready for a request.
     async fn h1_conn(io: DuplexStream) -> Arc<Conn> {
-        static EVENTS: LazyLock<IntCounterVec> = LazyLock::new(|| Pool::new().events);
+        static EVENTS: LazyLock<IntCounterVec> = LazyLock::new(|| Pool::new(Arc::default()).events);
         let io = TestIo(io, Extensions::new());
         let conn = handshake(io, false, &Executor::default(), &EVENTS, 0)
             .await
@@ -1283,7 +1307,7 @@ mod tests {
         /// Targets with a lower port have waited longer, and the first
         /// `expired` connections of port 9000 too long.
         pub(in super::super) async fn filled(free: usize, expired: usize) -> Self {
-            let pool = Pool::new();
+            let pool = Pool::new(Arc::default());
             let (conn, started) = (conn().await, Instant::now());
             let targets = Self::BUDGET / Self::PER_TARGET;
             for n in 0..targets {
@@ -1351,7 +1375,7 @@ mod tests {
 
     #[tokio::test]
     async fn pool_keys_on_target_tls_identity_and_protocol() {
-        let pool = Pool::new();
+        let pool = Pool::new(Arc::default());
         let a = target(8080, 0, false);
         let b = target(8080, 7, false);
         let c = target(8080, 0, true);
@@ -1371,7 +1395,7 @@ mod tests {
 
     #[tokio::test]
     async fn pool_discards_broken_connections_and_caps_each_target() {
-        let pool = Pool::new();
+        let pool = Pool::new(Arc::default());
         let a = target(8080, 0, false);
         let broken = conn().await;
         broken.mark_broken();
@@ -1389,7 +1413,7 @@ mod tests {
 
     #[tokio::test]
     async fn expired_idle_connections_of_a_quiet_target_free_the_pod_budget() {
-        let pool = Pool::new();
+        let pool = Pool::new(Arc::default());
         let quiet = target(8080, 0, false);
         let busy = target(8081, 0, false);
         for _ in 0..3 {
@@ -1439,7 +1463,7 @@ mod tests {
     /// The age of an idle connection follows Tokio's clock, like the sweeper.
     #[tokio::test(start_paused = true)]
     async fn an_idle_connection_expires_on_the_tokio_clock() {
-        let pool = Pool::new();
+        let pool = Pool::new(Arc::default());
         let a = target(8080, 0, false);
         let ms = Duration::from_millis(1);
         for sweeps in [false, true] {
@@ -1459,7 +1483,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_pod_budget_evicts_the_oldest_idle_connection_not_the_returning_one() {
-        let pool = Pool::new();
+        let pool = Pool::new(Arc::default());
         let targets: Vec<_> = (0..MAX_IDLE_TOTAL / MAX_IDLE_PER_TARGET)
             .map(|i| target(9000 + i as u16, 0, false))
             .collect();
@@ -1504,7 +1528,7 @@ mod tests {
 
     /// `idle` connections spread over full targets, the last with the rest.
     async fn filled(idle: usize) -> Pool {
-        let pool = Pool::new();
+        let pool = Pool::new(Arc::default());
         for i in 0..idle {
             let port = 9000 + (i / MAX_IDLE_PER_TARGET) as u16;
             pool.put(target(port, 0, false), conn().await);
@@ -1654,7 +1678,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lease_returns_its_connection_only_when_reusable_and_healthy() {
-        let pool = Arc::new(Pool::new());
+        let pool = Arc::new(Pool::new(Arc::default()));
         let a = target(8080, 0, false);
         drop(Lease {
             conn: conn().await,
@@ -1736,7 +1760,7 @@ mod tests {
     /// the last exchange, is skipped without waiting for it.
     #[tokio::test]
     async fn checkout_skips_connections_that_cannot_take_a_request() {
-        let pool = Pool::new();
+        let pool = Pool::new(Arc::default());
         let a = target(8080, 0, false);
         let (locked, busy, good) = (conn().await, conn().await, conn().await);
         let (Sender::H1(in_use), Sender::H1(sender)) = (&locked.sender, &busy.sender) else {
@@ -2487,7 +2511,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_cached_pool_counters_are_the_labelled_series() {
-        let pool = Pool::new();
+        let pool = Pool::new(Arc::default());
         let a = target(8080, 0, false);
         let (reuse, returned) = (
             pool.events.with_label_values(&["reuse"]).get(),
@@ -2787,20 +2811,33 @@ mod tests {
         );
 
         let release_stream = Arc::new(tokio::sync::Notify::new());
+        let release_h1 = Arc::new(tokio::sync::Notify::new());
         let release_srv = Arc::clone(&release_stream);
+        let release_h1_srv = Arc::clone(&release_h1);
         let svc = HttpServer::auto(Executor::default()).service(service_fn(move |req: Request| {
             let release_srv = Arc::clone(&release_srv);
+            let release_h1_srv = Arc::clone(&release_h1_srv);
             async move {
                 let path = req
                     .uri()
                     .path()
                     .map(|p| p.as_encoded_str())
                     .unwrap_or(std::borrow::Cow::Borrowed(""));
-                if path == "/hold" {
+                if path == "/hold" || path == "/hold-h1" {
+                    let notify = if path == "/hold" {
+                        release_srv
+                    } else {
+                        release_h1_srv
+                    };
+                    let payload = if path == "/hold" {
+                        Bytes::from_static(b"active-ok")
+                    } else {
+                        Bytes::from_static(b"active-h1")
+                    };
                     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
                     tokio::spawn(async move {
-                        release_srv.notified().await;
-                        let _ = tx.send(Ok(Bytes::from_static(b"active-ok"))).await;
+                        notify.notified().await;
+                        let _ = tx.send(Ok(payload)).await;
                     });
                     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
                     return Ok::<_, std::convert::Infallible>(
@@ -2866,6 +2903,7 @@ mod tests {
             tls_policy: Some(pol_b),
             ..Default::default()
         };
+        let policy_key_b = snap_b.backend_tls_policy_key();
         let slot: SnapshotSlot = SnapshotSlot::default();
         slot.store(Arc::new(snap_a));
         let upstream = Upstream::new_with_snapshot(Executor::default(), Arc::clone(&slot));
@@ -2904,7 +2942,8 @@ mod tests {
             (req, target)
         };
 
-        // 1. Open an idle H2 conn (salt 1), an active H2 stream (salt 2), and an idle H1 conn (salt 3).
+        // 1. Open an idle H2 conn (salt 1), an active H2 stream (salt 2), an idle H1 conn (salt 3),
+        //    and a held HTTP/1 response body (salt 4).
         let (r, t_idle_h2) = make_req("/idle", true, 1);
         let resp = upstream.send(r, t_idle_h2).await.unwrap();
         assert_eq!(resp.status(), 200);
@@ -2919,6 +2958,10 @@ mod tests {
         assert_eq!(resp.status(), 200);
         let _ = resp.collect().await.unwrap();
         assert_eq!(upstream.pool.idle_total.load(Ordering::Relaxed), 1);
+
+        let (r, t_held_h1) = make_req("/hold-h1", false, 4);
+        let held_h1_resp = upstream.send(r, t_held_h1).await.unwrap();
+        assert_eq!(held_h1_resp.status(), 200);
 
         // 2. Swap snapshot to policy B with NO new requests.
         slot.store(Arc::new(snap_b));
@@ -2940,7 +2983,43 @@ mod tests {
             "idle H2 connection must be retired promptly"
         );
 
-        // 4. Complete the active H2 stream cleanly, then confirm its connection retires promptly.
+        // 4. While the superseded H2 stream is still draining, repeated sync_policy calls
+        //    with the active key must NOT scan the pool/h2 maps.
+        let scans_before = upstream.sync_policy_scans.load(Ordering::Relaxed);
+        for _ in 0..10 {
+            upstream.sync_policy(policy_key_b);
+        }
+        assert_eq!(
+            upstream.sync_policy_scans.load(Ordering::Relaxed),
+            scans_before,
+            "sync_policy must not rescan while superseded H2 stream drains"
+        );
+
+        // 5. Release and collect the held H1 response body (Lease::drop -> Pool::put):
+        //    the superseded H1 connection must be dropped rather than re-pooled.
+        let retired_before = upstream
+            .pool
+            .events
+            .with_label_values(&["return_dropped_policy_retired"])
+            .get();
+        release_h1.notify_one();
+        let h1_bytes = held_h1_resp.collect().await.unwrap().to_bytes();
+        assert_eq!(h1_bytes.as_ref(), b"active-h1");
+        tokio::time::timeout(Duration::from_secs(1), closed.recv())
+            .await
+            .expect("late-returned superseded H1 connection must close promptly (< 1s)")
+            .expect("channel open");
+        assert_eq!(upstream.pool.idle_total.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            upstream
+                .pool
+                .events
+                .with_label_values(&["return_dropped_policy_retired"])
+                .get(),
+            retired_before + 1
+        );
+
+        // 6. Complete the active H2 stream cleanly, then confirm its connection retires promptly.
         release_stream.notify_one();
         let bytes = active_resp.collect().await.unwrap().to_bytes();
         assert_eq!(bytes.as_ref(), b"active-ok");
@@ -2954,6 +3033,7 @@ mod tests {
     #[tokio::test]
     async fn upstream_unified_tls_enforces_cert_blocked_unverified_p256_and_withheld_dial1_dial2() {
         use minkgw_dataplane_core::tls_policy::CompiledTlsPolicy;
+        use rama::http::body::util::BodyExt;
         use rcgen::{
             BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
             KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_ED25519,
@@ -2961,7 +3041,7 @@ mod tests {
         use rustls::pki_types::CertificateDer;
         use rustls::pki_types::PrivateKeyDer;
         use rustls::pki_types::pem::PemObject;
-        use tokio::io::AsyncReadExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
@@ -3038,7 +3118,8 @@ mod tests {
         assert_eq!(accepts.load(Ordering::SeqCst), 0);
         accept_task.abort();
 
-        // 2. Unverified mode under block-P-256 enforce rejects P-256 server cert.
+        // 2. Unverified mode: positive control (no policy) returns 200 "ok", then
+        //    block-P-256 enforce rejects with TlsPolicyError and sends 0 HTTP bytes.
         let block_p256 = Arc::new(
             CompiledTlsPolicy::compile_from_proto(&minkgw_types::GatewayTlsCryptoPolicy {
                 gateway_namespace: "ns".into(),
@@ -3068,16 +3149,73 @@ mod tests {
         let p256_acc = rama::tls::rustls::dep::tokio_rustls::TlsAcceptor::from(Arc::new(p256_srv));
         let p256_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let p256_addr = p256_listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            if let Ok((s, _)) = p256_listener.accept().await {
-                let _ = p256_acc.accept(s).await;
+        let http_bytes = Arc::new(AtomicUsize::new(0));
+        let http_bytes_srv = Arc::clone(&http_bytes);
+        let p256_task = tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = p256_listener.accept().await else {
+                    break;
+                };
+                let acc = p256_acc.clone();
+                let http_bytes_srv = Arc::clone(&http_bytes_srv);
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acc.accept(s).await {
+                        let mut buf = [0u8; 1024];
+                        if let Ok(n) = tls.read(&mut buf).await
+                            && n > 0
+                        {
+                            http_bytes_srv.fetch_add(n, Ordering::SeqCst);
+                            let _ = tls
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                                )
+                                .await;
+                            let _ = tls.shutdown().await;
+                        }
+                    }
+                });
             }
         });
-        let req = Request::builder()
+
+        // 2a. Positive control without enforce policy succeeds with 200 "ok".
+        let req_ok = Request::builder()
             .uri(format!("https://{p256_addr}/"))
             .body(Body::empty())
             .unwrap();
-        req.extensions().insert(UpstreamTlsRequest {
+        req_ok.extensions().insert(UpstreamTlsRequest {
+            server_name: "backend.test".into(),
+            mode: UpstreamTlsMode::Unverified,
+            client_identity: None,
+            enforce: None,
+            policy_key: 0,
+            client_cert_blocked: false,
+        });
+        let resp_ok = upstream
+            .send(
+                req_ok,
+                UpstreamTarget {
+                    addr: p256_addr,
+                    tls: true,
+                    tls_key: 99_000 | (1 << 63),
+                    h2: false,
+                },
+            )
+            .await
+            .expect("no-policy unverified P-256 request must succeed");
+        assert_eq!(resp_ok.status(), 200);
+        let body_ok = resp_ok.collect().await.unwrap().to_bytes();
+        assert_eq!(body_ok.as_ref(), b"ok");
+        assert!(http_bytes.load(Ordering::SeqCst) > 0);
+
+        // 2b. Reset counter and enforce block-P-256 on the P-256 leaf:
+        //     ClientHello omits ECDSA_NISTP256_SHA256 so the server aborts with
+        //     a fatal HandshakeFailure alert (NOT EOF) before sending any cert.
+        http_bytes.store(0, Ordering::SeqCst);
+        let req_enf = Request::builder()
+            .uri(format!("https://{p256_addr}/"))
+            .body(Body::empty())
+            .unwrap();
+        req_enf.extensions().insert(UpstreamTlsRequest {
             server_name: "backend.test".into(),
             mode: UpstreamTlsMode::Unverified,
             client_identity: None,
@@ -3085,21 +3223,133 @@ mod tests {
             policy_key: block_p256.backend_enforce_key(),
             client_cert_blocked: false,
         });
+        let err = upstream
+            .send(
+                req_enf,
+                UpstreamTarget {
+                    addr: p256_addr,
+                    tls: true,
+                    tls_key: 100 | (1 << 63),
+                    h2: false,
+                },
+            )
+            .await
+            .expect_err("unverified upstream under enforce must reject P-256 server cert");
         assert!(
-            upstream
-                .send(
-                    req,
-                    UpstreamTarget {
-                        addr: p256_addr,
-                        tls: true,
-                        tls_key: 100 | (1 << 63),
-                        h2: false,
-                    },
-                )
-                .await
-                .is_err(),
-            "unverified upstream under enforce must reject P-256 server cert"
+            err.to_string().contains("HandshakeFailure"),
+            "expected fatal HandshakeFailure alert (not EOF) for P-256 leaf, got: {err}"
         );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            http_bytes.load(Ordering::SeqCst),
+            0,
+            "zero HTTP bytes may reach P-256 backend under enforce"
+        );
+        p256_task.abort();
+
+        // 2c. P-384 leaf signed by a blocked P-256 intermediate under Unverified mode:
+        //     handshake reaches PolicyServerCertVerifier::with_no_chain_check and
+        //     must return typed TlsPolicyError with 0 HTTP bytes.
+        let mut root_p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        root_p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        root_p.distinguished_name.push(DnType::CommonName, "r-p384");
+        let root_k = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let _root_c = root_p.self_signed(&root_k).unwrap();
+        let root_issuer = Issuer::new(root_p, &root_k);
+        let mut int_p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        int_p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        int_p.distinguished_name.push(DnType::CommonName, "i-p256");
+        let int_k = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let int_c = int_p.signed_by(&int_k, &root_issuer).unwrap();
+        let int_issuer = Issuer::new(int_p, &int_k);
+        let mut leaf_p = CertificateParams::new(vec!["backend.test".to_string()]).unwrap();
+        leaf_p
+            .distinguished_name
+            .push(DnType::CommonName, "backend.test");
+        leaf_p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_k = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let leaf_c = leaf_p.signed_by(&leaf_k, &int_issuer).unwrap();
+        let mut chain_srv = rustls::ServerConfig::builder_with_provider(
+            minkgw_dataplane_core::tls::crypto_provider(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![
+                CertificateDer::from(leaf_c.der().to_vec()),
+                CertificateDer::from(int_c.der().to_vec()),
+            ],
+            PrivateKeyDer::from_pem_slice(leaf_k.serialize_pem().as_bytes()).unwrap(),
+        )
+        .unwrap();
+        chain_srv.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let chain_acc =
+            rama::tls::rustls::dep::tokio_rustls::TlsAcceptor::from(Arc::new(chain_srv));
+        let chain_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let chain_addr = chain_listener.local_addr().unwrap();
+        let chain_http_bytes = Arc::new(AtomicUsize::new(0));
+        let chain_http_srv = Arc::clone(&chain_http_bytes);
+        let chain_task = tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = chain_listener.accept().await else {
+                    break;
+                };
+                let acc = chain_acc.clone();
+                let chain_http_srv = Arc::clone(&chain_http_srv);
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acc.accept(s).await {
+                        let mut buf = [0u8; 1024];
+                        if let Ok(n) = tls.read(&mut buf).await
+                            && n > 0
+                        {
+                            chain_http_srv.fetch_add(n, Ordering::SeqCst);
+                            let _ = tls
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                                )
+                                .await;
+                            let _ = tls.shutdown().await;
+                        }
+                    }
+                });
+            }
+        });
+        let req_chain = Request::builder()
+            .uri(format!("https://{chain_addr}/"))
+            .body(Body::empty())
+            .unwrap();
+        req_chain.extensions().insert(UpstreamTlsRequest {
+            server_name: "backend.test".into(),
+            mode: UpstreamTlsMode::Unverified,
+            client_identity: None,
+            enforce: block_p256.enforce_backend.clone(),
+            policy_key: block_p256.backend_enforce_key(),
+            client_cert_blocked: false,
+        });
+        let chain_err = upstream
+            .send(
+                req_chain,
+                UpstreamTarget {
+                    addr: chain_addr,
+                    tls: true,
+                    tls_key: 100_001 | (1 << 63),
+                    h2: false,
+                },
+            )
+            .await
+            .expect_err("unverified upstream must reject P-256 intermediate");
+        assert!(
+            chain_err.downcast_ref::<TlsPolicyError>().is_some(),
+            "expected typed TlsPolicyError for blocked P-256 intermediate under Unverified, got: {chain_err}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            chain_http_bytes.load(Ordering::SeqCst),
+            0,
+            "zero HTTP bytes may reach backend with blocked P-256 intermediate"
+        );
+        chain_task.abort();
 
         // 3. client_identity_withheld fails closed on BOTH dial 1 and dial 2
         // against an optional-client-auth TLS 1.2 backend with 0 HTTP bytes sent.
