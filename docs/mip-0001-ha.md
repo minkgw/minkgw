@@ -15,7 +15,7 @@
 
 - Each accepted `Gateway` gets an isolated per-Gateway `Deployment` (defaulting to `dataplane.replicasPerGateway: 2` in [`deploy/helm/values.yaml`](../deploy/helm/values.yaml)), `Service`, and `PodDisruptionBudget` (`provisioner::apply` in [`crates/minkgw-controller/src/reconcilers/provisioner.rs`](../crates/minkgw-controller/src/reconcilers/provisioner.rs)).
 - Dataplane rollouts use `RollingUpdate` with `maxSurge: 1` and `maxUnavailable: 0`, a per-Gateway `PodDisruptionBudget`, `ArcSwap` lock-free config reloads, and graceful `SIGTERM` connection draining (`DRAIN_SECONDS = 25` within `terminationGracePeriodSeconds: 30`, [`crates/minkgw-dataplane/src/rama/mod.rs`](../crates/minkgw-dataplane/src/rama/mod.rs)).
-- The controller runs active-standby leader election via a Kubernetes `Lease` ([`crates/minkgw-controller/src/leader_election.rs`](../crates/minkgw-controller/src/leader_election.rs)) with explicit `release_lease()` handoff on clean shutdown.
+- The controller runs active-standby leader election via a Kubernetes `Lease` ([`crates/minkgw-controller/src/leader_election.rs`](../crates/minkgw-controller/src/leader_election/mod.rs)) with explicit `release_lease()` handoff on clean shutdown.
 
 However, an audit of the control-plane lifecycle, gRPC config stream resilience, Kubernetes scheduling, and autoscaling reveals **six concrete HA gaps** in the current implementation:
 
@@ -89,7 +89,7 @@ pub struct ControllerHealth {
 
 ### 2.2 Atomic CAS Lease Election & Strict Fencing
 
-Replace forced SSA mutations in [`crates/minkgw-controller/src/leader_election.rs`](../crates/minkgw-controller/src/leader_election.rs) with optimistic Concurrency Control (`metadata.resourceVersion`) and `create` / `replace`:
+Replace forced SSA mutations in [`crates/minkgw-controller/src/leader_election.rs`](../crates/minkgw-controller/src/leader_election/mod.rs) with optimistic Concurrency Control (`metadata.resourceVersion`) and `create` / `replace`:
 
 1. **Create when missing (`404`):** Build the `Lease` with `holderIdentity: self.identity`, `acquireTime`, `renewTime`, `leaseDurationSeconds: 15`, `leaseTransitions: 0`, and call `leases.create()`. Treat `409 Conflict` / `AlreadyExists` as a lost race (`Ok(false)`), not a fatal error.
 2. **Renew or Takeover (`200`) with local monotonic observation:** Copy `existing.metadata.resource_version` onto the updated `Lease` and call `leases.replace()`.
@@ -132,7 +132,7 @@ With `controller.replicas >= 2` (or `controller.replicas: 1` during a `RollingUp
 1. **Pod identity & RBAC:** In [`controller-rbac.yaml`](../deploy/helm/templates/controller-rbac.yaml), extend the namespaced Role (`{{ include "minkgw.fullname" . }}-leader-election`, already scoped to `.Release.Namespace`) with `resources: ["pods"]`, `verbs: ["get", "list", "patch"]` (no cluster-wide Pod write access).
 2. **Delayed promotion (after initial sync & gRPC bind):** After acquiring the Lease, the new leader initializes informers, waits for the first `CompiledConfig` (`version > 0`) and binds `:50051`, **then** strips stale `minkgw.dev/leader` labels from any other pods matching the controller label selector (handles hard crashes/evictions where the old pod never cleared its label) and sets `minkgw.dev/leader: "true"` on its own pod (`$HOSTNAME`, using Strategic Merge Patch with field manager `minkgw-leader-election`).
 3. **Pre-release teardown on graceful shutdown:** On `SIGTERM`, the leader **first** stops leader-only reconcilers and `compilation_loop`, removes `minkgw.dev/leader` from its own pod (removing it from `EndpointSlice`), and closes its gRPC listener plus all active `StreamConfig` streams (`leader_shutdown.cancelled()`), and **only then** calls `release_lease()` so the surging/standby pod takes over cleanly with zero overlapping leader activity, builds its initial `CompiledConfig`, and publishes itself into `controller-service.yaml`.
-4. **Startup self-label preflight on container restart:** Before `standby_ready` flips to `true` (`/readyz: 200`) or `try_acquire()` runs, [`LeaderElector::acquire`](../crates/minkgw-controller/src/leader_election.rs) checks `$HOSTNAME` once until clean (`1 GET + 0 PATCH` on a clean boot; steady-state standby polls add zero Pod API calls) and removes any stale `minkgw.dev/leader` key (`resourceVersion`-conditioned Strategic Merge Patch with `409` re-`GET` retry, interruptible on `SIGTERM`). On a Pod API error, standby `/readyz` stays `503`, `minkgw_controller_leader_label_sync_errors_total` increments, and retries continue while still competing for the Lease (`sync_label` overrides on promotion).
+4. **Startup self-label preflight on container restart:** Before `standby_ready` flips to `true` (`/readyz: 200`) or `try_acquire()` runs, [`LeaderElector::acquire`](../crates/minkgw-controller/src/leader_election/mod.rs) checks `$HOSTNAME` once until clean (`1 GET + 0 PATCH` on a clean boot; steady-state standby polls add zero Pod API calls) and removes any stale `minkgw.dev/leader` key (`resourceVersion`-conditioned Strategic Merge Patch with `409` re-`GET` retry, interruptible on `SIGTERM`). On a Pod API error, standby `/readyz` stays `503`, `minkgw_controller_leader_label_sync_errors_total` increments, and retries continue while still competing for the Lease (`sync_label` overrides on promotion).
 
 ```mermaid
 sequenceDiagram

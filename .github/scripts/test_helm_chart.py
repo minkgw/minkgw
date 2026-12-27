@@ -601,6 +601,45 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         self.assertEqual(self._template_controller_env(*secret, *endpoint)[env], "otlp-headers")
         self.assertNotIn(env, self._template_controller_env(*endpoint))
 
+    def test_grpc_port_moves_the_service_and_the_address_that_dataplanes_dial(self) -> None:
+        # The controller always listens on 50051, so only the Service port moves.
+        args = ("--set", "controller.grpcPort=50099")
+        service = _find_doc_by_source(self._template_full_docs(*args), "controller-service.yaml")
+        self.assertRegex(service, r"port: 50099\n\s+targetPort: grpc\n")
+        self.assertRegex(
+            self._template_controller_raw(*args), r"- name: grpc\n\s+containerPort: 50051\n"
+        )
+        env = self._template_controller_env(*args)
+        self.assertEqual(env["MINKGW_CONTROLLER_ADDR"], "minkgw-controller.default:50099")
+        main_rs = (REPO_ROOT / "crates/minkgw-controller/src/main.rs").read_text(encoding="utf-8")
+        self.assertRegex(main_rs, r"Ipv6Addr::UNSPECIFIED, 50051\)|GRPC_PORT: u16 = 50051;")
+
+    def test_controller_name_reaches_the_gateway_class_and_the_controller(self) -> None:
+        mod_rs = (REPO_ROOT / "crates/minkgw-controller/src/reconcilers/mod.rs").read_text(
+            encoding="utf-8"
+        )
+        default = re.search(r'pub const CONTROLLER_NAME: &str = "([^"]+)";', mod_rs).group(1)
+        other = "example.com/second-install"
+        for args, name in (([], default), (["--set", f"controller.controllerName={other}"], other)):
+            docs = self._template_full_docs("--set", "controller.gatewayClassName=edge", *args)
+            gateway_class = _find_doc_by_source(docs, "gatewayclass.yaml")
+            self.assertIn("\n  name: edge\n", gateway_class)
+            self.assertIn(f"controllerName: {name}\n", gateway_class)
+            self.assertEqual(self._template_controller_env(*args)["CONTROLLER_NAME"], name)
+        for invalid in ("", "example.com", "Example.com/x"):
+            error = self._assert_template_fails("--set", f"controller.controllerName={invalid}")
+            self.assertIn("controllerName", error)
+
+    def test_controller_reads_every_variable_that_the_chart_sets(self) -> None:
+        code = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in (REPO_ROOT / "crates/minkgw-controller/src").rglob("*.rs")
+        )
+        # env_logger reads RUST_LOG.
+        names = set(self._template_controller_env()) - {"RUST_LOG"}
+        self.assertGreater(len(names), 20)
+        self.assertEqual({name for name in names if f'"{name}"' not in code}, set())
+
     def test_defaults_and_zero_false_overrides(self) -> None:
         defaults = self._template_controller_env()
         self.assertEqual(defaults["MINKGW_DATAPLANE_STALE_CONFIG_GRACE_SECS"], "0")

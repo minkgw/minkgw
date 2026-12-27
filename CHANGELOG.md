@@ -9,15 +9,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - Chart values for dataplane settings that had none: `dataplane.maxRequestBodyBytes` (the limit was fixed at 10 MiB), `dataplane.l4IdleTimeoutSeconds`, `dataplane.udpIdleTimeoutSeconds`, `dataplane.externalAuthTimeoutMilliseconds`, and `dataplane.tracing.headersSecret` for trace collectors that need an API key ([#133](https://github.com/minkgw/minkgw/issues/133)).
-- Backends receive `X-Forwarded-Proto: https` for requests to HTTPS listeners, and `X-Forwarded-Host` (the host the client asked for, before any rewrite), next to `X-Forwarded-For` and `X-Real-IP`. Without them, an application behind an HTTPS listener that builds absolute URLs linked to `http://`. Each header is added only if the request does not have it, so the values of a load balancer in front of the Gateway stay, but so do those that a client sends: do not rely on them for security. A request to an HTTP listener gets no `X-Forwarded-Proto`. Authorization servers (`ExternalAuth`), header matches of routes and mirrored requests see the same values as the backend. An authorization server can replace both headers, and so can a route with a `RequestHeaderModifier` filter.
+- The chart value `controller.controllerName` is back, and now the controller uses it. Two installs in one cluster work side by side if each has a name of its own. `0.8.2` had removed the value because the controller ignored it ([#133](https://github.com/minkgw/minkgw/issues/133)).
 
 ### Fixed
 
 - The dataplane accepts IPv6 clients. Its listeners and its health and metrics ports listened on `0.0.0.0` only, so it could not work in IPv6-only clusters ([#133](https://github.com/minkgw/minkgw/issues/133)).
-- The controller uses `controller.controllerName`. It ignored the value, so a changed one left the chart's GatewayClass without a controller, and two installs in one cluster kept overwriting each other's dataplanes. With a name each, they now work side by side ([#133](https://github.com/minkgw/minkgw/issues/133)).
 - A malformed or cut-off request body is answered with `400` instead of `502`, so it no longer counts as a backend error. A streamed body over the size limit is answered with `413` also if the backend speaks HTTP/2, where it was `502` ([#133](https://github.com/minkgw/minkgw/issues/133)).
-- A Service port whose `targetPort` is a name now works when the container port has another number, for example `port: 80, targetPort: http` with container port `9292`. The controller took the Service port for the container port and found no endpoints, so every request got an empty 500, although the route was reported as `ResolvedRefs`. If another port of the pods had that number, requests went there instead. Endpoints are now selected by the port name in each EndpointSlice, as kube-proxy does, also while a rollout changes the container port behind the name. This applies to all route kinds.
+
+## [0.8.2] - 2026-12-27
+
+> **Upgrade notes:** a bug-fix release without security fixes. The config stream schema is unchanged from `0.8.0`. Update both images, because one fix is in the dataplane and the others are in the controller and the chart. If your values set `controller.controllerName` to something other than `github.com/minkgw/minkgw`, remove it: the upgrade now fails, where before no Gateway worked. From `0.8.0` or earlier, also follow the upgrade notes of `0.8.1` and of the releases before it.
+
+### Removed
+- The chart value `controller.controllerName`. The controller's name is fixed, so with any other value the install succeeded, the GatewayClass stayed `Accepted=Unknown`, and no Gateway got a dataplane. Such a value now fails the install or upgrade; `github.com/minkgw/minkgw` is still accepted. The chart also no longer sets `GATEWAY_CLASS_NAME` and `CONTROLLER_NAME` on the controller, which nothing read.
+
+### Fixed
+
+- **A named `targetPort` did not work:** a Service port whose `targetPort` is a name now works when the container port has another number, for example `port: 80, targetPort: http` with container port `9292`. The controller took the Service port for the container port and found no endpoints, so every request got an empty `500`, although the route was reported as `ResolvedRefs`. If another port of the pods had that number, requests went there instead. Endpoints are now selected by the port name in each EndpointSlice, as kube-proxy does, also while a rollout changes the container port behind the name. This applies to all route kinds.
 - The controller starts on nodes whose kernel has no IPv6 (for example with `ipv6.disable=1`): its health and config stream ports then listen on `0.0.0.0`. Until now it stopped with "Address family not supported by protocol". On every other node it still listens on `[::]`, which accepts IPv6 and, unless its network namespace sets `net.ipv6.bindv6only=1`, IPv4. The dataplane is not affected.
+- Backends now receive `X-Forwarded-Proto: https` on an `HTTPS` listener, and `X-Forwarded-Host` with the host that the client asked for, before any rewrite, next to `X-Forwarded-For` and `X-Real-IP`. Without them, an application behind an `HTTPS` listener that builds absolute URLs linked to `http://`. Each is added only if the request does not have the header, so values that a load balancer in front of the Gateway sets are kept, as before. On an `HTTP` listener `X-Forwarded-Proto` is not added. `ExternalAuth` servers, route matches and mirrors see the same values. A client can still send its own values, as before. See [`docs/deployment.md`](docs/deployment.md#client-scheme-and-host-x-forwarded-).
+- `controller.grpcPort` now works with values other than `50051`. The chart also changed the container port, which the controller does not follow, so new dataplanes never became ready. The value now changes only the port of the controller Service.
+
+### Documentation
+- One install per cluster: the controllers of two releases overwrite each other's dataplanes, also with different `controller.gatewayClassName` values.
+- `SECURITY.md` now says that the controller can read and write every Secret of the cluster, that `GRPC_TLS_INSECURE=true` turns TLS off rather than only the certificate check, and that `proxy_tls_cert_expiry_seconds` is a timestamp and not a remaining time.
+- `docs/deployment.md` lists the metrics of ExternalAuth and of the upstream connection pool, and the dataplane variables that have no chart value.
+- `docs/deployment.md` explains how to uninstall minkgw. After `helm uninstall`, dataplanes keep serving their last config until their Gateway is deleted.
+- `SECURITY.md` no longer calls the TLS library "FIPS-capable": the released images are not FIPS builds.
 
 ## [0.8.1] - 2026-12-27
 
@@ -252,8 +270,8 @@ New auth policies, request tracing, and CRDs at `v1beta1` that the chart now upg
 
 ### Added
 
-- **JWTAuthPolicy.** Bearer JWTs on HTTPRoutes, GRPCRoutes and Gateways, verified against one or more issuers (`jwt.providers[]`: `issuer`, `audiences`, optional `jwksUri`, `claimToHeaders`). The controller fetches each issuer's JWKS (OpenID discovery, refreshed every 5 minutes) and ships it in the config; data planes never call the issuer. Unfetchable keys refuse every token and report `ResolvedRefs: False` (`JWKSUnavailable`). Claim headers replace any client-sent copies. See [`docs/policies.md`](docs/policies.md#jwtauthpolicy).
-- **ExtAuthPolicy.** Forward-auth on HTTPRoutes, GRPCRoutes and Gateways: a `GET` to an authorization Service with the client's headers and `X-Forwarded-*`; a 2xx forwards (copying `responseHeaders` into the backend request), anything else is returned to the client as it is. Works with oauth2-proxy, Authelia and Authentik. `timeoutMs`, `failOpen`, `requestHeaders`. See [`docs/policies.md`](docs/policies.md#extauthpolicy).
+- **JWTAuthPolicy.** Bearer JWTs on HTTPRoutes, GRPCRoutes and Gateways, verified against one or more issuers (`jwt.providers[]`: `issuer`, `audiences`, optional `jwksUri`, `claimToHeaders`). The controller fetches each issuer's JWKS (OpenID discovery, refreshed every 5 minutes) and ships it in the config; data planes never call the issuer. Unfetchable keys refuse every token and report `ResolvedRefs: False` (`JWKSUnavailable`). Claim headers replace any client-sent copies. See `docs/policies.md`.
+- **ExtAuthPolicy.** Forward-auth on HTTPRoutes, GRPCRoutes and Gateways: a `GET` to an authorization Service with the client's headers and `X-Forwarded-*`; a 2xx forwards (copying `responseHeaders` into the backend request), anything else is returned to the client as it is. Works with oauth2-proxy, Authelia and Authentik. `timeoutMs`, `failOpen`, `requestHeaders`. See `docs/policies.md`.
 
 - **OpenTelemetry tracing.** One `SERVER` span per forwarded request, exported over OTLP/gRPC, continuing the client's W3C `traceparent` and passing the backend a `traceparent` with the gateway's span as parent. Standard `OTEL_*` configuration (samplers, service name, resource attributes, headers, timeout); in the chart, `dataplane.tracing.endpoint`, `.sampler` and `.samplerArg`. Off by default. See [`docs/deployment.md`](docs/deployment.md#tracing).
 
@@ -269,7 +287,7 @@ New auth policies, request tracing, and CRDs at `v1beta1` that the chart now upg
 
 ## [0.2.12] - 2026-10-01
 
-Standalone mode (`MINKGW_CONFIG_FILE`) as a plain reverse proxy: [`docs/standalone.md`](docs/standalone.md).
+Standalone mode (`MINKGW_CONFIG_FILE`) as a plain reverse proxy: `docs/standalone.md`.
 
 ### Added
 
@@ -589,6 +607,3 @@ Initial release with full Gateway API conformance.
 - Health and readiness probes.
 - Helm chart for deployment with configurable controller and dataplane parameters.
 - Gateway API conformance test suite (Go, runs against live k3d cluster).
-
-[0.2.0]: https://github.com/minkgw/minkgw/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/minkgw/minkgw/releases/tag/v0.1.0
