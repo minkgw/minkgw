@@ -324,6 +324,10 @@ pub struct Forward {
     pub backend_tls: Option<Arc<BackendTlsInfo>>,
     /// Client certificate this Gateway presents to TLS backends.
     pub client_identity: Option<Arc<ClientIdentity>>,
+    /// Active backend `enforce` crypto rule set for this Gateway, if any.
+    pub enforce_backend: Option<Arc<crate::tls_policy::CompiledRuleSet>>,
+    /// Precomputed policy key summarizing backend `enforce` and `cert_blocked` (`0` when none).
+    pub backend_tls_policy_key: u64,
     pub upstream_tls: bool,
     pub upstream_sni: Arc<str>,
     pub upstream_verify: bool,
@@ -692,7 +696,21 @@ pub fn plan_request_with_choices<H: RequestHeaders + ?Sized>(
         }
         None => None,
     };
+    if (backend_tls.is_some() || pr.upstream_tls) && snap.backend_client_cert_blocked {
+        log::warn!(
+            "Gateway backend client certificate is blocked by TLS crypto policy; rejecting request to {}/{}:{} with 502",
+            service_namespace,
+            service_name,
+            port
+        );
+        return respond_after_auth(pr, Reply::empty(502), cors);
+    }
     let client_identity = snap.backend_client_cert.clone();
+    let enforce_backend = snap
+        .tls_policy
+        .as_deref()
+        .and_then(|p| p.enforce_backend.clone());
+    let backend_tls_policy_key = snap.backend_tls_policy_key();
 
     let route_metrics = match &pool {
         Some(p) => p.route_metrics(metrics, &service_name, pr.protocol),
@@ -754,6 +772,8 @@ pub fn plan_request_with_choices<H: RequestHeaders + ?Sized>(
         pool,
         backend_tls,
         client_identity,
+        enforce_backend,
+        backend_tls_policy_key,
         upstream_tls: pr.upstream_tls,
         upstream_sni: Arc::clone(&pr.upstream_sni),
         upstream_verify: pr.upstream_verify,
@@ -2202,15 +2222,19 @@ mod tests {
         // Mirror target TLS ClientConfig is prebuilt once per snapshot and reused via Arc::ptr_eq.
         let cfg1 = snap
             .lookup_mirror_tls_config("ns-mirror", "shadow", 8443)
-            .expect("apply_config must prebuild mirror TLS ClientConfig");
+            .expect("apply_config must prebuild mirror TLS ClientConfig")
+            .expect("valid mirror TLS config");
         let cfg2 = snap
             .lookup_mirror_tls_config("ns-mirror", "shadow", 8443)
-            .expect("second lookup must hit snapshot cache");
+            .expect("second lookup must hit snapshot cache")
+            .expect("valid mirror TLS config");
+        let (raw1, _) = cfg1.for_dial();
+        let (raw2, _) = cfg2.for_dial();
         assert!(
-            Arc::ptr_eq(&cfg1, &cfg2),
+            Arc::ptr_eq(&raw1, &raw2),
             "mirror TLS ClientConfig must be reused per snapshot"
         );
-        assert_eq!(cfg1.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        assert_eq!(raw1.alpn_protocols, vec![b"http/1.1".to_vec()]);
         // Non-mirror backends do not populate mirror_tls_configs unnecessarily.
         assert!(
             snap.lookup_mirror_tls_config("ns-app", "primary", 8080)

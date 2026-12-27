@@ -165,7 +165,7 @@ fn gateway_http<S: Clone>(exec: Executor, requests: S) -> GatewayHttp<S> {
 /// closed.
 fn serve_gateway(boot: Bootstrap, guard: ShutdownGuard, upgrade_idle: Option<Duration>) {
     let exec = Executor::graceful(guard.clone());
-    let upstream = client::Upstream::new(Executor::default());
+    let upstream = client::Upstream::new_with_snapshot(Executor::default(), boot.snapshot.clone());
     let proxy = ProxyService::new(boot.snapshot, boot.metrics, boot.outliers, upstream);
     let proxy = Arc::new(proxy.with_upgrades(exec.clone(), upgrade_idle));
     let http = gateway_http(exec.clone(), proxy.clone());

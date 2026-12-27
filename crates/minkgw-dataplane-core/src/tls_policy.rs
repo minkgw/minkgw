@@ -548,6 +548,7 @@ pub struct CompiledTlsPolicy {
     pub audit_backend: Option<Arc<CompiledRuleSet>>,
     pub enforce_digest: String,
     pub audit_digest: String,
+    enforce_backend_key: u64,
 }
 
 impl CompiledTlsPolicy {
@@ -668,6 +669,15 @@ impl CompiledTlsPolicy {
             None => None,
         };
 
+        let enforce_backend_key = if enforce_backend.is_some() {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            enforce_digest.hash(&mut hasher);
+            hasher.finish() | 1
+        } else {
+            0
+        };
+
         Ok(Self {
             enforce_frontend,
             enforce_backend,
@@ -675,6 +685,7 @@ impl CompiledTlsPolicy {
             audit_backend,
             enforce_digest,
             audit_digest,
+            enforce_backend_key,
         })
     }
 
@@ -684,6 +695,24 @@ impl CompiledTlsPolicy {
             && self.enforce_backend.is_none()
             && self.audit_frontend.is_none()
             && self.audit_backend.is_none()
+    }
+
+    /// Canonical digest representing the active backend enforcement state.
+    /// Returns [`DIGEST_DEFAULT`] when backend enforcement is inactive.
+    #[inline]
+    pub fn backend_enforce_digest(&self) -> &str {
+        if self.enforce_backend.is_some() {
+            &self.enforce_digest
+        } else {
+            DIGEST_DEFAULT
+        }
+    }
+
+    /// Precomputed non-zero hash key for the active backend `enforce` digest,
+    /// or `0` when backend enforcement is inactive.
+    #[inline]
+    pub fn backend_enforce_key(&self) -> u64 {
+        self.enforce_backend_key
     }
 }
 
@@ -699,6 +728,7 @@ impl CompiledTlsPolicy {
 /// into `ClientAuthDetails::Empty` rather than aborting, so the dial path checks
 /// this flag immediately after the handshake and drops the connection before
 /// writing request bytes.
+#[derive(Clone)]
 pub struct PolicySigningKey {
     inner: Arc<dyn SigningKey>,
     allowed_schemes: Vec<SignatureScheme>,
@@ -781,6 +811,53 @@ impl SigningKey for PolicySigningKey {
 // Shared peer chain & signature policy helpers
 // ---------------------------------------------------------------------------
 
+/// Typed error marker embedded in `rustls::Error` when a certificate chain,
+/// SPKI, or signature scheme is rejected specifically by TLS crypto policy
+/// (distinct from ordinary trust/expiry/hostname errors).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsPolicyRejection(pub String);
+
+impl fmt::Display for TlsPolicyRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TlsPolicyRejection {}
+
+fn policy_cert_tls_error(msg: impl Into<String>) -> TlsError {
+    TlsError::InvalidCertificate(rustls::CertificateError::Other(rustls::OtherError(
+        Arc::new(TlsPolicyRejection(msg.into())),
+    )))
+}
+
+/// Walk an error chain (including `std::io::Error::get_ref`) to extract a
+/// [`TlsPolicyRejection`] message embedded in a `rustls::Error`, if present.
+pub fn extract_tls_policy_rejection(err: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(rejection) = e.downcast_ref::<TlsPolicyRejection>() {
+            return Some(rejection.0.clone());
+        }
+        if let Some(
+            TlsError::InvalidCertificate(rustls::CertificateError::Other(other))
+            | TlsError::Other(other),
+        ) = e.downcast_ref::<TlsError>()
+            && let Some(rejection) = other.0.downcast_ref::<TlsPolicyRejection>()
+        {
+            return Some(rejection.0.clone());
+        }
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io_err.get_ref()
+            && let Some(found) = extract_tls_policy_rejection(inner)
+        {
+            return Some(found);
+        }
+        cur = e.source();
+    }
+    None
+}
+
 fn check_chain_spkis_only(
     end_entity: &CertificateDer<'_>,
     intermediates: &[CertificateDer<'_>],
@@ -789,12 +866,12 @@ fn check_chain_spkis_only(
     match enforce.blocks_cert_der(end_entity.as_ref()) {
         Ok(None) => {}
         Ok(Some(reason)) => {
-            return Err(TlsError::General(format!(
+            return Err(policy_cert_tls_error(format!(
                 "peer leaf certificate rejected by TLS crypto policy: {reason}"
             )));
         }
         Err(e) => {
-            return Err(TlsError::General(format!(
+            return Err(policy_cert_tls_error(format!(
                 "peer leaf certificate SPKI could not be inspected: {e}"
             )));
         }
@@ -803,13 +880,13 @@ fn check_chain_spkis_only(
         match enforce.blocks_cert_der(inter.as_ref()) {
             Ok(None) => {}
             Ok(Some(reason)) => {
-                return Err(TlsError::General(format!(
+                return Err(policy_cert_tls_error(format!(
                     "peer intermediate certificate {} rejected by TLS crypto policy: {reason}",
                     idx + 1
                 )));
             }
             Err(e) => {
-                return Err(TlsError::General(format!(
+                return Err(policy_cert_tls_error(format!(
                     "peer intermediate certificate {} SPKI could not be inspected: {e}",
                     idx + 1
                 )));
@@ -828,7 +905,7 @@ fn verify_path_policy(
     usage: impl webpki::ExtendedKeyUsageValidator,
 ) -> Result<(), TlsError> {
     let ee = webpki::EndEntityCert::try_from(end_entity).map_err(|e| {
-        TlsError::General(format!(
+        policy_cert_tls_error(format!(
             "peer certificate rejected during TLS crypto policy check: {e}"
         ))
     })?;
@@ -887,11 +964,11 @@ fn verify_path_policy(
         Ok(_verified_path) => Ok(()),
         Err(e) => {
             if let Some(reason) = last_rejection.into_inner() {
-                Err(TlsError::General(format!(
+                Err(policy_cert_tls_error(format!(
                     "certificate chain rejected by TLS crypto policy: {reason}"
                 )))
             } else {
-                Err(TlsError::General(format!(
+                Err(policy_cert_tls_error(format!(
                     "certificate chain rejected by TLS crypto policy: {e}"
                 )))
             }
@@ -905,19 +982,34 @@ fn check_handshake_scheme_and_spki(
     enforce: &CompiledRuleSet,
 ) -> Result<(), TlsError> {
     if !enforce.allows_scheme(scheme) {
-        return Err(TlsError::PeerIncompatible(
-            rustls::PeerIncompatible::NoSignatureSchemesInCommon,
-        ));
+        return Err(policy_cert_tls_error(format!(
+            "peer handshake signature scheme {scheme:?} rejected by TLS crypto policy"
+        )));
     }
     match enforce.blocks_cert_der(cert.as_ref()) {
         Ok(None) => Ok(()),
-        Ok(Some(reason)) => Err(TlsError::General(format!(
+        Ok(Some(reason)) => Err(policy_cert_tls_error(format!(
             "peer handshake signing key rejected by TLS crypto policy: {reason}"
         ))),
-        Err(e) => Err(TlsError::General(format!(
+        Err(e) => Err(policy_cert_tls_error(format!(
             "peer handshake signing key SPKI could not be inspected: {e}"
         ))),
     }
+}
+
+fn chain_valid_with_policy(
+    end_entity: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+    now: UnixTime,
+    anchors: &[TrustAnchor<'static>],
+    algs: &[&dyn rustls::pki_types::SignatureVerificationAlgorithm],
+    usage: impl webpki::ExtendedKeyUsageValidator,
+) -> bool {
+    let Ok(ee) = webpki::EndEntityCert::try_from(end_entity) else {
+        return false;
+    };
+    ee.verify_for_usage(algs, anchors, intermediates, now, usage, None, None)
+        .is_ok()
 }
 
 fn chain_valid_without_policy(
@@ -927,14 +1019,10 @@ fn chain_valid_without_policy(
     anchors: &[TrustAnchor<'static>],
     usage: impl webpki::ExtendedKeyUsageValidator,
 ) -> bool {
-    let Ok(ee) = webpki::EndEntityCert::try_from(end_entity) else {
-        return false;
-    };
     let all_algs = crate::tls::crypto_provider()
         .signature_verification_algorithms
         .all;
-    ee.verify_for_usage(all_algs, anchors, intermediates, now, usage, None, None)
-        .is_ok()
+    chain_valid_with_policy(end_entity, intermediates, now, anchors, all_algs, usage)
 }
 
 // ---------------------------------------------------------------------------
@@ -1191,6 +1279,7 @@ impl ServerCertVerifier for NoChainCheckVerifier {
 enum ServerVerifyMode {
     Verified {
         compliant_anchors: Vec<TrustAnchor<'static>>,
+        unfiltered_anchors: Vec<TrustAnchor<'static>>,
     },
     NoChainCheck {
         /// Skip delegating `verify_tls12/13_signature` when wrapping our own
@@ -1222,6 +1311,7 @@ impl PolicyServerCertVerifier {
             enforce,
             mode: ServerVerifyMode::Verified {
                 compliant_anchors: compliant_store.roots,
+                unfiltered_anchors: raw_roots.roots.clone(),
             },
         }
     }
@@ -1259,10 +1349,14 @@ impl PolicyServerCertVerifier {
 impl fmt::Debug for PolicyServerCertVerifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.mode {
-            ServerVerifyMode::Verified { compliant_anchors } => f
+            ServerVerifyMode::Verified {
+                compliant_anchors,
+                unfiltered_anchors,
+            } => f
                 .debug_struct("PolicyServerCertVerifier")
                 .field("mode", &"verified")
                 .field("compliant_anchor_count", &compliant_anchors.len())
+                .field("unfiltered_anchor_count", &unfiltered_anchors.len())
                 .finish(),
             ServerVerifyMode::NoChainCheck {
                 skip_inner_sig_verify,
@@ -1285,14 +1379,45 @@ impl ServerCertVerifier for PolicyServerCertVerifier {
         now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
         match &self.mode {
-            ServerVerifyMode::Verified { compliant_anchors } => {
-                self.inner.verify_server_cert(
+            ServerVerifyMode::Verified {
+                compliant_anchors,
+                unfiltered_anchors,
+            } => {
+                if let Err(inner_err) = self.inner.verify_server_cert(
                     end_entity,
                     intermediates,
                     server_name,
                     ocsp_response,
                     now,
-                )?;
+                ) {
+                    // 1. Blocked leaf/intermediate SPKIs are always policy rejections.
+                    check_chain_spkis_only(end_entity, intermediates, &self.enforce)?;
+                    // 2. A chain that fails under compliant anchors/algs yet
+                    //    validates without policy (e.g. blocked root anchor
+                    //    excluded from `inner`) is a policy rejection. Compliant
+                    //    chains that fail solely due to hostname or required-SAN
+                    //    mismatches stay ordinary non-policy errors.
+                    if !chain_valid_with_policy(
+                        end_entity,
+                        intermediates,
+                        now,
+                        compliant_anchors,
+                        self.enforce.webpki_algs.all,
+                        webpki::KeyUsage::server_auth(),
+                    ) && chain_valid_without_policy(
+                        end_entity,
+                        intermediates,
+                        now,
+                        unfiltered_anchors,
+                        webpki::KeyUsage::server_auth(),
+                    ) {
+                        return Err(policy_cert_tls_error(format!(
+                            "certificate chain rejected by TLS crypto policy: {inner_err}"
+                        )));
+                    }
+                    // 3. Ordinary trust/expiry/hostname/SAN errors stay non-policy errors.
+                    return Err(inner_err);
+                }
                 verify_path_policy(
                     end_entity,
                     intermediates,
@@ -3051,6 +3176,84 @@ mod tests {
         assert!(
             invalid.is_err(),
             "truly invalid audit rule set (min_rsa_bits: 1024) must return Err"
+        );
+    }
+
+    #[test]
+    fn hostname_and_san_mismatch_on_compliant_cert_are_not_policy_rejections() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let mut ca_p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_p.distinguished_name.push(DnType::CommonName, "ca-p384");
+        let ca_k = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let ca_c = ca_p.self_signed(&ca_k).unwrap();
+        let mut lf_p = CertificateParams::new(vec!["expected.example.com".to_string()]).unwrap();
+        lf_p.distinguished_name
+            .push(DnType::CommonName, "expected.example.com");
+        lf_p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let lf_k = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let lf_c = lf_p.signed_by(&lf_k, &Issuer::new(ca_p, &ca_k)).unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(ca_c.der().to_vec()))
+            .unwrap();
+        let leaf_chain: Vec<CertificateDer<'static>> =
+            vec![CertificateDer::from(lf_c.der().to_vec())];
+        let enforce = Arc::new(
+            CompiledRuleSet::compile(&TlsCryptoRuleSet {
+                min_tls_version: "TLS1_2".to_string(),
+                blocked_key_algorithms: vec!["P-256".to_string()],
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let webpki_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots.clone()),
+            Arc::clone(&enforce.provider),
+        )
+        .build()
+        .unwrap();
+        let san_verifier = Arc::new(crate::tls::SanCheckingVerifier::new(
+            Arc::clone(&webpki_verifier),
+            Arc::new(vec![(
+                "Hostname".to_string(),
+                "required-san.example.com".to_string(),
+            )]),
+        ));
+
+        // 1. Hostname mismatch on compliant P-384 chain must NOT be a TlsPolicyRejection.
+        let v_host =
+            PolicyServerCertVerifier::verified(webpki_verifier, &roots, Arc::clone(&enforce));
+        let err_host = v_host
+            .verify_server_cert(
+                &leaf_chain[0],
+                &leaf_chain[1..],
+                &ServerName::try_from("wrong-host.example.com").unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+            .expect_err("wrong hostname must fail verification");
+        assert!(
+            extract_tls_policy_rejection(&err_host).is_none(),
+            "hostname mismatch on compliant P-384 cert must not be classified as TlsPolicyRejection: {err_host}"
+        );
+
+        // 2. SanCheckingVerifier mismatch on compliant P-384 chain must NOT be a TlsPolicyRejection.
+        let v_san = PolicyServerCertVerifier::verified(san_verifier, &roots, enforce);
+        let err_san = v_san
+            .verify_server_cert(
+                &leaf_chain[0],
+                &leaf_chain[1..],
+                &ServerName::try_from("expected.example.com").unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+            .expect_err("missing required SAN must fail verification");
+        assert!(
+            extract_tls_policy_rejection(&err_san).is_none(),
+            "SAN mismatch on compliant P-384 cert must not be classified as TlsPolicyRejection: {err_san}"
         );
     }
 }
