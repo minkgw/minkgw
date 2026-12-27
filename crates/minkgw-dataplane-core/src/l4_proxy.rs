@@ -420,31 +420,59 @@ pub struct L4Config {
     pub namespaced_lbs: HashMap<crate::router::NamespacedBackendKey, Arc<crate::pool::Pool>>,
     /// Optional Gateway backend client certificate (`spec.tls.backend.clientCertificateRef`).
     pub client_identity: Option<Arc<crate::router::ClientIdentity>>,
-    /// Cached upstream `rustls::ClientConfig`s built lazily from `backend_tls`
-    /// + `client_identity` for this config snapshot.
-    pub(crate) tls_client_configs:
-        Arc<dashmap::DashMap<crate::router::NamespacedBackendKey, Arc<rustls::ClientConfig>>>,
+    /// True when `GatewayBackendTls.cert_blocked == true` for this Gateway;
+    /// outbound `TLSRoute` `Terminate` TLS dials fail closed.
+    pub client_cert_blocked: bool,
+    /// Optional compiled per-Gateway TLS crypto policy (used for `TLSRoute`
+    /// `Terminate` upstream TLS re-encryption).
+    pub tls_policy: Option<Arc<crate::tls_policy::CompiledTlsPolicy>>,
+    /// Cached upstream TLS client configurations built lazily from `backend_tls`
+    /// + `client_identity` + `tls_policy` for this config snapshot.
+    pub(crate) tls_client_configs: Arc<
+        dashmap::DashMap<crate::router::NamespacedBackendKey, crate::tls::CachedBackendTlsConfig>,
+    >,
 }
 
 impl L4Config {
-    /// Return a cached or freshly constructed `rustls::ClientConfig` for a
-    /// valid `BackendTLSPolicy` targeting `(namespace, service, port)`.
+    /// Return a cached or freshly constructed `rustls::ClientConfig` (plus an
+    /// optional per-dial `client_identity_withheld` flag when backend `enforce`
+    /// and a client identity are both active) for a valid `BackendTLSPolicy`
+    /// targeting `(namespace, service, port)`.
     pub(crate) fn backend_tls_client_config(
         &self,
         namespace: &str,
         service: &str,
         port: u16,
         info: &crate::router::BackendTlsInfo,
-    ) -> Result<Arc<rustls::ClientConfig>, String> {
+    ) -> Result<
+        (
+            Arc<rustls::ClientConfig>,
+            Option<Arc<std::sync::atomic::AtomicBool>>,
+        ),
+        String,
+    > {
+        if self.client_cert_blocked {
+            return Err(format!(
+                "Gateway backend client certificate is blocked by TLS crypto policy; refusing upstream TLS connection to {namespace}/{service}:{port}"
+            ));
+        }
         let key: crate::router::NamespacedBackendKey =
             (Arc::from(namespace), Arc::from(service), port);
         if let Some(existing) = self.tls_client_configs.get(&key) {
-            return Ok(Arc::clone(existing.value()));
+            return Ok(existing.value().for_dial());
         }
-        let built =
-            crate::tls::build_backend_tls_client_config(info, self.client_identity.as_deref())?;
-        self.tls_client_configs.insert(key, Arc::clone(&built));
-        Ok(built)
+        let enforce = self
+            .tls_policy
+            .as_deref()
+            .and_then(|p| p.enforce_backend.as_ref());
+        let built = crate::tls::build_backend_tls_client_config_for_policy(
+            info,
+            self.client_identity.as_deref(),
+            enforce,
+        )?;
+        let dial = built.for_dial();
+        self.tls_client_configs.insert(key, built);
+        Ok(dial)
     }
 }
 
@@ -554,6 +582,31 @@ pub enum TlsMode {
     Terminate,
 }
 
+/// Canonical equality key for reusing a prebuilt `TLSRoute` `Terminate`
+/// `Arc<rustls::ServerConfig>` across endpoint-only config updates.
+#[derive(PartialEq, Eq)]
+pub(crate) struct TerminateConfigKey {
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub policy: Option<Arc<crate::tls_policy::CompiledTlsPolicy>>,
+}
+
+impl Drop for TerminateConfigKey {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.key_pem.zeroize();
+        self.cert_pem.zeroize();
+    }
+}
+
+impl std::fmt::Debug for TerminateConfigKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TerminateConfigKey")
+            .field("has_policy", &self.policy.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// A TLS listener with its hostname restriction and routes.
 /// Handles both Passthrough and Terminate modes.
 #[derive(Debug, Clone)]
@@ -567,6 +620,17 @@ pub struct TlsPassthroughListener {
     pub tls_mode: TlsMode,
     /// For Terminate mode: the TLS certificate for termination.
     pub cert: Option<Arc<rustls::sign::CertifiedKey>>,
+    /// Prebuilt `rustls::ServerConfig` for `Terminate` mode (or a deny-all
+    /// `ServerConfig` emitting `access_denied` when `cert_blocked == true`).
+    pub terminate_server_config: Option<Arc<rustls::ServerConfig>>,
+    /// Explicit deny-all tombstone when the controller marked this `Terminate`
+    /// listener's certificate as blocked (`tls_cert_blocked`) or dataplane
+    /// classification rejected it under `enforce`. Distinct from a malformed
+    /// or missing certificate (`cert == None && !cert_blocked`).
+    pub cert_blocked: bool,
+    /// Equality key of `terminate_server_config` for reuse across endpoint-only
+    /// config updates.
+    pub(crate) terminate_config_key: Option<Arc<TerminateConfigKey>>,
     /// Gateway listener port (used to determine which port to bind).
     pub listener_port: u16,
 }
@@ -601,9 +665,11 @@ pub enum MuxDecision {
         service: String,
         port: u16,
         cert: Arc<rustls::sign::CertifiedKey>,
+        server_config: Option<Arc<rustls::ServerConfig>>,
     },
     /// Reject the connection (drop it). Used when SNI matches a TLS Passthrough listener
-    /// hostname but no passthrough route exists for it.
+    /// hostname but no passthrough route exists for it, or when a Terminate listener's
+    /// certificate is blocked or unusable.
     Reject,
 }
 
@@ -646,12 +712,15 @@ fn sni_mux_decision_over<'a>(
                         port: target.port,
                     },
                     TlsMode::Terminate => {
-                        if let Some(ref cert) = listener.cert {
+                        if listener.cert_blocked {
+                            MuxDecision::Reject
+                        } else if let Some(ref cert) = listener.cert {
                             MuxDecision::TlsTerminate {
                                 namespace: target.namespace.clone(),
                                 service: target.service.clone(),
                                 port: target.port,
                                 cert: cert.clone(),
+                                server_config: listener.terminate_server_config.clone(),
                             }
                         } else {
                             // Terminate mode but no cert — reject
@@ -838,13 +907,27 @@ pub struct Handoffs {
 /// step 3 as a whole within the [`ConnectLimit`].
 async fn handle_tls_terminate(
     stream: tokio::net::TcpStream,
-    cert: Arc<rustls::sign::CertifiedKey>,
+    server_config: Arc<rustls::ServerConfig>,
     backend_addr: &str,
-    backend_tls: Option<(String, Arc<rustls::ClientConfig>)>,
+    backend_tls: Option<(
+        String,
+        Arc<rustls::ClientConfig>,
+        Option<Arc<std::sync::atomic::AtomicBool>>,
+    )>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let limit = ConnectLimit::from_env();
     let connect = tokio::net::TcpStream::connect(backend_addr);
-    end_session(terminate_tls(stream, cert, backend_addr, limit, connect, backend_tls).await?)
+    end_session(
+        terminate_tls(
+            stream,
+            server_config,
+            backend_addr,
+            limit,
+            connect,
+            backend_tls,
+        )
+        .await?,
+    )
 }
 
 /// [`handle_tls_terminate`] over any transport. `connect` runs once the client
@@ -852,11 +935,15 @@ async fn handle_tls_terminate(
 /// outer ones; the inner result is how the session ended.
 async fn terminate_tls<C, U>(
     stream: C,
-    cert: Arc<rustls::sign::CertifiedKey>,
+    server_config: Arc<rustls::ServerConfig>,
     backend_addr: &str,
     limit: ConnectLimit,
     connect: impl std::future::Future<Output = std::io::Result<U>>,
-    backend_tls: Option<(String, Arc<rustls::ClientConfig>)>,
+    backend_tls: Option<(
+        String,
+        Arc<rustls::ClientConfig>,
+        Option<Arc<std::sync::atomic::AtomicBool>>,
+    )>,
 ) -> Result<std::io::Result<(u64, u64)>, Box<dyn std::error::Error>>
 where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -865,31 +952,29 @@ where
     use tokio_rustls::{TlsAcceptor, TlsConnector};
 
     let upstream_tls_params = match backend_tls {
-        Some((hostname, client_config)) => {
+        Some((hostname, client_config, withheld)) => {
             let server_name = rustls_pki_types::ServerName::try_from(hostname.clone())
                 .map_err(|e| format!("invalid BackendTLSPolicy hostname '{}': {}", hostname, e))?;
-            Some((server_name, TlsConnector::from(client_config)))
+            Some((server_name, TlsConnector::from(client_config), withheld))
         }
         None => None,
     };
 
-    let mut server_config =
-        rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
-            .with_safe_default_protocol_versions()
-            .map_err(|e| format!("failed to configure TLS terminate server versions: {e}"))?
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(SingleCertResolver(cert)));
-
-    // No ALPN for raw TCP proxy (TLSRoute Terminate just decrypts and forwards TCP)
-    server_config.alpn_protocols = Vec::new();
-
-    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let acceptor = TlsAcceptor::from(server_config);
     let tls_stream = crate::tls::limit_handshake("client", acceptor.accept(stream)).await?;
     let idle = l4_idle_timeout();
     Ok(match upstream_tls_params {
-        Some((server_name, connector)) => {
+        Some((server_name, connector, withheld)) => {
             let dial = async { connector.connect(server_name, connect.await?).await };
             let upstream_tls = limit.run(backend_addr, dial).await?;
+            if let Some(flag) = withheld
+                && flag.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(format!(
+                    "outbound TLS connection to {backend_addr} aborted: client identity withheld by TLS crypto policy"
+                )
+                .into());
+            }
             copy_bidirectional_idle(tls_stream, upstream_tls, idle).await
         }
         None => {
@@ -897,24 +982,6 @@ where
             copy_bidirectional_idle(tls_stream, upstream_tcp, idle).await
         }
     })
-}
-
-/// A simple cert resolver that always returns the same cert.
-struct SingleCertResolver(Arc<rustls::sign::CertifiedKey>);
-
-impl std::fmt::Debug for SingleCertResolver {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SingleCertResolver").finish()
-    }
-}
-
-impl rustls::server::ResolvesServerCert for SingleCertResolver {
-    fn resolve(
-        &self,
-        _client_hello: rustls::server::ClientHello<'_>,
-    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        Some(self.0.clone())
-    }
 }
 
 async fn connect_upstream(addr: &str) -> std::io::Result<tokio::net::TcpStream> {
@@ -1164,8 +1231,19 @@ async fn handle_l4_connection(
                     namespace,
                     service,
                     port: backend_port,
-                    cert,
+                    cert: _,
+                    server_config,
                 } => {
+                    let Some(server_config) = server_config else {
+                        warn!(
+                            "L4 proxy: TLS terminate {:?} {} on port {} has no prebuilt ServerConfig; rejecting",
+                            sni, peer, port
+                        );
+                        return Err(format!(
+                            "TLSRoute Terminate listener on port {port} has no prebuilt ServerConfig"
+                        )
+                        .into());
+                    };
                     let backend_tls = match crate::router::lookup_backend_tls_entry(
                         &cfg.backend_tls,
                         &namespace,
@@ -1185,7 +1263,7 @@ async fn handle_l4_connection(
                             .into());
                         }
                         Some(crate::router::BackendTlsEntry::Valid(info)) => {
-                            let client_config = cfg
+                            let (client_config, withheld) = cfg
                                 .backend_tls_client_config(&namespace, &service, backend_port, info)
                                 .map_err(|e| {
                                     format!(
@@ -1193,7 +1271,7 @@ async fn handle_l4_connection(
                                         namespace, service, backend_port, e
                                     )
                                 })?;
-                            Some((info.hostname.to_string(), client_config))
+                            Some((info.hostname.to_string(), client_config, withheld))
                         }
                     };
                     let addr =
@@ -1211,7 +1289,7 @@ async fn handle_l4_connection(
                         addr,
                         backend_tls.is_some()
                     );
-                    handle_tls_terminate(stream, cert, &addr, backend_tls).await?;
+                    handle_tls_terminate(stream, server_config, &addr, backend_tls).await?;
                 }
                 MuxDecision::Terminate => {
                     if cfg.https_ports.contains(&port) {
@@ -1233,13 +1311,27 @@ async fn handle_l4_connection(
                     }
                 }
                 MuxDecision::Reject => {
-                    warn!(
-                        "L4 proxy: reject {:?} {} on port {} (matches TLS listener but no passthrough route)",
-                        sni.as_deref().unwrap_or("<no SNI>"),
-                        peer,
-                        port
-                    );
-                    drop(stream);
+                    if let Some(deny_cfg) =
+                        blocked_terminate_server_config(&cfg, sni.as_deref(), port)
+                    {
+                        warn!(
+                            "L4 proxy: denying {:?} {} on port {} (access_denied: TLSRoute Terminate certificate is blocked)",
+                            sni.as_deref().unwrap_or("<no SNI>"),
+                            peer,
+                            port
+                        );
+                        let acceptor = tokio_rustls::TlsAcceptor::from(deny_cfg);
+                        let _ =
+                            crate::tls::limit_handshake("client", acceptor.accept(stream)).await;
+                    } else {
+                        warn!(
+                            "L4 proxy: reject {:?} {} on port {} (matches TLS listener but no passthrough route)",
+                            sni.as_deref().unwrap_or("<no SNI>"),
+                            peer,
+                            port
+                        );
+                        drop(stream);
+                    }
                 }
             }
             Ok(())
@@ -1287,6 +1379,30 @@ pub fn sni_mux_decision_for_port(cfg: &L4Config, sni: Option<&str>, port: u16) -
         .iter()
         .filter(|l| l.listener_port == port || l.listener_port == 0);
     sni_mux_decision_over(on_port, sni)
+}
+
+/// If `sni` on `port` matches a `TLSRoute` `Terminate` listener whose
+/// certificate is explicitly blocked (`cert_blocked == true`), return its
+/// prebuilt deny-all `ServerConfig` so the peer receives a fatal
+/// `access_denied` TLS alert.
+fn blocked_terminate_server_config(
+    cfg: &L4Config,
+    sni: Option<&str>,
+    port: u16,
+) -> Option<Arc<rustls::ServerConfig>> {
+    let hostname = sni
+        .map(|h| h.strip_suffix('.').unwrap_or(h))
+        .filter(|h| !h.is_empty())?;
+    let on_port = cfg
+        .tls_listeners
+        .iter()
+        .filter(|l| l.listener_port == port || l.listener_port == 0);
+    let best = find_best_matching_listener(hostname, on_port)?;
+    if best.tls_mode == TlsMode::Terminate && best.cert_blocked {
+        lookup_route_in_listener(hostname, &best.routes)?;
+        return best.terminate_server_config.clone();
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1384,6 +1500,9 @@ mod tests {
             routes: HashMap::new(),
             tls_mode: TlsMode::Passthrough,
             cert: None,
+            terminate_server_config: None,
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 8443,
         });
         assert_eq!(port_role(&cfg, 80), PortRole::Http);
@@ -1410,6 +1529,9 @@ mod tests {
             routes,
             tls_mode: TlsMode::Passthrough,
             cert: None,
+            terminate_server_config: None,
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 8443,
         });
         cfg.https_ports.insert(443);
@@ -1642,6 +1764,9 @@ mod tests {
             ]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
+            terminate_server_config: None,
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 0,
         });
 
@@ -1786,6 +1911,9 @@ mod tests {
             routes: HashMap::new(),
             tls_mode: TlsMode::Passthrough,
             cert: None,
+            terminate_server_config: None,
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 8443,
         });
         let ports: Vec<u16> = desired_l4_ports(&cfg).into_iter().collect();
@@ -1827,6 +1955,9 @@ mod tests {
                         routes: HashMap::new(),
                         tls_mode: TlsMode::Passthrough,
                         cert: None,
+                        terminate_server_config: None,
+                        cert_blocked: false,
+                        terminate_config_key: None,
                         listener_port: wanted,
                     })
                 });
@@ -1897,6 +2028,9 @@ mod tests {
             )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
+            terminate_server_config: None,
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 0,
         });
 
@@ -1946,6 +2080,9 @@ mod tests {
             )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
+            terminate_server_config: None,
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 0,
         });
         cfg.tls_listeners.push(TlsPassthroughListener {
@@ -1956,6 +2093,9 @@ mod tests {
             )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
+            terminate_server_config: None,
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 0,
         });
 
@@ -2015,6 +2155,9 @@ mod tests {
             .collect(),
             tls_mode: TlsMode::Passthrough,
             cert: None,
+            terminate_server_config: None,
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 443,
         };
         let cfg = L4Config {
@@ -2077,6 +2220,9 @@ mod tests {
             ]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
+            terminate_server_config: None,
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 0,
         });
 
@@ -2120,6 +2266,9 @@ mod tests {
             )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
+            terminate_server_config: None,
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 0,
         });
 
@@ -2153,6 +2302,9 @@ mod tests {
             )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
+            terminate_server_config: None,
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 0,
         });
 
@@ -2188,7 +2340,12 @@ mod tests {
                 TlsBackendTarget::new("", "terminate-backend", 9443),
             )]),
             tls_mode: TlsMode::Terminate,
-            cert: Some(Arc::new(ck)),
+            cert: Some(Arc::new(ck.clone())),
+            terminate_server_config: Some(
+                crate::tls::build_tls_terminate_server_config(Arc::new(ck), None).unwrap(),
+            ),
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 8443,
         });
 
@@ -2233,6 +2390,9 @@ mod tests {
             )]),
             tls_mode: TlsMode::Terminate,
             cert: None, // No cert
+            terminate_server_config: None,
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 8443,
         });
 
@@ -2261,6 +2421,9 @@ mod tests {
             )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
+            terminate_server_config: None,
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 443,
         });
         // Terminate listener
@@ -2271,7 +2434,12 @@ mod tests {
                 TlsBackendTarget::new("", "term-backend", 9443),
             )]),
             tls_mode: TlsMode::Terminate,
-            cert: Some(Arc::new(ck)),
+            cert: Some(Arc::new(ck.clone())),
+            terminate_server_config: Some(
+                crate::tls::build_tls_terminate_server_config(Arc::new(ck), None).unwrap(),
+            ),
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 8443,
         });
 
@@ -2310,7 +2478,12 @@ mod tests {
                 TlsBackendTarget::new("", "tcp-backend", 3000),
             )]),
             tls_mode: TlsMode::Terminate,
-            cert: Some(Arc::new(ck)),
+            cert: Some(Arc::new(ck.clone())),
+            terminate_server_config: Some(
+                crate::tls::build_tls_terminate_server_config(Arc::new(ck), None).unwrap(),
+            ),
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 8883,
         });
         cfg.tls_listeners.push(TlsPassthroughListener {
@@ -2321,6 +2494,9 @@ mod tests {
             )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
+            terminate_server_config: None,
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 8883,
         });
 
@@ -2360,6 +2536,9 @@ mod tests {
                 routes: HashMap::new(),
                 tls_mode: TlsMode::Passthrough,
                 cert: None,
+                terminate_server_config: None,
+                cert_blocked: false,
+                terminate_config_key: None,
                 listener_port: 443,
             },
             TlsPassthroughListener {
@@ -2367,6 +2546,9 @@ mod tests {
                 routes: HashMap::new(),
                 tls_mode: TlsMode::Terminate,
                 cert: None,
+                terminate_server_config: None,
+                cert_blocked: false,
+                terminate_config_key: None,
                 listener_port: 443,
             },
         ];
@@ -2386,6 +2568,9 @@ mod tests {
                 routes: HashMap::new(),
                 tls_mode: TlsMode::Passthrough,
                 cert: None,
+                terminate_server_config: None,
+                cert_blocked: false,
+                terminate_config_key: None,
                 listener_port: 443,
             },
             TlsPassthroughListener {
@@ -2393,6 +2578,9 @@ mod tests {
                 routes: HashMap::new(),
                 tls_mode: TlsMode::Terminate,
                 cert: None,
+                terminate_server_config: None,
+                cert_blocked: false,
+                terminate_config_key: None,
                 listener_port: 443,
             },
         ];
@@ -2411,6 +2599,9 @@ mod tests {
                 routes: HashMap::new(),
                 tls_mode: TlsMode::Passthrough,
                 cert: None,
+                terminate_server_config: None,
+                cert_blocked: false,
+                terminate_config_key: None,
                 listener_port: 443,
             },
             TlsPassthroughListener {
@@ -2418,6 +2609,9 @@ mod tests {
                 routes: HashMap::new(),
                 tls_mode: TlsMode::Terminate,
                 cert: None,
+                terminate_server_config: None,
+                cert_blocked: false,
+                terminate_config_key: None,
                 listener_port: 443,
             },
         ];
@@ -2481,7 +2675,12 @@ mod tests {
                 TlsBackendTarget::new("", "tcp-backend", 3000),
             )]),
             tls_mode: TlsMode::Terminate,
-            cert: Some(Arc::new(ck)),
+            cert: Some(Arc::new(ck.clone())),
+            terminate_server_config: Some(
+                crate::tls::build_tls_terminate_server_config(Arc::new(ck), None).unwrap(),
+            ),
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 8883,
         });
 
@@ -2494,6 +2693,9 @@ mod tests {
             )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
+            terminate_server_config: None,
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 8883,
         });
 
@@ -3240,7 +3442,7 @@ mod tests {
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
-            .with_cert_resolver(Arc::new(SingleCertResolver(ck)));
+            .with_cert_resolver(Arc::new(crate::tls::SingleCertResolver(ck)));
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3361,6 +3563,14 @@ mod tests {
                         routes: HashMap::from([(NAME.into(), target)]),
                         tls_mode,
                         cert: terminate.then(|| Arc::clone(&cert)),
+                        terminate_server_config: (terminate.then(|| Arc::clone(&cert)))
+                            .as_ref()
+                            .map(|c| {
+                                crate::tls::build_tls_terminate_server_config(Arc::clone(c), None)
+                                    .unwrap()
+                            }),
+                        cert_blocked: false,
+                        terminate_config_key: None,
                         listener_port: addr.port(),
                     });
                 }
@@ -3429,7 +3639,12 @@ mod tests {
                 TlsBackendTarget::new("default", "svc", 8080),
             )]),
             tls_mode: TlsMode::Terminate,
-            cert: Some(gw_ck),
+            cert: Some(Arc::clone(&gw_ck)),
+            terminate_server_config: Some(
+                crate::tls::build_tls_terminate_server_config(gw_ck, None).unwrap(),
+            ),
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 0,
         });
         cfg.namespaced_lbs.insert(
@@ -3471,6 +3686,11 @@ mod tests {
                 )]),
                 tls_mode: TlsMode::Terminate,
                 cert: Some(Arc::clone(&gw_ck)),
+                terminate_server_config: (Some(Arc::clone(&gw_ck))).as_ref().map(|c| {
+                    crate::tls::build_tls_terminate_server_config(Arc::clone(c), None).unwrap()
+                }),
+                cert_blocked: false,
+                terminate_config_key: None,
                 listener_port: 0,
             });
             cfg.namespaced_lbs.insert(
@@ -3577,7 +3797,12 @@ mod tests {
                 TlsBackendTarget::new("app", "svc", 8443),
             )]),
             tls_mode: TlsMode::Terminate,
-            cert: Some(gw_ck),
+            cert: Some(Arc::clone(&gw_ck)),
+            terminate_server_config: Some(
+                crate::tls::build_tls_terminate_server_config(gw_ck, None).unwrap(),
+            ),
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 0,
         });
         cfg.namespaced_lbs.insert(
@@ -3695,7 +3920,7 @@ mod tests {
             ..Default::default()
         };
 
-        let cfg = build_l4_config_from_proto(&compiled);
+        let cfg = build_l4_config_from_proto(&compiled).unwrap();
 
         // Route A hits ns-a/backend:8443 verified against CA-A + svc-a.internal.
         let (front_a, task_a) = spawn_l4_front(cfg.clone()).await;
@@ -3742,7 +3967,12 @@ mod tests {
                 TlsBackendTarget::new("default", "svc", 8443),
             )]),
             tls_mode: TlsMode::Terminate,
-            cert: Some(gw_ck),
+            cert: Some(Arc::clone(&gw_ck)),
+            terminate_server_config: Some(
+                crate::tls::build_tls_terminate_server_config(gw_ck, None).unwrap(),
+            ),
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 0,
         });
         cfg.namespaced_lbs.insert(
@@ -3781,5 +4011,885 @@ mod tests {
         drop(tls);
         assert_eq!(reply, b"pq-ok");
         task.await.unwrap().unwrap();
+    }
+
+    // -----------------------------------------------------------------------
+    // MIP-0002 Phase 2 (PR 2b) TLSRoute Terminate & upstream enforce tests
+    // -----------------------------------------------------------------------
+
+    fn mint_typed_ca_and_leaf(
+        cn: &str,
+        ca_alg: &'static rcgen::SignatureAlgorithm,
+        leaf_alg: &'static rcgen::SignatureAlgorithm,
+        client_auth: bool,
+    ) -> (Vec<u8>, String, String, String) {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair,
+        };
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, format!("{cn} CA"));
+        let ca_key = KeyPair::generate_for(ca_alg).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_der = ca_cert.der().to_vec();
+        let ca_pem = ca_cert.pem();
+        let issuer = Issuer::new(ca_params, ca_key);
+
+        let mut leaf = CertificateParams::new(vec![cn.to_string()]).unwrap();
+        leaf.distinguished_name
+            .push(DnType::CommonName, cn.to_string());
+        leaf.extended_key_usages = vec![if client_auth {
+            ExtendedKeyUsagePurpose::ClientAuth
+        } else {
+            ExtendedKeyUsagePurpose::ServerAuth
+        }];
+        let leaf_key = KeyPair::generate_for(leaf_alg).unwrap();
+        let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
+        (ca_der, ca_pem, leaf_cert.pem(), leaf_key.serialize_pem())
+    }
+
+    fn policy_proto(
+        ns: &str,
+        name: &str,
+        enforce: Option<minkgw_types::TlsCryptoRuleSet>,
+        audit: Option<minkgw_types::TlsCryptoRuleSet>,
+        enforce_digest: &str,
+        audit_digest: &str,
+    ) -> minkgw_types::GatewayTlsCryptoPolicy {
+        minkgw_types::GatewayTlsCryptoPolicy {
+            gateway_namespace: ns.to_string(),
+            gateway_name: name.to_string(),
+            enforce,
+            audit,
+            enforce_policy_digest: enforce_digest.to_string(),
+            audit_policy_digest: audit_digest.to_string(),
+        }
+    }
+
+    #[test]
+    fn tls_route_terminate_reuses_server_config_on_endpoint_update_and_rebuilds_on_policy_change() {
+        use crate::config_receiver::build_l4_config_from_proto_with_reuse;
+        use minkgw_types::{BackendEndpoint, BackendGroup, CompiledConfig, TlsPassthroughRoute};
+
+        let (_, _, cert_pem, key_pem) = mint_typed_ca_and_leaf(
+            "term.example.com",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            false,
+        );
+        let make_compiled =
+            |endpoint: &str, policies: Vec<minkgw_types::GatewayTlsCryptoPolicy>| CompiledConfig {
+                tls_passthrough_routes: vec![TlsPassthroughRoute {
+                    sni_hostnames: vec!["term.example.com".into()],
+                    backend_namespace: "app".into(),
+                    backend_service: "svc".into(),
+                    backend_port: 8443,
+                    listener_name: "tls-term".into(),
+                    listener_hostname: "term.example.com".into(),
+                    tls_mode: "Terminate".into(),
+                    cert_pem: cert_pem.clone(),
+                    key_pem: key_pem.clone(),
+                    listener_port: 8443,
+                    gateway_namespace: "infra".into(),
+                    gateway_name: "gw".into(),
+                    ..Default::default()
+                }],
+                backends: vec![BackendGroup {
+                    service_namespace: "app".into(),
+                    service_name: "svc".into(),
+                    port: 8443,
+                    endpoints: vec![BackendEndpoint {
+                        address: endpoint.into(),
+                        port: 8443,
+                    }],
+                    ..Default::default()
+                }],
+                gateway_tls_crypto_policies: policies,
+                ..Default::default()
+            };
+
+        let cfg1 = build_l4_config_from_proto_with_reuse(
+            &make_compiled("10.0.0.1", vec![]),
+            HashMap::new(),
+            &L4Config::default(),
+        )
+        .unwrap();
+        let sc1 = cfg1.tls_listeners[0]
+            .terminate_server_config
+            .clone()
+            .expect("prebuilt ServerConfig");
+
+        // Endpoint-only update keeps exact Arc<ServerConfig>
+        let cfg2 = build_l4_config_from_proto_with_reuse(
+            &make_compiled("10.0.0.2", vec![]),
+            HashMap::new(),
+            &cfg1,
+        )
+        .unwrap();
+        let sc2 = cfg2.tls_listeners[0]
+            .terminate_server_config
+            .clone()
+            .expect("prebuilt ServerConfig");
+        assert!(
+            Arc::ptr_eq(&sc1, &sc2),
+            "endpoint-only update must reuse prebuilt TLSRoute Terminate ServerConfig"
+        );
+
+        // Policy change rebuilds with fresh session_storage and ticketer
+        let enf = policy_proto(
+            "infra",
+            "gw",
+            Some(minkgw_types::TlsCryptoRuleSet {
+                min_tls_version: "TLS1_2".into(),
+                blocked_key_algorithms: vec!["P-256".into()],
+                ..Default::default()
+            }),
+            None,
+            "enf1",
+            "none",
+        );
+        let cfg3 = build_l4_config_from_proto_with_reuse(
+            &make_compiled("10.0.0.2", vec![enf.clone()]),
+            HashMap::new(),
+            &cfg2,
+        )
+        .unwrap();
+        let sc3 = cfg3.tls_listeners[0]
+            .terminate_server_config
+            .clone()
+            .expect("rebuilt ServerConfig");
+        assert!(!Arc::ptr_eq(&sc2, &sc3));
+        assert!(!Arc::ptr_eq(&sc2.session_storage, &sc3.session_storage));
+        assert!(!Arc::ptr_eq(&sc2.ticketer, &sc3.ticketer));
+
+        // Unchanged policy reuses sc3
+        let cfg4 = build_l4_config_from_proto_with_reuse(
+            &make_compiled("10.0.0.3", vec![enf]),
+            HashMap::new(),
+            &cfg3,
+        )
+        .unwrap();
+        let sc4 = cfg4.tls_listeners[0]
+            .terminate_server_config
+            .clone()
+            .expect("reused ServerConfig");
+        assert!(Arc::ptr_eq(&sc3, &sc4));
+    }
+
+    #[tokio::test]
+    async fn tls_route_terminate_cert_blocked_tombstone_vs_malformed_and_access_denied_alert() {
+        use crate::config_receiver::build_l4_config_from_proto;
+        use minkgw_types::{CompiledConfig, TlsPassthroughRoute};
+
+        let (ca_der, _, cert_pem, key_pem) = mint_typed_ca_and_leaf(
+            "blocked.example.com",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            false,
+        );
+        let blocked_route = TlsPassthroughRoute {
+            sni_hostnames: vec!["blocked.example.com".into()],
+            backend_namespace: "app".into(),
+            backend_service: "svc".into(),
+            backend_port: 8443,
+            listener_name: "tls-term".into(),
+            listener_hostname: "blocked.example.com".into(),
+            tls_mode: "Terminate".into(),
+            tls_cert_blocked: true,
+            listener_port: 0,
+            ..Default::default()
+        };
+        let healthy_route = TlsPassthroughRoute {
+            tls_cert_blocked: false,
+            cert_pem,
+            key_pem,
+            ..blocked_route.clone()
+        };
+        let malformed_route = TlsPassthroughRoute {
+            tls_cert_blocked: false,
+            cert_pem: "not a cert".into(),
+            key_pem: "not a key".into(),
+            ..blocked_route.clone()
+        };
+
+        // Malformed cert: cert_blocked == false, cert == None, terminate_server_config == None
+        let malformed_cfg = build_l4_config_from_proto(&CompiledConfig {
+            tls_passthrough_routes: vec![malformed_route],
+            ..Default::default()
+        })
+        .unwrap();
+        let ml = &malformed_cfg.tls_listeners[0];
+        assert!(!ml.cert_blocked);
+        assert!(ml.cert.is_none());
+        assert!(ml.terminate_server_config.is_none());
+
+        // Two blocked routes sharing one Terminate listener retain both routes
+        // and build a single deny-all tombstone ServerConfig.
+        let blocked_route_2 = TlsPassthroughRoute {
+            sni_hostnames: vec!["other.blocked.example.com".into()],
+            backend_service: "svc-2".into(),
+            ..blocked_route.clone()
+        };
+        let multi_blocked = build_l4_config_from_proto(&CompiledConfig {
+            tls_passthrough_routes: vec![blocked_route.clone(), blocked_route_2],
+            ..Default::default()
+        })
+        .unwrap();
+        let mbl = &multi_blocked.tls_listeners[0];
+        assert!(mbl.cert_blocked);
+        assert!(mbl.cert.is_none());
+        assert!(mbl.terminate_server_config.is_some());
+        assert_eq!(mbl.routes.len(), 2);
+        assert_eq!(mbl.routes["blocked.example.com"].service, "svc");
+        assert_eq!(mbl.routes["other.blocked.example.com"].service, "svc-2");
+
+        // Blocked tombstone wins in BOTH orders against a healthy route on the same listener
+        for routes in [
+            vec![blocked_route.clone(), healthy_route.clone()],
+            vec![healthy_route, blocked_route],
+        ] {
+            let blocked_cfg = build_l4_config_from_proto(&CompiledConfig {
+                tls_passthrough_routes: routes,
+                ..Default::default()
+            })
+            .unwrap();
+            let bl = &blocked_cfg.tls_listeners[0];
+            assert!(bl.cert_blocked, "tombstone flag must be set");
+            assert!(bl.cert.is_none());
+            assert!(
+                bl.terminate_server_config.is_some(),
+                "deny-all ServerConfig"
+            );
+            assert!(matches!(
+                sni_mux_decision(&blocked_cfg, Some("blocked.example.com")),
+                MuxDecision::Reject
+            ));
+
+            // Real TLS client receives fatal AccessDenied alert
+            let (front_addr, task) = spawn_l4_front(blocked_cfg).await;
+            let mut roots = rustls::RootCertStore::empty();
+            roots
+                .add(rustls_pki_types::CertificateDer::from(ca_der.clone()))
+                .unwrap();
+            let client_cfg = Arc::new(
+                rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            );
+            let tcp = tokio::net::TcpStream::connect(front_addr).await.unwrap();
+            let name = rustls_pki_types::ServerName::try_from("blocked.example.com").unwrap();
+            let err = tokio_rustls::TlsConnector::from(client_cfg)
+                .connect(name, tcp)
+                .await
+                .unwrap_err();
+            let rustls_err = err
+                .into_inner()
+                .and_then(|e| e.downcast::<rustls::Error>().ok())
+                .map(|b| *b)
+                .expect("expected rustls::Error");
+            assert!(
+                matches!(
+                    rustls_err,
+                    rustls::Error::AlertReceived(rustls::AlertDescription::AccessDenied)
+                ),
+                "expected AccessDenied alert, got {rustls_err:?}"
+            );
+            let _ = task.await;
+        }
+    }
+
+    #[test]
+    fn tls_route_terminate_dataplane_detected_p256_cert_installs_blocked_tombstone() {
+        use crate::config_receiver::build_l4_config_from_proto;
+        use minkgw_types::{CompiledConfig, TlsPassthroughRoute};
+
+        let (_, _, p256_cert, p256_key) = mint_typed_ca_and_leaf(
+            "p256.example.com",
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            false,
+        );
+        let cfg = build_l4_config_from_proto(&CompiledConfig {
+            tls_passthrough_routes: vec![TlsPassthroughRoute {
+                sni_hostnames: vec!["p256.example.com".into()],
+                backend_namespace: "app".into(),
+                backend_service: "svc".into(),
+                backend_port: 8443,
+                listener_name: "tls-term".into(),
+                listener_hostname: "p256.example.com".into(),
+                tls_mode: "Terminate".into(),
+                cert_pem: p256_cert,
+                key_pem: p256_key,
+                listener_port: 8443,
+                gateway_namespace: "infra".into(),
+                gateway_name: "gw".into(),
+                ..Default::default()
+            }],
+            gateway_tls_crypto_policies: vec![policy_proto(
+                "infra",
+                "gw",
+                Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: "TLS1_2".into(),
+                    blocked_key_algorithms: vec!["P-256".into()],
+                    ..Default::default()
+                }),
+                None,
+                "enf1",
+                "none",
+            )],
+            ..Default::default()
+        })
+        .unwrap();
+        let l = &cfg.tls_listeners[0];
+        assert!(l.cert_blocked);
+        assert!(l.cert.is_none());
+        assert!(l.terminate_server_config.is_some());
+        assert!(matches!(
+            sni_mux_decision_for_port(&cfg, Some("p256.example.com"), 8443),
+            MuxDecision::Reject
+        ));
+    }
+
+    #[tokio::test]
+    async fn tls_route_terminate_upstream_enforce_and_client_cert_blocked_fail_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (gw_ca_der, _, gw_cert_pem, gw_key_pem) = mint_typed_ca_and_leaf(
+            "edge.example.com",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            false,
+        );
+        let gw_ck =
+            Arc::new(crate::tls::load_certified_key_from_pem(&gw_cert_pem, &gw_key_pem).unwrap());
+        let (p256_be_ca_der, _, p256_be_cert_pem, p256_be_key_pem) = mint_typed_ca_and_leaf(
+            "backend.internal",
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            &rcgen::PKCS_ECDSA_P256_SHA256,
+            false,
+        );
+        let (p384_be_ca_der, _, p384_be_cert_pem, p384_be_key_pem) = mint_typed_ca_and_leaf(
+            "backend.internal",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            false,
+        );
+        let p256_be_addr = spawn_tls_backend(&p256_be_cert_pem, &p256_be_key_pem, b"bad").await;
+        let p384_be_addr = spawn_tls_backend(&p384_be_cert_pem, &p384_be_key_pem, b"ok").await;
+
+        let policy = Arc::new(
+            crate::tls_policy::CompiledTlsPolicy::compile_from_proto(&policy_proto(
+                "infra",
+                "gw",
+                Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: "TLS1_2".into(),
+                    blocked_key_algorithms: vec!["P-256".into()],
+                    ..Default::default()
+                }),
+                None,
+                "enf1",
+                "none",
+            ))
+            .unwrap(),
+        );
+        let make_cfg = |be_ca: Vec<u8>,
+                        be_addr: std::net::SocketAddr,
+                        client_cert_blocked: bool| {
+            let mut cfg = L4Config::default();
+            cfg.tls_listeners.push(TlsPassthroughListener {
+                hostname: "edge.example.com".into(),
+                routes: HashMap::from([(
+                    "edge.example.com".into(),
+                    TlsBackendTarget::new("app", "backend", 8443),
+                )]),
+                tls_mode: TlsMode::Terminate,
+                cert: Some(Arc::clone(&gw_ck)),
+                terminate_server_config: Some(
+                    crate::tls::build_tls_terminate_server_config(
+                        Arc::clone(&gw_ck),
+                        policy.enforce_frontend.as_deref(),
+                    )
+                    .unwrap(),
+                ),
+                cert_blocked: false,
+                terminate_config_key: None,
+                listener_port: 0,
+            });
+            cfg.backend_tls.insert(
+                (Arc::from("app"), Arc::from("backend"), 8443),
+                crate::router::BackendTlsEntry::Valid(Arc::new(crate::router::BackendTlsInfo {
+                    ca_certs_der: Arc::new(vec![be_ca]),
+                    hostname: Arc::from("backend.internal"),
+                    subject_alt_names: Arc::new(Vec::new()),
+                    stack: Default::default(),
+                })),
+            );
+            cfg.namespaced_lbs.insert(
+                (Arc::from("app"), Arc::from("backend"), 8443),
+                Arc::new(crate::pool::Pool::new([be_addr])),
+            );
+            cfg.tls_policy = Some(Arc::clone(&policy));
+            cfg.client_cert_blocked = client_cert_blocked;
+            cfg
+        };
+
+        let dial_front = |cfg: L4Config| {
+            let gw_ca = gw_ca_der.clone();
+            async move {
+                let (front_addr, task) = spawn_l4_front(cfg).await;
+                let mut roots = rustls::RootCertStore::empty();
+                roots
+                    .add(rustls_pki_types::CertificateDer::from(gw_ca))
+                    .unwrap();
+                let client_cfg = Arc::new(
+                    rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+                        .with_safe_default_protocol_versions()
+                        .unwrap()
+                        .with_root_certificates(roots)
+                        .with_no_client_auth(),
+                );
+                let tcp = tokio::net::TcpStream::connect(front_addr).await.unwrap();
+                let name = rustls_pki_types::ServerName::try_from("edge.example.com").unwrap();
+                let mut buf = Vec::new();
+                if let Ok(mut tls) = tokio_rustls::TlsConnector::from(client_cfg)
+                    .connect(name, tcp)
+                    .await
+                {
+                    let _ = tls.write_all(b"ping").await;
+                    let _ = tls.flush().await;
+                    let _ = tls.read_to_end(&mut buf).await;
+                }
+                let res = task.await.unwrap();
+                (res, buf)
+            }
+        };
+
+        // 1. P-256 backend fails closed under enforce
+        let (res, buf) = dial_front(make_cfg(p256_be_ca_der, p256_be_addr, false)).await;
+        assert!(res.is_err(), "P-256 backend must fail closed");
+        assert!(buf.is_empty());
+
+        // 2. GatewayBackendTls.cert_blocked fails closed even with compliant P-384 backend
+        let (res, buf) = dial_front(make_cfg(p384_be_ca_der.clone(), p384_be_addr, true)).await;
+        assert!(res.is_err(), "client_cert_blocked must fail closed");
+        assert!(buf.is_empty());
+
+        // 3. Compliant P-384 backend succeeds
+        let (res, buf) = dial_front(make_cfg(p384_be_ca_der, p384_be_addr, false)).await;
+        assert!(res.is_ok(), "compliant P-384 backend must succeed: {res:?}");
+        assert_eq!(buf, b"ok");
+    }
+
+    #[tokio::test]
+    async fn tls_route_terminate_upstream_client_identity_withheld_fails_closed_tls12_dial1_and_dial2()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Debug)]
+        struct NarrowSchemeOptionalClientAuth {
+            inner: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+            schemes: Vec<rustls::SignatureScheme>,
+        }
+        impl rustls::server::danger::ClientCertVerifier for NarrowSchemeOptionalClientAuth {
+            fn offer_client_auth(&self) -> bool {
+                true
+            }
+            fn client_auth_mandatory(&self) -> bool {
+                false
+            }
+            fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+                self.inner.root_hint_subjects()
+            }
+            fn verify_client_cert(
+                &self,
+                end_entity: &rustls_pki_types::CertificateDer<'_>,
+                intermediates: &[rustls_pki_types::CertificateDer<'_>],
+                now: rustls_pki_types::UnixTime,
+            ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+                self.inner
+                    .verify_client_cert(end_entity, intermediates, now)
+            }
+            fn verify_tls12_signature(
+                &self,
+                message: &[u8],
+                cert: &rustls_pki_types::CertificateDer<'_>,
+                dss: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                self.inner.verify_tls12_signature(message, cert, dss)
+            }
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &rustls_pki_types::CertificateDer<'_>,
+                dss: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                self.inner.verify_tls13_signature(message, cert, dss)
+            }
+            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                self.schemes.clone()
+            }
+        }
+
+        // Backend: TLS 1.2 optional client auth offering only P-256 scheme (plus RSA_PSS_SHA256)
+        let (be_ca_der, _, be_cert_pem, be_key_pem) = mint_typed_ca_and_leaf(
+            "mtls.internal",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            false,
+        );
+        let (_, client_ca_pem, client_cert_pem, client_key_pem) = mint_typed_ca_and_leaf(
+            "gw-client",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            true,
+        );
+        let be_ck =
+            Arc::new(crate::tls::load_certified_key_from_pem(&be_cert_pem, &be_key_pem).unwrap());
+        let mut client_roots = rustls::RootCertStore::empty();
+        use rustls_pki_types::pem::PemObject;
+        for c in rustls_pki_types::CertificateDer::pem_slice_iter(client_ca_pem.as_bytes()) {
+            client_roots.add(c.unwrap()).unwrap();
+        }
+        let inner_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(client_roots),
+            crate::tls::crypto_provider(),
+        )
+        .allow_unauthenticated()
+        .build()
+        .unwrap();
+        let narrow = Arc::new(NarrowSchemeOptionalClientAuth {
+            inner: inner_verifier,
+            schemes: vec![
+                rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+                rustls::SignatureScheme::RSA_PSS_SHA256,
+            ],
+        });
+        let be_server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .unwrap()
+                .with_client_cert_verifier(narrow)
+                .with_cert_resolver(Arc::new(crate::tls::SingleCertResolver(be_ck))),
+        );
+        let be_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let be_addr = be_listener.local_addr().unwrap();
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        let bytes_read_srv = Arc::clone(&bytes_read);
+        let be_acceptor = tokio_rustls::TlsAcceptor::from(be_server_cfg);
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = be_listener.accept().await else {
+                    break;
+                };
+                let acceptor = be_acceptor.clone();
+                let counter = Arc::clone(&bytes_read_srv);
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(sock).await {
+                        let mut buf = [0u8; 64];
+                        if let Ok(n) = tls.read(&mut buf).await {
+                            counter.fetch_add(n, Ordering::SeqCst);
+                        }
+                        let _ = tls.write_all(b"should-never-reach").await;
+                    }
+                });
+            }
+        });
+
+        let policy = Arc::new(
+            crate::tls_policy::CompiledTlsPolicy::compile_from_proto(&policy_proto(
+                "infra",
+                "gw",
+                Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: "TLS1_2".into(),
+                    blocked_key_algorithms: vec!["P-256".into()],
+                    ..Default::default()
+                }),
+                None,
+                "enf-mtls",
+                "none",
+            ))
+            .unwrap(),
+        );
+        let client_id = Arc::new(
+            crate::config_receiver::parse_client_cert_key(&client_cert_pem, &client_key_pem)
+                .unwrap(),
+        );
+        let (gw_ca_der, _, gw_cert_pem, gw_key_pem) = mint_typed_ca_and_leaf(
+            "mtls-edge.example.com",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            false,
+        );
+        let gw_ck =
+            Arc::new(crate::tls::load_certified_key_from_pem(&gw_cert_pem, &gw_key_pem).unwrap());
+        let mut cfg = L4Config::default();
+        cfg.tls_listeners.push(TlsPassthroughListener {
+            hostname: "mtls-edge.example.com".into(),
+            routes: HashMap::from([(
+                "mtls-edge.example.com".into(),
+                TlsBackendTarget::new("app", "mtls", 8443),
+            )]),
+            tls_mode: TlsMode::Terminate,
+            cert: Some(Arc::clone(&gw_ck)),
+            terminate_server_config: Some(
+                crate::tls::build_tls_terminate_server_config(
+                    gw_ck,
+                    policy.enforce_frontend.as_deref(),
+                )
+                .unwrap(),
+            ),
+            cert_blocked: false,
+            terminate_config_key: None,
+            listener_port: 0,
+        });
+        cfg.backend_tls.insert(
+            (Arc::from("app"), Arc::from("mtls"), 8443),
+            crate::router::BackendTlsEntry::Valid(Arc::new(crate::router::BackendTlsInfo {
+                ca_certs_der: Arc::new(vec![be_ca_der]),
+                hostname: Arc::from("mtls.internal"),
+                subject_alt_names: Arc::new(Vec::new()),
+                stack: Default::default(),
+            })),
+        );
+        cfg.namespaced_lbs.insert(
+            (Arc::from("app"), Arc::from("mtls"), 8443),
+            Arc::new(crate::pool::Pool::new([be_addr])),
+        );
+        cfg.client_identity = Some(client_id);
+        cfg.tls_policy = Some(policy);
+
+        // Two sequential dials against the SAME L4Config (TLS 1.2 session resumption disabled):
+        // BOTH dial 1 and dial 2 must fail closed with ZERO request bytes sent to the backend.
+        for dial in 1..=2 {
+            let (front_addr, task) = spawn_l4_front(cfg.clone()).await;
+            let mut roots = rustls::RootCertStore::empty();
+            roots
+                .add(rustls_pki_types::CertificateDer::from(gw_ca_der.clone()))
+                .unwrap();
+            let client_cfg = Arc::new(
+                rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            );
+            let tcp = tokio::net::TcpStream::connect(front_addr).await.unwrap();
+            let name = rustls_pki_types::ServerName::try_from("mtls-edge.example.com").unwrap();
+            let mut tls = tokio_rustls::TlsConnector::from(client_cfg)
+                .connect(name, tcp)
+                .await
+                .unwrap();
+            let _ = tls.write_all(b"secret").await;
+            let _ = tls.flush().await;
+            let mut reply = Vec::new();
+            let _ = tls.read_to_end(&mut reply).await;
+            let err = task.await.unwrap().expect_err(&format!(
+                "dial {dial} must fail closed when client identity is withheld"
+            ));
+            assert!(
+                err.to_string().contains("client identity withheld"),
+                "dial {dial}: unexpected error {err}"
+            );
+            assert!(reply.is_empty(), "dial {dial}: backend must not reply");
+        }
+        assert_eq!(
+            bytes_read.load(Ordering::SeqCst),
+            0,
+            "zero application bytes may reach backend when client identity is withheld"
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_route_terminate_rsassa_pss_3072_intermediate_and_unclassifiable_intermediate() {
+        use crate::config_receiver::build_l4_config_from_proto;
+        use crate::tls::port_config_tests::{
+            p256_leaf_with_rsassa_pss_3072_intermediate, p256_leaf_with_unclassifiable_intermediate,
+        };
+        use minkgw_types::{CompiledConfig, TlsPassthroughRoute};
+        use rustls_pki_types::pem::PemObject;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let run_case = |cn: &str,
+                        root_ca: &str,
+                        chain_pem: &str,
+                        key_pem: &str,
+                        policies: Vec<minkgw_types::GatewayTlsCryptoPolicy>,
+                        expect_ok: bool,
+                        label: &str| {
+            let root_ca = root_ca.to_string();
+            let chain_pem = chain_pem.to_string();
+            let key_pem = key_pem.to_string();
+            let cn = cn.to_string();
+            let label = label.to_string();
+            async move {
+                let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let backend_addr = backend_listener.local_addr().unwrap();
+                let be_task = tokio::spawn(async move {
+                    if expect_ok {
+                        let (mut sock, _) = backend_listener.accept().await.unwrap();
+                        let mut buf = [0u8; 4];
+                        sock.read_exact(&mut buf).await.unwrap();
+                        sock.write_all(b"ok").await.unwrap();
+                        let _ = sock.shutdown().await;
+                    }
+                });
+
+                let mut cfg = build_l4_config_from_proto(&CompiledConfig {
+                    tls_passthrough_routes: vec![TlsPassthroughRoute {
+                        sni_hostnames: vec![cn.clone()],
+                        backend_namespace: "app".into(),
+                        backend_service: "svc".into(),
+                        backend_port: 8443,
+                        listener_name: "tls-term".into(),
+                        listener_hostname: cn.clone(),
+                        tls_mode: "Terminate".into(),
+                        cert_pem: chain_pem,
+                        key_pem,
+                        listener_port: 0,
+                        gateway_namespace: "infra".into(),
+                        gateway_name: "gw".into(),
+                        ..Default::default()
+                    }],
+                    gateway_tls_crypto_policies: policies,
+                    ..Default::default()
+                })
+                .unwrap();
+                cfg.namespaced_lbs.insert(
+                    (Arc::from("app"), Arc::from("svc"), 8443),
+                    Arc::new(crate::pool::Pool::new([backend_addr])),
+                );
+                let (front_addr, front_task) = spawn_l4_front(cfg).await;
+
+                let mut roots = rustls::RootCertStore::empty();
+                for c in rustls_pki_types::CertificateDer::pem_slice_iter(root_ca.as_bytes()) {
+                    roots.add(c.unwrap()).unwrap();
+                }
+                let client_cfg = Arc::new(
+                    rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+                        .with_safe_default_protocol_versions()
+                        .unwrap()
+                        .with_root_certificates(roots)
+                        .with_no_client_auth(),
+                );
+                let tcp = tokio::net::TcpStream::connect(front_addr).await.unwrap();
+                let name = rustls_pki_types::ServerName::try_from(cn).unwrap();
+                let handshake = tokio_rustls::TlsConnector::from(client_cfg)
+                    .connect(name, tcp)
+                    .await;
+                if expect_ok {
+                    let mut tls = handshake.unwrap_or_else(|e| panic!("{label}: {e}"));
+                    tls.write_all(b"ping").await.unwrap();
+                    tls.flush().await.unwrap();
+                    let mut reply = Vec::new();
+                    tls.read_to_end(&mut reply).await.unwrap();
+                    drop(tls);
+                    assert_eq!(reply, b"ok", "{label}");
+                    front_task.await.unwrap().unwrap();
+                } else {
+                    assert!(handshake.is_err(), "{label}: expected handshake denial");
+                    drop(handshake);
+                    let _ = front_task.await;
+                }
+                be_task.abort();
+            }
+        };
+
+        // 1. RSASSA-PSS 3072 intermediate
+        let (pss_ca, pss_chain, pss_key) =
+            p256_leaf_with_rsassa_pss_3072_intermediate("pss.example.com");
+        run_case(
+            "pss.example.com",
+            &pss_ca,
+            &pss_chain,
+            &pss_key,
+            vec![],
+            true,
+            "RSASSA-PSS 3072 no policy",
+        )
+        .await;
+        run_case(
+            "pss.example.com",
+            &pss_ca,
+            &pss_chain,
+            &pss_key,
+            vec![policy_proto(
+                "infra",
+                "gw",
+                Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: "TLS1_2".into(),
+                    min_rsa_bits: 3072,
+                    ..Default::default()
+                }),
+                None,
+                "rsa3072",
+                "none",
+            )],
+            true,
+            "RSASSA-PSS 3072 min_rsa_bits 3072",
+        )
+        .await;
+        run_case(
+            "pss.example.com",
+            &pss_ca,
+            &pss_chain,
+            &pss_key,
+            vec![policy_proto(
+                "infra",
+                "gw",
+                Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: "TLS1_2".into(),
+                    min_rsa_bits: 4096,
+                    ..Default::default()
+                }),
+                None,
+                "rsa4096",
+                "none",
+            )],
+            false,
+            "RSASSA-PSS 3072 min_rsa_bits 4096",
+        )
+        .await;
+
+        // 2. Unclassifiable trailing-byte intermediate
+        let (bad_ca, bad_chain, bad_key) =
+            p256_leaf_with_unclassifiable_intermediate("unclass.example.com");
+        run_case(
+            "unclass.example.com",
+            &bad_ca,
+            &bad_chain,
+            &bad_key,
+            vec![],
+            true,
+            "unclassifiable intermediate no policy",
+        )
+        .await;
+        run_case(
+            "unclass.example.com",
+            &bad_ca,
+            &bad_chain,
+            &bad_key,
+            vec![policy_proto(
+                "infra",
+                "gw",
+                Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: "TLS1_2".into(),
+                    ..Default::default()
+                }),
+                None,
+                "perm",
+                "none",
+            )],
+            false,
+            "unclassifiable intermediate permissive enforce",
+        )
+        .await;
     }
 }

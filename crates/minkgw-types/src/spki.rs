@@ -6,7 +6,7 @@
 //! extension (MIP-0004 §4.2, `legacy_leaf_tests.rs`).
 
 use x509_parser::prelude::FromDer;
-use x509_parser::public_key::PublicKey;
+use x509_parser::public_key::RSAPublicKey;
 use x509_parser::x509::SubjectPublicKeyInfo;
 
 use crate::TlsCryptoRuleSet;
@@ -51,11 +51,13 @@ fn classify_parsed_spki(spki: &SubjectPublicKeyInfo<'_>) -> Result<CertKeyAlgori
     let alg_oid = spki.algorithm.algorithm.to_id_string();
     match alg_oid.as_str() {
         // rsaEncryption / id-RSASSA-PSS
-        "1.2.840.113549.1.1.1" | "1.2.840.113549.1.1.10" => match spki.parsed() {
-            Ok(PublicKey::RSA(rsa)) => Ok(CertKeyAlgorithm::Rsa(rsa_modulus_bits(rsa.modulus))),
-            Ok(_) => Err("SPKI OID is RSA but key failed to decode as RSA".to_string()),
-            Err(e) => Err(format!("failed to decode RSA SPKI: {e}")),
-        },
+        "1.2.840.113549.1.1.1" | "1.2.840.113549.1.1.10" => {
+            match RSAPublicKey::from_der(&spki.subject_public_key.data) {
+                Ok(([], rsa)) => Ok(CertKeyAlgorithm::Rsa(rsa_modulus_bits(rsa.modulus))),
+                Ok(_) => Err("RSA public key DER has trailing bytes".to_string()),
+                Err(e) => Err(format!("failed to decode RSA SPKI: {e}")),
+            }
+        }
         // id-ecPublicKey
         "1.2.840.10045.2.1" => {
             let curve_oid = spki
@@ -571,5 +573,64 @@ mod tests {
         assert_eq!(audit_c.total_certs, 2);
         assert_eq!(audit_c.compliant_certs, 1);
         assert_eq!(audit_c.blocked_algorithms, vec!["uninspectable"]);
+    }
+
+    #[test]
+    fn classifies_rsassa_pss_rsa_3072_certificate() {
+        use std::process::Command;
+
+        let dir =
+            std::env::temp_dir().join(format!("minkgw-spki-rsassa-pss-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join("pss.key");
+        let cert_path = dir.join("pss.crt");
+        let status = Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa-pss",
+                "-pkeyopt",
+                "rsa_keygen_bits:3072",
+                "-keyout",
+                key_path.to_str().unwrap(),
+                "-out",
+                cert_path.to_str().unwrap(),
+                "-days",
+                "1",
+                "-nodes",
+                "-subj",
+                "/CN=pss-3072.example.com",
+            ])
+            .status()
+            .expect("openssl is installed");
+        assert!(status.success(), "openssl req rsa-pss failed");
+        let cert_pem = std::fs::read_to_string(&cert_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let algs = inspect_pem_certificates(&cert_pem).unwrap();
+        assert_eq!(algs, vec![CertKeyAlgorithm::Rsa(3072)]);
+
+        let allow_3072 = TlsCryptoRuleSet {
+            min_rsa_bits: 3072,
+            ..Default::default()
+        };
+        let require_4096 = TlsCryptoRuleSet {
+            min_rsa_bits: 4096,
+            ..Default::default()
+        };
+        let block_rsa = TlsCryptoRuleSet {
+            blocked_key_algorithms: vec!["RSA".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(first_blocked_cert_in_pem(&cert_pem, &allow_3072), None);
+        assert_eq!(
+            first_blocked_cert_in_pem(&cert_pem, &require_4096).as_deref(),
+            Some("RSA-3072 (< minRsaBits 4096)")
+        );
+        assert_eq!(
+            first_blocked_cert_in_pem(&cert_pem, &block_rsa).as_deref(),
+            Some("RSA-3072")
+        );
     }
 }
