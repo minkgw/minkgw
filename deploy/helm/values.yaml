@@ -175,8 +175,9 @@ grpcTls:
 # chart-managed ConfigMap belong in the tlsPolicy.yaml Helm value (a later
 # helm upgrade overwrites data["tlsPolicy.yaml"]); to manage policy out-of-band
 # with kubectl apply / kubectl patch, point controller.parametersRef at a
-# separate unmanaged ConfigMap. Only audit: rules are accepted until Phase 2
-# dataplane enforcement lands (enforce: is rejected with InvalidParameters).
+# separate unmanaged ConfigMap. Both enforce: and audit: rules are accepted
+# (enforce: is enforced by the data plane; audit: dry-run telemetry lands in
+# Phase 3).
 # When enabled is true and controller.parametersRef is empty, GatewayClass
 # spec.parametersRef automatically points at this ConfigMap in the release
 # namespace.
