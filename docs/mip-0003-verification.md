@@ -41,7 +41,7 @@ This MIP proposes to check that claim mechanically. A feasibility study built a 
 - These assumptions are not recorded anywhere. #49 was a wrong assumption of this type (that a delete arrives as one notification).
 
 ### Gap 5: Leader Election Is Tested by Scenario Only
-- [`leader_election.rs`](../crates/minkgw-controller/src/leader_election.rs) implements Lease-based election with fencing (MIP-0001). Its tests replay chosen timelines against a mocked Lease.
+- [`leader_election.rs`](../crates/minkgw-controller/src/leader_election/mod.rs) implements Lease-based election with fencing (MIP-0001). Its tests replay chosen timelines against a mocked Lease.
 - The safety property (at most one leader acts at a time, under bounded clock drift) is a protocol property. It is not checked over all timelines.
 
 ### Goals & Non-Goals

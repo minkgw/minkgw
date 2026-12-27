@@ -44,7 +44,7 @@ spec:
           imagePullPolicy: {{ .Values.controller.image.pullPolicy }}
           ports:
             - name: grpc
-              containerPort: {{ .Values.controller.grpcPort }}
+              containerPort: 50051
               protocol: TCP
             - name: health
               containerPort: 8082
@@ -52,10 +52,6 @@ spec:
           env:
             - name: RUST_LOG
               value: {{ .Values.controller.logLevel }}
-            - name: GATEWAY_CLASS_NAME
-              value: {{ .Values.controller.gatewayClassName }}
-            - name: CONTROLLER_NAME
-              value: {{ .Values.controller.controllerName }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:
