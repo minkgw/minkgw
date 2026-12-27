@@ -7089,7 +7089,7 @@ mod tests {
         // 2. Swap policy to allow P-256 -> next request immediately succeeds with 200 OK.
         plan.enforce_backend = allow_all.enforce_backend.clone();
         plan.backend_tls_policy_key = allow_all.backend_enforce_key();
-        proxy.client.sync_policy(plan.backend_tls_policy_key);
+        proxy.client.sync_policy_at(plan.backend_tls_policy_key, 0);
         let req2 = Request::builder()
             .uri("http://backend.test/")
             .body(Body::empty())

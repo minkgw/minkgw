@@ -946,22 +946,13 @@ impl Upstream {
         }
     }
 
-    /// Synchronize the active backend TLS policy key on the request path.
-    /// Single relaxed load when unchanged; immediately retires superseded idle
-    /// HTTP/1 and HTTP/2 connections when rotated. Follow-up draining scans
-    /// for in-flight superseded HTTP/2 streams are handled solely by the
-    /// background policy watcher so requests never scan the pool on steady
-    /// state.
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[inline]
-    pub fn sync_policy(&self, policy_key: u64) {
-        self.sync_policy_at(policy_key, 0);
-    }
-
-    /// Monotonic variant of [`Self::sync_policy`] that ignores stale snapshots
-    /// whose non-zero `generation` is older than the currently applied
-    /// generation, preventing in-flight requests from rolling
-    /// `active_policy_key` backwards.
+    /// Synchronize the active backend TLS policy key on the request path,
+    /// ignoring stale snapshots whose non-zero `generation` is older than the
+    /// currently applied generation so in-flight requests cannot roll
+    /// `active_policy_key` backwards. Single relaxed load when unchanged;
+    /// immediately retires superseded idle HTTP/1 and HTTP/2 connections when
+    /// rotated. Follow-up draining scans for in-flight superseded HTTP/2
+    /// streams are handled solely by the background policy watcher.
     #[inline]
     pub fn sync_policy_at(&self, policy_key: u64, generation: u64) {
         let cur_key = self.active_policy_key.load(Ordering::Relaxed);
@@ -3077,7 +3068,7 @@ mod tests {
         //    with the active key must NOT scan the pool/h2 maps.
         let scans_before = upstream.sync_policy_scans.load(Ordering::Relaxed);
         for _ in 0..10 {
-            upstream.sync_policy(policy_key_b);
+            upstream.sync_policy_at(policy_key_b, 0);
         }
         assert_eq!(
             upstream.sync_policy_scans.load(Ordering::Relaxed),

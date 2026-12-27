@@ -1066,10 +1066,6 @@ pub fn build_backend_tls_map_from_proto(
     tls_map
 }
 
-/// Prebuild HTTP/1.1 [`crate::tls::CachedBackendTlsConfig`]s once per snapshot
-/// for every unique `RequestMirror` target governed by a valid `BackendTLSPolicy`,
-/// so mirrored requests reuse the cached config instead of rebuilding trust roots
-/// and client credentials on the primary request path.
 /// Monotonic snapshot publication counter preventing stale in-flight snapshots
 /// from rolling `active_policy_key` backwards across workers.
 fn next_policy_generation() -> u64 {

@@ -314,16 +314,10 @@ impl ExtAuthzClient {
     }
 
     /// Evict cached TLS gRPC channels established under a superseded backend
-    /// TLS policy key. Plaintext channels are unaffected.
-    #[inline]
-    pub fn evict_superseded_policy(&self, policy_key: u64) {
-        self.evict_superseded_policy_at(policy_key, 0);
-    }
-
-    /// Monotonic variant of [`Self::evict_superseded_policy`] that ignores
-    /// stale snapshots whose non-zero `generation` is older than the currently
-    /// applied generation, preventing in-flight requests on an older snapshot
-    /// from rolling `active_policy_key` backwards or evicting newer channels.
+    /// TLS policy key (plaintext channels are unaffected), ignoring stale
+    /// snapshots whose non-zero `generation` is older than the currently
+    /// applied generation so in-flight requests cannot roll `active_policy_key`
+    /// backwards or evict newer channels.
     #[inline]
     pub fn evict_superseded_policy_at(&self, policy_key: u64, generation: u64) {
         let cur_key = self
@@ -638,13 +632,11 @@ impl ExtAuthzClient {
             self.channels.remove(&cache_key);
         }
         if self.channels.len() > CHANNEL_PRUNE_THRESHOLD {
-            let active_key = self
-                .active_policy_key
-                .load(std::sync::atomic::Ordering::Acquire);
-            self.channels.retain(|_, v| {
-                (!v.is_tls || v.policy_key == active_key)
-                    && now.saturating_duration_since(v.last_used) <= CHANNEL_IDLE_TTL
-            });
+            // Policy eviction is owned solely by `evict_superseded_policy_at`
+            // under `policy_transition_lock`; keep cache pruning TTL-only so a
+            // concurrent rotation cannot drop fresh channels of the new policy.
+            self.channels
+                .retain(|_, v| now.saturating_duration_since(v.last_used) <= CHANNEL_IDLE_TTL);
         }
 
         let is_tls = tls_info.is_some();
@@ -699,13 +691,31 @@ impl ExtAuthzClient {
         };
 
         // Do not cache a TLS channel whose policy key was superseded while the
-        // dial was in flight; still return it for the caller's request.
-        if !is_tls
-            || policy_key
+        // dial was in flight; still return it for the caller's request. Take
+        // `policy_transition_lock` (matching `evict_superseded_policy_at`'s lock
+        // order: transition lock -> `self.channels`) so check and insert cannot
+        // race past a concurrent eviction pass.
+        if is_tls {
+            let _guard = self
+                .policy_transition_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if policy_key
                 == self
                     .active_policy_key
                     .load(std::sync::atomic::Ordering::Acquire)
-        {
+            {
+                self.channels.insert(
+                    cache_key,
+                    CachedChannel {
+                        channel: channel.clone(),
+                        last_used: tokio::time::Instant::now(),
+                        is_tls,
+                        policy_key,
+                    },
+                );
+            }
+        } else {
             self.channels.insert(
                 cache_key,
                 CachedChannel {
@@ -2552,7 +2562,7 @@ mod tests {
                 policy_key: 11,
             },
         );
-        client.evict_superseded_policy(22);
+        client.evict_superseded_policy_at(22, 0);
         assert_eq!(client.channels.len(), 1);
         assert!(
             client
@@ -2874,11 +2884,16 @@ mod tests {
         let accepted_srv = Arc::clone(&accepted);
         let proceed = Arc::new(tokio::sync::Notify::new());
         let proceed_srv = Arc::clone(&proceed);
+        let shutdown = Arc::new(tokio::sync::Notify::new());
+        let shutdown_srv = Arc::clone(&shutdown);
         let srv_task = tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
             accepted_srv.notify_one();
             proceed_srv.notified().await;
-            let _tls = acceptor.accept(sock).await;
+            let tls_stream = acceptor.accept(sock).await.expect("TLS accept succeeds");
+            // Keep the TLS/H2 session open until the client finishes setup.
+            shutdown_srv.notified().await;
+            drop(tls_stream);
         });
 
         let race_client = Arc::new(ExtAuthzClient::with_timeout(Duration::from_secs(5)));
@@ -2907,11 +2922,71 @@ mod tests {
         // Rotate A -> B while A's TLS handshake is blocked mid-flight.
         race_client.evict_superseded_policy_at(key_b, 2);
         proceed.notify_one();
-        let _ = dial_task.await.unwrap();
+        let dial_res = dial_task.await.unwrap();
+        assert!(
+            dial_res.is_ok(),
+            "mid-flight policy-A dial must succeed to exercise insertion guard: {dial_res:?}"
+        );
+        shutdown.notify_one();
         let _ = srv_task.await;
         assert!(
             !race_client.channels.contains_key(&cache_a),
             "stale policy-A dial finishing after A -> B must not insert into self.channels"
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_prune_is_ttl_only_and_preserves_fresh_rotated_channels() {
+        let client = ExtAuthzClient::with_timeout(Duration::from_secs(1));
+        let key_a = 111u64;
+        let key_b = 222u64;
+        client.evict_superseded_policy_at(key_b, 2);
+
+        let now = tokio::time::Instant::now();
+        let count = CHANNEL_PRUNE_THRESHOLD + 1;
+        for i in 0..count {
+            let addr: SocketAddr = format!("10.0.1.{}:50051", i + 1).parse().unwrap();
+            client.channels.insert(
+                (addr, key_b),
+                CachedChannel {
+                    channel: Endpoint::from_static("http://auth").connect_lazy(),
+                    last_used: now,
+                    is_tls: true,
+                    policy_key: key_b,
+                },
+            );
+        }
+        // Add one expired channel to prove pruning actually runs.
+        let expired_key = ("10.0.2.1:50051".parse().unwrap(), key_b);
+        client.channels.insert(
+            expired_key,
+            CachedChannel {
+                channel: Endpoint::from_static("http://auth").connect_lazy(),
+                last_used: now - CHANNEL_IDLE_TTL - Duration::from_secs(1),
+                is_tls: true,
+                policy_key: key_b,
+            },
+        );
+        assert_eq!(client.channels.len(), count + 1);
+
+        // Bind and immediately drop a local listener so the miss fails fast
+        // without blocking after running the prune.
+        let closed_addr = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap()
+        };
+        let _ = client
+            .get_or_connect_channel(closed_addr, (closed_addr, key_a), key_a, None, None, None)
+            .await;
+
+        assert!(
+            !client.channels.contains_key(&expired_key),
+            "expired channel must be pruned"
+        );
+        assert_eq!(
+            client.channels.len(),
+            count,
+            "all {count} fresh policy-B channels must survive a stale policy-A cache miss"
         );
     }
 }
