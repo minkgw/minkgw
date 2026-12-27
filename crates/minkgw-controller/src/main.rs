@@ -3,6 +3,7 @@ use std::sync::Arc;
 use minkgw_controller::compiler;
 use minkgw_controller::dataplane_auth::DataPlaneAuthenticator;
 use minkgw_controller::descriptors;
+use minkgw_controller::gateway_class_restore;
 use minkgw_controller::grpc_server;
 use minkgw_controller::health;
 use minkgw_controller::leader_election::{LeaderElectionConfig, LeaderElector};
@@ -294,6 +295,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         leader_shutdown.clone(),
     );
     leader_tasks.push(secret_handle);
+
+    if let Ok(config_map) = std::env::var(gateway_class_restore::CONFIG_MAP_ENV) {
+        leader_tasks.push(tokio::spawn(gateway_class_restore::keep(
+            client.clone(),
+            lkg_ns.clone(),
+            config_map,
+            leader_shutdown.graceful_token(),
+        )));
+    }
 
     let promo_syncs = PromotionSyncs {
         gateway_class: gc_sync,

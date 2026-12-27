@@ -1,3 +1,4 @@
+{{- define "minkgw.gatewayClass" -}}
 {{- $ref := .Values.controller.parametersRef | default dict -}}
 {{- $refGroup := "" -}}
 {{- if not (kindIs "invalid" $ref.group) -}}
@@ -65,3 +66,5 @@ spec:
     namespace: {{ .Release.Namespace | quote }}
     name: {{ include "minkgw.tlsPolicyConfigMapName" . | quote }}
   {{- end }}
+{{- end }}
+{{- include "minkgw.gatewayClass" . }}

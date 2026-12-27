@@ -33,7 +33,7 @@ helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.2 \
 The chart creates:
 
 - the controller **Deployment** (`RollingUpdate` with `maxSurge: 1, maxUnavailable: 0`, warm standby pods when `controller.replicas >= 2`), its optional **PodDisruptionBudget** (enabled automatically when `controller.replicas >= 2`), and its ClusterIP **Service** (selecting only the active leader Pod via `minkgw.dev/leader: "true"` when `controller.leaderSelector.enabled: true`);
-- the **GatewayClass** `controller.gatewayClassName` (default `minkgw`), with the `controllerName` `controller.controllerName` (default `github.com/minkgw/minkgw`);
+- the **GatewayClass** `controller.gatewayClassName` (default `minkgw`), with the `controllerName` `controller.controllerName` (default `github.com/minkgw/minkgw`), and a **ConfigMap** with a copy, from which the controller creates the GatewayClass again if it is missing;
 - the **ServiceAccount**, **ClusterRole** and **ClusterRoleBinding** for the controller, plus a namespaced Role for its leader-election `Lease` (`get`, `create`, `update`) and controller Pod leader labels (`get`, `list`, `patch`);
 - the TLS **Secret** for the config stream (see below), and an optional **NetworkPolicy** for the controller.
 
@@ -64,7 +64,7 @@ If you already have two installs with the same `controllerName`, and need only o
 
 1. Upgrade the install that keeps the name. While the other one still runs `0.8.2` or older, the upgraded controller waits and the other one serves all Gateways.
 2. Upgrade the other install with a new `controller.controllerName` **and** a new `controller.gatewayClassName`, because the name of an existing GatewayClass cannot change. Helm replaces its old GatewayClass with the new one.
-3. Check with `kubectl get gatewayclass` that both classes exist. If the two installs shared one GatewayClass, step 2 may have deleted it: run the upgrade of the first install again to create it.
+3. Check with `kubectl get gatewayclass` that both classes exist. If the two installs shared one GatewayClass, step 2 may delete it, and the first controller creates it again after about 30 seconds.
 4. Set `spec.gatewayClassName` of the second install's Gateways to the new class. Until then no controller serves them, and their dataplanes keep serving their last config.
 
 ### Upgrading
@@ -89,15 +89,15 @@ If you already have two installs with the same `controllerName`, and need only o
 
 ### Moving to another namespace
 
-A Helm release cannot change its namespace, so uninstall minkgw and install it again. Unlike when you remove minkgw for good, leave the Gateways in place:
+Leave the Gateways in place, and install minkgw in the new namespace with the same `controller.gatewayClassName` and `controller.controllerName`. It does not matter whether the new release is installed before or after the old one is removed, so with Flux one commit is enough: change `targetNamespace` of the HelmRelease, or replace it with one in another namespace.
 
-1. Create what your values refer to in the new namespace, for example the Secret of `grpcTls.secretName`. Its certificate must be valid for the controller Service in the new namespace.
-2. Uninstall the old release, and wait until it is gone. With Flux, make this a commit of its own.
-3. Install the release in the new namespace with the same values, including `controller.gatewayClassName` and `controller.controllerName`.
+- With Helm, either uninstall the old release first, or install the new one with `--take-ownership` and then uninstall the old one.
+- While both are installed, the new controller waits. After the old one is removed, it takes over the existing dataplanes and rolls them, usually within a minute.
+- Uninstalling the old release can delete the GatewayClass, which both releases contain. The new controller creates it again after about 30 seconds.
+- In between, the dataplanes keep serving their last config, without endpoint, route or certificate updates, and new pods do not become ready. If `dataplane.staleConfigGraceSeconds` is above `0`, it should be longer than the move takes.
+- What your values refer to must also exist in the new namespace, for example the Secret of `grpcTls.secretName`. Its certificate must be valid for the controller Service there.
 
-The new controller takes over the existing dataplanes and rolls them. Between steps 2 and 3, the dataplanes keep serving their last config, without endpoint, route or certificate updates, and pods that start in that time do not become ready. If `dataplane.staleConfigGraceSeconds` is above `0`, the serving pods stop being ready after that time, so set it to `0` and let the dataplanes roll before you start.
-
-Do not install the new release first: both releases contain the same GatewayClass, and uninstalling the old one can delete it.
+The old release can be `0.8.2` or older, but the new one must be newer than `0.8.2`. Otherwise, remove the old release first and wait until it is gone.
 
 ### Uninstalling
 

@@ -633,6 +633,46 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             error = self._assert_template_fails("--set", f"controller.controllerName={invalid}")
             self.assertIn("controllerName", error)
 
+    def test_releases_in_two_namespaces_share_only_the_gateway_class(self) -> None:
+        # Uninstalling one release deletes what it shares with the other one.
+        def cluster_wide(namespace: str) -> set[str]:
+            docs = self._template_full_docs("--namespace", namespace)
+            heads = [
+                re.search(r"(?m)^kind: (\w+)\nmetadata:\n  name: (\S+)", doc) for doc in docs
+            ]
+            kinds = ("GatewayClass", "ClusterRole", "ClusterRoleBinding")
+            return {" ".join(h.groups()) for h in heads if h and h.group(1) in kinds}
+
+        first, second = cluster_wide("first"), cluster_wide("second")
+        self.assertEqual(len(first), 3)
+        self.assertEqual(first & second, {"GatewayClass minkgw"})
+
+    def test_controller_can_create_the_gateway_class_again(self) -> None:
+        docs = self._template_full_docs(
+            "--namespace", "first", "--set", "tlsPolicy.enabled=true",
+            "--set", "controller.gatewayClassName=edge",
+        )
+        config_map = _find_doc_by_source(docs, "gatewayclass-configmap.yaml")
+        self.assertIn('\n  name: "edge"\n', config_map)
+        manifest = json.loads(
+            json.loads(re.search(r"(?m)^  gatewayclass\.json: (.*)$", config_map).group(1))
+        )
+        self.assertEqual(manifest["metadata"]["name"], "edge")
+        self.assertEqual(
+            manifest["metadata"]["annotations"],
+            {
+                "meta.helm.sh/release-name": "minkgw",
+                "meta.helm.sh/release-namespace": "first",
+            },
+        )
+        self.assertEqual(manifest["spec"]["parametersRef"]["namespace"], "first")
+        self.assertRegex(
+            _find_doc_by_source(docs, "controller-deployment.yaml"),
+            r"name: MINKGW_GATEWAY_CLASS_CONFIG_MAP\n\s+value: minkgw-gateway-class\n",
+        )
+        rbac = "\n".join(_find_docs_by_source(docs, "controller-rbac.yaml"))
+        self.assertRegex(rbac, r'resources: \["gatewayclasses"\]\n\s+verbs: \["create"\]')
+
     def test_installs_can_detect_each_other(self) -> None:
         # The labels, the Lease name and the permissions that the controller relies on.
         src = REPO_ROOT / "crates/minkgw-controller/src/leader_election"
